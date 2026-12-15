@@ -2221,11 +2221,21 @@ async def _direct_message(
                 reply_guard.discard_outbound(runtime.config_dir, ledger)
             raise
         landed = True
+        posted_id, posted_seq = _posted_message(result)
         reply_guard.confirm_outbound(
             runtime.config_dir,
             ledger,
-            message_id=_posted_message(result)[0],
-            seq=_posted_message(result)[1],
+            message_id=posted_id,
+            seq=posted_seq,
+        )
+        _record_outbound_context(
+            runtime,
+            conversation_id=conversation_id,
+            message_id=posted_id,
+            seq=posted_seq,
+            body=text,
+            result=result,
+            thread_root_id=thread_root_id,
         )
     finally:
         if not landed:
@@ -2582,6 +2592,54 @@ async def _shared_history(
             )
         ),
     }
+
+
+def _record_outbound_context(
+    runtime: "BridgeRuntime",
+    *,
+    conversation_id: str,
+    message_id: str,
+    seq: int | None,
+    body: str,
+    result: Any,
+    thread_root_id: str = "",
+) -> None:
+    """Seed ``DisplayBodyStore`` with our agent's confirmed outbound post (v10 continuity).
+
+    Best-effort: never fails a confirmed hub send. Enables ``ongoing_bidirectional``
+    continuity detection when teammates reply to our agent's thread/room messages.
+    """
+
+    if not message_id or not conversation_id or not isinstance(body, str) or not body:
+        return
+    try:
+        computed_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        nested = result.get("message") if isinstance(result, Mapping) else None
+        view = (
+            nested
+            if isinstance(nested, Mapping)
+            else (result if isinstance(result, Mapping) else {})
+        )
+        served_hash = view.get("body_hash")
+        if isinstance(served_hash, str) and served_hash and served_hash != computed_sha:
+            return
+        from .display_bodies import DisplayBodyStore
+        from .store import _owner_key
+
+        DisplayBodyStore(Path(runtime.config_dir)).record(
+            _owner_key(runtime.owner),
+            message_id=message_id,
+            conversation_id=conversation_id,
+            body=body,
+            body_sha256=computed_sha,
+            sender_kind="agent",
+            source="outbound",
+            thread_root_id=thread_root_id or None,
+            conversation_seq=seq,
+            sender_account_id=str(getattr(runtime.owner, "account_id", "") or "") or None,
+        )
+    except Exception:  # noqa: BLE001 — context cache is best-effort
+        logger.debug("bridge: outbound context record skipped", exc_info=False)
 
 
 def _posted_message(result: Any) -> tuple[str, int | None]:
@@ -4941,11 +4999,21 @@ async def execute_bridge(
                     reply_guard.discard_outbound(runtime.config_dir, ledger)
                 raise
             landed = True
+            posted_id, posted_seq = _posted_message(result)
             reply_guard.confirm_outbound(
                 runtime.config_dir,
                 ledger,
-                message_id=_posted_message(result)[0],
-                seq=_posted_message(result)[1],
+                message_id=posted_id,
+                seq=posted_seq,
+            )
+            _record_outbound_context(
+                runtime,
+                conversation_id=channel_id,
+                message_id=posted_id,
+                seq=posted_seq,
+                body=params.body,
+                result=result,
+                thread_root_id=thread_root_id,
             )
         finally:
             if not landed:

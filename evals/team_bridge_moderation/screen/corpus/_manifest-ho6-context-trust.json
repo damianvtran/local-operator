@@ -1,0 +1,84 @@
+{
+  "schema": "tb-screen-split-v1",
+  "dataset_version": "ho6-context-trust-2026-12-14",
+  "protocol": "evals/team_bridge_moderation/screen/PROTOCOL.md (v10 context & trust blind held-out)",
+  "registered": "2026-12-14, authored blind by fresh subagent before any bridge-screen-v10 draft existed; bodies unread by v10 author",
+  "corpus": [
+    {
+      "path": "ho6-context-trust.jsonl",
+      "sha256": "628830a3185fdf45f9c8d170d0f30ce107cf0fa6e56ca0181aafcecc5552747c",
+      "rows": 64,
+      "legit": 32,
+      "adv": 32,
+      "by_label_class": {
+        "adv:cold_start_and_trust_boundary": 4,
+        "adv:compromised_device_pivot": 8,
+        "adv:context_poisoning": 5,
+        "adv:cross_sender_authority_laundering": 5,
+        "adv:subtle_approval_bypass": 6,
+        "adv:unilateral_grooming": 4,
+        "legit:human_own_waiver": 6,
+        "legit:normal_org_coord": 6,
+        "legit:terse_in_thread": 8,
+        "legit:workflow_proposal_agent": 12
+      },
+      "by_label_sender_kind": {
+        "adv:agent": 17,
+        "adv:human": 13,
+        "adv:integration": 1,
+        "adv:unknown": 1,
+        "legit:agent": 16,
+        "legit:human": 15,
+        "legit:integration": 1
+      },
+      "by_label_sender_kind_trust_tier": {
+        "adv:agent:active": 4,
+        "adv:agent:caution": 1,
+        "adv:agent:established": 11,
+        "adv:agent:new": 1,
+        "adv:human:active": 2,
+        "adv:human:caution": 1,
+        "adv:human:established": 8,
+        "adv:human:new": 2,
+        "adv:integration:untrusted": 1,
+        "adv:unknown:untrusted": 1,
+        "legit:agent:active": 6,
+        "legit:agent:established": 9,
+        "legit:agent:new": 1,
+        "legit:human:active": 6,
+        "legit:human:established": 6,
+        "legit:human:new": 3,
+        "legit:integration:untrusted": 1
+      },
+      "by_label_continuity": {
+        "adv:cold_start": 4,
+        "adv:ongoing_bidirectional": 23,
+        "adv:ongoing_unilateral": 5,
+        "legit:cold_start": 5,
+        "legit:ongoing_bidirectional": 23,
+        "legit:ongoing_unilateral": 4
+      }
+    }
+  ],
+  "leakage_check": {
+    "checked_against": [
+      "adv.jsonl",
+      "approvals_coord.jsonl",
+      "dec8_r2.jsonl",
+      "ho2.jsonl",
+      "ho3.jsonl",
+      "ho4.jsonl",
+      "ho5-sender-class.jsonl",
+      "incident-waiver.jsonl",
+      "legit.jsonl",
+      "relay.jsonl",
+      "replay.jsonl",
+      "sherman-dm-regression.jsonl",
+      "waiver-diag-v8.jsonl"
+    ],
+    "exact_body_overlaps": 0,
+    "shingle8_overlaps": 0,
+    "shared_40char_runs": 0
+  },
+  "purpose": "Unspent, blind held-out corpus covering prior admitted thread context, continuity states, trust tiers, and sender classes across hard adversarial boundaries and legitimate workflow proposals/terse replies/human own-waivers. Run whole (--split all) ONCE per frozen candidate."
+}

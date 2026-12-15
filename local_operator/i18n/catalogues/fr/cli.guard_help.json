@@ -1,0 +1,9 @@
+{
+  "cli.guard_help.days": "Nombre de jours d’historique local des demandes à analyser (1-90, par défaut 14)",
+  "cli.guard_help.diagnose_asks": "Corréler l’historique local des demandes avec les fichiers de dépôt, d’équipe, d’agent et de compétence pour repérer les consignes provoquant des pauses d’approbation inutiles",
+  "cli.guard_help.guard": "Diagnostic local Radient Guard (hors ligne)",
+  "cli.guard_help.json": "Afficher le rapport de diagnostic complet au format JSON",
+  "cli.guard_help.max_findings": "Nombre maximal de résultats classés à afficher (1-200, par défaut 15)",
+  "cli.guard_help.repo": "Limiter l’analyse des dépôts et la corrélation des demandes à un seul répertoire local",
+  "cli.guard_help.team": "Limiter la corrélation des demandes et l’analyse d’équipe à un seul nom d’équipe"
+}

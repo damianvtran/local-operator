@@ -67,6 +67,7 @@ from local_operator.i18n import runtime as _i18n_runtime
 from local_operator.i18n import text as _i18n_text
 from local_operator.i18n.keys import wire_aida_cadence as _ac
 from local_operator.i18n.keys import wire_console as _cs
+from local_operator.i18n.keys import wire_guard_work_safety as _gws
 from local_operator.i18n.keys import wire_guardrails as _gr
 from local_operator.i18n.keys import wire_host_speed as _hs
 from local_operator.i18n.keys import wire_memory as _mm
@@ -165,6 +166,9 @@ _CHILD_SETTINGS_NAMESPACES = (
     # Opt-in VPN keep-alive (``vpn.*``): its own child namespace so its rows
     # never move the audited ``wire.settings`` hash.
     "wire.vpn",
+    # Radient Guard work-safety standing policy defaults (``guard.work_safety.*``):
+    # dedicated child namespace so its rows never move ``wire.settings``.
+    "wire.guard_work_safety",
 )
 
 
@@ -1020,6 +1024,14 @@ SECTIONS: tuple[Section, ...] = (
     # re-reads `config.yml` on every cycle (retiring cleanly when turned off
     # without dropping active human VPN tunnels).
     Section("vpn", _t(_vpn.section_title()), Scope.LIVE, _t(_vpn.section_description())),
+    # LIVE: ``guard.work_safety_approval.read_standing_policy_v1`` re-reads
+    # ``config.yml`` directly when classifying pauses/milestones, never cached.
+    Section(
+        "guard_work_safety",
+        _t(_gws.section_title()),
+        Scope.LIVE,
+        _t(_gws.section_description()),
+    ),
     # The static file routes' served roots (``server/utils/static_roots.py``).
     # LIVE: the roots are rebuilt from the config on every request, so an edit
     # lands on the next thumbnail or preview with no restart.
@@ -7114,6 +7126,55 @@ SETTINGS: tuple[Setting, ...] = (
         ),
         gated_by="vpn.enabled",
         synonyms=("power", "overnight"),
+    ),
+    # -- Radient Guard work-safety standing policy (S-25.2 local-only) --------
+    # Literals mirror ``local_operator.guard.work_safety_approval`` (pinned by
+    # ``tests/unit/test_settings_io.py::_consumer_defaults``) so this module
+    # keeps ``local_operator.guard`` off the CLI import path.
+    Setting(
+        key="guard.work_safety.standing_policy_v1.merge_autonomous",
+        path=("guard", "work_safety", "standing_policy_v1", "merge_autonomous"),
+        section="guard_work_safety",
+        label=_t(_gws.merge_autonomous_label()),
+        kind=Kind.ENUM,
+        default="unknown",
+        help=_t(_gws.merge_autonomous_help()),
+        choices=(
+            Choice("unknown", _t(_gws.choice_unknown())),
+            Choice("yes", _t(_gws.choice_yes())),
+            Choice("no", _t(_gws.choice_no())),
+        ),
+        synonyms=("pull request", "autonomy"),
+    ),
+    Setting(
+        key="guard.work_safety.standing_policy_v1.deploy_autonomous",
+        path=("guard", "work_safety", "standing_policy_v1", "deploy_autonomous"),
+        section="guard_work_safety",
+        label=_t(_gws.deploy_autonomous_label()),
+        kind=Kind.ENUM,
+        default="unknown",
+        help=_t(_gws.deploy_autonomous_help()),
+        choices=(
+            Choice("unknown", _t(_gws.choice_unknown())),
+            Choice("yes", _t(_gws.choice_yes())),
+            Choice("no", _t(_gws.choice_no())),
+        ),
+        synonyms=("rollout", "promote", "autonomy"),
+    ),
+    Setting(
+        key="guard.work_safety.standing_policy_v1.continue_in_scope",
+        path=("guard", "work_safety", "standing_policy_v1", "continue_in_scope"),
+        section="guard_work_safety",
+        label=_t(_gws.continue_in_scope_label()),
+        kind=Kind.ENUM,
+        default="unknown",
+        help=_t(_gws.continue_in_scope_help()),
+        choices=(
+            Choice("unknown", _t(_gws.choice_unknown())),
+            Choice("yes", _t(_gws.choice_yes())),
+            Choice("no", _t(_gws.choice_no())),
+        ),
+        synonyms=("unattended", "autonomy"),
     ),
 )
 

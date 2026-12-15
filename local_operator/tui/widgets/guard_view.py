@@ -53,6 +53,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, VerticalScroll
@@ -64,11 +65,109 @@ from textual.widgets import Button, Static
 
 from local_operator.guard import surface
 from local_operator.guard.optional_consent import AI, Choice, OptionalConsent, Settings
-from local_operator.i18n.keys import tui_guard as _keys
-from local_operator.i18n.text import tr
 from local_operator.tui.widgets import guard_choices
+from local_operator.i18n.display import (
+    TechnicalSpan,
+    _validate_token_pairs,
+    isolated_status_text,
+)
+from local_operator.i18n.keys import tui_guard as _keys
+from local_operator.i18n.messages import Msg
+from local_operator.i18n.text import tr_record
+from local_operator.tui.i18n_status import (
+    strip_display_controls,
+    technical_literal_spans,
+    technical_parameter_spans,
+)
 
-_t = tr("tui.guard")
+_GUARD_TECHNICAL_PARAMS: tuple[str, ...] = (
+    "org",
+    "device",
+    "date",
+    "time",
+    "backup_days",
+    "trial_days",
+)
+_GUARD_TECHNICAL_LITERALS: tuple[str, ...] = (
+    "/guard work",
+    "/guard",
+    "Radient Guard",
+    "Radient Team",
+    "Radient",
+    "Guard",
+    "Console",
+    "OS",
+    "lop",
+)
+_GUARD_RECORD = tr_record("tui.guard")
+_TRAILING_PROSE_PUNCT = frozenset(".,;:!?۔؟،")
+
+
+def _admissible_technical_span(text: str, span: TechnicalSpan) -> bool:
+    """True iff ``span`` satisfies every ``isolated_status_text`` boundary rule."""
+
+    expected = span.expected
+    if (
+        not 0 <= span.start < span.end <= len(text)
+        or not expected
+        or expected != expected.strip()
+        or not all(0x20 <= ord(ch) <= 0x7E for ch in expected)
+        or text[span.start : span.end] != expected
+    ):
+        return False
+    try:
+        _validate_token_pairs(expected)
+    except ValueError:
+        return False
+    if span.start and not text[span.start - 1].isspace():
+        return False
+    suffix = span.end
+    while suffix < len(text) and text[suffix] in _TRAILING_PROSE_PUNCT:
+        suffix += 1
+    if suffix < len(text) and not text[suffix].isspace():
+        return False
+    return True
+
+
+def _t(message: Msg) -> str:
+    """Resolve ``tui.guard`` copy with safe, overlap-free Urdu BiDi isolation."""
+
+    record = _GUARD_RECORD(message)
+    if record.source_locale != "ur":
+        return record.text
+    # Only promote dynamic params that are non-empty ASCII strings and safely
+    # bounded in the rendered copy (never crashing on non-ASCII or brand-name orgs).
+    safe_param_names = [
+        name
+        for name in _GUARD_TECHNICAL_PARAMS
+        if name in message.params
+        and isinstance(message.params[name], str)
+        and message.params[name].strip()
+        and message.params[name] == message.params[name].strip()
+        and all(0x20 <= ord(ch) <= 0x7E for ch in message.params[name])
+        and message.params[name] in record.text
+    ]
+    candidates: list[TechnicalSpan] = []
+    if safe_param_names:
+        try:
+            candidates.extend(technical_parameter_spans(record, message.params, safe_param_names))
+        except ValueError:
+            pass
+    candidates.extend(technical_literal_spans(record, _GUARD_TECHNICAL_LITERALS))
+    valid = [span for span in candidates if _admissible_technical_span(record.text, span)]
+    # Keep longest non-overlapping span at each offset (e.g. "Radient Labs" over "Radient").
+    selected: list[TechnicalSpan] = []
+    for span in sorted(valid, key=lambda s: (s.start, -(s.end - s.start))):
+        if selected and span.start < selected[-1].end:
+            continue
+        selected.append(span)
+    try:
+        return isolated_status_text(record, tuple(selected))
+    except ValueError:
+        # Never crash GuardScreen.compose() on unexpected control characters in org/device names.
+        clean = strip_display_controls(record.text)
+        return "\n".join(f"\u2067{line}\u2069" for line in clean.split("\n"))
+
 
 #: §5.2.3: input within 500 ms of a card rendering is ignored.
 DEBOUNCE_S = 0.5
@@ -87,7 +186,6 @@ _CARD_WIDTH = 86
 _CARD_SHARE = 0.9
 _CARD_PAD_Y = 2
 _CARD_PAD_X = 4
-_FIXED_ROWS = 1 + 1 + 3
 
 _SCOPE_LINE = {
     "decisions": _keys.scope_decisions,
@@ -249,7 +347,13 @@ def prompt_lines(row: Any) -> tuple[str, list[str]]:
 class GuardScreen(ModalScreen[str]):
     """One Guard decision at a time; Esc = Decide later (never a decline)."""
 
-    BINDINGS = [Binding("escape", "later", "Decide later", show=False)]
+    BINDINGS = [
+        Binding("escape", "later", "Decide later", show=False),
+        Binding("up", "nav_prev", "Previous", show=False),
+        Binding("left", "nav_prev", "Previous", show=False),
+        Binding("down", "nav_next", "Next", show=False),
+        Binding("right", "nav_next", "Next", show=False),
+    ]
 
     def __init__(
         self,
@@ -270,6 +374,12 @@ class GuardScreen(ModalScreen[str]):
         self._row: Any = None
         self._draft: Any = None
         self._revoke: surface.OrgState | None = None
+        self._safety_offer_state: surface.OrgState | None = None
+        self._withdraw_safety: surface.OrgState | None = None
+        self._safety_details_open = False
+        self._safety_stop_open = False
+        self._restore_focus_id: str | None = None
+        self._scroll_to_id: str | None = None
         self._states: list[surface.OrgState] = []
         self._card: surface.NonTeamCard | None = None
         #: The non-Team card's eligibility read is still in flight (D4).
@@ -295,10 +405,26 @@ class GuardScreen(ModalScreen[str]):
         except (GuardConsentRefused, GuardReportRefused):
             # A damaged or newer-generation store (review R1-3): a card that says
             # so, never an exception that takes the TUI down.
-            self._states, self._row, self._draft = [], None, None
+            self._states, self._row, self._draft, self._safety_offer_state = [], None, None, None
             self._mode = "unavailable"
             return
         self._row = next((s.prompt for s in self._states if s.prompt is not None), None)
+        prev_safety_digest = (
+            getattr(self._safety_offer_state.safety_offer, "rendered_terms_digest", None)
+            if self._safety_offer_state is not None
+            else None
+        )
+        self._safety_offer_state = next(
+            (s for s in self._states if s.safety_offer is not None), None
+        )
+        new_safety_digest = (
+            getattr(self._safety_offer_state.safety_offer, "rendered_terms_digest", None)
+            if self._safety_offer_state is not None
+            else None
+        )
+        if new_safety_digest != prev_safety_digest:
+            self._safety_details_open = False
+            self._safety_stop_open = False
         known = {s.tenant for s in self._states}
         self._draft = next((d for d in drafts if d.tenant in known), None)
         self._optional = {}
@@ -323,8 +449,14 @@ class GuardScreen(ModalScreen[str]):
             self._mode = "revoke"
         elif self._disclosure:
             self._mode = "optional"
+        elif self._withdraw_safety is not None:
+            self._mode = "withdraw_safety"
         elif self._row is not None:
             self._mode = "prompt"
+        elif self._safety_offer_state is not None:
+            # Standalone sequential card (C4 RFC 433f0efb §9): shown ONLY after
+            # base consent is live and never bundled with any other scope card.
+            self._mode = "safety_offer"
         elif self._draft is not None:
             self._mode = "report"
         elif self._states:
@@ -351,32 +483,111 @@ class GuardScreen(ModalScreen[str]):
 
         return next((s for s in self._states if surface.is_stopped(s)), None)
 
+    def _safety_stoppable(self) -> surface.OrgState | None:
+        """The org "Stop sharing safety signals" acts on (remove-only, always safe)."""
+
+        return next(
+            (
+                s
+                for s in self._states
+                if not s.safety_withdraw_pending
+                and (s.safety_active or s.safety_withdrawal is not None)
+            ),
+            None,
+        )
+
     # -- compose -------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         with Container(classes="guard-card"):
             yield Static(self._title(), id="guard-title", markup=False)
             with VerticalScroll(id="guard-body", classes="gap-above"):
-                for line in self._body():
-                    # A bullet keeps its hanging indent when it wraps: the
-                    # indent is the widget's padding, the bullet its first cell
-                    # (the `/move --to` card's per-line padding, review D3).
-                    depth = len(line) - len(line.lstrip(" "))
-                    text = line.lstrip(" ")
-                    if text.startswith("• "):
-                        with Horizontal(classes="guard-bullet") as bullet:
-                            bullet.styles.padding = (0, 0, 0, depth)
-                            yield Static("•", classes="guard-bullet-mark", markup=False)
-                            yield Static(Content(text[2:]), classes="guard-line", markup=False)
-                        continue
-                    row = Static(Content(text), classes="guard-line", markup=False)
-                    row.styles.padding = (0, 0, 0, depth)
-                    yield row
+                if self._mode == "safety_offer" and self._safety_offer_state is not None:
+                    yield from self._compose_safety_offer_body(self._safety_offer_state)
+                else:
+                    for line in self._body():
+                        # A bullet keeps its hanging indent when it wraps: the
+                        # indent is the widget's padding, the bullet its first cell
+                        # (the `/move --to` card's per-line padding, review D3).
+                        depth = len(line) - len(line.lstrip(" "))
+                        text = line.lstrip(" ")
+                        if text.startswith("• "):
+                            with Horizontal(classes="guard-bullet") as bullet:
+                                bullet.styles.padding = (0, 0, 0, depth)
+                                yield Static("•", classes="guard-bullet-mark", markup=False)
+                                yield Static(Content(text[2:]), classes="guard-line", markup=False)
+                            continue
+                        row = Static(Content(text), classes="guard-line", markup=False)
+                        row.styles.padding = (0, 0, 0, depth)
+                        yield row
                 if self._mode == "overview" and self._capable:
                     yield from self._settings_actions()
             with Horizontal(id="guard-buttons", classes="gap-above") as footer:
                 footer.set_class(self._mode == "optional", "guard-buttons-narrow")
                 yield from self._buttons()
+            if not self._disclosure:
+                yield Static("Tab / Shift+Tab / ↑↓ / Enter / Esc", id="guard-hints", markup=False)
+
+    def _compose_safety_offer_body(self, state: surface.OrgState) -> ComposeResult:
+        """Compose the standalone sequential Safety Signals card body (C4 RFC §9)."""
+
+        busy = self._busy
+        if self._read_only():
+            yield Static(Content(_t(_keys.readonly_agent())), classes="guard-line", markup=False)
+            yield Static(Content(""), classes="guard-line", markup=False)
+        if self._message:
+            yield Static(Content(self._message), classes="guard-line", markup=False)
+            yield Static(Content(""), classes="guard-line", markup=False)
+        yield Static(
+            Content(_t(_keys.safety_offer_context(org=state.org, device=_device_name()))),
+            id="guard-safety-context",
+            classes="guard-line",
+            markup=False,
+        )
+        yield Static(Content(""), classes="guard-line", markup=False)
+        yield Static(
+            Content(_t(_keys.safety_offer_summary())),
+            id="guard-safety-summary",
+            classes="guard-line",
+            markup=False,
+        )
+        yield Static(Content(""), classes="guard-line", markup=False)
+        details_label = (
+            _t(_keys.safety_offer_details_expanded())
+            if self._safety_details_open
+            else _t(_keys.safety_offer_details_collapsed())
+        )
+        yield Button(
+            Content(details_label),
+            id="guard-safety-details-toggle",
+            classes="guard-safety-toggle",
+            disabled=busy,
+        )
+        if self._safety_details_open:
+            yield Static(
+                Content(_t(_keys.safety_offer_details_body())),
+                id="guard-safety-details-body",
+                classes="guard-line",
+                markup=False,
+            )
+        stop_label = (
+            _t(_keys.safety_offer_how_to_stop_expanded())
+            if self._safety_stop_open
+            else _t(_keys.safety_offer_how_to_stop_collapsed())
+        )
+        yield Button(
+            Content(stop_label),
+            id="guard-safety-stop-toggle",
+            classes="guard-safety-toggle gap-above",
+            disabled=busy,
+        )
+        if self._safety_stop_open:
+            yield Static(
+                Content(_t(_keys.optional_stop_help())),
+                id="guard-safety-stop-body",
+                classes="guard-line",
+                markup=False,
+            )
 
     def _settings_actions(self) -> ComposeResult:
         self._actions.clear()
@@ -403,6 +614,10 @@ class GuardScreen(ModalScreen[str]):
             return self._disclosure.title
         if self._mode == "prompt":
             return prompt_lines(self._row)[0]
+        if self._mode == "safety_offer":
+            return _t(_keys.safety_offer_title())
+        if self._mode == "withdraw_safety" and self._withdraw_safety is not None:
+            return _t(_keys.safety_withdraw_title(org=self._withdraw_safety.org))
         if self._mode == "report":
             return _t(_keys.report_title(org=self._org_name(self._draft.tenant)))
         if self._mode == "revoke" and self._revoke is not None:
@@ -414,7 +629,7 @@ class GuardScreen(ModalScreen[str]):
     def _read_only(self) -> bool:
         """A decision card this process may not answer upward (S-1)."""
 
-        return not self._capable and self._mode in ("prompt", "report", "optional")
+        return not self._capable and self._mode in ("prompt", "safety_offer", "optional", "report")
 
     def _body(self) -> list[str]:
         lines: list[str] = []
@@ -442,6 +657,12 @@ class GuardScreen(ModalScreen[str]):
                 f"  • {_report_kind(self._draft.kind)}",
                 "",
                 _t(_keys.report_body(org=org)),
+            ]
+        if self._mode == "withdraw_safety" and self._withdraw_safety is not None:
+            return lines + [
+                _t(_keys.safety_withdraw_body(device=_device_name())),
+                "",
+                _t(_keys.optional_stop_help()),
             ]
         if self._mode == "revoke" and self._revoke is not None:
             consent = _consent_scopes(self._config_dir, self._revoke.tenant)
@@ -471,6 +692,14 @@ class GuardScreen(ModalScreen[str]):
             lines.append(indicator_text(state))
             if state.answered_via and state.answered_via != "tui":
                 lines.append(f"  {_t(_keys.answered_on(surface=surface_name(state.answered_via)))}")
+            if state.safety_withdraw_pending:
+                lines.append(f"  {_t(_keys.safety_withdraw_pending(device=_device_name()))}")
+            elif state.safety_active:
+                lines.append(
+                    f"  {_t(_keys.safety_indicator_active(org=state.org, device=_device_name()))}"
+                )
+            elif state.safety_offer is not None:
+                lines.append(f"  {_t(_keys.safety_indicator_waiting(org=state.org))}")
         return lines
 
     def _buttons(self) -> ComposeResult:
@@ -503,6 +732,33 @@ class GuardScreen(ModalScreen[str]):
             yield Button(_t(_keys.button_decide_later()), id="guard-later", disabled=busy)
             if self._capable:
                 yield Button(_t(yes), id="guard-yes", disabled=busy)
+            return
+        if self._mode == "safety_offer":
+            yield Button(
+                _t(_keys.button_keep_current_settings()),
+                id="guard-no",
+                disabled=busy,
+            )
+            yield Button(_t(_keys.button_decide_later()), id="guard-later", disabled=busy)
+            if self._capable:
+                yield Button(
+                    _t(_keys.button_share_safety_signals()),
+                    id="guard-yes",
+                    disabled=busy,
+                )
+            return
+        if self._mode == "withdraw_safety":
+            yield Button(
+                _t(_keys.button_keep_current_settings()),
+                id="guard-no",
+                disabled=busy,
+            )
+            yield Button(
+                _t(_keys.button_stop_safety_signals()),
+                id="guard-yes",
+                classes="guard-danger",
+                disabled=busy,
+            )
             return
         if self._mode == "report":
             yield Button(_t(_keys.button_discard()), id="guard-no", disabled=busy)
@@ -539,6 +795,12 @@ class GuardScreen(ModalScreen[str]):
             yield Button(_t(_keys.button_stop_sharing()), id="guard-stop", classes="guard-danger")
         elif self._stopped() is not None and self._capable:
             yield Button(_t(_keys.button_share_again()), id="guard-again")
+        if self._safety_stoppable() is not None:
+            yield Button(
+                _t(_keys.button_stop_safety_signals()),
+                id="guard-stop-safety",
+                classes="guard-danger",
+            )
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -571,7 +833,21 @@ class GuardScreen(ModalScreen[str]):
         width = max(1, size.width - gutter.width)
         height = max(1, size.height - gutter.height)
         inner = max(10, min(_CARD_WIDTH, int(width * 0.95)) - _CARD_PAD_X)
-        rows = _CARD_PAD_Y + _FIXED_ROWS + len(Content(self._title()).wrap(inner))
+        # Stack full action buttons cleanly whenever their combined labels exceed
+        # the inner card width (critical at 80 columns and in verbose locales, RFC §9).
+        button_widgets = [w for w in self.query("#guard-buttons Button") if isinstance(w, Button)]
+        button_count = max(1, len(button_widgets))
+        est_row_width = sum(max(16, cell_len(str(btn.label)) + 4) for btn in button_widgets) + (
+            max(0, button_count - 1) * 2
+        )
+        narrow = self._disclosure is not None or button_count > 1 and est_row_width > inner
+        buttons_bar = self.query("#guard-buttons")
+        if buttons_bar:
+            buttons_bar.first().set_class(narrow, "guard-buttons-narrow")
+        btn_rows = button_count if narrow else 3
+        hint_rows = 2 if self.query("#guard-hints") else 0
+        rows = _CARD_PAD_Y + 2 + btn_rows + hint_rows + len(Content(self._title()).wrap(inner))
+        budget = max(1, int(height * _CARD_SHARE) - rows)
         if self._disclosure:
             # Three equally weighted, stacked actions at all widths. A clipped
             # affirmative label can never be the source of an increasing answer.
@@ -589,7 +865,6 @@ class GuardScreen(ModalScreen[str]):
                         for label in (self._disclosure.allow, self._disclosure.skip)
                     )
                 )
-        budget = max(3, int(height * _CARD_SHARE) - rows)
         found = self.query("#guard-body")
         if found:
             found.first().styles.max_height = budget
@@ -603,6 +878,13 @@ class GuardScreen(ModalScreen[str]):
         """
 
         self._armed_at = self._clock() + DEBOUNCE_S
+        if self._restore_focus_id is not None:
+            target = self._restore_focus_id
+            self._restore_focus_id = None
+            found = self.query(f"#{target}")
+            if found:
+                found.first(Button).focus()
+                return
         order = (
             ("#guard-later", "#guard-close")
             if self._mode == "report"
@@ -622,6 +904,15 @@ class GuardScreen(ModalScreen[str]):
         await self.recompose()
         self._fit(self.app.size)
         self._arm()
+        if self._scroll_to_id is not None:
+            target_id = self._scroll_to_id
+            self._scroll_to_id = None
+            self.call_after_refresh(self._scroll_widget_into_view, target_id)
+
+    def _scroll_widget_into_view(self, widget_id: str) -> None:
+        found = self.query(f"#{widget_id}")
+        if found:
+            found.first().scroll_visible(animate=False, top=True)
 
     async def _load_eligibility(self) -> None:
         loader = self._eligibility_loader
@@ -735,6 +1026,23 @@ class GuardScreen(ModalScreen[str]):
             self._message = ""
             await self._rerender()
             return
+        if button == "guard-stop-safety":
+            self._withdraw_safety = self._safety_stoppable()
+            self._message = ""
+            await self._rerender()
+            return
+        if button == "guard-safety-details-toggle" and self._mode == "safety_offer":
+            self._safety_details_open = not self._safety_details_open
+            self._restore_focus_id = "guard-safety-details-toggle"
+            self._scroll_to_id = "guard-safety-details-toggle"
+            await self._rerender()
+            return
+        if button == "guard-safety-stop-toggle" and self._mode == "safety_offer":
+            self._safety_stop_open = not self._safety_stop_open
+            self._restore_focus_id = "guard-safety-stop-toggle"
+            self._scroll_to_id = "guard-safety-stop-toggle"
+            await self._rerender()
+            return
         if button == "guard-again":
             stopped = self._stopped()
             if stopped is None or not self._capable:
@@ -802,6 +1110,14 @@ class GuardScreen(ModalScreen[str]):
                 self._message = ""
             await self._rerender()
 
+    def action_nav_prev(self) -> None:
+        if not self._busy:
+            self.focus_previous()
+
+    def action_nav_next(self) -> None:
+        if not self._busy:
+            self.focus_next()
+
     def action_later(self) -> None:
         # Esc and "Decide later" are one decision (§5.2.3), so they give the
         # same feedback (UX round 1, U4).
@@ -810,7 +1126,13 @@ class GuardScreen(ModalScreen[str]):
             # its outcome, and a share pressed in regret would still land.
             # "Working…" stays until the result shows.
             return
-        if self._mode in ("prompt", "report"):
+        if self._mode == "withdraw_safety":
+            # Step back cleanly to the /guard overview rather than dismissing the screen (T-6).
+            self._withdraw_safety = None
+            self._message = ""
+            self.run_worker(self._rerender(), exclusive=True, group="guard-rerender")
+            return
+        if self._mode in ("prompt", "safety_offer", "report"):
             self.app.notify(_t(_keys.screen_later()))
         if self._mode == "revoke":
             self._revoke = None
@@ -841,9 +1163,25 @@ class GuardScreen(ModalScreen[str]):
         self._busy = True
         self._show_working()
         revoke_tenant = ""
+        withdraw_safety_tenant = ""
+        safety_offer_tenant = ""
+        safety_offer_org = ""
         try:
             if self._mode == "prompt":
                 self._message = await self._answer_prompt(yes)
+            elif self._mode == "safety_offer":
+                if self._safety_offer_state is not None:
+                    safety_offer_tenant = self._safety_offer_state.tenant
+                    safety_offer_org = self._safety_offer_state.org
+                self._message = await self._answer_safety_offer(yes)
+            elif self._mode == "withdraw_safety" and self._withdraw_safety is not None:
+                state = self._withdraw_safety
+                self._withdraw_safety = None
+                if yes:
+                    withdraw_safety_tenant = state.tenant
+                    self._message = await self._answer_withdraw_safety(state)
+                else:
+                    self._message = ""
             elif self._mode == "report":
                 self._message = self._answer_report(yes)
             elif self._mode == "revoke" and self._revoke is not None:
@@ -869,8 +1207,21 @@ class GuardScreen(ModalScreen[str]):
             # so say why it swapped rather than "Try again".
             if revoke_tenant:
                 self._message = self._indicator_for(revoke_tenant)
-            elif exc.code == "guard_prompt_changed" and self._row is not None:
-                self._message = _t(_keys.screen_prompt_changed(org=self._row.org_display_name))
+            elif withdraw_safety_tenant and self._host().optional_withdraw_pending(
+                withdraw_safety_tenant
+            ):
+                self._message = _t(_keys.safety_withdraw_pending(device=_device_name()))
+            elif exc.code == "guard_prompt_changed":
+                if self._row is not None:
+                    self._message = _t(_keys.screen_prompt_changed(org=self._row.org_display_name))
+                elif safety_offer_org:
+                    if safety_offer_tenant:
+                        await asyncio.to_thread(
+                            self._host().refresh_optional_status, safety_offer_tenant
+                        )
+                    self._message = _t(_keys.screen_prompt_changed(org=safety_offer_org))
+                else:
+                    self._message = _t(_keys.screen_failed())
             else:
                 self._message = _t(_keys.screen_failed())
         except Exception:  # noqa: BLE001 - say so
@@ -878,6 +1229,10 @@ class GuardScreen(ModalScreen[str]):
                 # ``revoke`` commits the local stop BEFORE its request, so "nothing
                 # changed" can be false here (C5): show what is true now.
                 self._message = self._indicator_for(revoke_tenant)
+            elif withdraw_safety_tenant and self._host().optional_withdraw_pending(
+                withdraw_safety_tenant
+            ):
+                self._message = _t(_keys.safety_withdraw_pending(device=_device_name()))
             else:
                 self._message = _t(_keys.screen_failed())
         finally:
@@ -912,10 +1267,50 @@ class GuardScreen(ModalScreen[str]):
             expected_digest=row.digest,
         )
         if outcome.status == "granted":
+            # The base consent owner already refreshed typed choices. A second,
+            # safety-only read here could resurrect a superseded card.
             return _t(_keys.screen_shared(org=org))
         if outcome.status == "refused" and outcome.code == "guard_answer_not_admitted":
             return _t(_keys.readonly_agent())
         return _t(_keys.screen_failed())
+
+    async def _answer_safety_offer(self, yes: bool) -> str:
+        from local_operator.guard.consent import SCOPE_WORK_SAFETY
+
+        state = self._safety_offer_state
+        if state is None or state.safety_offer is None:
+            return _t(_keys.screen_failed())
+        host = self._host()
+        if not yes:
+            await asyncio.to_thread(host.decline_optional, state.tenant)
+            return _t(_keys.safety_declined(org=state.org))
+        outcome = await asyncio.to_thread(
+            host.accept_optional,
+            state.tenant,
+            SCOPE_WORK_SAFETY,
+            capability=self._capable,
+            signature=None,
+            source="tui",
+            expected_digest=state.safety_offer.rendered_terms_digest,
+        )
+        if outcome.status == "granted":
+            return (
+                f"{_t(_keys.safety_accepted(org=state.org, device=_device_name()))}\n"
+                f"{_t(_keys.optional_stop_help())}"
+            )
+        if outcome.status == "refused" and outcome.code == "guard_answer_not_admitted":
+            return _t(_keys.readonly_agent())
+        return _t(_keys.screen_failed())
+
+    async def _answer_withdraw_safety(self, state: surface.OrgState) -> str:
+        from local_operator.guard.consent import SCOPE_WORK_SAFETY
+
+        outcome = await asyncio.to_thread(
+            self._host().withdraw_optional, state.tenant, SCOPE_WORK_SAFETY
+        )
+        if outcome.status == "revoked":
+            return _t(_keys.safety_withdrawn(org=state.org, device=_device_name()))
+        return _t(_keys.safety_withdraw_pending(device=_device_name()))
 
     def _answer_report(self, yes: bool) -> str:
         from local_operator.guard.reports import GuardReportRefused, GuardReports

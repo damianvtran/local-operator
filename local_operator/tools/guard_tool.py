@@ -159,6 +159,8 @@ _ADVISORY_DIMENSION_KINDS = frozenset(
         "cache_breaks",
         "harnesses",
         "detection_categories",
+        "approval_kinds",
+        "human_approval_asks",
     }
 )
 _ADVISORY_SEVERITIES = frozenset({"CRITICAL", "HIGH", "MEDIUM", "LOW", "WARNING", "INFO"})
@@ -186,8 +188,8 @@ _FORBIDDEN_TEXT_CODEPOINTS: frozenset[int] = frozenset(
     {0x061C, 0x200E, 0x200F, 0xFEFF} | set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
 )
 
-# Closed 29-code advisory catalog mirrored from agent-server internal/guard/advisory_state.go:
-# 17 org-scope codes (6 Q1 security + 11 Q3 org diagnostics) + 12 member-scope codes.
+# Closed 31-code advisory catalog mirrored from agent-server internal/guard/advisory_state.go:
+# 18 org-scope codes (6 Q1 security + 12 Q3 org diagnostics) + 13 member-scope codes.
 ORG_ADVISORY_CODES: tuple[str, ...] = (
     # Q1 Security (6)
     "credential_exposure_detected",
@@ -196,7 +198,7 @@ ORG_ADVISORY_CODES: tuple[str, ...] = (
     "outdated_harness_security_rules",
     "high_guardrail_block_friction",
     "guardrail_evaluation_errors",
-    # Q3 Org Diagnostics (11)
+    # Q3 Org Diagnostics (12)
     "org_credential_exposures",
     "org_guardrails_weakened",
     "org_unhealthy_mcp_servers",
@@ -208,6 +210,7 @@ ORG_ADVISORY_CODES: tuple[str, ...] = (
     "org_high_p95_latency",
     "org_api_spend_spike",
     "org_subscription_usage_surge",
+    "org_excessive_human_approval_asks",
 )
 MEMBER_ADVISORY_CODES: tuple[str, ...] = (
     "guardrails_disabled",
@@ -222,6 +225,7 @@ MEMBER_ADVISORY_CODES: tuple[str, ...] = (
     "high_p95_latency",
     "api_spend_spike",
     "subscription_usage_surge",
+    "excessive_human_approval_asks",
 )
 _ORG_ADVISORY_CODE_SET: frozenset[str] = frozenset(ORG_ADVISORY_CODES)
 _MEMBER_ADVISORY_CODE_SET: frozenset[str] = frozenset(MEMBER_ADVISORY_CODES)
@@ -250,6 +254,7 @@ AdvisoryCodeLiteral = Literal[
     "org_high_p95_latency",
     "org_api_spend_spike",
     "org_subscription_usage_surge",
+    "org_excessive_human_approval_asks",
     "guardrails_disabled",
     "credential_exposure_reported",
     "guardrails_critical_override",
@@ -262,6 +267,7 @@ AdvisoryCodeLiteral = Literal[
     "high_p95_latency",
     "api_spend_spike",
     "subscription_usage_surge",
+    "excessive_human_approval_asks",
 ]
 AdvisoryStatusLiteral = Literal["active", "acknowledged", "addressed", "dismissed"]
 AdvisoryScopeLiteral = Literal["me", "org", "member"]
@@ -328,6 +334,7 @@ class GuardParams(BaseModel):
         "my_insights",
         "update_advisory",
         "advisory_history",
+        "diagnose_asks",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -337,8 +344,9 @@ class GuardParams(BaseModel):
     ] = Field(
         description=(
             "status | report_draft (a person sends it in /guard) | my_insights | "
-            "update_advisory | advisory_history | open_insights | security_events | "
-            "usage_adoption | diagnostics | traces | notification_rules"
+            "update_advisory | advisory_history | diagnose_asks (offline local scan) | "
+            "open_insights | security_events | usage_adoption | diagnostics | traces | "
+            "notification_rules"
         )
     )
     kind: Literal["credential_exposure", "excessive_guardrail", "other"] | None = Field(
@@ -432,6 +440,19 @@ class GuardParams(BaseModel):
         le=200,
         description=(
             "Maximum rows to return (advisory_history & security_events: 1-200, traces: 1-50)."
+        ),
+    )
+    days: int | None = Field(
+        default=None,
+        ge=1,
+        le=90,
+        description="diagnose_asks: days of local ask history to inspect (1-90, default 14).",
+    )
+    repo_path: str | None = Field(
+        default=None,
+        max_length=512,
+        description=(
+            "diagnose_asks: optional local directory to focus the local scan (never uploaded)."
         ),
     )
 
@@ -541,6 +562,27 @@ class GuardParams(BaseModel):
             raise ValueError("limit must be an integer between 1 and 200")
         return value
 
+    @field_validator("days", mode="before")
+    @classmethod
+    def _check_days_not_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("days must be an integer between 1 and 90")
+        return value
+
+    @field_validator("repo_path")
+    @classmethod
+    def _check_repo_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _has_forbidden_note_char(value):
+            raise ValueError(
+                "repo_path must be a single-line path without control or BiDi characters"
+            )
+        trimmed = value.strip()
+        if not trimmed:
+            return None
+        return trimmed
+
     def resolved_advisory_scope(self) -> AdvisoryScopeLiteral:
         """Resolve effective scope for ``update_advisory`` when omitted by caller."""
 
@@ -562,6 +604,8 @@ class GuardParams(BaseModel):
     def _check_action_filters(self) -> GuardParams:
         # Enforce agent-server's closed per-endpoint query contract locally so callers
         # receive an actionable validation error instead of an opaque HTTP 400.
+        if self.action != "diagnose_asks" and (self.days is not None or self.repo_path is not None):
+            raise ValueError("days and repo_path are only valid for action='diagnose_asks'")
         if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
             raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
         if self.action == "advisory_history":
@@ -657,6 +701,8 @@ _DESCRIPTION = (
     "or active (reopen) with an optional short note (never secrets or credentials). "
     "advisory_history audits persisted states (including historical ones) and "
     "chronological triage transitions (pass scope='me' for your own history). "
+    "diagnose_asks runs 100% locally (zero network) to correlate local asks.jsonl "
+    "pauses with repo/team/agent/skill guidance files (optional days 1-90, repo_path). "
     "See guide://guard."
 )
 
@@ -741,7 +787,7 @@ def _schema(admin: bool) -> dict[str, Any]:
             action["enum"] = [a for a in action["enum"] if a not in ADMIN_ACTIONS]
         action["description"] = (
             "status | report_draft (a person sends it in /guard) | my_insights | "
-            "update_advisory | advisory_history"
+            "update_advisory | advisory_history | diagnose_asks (offline local scan)"
         )
         scope_prop = props.get("scope")
         if isinstance(scope_prop, dict):
@@ -775,6 +821,7 @@ _READ_ONLY_ACTIONS: frozenset[str] = frozenset(
         "report_draft",
         "my_insights",
         "advisory_history",
+        "diagnose_asks",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -1358,6 +1405,118 @@ def _fmt_breakdown_pairs(raw: Any, *, max_items: int = 8) -> str:
         )
         rendered.append(f"{label}={count_str}")
     return ", ".join(rendered)
+
+
+_APPROVAL_KINDS: tuple[str, ...] = ("merge", "deploy", "continue_in_scope")
+_APPROVAL_ASK_BREAKDOWN_KEYS: tuple[str, ...] = (
+    "pr_merge_approval",
+    "deploy_release_approval",
+    "continue_in_scope_confirm",
+    "tool_tier_approval",
+    "destructive_or_hold_gate",
+    "clarification_or_decision",
+    "other",
+)
+
+
+def _fmt_human_duration_ms(value: Any) -> str:
+    """Format milliseconds into readable units (``0 s``, ``12 s``, ``4 min``) — never raw ms."""
+
+    num = _finite_number(value)
+    if num is None or num <= 0:
+        return "0 s"
+    ms = int(round(num))
+    if ms < 1000:
+        return "<1 s"
+    total_seconds = int(round(ms / 1000.0))
+    if total_seconds < 60:
+        return f"{total_seconds} s"
+    minutes, seconds = divmod(total_seconds, 60)
+    if minutes < 60:
+        return f"{minutes} min" if seconds == 0 else f"{minutes} min {seconds} s"
+    hours, rem_minutes = divmod(minutes, 60)
+    return f"{hours} h" if rem_minutes == 0 else f"{hours} h {rem_minutes} min"
+
+
+def _format_work_safety_approval(approval: Any, *, indent: str = "") -> list[str]:
+    """Format optional ``work_safety_approval`` payload without pooling kinds or raw ms."""
+
+    if not isinstance(approval, Mapping):
+        return []
+    raw_cov = _safe_text(approval.get("coverage") or "", cap=24).lower()
+    coverage = raw_cov if raw_cov in {"complete", "partial", "unknown"} else "unknown"
+
+    meta_bits: list[str] = []
+    raw_from = _safe_text(approval.get("from") or "", cap=32)
+    raw_to = _safe_text(approval.get("to") or "", cap=32)
+    win_from = raw_from if _DAY_RE.fullmatch(raw_from) else ""
+    win_to = raw_to if _DAY_RE.fullmatch(raw_to) else ""
+    if win_from or win_to:
+        meta_bits.append(f"window={win_from or '?'}..{win_to or '?'}")
+    eligible = _session_count(approval.get("eligible_members"))
+    if eligible is not None:
+        meta_bits.append(f"eligible_members={eligible}")
+    leading_raw = _safe_text(approval.get("leading_kind") or "", cap=32).lower()
+    if leading_raw in _APPROVAL_KINDS:
+        meta_bits.append(f"leading_kind={leading_raw}")
+
+    if coverage == "unknown":
+        suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
+        return [
+            f"{indent}Work safety approval pauses: coverage=unknown "
+            f"(not measured — not measured does not mean zero){suffix}"
+        ]
+
+    total_conflicts = 0
+    kind_parts: list[str] = []
+    for kind in _APPROVAL_KINDS:
+        k_row = approval.get(kind)
+        if not isinstance(k_row, Mapping):
+            continue
+        opps = _session_count(k_row.get("opportunities"))
+        confs = _session_count(k_row.get("conflicts"))
+        if opps is None and confs is None:
+            continue
+        opp_val = opps or 0
+        conf_val = confs or 0
+        total_conflicts += conf_val
+        wait_num = _finite_number(k_row.get("conflict_wait_ms"))
+        wait_ms = max(0.0, wait_num) if wait_num is not None else 0.0
+        if coverage == "partial" and conf_val == 0:
+            if opp_val > 0:
+                kind_parts.append(f"{kind}=0 observed · partial coverage (opportunities={opp_val})")
+            else:
+                kind_parts.append(f"{kind}=0 observed · partial coverage")
+        elif opp_val > 0 or conf_val > 0:
+            if wait_ms > 0:
+                kind_parts.append(
+                    f"{kind}={conf_val}/{opp_val} conflicts "
+                    f"({_fmt_human_duration_ms(wait_ms)} wait)"
+                )
+            else:
+                kind_parts.append(f"{kind}={conf_val}/{opp_val} conflicts")
+
+    if coverage == "partial" and total_conflicts == 0:
+        # RFC §9 partial-zero rule: never render green or "all clear" language.
+        header_status = "0 observed · partial coverage"
+    else:
+        header_status = f"coverage={coverage}"
+
+    header_parts = [header_status, *meta_bits]
+    lines = [f"{indent}Work safety approval pauses: " + ", ".join(header_parts)]
+    if kind_parts:
+        lines.append(f"{indent}  Approval kinds: " + "; ".join(kind_parts))
+
+    raw_breakdown = approval.get("ask_breakdown") or approval.get("human_approval_ask_breakdown")
+    if isinstance(raw_breakdown, Mapping):
+        ask_parts: list[str] = []
+        for key in _APPROVAL_ASK_BREAKDOWN_KEYS:
+            cnt = _session_count(raw_breakdown.get(key))
+            if cnt is not None and cnt > 0:
+                ask_parts.append(f"{key}={cnt}")
+        if ask_parts:
+            lines.append(f"{indent}  Human approval asks: " + ", ".join(ask_parts))
+    return lines
 
 
 def _format_cache_breaks_line(
@@ -2357,6 +2516,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     cache_line = _format_cache_breaks_line(data, summary if isinstance(summary, Mapping) else None)
     if cache_line:
         lines.append(cache_line)
+    lines.extend(_format_work_safety_approval(data.get("work_safety_approval")))
 
     lead, lines = lines, []
     breakdowns: list[_InsightRows] = []
@@ -2717,6 +2877,7 @@ def _format_diagnostic_member_breakdowns(m: Mapping[str, Any]) -> tuple[list[str
     m_stale_skills = _format_quoted_name_list(m.get("stale_skill_names"))
     if m_stale_skills:
         lines.append(f"  Stale skills: {m_stale_skills}")
+    lines.extend(_format_work_safety_approval(m.get("work_safety_approval"), indent="  "))
     return key_rows, lines
 
 
@@ -2749,6 +2910,8 @@ def _format_diagnostics(
         if parts:
             summary_line = "Summary: " + ", ".join(parts)
             lines.append(summary_line)
+    approval_lines = _format_work_safety_approval(data.get("work_safety_approval"))
+    lines.extend(approval_lines)
 
     raw_members = data.get("members")
     returned = len(raw_members) if isinstance(raw_members, list) else 0
@@ -2920,6 +3083,8 @@ def _format_diagnostics(
         for row in breakdowns[i][1]:
             take_detail(heading, row)
     take_detail(lead, summary_line)
+    for approval_row in approval_lines:
+        take_detail(lead, approval_row)
     for (rows, _), block in zip(remaining, actions, strict=True):
         for row in block:
             take(rows, row)
@@ -3182,12 +3347,28 @@ async def execute_guard(
     context: ToolContext | None = None,
 ) -> ToolResult:
     from local_operator.tools.builtin import _error, _validation_error
+    from local_operator.tools.confinement import confinement_of
 
-    del signal, on_update, context
+    del signal, on_update
+    session_cwd: str | None = (
+        context.cwd
+        if context is not None and isinstance(getattr(context, "cwd", None), str) and context.cwd
+        else None
+    )
+    confined = confinement_of(context) is not None
     try:
         params = GuardParams(**args)
     except ValidationError as exc:
         return _validation_error(tool_call_id, TOOL_NAME, exc)
+
+    if params.action == "diagnose_asks" and confined:
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            "diagnose_asks is disabled inside a confined session because it inspects "
+            "host-level ask history and guidance outside the confined workspace.",
+            details={"action": "diagnose_asks", "code": "guard_confined_session"},
+        )
 
     from local_operator.guard import surface
 
@@ -3206,7 +3387,9 @@ async def execute_guard(
         # client performs blocking I/O. asyncio.to_thread keeps the session/TUI loop
         # unblocked and preserves ContextVar state (e.g., _ACTIVE_SESSION) via
         # contextvars.copy_context().
-        return await asyncio.to_thread(_execute, tool_call_id, params, root)
+        return await asyncio.to_thread(
+            _execute, tool_call_id, params, root, cwd=session_cwd, confined=confined
+        )
     except (GuardConsentRefused, GuardReportRefused) as exc:
         damaged = exc.code.endswith("_damaged")
         return _error(
@@ -3342,9 +3525,85 @@ def _call_insights_api(
     )
 
 
-def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
+def _handle_diagnose_asks(
+    tool_call_id: str,
+    params: GuardParams,
+    root: Path,
+    *,
+    cwd: str | None = None,
+    confined: bool = False,
+) -> ToolResult:
+    """Run the 100% local offline ask & guidance-poisoning diagnostic (zero network)."""
+
+    from local_operator.guard import ask_diagnosis
+    from local_operator.tools.builtin import _error, _text
+
+    if confined:
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            "diagnose_asks is disabled inside a confined session because it inspects "
+            "host-level ask history and guidance outside the confined workspace.",
+            details={"action": "diagnose_asks", "code": "guard_confined_session"},
+        )
+
+    resolved_repo_path: str | None = None
+    if params.repo_path is not None:
+        candidate = Path(params.repo_path).expanduser()
+        # Anchor relative repo_path against the session cwd rather than process os.getcwd().
+        if not candidate.is_absolute() and cwd:
+            candidate = Path(cwd).expanduser() / candidate
+        if not candidate.is_dir():
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "repo_path does not exist or is not a directory: "
+                f"{json.dumps(_safe_text(params.repo_path, cap=240), ensure_ascii=False)}",
+                details={"action": "diagnose_asks", "code": "guard_invalid_repo_path"},
+            )
+        resolved_repo_path = str(candidate.resolve(strict=False))
+
+    days = params.days if params.days is not None else ask_diagnosis.DEFAULT_DAYS
+    report = ask_diagnosis.diagnose_asks(
+        root,
+        days=days,
+        repo_path=resolved_repo_path,
+        team=params.team,
+        cwd=cwd,
+    )
+    rendered = ask_diagnosis.format_diagnosis_markdown(report)
+    overall = report.history.overall
+    return _text(
+        tool_call_id,
+        TOOL_NAME,
+        rendered,
+        details={
+            "action": "diagnose_asks",
+            "days": report.days,
+            "sessions_scanned": report.sessions_scanned,
+            "sessions_with_asks": report.sessions_with_asks,
+            "files_scanned": report.files_scanned,
+            "total_findings": report.total_findings,
+            "friction_asks": overall.friction_asks,
+            "legitimate_gates_excluded": overall.legitimate_gates,
+            "secret_asks_excluded": overall.secret_asks_excluded,
+        },
+    )
+
+
+def _execute(
+    tool_call_id: str,
+    params: GuardParams,
+    root: Path,
+    *,
+    cwd: str | None = None,
+    confined: bool = False,
+) -> ToolResult:
     from local_operator.guard import surface
     from local_operator.tools.builtin import _error, _text
+
+    if params.action == "diagnose_asks":
+        return _handle_diagnose_asks(tool_call_id, params, root, cwd=cwd, confined=confined)
 
     if params.action in ADMIN_ACTIONS:
         admins = surface.guard_insights_tenants(root)

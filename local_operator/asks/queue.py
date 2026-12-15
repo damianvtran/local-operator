@@ -53,6 +53,7 @@ import inspect
 import logging
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -288,6 +289,8 @@ class AskQueue:
         self._fold_cache: (
             tuple[tuple[int, int, int, int], frozenset[str], int, int, list[dict[str, Any]]] | None
         ) = None
+        #: Monotonic enqueue timestamps (RAM only) for settled-pause wait measurement.
+        self._enqueue_mono_ns: dict[str, int] = {}
 
     # -- paths -------------------------------------------------------------
 
@@ -669,6 +672,7 @@ class AskQueue:
         # by whoever started this runtime may vouch for it; an ask inherited
         # from an earlier runtime is never added here (``asks/surfaces``).
         note_minted(self._session_id, ask_id)
+        self._enqueue_mono_ns[ask_id] = time.monotonic_ns()
         if consent is not None and consent.get("local_hub") is True:
             self._hub_questions[ask_id] = copy.deepcopy((record["consent"], shapes))
         self._arm_deadline_wake(record)
@@ -1321,6 +1325,7 @@ class AskQueue:
             return failure
         if self.owns_hub_consent_ask(record) and by in HUB_CONSENT_SURFACES and not mesh_origin:
             self._hub_answers[ask_id] = (copy.deepcopy(cleaned), str(by), now, 0)
+        self._notify_guard_settled_ask(ask_id, record, outcome="answered")
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1811,6 +1816,7 @@ class AskQueue:
         outcome = store.append_event_outcome(self.session_dir, payload)
         if outcome != store.APPEND_OK:
             return _append_failure(outcome, "the decline could not be recorded.", "decline")
+        self._notify_guard_settled_ask(ask_id, record, outcome="declined")
         self._settled(ask_id)
         return {"ok": True}
 
@@ -1865,6 +1871,7 @@ class AskQueue:
         outcome = store.append_event_outcome(self.session_dir, payload)
         if outcome != store.APPEND_OK:
             return _append_failure(outcome, "the dismissal could not be recorded.", "dismissal")
+        self._notify_guard_settled_ask(ask_id, record, outcome="dismissed")
         self._settled(ask_id)
         return {"ok": True}
 
@@ -2094,6 +2101,28 @@ class AskQueue:
         self._refresh()
         return still_open
 
+    def _notify_guard_settled_ask(
+        self, ask_id: str, record: Mapping[str, Any] | None, *, outcome: str
+    ) -> None:
+        """Lazily notify ``guard.work_runtime`` when a queued ask settles (no top-level import)."""
+
+        start_ns = self._enqueue_mono_ns.pop(str(ask_id), None)
+        if record is None or "local_operator.guard.work_runtime" not in sys.modules:
+            return
+        guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+        if guard_rt is not None:
+            active_team = getattr(self._session, "active_team", None)
+            team_id = str(getattr(active_team, "id", "") or "").strip() or None
+            guard_rt.observe_settled_queued_ask(
+                self._config_dir,
+                self._session_id,
+                record=record,
+                outcome=outcome,
+                start_ns=start_ns,
+                end_ns=time.monotonic_ns(),
+                team_id=team_id,
+            )
+
     def _settled(self, ask_id: str) -> None:
         """Post-write bookkeeping common to every terminal transition.
 
@@ -2104,6 +2133,7 @@ class AskQueue:
         is scheduled rather than awaited.
         """
         self.retire_deadline_wake(ask_id)
+        self._enqueue_mono_ns.pop(str(ask_id), None)
         # A settled ask has no partial left to remember: the draft either just
         # became the log's answers or the ask was declined/dismissed out from
         # under it, and keeping it would advance a card for a closed ask.

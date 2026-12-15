@@ -179,7 +179,7 @@ def _guard_check_point(config_dir: Path, boundary: str) -> None:
     try:
         from local_operator.guard import consent as guard_consent
 
-        guard_consent.check_point(config_dir, boundary=boundary)
+        guard_consent.check_point(config_dir, boundary=boundary, typed_choices=True)
     except Exception:  # noqa: BLE001 - a Guard read never fails a boundary
         logger.debug("guard consent check point failed (%s)", boundary, exc_info=True)
 

@@ -65,6 +65,7 @@ from typing import Any, Final, Protocol
 from . import activity as _act
 from . import decisions as _dec
 from . import posture as _pst
+from . import work_safety_approval as _wsa
 from .consent import canonical_json
 
 #: C4 work-only wire contract (frozen with agent-server).
@@ -931,6 +932,11 @@ def _valid_trace_optional_field(key: str, value: Any) -> bool:
         return type(value) is int and 0 <= value <= _TRACE_MAX_SMALL_COUNT
     if key in _TRACE_BOOL_FIELDS:
         return type(value) is bool
+    if key == "work_safety_v1":
+        return (
+            _wsa.validate_work_safety_v1(value)
+            and len(canonical_json(dict(value))) <= _TRACE_MAX_BYTES
+        )
     return False
 
 
@@ -1100,6 +1106,7 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if type(value) is bool:
                 clean[key] = value
             continue
+
     # Check the same raw-zero and microdollar rules as Go *before* rounding
     # erases evidence of a positive split. Never invent a smaller charge to fit.
     if not _valid_cost_split(clean):
@@ -1189,7 +1196,9 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
     if "work_safety_v1" in record:
         from .work_safety import validated
 
-        if validated(record["work_safety_v1"]) is None:
+        if validated(record["work_safety_v1"]) is None or not _valid_trace_optional_field(
+            "work_safety_v1", record["work_safety_v1"]
+        ):
             return False
     for opt_key in keys & _TRACE_RECORD_OPTIONAL_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
@@ -1400,7 +1409,9 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
 def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Repair newly invalid optional fields from old queued rows, without changing IDs."""
     entry = dict(trace)
-    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & entry.keys():
+    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & (
+        entry.keys()
+    ):
         if not _valid_trace_optional_field(key, entry[key]):
             del entry[key]
     if all(
@@ -1410,6 +1421,12 @@ def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
         for key in ("billed_usd_cost", "subscription_usd_cost", "billing_mode"):
             entry.pop(key, None)
     return entry
+
+
+def strip_work_safety(trace: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``trace`` with ``work_safety_v1`` removed."""
+
+    return {k: v for k, v in trace.items() if k != "work_safety_v1"}
 
 
 def legacy_trace(trace: Mapping[str, Any]) -> dict[str, Any]:
@@ -1456,6 +1473,9 @@ def build_trace_payload(
         if observability_enrichment is True:
             trace = _enriched_trace(trace)
             projected_differently |= trace != legacy
+        # Distinct batch_id whenever work_safety_v1 is carried so a retry after
+        # stripping stale/withdrawn work_safety_v1 never collides with 409 guard_replay.
+        projected_differently |= "work_safety_v1" in trace
         entry: dict[str, Any] = {
             "trace_id": trace["trace_id"],
             "day": trace["day"],
@@ -1468,7 +1488,7 @@ def build_trace_payload(
 
             evidence = validated(trace["work_safety_v1"])
             if evidence is None or namespace_epoch is None:
-                raise ValueError("signed work safety requires valid evidence and namespace epoch")
+                raise ValueError("signed work safety requires valid evidence and namespace_epoch")
             # Fresh containers: nested counters cannot mutate between validation
             # and signing via the queue row or a producer's mutable dictionary.
             entry["work_safety_v1"] = evidence.wire()
@@ -1483,9 +1503,13 @@ def build_trace_payload(
                     entry[opt_key] = [dict(item) for item in val]
                 elif opt_key in ("stale_team_names", "stale_skill_names"):
                     entry[opt_key] = list(val)
+
                 else:
                     entry[opt_key] = val
         clean.append(entry)
+    epoch = _validate_epoch(namespace_epoch)
+    if epoch is None and any("work_safety_v1" in item for item in clean):
+        raise ValueError("work_safety_v1 requires a signed namespace_epoch")
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,
         "tenant": tenant,
@@ -1497,7 +1521,6 @@ def build_trace_payload(
         "ts": int(ts),
         "traces": clean,
     }
-    epoch = _validate_epoch(namespace_epoch)
     if epoch is not None:
         payload["namespace_epoch"] = epoch
     if projected_differently:

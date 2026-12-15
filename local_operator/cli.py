@@ -1353,6 +1353,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_vault_parser(subparsers, parent_parser=parent_parser, help_locale=help_locale)
 
+    # Local offline Radient Guard diagnostics (`lop guard diagnose-asks`).
+    # Strictly stdlib + i18n-keys registration so CLI startup stays light.
+    from local_operator.guard.cli_diagnose import add_parser as add_guard_parser
+
+    add_guard_parser(subparsers, parent_parser=parent_parser, help_locale=help_locale)
+
     # Mesh networks (design: docs/design/mesh-network.md). Same stdlib-only
     # registration rule as tunnels/secrets: the peer listener, the crypto and the
     # config store are imported by the verb that needs them, so `lop --version` and
@@ -19738,6 +19744,53 @@ def _has_explicit_tui_target(args: argparse.Namespace) -> bool:
     )
 
 
+def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
+    """Dispatch standalone lazy-imported CLI subcommand groups outside ``main()``.
+
+    Extracted to keep ``main()`` under Pyright's branch-complexity ceiling while
+    preserving 100% static lazy imports (no dynamic ``importlib.import_module``).
+    """
+
+    sub = getattr(args, "subcommand", None)
+    if sub == "secret":
+        from local_operator.secrets.cli import main as secret_main
+
+        return secret_main(args)
+    if sub == "vault":
+        from local_operator.vault_agent.cli import main as vault_main
+
+        return vault_main(args)
+    if sub == "guard":
+        from local_operator.guard.cli_diagnose import main as guard_main
+
+        return guard_main(args)
+    if sub == "network":
+        from local_operator.network.cli import main as network_main
+
+        return network_main(args)
+    if sub == "operator":
+        from local_operator.operator.cli import main as operator_main
+
+        return operator_main(args)
+    if sub == "pair":
+        from local_operator.operator.pair import main as pair_main
+
+        return pair_main(args)
+    if sub == "permissions":
+        from local_operator import permissions_cli
+
+        return permissions_cli.permissions_command(args)
+    if sub == "disk":
+        from local_operator.disk_cli import main as disk_main
+
+        return disk_main(args)
+    if sub == "sound":
+        from local_operator.sound_cli import main as sound_main
+
+        return sound_main(args)
+    return None
+
+
 def main() -> int:
     # Name this process in the OS process listing. On Linux this is a
     # ~microsecond `prctl` on the current process and nothing else happens; the
@@ -20329,46 +20382,27 @@ def main() -> int:
             )
 
             return team_bridge_main(args)
-        elif args.subcommand == "secret":
-            from local_operator.secrets.cli import main as secret_main
-
-            return secret_main(args)
-        elif args.subcommand == "vault":
-            from local_operator.vault_agent.cli import main as vault_main
-
-            return vault_main(args)
-        elif args.subcommand == "network":
-            from local_operator.network.cli import main as network_main
-
-            return network_main(args)
-        elif args.subcommand == "operator":
-            from local_operator.operator.cli import main as operator_main
-
-            return operator_main(args)
-        elif args.subcommand == "pair":
-            from local_operator.operator.pair import main as pair_main
-
-            return pair_main(args)
+        elif args.subcommand in (
+            "secret",
+            "vault",
+            "guard",
+            "network",
+            "operator",
+            "pair",
+            "permissions",
+            "disk",
+            "sound",
+        ):
+            lazy_rc = _dispatch_lazy_cli_subcommand(args)
+            return lazy_rc if lazy_rc is not None else 1
         elif args.subcommand == "qwencloud-ticket":
             return qwencloud_ticket_command(args)
-        elif args.subcommand == "permissions":
-            from local_operator import permissions_cli
-
-            return permissions_cli.permissions_command(args)
         elif args.subcommand == "browser":
             return browser_command(args)
         elif args.subcommand == "send":
             return send_command(args)
         elif args.subcommand == "model":
             return model_command(args)
-        elif args.subcommand == "disk":
-            from local_operator.disk_cli import main as disk_main
-
-            return disk_main(args)
-        elif args.subcommand == "sound":
-            from local_operator.sound_cli import main as sound_main
-
-            return sound_main(args)
         elif args.subcommand == "sessions":
             return sessions_command(args)
         elif args.subcommand == "stop":

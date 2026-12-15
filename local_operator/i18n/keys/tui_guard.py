@@ -45,6 +45,10 @@ def button_keep_current() -> Msg:
     return Msg("tui.guard.button_keep_current", {})
 
 
+def button_keep_current_settings() -> Msg:
+    return Msg("tui.guard.button_keep_current_settings", {})
+
+
 def button_keep_sharing() -> Msg:
     return Msg("tui.guard.button_keep_sharing", {})
 
@@ -63,6 +67,14 @@ def button_share_again() -> Msg:
 
 def button_share_new() -> Msg:
     return Msg("tui.guard.button_share_new", {})
+
+
+def button_share_safety_signals() -> Msg:
+    return Msg("tui.guard.button_share_safety_signals", {})
+
+
+def button_stop_safety_signals() -> Msg:
+    return Msg("tui.guard.button_stop_safety_signals", {})
 
 
 def button_stop_sharing() -> Msg:
@@ -351,6 +363,74 @@ def revoke_title(*, org: str) -> Msg:
 
 def revoke_totals() -> Msg:
     return Msg("tui.guard.revoke_totals", {})
+
+
+def safety_accepted(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_accepted", {"org": org, "device": device})
+
+
+def safety_declined(*, org: str) -> Msg:
+    return Msg("tui.guard.safety_declined", {"org": org})
+
+
+def safety_indicator_active(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_indicator_active", {"org": org, "device": device})
+
+
+def safety_indicator_waiting(*, org: str) -> Msg:
+    return Msg("tui.guard.safety_indicator_waiting", {"org": org})
+
+
+def safety_offer_context(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_offer_context", {"org": org, "device": device})
+
+
+def safety_offer_details_body() -> Msg:
+    return Msg("tui.guard.safety_offer_details_body", {})
+
+
+def safety_offer_details_collapsed() -> Msg:
+    return Msg("tui.guard.safety_offer_details_collapsed", {})
+
+
+def safety_offer_details_expanded() -> Msg:
+    return Msg("tui.guard.safety_offer_details_expanded", {})
+
+
+def safety_offer_how_to_stop_body() -> Msg:
+    return Msg("tui.guard.safety_offer_how_to_stop_body", {})
+
+
+def safety_offer_how_to_stop_collapsed() -> Msg:
+    return Msg("tui.guard.safety_offer_how_to_stop_collapsed", {})
+
+
+def safety_offer_how_to_stop_expanded() -> Msg:
+    return Msg("tui.guard.safety_offer_how_to_stop_expanded", {})
+
+
+def safety_offer_summary() -> Msg:
+    return Msg("tui.guard.safety_offer_summary", {})
+
+
+def safety_offer_title() -> Msg:
+    return Msg("tui.guard.safety_offer_title", {})
+
+
+def safety_withdraw_body(*, device: str) -> Msg:
+    return Msg("tui.guard.safety_withdraw_body", {"device": device})
+
+
+def safety_withdraw_pending(*, device: str) -> Msg:
+    return Msg("tui.guard.safety_withdraw_pending", {"device": device})
+
+
+def safety_withdraw_title(*, org: str) -> Msg:
+    return Msg("tui.guard.safety_withdraw_title", {"org": org})
+
+
+def safety_withdrawn(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_withdrawn", {"org": org, "device": device})
 
 
 def scope_admin_share(*, org: str) -> Msg:

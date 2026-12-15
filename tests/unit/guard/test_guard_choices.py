@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -91,10 +91,11 @@ class Server:
         self.traces.append(envelope["payload"])
         return {"batch_id": envelope["payload"]["batch_id"]}
 
-    def guard_status(self, tenant_id: str, *, install_id: str | None = None) -> dict[str, Any]:
+    def guard_status(self, tenant_id: str, *, install_id: str | None = None,
+                     offers: Sequence[str] | None = None) -> dict[str, Any]:
         assert tenant_id == TENANT and install_id == self.install
         self.fx.status = self.status_override if self.status_override is not None else self.status()
-        return self.client.guard_status(tenant_id, install_id=install_id)
+        return self.client.guard_status(tenant_id, install_id=install_id, offers=offers)
 
     def guard_grant(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
         p = envelope["payload"]

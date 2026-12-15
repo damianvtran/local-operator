@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.guard",
-  "history_sha256": "16352dabc7d2646840a3cbaceb91b9b072553954bd457244f4c30ea958b8d0f7",
+  "history_sha256": "3a6891e05982e7a0721ce7a074bfc2e71440d9e632f0cd520aad3352dc6d8991",
   "entries": [
     {
       "locale": "vi",
@@ -434,6 +434,31 @@
       "rendered_evidence_executed": true,
       "note": "Fresh semantic reading of 8/94 keys at 026e1520bdf. Checked who sees what, report sender vs contents, event timestamps, thresholds and retention against English; 86 untouched keys byte-identical to origin/main. Independent clocked GuardScreen top/end captures (width,height,scroll,button overrun): [(80, 24, 32, 0), (60, 20, 49, 0)]; all buttons fit vertically. 166 named tests passed; catalogue check 0 problems. Not native-speaker or live terminal shaping certification.",
       "second_independent_audit_completed": true
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "source_sha256": "746321313a040002656f415af8ecc7d8d92b1a058c03d289043f0ec728b84203",
+      "translator": {
+        "agent": "i18n-translator (session d167a5ec-850e-45a8-b301-fbf84519cd8a)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-15 (git: 6ccb71586d)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 767adda6-c97b-4856-9728-62aeb200fcde)",
+        "session": "767adda6-c97b-4856-9728-62aeb200fcde",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-15",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of 20 new safety-signals keys + byte-identity check of 94 pre-existing keys vs 6a35abaf1b passed: natural bạn copy, NFC + first-vowel tone (xóa), phê duyệt/thông tin xác thực/phiên/bản ghi compliant, accurate safety disclosures, check.py clean. Target vi/tui.guard.json sha256 06da5cbac01cf81b11e01b91170a15d7094ac8b76f5db926df749735d2a60dae."
     },
     {
       "locale": "vi",
@@ -929,6 +954,338 @@
         "native_frame_sha256": "7a6b4350e6a1dc0ec2fc3050f1f1188c62e065a6c914574fc875605d9903eba3",
         "summary_only_delta": "Replacing only the current summary with its R1 bytes reproduces the R1 target SHA-256.",
         "audit_checks": "Scoped Core validator, source-aware ICU render, _paint, Content.wrap(69), full summary and actions in supplied frame, terminology, privacy scope, retention and exclusions reviewed against unchanged source/context."
+      }
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "status": "passed",
+      "reviewed_head": "2171e85cef50f43f45b59c9902b73ea4b1c9ffee",
+      "merged_base": "6efc2cefce11399241da3d1b32166deb8af212f7",
+      "round": 1,
+      "scope": "Core tui.guard frozen merged working files, all 136 entries: 94 inherited + 20 #5303 safety controls + 22 #5306 optional choices. Independent primary audit; no source or target edits.",
+      "date": "2026-12-15",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "b392c1d312d11e23b0a60b208212aae16db7a40f61b8cd74227266e3945534d9",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "3626e3a7c4c9392942d20a1c46c213c3f6e096bd9dd774cabef13ad9c4b14533",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "target_sha256": "05630db6007c78eb41a433a8ef4c5f2ea0fd32724de9fb6ccc42ebe5279bfe6e",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "freeze_sha256": "a44a3b964701cd0c6b30d5592812d3aa67039d5af0f8f3ed1f78097f393bacc0",
+      "translator": {
+        "agent": "Existing contributors only, as recorded: prior94: radientdev coder 5bd246fcf195, i18n-translator 4abd2dfa-4983-4d10-b36d-0d027800e420, coder acting as translator 9c327c8b08e9; safety20: i18n-translator d167a5ec-850e-45a8-b301-fbf84519cd8a; optional22: i18n-translator 0f861a9fc876 and cabc0663729e.",
+        "model": "prior94: anthropic/claude-opus-5-5, gemini-4-neon-xhigh, anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed); safety20: gemini-4-neon-xhigh; optional22: openai/gpt-6.3-astra",
+        "date": "prior94: 2026-11-27, 2026-12-01, 2026-12-06; safety20: 2026-12-15 (git: 6ccb71586d); optional22: 2026-12-15",
+        "provenance": "No translation performed for this union. Distinct translator objects in recorded order from i18n/audit-history/vi/tui.guard.json at freeze, grouped before, at and after source 74632131. Historical model qualifications and fallback fields retained as recorded.",
+        "original_translators": {
+          "prior94": [
+            {
+              "agent": "radientdev coder (i18n translator-only brief for PR #4650 Guard L2b), session 5bd246fcf195; independent of the English author",
+              "session": "5bd246fcf195",
+              "model": "anthropic/claude-opus-5-5",
+              "fallback": "none observed",
+              "date": "2026-11-27"
+            },
+            {
+              "agent": "i18n-translator (session 4abd2dfa-4983-4d10-b36d-0d027800e420)",
+              "session": "4abd2dfa-4983-4d10-b36d-0d027800e420",
+              "model": "gemini-4-neon-xhigh",
+              "date": "2026-12-01"
+            },
+            {
+              "agent": "coder role acting as i18n translator (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+              "session": "9c327c8b08e9",
+              "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+              "fallback": "none observed",
+              "date": "2026-12-06"
+            },
+            {
+              "agent": "coder role acting as i18n translator, round 2 (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+              "session": "9c327c8b08e9",
+              "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+              "fallback": "none observed",
+              "date": "2026-12-06"
+            },
+            {
+              "agent": "coder role acting as i18n translator, round 2b (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+              "session": "9c327c8b08e9",
+              "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+              "fallback": "none observed",
+              "date": "2026-12-06"
+            }
+          ],
+          "safety20": [
+            {
+              "agent": "i18n-translator (session d167a5ec-850e-45a8-b301-fbf84519cd8a)",
+              "model": "gemini-4-neon-xhigh",
+              "fallback": "none",
+              "date": "2026-12-15 (git: 6ccb71586d)"
+            }
+          ],
+          "optional22": [
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "f060be78ef17",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": "none reported"
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "f060be78ef17",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": null,
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "8a7b2a666db3",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": "none observed"
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "8a7b2a666db3",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "cabc0663729e",
+              "job": "5f6ea7bc8191",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "cabc0663729e",
+              "job": "5f6ea7bc8191",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null,
+              "remediation_jobs": [
+                "c280f7109d81",
+                "9df1f373f8aa"
+              ]
+            }
+          ]
+        }
+      },
+      "independent": true,
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "eec01479292f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "Independent full combined Core audit: 136/136 (94 + 20 + 22); 0 unresolved blockers/majors. Separate opt-ins, gateway vs US execution, usage/cost and no recall of sent requests are clear. NFC verified.",
+      "verification": {
+        "source_and_target_projections": "Reconstructed 94, 94+20 and 94+22 inputs match historical EN and locale SHA-256 values (safety target hash in original note). All merged files checked against freeze.",
+        "mechanical": "Checkout .venv Python -B; check_catalogues discovery scoped to Core tui.guard; duplicate-free JSON, ICU and exact argument order/types, commands, identifiers, numeric literals, controls and glyphs checked. All 136 formatted with sample values; no plural/select arms.",
+        "badge_cells": {
+          "tui.guard.badge_waiting": 24,
+          "tui.guard.badge_sharing": 19,
+          "tui.guard.badge_sharing_pending": 25
+        },
+        "fit": "Rich cell_len and 80-column logical wrapping only; no native UI or terminal shaping claim.",
+        "semantic": "Reviewed each message with English role, tone and notes, glossary and locale guide. Includes named visibility, grant/decline/revoke, offline removal, shared safety categories, AI scope, routing, retention, cost and withdrawal."
+      }
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "status": "passed",
+      "reviewed_head": "2171e85cef50f43f45b59c9902b73ea4b1c9ffee",
+      "merged_base": "6efc2cefce11399241da3d1b32166deb8af212f7",
+      "round": 1,
+      "date": "2026-12-15",
+      "scope": "Core tui.guard only; second independent combined audit, frozen working files. All 136 entries (94 inherited + 20 #5303 safety controls + 22 #5306 optional choices), English and context. No native UI or behavioral QA.",
+      "freeze_sha256": "a44a3b964701cd0c6b30d5592812d3aa67039d5af0f8f3ed1f78097f393bacc0",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "b392c1d312d11e23b0a60b208212aae16db7a40f61b8cd74227266e3945534d9",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "3626e3a7c4c9392942d20a1c46c213c3f6e096bd9dd774cabef13ad9c4b14533",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "target_sha256": "05630db6007c78eb41a433a8ef4c5f2ea0fd32724de9fb6ccc42ebe5279bfe6e",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "translator": {
+        "agent": "Existing translators only: prior94 radientdev coder 5bd246fcf195, i18n-translator 4abd2dfa-4983-4d10-b36d-0d027800e420, coder 9c327c8b08e9; safety20 i18n-translator d167a5ec-850e-45a8-b301-fbf84519cd8a; optional22 i18n-translators 0f861a9fc876 and cabc0663729e. No new translation.",
+        "model": "Recorded models: prior94 anthropic/claude-opus-5-5, gemini-4-neon-xhigh, anthropic/claude-sonnet-5-5 (header only, not independently confirmed); safety20 gemini-4-neon-xhigh; optional22 openai/gpt-6.3-astra.",
+        "date": "Multiple dates as recorded in original_translators; no new translation date",
+        "original_translators": {
+          "prior94": [
+            {
+              "agent": "radientdev coder (i18n translator-only brief for PR #4650 Guard L2b), session 5bd246fcf195; independent of the English author",
+              "session": "5bd246fcf195",
+              "model": "anthropic/claude-opus-5-5",
+              "fallback": "none observed",
+              "date": "2026-11-27"
+            },
+            {
+              "agent": "i18n-translator (session 4abd2dfa-4983-4d10-b36d-0d027800e420)",
+              "session": "4abd2dfa-4983-4d10-b36d-0d027800e420",
+              "model": "gemini-4-neon-xhigh",
+              "date": "2026-12-01"
+            },
+            {
+              "agent": "coder role acting as i18n translator (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+              "session": "9c327c8b08e9",
+              "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+              "fallback": "none observed",
+              "date": "2026-12-06"
+            },
+            {
+              "agent": "coder role acting as i18n translator, round 2 (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+              "session": "9c327c8b08e9",
+              "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+              "fallback": "none observed",
+              "date": "2026-12-06"
+            },
+            {
+              "agent": "coder role acting as i18n translator, round 2b (no translator specialist on the radientdev roster); independent of the English author (coder session da10471141bd) and of the copy-reviewer/security-reviewer who wrote the English",
+              "session": "9c327c8b08e9",
+              "model": "anthropic/claude-sonnet-5-5 (as shown in this session's header; not independently confirmed)",
+              "fallback": "none observed",
+              "date": "2026-12-06"
+            }
+          ],
+          "safety20": [
+            {
+              "agent": "i18n-translator (session d167a5ec-850e-45a8-b301-fbf84519cd8a)",
+              "model": "gemini-4-neon-xhigh",
+              "fallback": "none",
+              "date": "2026-12-15 (git: 6ccb71586d)"
+            }
+          ],
+          "optional22": [
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "f060be78ef17",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": "none reported"
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "f060be78ef17",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": null,
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "8a7b2a666db3",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": "none observed"
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "0f861a9fc876",
+              "job": "8a7b2a666db3",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "cabc0663729e",
+              "job": "5f6ea7bc8191",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null
+            },
+            {
+              "agent": "i18n-translator",
+              "session": "cabc0663729e",
+              "job": "5f6ea7bc8191",
+              "model": "openai/gpt-6.3-astra",
+              "date": "2026-12-15",
+              "fallback": null,
+              "remediation_jobs": [
+                "c280f7109d81",
+                "9df1f373f8aa"
+              ]
+            }
+          ]
+        }
+      },
+      "independent": true,
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "72590bd259ba",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "Full independent second audit: 136/136 (94+20+22). Consent, privacy, withdrawals, AI routing/retention, ICU and declared badge limits checked. No blocker or major.",
+      "verification": {
+        "reviewed_messages": 136,
+        "cohorts": {
+          "prior94": 94,
+          "safety20": 20,
+          "optional22": 22
+        },
+        "validator": "Checkout .venv Python -B; scripts.i18n.check.check_catalogues scoped to tui.guard, strict JSON, ICU and literal parity, raw bidi checks. 136 messages × 9 synthetic value sets with runtime.render_message. No plural/select branches.",
+        "badge_cells": {
+          "tui.guard.badge_waiting": 24,
+          "tui.guard.badge_sharing": 19,
+          "tui.guard.badge_sharing_pending": 25
+        },
+        "optional_action_max_cells": 35,
+        "rich_wrap_80_lines": {
+          "tui.guard.optional_ai_summary": 8,
+          "tui.guard.optional_ai_details": 7,
+          "tui.guard.optional_stop_help": 6
+        },
+        "history_path": "i18n/audit-history/vi/tui.guard.json",
+        "pre_freeze_history_sha256": "6b0254855f2742e43858fc5b205f9361cd2869c5483b05c31243db4789a6419f",
+        "reconstructed_english_sha256": {
+          "prior94": "e4dcc0f4a51ca01673f209143b76ac11ee180e5ab0c9c2752540957e5007be76",
+          "prior94_plus_safety20": "746321313a040002656f415af8ecc7d8d92b1a058c03d289043f0ec728b84203",
+          "prior94_plus_optional22": "77af0a6fffd8a6edb5fb976cbc293763111dfb69a3a9fcca9f390a9730509cb5"
+        },
+        "provenance_check": "All 16 manifest pins match; original translator objects verified by cohort against frozen history. Reconstructed 94- and 116-key targets match prior target hashes. The 114-key safety row pins English, not a target hash; combined target pinned by freeze."
       }
     }
   ]

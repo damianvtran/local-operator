@@ -139,8 +139,9 @@ class _Record:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_cache() -> None:
-    """Every test starts with an empty cache: a fixture's rows must not leak on."""
+def _fresh_cache(request: pytest.FixtureRequest) -> None:
+    """``clear_cache`` drops the cached listing AND its typed pulls: neither may leak on."""
+    request.addfinalizer(clear_cache)
     clear_cache()
 
 

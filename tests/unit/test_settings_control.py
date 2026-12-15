@@ -252,3 +252,31 @@ async def test_patch_v1_settings_still_turns_the_heavy_scope_off(
         response = await client.patch(f"/v1/settings/{key}", json={"value": False})
     assert response.status_code == 200, response.text
     assert ConfigManager(tmp_path).get_nested_value(tuple(_row(key).path), None) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    (
+        "guard.work_safety.standing_policy_v1.merge_autonomous",
+        "guard.work_safety.standing_policy_v1.deploy_autonomous",
+        "guard.work_safety.standing_policy_v1.continue_in_scope",
+    ),
+)
+async def test_model_setting_cannot_write_guard_work_safety_standing_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """S-25.2 (BLOCKER S-1): agent ``setting`` tool must never mutate standing policy."""
+
+    from local_operator.tools import builtin
+
+    monkeypatch.setattr(builtin, "config_dir", lambda: tmp_path)
+    manager = ConfigManager(tmp_path)
+    setting = _row(key)
+    assert key in settings_control.OPERATOR_ONLY
+    refused = await builtin.execute_setting("test-s25-2", {"op": "set", "key": key, "value": "yes"})
+    assert refused.is_error
+    assert "operator-only" in getattr(refused.content[0], "text", "")
+    assert not (tmp_path / "config.yml").exists()
+    with pytest.raises(ValueError, match="operator-only"):
+        settings_control.apply(manager, setting, "yes")

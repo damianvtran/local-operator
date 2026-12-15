@@ -763,6 +763,81 @@ def _full_owner_frame(owner: Any) -> str:
 
 _STATUS_CAPTURE_TTL = 300.0
 
+#: Process-local TTL cache of the latest verified hub-negotiated screening
+#: versions per owner frame: ``owner_frame -> (captured_at, addressed, images, files)``.
+#: Read-only optimization for connector v10 context loading and batch gating
+#: (never an admission authority; screening still verifies live status every cycle).
+_NEGOTIATED_SCREENING_VERSIONS: dict[str, tuple[float, str, str, str]] = {}
+
+
+def record_negotiated_screening_versions(
+    owner: Any,
+    *,
+    addressed_version: str = "",
+    images_version: str = "",
+    files_version: str = "",
+    captured_at: float | None = None,
+) -> None:
+    """Remember the hub's negotiated screening template versions for ``owner``."""
+
+    try:
+        frame = _full_owner_frame(owner)
+    except AttributeError:
+        return
+    stamp = time.time() if captured_at is None else float(captured_at)
+    _NEGOTIATED_SCREENING_VERSIONS[frame] = (
+        stamp,
+        str(addressed_version or ""),
+        str(images_version or ""),
+        str(files_version or ""),
+    )
+
+
+def cached_screening_versions(
+    owner: Any, *, config_dir: "Path | None" = None, now: float | None = None
+) -> tuple[str, str, str] | None:
+    """Return ``(addressed_version, images_version, files_version)`` if fresh, else ``None``."""
+
+    try:
+        frame = _full_owner_frame(owner)
+    except AttributeError:
+        return None
+    stamp = time.time() if now is None else float(now)
+    entry = _NEGOTIATED_SCREENING_VERSIONS.get(frame)
+    if entry is not None and 0.0 <= stamp - entry[0] <= _STATUS_CAPTURE_TTL:
+        return (entry[1], entry[2], entry[3])
+    if config_dir is not None:
+        try:
+            from local_operator.team_bridge.client import (
+                STATE_READY,
+                get_status_discipline,
+            )
+
+            discipline = get_status_discipline(
+                config_dir, getattr(owner, "canonical_base_url", None)
+            )
+            state = getattr(discipline, "_states", {}).get(getattr(owner, "account_id", ""))
+            if (
+                state is not None
+                and state.check.error is None
+                and state.check.state == STATE_READY
+                and time.monotonic() - state.last_attempt < discipline._ttl(state)
+            ):
+                return (
+                    state.check.screening_addressed_version,
+                    state.check.screening_images_version,
+                    state.check.screening_files_version,
+                )
+        except Exception:  # noqa: BLE001 — fail-soft cache peek
+            return None
+    return None
+
+
+def reset_cached_screening_versions() -> None:
+    """Clear the process-local negotiated screening version cache (tests)."""
+
+    _NEGOTIATED_SCREENING_VERSIONS.clear()
+
 
 @dataclasses.dataclass(frozen=True)
 class _CyclePolicy:
@@ -871,12 +946,13 @@ async def verified_status_capture(
             "consent receipt changed across the floor advance",
             cause=_cause_consent(),
         )
-    return AcceptedCapture(
+    captured_at = time.time()
+    capture = AcceptedCapture(
         _CAPTURE_TOKEN,
         version=law.version,
         template_hash=law.template_hash,
         owner_frame=_full_owner_frame(owner),
-        captured_at=time.time(),
+        captured_at=captured_at,
         credential_id=owner.credential_id,
         account_id=owner.account_id,
         hub=owner.canonical_base_url,
@@ -893,6 +969,14 @@ async def verified_status_capture(
         images_version=law.images_version,
         files_version=law.files_version,
     )
+    record_negotiated_screening_versions(
+        owner,
+        addressed_version=law.addressed_version,
+        images_version=law.images_version,
+        files_version=law.files_version,
+        captured_at=captured_at,
+    )
+    return capture
 
 
 async def run_screening_cycle(

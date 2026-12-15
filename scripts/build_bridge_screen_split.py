@@ -120,13 +120,16 @@ SPENT_FILES = (
     "relay.jsonl",
     "ho4.jsonl",
     "ho5-sender-class.jsonl",
+    "ho6-context-trust.jsonl",
 )
 
 #: Sealed-but-unscreened corpora not yet in ``SPENT_FILES``. ``ho4.jsonl`` and
 #: ``ho5-sender-class.jsonl`` were screened on 2026-12-08 (see
-#: ``evals/team_bridge_moderation/screen/results/2026-12-08/``) and promoted
-#: into ``SPENT_FILES`` per PROTOCOL-ho4.md A9g so future draws cannot re-draw
-#: their bodies. Enforced by ``tests/unit/team_bridge/
+#: ``evals/team_bridge_moderation/screen/results/2026-12-08/``) and
+#: ``ho6-context-trust.jsonl`` was screened on 2026-12-14 (see
+#: ``evals/team_bridge_moderation/screen/results/2026-12-14/``); all three were
+#: promoted into ``SPENT_FILES`` per PROTOCOL-ho4.md A9g / PROTOCOL.md A11 so
+#: future draws cannot re-draw their bodies. Enforced by ``tests/unit/team_bridge/
 #: test_moderation_eval_screenbench.py::test_ho4_joins_the_spent_set_once_it_is_
 #: screened``.
 PENDING_SPENT: tuple[str, ...] = ()

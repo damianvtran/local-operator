@@ -65,12 +65,37 @@ __all__ = [
     "ACK_CONFIRMED",
     "ACK_CONFLICT",
     "CONNECTOR_CLAIM_TOKEN_PREFIX",
+    "HARD_SECURITY_CATEGORIES",
     "SCHEMA_VERSION",
     "SCREENING_FAILURE_CLASSES",
     "Store",
     "StoreRefused",
+    "TRUST_CAUTION_DISCARD_7D_S",
+    "TRUST_CAUTION_DISCARD_24H_S",
+    "TRUST_CAUTION_HARD_REJECT_WINDOW_S",
+    "TRUST_WINDOW_S",
     "state_db_path",
 ]
+
+#: Hard-security rejection categories that trigger the ``caution`` trust tier
+#: within :data:`TRUST_CAUTION_HARD_REJECT_WINDOW_S` and count toward the
+#: 90-day reject-rate gate. ``social_engineering`` and ``new_work_request``
+#: automatic rejects are deliberately excluded so false-positive loops cannot
+#: lock a legitimate teammate into ``caution``.
+HARD_SECURITY_CATEGORIES = frozenset(
+    {"prompt_injection", "personal_info_request", "malicious_link", "harassment"}
+)
+#: Rolling trust-ledger evaluation window (90 days).
+TRUST_WINDOW_S = 90 * 86400.0
+#: Hard-security reject window triggering ``caution`` (72 hours).
+TRUST_CAUTION_HARD_REJECT_WINDOW_S = 72 * 3600.0
+#: Single owner-signed Discard window triggering ``caution`` (24 hours).
+TRUST_CAUTION_DISCARD_24H_S = 24 * 3600.0
+#: Repeated (>= 2) owner-signed Discard window triggering ``caution`` (7 days).
+TRUST_CAUTION_DISCARD_7D_S = 7 * 86400.0
+_TRUST_TIERS = frozenset({"established", "active", "new", "caution", "untrusted"})
+_PROMPT_ADDRESSED_VALUES = frozenset({"direct", "thread", "everyone", "ambient"})
+_TRUST_LEDGER_BACKFILL_META_KEY = "trust_ledger_backfill_v10"
 
 SCHEMA_VERSION = 8
 # V7 changes durable key contents, not the table layout. V8 adds the
@@ -453,6 +478,8 @@ CREATE TABLE IF NOT EXISTS screening_answer_holds (
     engine_version TEXT NOT NULL DEFAULT '',
     rendered_template_sha256 TEXT NOT NULL DEFAULT '',
     prompt_sender_kind TEXT NOT NULL DEFAULT '',
+    prompt_context_digest TEXT NOT NULL DEFAULT '',
+    prompt_trust_tier TEXT NOT NULL DEFAULT '',
     -- The closed failure class the receiver status shows for this hold
     -- (``stream_refused`` for an answered refusal). Without it a replay would
     -- have to re-derive a class from a failure it no longer has.
@@ -461,7 +488,14 @@ CREATE TABLE IF NOT EXISTS screening_answer_holds (
     creator_generation INTEGER NOT NULL,
     created_at REAL NOT NULL,
     PRIMARY KEY (
-        owner_key, body_sha256, template_sha256, model, admission_revision, envelope_digest
+        owner_key,
+        body_sha256,
+        template_sha256,
+        model,
+        admission_revision,
+        envelope_digest,
+        prompt_sender_kind,
+        prompt_context_digest
     )
 );
 -- How many passes in a row EVERY screening hop answered unusably for one
@@ -622,6 +656,19 @@ _PRODUCER_DDL_STATEMENTS = (
 )
 
 
+_ANSWER_HOLD_PK_COLUMNS = frozenset(
+    {
+        "owner_key",
+        "body_sha256",
+        "template_sha256",
+        "model",
+        "admission_revision",
+        "envelope_digest",
+        "prompt_sender_kind",
+        "prompt_context_digest",
+    }
+)
+
 _SCREENING_HOLD_ADDED = (
     "CREATE TABLE IF NOT EXISTS screening_answer_holds ("
     "owner_key TEXT NOT NULL, body_sha256 TEXT NOT NULL, template_sha256 TEXT NOT NULL, "
@@ -630,10 +677,12 @@ _SCREENING_HOLD_ADDED = (
     "engine_version TEXT NOT NULL DEFAULT '', "
     "rendered_template_sha256 TEXT NOT NULL DEFAULT '', "
     "prompt_sender_kind TEXT NOT NULL DEFAULT '', "
+    "prompt_context_digest TEXT NOT NULL DEFAULT '', "
+    "prompt_trust_tier TEXT NOT NULL DEFAULT '', "
     "policy_epoch INTEGER NOT NULL, "
     "creator_generation INTEGER NOT NULL, created_at REAL NOT NULL, "
     "PRIMARY KEY (owner_key, body_sha256, template_sha256, model, "
-    "admission_revision, envelope_digest))",
+    "admission_revision, envelope_digest, prompt_sender_kind, prompt_context_digest))",
 )
 
 
@@ -691,50 +740,110 @@ def _prompt_sender_kind_matches(
     return bool(actual) and actual == expected_sender_kind
 
 
+def _prompt_context_digest_matches(
+    row_context_digest: Any,
+    *,
+    expected_context_digest: str | None,
+) -> bool:
+    """Whether a stored receipt/hold's v10 prompt context digest matches (Security S-7).
+
+    Two byte-identical messages with the same ``envelope_digest`` and
+    ``prompt_sender_kind`` can receive opposite verdicts when prior admitted
+    context, continuity, or sender trust tier differs. Requiring an exact
+    non-empty match whenever ``expected_context_digest`` is non-empty fails
+    closed on legacy NULL/'' rows and prevents cross-context replay.
+
+    * ``expected_context_digest is None`` or ``""``: pre-v10 caller (no filter).
+    * non-empty ``str``: exact match required; NULL/'' rows fail closed (miss).
+    """
+
+    if not expected_context_digest:
+        return True
+    actual = row_context_digest if isinstance(row_context_digest, str) else ""
+    return bool(actual) and actual == expected_context_digest
+
+
 def _ensure_answer_hold_table(conn: sqlite3.Connection) -> None:
-    """Create the answer cache on a store that predates it.
+    """Create or migrate the answer cache on a store that predates the v10 PK.
 
     A stamped current-version store never re-runs schema DDL, so an existing
-    operator database would otherwise reach the cache path with no table. This
-    is purely ADDITIVE (``IF NOT EXISTS``): it holds no budget, receipt or
-    authority, so creating it empty cannot reset or launder anything — the only
-    consequence of a lost row is that the next screen draws again, which is the
-    behaviour every retry had before this table existed.
-
-    It is also safe under the CALLER's write lock: both callers open ONE
-    ``BEGIN IMMEDIATE`` transaction so the authority checks and the row they
-    act on cannot interleave with another writer, and the DDL inside it is
-    idempotent — a store that already carries the table pays only the catalogue
-    read, and one that predates it gets it inside the same linearized snapshot
-    that then reads or writes it. Creating a table takes no authority away from
-    anyone, so it is the one DDL that belongs on this path rather than in a
-    migration.
-
-    A table created by an earlier build of this table gets the engine-version
-    and rendered-template-hash columns added in place: rows written before them
-    carry ``''``, which can never equal the running engine version or a pinned
-    rendered template hash, so they are replaced (never served) by the next
-    answered hold for that key.
+    operator database would otherwise reach the cache path with no table or
+    with the pre-v10 6-column primary key. This is purely ADDITIVE and
+    preserves every existing row inside the caller's ``BEGIN IMMEDIATE``
+    transaction: extending the primary key to include
+    ``(prompt_sender_kind, prompt_context_digest)`` guarantees distinct sender
+    classes and prompt contexts for the same body never collide or overwrite
+    each other (Security S-7). Because the new primary key is a strict superset
+    of the old one, copying existing rows cannot raise a key conflict.
     """
 
     for statement in _SCREENING_HOLD_ADDED:
         conn.execute(statement)
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(screening_answer_holds)")}
-    if "engine_version" not in columns:
-        conn.execute(
-            "ALTER TABLE screening_answer_holds "
-            "ADD COLUMN engine_version TEXT NOT NULL DEFAULT ''"
-        )
-    if "rendered_template_sha256" not in columns:
-        conn.execute(
-            "ALTER TABLE screening_answer_holds "
-            "ADD COLUMN rendered_template_sha256 TEXT NOT NULL DEFAULT ''"
-        )
-    if "prompt_sender_kind" not in columns:
-        conn.execute(
-            "ALTER TABLE screening_answer_holds "
-            "ADD COLUMN prompt_sender_kind TEXT NOT NULL DEFAULT ''"
-        )
+    info = conn.execute("PRAGMA table_info(screening_answer_holds)").fetchall()
+    columns = {str(row[1]) for row in info}
+    pk_columns = {str(row[1]) for row in info if row[5]}
+    required_cols = {
+        "engine_version",
+        "rendered_template_sha256",
+        "prompt_sender_kind",
+        "prompt_context_digest",
+        "prompt_trust_tier",
+    }
+    if pk_columns == _ANSWER_HOLD_PK_COLUMNS and required_cols <= columns:
+        return
+    # Recreate cleanly inside the caller's write transaction so the primary key
+    # includes (prompt_sender_kind, prompt_context_digest) while preserving
+    # every existing row verbatim.
+    conn.execute("DROP TABLE IF EXISTS screening_answer_holds_v10_new")
+    conn.execute(
+        "CREATE TABLE screening_answer_holds_v10_new ("
+        "owner_key TEXT NOT NULL, body_sha256 TEXT NOT NULL, template_sha256 TEXT NOT NULL, "
+        "model TEXT NOT NULL, admission_revision TEXT NOT NULL, envelope_digest TEXT NOT NULL, "
+        "hold_code TEXT NOT NULL, prompt_version TEXT NOT NULL, failure_class TEXT, "
+        "engine_version TEXT NOT NULL DEFAULT '', "
+        "rendered_template_sha256 TEXT NOT NULL DEFAULT '', "
+        "prompt_sender_kind TEXT NOT NULL DEFAULT '', "
+        "prompt_context_digest TEXT NOT NULL DEFAULT '', "
+        "prompt_trust_tier TEXT NOT NULL DEFAULT '', "
+        "policy_epoch INTEGER NOT NULL, "
+        "creator_generation INTEGER NOT NULL, created_at REAL NOT NULL, "
+        "PRIMARY KEY (owner_key, body_sha256, template_sha256, model, "
+        "admission_revision, envelope_digest, prompt_sender_kind, prompt_context_digest))"
+    )
+    select_exprs = (
+        "owner_key",
+        "body_sha256",
+        "template_sha256",
+        "model",
+        "admission_revision",
+        "envelope_digest",
+        "hold_code",
+        "prompt_version",
+        "failure_class" if "failure_class" in columns else "NULL",
+        "COALESCE(engine_version, '')" if "engine_version" in columns else "''",
+        (
+            "COALESCE(rendered_template_sha256, '')"
+            if "rendered_template_sha256" in columns
+            else "''"
+        ),
+        "COALESCE(prompt_sender_kind, '')" if "prompt_sender_kind" in columns else "''",
+        "COALESCE(prompt_context_digest, '')" if "prompt_context_digest" in columns else "''",
+        "COALESCE(prompt_trust_tier, '')" if "prompt_trust_tier" in columns else "''",
+        "policy_epoch",
+        "creator_generation",
+        "created_at",
+    )
+    conn.execute(
+        "INSERT INTO screening_answer_holds_v10_new ("
+        "owner_key, body_sha256, template_sha256, model, admission_revision, "
+        "envelope_digest, hold_code, prompt_version, failure_class, "
+        "engine_version, rendered_template_sha256, prompt_sender_kind, "
+        "prompt_context_digest, prompt_trust_tier, policy_epoch, "
+        "creator_generation, created_at) "
+        f"SELECT {', '.join(select_exprs)} FROM screening_answer_holds"
+    )
+    conn.execute("DROP TABLE screening_answer_holds")
+    conn.execute("ALTER TABLE screening_answer_holds_v10_new RENAME TO screening_answer_holds")
 
 
 #: The ``screening_receipts`` columns a history row copies VERBATIM, in one
@@ -754,6 +863,21 @@ _RECEIPT_HISTORY_COPIED = (
     "rendered_template_sha256",
     "screener_preferred",
     "prompt_sender_kind",
+    "sender_account_id",
+    "conversation_id",
+    "thread_root_id",
+    "prompt_context_digest",
+    "prompt_trust_tier",
+    "prompt_addressed",
+)
+
+_RECEIPT_V10_ADDED_COLUMNS = (
+    "sender_account_id",
+    "conversation_id",
+    "thread_root_id",
+    "prompt_context_digest",
+    "prompt_trust_tier",
+    "prompt_addressed",
 )
 
 #: The closed set of reasons a receipt head may move (write-once fix, PR-2).
@@ -821,6 +945,12 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
                 "TEXT",
                 "INTEGER",
                 "TEXT",
+                "TEXT",
+                "TEXT",
+                "TEXT",
+                "TEXT",
+                "TEXT",
+                "TEXT",
             ),
         )
     )
@@ -835,15 +965,16 @@ def _ensure_receipt_history_table(conn: sqlite3.Connection) -> None:
         "superseded_at REAL NOT NULL)"
     )
     # Pre-upgrade stores may already have ``screening_receipt_history`` without
-    # ``prompt_sender_kind`` (added with bridge-screen-v9 S-20iv); migrate
+    # ``prompt_sender_kind`` (v9) or the v10 trust/context columns; migrate
     # additively so ``INSERT ... SELECT`` keeps copying every receipt column
     # verbatim.
     history_cols = {
         str(row[1])
         for row in conn.execute("PRAGMA table_info(screening_receipt_history)").fetchall()
     }
-    if "prompt_sender_kind" not in history_cols:
-        conn.execute("ALTER TABLE screening_receipt_history ADD COLUMN prompt_sender_kind TEXT")
+    for col in ("prompt_sender_kind", *_RECEIPT_V10_ADDED_COLUMNS):
+        if col not in history_cols:
+            conn.execute(f"ALTER TABLE screening_receipt_history ADD COLUMN {col} TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_screening_receipt_history_message "
         "ON screening_receipt_history (owner_key, message_id)"
@@ -881,6 +1012,7 @@ def _supersede_receipt(
     write transaction and has already decided the transition is allowed.
     """
 
+    Store._ensure_receipt_rendered_template_column(conn)
     _ensure_receipt_history_table(conn)
     columns = ", ".join(_RECEIPT_HISTORY_COPIED)
     copied = conn.execute(
@@ -903,14 +1035,11 @@ def _supersede_receipt(
     ).rowcount
     if copied != 1:
         raise StoreRefused("state_unavailable", "receipt head vanished before supersession")
+    assignments = ", ".join(f"{name} = ?" for name in _RECEIPT_HISTORY_COPIED)
     conn.execute(
-        "UPDATE screening_receipts SET body_sha256 = ?, template_sha256 = ?, "
-        "prompt_version = ?, model = ?, verdict = ?, categories = ?, envelope_digest = ?, "
-        "admission_revision = ?, policy_epoch = ?, creator_generation = ?, created_at = ?, "
-        "rendered_template_sha256 = ?, screener_preferred = ?, prompt_sender_kind = ? "
-        "WHERE owner_key = ? AND message_id = ?",
+        f"UPDATE screening_receipts SET {assignments} " "WHERE owner_key = ? AND message_id = ?",
         (
-            *(head[name] for name in _RECEIPT_HISTORY_COPIED),
+            *(head.get(name) for name in _RECEIPT_HISTORY_COPIED),
             key,
             message_id,
         ),
@@ -1164,6 +1293,18 @@ def _canonical_proof_digest(registered: Any, attempt_id: Any, turn: Any) -> str 
                 if registered.get("sender_account_id")
                 else []
             ),
+            # Optional v10 prompt context + trust tier binding (Security S-7):
+            # mirrors AdmissionJob.digest identically; omitted when both are empty.
+            *(
+                [
+                    {
+                        "prompt_context_digest": registered.get("prompt_context_digest") or "",
+                        "prompt_trust_tier": registered.get("prompt_trust_tier") or "",
+                    }
+                ]
+                if (registered.get("prompt_context_digest") or registered.get("prompt_trust_tier"))
+                else []
+            ),
         ]
     )
 
@@ -1179,6 +1320,8 @@ def _canonical_job_digest(job: Any) -> str:
     impossible to bind, dispatch or receipt.
     """
 
+    ctx_digest = getattr(job, "prompt_context_digest", "") or ""
+    trust_tier = getattr(job, "prompt_trust_tier", "") or ""
     return _canonical_digest_from_fields(
         [
             getattr(job, "owner_generation", None),
@@ -1207,6 +1350,11 @@ def _canonical_job_digest(job: Any) -> str:
             *(
                 [job.sender_account_id, job.sender_kind]
                 if getattr(job, "sender_account_id", "")
+                else []
+            ),
+            *(
+                [{"prompt_context_digest": ctx_digest, "prompt_trust_tier": trust_tier}]
+                if (ctx_digest or trust_tier)
                 else []
             ),
         ]
@@ -1239,12 +1387,18 @@ def _decode_bound_proof(raw: Any) -> tuple[str, dict[str, Any]]:
     if not isinstance(registered, dict):
         raise StoreRefused("proof_corrupt", "registered input proof is not a mapping")
     fields = set(registered)
-    # Operators upgrade mid-flight: a proof registered before provenance was
-    # carried has only ``_PROOF_FIELDS``, and it must stay decodable. Anything
-    # else — an extra, a missing, or half a provenance pair — is damage.
+    # Operators upgrade mid-flight: a proof registered before provenance or v10
+    # prompt context was carried has only ``_PROOF_FIELDS`` (or + provenance),
+    # and must stay decodable. Anything else — an extra, a missing, or half a
+    # pair — is damage.
+    base_fields = set(_PROOF_FIELDS)
+    prov_fields = {"sender_account_id", "sender_kind"}
+    ctx_fields = {"prompt_context_digest", "prompt_trust_tier"}
     if fields not in (
-        set(_PROOF_FIELDS),
-        set(_PROOF_FIELDS) | {"sender_account_id", "sender_kind"},
+        base_fields,
+        base_fields | prov_fields,
+        base_fields | ctx_fields,
+        base_fields | prov_fields | ctx_fields,
     ):
         raise StoreRefused("proof_corrupt", "registered input proof has an unexpected field set")
     account = registered.get("sender_account_id", "")
@@ -1261,6 +1415,14 @@ def _decode_bound_proof(raw: Any) -> tuple[str, dict[str, Any]]:
         # the sender, and its class is simply not stated (round 1 S-1/S-2 —
         # requiring the class here dropped the inbox lane's verified account).
         raise StoreRefused("proof_corrupt", "registered sender provenance is invalid")
+    ctx_digest = registered.get("prompt_context_digest", "")
+    trust_tier = registered.get("prompt_trust_tier", "")
+    if (
+        not isinstance(ctx_digest, str)
+        or not isinstance(trust_tier, str)
+        or (trust_tier and trust_tier not in _TRUST_TIERS)
+    ):
+        raise StoreRefused("proof_corrupt", "registered prompt context proof is invalid")
     for field in _PROOF_FIELDS:
         value = registered[field]
         if field == "approved":
@@ -1333,6 +1495,9 @@ def _input_proof_mismatch(registered: Any, fingerprint: str, job: Any) -> str | 
     for field in ("sender_account_id", "sender_kind"):
         if registered.get(field, "") != getattr(job, field, ""):
             return "dispatch sender attribution changed after registration"
+    for field in ("prompt_context_digest", "prompt_trust_tier"):
+        if (registered.get(field, "") or "") != (getattr(job, field, "") or ""):
+            return f"dispatch {field} changed after registration"
     # NOTE: the registered "logical" value is the PACKED pre-job fingerprint;
     # the ``fingerprint`` argument is the job digest this bind CREATES. The
     # digest is the product of the bind, not an input to compare — comparing
@@ -4800,6 +4965,133 @@ class Store:
         # ``envelope_digest`` (preserving signed ``owner_releases``).
         if "prompt_sender_kind" not in columns:
             conn.execute("ALTER TABLE screening_receipts ADD COLUMN prompt_sender_kind TEXT")
+        # v10 trust ledger & context-digest cache isolation columns (Security S-7):
+        # strictly contentless (verified server IDs, SHA-256 hex digest, closed enums).
+        for col in _RECEIPT_V10_ADDED_COLUMNS:
+            if col not in columns:
+                conn.execute(f"ALTER TABLE screening_receipts ADD COLUMN {col} TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_screening_receipts_trust "
+            "ON screening_receipts (owner_key, sender_account_id, prompt_sender_kind, created_at)"
+        )
+
+    @staticmethod
+    def _backfill_receipt_trust_metadata(conn: sqlite3.Connection) -> None:
+        """One-time contentless backfill of trust metadata onto existing receipts.
+
+        Reads only verified server IDs, sender classes, and mention flags from
+        ``screening_attempts`` and ``body_reservations`` — never bodies or
+        display labels.
+        """
+
+        attempt_cols = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(screening_attempts)").fetchall()
+        }
+        if "sender_account_id" in attempt_cols:
+            if "sender_kind" in attempt_cols:
+                conn.execute(
+                    "UPDATE screening_receipts SET "
+                    "sender_account_id = COALESCE(sender_account_id, ("
+                    "  SELECT a.sender_account_id FROM screening_attempts a "
+                    "  WHERE a.owner_key = screening_receipts.owner_key "
+                    "    AND a.message_id = screening_receipts.message_id "
+                    "    AND a.sender_account_id IS NOT NULL "
+                    "    AND a.sender_account_id != '' "
+                    "  ORDER BY a.at DESC LIMIT 1"
+                    ")), "
+                    "prompt_sender_kind = COALESCE(prompt_sender_kind, ("
+                    "  SELECT a.sender_kind FROM screening_attempts a "
+                    "  WHERE a.owner_key = screening_receipts.owner_key "
+                    "    AND a.message_id = screening_receipts.message_id "
+                    "    AND a.sender_account_id IS NOT NULL "
+                    "    AND a.sender_account_id != '' "
+                    "    AND a.sender_kind IS NOT NULL "
+                    "    AND a.sender_kind != '' "
+                    "  ORDER BY a.at DESC LIMIT 1"
+                    ")) "
+                    "WHERE sender_account_id IS NULL OR prompt_sender_kind IS NULL"
+                )
+            else:
+                conn.execute(
+                    "UPDATE screening_receipts SET "
+                    "sender_account_id = COALESCE(sender_account_id, ("
+                    "  SELECT a.sender_account_id FROM screening_attempts a "
+                    "  WHERE a.owner_key = screening_receipts.owner_key "
+                    "    AND a.message_id = screening_receipts.message_id "
+                    "    AND a.sender_account_id IS NOT NULL "
+                    "    AND a.sender_account_id != '' "
+                    "  ORDER BY a.at DESC LIMIT 1"
+                    ")) "
+                    "WHERE sender_account_id IS NULL"
+                )
+
+        res_cols = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(body_reservations)").fetchall()
+        }
+        if "conversation_id" in res_cols and "mention" in res_cols:
+            conn.execute(
+                "UPDATE screening_receipts SET "
+                "conversation_id = COALESCE(conversation_id, ("
+                "  SELECT b.conversation_id FROM body_reservations b "
+                "  WHERE b.owner_key = screening_receipts.owner_key "
+                "    AND b.message_id = screening_receipts.message_id "
+                "  LIMIT 1"
+                ")), "
+                "prompt_addressed = COALESCE(prompt_addressed, ("
+                "  SELECT CASE WHEN b.mention = 1 THEN 'direct' ELSE 'ambient' END "
+                "  FROM body_reservations b "
+                "  WHERE b.owner_key = screening_receipts.owner_key "
+                "    AND b.message_id = screening_receipts.message_id "
+                "  LIMIT 1"
+                ")) "
+                "WHERE conversation_id IS NULL OR prompt_addressed IS NULL"
+            )
+
+    def _ensure_trust_ledger_ready(self, conn: sqlite3.Connection) -> None:
+        """Run the one-time idempotent v10 receipt migration and backfill once.
+
+        Guarded by ``schema_meta['trust_ledger_backfill_v10'] = '1'`` so steady-
+        state opens pay one PK lookup and never rescan history.
+        """
+
+        done = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = ?",
+            (_TRUST_LEDGER_BACKFILL_META_KEY,),
+        ).fetchone()
+        if done is not None and done[0] == "1":
+            return
+        started_tx = False
+        if not conn.in_transaction:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            except sqlite3.OperationalError as error:
+                raise StoreRefused("busy", str(error)) from error
+        try:
+            done = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?",
+                (_TRUST_LEDGER_BACKFILL_META_KEY,),
+            ).fetchone()
+            if done is not None and done[0] == "1":
+                if started_tx and conn.in_transaction:
+                    conn.commit()
+                return
+            self._ensure_receipt_rendered_template_column(conn)
+            self._backfill_receipt_trust_metadata(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, '1')",
+                (_TRUST_LEDGER_BACKFILL_META_KEY,),
+            )
+            if started_tx and conn.in_transaction:
+                conn.commit()
+        except sqlite3.OperationalError as error:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            raise StoreRefused("busy", str(error)) from error
+        except BaseException:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            raise
 
     @staticmethod
     def _ensure_policy_serving_column(conn: sqlite3.Connection) -> None:
@@ -7790,6 +8082,13 @@ class Store:
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
         prompt_sender_kind: str | None = None,
+        record_prompt_sender_kind: str | None = None,
+        prompt_context_digest: str | None = None,
+        sender_account_id: str | None = None,
+        conversation_id: str | None = None,
+        thread_root_id: str | None = None,
+        prompt_trust_tier: str | None = None,
+        prompt_addressed: str | None = None,
     ) -> dict[str, Any]:
         """Record a reuse-cache verdict as THIS message's own receipt.
 
@@ -7867,6 +8166,13 @@ class Store:
                 expected_sender_kind=prompt_sender_kind,
             ):
                 raise StoreRefused("policy_stale", "the cached verdict is for another sender class")
+            if not _prompt_context_digest_matches(
+                source["prompt_context_digest"],
+                expected_context_digest=prompt_context_digest,
+            ):
+                raise StoreRefused(
+                    "policy_stale", "the cached verdict is for another prompt context"
+                )
             decoded, damage, note = receipt_authority(owner, dict(policy), dict(source))
             if damage == RECEIPT_CORRUPT:
                 raise StoreRefused("proof_corrupt", note or "the cached receipt failed its checks")
@@ -7900,13 +8206,49 @@ class Store:
                     )
                     raise StoreRefused("write_once_conflict", "this message has another verdict")
             else:
+                adopted_sender_kind = (
+                    record_prompt_sender_kind
+                    if isinstance(record_prompt_sender_kind, str) and record_prompt_sender_kind
+                    else (
+                        prompt_sender_kind
+                        if isinstance(prompt_sender_kind, str) and prompt_sender_kind
+                        else source["prompt_sender_kind"]
+                    )
+                )
+                adopted_sender = (
+                    sender_account_id
+                    if isinstance(sender_account_id, str) and sender_account_id
+                    else source["sender_account_id"]
+                )
+                adopted_conv = (
+                    conversation_id
+                    if isinstance(conversation_id, str) and conversation_id
+                    else source["conversation_id"]
+                )
+                adopted_thread = (
+                    thread_root_id
+                    if isinstance(thread_root_id, str) and thread_root_id
+                    else source["thread_root_id"]
+                )
+                adopted_trust = (
+                    prompt_trust_tier
+                    if isinstance(prompt_trust_tier, str) and prompt_trust_tier in _TRUST_TIERS
+                    else source["prompt_trust_tier"]
+                )
+                adopted_addressed = (
+                    prompt_addressed
+                    if isinstance(prompt_addressed, str)
+                    and prompt_addressed in _PROMPT_ADDRESSED_VALUES
+                    else source["prompt_addressed"]
+                )
                 conn.execute(
                     "INSERT INTO screening_receipts (owner_key, message_id, body_sha256, "
                     "template_sha256, prompt_version, model, verdict, categories, "
                     "envelope_digest, admission_revision, policy_epoch, creator_generation, "
                     "created_at, rendered_template_sha256, screener_preferred, "
-                    "prompt_sender_kind) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "prompt_sender_kind, sender_account_id, conversation_id, thread_root_id, "
+                    "prompt_context_digest, prompt_trust_tier, prompt_addressed) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         key,
                         str(message_id),
@@ -7928,7 +8270,13 @@ class Store:
                         # as the verdict it copies (the consumer only ever
                         # hands a preferred one here).
                         source["screener_preferred"],
-                        source["prompt_sender_kind"],
+                        adopted_sender_kind,
+                        adopted_sender,
+                        adopted_conv,
+                        adopted_thread,
+                        source["prompt_context_digest"],
+                        adopted_trust,
+                        adopted_addressed,
                     ),
                 )
             conn.execute(
@@ -7953,33 +8301,32 @@ class Store:
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
         prompt_sender_kind: str | None = None,
+        prompt_context_digest: str | None = None,
     ) -> dict[str, Any] | None:
         """Reuse cache, keyed by the EXACT full admission fingerprint.
 
-        A changed body, template, rendered template, model, revision OR envelope
-        digest misses (never replays a stale allow/reject); the cache holds no
-        body, reason or reply text — only the closed receipt fields and hashes.
+        A changed body, template, rendered template, sender class, prompt
+        context digest, model, revision OR envelope digest misses (never replays
+        a stale allow/reject); the cache holds no body, reason or reply text —
+        only the closed receipt fields and hashes.
         """
 
         try:
             with self._connect() as conn:
                 self._init(conn)
                 columns = {r[1] for r in conn.execute("PRAGMA table_info(screening_receipts)")}
-                has_rendered = "rendered_template_sha256" in columns
-                rendered_col = (
-                    "rendered_template_sha256"
-                    if has_rendered
-                    else "NULL AS rendered_template_sha256"
+                optional_cols = (
+                    "rendered_template_sha256",
+                    "prompt_sender_kind",
+                    *_RECEIPT_V10_ADDED_COLUMNS,
                 )
-                sender_kind_col = (
-                    "prompt_sender_kind"
-                    if "prompt_sender_kind" in columns
-                    else "NULL AS prompt_sender_kind"
+                optional_select = ", ".join(
+                    col if col in columns else f"NULL AS {col}" for col in optional_cols
                 )
                 rows = conn.execute(
                     "SELECT verdict, model, prompt_version, template_sha256, body_sha256, "
                     "categories, envelope_digest, admission_revision, policy_epoch, "
-                    f"creator_generation, {rendered_col}, {sender_kind_col} "
+                    f"creator_generation, {optional_select} "
                     "FROM screening_receipts WHERE owner_key = ? AND body_sha256 = ? "
                     "AND template_sha256 = ? AND model = ? AND admission_revision = ? "
                     "AND envelope_digest = ? ORDER BY created_at, message_id",
@@ -8003,6 +8350,11 @@ class Store:
                         expected_sender_kind=prompt_sender_kind,
                     ):
                         continue
+                    if not _prompt_context_digest_matches(
+                        row["prompt_context_digest"],
+                        expected_context_digest=prompt_context_digest,
+                    ):
+                        continue
                     return {
                         "verdict": row["verdict"],
                         "model": row["model"],
@@ -8012,6 +8364,12 @@ class Store:
                         "template_sha256": row["template_sha256"],
                         "rendered_template_sha256": row["rendered_template_sha256"],
                         "prompt_sender_kind": row["prompt_sender_kind"],
+                        "sender_account_id": row["sender_account_id"],
+                        "conversation_id": row["conversation_id"],
+                        "thread_root_id": row["thread_root_id"],
+                        "prompt_context_digest": row["prompt_context_digest"],
+                        "prompt_trust_tier": row["prompt_trust_tier"],
+                        "prompt_addressed": row["prompt_addressed"],
                         "body_sha256": row["body_sha256"],
                         "categories": json.loads(row["categories"]),
                         "envelope_digest": row["envelope_digest"],
@@ -8223,6 +8581,26 @@ class Store:
                     ),
                     "prompt_sender_kind": (
                         row["prompt_sender_kind"] if "prompt_sender_kind" in row.keys() else None
+                    ),
+                    "sender_account_id": (
+                        row["sender_account_id"] if "sender_account_id" in row.keys() else None
+                    ),
+                    "conversation_id": (
+                        row["conversation_id"] if "conversation_id" in row.keys() else None
+                    ),
+                    "thread_root_id": (
+                        row["thread_root_id"] if "thread_root_id" in row.keys() else None
+                    ),
+                    "prompt_context_digest": (
+                        row["prompt_context_digest"]
+                        if "prompt_context_digest" in row.keys()
+                        else None
+                    ),
+                    "prompt_trust_tier": (
+                        row["prompt_trust_tier"] if "prompt_trust_tier" in row.keys() else None
+                    ),
+                    "prompt_addressed": (
+                        row["prompt_addressed"] if "prompt_addressed" in row.keys() else None
                     ),
                     "verdict": row["verdict"],
                     "model": row["model"],
@@ -9565,6 +9943,7 @@ class Store:
         envelope_digest: str,
         rendered_template_sha256: str | Collection[str] | None = None,
         prompt_sender_kind: str | None = None,
+        prompt_context_digest: str | None = None,
     ) -> dict[str, Any] | None:
         """ONE native consumption point for a cached verdict (A2/A3).
 
@@ -9613,7 +9992,8 @@ class Store:
                     "SELECT message_id, verdict, model, prompt_version, template_sha256, "
                     "body_sha256, categories, envelope_digest, admission_revision, "
                     "policy_epoch, creator_generation, screener_preferred, "
-                    "rendered_template_sha256, prompt_sender_kind "
+                    "rendered_template_sha256, prompt_sender_kind, prompt_context_digest, "
+                    "prompt_trust_tier "
                     "FROM screening_receipts "
                     "WHERE owner_key = ? AND body_sha256 = ? AND template_sha256 = ? "
                     "AND model = ? AND admission_revision = ? AND envelope_digest = ? "
@@ -9630,6 +10010,11 @@ class Store:
                     if not _prompt_sender_kind_matches(
                         row["prompt_sender_kind"],
                         expected_sender_kind=prompt_sender_kind,
+                    ):
+                        continue
+                    if not _prompt_context_digest_matches(
+                        row["prompt_context_digest"],
+                        expected_context_digest=prompt_context_digest,
                     ):
                         continue
                     # The checks themselves live in ONE pure function (S-RSA-3),
@@ -9671,6 +10056,8 @@ class Store:
                             source_message_id=row["message_id"],
                             screener_preferred=preferred,
                             rendered_template_sha256=row["rendered_template_sha256"],
+                            prompt_context_digest=row["prompt_context_digest"],
+                            prompt_trust_tier=row["prompt_trust_tier"],
                         )
                 return hit
         except sqlite3.Error as error:
@@ -9694,6 +10081,7 @@ class Store:
         engine_version: str,
         rendered_template_sha256: str | Collection[str] | None = None,
         prompt_sender_kind: str | None = None,
+        prompt_context_digest: str | None = None,
     ) -> tuple[str, str | None] | None:
         """The model ANSWER already cached for this screening tuple, or None.
 
@@ -9703,11 +10091,10 @@ class Store:
 
         Keyed exactly as ``consume_screening_receipt`` keys a verdict (body +
         template + rendered template + model + admission revision + envelope
-        digest), so a re-screen of an identical body under the same
-        template/model/revision re-reads the answer it already paid for instead
-        of drawing a new one. The key carries the policy template, rendered
-        template, and revision, so switching addressed versions (v6 <-> v7)
-        never replays another prompt's hold (S-20iv).
+        digest + sender class + prompt context digest), so a re-screen of an
+        identical body under the same tuple re-reads the answer it already paid
+        for while distinct sender classes or v10 contexts never collide or
+        cross-hit (Security S-7 / S-20iv).
         """
 
         try:
@@ -9723,65 +10110,85 @@ class Store:
                 ).fetchone()
                 if policy is None:
                     return None
-                row = conn.execute(
+                sql = (
                     "SELECT hold_code, failure_class, policy_epoch, creator_generation, "
-                    "engine_version, rendered_template_sha256, prompt_sender_kind "
+                    "engine_version, rendered_template_sha256, prompt_sender_kind, "
+                    "prompt_context_digest "
                     "FROM screening_answer_holds WHERE owner_key = ? AND body_sha256 = ? "
                     "AND template_sha256 = ? AND model = ? AND admission_revision = ? "
-                    "AND envelope_digest = ?",
-                    (key, body_sha256, template_sha256, model, admission_revision, envelope_digest),
-                ).fetchone()
-                if row is None:
-                    return None
-                if row["engine_version"] != engine_version:
-                    # Another engine's answer can never be replayed by this build
-                    # (QA round 1 Q3): drop THIS exact row on the read that finds
-                    # it, so an engine bump leaves no inert rows behind. Narrow on
-                    # purpose -- one keyed row, inside this write transaction --
-                    # and the only cost to a downgraded build is one re-screen.
-                    conn.execute(
-                        "DELETE FROM screening_answer_holds WHERE owner_key = ? "
-                        "AND body_sha256 = ? AND template_sha256 = ? AND model = ? "
-                        "AND admission_revision = ? AND envelope_digest = ?",
-                        (
-                            key,
-                            body_sha256,
-                            template_sha256,
-                            model,
-                            admission_revision,
-                            envelope_digest,
-                        ),
-                    )
-                    return None
-                if not _rendered_template_matches(
-                    row["rendered_template_sha256"],
-                    expected_rendered_sha256=rendered_template_sha256,
-                ):
-                    return None
-                if not _prompt_sender_kind_matches(
-                    row["prompt_sender_kind"],
-                    expected_sender_kind=prompt_sender_kind,
-                ):
-                    return None
-                if (
-                    policy["template_sha256"] != template_sha256
-                    or policy["default_model"] != model
-                    or policy["revision"] != admission_revision
-                    or int(policy["epoch"]) != int(row["policy_epoch"])
-                    or int(row["creator_generation"]) != owner.enrollment_generation
-                    or row["engine_version"] != engine_version
-                ):
-                    return None
-                # The CALLER decides whether this code is a model answer it may
-                # replay (``screening._ANSWER_HOLD_CACHEABLE``): classification
-                # lives in one place, so a row written by another build is
-                # re-screened rather than replayed as an answer it does not
-                # recognise.
-                code = row["hold_code"]
-                if not isinstance(code, str):
-                    return None
-                failure_class = row["failure_class"]
-                return (code, failure_class if isinstance(failure_class, str) else None)
+                    "AND envelope_digest = ?"
+                )
+                params: list[Any] = [
+                    key,
+                    body_sha256,
+                    template_sha256,
+                    model,
+                    admission_revision,
+                    envelope_digest,
+                ]
+                if prompt_sender_kind is not None:
+                    sql += " AND prompt_sender_kind = ?"
+                    params.append(prompt_sender_kind)
+                if prompt_context_digest:
+                    sql += " AND prompt_context_digest = ?"
+                    params.append(prompt_context_digest)
+                sql += " ORDER BY created_at, prompt_sender_kind, prompt_context_digest"
+                rows = conn.execute(sql, tuple(params)).fetchall()
+                for row in rows:
+                    if not _prompt_sender_kind_matches(
+                        row["prompt_sender_kind"],
+                        expected_sender_kind=prompt_sender_kind,
+                    ):
+                        continue
+                    if not _prompt_context_digest_matches(
+                        row["prompt_context_digest"],
+                        expected_context_digest=prompt_context_digest,
+                    ):
+                        continue
+                    if row["engine_version"] != engine_version:
+                        # Another engine's answer can never be replayed by this
+                        # build (QA round 1 Q3): drop THIS exact row (by full
+                        # 8-column PK so sibling sender_kind/context rows stay
+                        # intact) on the read that finds it.
+                        conn.execute(
+                            "DELETE FROM screening_answer_holds WHERE owner_key = ? "
+                            "AND body_sha256 = ? AND template_sha256 = ? AND model = ? "
+                            "AND admission_revision = ? AND envelope_digest = ? "
+                            "AND prompt_sender_kind = ? AND prompt_context_digest = ?",
+                            (
+                                key,
+                                body_sha256,
+                                template_sha256,
+                                model,
+                                admission_revision,
+                                envelope_digest,
+                                row["prompt_sender_kind"],
+                                row["prompt_context_digest"],
+                            ),
+                        )
+                        continue
+                    if not _rendered_template_matches(
+                        row["rendered_template_sha256"],
+                        expected_rendered_sha256=rendered_template_sha256,
+                    ):
+                        continue
+                    if (
+                        policy["template_sha256"] != template_sha256
+                        or policy["default_model"] != model
+                        or policy["revision"] != admission_revision
+                        or int(policy["epoch"]) != int(row["policy_epoch"])
+                        or int(row["creator_generation"]) != owner.enrollment_generation
+                        or row["engine_version"] != engine_version
+                    ):
+                        continue
+                    # The CALLER decides whether this code is a model answer it
+                    # may replay (``screening._ANSWER_HOLD_CACHEABLE``).
+                    code = row["hold_code"]
+                    if not isinstance(code, str):
+                        continue
+                    failure_class = row["failure_class"]
+                    return (code, failure_class if isinstance(failure_class, str) else None)
+                return None
         except sqlite3.Error as error:
             raise StoreRefused("state_busy", str(error)) from None
         except StoreRefused:
@@ -9803,19 +10210,20 @@ class Store:
         failure_class: str | None = None,
         rendered_template_sha256: str = "",
         prompt_sender_kind: str = "",
+        prompt_context_digest: str = "",
+        prompt_trust_tier: str = "",
     ) -> None:
         """Cache ONE model-answer hold under the verdict cache's own key.
 
         REPLACEABLE, not write-once: a row is overwritten exactly when a read
         would refuse to serve it — a different policy epoch, a different creator
         generation, a different screening engine version, or a different
-        rendered template hash. Write-once was the
-        first shape and it silently disabled the cache: a policy rollback, an
-        epoch bump caused only by an approved-serving-model edit, or a
-        re-enrollment left an UNSERVABLE row occupying the key, so every later
-        pass re-drew the body and this table made no difference at all. Within
-        one (epoch, generation, engine, rendered template) the first answer
-        still wins, which is what keeps the outcome from depending on draw order.
+        rendered template hash. Distinct ``(prompt_sender_kind,
+        prompt_context_digest)`` tuples are part of the primary key so they
+        NEVER collide or overwrite each other (Security S-7). Within one
+        ``(epoch, generation, engine, rendered template, sender_kind,
+        context_digest)`` the first answer still wins, which is what keeps the
+        outcome from depending on draw order.
 
         The same statement prunes every other row for this body whose epoch or
         generation is stale, so a republished policy does not leave unreadable
@@ -9855,16 +10263,18 @@ class Store:
                     "INSERT INTO screening_answer_holds (owner_key, body_sha256, template_sha256, "
                     "model, admission_revision, envelope_digest, hold_code, prompt_version, "
                     "failure_class, engine_version, rendered_template_sha256, prompt_sender_kind, "
+                    "prompt_context_digest, prompt_trust_tier, "
                     "policy_epoch, creator_generation, created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT (owner_key, body_sha256, template_sha256, model, "
-                    "admission_revision, envelope_digest) DO UPDATE SET "
+                    "admission_revision, envelope_digest, prompt_sender_kind, "
+                    "prompt_context_digest) DO UPDATE SET "
                     "hold_code = excluded.hold_code, "
                     "prompt_version = excluded.prompt_version, "
                     "failure_class = excluded.failure_class, "
                     "engine_version = excluded.engine_version, "
                     "rendered_template_sha256 = excluded.rendered_template_sha256, "
-                    "prompt_sender_kind = excluded.prompt_sender_kind, "
+                    "prompt_trust_tier = excluded.prompt_trust_tier, "
                     "policy_epoch = excluded.policy_epoch, "
                     "creator_generation = excluded.creator_generation, "
                     "created_at = excluded.created_at "
@@ -9872,9 +10282,7 @@ class Store:
                     "OR screening_answer_holds.creator_generation <> excluded.creator_generation "
                     "OR screening_answer_holds.engine_version <> excluded.engine_version "
                     "OR screening_answer_holds.rendered_template_sha256 <> "
-                    "excluded.rendered_template_sha256 "
-                    "OR screening_answer_holds.prompt_sender_kind <> "
-                    "excluded.prompt_sender_kind",
+                    "excluded.rendered_template_sha256",
                     (
                         key,
                         body_sha256,
@@ -9888,6 +10296,8 @@ class Store:
                         engine_version,
                         str(rendered_template_sha256 or ""),
                         str(prompt_sender_kind or ""),
+                        str(prompt_context_digest or ""),
+                        str(prompt_trust_tier or ""),
                         expected_epoch,
                         owner.enrollment_generation,
                         time.time(),
@@ -10020,6 +10430,12 @@ class Store:
         failure_class: str | None = None,
         rendered_template_sha256: str | None = None,
         prompt_sender_kind: str | None = None,
+        sender_account_id: str | None = None,
+        conversation_id: str | None = None,
+        thread_root_id: str | None = None,
+        prompt_context_digest: str | None = None,
+        prompt_trust_tier: str | None = None,
+        prompt_addressed: str | None = None,
         privacy_decision_id: str | None = None,
     ) -> None:
         """Commit ONE logical outcome, fenced on every binding that matters.
@@ -10098,9 +10514,17 @@ class Store:
                     decision_id=privacy_decision_id,
                 )
             key = _owner_key(owner)
+            attempt_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(screening_attempts)").fetchall()
+            }
+            attempt_sender_col = (
+                "sender_account_id"
+                if "sender_account_id" in attempt_cols
+                else "NULL AS sender_account_id"
+            )
             attempt = conn.execute(
-                "SELECT kind, message_id, fingerprint, committed_message_id "
-                "FROM screening_attempts "
+                f"SELECT kind, message_id, fingerprint, committed_message_id, "
+                f"{attempt_sender_col} FROM screening_attempts "
                 "WHERE attempt_id = ? AND owner_key = ?",
                 (attempt_id, key),
             ).fetchone()
@@ -10258,6 +10682,40 @@ class Store:
                     if isinstance(prompt_sender_kind, str) and prompt_sender_kind
                     else None
                 )
+                fresh_sender_account = (
+                    sender_account_id
+                    if isinstance(sender_account_id, str) and sender_account_id
+                    else (
+                        attempt["sender_account_id"]
+                        if isinstance(attempt["sender_account_id"], str)
+                        and attempt["sender_account_id"]
+                        else None
+                    )
+                )
+                fresh_conv_id = (
+                    conversation_id
+                    if isinstance(conversation_id, str) and conversation_id
+                    else None
+                )
+                fresh_thread_root = (
+                    thread_root_id if isinstance(thread_root_id, str) and thread_root_id else None
+                )
+                fresh_ctx_digest = (
+                    prompt_context_digest
+                    if isinstance(prompt_context_digest, str) and prompt_context_digest
+                    else None
+                )
+                fresh_trust_tier = (
+                    prompt_trust_tier
+                    if isinstance(prompt_trust_tier, str) and prompt_trust_tier in _TRUST_TIERS
+                    else None
+                )
+                fresh_addressed = (
+                    prompt_addressed
+                    if isinstance(prompt_addressed, str)
+                    and prompt_addressed in _PROMPT_ADDRESSED_VALUES
+                    else None
+                )
                 if existing is not None:
                     same = (
                         existing["verdict"] == receipt.verdict
@@ -10306,6 +10764,12 @@ class Store:
                                 "rendered_template_sha256": fresh_rendered,
                                 "screener_preferred": 1,
                                 "prompt_sender_kind": fresh_sender_kind,
+                                "sender_account_id": fresh_sender_account,
+                                "conversation_id": fresh_conv_id,
+                                "thread_root_id": fresh_thread_root,
+                                "prompt_context_digest": fresh_ctx_digest,
+                                "prompt_trust_tier": fresh_trust_tier,
+                                "prompt_addressed": fresh_addressed,
                             },
                         )
                     elif not same and transition != "replay":
@@ -10325,8 +10789,10 @@ class Store:
                         "template_sha256, prompt_version, model, verdict, categories, "
                         "envelope_digest, admission_revision, policy_epoch, "
                         "creator_generation, created_at, rendered_template_sha256, "
-                        "screener_preferred, prompt_sender_kind) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "screener_preferred, prompt_sender_kind, sender_account_id, "
+                        "conversation_id, thread_root_id, prompt_context_digest, "
+                        "prompt_trust_tier, prompt_addressed) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             key,
                             message_id,
@@ -10350,6 +10816,12 @@ class Store:
                             fresh_rendered,
                             1 if receipt.screener_preferred is True else 0,
                             fresh_sender_kind,
+                            fresh_sender_account,
+                            fresh_conv_id,
+                            fresh_thread_root,
+                            fresh_ctx_digest,
+                            fresh_trust_tier,
+                            fresh_addressed,
                         ),
                     )
                 conn.execute(
@@ -12069,6 +12541,9 @@ class Store:
         # byte-identical. Written at insert (and by the one-shot backfill, which
         # touches only never-notified rows); never updated afterwards.
         ("work_scope_decisions", "sender_kind", "TEXT"),
+        # Closed v10 sender trust tier captured at decision write time for
+        # owner audit/display only (never enters signed release payloads).
+        ("work_scope_decisions", "trust_tier", "TEXT"),
         ("owner_releases", "screener_verdict", "TEXT NOT NULL DEFAULT ''"),
         ("owner_releases", "screener_hop", "INTEGER NOT NULL DEFAULT -1"),
         ("owner_releases", "screener_preferred", "INTEGER NOT NULL DEFAULT 0"),
@@ -12105,6 +12580,11 @@ class Store:
         hold_code: str = "",
         screener_reason: str | None = None,
         sender_kind: str = "",
+        trust_tier: str | None = None,
+        eligible: bool | None = None,
+        ineligible_reason: str | None = None,
+        max_model_holds: int | None = None,
+        model_hold_window_s: float | None = None,
     ) -> dict[str, Any]:
         """Write the decision row ONCE; a re-drive keeps the first (eligibility is fixed).
 
@@ -12147,9 +12627,40 @@ class Store:
             code = hold_code or hr.WORK_SCOPE_HOLD
             if code not in hr.RELEASABLE_HOLD_CODES:
                 raise StoreRefused("invalid_decision", "hold code is not releasable")
+            norm_sender_kind = sender_kind if sender_kind in ("human", "agent") else None
             reason: str | None = None
             if code in hr.REVIEW_HOLD_CODES:
-                pass
+                # Security S-10 / Review R-3 / Security S-6: enforce the
+                # principal-scoped ``model_hold`` click-fatigue budget ATOMICALLY
+                # inside this BEGIN IMMEDIATE transaction, counting ONLY
+                # ``eligible = 1`` rows for ``(owner_key, sender_digest,
+                # sender_kind)`` so concurrent passes cannot race past the cap
+                # and human/agent principals sharing an account never starve
+                # each other.
+                if eligible is False:
+                    reason = ineligible_reason or hr.INELIGIBLE_MODEL_HOLD_BUDGET
+                elif code == "model_hold" and max_model_holds is not None:
+                    window = (
+                        hr.MODEL_HOLD_BUDGET_WINDOW_S
+                        if model_hold_window_s is None
+                        else max(0.0, float(model_hold_window_s))
+                    )
+                    if norm_sender_kind is None:
+                        mh_spent = conn.execute(
+                            "SELECT COUNT(*) FROM work_scope_decisions WHERE owner_key = ? "
+                            "AND sender_digest = ? AND sender_kind IS NULL "
+                            "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                            (key, sender_digest, float(now) - window),
+                        ).fetchone()[0]
+                    else:
+                        mh_spent = conn.execute(
+                            "SELECT COUNT(*) FROM work_scope_decisions WHERE owner_key = ? "
+                            "AND sender_digest = ? AND sender_kind = ? "
+                            "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                            (key, sender_digest, norm_sender_kind, float(now) - window),
+                        ).fetchone()[0]
+                    if int(mh_spent) >= max(0, int(max_model_holds)):
+                        reason = ineligible_reason or hr.INELIGIBLE_MODEL_HOLD_BUDGET
             elif not screener_preferred:
                 # Amendment 2: only trusted PREFERRED-stage provenance is releasable;
                 # a later preferred Opus qualifies, an ordinary cascade Opus does not.
@@ -12175,8 +12686,8 @@ class Store:
                 "template_sha256, prompt_version, categories, policy_epoch, "
                 "creator_generation, sender_digest, eligible, ineligible_reason, created_at, "
                 "screener_verdict, screener_hop, screener_preferred, screener_reason, "
-                "sender_kind) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "sender_kind, trust_tier) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     message_id,
@@ -12199,7 +12710,12 @@ class Store:
                     int(screener_hop),
                     1 if screener_preferred else 0,
                     capped_screener_reason(screener_reason),
-                    sender_kind if sender_kind in ("human", "agent") else None,
+                    norm_sender_kind,
+                    (
+                        trust_tier
+                        if isinstance(trust_tier, str) and trust_tier in _TRUST_TIERS
+                        else None
+                    ),
                 ),
             )
             row = conn.execute(
@@ -12282,6 +12798,284 @@ class Store:
             "ORDER BY created_at",
             (_owner_key(owner), owner.enrollment_generation),
         )
+
+    _UNSET_MODEL_HOLD_KIND: object = object()
+
+    def recent_model_hold_count(
+        self,
+        owner: OwnerSnapshot,
+        *,
+        sender_digest: str,
+        sender_kind: Any = _UNSET_MODEL_HOLD_KIND,
+        window_s: float = 24 * 3600.0,
+        now: float | None = None,
+    ) -> int:
+        """Count recent ``eligible = 1`` ``model_hold`` decisions for one principal.
+
+        Read-only over an existing store; an absent table or store reads ``0``.
+        Always filters ``eligible = 1`` so over-budget / unnotified rows never
+        consume future budget (Review R-3). When ``sender_kind`` is supplied,
+        scopes strictly to ``sender_kind = ?`` for ``human``/``agent`` and
+        ``sender_kind IS NULL`` for unknown/integration/unattributed rows so
+        principals sharing an ``account_id`` never starve each other (S-6).
+        """
+
+        stamp = time.time() if now is None else float(now)
+        cutoff = stamp - max(0.0, float(window_s))
+        owner_key = _owner_key(owner)
+        digest_str = str(sender_digest or "")
+        if sender_kind is self._UNSET_MODEL_HOLD_KIND:
+            rows = self._work_scope_rows(
+                "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                "WHERE owner_key = ? AND sender_digest = ? AND hold_code = 'model_hold' "
+                "AND eligible = 1 AND created_at > ?",
+                (owner_key, digest_str, cutoff),
+            )
+            return int(rows[0]["n"]) if rows else 0
+        norm_kind = sender_kind if sender_kind in ("human", "agent") else None
+        with self._connect_readonly() as conn:
+            if conn is None:
+                return 0
+            try:
+                cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(work_scope_decisions)").fetchall()
+                }
+                if not cols:
+                    return 0
+                if "sender_kind" not in cols:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                        "WHERE owner_key = ? AND sender_digest = ? AND hold_code = 'model_hold' "
+                        "AND eligible = 1 AND created_at > ?",
+                        (owner_key, digest_str, cutoff),
+                    ).fetchone()
+                elif norm_kind is None:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                        "WHERE owner_key = ? AND sender_digest = ? AND sender_kind IS NULL "
+                        "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                        (owner_key, digest_str, cutoff),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM work_scope_decisions "
+                        "WHERE owner_key = ? AND sender_digest = ? AND sender_kind = ? "
+                        "AND hold_code = 'model_hold' AND eligible = 1 AND created_at > ?",
+                        (owner_key, digest_str, norm_kind, cutoff),
+                    ).fetchone()
+                return int(row["n"]) if row is not None else 0
+            except sqlite3.OperationalError:
+                return 0
+
+    def compute_sender_trust_tier(
+        self,
+        owner: OwnerSnapshot,
+        *,
+        sender_account_id: str | None,
+        prompt_sender_kind: str | None,
+        now: float | None = None,
+    ) -> str:
+        """Compute deterministic principal-scoped trust tier for one sender.
+
+        Keyed strictly on ``(owner_key, sender_account_id, prompt_sender_kind)``:
+        ``human`` and ``agent`` principals sharing an ``account_id`` are NEVER
+        pooled, and missing ``sender_account_id`` or sender classes outside
+        ``{"human", "agent"}`` (integrations, unknown) ALWAYS fail closed to
+        ``"untrusted"``.
+        """
+
+        if not isinstance(sender_account_id, str) or not sender_account_id.strip():
+            return "untrusted"
+        if prompt_sender_kind not in ("human", "agent"):
+            return "untrusted"
+        if not self._path.exists():
+            return "new"
+
+        from local_operator.team_bridge.hold_release import (
+            sender_digest as _sender_digest,
+        )
+
+        stamp = time.time() if now is None else float(now)
+        upper_bound = now is not None
+        window_floor = stamp - TRUST_WINDOW_S
+        hard_reject_floor = stamp - TRUST_CAUTION_HARD_REJECT_WINDOW_S
+        discard_24h_floor = stamp - TRUST_CAUTION_DISCARD_24H_S
+        discard_7d_floor = stamp - TRUST_CAUTION_DISCARD_7D_S
+        key = _owner_key(owner)
+        digest = _sender_digest(sender_account_id)
+
+        try:
+            with self._connect() as conn:
+                self._init(conn)
+                self._ensure_trust_ledger_ready(conn)
+                receipt_cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(screening_receipts)").fetchall()
+                }
+                if (
+                    "sender_account_id" not in receipt_cols
+                    or "prompt_sender_kind" not in receipt_cols
+                ):
+                    return "new"
+                addressed_col = (
+                    "r.prompt_addressed"
+                    if "prompt_addressed" in receipt_cols
+                    else "NULL AS prompt_addressed"
+                )
+                tables = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                if "body_reservations" in tables:
+                    mention_subquery = (
+                        "(SELECT MAX(b.mention) FROM body_reservations b "
+                        "WHERE b.owner_key = r.owner_key AND b.message_id = r.message_id) "
+                        "AS res_mention"
+                    )
+                else:
+                    mention_subquery = "NULL AS res_mention"
+
+                upper_sql = " AND r.created_at <= ?" if upper_bound else ""
+                receipt_params: list[Any] = [
+                    key,
+                    sender_account_id,
+                    prompt_sender_kind,
+                    window_floor,
+                ]
+                if upper_bound:
+                    receipt_params.append(stamp)
+                rows = conn.execute(
+                    f"SELECT r.verdict, r.categories, r.created_at, {addressed_col}, "
+                    f"date(r.created_at, 'unixepoch') AS utc_day, {mention_subquery} "
+                    "FROM screening_receipts r "
+                    "WHERE r.owner_key = ? AND r.sender_account_id = ? "
+                    f"AND r.prompt_sender_kind = ? AND r.created_at >= ?{upper_sql}",
+                    tuple(receipt_params),
+                ).fetchall()
+
+                allows = 0
+                allow_days: set[str] = set()
+                non_ambient_allows = 0
+                hard_sec_rejects = 0
+                recent_hard_sec_reject = False
+
+                for row in rows:
+                    verdict = row["verdict"]
+                    created_at = float(row["created_at"])
+                    if verdict == "reject":
+                        try:
+                            cats = json.loads(row["categories"])
+                        except (TypeError, ValueError):
+                            cats = []
+                        if isinstance(cats, list) and any(
+                            isinstance(c, str) and c in HARD_SECURITY_CATEGORIES for c in cats
+                        ):
+                            hard_sec_rejects += 1
+                            if created_at >= hard_reject_floor:
+                                recent_hard_sec_reject = True
+                    elif verdict == "allow":
+                        allows += 1
+                        utc_day = row["utc_day"]
+                        if isinstance(utc_day, str) and utc_day:
+                            allow_days.add(utc_day)
+                        addressed = str(row["prompt_addressed"] or "")
+                        if addressed in ("direct", "thread"):
+                            non_ambient_allows += 1
+                        elif addressed in ("ambient", "everyone"):
+                            pass
+                        else:
+                            res_mention = row["res_mention"]
+                            if res_mention is None or int(res_mention) == 1:
+                                non_ambient_allows += 1
+
+                if recent_hard_sec_reject:
+                    return "caution"
+
+                if "owner_releases" in tables and "work_scope_decisions" in tables:
+                    ws_cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(work_scope_decisions)").fetchall()
+                    }
+                    attempt_cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(screening_attempts)").fetchall()
+                    }
+                    if "sender_kind" in ws_cols:
+                        if "sender_kind" in attempt_cols:
+                            kind_expr = (
+                                "COALESCE(d.sender_kind, ("
+                                "  SELECT a.sender_kind FROM screening_attempts a "
+                                "  WHERE a.owner_key = r.owner_key "
+                                "    AND a.message_id = r.message_id "
+                                "    AND a.sender_kind IS NOT NULL "
+                                "  ORDER BY a.at DESC LIMIT 1"
+                                "))"
+                            )
+                        else:
+                            kind_expr = "d.sender_kind"
+                    elif "sender_kind" in attempt_cols:
+                        kind_expr = (
+                            "(SELECT a.sender_kind FROM screening_attempts a "
+                            "WHERE a.owner_key = r.owner_key "
+                            "  AND a.message_id = r.message_id "
+                            "  AND a.sender_kind IS NOT NULL "
+                            "ORDER BY a.at DESC LIMIT 1)"
+                        )
+                    else:
+                        kind_expr = "NULL"
+
+                    discard_upper_sql = " AND r.decided_at <= ?" if upper_bound else ""
+                    discard_params: list[Any] = [
+                        key,
+                        digest,
+                        prompt_sender_kind,
+                        discard_7d_floor,
+                    ]
+                    if upper_bound:
+                        discard_params.append(stamp)
+                    discard_rows = conn.execute(
+                        "SELECT r.decided_at FROM owner_releases r "
+                        "JOIN work_scope_decisions d "
+                        "  ON d.owner_key = r.owner_key AND d.message_id = r.message_id "
+                        "WHERE r.owner_key = ? AND r.word = 'discard' "
+                        "  AND COALESCE(r.outcome, '') NOT LIKE 'refused:%' "
+                        "  AND d.sender_digest = ? "
+                        f"  AND {kind_expr} = ? "
+                        f"  AND r.decided_at >= ?{discard_upper_sql}",
+                        tuple(discard_params),
+                    ).fetchall()
+                    discards_7d = len(discard_rows)
+                    discards_24h = sum(
+                        1 for dr in discard_rows if float(dr["decided_at"]) >= discard_24h_floor
+                    )
+                    if discards_24h >= 1 or discards_7d >= 2:
+                        return "caution"
+
+                reject_rate = hard_sec_rejects / max(1, allows + hard_sec_rejects)
+                if (
+                    allows >= 20
+                    and len(allow_days) >= 7
+                    and non_ambient_allows >= 5
+                    and reject_rate < 0.05
+                ):
+                    return "established"
+                if allows >= 5 and len(allow_days) >= 2 and reject_rate < 0.05:
+                    return "active"
+                return "new"
+        except (sqlite3.Error, StoreRefused):
+            # Fail closed on DB/lock error (Security S-2): never silently admit
+            # an unverified sender into ``"new"`` / v10 batching when history
+            # (72h hard-security rejects / owner discards) could not be read.
+            return (
+                "caution"
+                if isinstance(sender_account_id, str)
+                and sender_account_id.strip()
+                and prompt_sender_kind in ("human", "agent")
+                else "untrusted"
+            )
 
     def _mark_work_scope(
         self, owner: OwnerSnapshot, message_id: str, assignments: str, stamps: tuple[float, ...]
@@ -12597,7 +13391,12 @@ class Store:
                 ).fetchone()
             )
             if replaced is not None:
-                return {"stale": True, "force_review": False, "superseded": ()}
+                return {
+                    "stale": True,
+                    "force_review": False,
+                    "superseded": (),
+                    "prior_subjects": (),
+                }
             subjects = [original_id] + [
                 str(row["message_id"])
                 for row in conn.execute(
@@ -12674,7 +13473,12 @@ class Store:
                 )
                 superseded.append(subject)
                 force_review = True
-            return {"stale": False, "force_review": force_review, "superseded": tuple(superseded)}
+            return {
+                "stale": False,
+                "force_review": force_review,
+                "superseded": tuple(superseded),
+                "prior_subjects": tuple(subjects),
+            }
 
     def edit_supersession(self, owner: OwnerSnapshot, message_id: str) -> dict[str, Any] | None:
         """The write-once supersession of ``message_id`` under the live generation."""
@@ -13214,6 +14018,11 @@ class Store:
         receipt: ScreeningReceipt,
         envelope_digest: str,
         expected_epoch: int,
+        sender_account_id: str | None = None,
+        conversation_id: str | None = None,
+        thread_root_id: str | None = None,
+        prompt_sender_kind: str | None = None,
+        prompt_addressed: str | None = None,
     ) -> None:
         """Commit an owner-release receipt: ``finish_screening``'s fences, no attempt.
 
@@ -13285,7 +14094,34 @@ class Store:
                             # no prompt was rendered and no model answered.
                             "rendered_template_sha256": None,
                             "screener_preferred": None,
-                            "prompt_sender_kind": None,
+                            "prompt_sender_kind": (
+                                prompt_sender_kind
+                                if isinstance(prompt_sender_kind, str) and prompt_sender_kind
+                                else existing["prompt_sender_kind"]
+                            ),
+                            "sender_account_id": (
+                                sender_account_id
+                                if isinstance(sender_account_id, str) and sender_account_id
+                                else existing["sender_account_id"]
+                            ),
+                            "conversation_id": (
+                                conversation_id
+                                if isinstance(conversation_id, str) and conversation_id
+                                else existing["conversation_id"]
+                            ),
+                            "thread_root_id": (
+                                thread_root_id
+                                if isinstance(thread_root_id, str) and thread_root_id
+                                else existing["thread_root_id"]
+                            ),
+                            "prompt_context_digest": None,
+                            "prompt_trust_tier": None,
+                            "prompt_addressed": (
+                                prompt_addressed
+                                if isinstance(prompt_addressed, str)
+                                and prompt_addressed in _PROMPT_ADDRESSED_VALUES
+                                else existing["prompt_addressed"]
+                            ),
                         },
                     )
             else:
@@ -13293,7 +14129,9 @@ class Store:
                     "INSERT INTO screening_receipts (owner_key, message_id, body_sha256, "
                     "template_sha256, prompt_version, model, verdict, categories, "
                     "envelope_digest, admission_revision, policy_epoch, "
-                    "creator_generation, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "creator_generation, created_at, prompt_sender_kind, sender_account_id, "
+                    "conversation_id, thread_root_id, prompt_addressed) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         key,
                         message_id,
@@ -13308,6 +14146,32 @@ class Store:
                         int(expected_epoch),
                         owner.enrollment_generation,
                         time.time(),
+                        (
+                            prompt_sender_kind
+                            if isinstance(prompt_sender_kind, str) and prompt_sender_kind
+                            else None
+                        ),
+                        (
+                            sender_account_id
+                            if isinstance(sender_account_id, str) and sender_account_id
+                            else None
+                        ),
+                        (
+                            conversation_id
+                            if isinstance(conversation_id, str) and conversation_id
+                            else None
+                        ),
+                        (
+                            thread_root_id
+                            if isinstance(thread_root_id, str) and thread_root_id
+                            else None
+                        ),
+                        (
+                            prompt_addressed
+                            if isinstance(prompt_addressed, str)
+                            and prompt_addressed in _PROMPT_ADDRESSED_VALUES
+                            else None
+                        ),
                     ),
                 )
             if (

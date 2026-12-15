@@ -51797,6 +51797,12 @@ class OperatorApp(App[None]):
             for part in _keymap.painted_key("keymap.cycle_effort", self._keymap).split(",")
         }
         if "shift+tab" in live_keys:
+            if self.screen is not self.screen_stack[0] and type(self.screen).__name__ in (
+                "GuardScreen",
+                "GuardWorkScreen",
+            ):
+                self.screen.focus_previous()
+                return
             if self._team_form is not None:
                 self._team_form.action_previous_field()
                 return

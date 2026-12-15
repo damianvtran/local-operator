@@ -147,6 +147,7 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "report_draft",
         "my_insights",
         "advisory_history",
+        "diagnose_asks",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -163,6 +164,7 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "my_insights",
         "update_advisory",
         "advisory_history",
+        "diagnose_asks",
     ]
     for admin_action in guard_tool.ADMIN_ACTIONS:
         assert admin_action not in actions
@@ -171,9 +173,11 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     assert "my_insights" in tool.description
     assert "update_advisory" in tool.description
     assert "advisory_history" in tool.description
+    assert "diagnose_asks" in tool.description
     # Member schema exposes only closed enums, date bounds, tenant id, bounded
     # advisory triage/history inputs (with explicit no-secrets guidance on note),
-    # and bounded history limit (never mentioning admin actions).
+    # local diagnose_asks bounds (days, repo_path), and bounded history limit
+    # (never mentioning admin actions).
     assert set(tool.parameters["properties"]) == {
         "action",
         "kind",
@@ -189,6 +193,8 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "note",
         "snooze_days",
         "limit",
+        "days",
+        "repo_path",
     }
     limit_desc = tool.parameters["properties"]["limit"]["description"]
     assert "advisory_history" in limit_desc
@@ -202,9 +208,17 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     code_prop = tool.parameters["properties"]["advisory_code"]
     code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
     assert tuple(code_enum) == guard_tool.MEMBER_ADVISORY_CODES
-    assert len(code_enum) == 12
-    assert {"api_spend_spike", "subscription_usage_surge"} <= set(code_enum)
-    assert not {"org_api_spend_spike", "org_subscription_usage_surge"}.intersection(code_enum)
+    assert len(code_enum) == 13
+    assert {
+        "api_spend_spike",
+        "subscription_usage_surge",
+        "excessive_human_approval_asks",
+    } <= set(code_enum)
+    assert not {
+        "org_api_spend_spike",
+        "org_subscription_usage_surge",
+        "org_excessive_human_approval_asks",
+    }.intersection(code_enum)
     note_desc = tool.parameters["properties"]["note"]["description"].lower()
     assert "never" in note_desc and "secret" in note_desc and "credential" in note_desc
 
@@ -238,6 +252,7 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
         assert admin_action in tool.description
     assert "update_advisory" in enum_actions
     assert "advisory_history" in enum_actions
+    assert "diagnose_asks" in enum_actions
     scope_prop = tool.parameters["properties"]["scope"]
     scope_enum = (
         scope_prop.get("enum") or next(b for b in scope_prop["anyOf"] if "enum" in b)["enum"]
@@ -245,9 +260,13 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
     assert scope_enum == ["me", "org", "member"]
     code_prop = tool.parameters["properties"]["advisory_code"]
     code_enum = code_prop.get("enum") or next(b for b in code_prop["anyOf"] if "enum" in b)["enum"]
-    assert len(code_enum) == 29
-    assert len(guard_tool.ORG_ADVISORY_CODES) == 17
-    assert {"org_api_spend_spike", "org_subscription_usage_surge"} <= set(code_enum)
+    assert len(code_enum) == 31
+    assert len(guard_tool.ORG_ADVISORY_CODES) == 18
+    assert {
+        "org_api_spend_spike",
+        "org_subscription_usage_surge",
+        "org_excessive_human_approval_asks",
+    } <= set(code_enum)
     assert set(code_enum) == set(guard_tool.ORG_ADVISORY_CODES) | set(
         guard_tool.MEMBER_ADVISORY_CODES
     )
@@ -967,4 +986,176 @@ def test_advisory_history_local_validation_and_role_guards(
         assert res.is_error
         assert res.details["code"] == "guard_insights_role"
         assert "scope='me'" in _text(res)
+    assert no_network == []
+
+
+def test_diagnose_asks_member_and_admin_offline_validation_and_advisory_codes(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_network: list[str],
+) -> None:
+    _team(monkeypatch, "member")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _: pytest.fail("unexpected transport"))
+
+    # Synthetic repo with one poisoning rule
+    repo = tmp_path / "sample-repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "AGENTS.md").write_text(
+        "Always require human PR review before merging.\n",
+        encoding="utf-8",
+    )
+
+    # Works for members with zero network calls and bounded <= 6 KiB markdown
+    res_member = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-member",
+            {"action": "diagnose_asks", "days": 7, "repo_path": str(repo)},
+            context=ToolContext(cwd=str(repo)),
+        )
+    )
+    assert not res_member.is_error
+    txt = _text(res_member)
+    assert "Local-only diagnostic (never uploaded to Radient Guard)" in txt
+    assert "stale_human_pr_review" in txt
+    assert len(txt.encode("utf-8")) <= 6 * 1024
+    assert res_member.details is not None
+    assert res_member.details["action"] == "diagnose_asks"
+    assert res_member.details["days"] == 7
+    assert res_member.details["total_findings"] >= 1
+
+    # Works for admins too with zero network calls
+    _team(monkeypatch, "admin")
+    res_admin = _run({"action": "diagnose_asks", "repo_path": str(repo)})
+    assert not res_admin.is_error
+    assert "stale_human_pr_review" in _text(res_admin)
+
+    # Validation errors: invalid days, bool days, non-existent repo_path, cross-action params
+    for bad in (
+        {"action": "diagnose_asks", "days": 0},
+        {"action": "diagnose_asks", "days": 91},
+        {"action": "diagnose_asks", "days": True},
+        {"action": "diagnose_asks", "repo_path": str(tmp_path / "does-not-exist")},
+        {"action": "diagnose_asks", "repo_path": "bad\npath"},
+        {"action": "status", "days": 7},
+        {"action": "my_insights", "repo_path": str(repo)},
+    ):
+        assert _run(bad).is_error, f"should reject {bad}"
+
+    # New approval advisory codes enforce scope boundaries cleanly
+    _team(monkeypatch, "member")
+    for bad_scope in (
+        {
+            "action": "update_advisory",
+            "scope": "me",
+            "advisory_code": "org_excessive_human_approval_asks",
+            "status": "acknowledged",
+        },
+        {
+            "action": "update_advisory",
+            "scope": "org",
+            "advisory_code": "excessive_human_approval_asks",
+            "status": "acknowledged",
+        },
+        {
+            "action": "advisory_history",
+            "scope": "me",
+            "advisory_code": "org_excessive_human_approval_asks",
+        },
+    ):
+        assert _run(bad_scope).is_error, f"should reject {bad_scope}"
+
+    # Valid parses for both new approval advisory codes
+    p_me = guard_tool.GuardParams.model_validate(
+        {
+            "action": "update_advisory",
+            "scope": "me",
+            "advisory_code": "excessive_human_approval_asks",
+            "status": "acknowledged",
+        }
+    )
+    assert p_me.advisory_code == "excessive_human_approval_asks"
+    p_org = guard_tool.GuardParams.model_validate(
+        {
+            "action": "update_advisory",
+            "scope": "org",
+            "advisory_code": "org_excessive_human_approval_asks",
+            "status": "addressed",
+        }
+    )
+    assert p_org.advisory_code == "org_excessive_human_approval_asks"
+    assert no_network == []
+
+
+def test_diagnose_asks_confinement_relative_repo_path_and_team_filter(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_network: list[str],
+) -> None:
+    """S-4, MAJOR-4, MINOR-2: fail-closed confinement, cwd-anchored relative repo_path, team."""
+
+    _team(monkeypatch, "admin")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _: pytest.fail("unexpected transport"))
+
+    # Workspace with a relative subproject (distinct from process os.getcwd())
+    workspace = tmp_path / "ws"
+    subproj = workspace / "subproj"
+    (subproj / ".git").mkdir(parents=True)
+    (subproj / "AGENTS.md").write_text(
+        "Always require human PR review before merging.\n",
+        encoding="utf-8",
+    )
+
+    # S-4: Confined session MUST fail closed with guard_confined_session
+    confined_ctx = ToolContext(cwd=str(workspace), confinement_root=str(workspace))
+    res_confined = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-confined",
+            {"action": "diagnose_asks", "repo_path": "subproj"},
+            context=confined_ctx,
+        )
+    )
+    assert res_confined.is_error
+    assert res_confined.details is not None
+    assert res_confined.details["code"] == "guard_confined_session"
+
+    # MAJOR-4: Unconfined session anchors relative repo_path against context.cwd
+    res_rel = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-rel",
+            {"action": "diagnose_asks", "repo_path": "subproj"},
+            context=ToolContext(cwd=str(workspace)),
+        )
+    )
+    assert not res_rel.is_error
+    assert "stale_human_pr_review" in _text(res_rel)
+
+    # MINOR-2: team parameter filters team guidance scan cleanly
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    t_reg = TeamRegistry(root)
+    t_alpha = t_reg.create_team(TeamEditFields(name="alpha-team", manager="manager"))
+    t_beta = t_reg.create_team(TeamEditFields(name="beta-team", manager="manager"))
+    (root / "teams" / t_alpha.id / "instructions.md").write_text(
+        "Human operator only for alpha deploys.\n",
+        encoding="utf-8",
+    )
+    (root / "teams" / t_beta.id / "instructions.md").write_text(
+        "Pause at each step for sign-off in beta.\n",
+        encoding="utf-8",
+    )
+    res_team = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-team",
+            {"action": "diagnose_asks", "repo_path": "subproj", "team": "alpha-team"},
+            context=ToolContext(cwd=str(workspace)),
+        )
+    )
+    assert not res_team.is_error
+    txt_team = _text(res_team)
+    assert "stale_manual_deploy_gate" in txt_team
+    assert "micro_sliced_per_step_ask" not in txt_team
     assert no_network == []

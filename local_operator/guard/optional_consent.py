@@ -25,9 +25,9 @@ from . import consent_op, install_key
 from .work_scope import account_id_for_config
 
 logger = logging.getLogger(__name__)
-SAFETY = "work_safety_signals"
-AI = "advisory_processor"
-KEYS = {SAFETY: "guard_work_safety_v1", AI: AI}
+SAFETY = c.SCOPE_WORK_SAFETY
+AI = c.SCOPE_ADVISORY_PROCESSOR
+KEYS = {SAFETY: c.OFFER_WORK_SAFETY_V1, AI: AI}
 PROCESSOR = {
     "processor_id": "openrouter_inferencenet_deepseek_v41_flash_1214_fp8",
     "route_region": "global_gateway_us_inference",
@@ -281,6 +281,10 @@ class OptionalConsent:
         auth = Witness(epoch, data["safety"], data.get("processor")) if data.get("safety") else None
         return Settings(prompt, stops, bool(data["offers"]), auth)
 
+    def managed(self, tenant: str) -> bool:
+        """A typed row owns both purposes, even when expired, stopped or mid-decision."""
+        return self._read(tenant) is not None
+
     def settings(self, tenant: str) -> Settings:
         saved = self._read(tenant)
         if not saved or saved["state"] != c.PROMPT_PENDING:
@@ -366,6 +370,22 @@ class OptionalConsent:
         with closing(self.host.store.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(_TABLE)
+            if not self.host._typed_binding(conn, tenant):
+                # Hand over once. Do not cancel a legacy offline stop or silently
+                # turn a declined safety card into a fresh prompt on upgrade.
+                decision = conn.execute(
+                    "SELECT state FROM guard_optional_declined WHERE tenant=? "
+                    "AND namespace_epoch=? AND card_key=?",
+                    (tenant, base["namespace_epoch"], KEYS[SAFETY]),
+                ).fetchone()
+                if decision:
+                    if decision[0] == "withdraw_pending":
+                        return
+                    if not review:
+                        skip.add(SAFETY)
+                        skips = json.dumps(sorted(skip))
+                conn.execute("DELETE FROM guard_optional_cards WHERE tenant=?", (tenant,))
+                conn.execute("DELETE FROM guard_active_grants WHERE tenant=?", (tenant,))
             current = conn.execute(
                 "SELECT stamp FROM guard_optional WHERE tenant=?", (tenant,)
             ).fetchone()
@@ -418,7 +438,7 @@ class OptionalConsent:
             transport = self.host._resolve_transport()
             install = self.host.enrolled_install_id()
             if transport and install:
-                status = transport.guard_status(tenant, install_id=install)
+                status = c._call_guard_status(transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS)
                 self.observe(
                     tenant, org, status, review=review, skipped=skipped, expected_stamp=stamp
                 )
@@ -497,7 +517,7 @@ class OptionalConsent:
                 transport = self.host._resolve_transport()
                 if not transport:
                     return c.AcceptOutcome("failed", "guard_signed_out")
-                status = transport.guard_status(tenant, install_id=install)
+                status = c._call_guard_status(transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS)
                 fresh = _snapshot(status, base, shown.org_display_name)
                 card = fresh["stops" if shown.removing else "offers"].get(shown.item)
                 if (

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-30T18:29:11Z",
-  "generator_version": "0.113.33",
+  "generated_at": "2026-12-14T23:04:17Z",
+  "generator_version": "0.91.8",
   "source": "https://github.com/damianvtran/local-operator",
   "seeds": [
     {
@@ -9,9 +9,9 @@
       "label": "Aida",
       "description": "Your chief of staff: orchestrates agents and teams on your behalf, keeps an eye on everything in flight, and reports back.",
       "when_to_use": "Handing a request to a team or specialist, starting parallel work across agents, or asking for a status roll-up of everything in flight.",
-      "version": "1.10.2",
-      "instructions_sha256": "bc26a7ca86351a26e205e1259d8fb2933e8a8bae6d39150548154f9ecc7ba227",
-      "instructions_chars": 7754,
+      "version": "1.11.0",
+      "instructions_sha256": "849b22063ae24b14c4015254bf440fecce786420307dd2228efc987f3cf2f617",
+      "instructions_chars": 7969,
       "tools": null,
       "effort": null,
       "delegate": true,

@@ -41376,6 +41376,14 @@ async def execute_ask(
         observation = approval_evidence.current(getattr(context, "session_id", ""))
         if observation is not None:
             observation.asking(questions)
+    # Only an older safety-only turn uses the legacy pause tracker. The
+    # typed path measures a parked card, not merely an awaited callback.
+    _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+    _ask_trace = _guard_rt.current_active_trace() if _guard_rt is not None else None
+    _guard_ask_start_ns = (
+        time.monotonic_ns() if _ask_trace is not None and _ask_trace.safety_only else None
+    )
+    _guard_ask_outcome = "answered"
     try:
         answers = await ask_user(questions)
         if observation is not None:
@@ -41383,7 +41391,24 @@ async def execute_ask(
                 observation.answered = bool(answers)
                 observation.affirmed = len(questions) == 1 and answers == {questions[0].id: ["Yes"]}
     except AskUnavailableError as exc:
+        _guard_ask_outcome = "unavailable"
         return _error(tool_call_id, "ask", str(exc))
+    except asyncio.CancelledError:
+        _guard_ask_outcome = "cancelled"
+        raise
+    except BaseException:
+        _guard_ask_outcome = "error"
+        raise
+    finally:
+        if _guard_ask_start_ns is not None and _guard_ask_outcome != "unavailable":
+            if _guard_rt is not None and _guard_rt.current_active_trace() is _ask_trace:
+                _guard_rt.observe_blocking_ask_pause(
+                    questions,
+                    start_ns=_guard_ask_start_ns,
+                    end_ns=time.monotonic_ns(),
+                    outcome=_guard_ask_outcome,
+                    browser_handoff=bool(params.browser_handoff),
+                )
     if not answers or not any(any(text.strip() for text in chosen) for chosen in answers.values()):
         # One outcome, whether the host answered None (escaped) or handed back
         # a mapping with nothing in it (confirmed an empty multi-select): the

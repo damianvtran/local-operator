@@ -142,7 +142,7 @@ def _seed_producers(root: Path) -> P.GuardProducers:
     return producers
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_baseline_migrates_old_store_without_purging_or_restamping_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
 ) -> None:
@@ -160,6 +160,12 @@ def test_baseline_migrates_old_store_without_purging_or_restamping_rows(
             conn.execute("ALTER TABLE prompts ADD COLUMN namespace_epoch INTEGER")
             conn.execute("INSERT INTO guard_namespace VALUES (1, 3, 0)")
             conn.execute("PRAGMA user_version = 3")
+        elif version == 4:
+            conn.execute(C._NAMESPACE_DDL)
+            conn.execute(C._BOUND_STOP_DDL)
+            conn.execute("ALTER TABLE prompts ADD COLUMN namespace_epoch INTEGER")
+            conn.execute("INSERT INTO guard_namespace VALUES (1, 3, 0)")
+            conn.execute("PRAGMA user_version = 4")
     assert _rows(path, "PRAGMA user_version") == [(version,)]
     path.parent.chmod(0o755)
     path.chmod(0o644)
@@ -169,7 +175,7 @@ def test_baseline_migrates_old_store_without_purging_or_restamping_rows(
     assert _observe(host, 3) is not None
     assert _observe(_host(tmp_path), 3) is not None
     assert _marker(host) == [(3, 0)]
-    assert _rows(path, "PRAGMA user_version") == [(4,)]
+    assert _rows(path, "PRAGMA user_version") == [(5,)]
     assert _rows(path, "SELECT * FROM guard_pending_revokes") == []
     assert _rows(path, "SELECT DISTINCT namespace_epoch FROM prompts") == [(None,)]
     assert host.prompt("unanswered", 1) == old  # existing digest/claim binding unchanged

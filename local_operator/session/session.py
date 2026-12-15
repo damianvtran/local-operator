@@ -48,6 +48,7 @@ import math
 import os
 import re
 import string
+import sys
 import tempfile
 import time
 import uuid
@@ -13561,6 +13562,15 @@ class Session:
         except Exception:  # noqa: BLE001 — analytics is best-effort
             logger.debug("analytics: note_session_name failed", exc_info=True)
 
+    @staticmethod
+    def _clear_detached_guard_context() -> None:
+        """Clear inherited Guard work-session ContextVars in detached asyncio tasks (S-23)."""
+
+        if "local_operator.guard.work_runtime" in sys.modules:
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.clear_detached_work_context()
+
     async def _persist_conversation_name(self) -> None:
         """Journal the title in force (newest entry wins on replay).
 
@@ -13580,6 +13590,7 @@ class Session:
         Left dirty, the write is re-driven by the flush at dispose, so the last
         title a user chose is the one on disk.
         """
+        self._clear_detached_guard_context()
         # A LOOP with a hard cap, not recursion. The chase below is bounded in
         # practice by renames actually landing inside a write, but that is a
         # behavioural assumption about how fast a human types rather than a
@@ -22480,6 +22491,7 @@ class Session:
 
     async def _price_spend_call(self, index: int, usage: Any, provider: str, model_id: str) -> None:
         """Worker-thread half of the per-call correction; never raises."""
+        self._clear_detached_guard_context()
         try:
             micro, known = await asyncio.to_thread(price_call, provider, model_id, usage)
         except Exception:  # noqa: BLE001 — a price is not worth a broken turn
@@ -30379,6 +30391,7 @@ class Session:
         async def _guarded() -> None:
             nonlocal started
             started = True
+            self._clear_detached_guard_context()
             try:
                 await coro
             except asyncio.CancelledError:
@@ -30795,6 +30808,7 @@ class Session:
         self._bridge_latch_row_task = loop.create_task(self._write_bridge_latch_row())
 
     async def _write_bridge_latch_row(self) -> None:
+        self._clear_detached_guard_context()
         from local_operator.harness.bridge_egress import (
             BRIDGE_TAINT_LATCH_TYPE,
             SOURCE_AGENT_MESSAGE,
@@ -30877,6 +30891,7 @@ class Session:
             self._community_taint_row_task = loop.create_task(self._write_community_taint_row())
 
     async def _write_community_taint_row(self) -> None:
+        self._clear_detached_guard_context()
         from local_operator.community.taint import COMMUNITY_TAINT_ROW_TYPE
 
         taint = self._community_taint
@@ -41863,10 +41878,12 @@ class Session:
 
         if auto_capture_skipped(getattr(self._transcript, "directory", None)):
             return
+
         # The task returns data only. It is not a session background job and
         # cannot wake/continue a turn; stale speculative plans simply lose it.
-        task = asyncio.create_task(
-            asyncio.to_thread(
+        async def _extract_detached() -> Any:
+            self._clear_detached_guard_context()
+            return await asyncio.to_thread(
                 extract_messages,
                 # The carried tier is a LIVE-STATE projection, not history.
                 # Summarizing or mining a previous projection can assert an ask
@@ -41875,7 +41892,8 @@ class Session:
                 [m for m in plan.llm_history[: plan.cut] if not is_carried_tier(m)],
                 locators=enabled["locators"],
             )
-        )
+
+        task = asyncio.create_task(_extract_detached())
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
         plan.memory_capture.append(task)
 

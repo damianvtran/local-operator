@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -1925,6 +1926,12 @@ class AsyncJobManager:
     async def _run_job(
         self, job: AsyncJob, run: JobRunFn, signal: AbortSignal, progress: ProgressFn
     ) -> None:
+        # S-23: detached background jobs must never inherit the parent turn's
+        # Guard work-session ContextVars from copied asyncio task context.
+        if "local_operator.guard.work_runtime" in sys.modules:
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.clear_detached_work_context()
         # FIRST statement, before any await: this is the fact "the runner
         # actually began", and everything that asks whether a job did work
         # reads it. Stamping it later would leave a window where the coroutine
