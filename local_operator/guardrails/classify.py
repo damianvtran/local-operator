@@ -2133,9 +2133,8 @@ def _shed_name_key(name: str) -> str:
     WHY (security review S1'(c), #4669): this machine's APFS is case-insensitive
     and normalization-insensitive, so ``Node_Modules`` IS ``node_modules`` to
     the filesystem and to ``rm`` while a plain ``in`` test calls it a different
-    name. Every comparison of the shed name set and of the ref-tip tracked set
-    goes through this key, so an alias can neither dodge the tip check nor be
-    mistaken for a different name than the one Git tracks.
+    name. The shed and ref-tip sets use this key so such spellings cannot dodge
+    the lexical check. It is not a test of all filesystem-specific aliases.
     """
     import unicodedata
 
@@ -2145,10 +2144,48 @@ def _shed_name_key(name: str) -> str:
 _REMNANT_SHED_KEYS = frozenset(_shed_name_key(n) for n in _REMNANT_SHED_NAMES)
 
 
-def _tracked_top_level_keys(repo: str) -> set[str] | None:
-    """:func:`_shed_name_key` of every TOP-LEVEL name that ANY ref tip, a linked
-    worktree's HEAD or the repository's HEAD tracks, or ``None`` when that cannot
-    be answered (the caller then sheds nothing).
+@dataclass(frozen=True)
+class _TrackedTopLevel:
+    keys: set[str]
+    # Only populated by a complete tip scan requested for the declaration.
+    declaration_names: set[bytes] | None
+
+
+_REMNANT_GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_REMNANT_TREE_MODES = frozenset({b"40000", b"100644", b"100755", b"120000", b"160000"})
+
+
+def _tip_inventory_complete(refs: str, worktrees: str) -> bool:
+    # A successful listing is not enough: a broken ref can be omitted with a
+    # warning (checked by the caller), and a worktree with no usable HEAD is
+    # not evidence of absence. Porcelain records end with a blank line.
+    if (refs and not refs.endswith("\n")) or not worktrees.endswith("\n\n"):
+        return False
+    if any(not _REMNANT_GIT_OID.fullmatch(row) for row in refs.splitlines()):
+        return False
+    for index, record in enumerate(worktrees[:-2].split("\n\n")):
+        path_row, *fields = record.split("\n")
+        label, _, path = path_row.partition(" ")
+        if label != "worktree" or not path:
+            return False
+        if index == 0 and fields == ["bare"]:
+            continue  # the common repository's literal HEAD is queried separately
+        if (
+            not fields
+            or not fields[0].startswith("HEAD ")
+            or not _REMNANT_GIT_OID.fullmatch(fields[0][5:])
+            or any(row.partition(" ")[0] in ("worktree", "HEAD") for row in fields[1:])
+        ):
+            return False
+    return True
+
+
+def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _TrackedTopLevel | None:
+    """Folded top-level names tracked by refs, linked HEADs and the repo HEAD.
+
+    Cache directories keep their legacy handling of missing tree rows. The
+    declaration needs a complete answer from the same calls, plus literal
+    names so the filesystem's own name equivalence can be checked.
 
     WHY tips and not ``git rev-list --all -- <name>`` (the stricter test the
     review suggested): that walks all history, and measured on
@@ -2213,6 +2250,13 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
         return None
     data = batch.stdout
     keys: set[str] = set()
+    names: set[bytes] | None = (
+        set()
+        if for_declaration
+        and not (refs.stderr or trees.stderr or batch.stderr)
+        and _tip_inventory_complete(refs.stdout, trees.stdout)
+        else None
+    )
     try:
         pos = 0
         seen_rows = 0
@@ -2222,6 +2266,7 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
             pos = end + 1
             seen_rows += 1
             if len(header) == 2 and header[1] == b"missing":
+                names = None  # even a valid non-tree ref cannot vouch for the declaration
                 continue
             if len(header) != 3 or header[1] != b"tree":
                 return None  # ambiguous or unexpected: the answer is unknown
@@ -2229,19 +2274,32 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
             body = data[pos : pos + size]
             if len(body) != size:
                 return None
+            if names is not None and (
+                not _REMNANT_GIT_OID.fullmatch(header[0].decode("ascii", "replace"))
+                or not header[2].isdigit()
+                or data[pos + size : pos + size + 1] != b"\n"
+            ):
+                names = None
             pos += size + 1
             raw = len(header[0]) // 2  # object-id bytes: 20 (sha1) or 32 (sha256)
             i = 0
             while i < len(body):
                 sp = body.index(b" ", i)
                 nul = body.index(b"\0", sp)
-                keys.add(_shed_name_key(body[sp + 1 : nul].decode("utf-8", "surrogateescape")))
-                i = nul + 1 + raw
+                name = body[sp + 1 : nul]
+                keys.add(_shed_name_key(name.decode("utf-8", "surrogateescape")))
+                end = nul + 1 + raw
+                if names is not None:
+                    if body[i:sp] not in _REMNANT_TREE_MODES or end > len(body):
+                        names = None
+                    else:
+                        names.add(name)
+                i = end
         if seen_rows != len(queries):
             return None
     except ValueError:
         return None
-    return keys
+    return _TrackedTopLevel(keys, names)
 
 
 _REMNANT_NEXT_ENV = "next-env.d.ts"
@@ -2315,6 +2373,33 @@ def _next_env_witness(real: str) -> _NextEnvWitness | None:
         os.close(root_fd)
 
 
+def _next_env_untracked_on_disk(real: str, witness: _NextEnvWitness, names: set[bytes]) -> bool:
+    # The folded key also covers names absent on this filesystem, but cannot
+    # model every filesystem's equivalence. Test raw, deduplicated basenames
+    # against the witnessed inode without following links or leaving the root.
+    root_stamp, candidate = witness
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if _remnant_stamp(os.fstat(fd)) != root_stamp:
+                return False
+            for name in names:
+                if name in (b"", b".", b"..") or b"/" in name:
+                    return False
+                name.decode("utf-8")  # an unknown spelling is not evidence of absence
+                try:
+                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if (entry.st_dev, entry.st_ino) == candidate[:2]:
+                    return False
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, NotImplementedError):
+        return False
+
+
 def _remnant_shed_entries(
     repo: str, real: str, candidates: list[str]
 ) -> tuple[set[str], _NextEnvWitness | None] | None:
@@ -2348,7 +2433,8 @@ def _remnant_shed_entries(
       against the shared repository and this work tree): ignored content is
       what plain ``git worktree remove`` itself deletes without a ``--force``;
     - no ref tip or worktree HEAD tracks a top-level name that folds to the same
-      key (:func:`_tracked_top_level_keys`).
+      key (:func:`_tracked_top_level_keys`). For the declaration, the tip evidence
+      must also be complete and no tracked name may resolve to its file on disk.
 
     An entry that fails the ignore or tracked test merely stays for the ordinary
     blob proof. An entry whose WALK is unsafe (a mount or device boundary, a
@@ -2408,10 +2494,21 @@ def _remnant_shed_entries(
             survivors.append(name)
     if not survivors:
         return set(), next_env
-    tracked = _tracked_top_level_keys(repo)
+    tracked = (
+        _tracked_top_level_keys(repo, for_declaration=True)
+        if _REMNANT_NEXT_ENV in survivors
+        else _tracked_top_level_keys(repo)
+    )
     if tracked is None:
         return set(), next_env
-    return {n for n in survivors if _shed_name_key(n) not in tracked}, next_env
+    shed = {n for n in survivors if _shed_name_key(n) not in tracked.keys}
+    if _REMNANT_NEXT_ENV in shed and (
+        next_env is None
+        or tracked.declaration_names is None
+        or not _next_env_untracked_on_disk(real, next_env, tracked.declaration_names)
+    ):
+        shed.remove(_REMNANT_NEXT_ENV)
+    return shed, next_env
 
 
 def _removed_worktree_remnant(path: str) -> bool:

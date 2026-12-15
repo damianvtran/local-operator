@@ -325,6 +325,136 @@ def test_a_tracked_tip_name_or_alias_vetoes_the_next_declaration_witness(
     assert cl._remnant_proof(str(wt)) == cl.PROOF_LOSSLESS
 
 
+def test_a_missing_tip_tree_vetoes_only_the_next_declaration_witness(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _next_remnant(repo, "next-missing-tip")
+    cache = wt / ".next"
+    cache.mkdir()
+    (cache / "sample").write_text("generated cache, not in Git\n")
+    _commit_tracked(repo, "other-tip.txt", "synthetic ref tip\n")
+    tip = _rev(repo, "rev-parse", "HEAD")
+    query = f"{tip}^{{tree}}".encode()
+    absent = b"0" * len(tip) + b"^{tree}"
+    run = subprocess.run
+
+    def missing_tip(argv, *args, **kwargs):
+        if "cat-file" not in argv or "--batch" not in argv:
+            return run(argv, *args, **kwargs)
+        # Let real Git format a zero-exit `missing` row for just one query.
+        assert query in kwargs["input"].splitlines()
+        kwargs["input"] = kwargs["input"].replace(query + b"\n", absent + b"\n")
+        result = run(argv, *args, **kwargs)
+        assert result.returncode == 0 and absent + b" missing\n" in result.stdout
+        result.stdout = result.stdout.replace(absent + b" missing\n", query + b" missing\n")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", missing_tip)
+    assert cl._remnant_proof(str(wt)) is None
+    assert _rank(repo, wt).risk is Risk.HIGH
+    # The legacy cache can still be shed; canonical bytes can still be proved
+    # preserved through the ordinary blob path, independently of the tip scan.
+    _git("hash-object", "-w", str(wt / NEXT_ENV_NAME), cwd=repo)
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_SHED
+    shutil.rmtree(cache)
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_LOSSLESS
+
+
+def test_a_listed_worktree_without_a_head_vetoes_the_next_declaration(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _next_remnant(repo, "next-incomplete-list")
+    linked = repo / ".worktrees" / "only-linked"
+    _git("worktree", "add", "-q", "--detach", str(linked), cwd=repo)
+    _commit_tracked(linked, "only-linked.txt")
+    head = _rev(linked, "rev-parse", "HEAD")
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_SHED
+    run = subprocess.run
+    omitted: list[str] = []
+
+    def omit_linked_head(argv, *args, **kwargs):
+        result = run(argv, *args, **kwargs)
+        if "worktree" in argv and "--porcelain" in argv:
+            row = f"HEAD {head}\n"
+            assert result.stdout.count(row) == 1
+            result.stdout = result.stdout.replace(row, "")
+            omitted.append(row)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", omit_linked_head)
+    assert cl._remnant_proof(str(wt)) is None
+    assert omitted == [f"HEAD {head}\n"]
+
+
+@pytest.mark.parametrize("damage", ["truncated-id", "unsafe-name", "invalid-encoding"])
+def test_malformed_top_level_tree_entries_cannot_vouch_for_a_next_declaration(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    wt = _next_remnant(repo, "next-malformed-tree")
+    oid = _rev(repo, "rev-parse", "HEAD^{tree}").encode()
+    entry_id = bytes.fromhex(oid.decode())
+    raw_name = {
+        "truncated-id": b"sample.txt",
+        "unsafe-name": b"nested/sample.txt",
+        "invalid-encoding": b"sample\xff.txt",
+    }[damage]
+    if damage == "truncated-id":
+        entry_id = entry_id[:-1]
+    body = b"100644 " + raw_name + b"\0" + entry_id
+    run = subprocess.run
+    original_stat = os.stat
+    looked_up: list[bytes] = []
+
+    def damaged_trees(argv, *args, **kwargs):
+        if "cat-file" in argv and "--batch" in argv:
+            row = oid + b" tree " + str(len(body)).encode() + b"\n" + body + b"\n"
+            return subprocess.CompletedProcess(
+                argv, 0, row * len(kwargs["input"].splitlines()), b""
+            )
+        return run(argv, *args, **kwargs)
+
+    def track_lookup(path, *args, **kwargs):
+        if path == raw_name:
+            looked_up.append(path)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", damaged_trees)
+    monkeypatch.setattr(os, "stat", track_lookup)
+    assert cl._remnant_proof(str(wt)) is None
+    assert looked_up == []
+
+
+@pytest.mark.parametrize("lookup", ["same-file", "io-error", "absent"])
+def test_a_tracked_next_alias_requires_a_definitive_no_follow_identity_check(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, lookup: str
+) -> None:
+    wt = _next_remnant(repo, "next-filesystem-alias")
+    spelling = "next-env.d.ts\u200c"  # not equal after NFC/casefold; model an ignored code point
+    assert cl._shed_name_key(spelling) != cl._shed_name_key(NEXT_ENV_NAME)
+    # Listed for both HEAD and its ref. Only the remnant's lookup is simulated.
+    _commit_tracked(repo, spelling, "tracked declaration under another spelling\n")
+    original = os.stat
+    root = original(wt)
+    seen: list[str | bytes] = []
+
+    def lookup_alias(path, *, dir_fd=None, follow_symlinks=True):
+        if path not in (spelling, os.fsencode(spelling)):
+            return original(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        assert dir_fd is not None and not follow_symlinks
+        st = os.fstat(dir_fd)
+        assert (st.st_dev, st.st_ino) == (root.st_dev, root.st_ino)
+        seen.append(path)
+        if lookup == "io-error":
+            raise PermissionError(path)
+        if lookup == "absent":
+            raise FileNotFoundError(path)
+        return original(NEXT_ENV_NAME, dir_fd=dir_fd, follow_symlinks=False)
+
+    monkeypatch.setattr(os, "stat", lookup_alias)
+    assert cl._remnant_proof(str(wt)) == (cl.PROOF_SHED if lookup == "absent" else None)
+    assert len(seen) == 1  # even when multiple queries return the raw name
+
+
 @pytest.mark.parametrize("change", ["rewrite", "vanish", "canonical-replacement"])
 def test_a_next_declaration_must_stay_the_same_through_the_tip_check(
     repo: Path, monkeypatch: pytest.MonkeyPatch, change: str
@@ -334,8 +464,8 @@ def test_a_next_declaration_must_stay_the_same_through_the_tip_check(
     stub = wt / NEXT_ENV_NAME
     tracked = cl._tracked_top_level_keys
 
-    def change_stub(real_repo: str) -> set[str] | None:
-        keys = tracked(real_repo)
+    def change_stub(real_repo: str, *, for_declaration: bool = False) -> cl._TrackedTopLevel | None:
+        evidence = tracked(real_repo, for_declaration=for_declaration)
         if change == "rewrite":
             st = stub.stat()
             stub.write_bytes(NEXT_ENV.replace(b"routes.d.ts", b"custom.d.ts"))
@@ -344,7 +474,7 @@ def test_a_next_declaration_must_stay_the_same_through_the_tip_check(
             stub.unlink()
             if change == "canonical-replacement":
                 stub.write_bytes(NEXT_ENV.replace(b"\n", b"\r\n"))
-        return keys
+        return evidence
 
     monkeypatch.setattr(cl, "_tracked_top_level_keys", change_stub)
     assert cl._remnant_proof(str(wt)) is None
@@ -1048,12 +1178,13 @@ async def test_a_lapsed_ask_still_refuses_the_shed_remnant(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["timed_out", "declined"])
 async def test_a_lapsed_ask_is_not_overridden_by_an_exact_next_declaration(
-    repo: Path, asks_env: None
+    repo: Path, asks_env: None, how: str
 ) -> None:
     wt = _next_remnant(repo, "next-asked")
     assert _rank(repo, wt).reason == REMNANT_SHED_REASON
-    _ask_about(repo, wt, "timed_out")
+    _ask_about(repo, wt, how)
     out, calls = await _delete(repo, wt)
     assert out is not None and out.blocked and calls == []
     assert (wt / NEXT_ENV_NAME).read_bytes() == NEXT_ENV
