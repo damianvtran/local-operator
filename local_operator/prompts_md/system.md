@@ -130,7 +130,8 @@ and not `/tmp` (macOS prunes it after three days).
 {{/if}}{{#if has_todo}}Keep the todo list honest: use `todo` only when tracking 6+ items or long
 multi-stage work (never a solo turn); `add` new requirements; mark verified
 items `done`; never end a turn with pending items: resolve, `block` with a
-reason, or `drop` each.
+reason, or `drop` each. For parallel or out-of-order work only, `start` all
+currently active items together; done/block/drop clear them automatically.
 Re-check each `block`ed item before finishing{{#if has_wake_monitor}}; arm a monitor (or one wake) only
 when waiting on a real external event — never loop wakes over blocked work{{/if}}. If a `block` needs an operator-only decision not yet raised with the operator,
 {{#if has_ask}}use `ask` once, now{{#if has_wake_monitor}}; a wake is no substitute{{/if}}{{/if}}{{#if no_ask}}state it in your first closing on that gate{{/if}}.

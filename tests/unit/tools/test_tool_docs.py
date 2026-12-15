@@ -1017,7 +1017,9 @@ MEASURED_TOKENS: dict[str, int] = {
     "team_delete": 86,
     # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
     # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
-    "todo": 541,
+    # RE-MEASURED (parallel activity): 541 -> 564 (+23) for the `start` op and
+    # lookup rules, with shorter always-on items/phase descriptions.
+    "todo": 564,
     # NEW (video phase, 2026-10-10): the ``video_status`` doc — the cold-safe
     # read side: states, the at-most-once registration and the watcher handoff.
     "video_status": 202,
