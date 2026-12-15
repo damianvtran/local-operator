@@ -724,7 +724,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/harness_import/test_sidebar_titles.py (line 152) call `iterdir()`
 #: only on synthetic `tmp_path` fixture/config directories, never scanning
 #: product code.
-_UNSEEN_WALKS = 452
+#: 452 -> 453 after #5322 (dcc7297810, 2026-12-15):
+#: tests/unit/session/test_deep_search.py (line 67) calls `iterdir()` only on
+#: a synthetic `tmp_path` directory (`path.parent`), never scanning product code.
+_UNSEEN_WALKS = 453
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
