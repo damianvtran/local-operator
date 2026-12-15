@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "cli.guard",
+  "history_sha256": "11fdfccd4a6336283f53ca3e5120b3719c962f597f42e9709eaee8a2261cc88e",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "cli.guard",
+      "source_sha256": "6fe2ad73b17ffa5cd436674746984e45bab40315570c67ea1ed1cb0eec6b9d16",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5, acad4d1e115d)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-2 audit PASS (22/22 keys at acad4d1e115d): Wave-1 major in bucket_row fixed to \"tổng {total} câu hỏi\"; NFC, first-vowel oa/uy tones (Xóa/hủy/Tùy), other-only plural, glossary and all safety caveats verified; 0 findings. Target vi/cli.guard.json sha256 0f9ebf7a8ae23f978304f7893cd5ca1f067401405157db7f1dcdc70300818d6a."
+    }
+  ]
+}

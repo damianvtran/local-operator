@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "cli.guard_help",
+  "history_sha256": "2e884b150f9f82c2f08da3aad998a993cba630175c0545080e33af49cc8c5a83",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "cli.guard_help",
+      "source_sha256": "ee15807776b8335ab03c87e10b1cf4613fd6fc605f72c93715d0f13e220cf917",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (7/7 keys at 14cbac1634c5): infinitive CLI help, ё intact (отчёт), glossary (команд/агентов/навыков/одобрение) and verbatim Radient Guard/JSON/ranges verified; 0 findings. Target ru/cli.guard_help.json sha256 dfb6a6d7a96e263366b19ecea8ade0d054b0dda71a6eed0fed4c6b3507039bc1."
+    }
+  ]
+}

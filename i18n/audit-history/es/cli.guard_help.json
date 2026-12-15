@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "cli.guard_help",
+  "history_sha256": "dccc690bf051b314e4153f85630b12498038783ab6136ff87f1919922fce8b27",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "cli.guard_help",
+      "source_sha256": "ee15807776b8335ab03c87e10b1cf4613fd6fc605f72c93715d0f13e220cf917",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (7/7 keys at 14cbac1634c5): neutral Spanish infinitive CLI help, glossary terms (equipo/agente/habilidad/aprobación/directorio) and verbatim Radient Guard/JSON/ranges verified; 0 findings. Target es/cli.guard_help.json sha256 1e96315fd41b0fa5279f6fc212981fe8c63f062e04c73e19b5ad3cfc9cf95572."
+    }
+  ]
+}
