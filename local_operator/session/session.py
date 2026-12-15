@@ -48,6 +48,7 @@ import math
 import os
 import re
 import string
+import sys
 import tempfile
 import time
 import uuid
@@ -30379,6 +30380,12 @@ class Session:
         async def _guarded() -> None:
             nonlocal started
             started = True
+            # S-23: detached background tasks must never inherit the parent turn's
+            # Guard work-session ContextVars from copied task context.
+            if "local_operator.guard.work_runtime" in sys.modules:
+                _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+                if _guard_rt is not None:
+                    _guard_rt.clear_detached_work_context()
             try:
                 await coro
             except asyncio.CancelledError:

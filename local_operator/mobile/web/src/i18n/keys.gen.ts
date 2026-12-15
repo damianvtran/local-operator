@@ -1046,6 +1046,17 @@ export type MessageParams = {
   "wire.github.which_enumerated": undefined;
   "wire.github.which_explicit": undefined;
   "wire.github.wrapper_denied": { "repo": string; "command": string };
+  "wire.guard_work_safety.choice.no": undefined;
+  "wire.guard_work_safety.choice.unknown": undefined;
+  "wire.guard_work_safety.choice.yes": undefined;
+  "wire.guard_work_safety.continue_in_scope.help": undefined;
+  "wire.guard_work_safety.continue_in_scope.label": undefined;
+  "wire.guard_work_safety.deploy_autonomous.help": undefined;
+  "wire.guard_work_safety.deploy_autonomous.label": undefined;
+  "wire.guard_work_safety.merge_autonomous.help": undefined;
+  "wire.guard_work_safety.merge_autonomous.label": undefined;
+  "wire.guard_work_safety.section.description": undefined;
+  "wire.guard_work_safety.section.title": undefined;
   "wire.guardrails.critical_override.help": undefined;
   "wire.guardrails.critical_override.label": undefined;
   "wire.guardrails.enabled.help": undefined;

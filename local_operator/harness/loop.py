@@ -7647,6 +7647,7 @@ class AgentLoop:
                             taint_raised=egress.taint_raised,
                             bridge_latched=egress.bridge_latched,
                         )
+                    _guard_rt.observe_tool_tier_approval(approved=bool(approved))
                 else:
                     approved = await ask_approval(
                         tool_context.request_approval,
@@ -8135,6 +8136,15 @@ class AgentLoop:
                 secret_active=bool(context.one_turn_secret_leases),
             )
             self._observe_divergence(config, context, item, tool.name)
+            if "local_operator.guard.work_runtime" in sys.modules:
+                _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+                if _guard_rt is not None:
+                    _guard_rt.observe_tool_milestone(
+                        tool.name,
+                        item.args,
+                        result=result,
+                        is_error=bool(result.is_error),
+                    )
             if (
                 real_quiet
                 and not result.is_error

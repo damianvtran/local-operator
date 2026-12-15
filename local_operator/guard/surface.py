@@ -123,6 +123,12 @@ class OrgState:
     #: Epoch seconds of the state's cause where the copy names a date (the
     #: Console stop, §15.4' C10); 0 otherwise.
     since: float = 0.0
+    #: Standalone optional work-safety offer descriptor when waiting (C4 RFC §9).
+    safety_offer: Any = None
+    #: Standalone optional work-safety withdrawal descriptor when held/retirable.
+    safety_withdrawal: Any = None
+    #: True when this install holds a live work_safety_signals grant witness.
+    safety_active: bool = False
 
 
 def one_line(text: str) -> str:
@@ -150,7 +156,11 @@ def badge_kind(states: list[OrgState], *, reports_waiting: int = 0) -> str:
         return "waiting"
     if reports_waiting > 0:
         return "report_waiting"
-    if any(s.state == STATE_SHARING_PENDING for s in states):
+    if any(
+        s.state == STATE_SHARING_PENDING
+        or (s.state == STATE_SHARING and s.safety_offer is not None)
+        for s in states
+    ):
         return "sharing_pending"
     if any(s.state == STATE_SHARING for s in states):
         return "sharing"
@@ -527,6 +537,9 @@ def org_states(config_dir: Path | str) -> list[OrgState]:
                 state.prompt,
                 _last_answer_surface(host, tenant),
                 state.since,
+                safety_offer=host.optional_offer(tenant),
+                safety_withdrawal=host.optional_withdrawal(tenant),
+                safety_active=host.active_optional_grant(tenant) is not None,
             )
         )
     return states
