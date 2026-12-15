@@ -69,6 +69,12 @@ def pair(request: pytest.FixtureRequest) -> Devices:
     return value
 
 
+@pytest.fixture(autouse=True)
+def _fresh_peer_listing_cache(request: pytest.FixtureRequest) -> None:
+    request.addfinalizer(peer_rows.clear_cache)
+    peer_rows.clear_cache()
+
+
 def _own_session(owner: relay.RelayServer, origin_device: str) -> None:
     """A session on ``owner``'s disk that ``origin_device`` started there."""
     directory = owner.root / "sessions" / SID

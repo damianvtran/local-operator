@@ -59,6 +59,12 @@ def root(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_peer_listing_cache(request: pytest.FixtureRequest) -> None:
+    request.addfinalizer(peer_rows.clear_cache)
+    peer_rows.clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def _no_banner_threads(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Capture banner hand-offs instead of sleeping out a real grace on a thread."""
     calls: list[dict[str, Any]] = []
