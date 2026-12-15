@@ -1179,6 +1179,15 @@ def _tool_row_details(
     if args:
         details["args"] = {k: _compact(str(v), TOOL_ARGS_CHARS) for k, v in args.items()}
         if tool_name == "todo":
+            # Phase selectors are exact, including surrounding whitespace. A
+            # clipped selector might itself name another group, so explicitly
+            # distinguish the audit preview from a replayable phase name.
+            phase = args.get("phase")
+            if isinstance(phase, str):
+                if len(phase) > TOOL_ARGS_CHARS:
+                    phase = phase[: TOOL_ARGS_CHARS - 1] + "…"
+                    details["todo_phase_truncated"] = True
+                details["args"]["phase"] = phase
             # Keep the args map string-valued for older readers, but use JSON
             # rather than Python repr for replayable lists. Exact title matching
             # needs internal whitespace; a cut JSON value is deliberately invalid.

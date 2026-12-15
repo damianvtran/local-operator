@@ -2848,6 +2848,24 @@ def test_todo_history_keeps_structured_arguments_without_repeating_snapshot() ->
     assert json.loads(wire["phases"]) == phases
 
 
+def test_todo_history_preserves_exact_phase_selector_and_marks_partial_names() -> None:
+    from local_operator.mobile.projection import TOOL_ARGS_CHARS
+
+    for name in ("A  B", " A\tB ", "👌" * TOOL_ARGS_CHARS, "a" * TOOL_ARGS_CHARS + "b"):
+        call = ToolCall(id="phase", name="todo", arguments={"op": "done", "phase": name})
+        result = ToolResult(tool_call_id="phase", tool_name="todo", content=[TextContent(text="ok")])
+        history = fold_messages_to_entries(
+            [Message.assistant(tool_calls=[call]), Message.tool_result(result)]
+        )
+        details = history[-1].details
+        if len(name) <= TOOL_ARGS_CHARS:
+            assert details["args"]["phase"] == name
+            assert "todo_phase_truncated" not in details
+        else:
+            assert len(details["args"]["phase"]) == TOOL_ARGS_CHARS
+            assert details["todo_phase_truncated"] is True
+
+
 def test_todo_multi_phase_structure_preserved() -> None:
     """A real multi-phase store maps to TodoPhase/TodoItem with every field —
     text/status/reason — intact and phase order preserved."""

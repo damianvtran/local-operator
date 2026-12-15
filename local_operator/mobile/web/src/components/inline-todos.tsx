@@ -161,15 +161,21 @@ function InlineTodos({ phases, live, running, open, onPress, onStepPress }: {
 
 /** Expansion belongs to the turn, not to a work bar: a streaming segment can
  * be regrouped, moved by prose, or settled without expanding the audit rail. */
-export function useInlineTodos({ entries, todos, scope, live, blocked, onPress }: {
+export function useInlineTodos({ entries, todos, complete, scope, live, blocked, onPress }: {
 	entries: TranscriptEntry[];
 	todos?: TodoPhase[];
+	complete: boolean;
 	scope: string;
 	live: boolean;
 	blocked: boolean;
 	onPress: (button: HTMLButtonElement) => void;
 }) {
-	const { plans, owner, lastUser } = useMemo(() => projectTurnTodos(todos ? entries : [], todos), [entries, todos]);
+	// Retain only committed lazy receipts, never snapshots from another conversation.
+	const seen = useRef<{ scope: string; lazy: ReturnType<typeof projectTurnTodos>["lazy"] } | null>(null);
+	const { plans, owner, lastUser, lazy } = useMemo(() => projectTurnTodos(
+		todos ? entries : [], todos, complete, seen.current?.scope === scope ? seen.current.lazy : undefined,
+	), [entries, todos, complete, scope]);
+	useLayoutEffect(() => { seen.current = { scope, lazy }; }, [scope, lazy]);
 	const [expanded, setExpanded] = useState(() => ({ scope, lastUser, keys: new Set<string>() }));
 	if (expanded.scope !== scope || expanded.lastUser !== lastUser) {
 		setExpanded({ scope, lastUser, keys: new Set() });

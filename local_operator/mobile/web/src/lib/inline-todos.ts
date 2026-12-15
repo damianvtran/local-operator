@@ -12,36 +12,42 @@ function decode(value: unknown): unknown {
 	try { return JSON.parse(value); } catch { return null; }
 }
 
-function titles(value: unknown): string[] {
+// An empty list is legal in a phase. A missing or cut list is not an
+// empty list, and a title is an exact key, including outer whitespace.
+function titles(value: unknown): string[] | null {
 	const array = decode(value);
-	return Array.isArray(array) && array.every(text => typeof text === "string" && text.trim())
-		? array.map((text: string) => text.trim()) : [];
+	return Array.isArray(array) && array.every(text => typeof text === "string") ? array : null;
 }
+
+// Local replay metadata, never a change to session.todos or its wire format.
+interface ReplayItem extends TodoItem { resolvedAt?: number }
+interface ReplayPhase extends TodoPhase { items: ReplayItem[] }
 
 const pending = (text: string): TodoItem => ({ text, status: "pending", reason: "" });
 
 /** Replay only complete, successful operations. A missing head or a capped
  * list is not evidence that a phase was empty or that the whole phase closed. */
-function replay(previous: TodoPhase[] | null, op: string, args: Args): TodoPhase[] | null {
+function replay(previous: ReplayPhase[] | null, op: string, args: Args, nextResolution: () => number): ReplayPhase[] | null {
 	const items = titles(args.items);
 	if (op === "init") {
 		const phases = decode(args.phases);
+		if (args.phases !== undefined && !Array.isArray(phases)) return null;
 		if (!Array.isArray(phases) || !phases.length) {
-			return items.length ? [{ name: IMPLICIT, items: items.map(pending) }] : null;
+			return items?.length ? [{ name: IMPLICIT, items: items.map(pending) }] : null;
 		}
 		const groups: TodoPhase[] = [];
 		for (const group of phases) {
 			const texts = titles(group?.items);
-			if (typeof group?.phase !== "string" || !texts.length) return null;
-			groups.push({ name: group.phase.trim(), items: texts.map(pending) });
+			if (typeof group?.phase !== "string" || !texts) return null;
+			groups.push({ name: group.phase, items: texts.map(pending) });
 		}
-		return groups;
+		return groups.some(group => group.items.length) ? groups : null;
 	}
-	if (!previous) return null;
-	const name = typeof args.phase === "string" ? args.phase.trim() : "";
+	if (!previous || (args.phase !== undefined && typeof args.phase !== "string")) return null;
+	const name = args.phase ?? "";
 	const named = previous.find(group => group.name === (name || IMPLICIT));
 	if (op === "add") {
-		if (!items.length) return null;
+		if (!items?.length) return null;
 		const group = named ?? { name: name || IMPLICIT, items: [] };
 		if (!named) previous.push(group);
 		const open = new Set(group.items.filter(t => t.status === "pending").map(t => t.text));
@@ -52,9 +58,9 @@ function replay(previous: TodoPhase[] | null, op: string, args: Args): TodoPhase
 		return previous;
 	}
 	const all = previous.flatMap(group => group.items);
-	const matched = new Set<TodoItem>();
+	const matched = new Set<ReplayItem>();
 	if (op === "start") {
-		if (!items.length) return null;
+		if (!items?.length) return null;
 		const scope = name ? named?.items ?? [] : all;
 		for (const text of items) {
 			const matches = scope.filter(t => t.status === "pending" && t.text === text);
@@ -66,25 +72,28 @@ function replay(previous: TodoPhase[] | null, op: string, args: Args): TodoPhase
 		return previous;
 	}
 	const status = op === "drop" ? "dropped" : op === "block" ? "blocked" : "done";
-	if (!items.length) {
-		const raw = decode(args.items);
-		if (!name || !named || (args.items != null && !(Array.isArray(raw) && !raw.length))) return null;
+	const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+	if (op === "block" && !reason) return null;
+	if (!items?.length) {
+		if (!name || !named || (args.items !== undefined && !items)) return null;
 		for (const item of named.items) {
 			if (item.status === "pending" || item.status === "blocked") matched.add(item);
 		}
 	} else {
 		// Core matches a batch before applying it. Ambiguous scoped blockers
 		// need private binding information that never belongs in a transcript.
+		const scoped = op === "block" && /^\[(wake|monitor|ask):[A-Za-z0-9_-]+\](?:\s|$)/.test(reason);
 		for (const text of items) {
 			const matches = all.filter(t => t.text === text);
-			if (!matches.length || (op === "block" && matches.length > 1)) return null;
+			if (!matches.length || (scoped && matches.length > 1)) return null;
 			matched.add(matches.find(t => t.status !== status) ?? matches[0]);
 		}
 	}
 	for (const item of matched) {
+		if (item.status !== status) item.resolvedAt = status === "blocked" ? undefined : nextResolution();
 		item.status = status;
 		item.active = false;
-		item.reason = status === "blocked" && typeof args.reason === "string" ? args.reason.trim() : "";
+		item.reason = status === "blocked" ? reason : "";
 	}
 	return previous;
 }
@@ -99,22 +108,31 @@ function samePlan(a: TodoPhase[], b: TodoPhase[]) {
 		phase.items.length === b[i].items.length && phase.items.every((item, j) => item.text === b[i].items[j].text));
 }
 
-export function projectTurnTodos(entries: readonly TranscriptEntry[], wire?: TodoPhase[]) {
-	type Writer = { owner: string; anchor: string; phases: TodoPhase[] | null };
+type LazyReceipts = Map<string, { owner: string; phases: TodoPhase[] }>;
+
+export function projectTurnTodos(entries: readonly TranscriptEntry[], wire?: TodoPhase[], complete = true, seen?: LazyReceipts) {
+	type Writer = { owner: string; anchor: string; mutation: string; phases: ReplayPhase[] | null };
 	let owner: string | null = null;
 	let lastUser: string | null = null;
-	let phases: TodoPhase[] | null = null;
+	// Core permits add before init, but a paged tail has an unknown seed.
+	let phases: ReplayPhase[] | null = complete ? [] : null;
+	let resolution = 0;
+	const nextResolution = () => ++resolution;
 	let current: Writer | undefined;
 	let latest: Writer | undefined;
 	const writers: Writer[] = [];
 	for (const entry of entries) {
 		if (entry.kind === "user" || entry.kind === "steer") {
+			// The store can already describe the next turn before its first
+			// successful receipt. Never lend that snapshot to a lazy prior turn.
+			latest = undefined;
 			lastUser = rowKey(entry);
 			owner = entry.kind === "user" ? lastUser : null;
 			current = undefined;
 			continue;
 		}
 		if (entry.terminal || entry.invocation_start) {
+			if (entry.invocation_start) latest = undefined;
 			owner = null;
 			current = undefined;
 		}
@@ -142,20 +160,40 @@ export function projectTurnTodos(entries: readonly TranscriptEntry[], wire?: Tod
 			// Copy at the turn boundary only, never per receipt or on the wire.
 			phases = phases.map(group => ({ ...group, items: group.items.map(item => ({ ...item })) }));
 		}
-		phases = replay(phases, op, args);
+		phases = entry.details?.todo_phase_truncated ? null : replay(phases, op, args, nextResolution);
 		if (!current) {
-			current = { owner, anchor: rowKey(entry), phases };
+			current = { owner, anchor: rowKey(entry), mutation: rowKey(entry), phases };
 			writers.push(current);
-		} else current.phases = phases;
+		} else {
+			current.mutation = rowKey(entry);
+			current.phases = phases;
+		}
 		latest = current;
 	}
 	const plans: TurnPlan[] = [];
+	const lazy: LazyReceipts = new Map();
 	for (const writer of writers) {
-		const snapshot = writer === latest && wire?.length && (!writer.phases || samePlan(writer.phases, wire))
-			? wire : writer.phases;
-		if (snapshot?.some(group => group.items.length)) plans.push({ ...writer, phases: snapshot });
+		const { owner, anchor, mutation } = writer;
+		let snapshot = writer.phases;
+		if (!snapshot) {
+			// Only a receipt observed while this exact writer owned the store
+			// can survive a new send. Forget calls no longer in the transcript.
+			const prior = seen?.get(mutation);
+			snapshot = writer === latest && wire?.length ? wire : prior?.owner === owner ? prior.phases : null;
+			if (snapshot) lazy.set(mutation, { owner, phases: snapshot });
+		} else if (writer === latest && wire?.length && samePlan(snapshot, wire)) {
+			// Take status and selection from the store, but keep the order
+			// of successful resolutions on their exact replay occurrences.
+			snapshot.forEach((group, i) => {
+				group.items = group.items.map((item, j) => {
+					const actual = wire[i].items[j];
+					return item.resolvedAt && item.status === actual.status ? { ...actual, resolvedAt: item.resolvedAt } : actual;
+				});
+			});
+		}
+		if (snapshot?.some(group => group.items.length)) plans.push({ owner, anchor, phases: snapshot });
 	}
-	return { plans, owner, lastUser };
+	return { plans, owner, lastUser, lazy };
 }
 
 export function todoPreview(phases: TodoPhase[], live: boolean) {
@@ -163,12 +201,13 @@ export function todoPreview(phases: TodoPhase[], live: boolean) {
 	const open = all.filter(t => t.status === "pending");
 	const focus = new Set(open.filter(t => t.active === true));
 	if (live && !focus.size && open.length) focus.add(open[0]);
-	// A long queue of blockers must not take over the conversation. Preserve
-	// parallel work and at least one blocker, with the rest under Show more.
+	// Keep all focused states for Show more, but even parallel work must
+	// share the six preview slots. With no chronology, use reverse plan order.
 	const blockers = all.filter(t => t.status === "blocked");
-	const keep = new Set([...focus, ...blockers.slice(0, Math.max(1, 6 - focus.size))]);
-	const closed = all.filter(t => t.status === "done" || t.status === "dropped").reverse();
-	for (const item of [...closed.slice(0, 2), ...open, ...closed]) {
+	const keep = new Set<TodoItem>();
+	const closed: ReplayItem[] = all.filter(t => t.status === "done" || t.status === "dropped").reverse();
+	closed.sort((a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0));
+	for (const item of [...focus, ...blockers, ...closed.slice(0, 2), ...open, ...closed]) {
 		if (keep.size >= 6) break;
 		keep.add(item);
 	}

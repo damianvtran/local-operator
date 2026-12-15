@@ -74,6 +74,8 @@ export interface TranscriptEntryDetails {
 	   tool-row.tsx) — treating them as strings and calling .split() throws,
 	   which unmounts the whole tree and reads as "tap → blank screen". */
 	args?: string | Record<string, unknown>;
+	/** Capped audit preview rather than an exact todo selector. */
+	todo_phase_truncated?: boolean;
 	output?: string;
 	diff?: string | string[];
 	partial?: string;

@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
+import { projectTurnTodos } from "./lib/inline-todos";
 import type { TodoPhase, TranscriptEntry } from "./types";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -76,11 +77,63 @@ it("uses the complete ordered plan identity, not partial title overlap, across s
 	expect(cold.container.querySelector("[data-inline-todos], [data-todo-progress]")).toBeNull();
 });
 
+it("replays a first add only from a complete head and keeps initially empty groups", () => {
+	const add = todo("add", { op: "add", phase: "Later", items: ["Two"] });
+	const view = render(<Transcript pid="partial" entries={[user, add]} todos={[]} streaming hasOlder />);
+	expect(view.container.querySelector("[data-inline-todos]")).toBeNull();
+	view.unmount();
+	const complete = render(renderPlan([user, add], true));
+	expect(complete.container.querySelector("[data-inline-todos]")?.textContent).toContain("Two");
+	const seed = todo("seed", { op: "init", phases: [{ phase: "Now", items: ["One"] }, { phase: "Later", items: [] }] });
+	expect(projectTurnTodos([user, seed, add]).plans[0]?.phases.map(group => group.items.map(item => item.text)))
+		.toEqual([["One"], ["Two"]]);
+});
+
+it("matches an ordinary duplicate block in order but won't guess private bindings", () => {
+	const dupe = todo("seed", { op: "init", items: ["Same", "Same"] });
+	const block = (reason: string) => todo("block", { op: "block", items: ["Same"], reason });
+	const { plans } = projectTurnTodos([user, dupe, block("Waiting")]);
+	expect(plans[0]?.phases[0].items.map(item => item.status)).toEqual(["blocked", "pending"]);
+	expect(projectTurnTodos([user, dupe, block("[ask:ticket] Waiting")]).plans).toEqual([]);
+});
+
+it("uses exact phase and title selectors and rejects partial receipts", () => {
+	const seed = todo("seed", { op: "init", phases: [
+		{ phase: "A B", items: ["One", " One "] }, { phase: "A  B", items: ["Two"] },
+	] });
+	const rows = [user, seed, todo("done", { op: "done", phase: "A  B" }), todo("drop", { op: "drop", items: [" One "] })];
+	expect(projectTurnTodos(rows).plans[0]?.phases.flatMap(group => group.items.map(item => [item.text, item.status])))
+		.toEqual([["One", "pending"], [" One ", "dropped"], ["Two", "done"]]);
+	const args = { op: "done", phase: "A B" };
+	expect(projectTurnTodos([user, seed, todo("partial", args, { details: { args, todo_phase_truncated: true } })]).plans).toEqual([]);
+	expect(projectTurnTodos([user, seed, todo("partial", { ...args, items: '["One…' })]).plans).toEqual([]);
+});
+
+it("does not lend a new snapshot to a prior lazy writer while the next init runs", () => {
+	const snapshot: TodoPhase[] = [{ name: "Todos", items: [{ text: "New", status: "pending", reason: "" }] }];
+	const rows = [user, todo("old", { op: "init" }), answer, row("u2", "user", "Next")];
+	const next = todo("next", { op: "init", items: ["New"] });
+	expect(projectTurnTodos([...rows, { ...next, tool_state: "running" }], snapshot).plans).toEqual([]);
+	expect(projectTurnTodos([...rows, next], snapshot).plans.map(p => p.owner)).toEqual(["u2"]);
+	// A mounted reader already saw which snapshot the lazy first turn owned.
+	// Keep that receipt on send, not the second turn’s fresh store value.
+	const old: TodoPhase[] = [{ name: "Todos", items: [{ text: "Old", status: "done", reason: "" }] }];
+	const view = render(renderPlan(rows.slice(0, 2), true, old));
+	view.rerender(renderPlan([...rows, { ...next, tool_state: "running" }], true, snapshot));
+	fireEvent.click(screen.getByRole("button", { name: "1/1 to-do" }));
+	expect(view.container.querySelector("[data-inline-todos]")?.textContent).toContain("Old");
+	view.rerender(renderPlan(rows, true, snapshot, "different"));
+	expect(view.container.querySelector("[data-todo-progress]")).toBeNull();
+});
+
 it("keeps the trace mounted as the plan moves, then folds at stop and on a new prompt", () => {
 	const work = { ...row("work", "tool"), tool_name: "read", tool_call_id: "work" };
 	const view = render(renderPlan([...progress, { ...work, tool_state: "running" }], true));
 	const trace = view.container.querySelector("[data-condense-header]");
 	expect(trace).toBeTruthy();
+	const wheel = view.container.querySelector("[data-inline-todos] .lo-spinner");
+	const step = view.container.querySelector("[data-todo-anchor]")!;
+	fireEvent.click(step);
 	view.rerender(renderPlan([...progress, work, row("peer", "peer_message", "Peer finished")], true));
 	expect(view.container.querySelector("[data-condense-header]") === trace).toBe(true);
 	// A busy peer update can itself be folded into the work trace. Open
@@ -90,6 +143,10 @@ it("keeps the trace mounted as the plan moves, then folds at stop and on a new p
 	}
 	const order = view.container.querySelectorAll('[data-completion-anchor="peer"], [data-inline-todos]');
 	expect(order[1]?.getAttribute("data-inline-todos")).toBe("live");
+	expect(view.container.querySelector("[data-condense-header]") === trace).toBe(true);
+	expect(order[1].querySelector(".lo-spinner") === wheel).toBe(true);
+	expect(order[1].querySelector("[data-todo-anchor]") === step).toBe(true);
+	expect(step.getAttribute("aria-expanded")).toBe("true");
 	const stop = { ...row("stop", "notice", "Stopped"), terminal: true };
 	view.rerender(renderPlan([...progress, work, stop], true));
 	expect(view.container.querySelector("[data-inline-todos]")).toBeNull();
@@ -98,10 +155,29 @@ it("keeps the trace mounted as the plan moves, then folds at stop and on a new p
 	expect(view.container.querySelector("[data-inline-todos]")).toBeNull();
 });
 
-it("does not hide excess parallel work, or carry previous starts past phase-scoped replacement", () => {
+it("previews the last resolutions, not the last plan rows, even with a matching store snapshot", () => {
+	const items = [..."ABCDEFGH"];
+	const seed = todo("seed", { op: "init", items });
+	const done = ["H", "G", "A"].map(text => todo(text, { op: "done", items: [text] }));
+	const wire: TodoPhase[] = [{ name: "Todos", items: items.map(text => ({
+		text, status: "HGA".includes(text) ? "done" : "pending", reason: "",
+	})) }];
+	const before = structuredClone(wire);
+	const view = render(renderPlan([user, seed, ...done], true, wire));
+	const completed = () => [...view.container.querySelectorAll('[data-todo-status="done"] bdi')].map(el => el.textContent);
+	expect(completed()).toEqual(["A", "G"]);
+	expect(wire).toEqual(before);
+	view.rerender(renderPlan([user, todo("lazy", { op: "init" })], true, wire));
+	expect(completed()).toEqual(["G", "H"]);
+});
+
+it("previews six parallel steps and restores every wheel and blocker on expansion", () => {
 	const view = render(renderPlan([...progress, todo("parallel", { op: "start", items: titles.slice(3, 8) }),
 		todo("more", { op: "add", items: ["Extra", "Next"] }),
 		todo("bulk", { op: "start", items: [...titles.slice(3, 8), "Extra", "Next"] })], true));
+	expect(view.container.querySelectorAll("[data-inline-todos] li")).toHaveLength(6);
+	expect(view.container.querySelectorAll(".lo-spinner")).toHaveLength(6);
+	fireEvent.click(screen.getByRole("button", { name: /Show more/ }));
 	expect(view.container.querySelectorAll(".lo-spinner")).toHaveLength(7);
 	expect(view.container.querySelectorAll('[data-todo-status="blocked"]')).toHaveLength(1);
 	view.rerender(renderPlan([...progress, todo("scoped", { op: "start", items: ["Ship"], phase: "Delivery" })], true));
@@ -141,6 +217,20 @@ it("bounds blocker-heavy previews and expands duplicate rows independently acros
 	expect(first.getAttribute("aria-expanded")).toBe("false");
 });
 
+it("clears the jump chip when settling an opened plan makes the whole chat fit", () => {
+	const view = render(renderPlan(progress, true));
+	const el = view.container.querySelector<HTMLElement>(".lo-scroll")!;
+	let height = 680;
+	Object.defineProperties(el, { scrollHeight: { get: () => height }, clientHeight: { value: 656 } });
+	fireEvent.click(el.querySelector("[data-todo-anchor]")!);
+	const update = [...progress, row("new", "assistant", "Checking")];
+	view.rerender(renderPlan(update, true));
+	expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeTruthy();
+	height = 656;
+	view.rerender(renderPlan([...update, answer]));
+	expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+});
+
 it("does not reclaim the tail on a remote update when the reader scrolled back one line", () => {
 	// Model the measured transition: prose inserts 81px above the plan,
 	// but the trailing work bar disappears, so the scroll range grows by 29.
@@ -169,6 +259,11 @@ it("does not reclaim the tail on a remote update when the reader scrolled back o
 	height += 21;
 	view.rerender(renderPlan([...longRows, row("new", "assistant", "External update with more text")], true, wire));
 	expect(el.scrollHeight - el.clientHeight - el.scrollTop).toBe(24);
+	// This move fits without clamping. A stale requested (not applied) shift
+	// from the earlier clamp would force another unnecessary gap correction.
+	shift += 12;
+	view.rerender(renderPlan([...longRows, row("new", "assistant", "External update with an extra line")], true, wire));
+	expect(el.scrollHeight - el.clientHeight - el.scrollTop).toBe(12);
 });
 
 it("does not create plans from errors, reads, unowned mutations, or interrupted calls", () => {

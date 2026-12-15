@@ -1496,6 +1496,7 @@ export function Transcript({
 	const pagedItems = renderItems.slice(-windowSize);
 	const inline = useInlineTodos({
 		entries: merged, todos, scope: scrollKey,
+		complete: !cappedProjection || (!hasMore && !detachedOpener),
 		live: effectiveActiveTurn && !pending.length, blocked: activeBlocked,
 		onPress: button => {
 			const el = scrollRef.current;
@@ -1510,10 +1511,10 @@ export function Transcript({
 			setContentResized(n => n + 1);
 		},
 	});
-	// Only a trailing working bar follows the live plan. A later paragraph or
-	// peer update must move the plan with it, not strand it at the first tool.
+	// Only a compact working bar follows the live plan. An open rail can
+	// itself contain the newest visible update (including a peer message).
 	const last = pagedItems.at(-1);
-	const beforeBar = last?.kind === "turn" && (last.segment.active ||
+	const beforeBar = last?.kind === "turn" && !openRuns.has(last.segment.key) && !last.segment.focusHeld && (last.segment.active ||
 		(last.segment.turnActive && last.segment.facts.activeTool !== null));
 	/* THE SLOT AND THE SEAM. Rows the reader cannot see sit between the pinned
 	   opener and the oldest MOUNTED row in two shapes: held but outside the window
@@ -1821,7 +1822,7 @@ export function Transcript({
 		// One row back in a plan is already deliberate reading. Use the same
 		// subpixel tail tolerance as followScrollTop, not the normal 48px band.
 		const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-		pinnedRef.current = el.querySelector("[data-inline-todos]") ? gap <= 1 : gap < 48;
+		pinnedRef.current = el.querySelector("[data-inline-todos], [data-todo-progress]") ? gap <= 1 : gap < 48;
 		/* Back at the tail by ANY means — a flick, a drag, the chip's own jump,
 		   the keyboard re-pinning — so the way back is no longer needed, and the
 		   content key to measure new arrivals against is the one they are seeing. */
@@ -1963,10 +1964,17 @@ export function Transcript({
 						? Math.max(0, max - gap) : next;
 					/* The recorded offsets describe the frame the writer just
 					   left: a scroll write moves every row by the same amount. */
-					const shift = next - scrollTop;
-					shiftRows(shift);
+					shiftRows(el.scrollTop - scrollTop);
 				}
 			}
+		}
+		// Holding a disclosure temporarily unpins the tail. A short plan can
+		// expand or settle without a scroll event, leaving a stale jump button
+		// over the answer. Reconcile only at the actual tail, not a line above.
+		if (!pinnedRef.current && (inline.current || inline.receipts.size) && max - el.scrollTop <= 1) {
+			pinnedRef.current = true;
+			pinnedGrowthRef.current = growthSignal;
+			setJumpChip(false);
 		}
 		anchorRows.current = rows;
 		previousScrollMax.current = max;
