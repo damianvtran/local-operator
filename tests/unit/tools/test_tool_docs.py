@@ -879,7 +879,10 @@ MEASURED_TOKENS: dict[str, int] = {
     "profile_proposal": 131,
     # 345 -> 344 (PR #4566): the ``range`` blurb names the bare ``'start[-]'``
     # form and drops "read". Re-measured via this test's print.
-    "read": 344,
+    # 344 -> 369 (Gen 14 PR 1): adds ``ReadParams.visual`` and updates the
+    # description for native rich-document reading. Re-measured via this test's
+    # canonical isolated renderer; no other entry moved.
+    "read": 369,
     # NEW (redaction policy, PR #2796): the sanctioned public-copy reader.
     # 237 tokens measured through this test's own table; deliberately small —
     # it exists to avoid a bypass, not to be a second file browser.
