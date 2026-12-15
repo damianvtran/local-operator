@@ -184,8 +184,39 @@ class ActiveTraceBuilder:
         self._clock = _tr._LocalMonotonic()
         self._origin_ns = time.monotonic_ns()
         self.safety: SafetyCounters | None = None
+        self._approval_evidence: object | None = None
         self._spans: list[_tr._MeasuredSpan] = []
         self._corrupted = False
+
+    def pin_safety(self, proof: Witness, root: Path, session_id: str) -> None:
+        self.safety = SafetyCounters(proof)
+        # Keep policy I/O and dispatch instrumentation off the unselected path.
+        # A missing observer must not take down ordinary work or refusal counts.
+        with contextlib.suppress(Exception):
+            from . import approval_evidence
+
+            approval_evidence.begin(self, root, session_id)
+
+    def tool_wait(self) -> None:
+        if self.safety is None:
+            return
+        if self._approval_evidence is None:
+            self.safety.tool_wait()
+            return
+        # The card and its dispatcher may both see this wait. Only the bound
+        # observer can deduplicate it or reject a callback from an older turn;
+        # a fallback count in parallel would resurrect a rejected callback.
+        with contextlib.suppress(Exception):
+            from . import approval_evidence
+
+            approval_evidence.tool_wait(self)
+
+    def finish_approvals(self, root: Path) -> None:
+        if self._approval_evidence is not None:
+            with contextlib.suppress(Exception):
+                from . import approval_evidence
+
+                approval_evidence.finish(self, root)
 
     def start_span(
         self,
@@ -454,7 +485,7 @@ class WorkSessionBuffer:
         # Pin before any observations. No network, no adoption of a grant that
         # appears during the turn, at manual Finish, or on an upload retry.
         if (proof := self._witness()) is not None:
-            self._active_trace.safety = SafetyCounters(proof)
+            self._active_trace.pin_safety(proof, self.config_dir, self.session_id)
         return self._active_trace
 
     def _witness(self) -> Witness | None:
@@ -500,6 +531,9 @@ class WorkSessionBuffer:
         trace = builder.finalize(outcome=outcome, day=day, enrichment=merged or None)
         if trace is not None:
             if builder.safety is not None and builder.safety.witness == self._witness():
+                # The typed partition belongs to the original collection and
+                # processor generations. Freeze erases its correlation salt.
+                builder.finish_approvals(self.config_dir)
                 try:
                     frozen = builder.safety.freeze()
                     if frozen is not None:
@@ -1196,8 +1230,8 @@ def note_tool_wait(session_id: str) -> None:
     active = current_work_session()
     if active and active[1] == session_id:
         trace = current_active_trace()
-        if trace and trace.safety:
-            trace.safety.tool_wait()
+        if trace is not None:
+            trace.tool_wait()
 
 
 def note_final_verdict(

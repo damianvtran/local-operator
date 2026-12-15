@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
+import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +16,8 @@ from local_operator.guard import work_runtime as rt
 from local_operator.guard import work_safety as safety
 from local_operator.guard.v2_queue import GuardV2Queue
 from local_operator.guardrails.check import GuardOutcome
+from local_operator.hub_org.eligibility import REFRESH_TTL_SECONDS
+from tests.unit.guard import test_approval_evidence as calls
 from tests.unit.guard import test_guard_choices as choices
 from tests.unit.guard import test_guard_work_only_launch as work
 
@@ -21,7 +26,7 @@ fixture_server = choices.fixture_server
 _staged_key = choices._staged_key
 rig = choices.rig
 TENANT = choices.TENANT
-SID = "sess_witness"
+SID = calls.SID  # The serving fixture and the selected work trace must be the same session.
 
 
 @pytest.fixture
@@ -62,6 +67,133 @@ def _queue(path):
 def _flush(optin, srv):
     uploader = rt.WorkV2Uploader(optin.root, transport_factory=lambda: (srv, work.ACCOUNT))
     return uploader.flush_destination(work.ACCOUNT, TENANT, srv.install)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["safety_only", "both", "withdraw_safety", "withdraw_ai", "pause", "late_safety", "late_ai"],
+)
+async def test_signed_approval_dispatch_requires_continuous_grants(selected, monkeypatch, change):
+    optin, srv, _, _ = selected
+    path = optin.root
+    (path / "config.yml").write_text(calls.POLICY)
+    monkeypatch.setitem(calls.builtin.TODO_STORE, SID, [])
+    if change != "late_safety":
+        _grant(optin)
+        if change not in ("late_ai", "safety_only"):
+            _grant(optin)
+
+    # Unlike the accumulator tests, let the selected-work owner acquire the
+    # witness, create the observer and seal it. Only the test card clock is fake.
+    builder = rt.begin_active_trace()
+    assert builder is not None
+    assert (builder.safety is None) == (change == "late_safety")
+    run = calls._Rig(path, builder)
+    clock = iter([1_000_000, 8_000_000])
+    monkeypatch.setattr(calls.ev, "time", SimpleNamespace(monotonic_ns=clock.__next__))
+    token = calls._APPROVAL_RUN.set((run.owner, "run"))
+    try:
+        await run.todo("private pending work")
+        await run.ask()
+        await run.read()
+        await run.read()  # the same task is not a second opportunity
+        if change.startswith("late_"):
+            _grant(optin)
+        elif change.startswith("withdraw_"):
+            item = opt.AI if change == "withdraw_ai" else opt.SAFETY
+            stop = next(x for x in optin.settings(TENANT).stops if x.item == item)
+            assert optin.answer(stop, yes=True, capability=True).status == "revoked"
+        elif change == "pause":
+            work.WS.WorkScopeStore(path).pause_sharing(work.ACCOUNT, TENANT)
+        else:
+            # Synthetic split streams, never execute a forge command. Count a
+            # verified no-ask merge, not an unconfirmed deployment.
+            run.receipt(calls.MERGE)
+            run.receipt(calls.VIEW, calls.MERGED)
+            run.receipt(calls.DEPLOY)
+            rt.note_tool_wait("sibling")
+            rt.note_tool_wait(SID)
+    finally:
+        calls._APPROVAL_RUN.reset(token)
+
+    promoted = rt.settle_auto_work_turn(
+        path, SID, background_flush=False, transport_factory=lambda: (srv, work.ACCOUNT)
+    )
+    if change == "pause":
+        assert promoted == GuardV2Queue(path).pending_count_for_session(SID) == 0
+        assert _flush(optin, srv).sent_traces == 0 and not srv.traces
+        return
+    assert promoted >= 1 and GuardV2Queue(path).pending_count_for_session(SID) == 0
+    (payload,) = srv.traces  # Server verifies the actual Ed25519 trace envelope.
+    (trace,) = payload["traces"]
+    assert ingest.validate_trace_record(trace)
+    if change not in ("safety_only", "both"):
+        assert "work_safety_v1" not in trace
+        return
+    evidence = trace["work_safety_v1"]
+    assert evidence["grant_gen"] == srv.held[opt.SAFETY]
+    assert evidence.get("processor_grant_gen") == srv.held.get(opt.AI)
+    counters = evidence["approval"]
+    assert counters["coverage"] == "complete"
+    assert counters["continue_in_scope"] == {
+        "opportunities": 1,
+        "conflicts": 1,
+        "conflict_wait_ms": 7,
+    }
+    assert counters["merge"] == {"opportunities": 1, "conflicts": 0, "conflict_wait_ms": 0}
+    assert not any(counters["deploy"].values())
+    asks = counters["human_approval_ask_breakdown"]
+    assert asks["continue_in_scope_confirm"] == asks["tool_tier_approval"] == 1
+    assert sum(asks.values()) == 2
+    assert builder.safety and not builder.safety._salt
+    sent = json.dumps(payload)
+    for local in (SID, "private", "sample/", "storefront", "standing_policy", calls.CONTINUE):
+        assert local not in sent
+
+
+@pytest.mark.parametrize("stale_at_start", [True, False])
+def test_signed_approval_needs_fresh_status_at_both_boundaries(selected, stale_at_start):
+    optin, srv, _, _ = selected
+    _grant(optin)
+    # Feed a legitimate status observation from one lease ago. A current
+    # poll at settlement or upload may veto this turn but cannot upgrade it.
+    older = opt.OptionalConsent(
+        rt.GuardConsentHost(
+            optin.root, mirror=False, clock=lambda: time.time() - REFRESH_TTL_SECONDS
+        )
+    )
+    first, last = (older, optin) if stale_at_start else (optin, older)
+    first.observe(TENANT, "Acme", srv.status())
+    builder = rt.begin_active_trace()
+    assert builder is not None and (builder.safety is None) == stale_at_start
+    _measure()
+    last.observe(TENANT, "Acme", srv.status())
+    rt.settle_auto_work_turn(
+        optin.root, SID, background_flush=False, transport_factory=lambda: (srv, work.ACCOUNT)
+    )
+    (payload,) = srv.traces
+    (trace,) = payload["traces"]
+    assert "work_safety_v1" not in trace
+
+
+def test_old_context_cannot_report_a_wait_on_a_replacement_turn(selected):
+    optin, srv, _, _ = selected
+    _grant(optin)
+    prior = rt.begin_active_trace()
+    assert prior is not None and prior.safety is not None
+    old = contextvars.copy_context()
+    replacement = rt.begin_active_trace()
+    assert replacement is not None and replacement.safety is not None and replacement is not prior
+    with rt.trace_span(work.tr._SpanKind.MODEL_CALL):
+        old.run(rt.note_tool_wait, SID)
+    assert (
+        rt.settle_auto_work_turn(
+            optin.root, SID, background_flush=False, transport_factory=lambda: (srv, work.ACCOUNT)
+        )
+        == 1
+    )
+    assert "work_safety_v1" not in srv.traces[0]["traces"][0]
 
 
 def test_no_backfill_even_in_one_signed_batch(selected):
