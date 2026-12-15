@@ -170,6 +170,10 @@ POLICY_WRITE_SYSTEM_PROMPT = (
 )
 
 
+class UnavailableAnswer(str):
+    """A sanitized fail-closed reply, not a discretionary model verdict."""
+
+
 class ContextFreeAnswer(str):
     """Preserve fallback provenance across the string-only judge callback boundary."""
 
@@ -381,6 +385,6 @@ async def run_judge(brief: JudgeBrief, judge: JudgeCall | None, *, timeout: floa
         reason,
         time.monotonic() - started,
         first,
-        no_verdict=off_contract,
+        no_verdict=off_contract or isinstance(answer, UnavailableAnswer),
         context_free=isinstance(answer, ContextFreeAnswer),
     )

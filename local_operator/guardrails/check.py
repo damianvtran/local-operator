@@ -71,6 +71,7 @@ from local_operator.guardrails.judge import (
     POLICY_WRITE_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
+    UnavailableAnswer,
     run_judge,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
@@ -3450,7 +3451,9 @@ async def check_tool_call(
             try:
                 return _safe_text(await call(_safe_text(system), _safe_text(prompt)))
             except Exception:  # no raw exception/traceback may cross this boundary
-                return "BLOCK"
+                # Preserve the existing fail-closed answer, but never count a
+                # transport or redaction failure as a discretionary decision.
+                return UnavailableAnswer("BLOCK")
 
         return private_judge
 

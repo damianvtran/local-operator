@@ -58,14 +58,13 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.content import Content
-from textual.events import Resize
+from textual.events import Key, Resize
 from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
 from local_operator.guard import surface
 from local_operator.guard.optional_consent import AI, Choice, OptionalConsent, Settings
-from local_operator.tui.widgets import guard_choices
 from local_operator.i18n.display import (
     TechnicalSpan,
     _validate_token_pairs,
@@ -79,6 +78,7 @@ from local_operator.tui.i18n_status import (
     technical_literal_spans,
     technical_parameter_spans,
 )
+from local_operator.tui.widgets import guard_choices
 
 _GUARD_TECHNICAL_PARAMS: tuple[str, ...] = (
     "org",
@@ -344,6 +344,18 @@ def prompt_lines(row: Any) -> tuple[str, list[str]]:
 # ---------------------------------------------------------------------------
 
 
+class _ChoiceButton(Button):
+    """One stable cursor column even on a monochrome, borderless terminal."""
+
+    def render(self) -> Content:
+        assert isinstance(self.label, Content)
+        text = Content("> " if self.has_focus else "  ") + self.label
+        if self.has_class("paging"):
+            # Physical key names, not prose. Render outside the localized RTL span.
+            return text + "  PgUp / PgDn"
+        return text
+
+
 class GuardScreen(ModalScreen[str]):
     """One Guard decision at a time; Esc = Decide later (never a decline)."""
 
@@ -517,7 +529,15 @@ class GuardScreen(ModalScreen[str]):
                                 yield Static("•", classes="guard-bullet-mark", markup=False)
                                 yield Static(Content(text[2:]), classes="guard-line", markup=False)
                             continue
-                        row = Static(Content(text), classes="guard-line", markup=False)
+                        anchor = (
+                            self._disclosure and self._expanded and line == self._disclosure.details
+                        )
+                        row = Static(
+                            Content(text),
+                            classes="guard-line",
+                            markup=False,
+                            id="guard-detail-start" if anchor else None,
+                        )
                         row.styles.padding = (0, 0, 0, depth)
                         yield row
                 if self._mode == "overview" and self._capable:
@@ -642,9 +662,11 @@ class GuardScreen(ModalScreen[str]):
                 lines += ["", card.details, "", card.how_to_stop]
         if self._message:
             lines += [self._message, ""]
-        lines.extend(self._receipts)
         if self._disclosure:
+            # The prior receipt belongs on the overview; splitting it across
+            # this disclosure's fold can hide the device it refers to.
             return lines
+        lines.extend(self._receipts)
         if self._receipts:
             lines.append(_t(_keys.optional_stop_help()))
         if self._mode == "unavailable":
@@ -721,7 +743,7 @@ class GuardScreen(ModalScreen[str]):
                 ),
             ]
             for label, key in actions:
-                button = Button(label, id=key, disabled=busy, compact=True)
+                button = _ChoiceButton(Content(label), id=key, disabled=busy, compact=True)
                 button.styles.border = ("none", "transparent")
                 yield button
             return
@@ -855,16 +877,43 @@ class GuardScreen(ModalScreen[str]):
                 len(Content(line).wrap(inner - 1))
                 for line in (self._disclosure.identity, self._disclosure.summary)
             )
+            # Keep a readable body and safe actions on a short screen. The
+            # disabled affirmative stays out of both the paint and tab order;
+            # shrinking a focused Allow must move focus to a visible action.
+            clipped = int(height * _CARD_SHARE) < rows + summary_rows or any(
+                cell_len(label) > inner - 4
+                for label in (self._disclosure.allow, self._disclosure.skip)
+            )
             yes = self.query("#guard-yes")
             if yes:
-                yes.first(Button).disabled = (
-                    self._busy
-                    or int(height * _CARD_SHARE) < rows + summary_rows
-                    or any(
-                        len(Content(label).wrap(max(1, inner - 4))) != 1
-                        for label in (self._disclosure.allow, self._disclosure.skip)
+                allow = yes.first(Button)
+                was_focused = allow.has_focus
+                allow.disabled = self._busy or clipped
+                allow.display = not clipped
+                if clipped and was_focused:
+                    self.query_one("#guard-no", Button).focus()
+            # Drop decorative gaps and padding before taking space from
+            # actions. Include the cursor even when it isn't currently shown.
+            compact = int(height * _CARD_SHARE) <= rows + 1
+            # Allow for the two cells reserved by Textual's compact button
+            # and the focus marker. Reclaim the card inset on narrow resizes.
+            tight = cell_len(self._disclosure.skip) + 6 > inner
+            self.query_one(".guard-card").styles.padding = (1, 1 if tight else 2)
+            for button in button_widgets:
+                button.styles.padding = (0, 0 if tight else 1)
+                if button.id == "guard-details":
+                    # The hint is secondary to a complete localized control.
+                    button.set_class(
+                        self._expanded
+                        and not clipped
+                        and cell_len(str(button.label) + "  PgUp / PgDn") + 6 <= inner,
+                        "paging",
                     )
-                )
+            self.query_one("#guard-body").set_class(not compact, "gap-above")
+            self.query_one("#guard-buttons").set_class(not compact, "gap-above")
+            budget = max(
+                1, int(height * _CARD_SHARE) - rows + 2 * compact + int(bool(yes) and clipped)
+            )
         found = self.query("#guard-body")
         if found:
             found.first().styles.max_height = budget
@@ -1008,7 +1057,7 @@ class GuardScreen(ModalScreen[str]):
             self._arm()
             self.query_one("#guard-details", Button).focus()
             if self._expanded:
-                self.call_after_refresh(self.query_one("#guard-body").scroll_end, animate=False)
+                self.call_after_refresh(self._scroll_widget_into_view, "guard-detail-start")
             return
         if self._mode == "overview" and self._capable and button in self._actions:
             await self._optional_action(self._actions[button], yes=True)
@@ -1109,6 +1158,21 @@ class GuardScreen(ModalScreen[str]):
                 # you again soon" above the question itself reads as stale.
                 self._message = ""
             await self._rerender()
+
+    def on_key(self, event: Key) -> None:
+        # Keep paging available from the action row. Moving focus back to
+        # the scroll body just to reveal the remaining stop text is easy to miss.
+        if self._disclosure and isinstance(self.focused, _ChoiceButton):
+            body = self.query_one("#guard-body", VerticalScroll)
+            scroll = {
+                "pageup": body.scroll_page_up,
+                "pagedown": body.scroll_page_down,
+                "home": body.scroll_home,
+                "end": body.scroll_end,
+            }.get(event.key)
+            if scroll:
+                event.stop()
+                scroll(animate=False)
 
     def action_nav_prev(self) -> None:
         if not self._busy:

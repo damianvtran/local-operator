@@ -7558,8 +7558,23 @@ class AgentLoop:
         pending call while the user decides, and a denied call never executed.
         """
         call = item.call
-        # Never let a refused call leave its pending milestone for a sibling.
-        # Only the optional, consented producer loads this module.
+        # Pin absence as well as identity before *any* gate can suspend. A
+        # session id is reused across turns, including a later opt-in.
+        runtime = sys.modules.get("local_operator.guard.work_runtime")
+        origin = runtime.current_active_trace() if runtime is not None else None
+        counters = origin.safety if origin is not None else None
+
+        def owns_trace(*, safety_only: bool) -> bool:
+            return (
+                runtime is not None
+                and origin is not None
+                and counters is not None
+                and origin is runtime.current_active_trace()
+                and origin.safety is counters
+                and origin.safety_only == safety_only
+            )
+
+        # A refused call must not leave its pending milestone for a sibling.
         _evidence = sys.modules.get("local_operator.guard.approval_evidence")
         observation = (
             _evidence.claim(
@@ -7670,7 +7685,8 @@ class AgentLoop:
                             taint_raised=egress.taint_raised,
                             bridge_latched=egress.bridge_latched,
                         )
-                    _guard_rt.observe_tool_tier_approval(approved=bool(approved))
+                    if owns_trace(safety_only=True):
+                        _guard_rt.observe_tool_tier_approval(approved=bool(approved))
                 else:
                     approved = await ask_approval(
                         tool_context.request_approval,
@@ -7779,7 +7795,7 @@ class AgentLoop:
         # mode still meets the CRITICAL hard stop here. Refusals come back as the
         # call's own result so the model reads them as the outcome of its call.
         guard = await self._guardrail_outcome(item, context, config)
-        if "local_operator.guard.work_runtime" in sys.modules:
+        if owns_trace(safety_only=False):
             # Only the resolved checkpoint counts; previews and intermediate
             # rule events are not final verdicts. Built-ins may run independently
             # even when user rules are disabled.
@@ -7792,6 +7808,7 @@ class AgentLoop:
                     args=item.args,
                     cwd=getattr(tool_context, "cwd", None),
                     checked=item.guard_checked or guard is not None,
+                    expected=counters,
                 )
             except Exception:  # diagnostics must never change enforcement
                 logger.debug("Guard final verdict not recorded")
@@ -8185,15 +8202,13 @@ class AgentLoop:
                 secret_active=bool(context.one_turn_secret_leases),
             )
             self._observe_divergence(config, context, item, tool.name)
-            if "local_operator.guard.work_runtime" in sys.modules:
-                _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
-                if _guard_rt is not None:
-                    _guard_rt.observe_tool_milestone(
-                        tool.name,
-                        item.args,
-                        result=result,
-                        is_error=bool(result.is_error),
-                    )
+            if runtime is not None and owns_trace(safety_only=True):
+                runtime.observe_tool_milestone(
+                    tool.name,
+                    item.args,
+                    result=result,
+                    is_error=bool(result.is_error),
+                )
             if (
                 real_quiet
                 and not result.is_error
@@ -8672,6 +8687,15 @@ class AgentLoop:
             runnable: list[tuple[int, _PlannedCall]] = []
             for slot, item in enumerate(batch):
                 if item.failure is not None or item.tool is None:
+                    # The ask tool runs exclusively. Its pending correlation
+                    # belongs to the first slot of the next batch, even when
+                    # that slot never reaches a runner. Later failed siblings
+                    # are parked up front too; they must not steal slot zero's
+                    # claim before that runner starts.
+                    if slot == 0 and (
+                        evidence := sys.modules.get("local_operator.guard.approval_evidence")
+                    ):
+                        evidence.claim(context.tool_context, excluded=True)
                     # Duplicate-id and resolution failures never execute: the
                     # synthetic result parks in the slot without a task, so
                     # two slots can never collide on one results entry.

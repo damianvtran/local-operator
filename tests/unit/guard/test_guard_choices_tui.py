@@ -47,7 +47,29 @@ def _capture(app, locale, item, state):
         )
 
 
-@pytest.mark.parametrize("locale", ["en", "es", "fr", "hi", "ru", "ur", "vi", "zh-CN"])
+LOCALES = ["en", "es", "fr", "hi", "ru", "ur", "vi", "zh-CN"]
+
+
+def _visible_focus(app, key):
+    focused = app.focused
+    assert isinstance(focused, Button) and focused.id == key
+    rows = app.screen._compositor.render_strips()
+    assert 0 <= focused.region.y < len(rows)
+    # IDs and widget geometry alone miss an action clipped by its parent.
+    assert "> " + str(focused.label) in rows[focused.region.y].text
+    assert sum(row.text.strip().startswith("> ") for row in rows) == 1
+
+
+def _first_detail(app, card):
+    body = app.screen.query_one("#guard-body")
+    text = app.screen.query_one("#guard-detail-start")
+    assert body.region.y <= text.region.y < body.region.bottom
+    row = app.screen._compositor.render_strips()[text.region.y].text.strip()
+    assert row.startswith(card.details[:20]), (row, card.details)
+    assert any("PgUp / PgDn" in r.text for r in app.screen._compositor.render_strips())
+
+
+@pytest.mark.parametrize("locale", LOCALES)
 @pytest.mark.asyncio
 async def test_keyboard_native_card_flow(rig, locale, monkeypatch):
     optin, srv = rig
@@ -85,16 +107,21 @@ async def test_keyboard_native_card_flow(rig, locale, monkeypatch):
                     return "".join(text.split())
 
                 assert normalize(card.summary) in normalize(paint)
+                _visible_focus(app, "guard-no")
                 _capture(app, locale, item, "closed")
                 app.clock += 1
                 await pilot.press("tab", "enter")
                 await pilot.pause()
                 assert app.guard._expanded and getattr(app.focused, "id", None) == "guard-details"
                 assert card.details in app.guard._body() and card.how_to_stop in app.guard._body()
+                _visible_focus(app, "guard-details")
+                _first_detail(app, card)
                 _capture(app, locale, item, "details")
                 app.clock += 1
                 await pilot.press("tab")
                 assert getattr(app.focused, "id", None) == "guard-yes"
+                _visible_focus(app, "guard-yes")
+                _capture(app, locale, item, "allow")
                 await pilot.press("enter")
                 await pilot.pause()
                 assert item in srv.held
@@ -107,6 +134,91 @@ async def test_keyboard_native_card_flow(rig, locale, monkeypatch):
             assert opt.AI not in srv.held and opt.SAFETY in srv.held
     finally:
         set_active_locale(old)
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+@pytest.mark.asyncio
+async def test_skip_then_expand_page_and_shrink(rig, locale, monkeypatch):
+    optin, srv = rig
+    old = active_locale()
+    set_active_locale(locale)
+    monkeypatch.setattr(view, "_device_name", lambda: "Design-Laptop")
+    try:
+        app = Host(optin.root)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.clock += 1
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.guard._row.item == opt.AI and not app.guard._receipts
+            card = app.guard._disclosure
+            app.clock += 1
+            await pilot.press("tab", "enter")
+            await pilot.pause()
+            _first_detail(app, card)
+            _visible_focus(app, "guard-details")
+            _capture(app, locale, opt.AI, "after-skip")
+            body = app.screen.query_one("#guard-body")
+            before = body.scroll_y
+            await pilot.press("pagedown")
+            await pilot.pause()
+            assert body.scroll_y > before
+            await pilot.press("end")
+            await pilot.pause()
+            assert body.scroll_y == body.max_scroll_y
+            _capture(app, locale, opt.AI, "stop")
+            await pilot.press("tab")
+            _visible_focus(app, "guard-yes")
+            await pilot.resize_terminal(40, 12)
+            await pilot.pause()
+            assert app.screen.query_one("#guard-yes", Button).disabled
+            _capture(app, locale, opt.AI, "clipped-expanded")
+            assert not any("PgUp" in r.text for r in app.screen._compositor.render_strips())
+            _visible_focus(app, "guard-no")
+            await pilot.press("tab")
+            _visible_focus(app, "guard-details")
+            app.clock += 1
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not app.guard._expanded
+            assert app.screen.query_one("#guard-yes", Button).disabled
+            _capture(app, locale, opt.AI, "clipped-closed")
+            _visible_focus(app, "guard-details")
+            await pilot.press("shift+tab")
+            _visible_focus(app, "guard-no")
+            await pilot.press("escape")
+            assert optin.settings(choices.TENANT).prompt.item == opt.AI
+            assert not srv.held and len(srv.grants) == 1
+    finally:
+        set_active_locale(old)
+
+
+@pytest.mark.parametrize("theme", ["dark", "light", "mono"])
+@pytest.mark.asyncio
+async def test_visible_choice_cursor_both_directions(rig, theme, monkeypatch):
+    from local_operator.tui.theme import current_theme, set_theme
+
+    optin, srv = rig
+    old = current_theme()
+    if theme == "mono":
+        monkeypatch.setenv("NO_COLOR", "1")
+    else:
+        set_theme(theme)
+    try:
+        app = Host(optin.root)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            for n, key in enumerate(
+                ("guard-no", "guard-details", "guard-yes", "guard-details", "guard-no")
+            ):
+                if n:
+                    await pilot.press("tab" if n <= 2 else "shift+tab")
+                _visible_focus(app, key)
+                _capture(app, theme, key, f"cursor-{n}")
+            await pilot.press("escape")
+            assert not srv.held
+    finally:
+        set_theme(old)
 
 
 @pytest.mark.asyncio

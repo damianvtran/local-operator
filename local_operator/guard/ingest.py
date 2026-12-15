@@ -1409,9 +1409,7 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
 def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Repair newly invalid optional fields from old queued rows, without changing IDs."""
     entry = dict(trace)
-    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & (
-        entry.keys()
-    ):
+    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & (entry.keys()):
         if not _valid_trace_optional_field(key, entry[key]):
             del entry[key]
     if all(

@@ -520,7 +520,10 @@ class WorkSessionBuffer:
             host = GuardConsentHost(self.config_dir, mirror=False)
             choices = OptionalConsent(host)
             if choices.managed(self.tenant_id):
-                return choices.collection_witness(self.account_id, self.tenant_id, self.install_id), False
+                return (
+                    choices.collection_witness(self.account_id, self.tenant_id, self.install_id),
+                    False,
+                )
             safety, _, epoch = _live_safety_witnesses(self.config_dir, self.tenant_id, host=host)
             if safety and epoch:
                 return Witness(epoch, safety, None), True
@@ -562,7 +565,11 @@ class WorkSessionBuffer:
         # The compatibility tracker supplies only the approval partition, never
         # a second wire record. It cannot borrow another trace's processor.
         tracker = self.approval_tracker
-        if builder.safety_only and builder.safety and tracker.observed_grant_gen == builder.safety.witness.safety:
+        if (
+            builder.safety_only
+            and builder.safety
+            and tracker.observed_grant_gen == builder.safety.witness.safety
+        ):
             with contextlib.suppress(TypeError, ValueError):
                 if (approval := tracker.to_wire_approval()) is not None:
                     builder.safety.approval(Approval.model_validate(approval))
@@ -570,7 +577,10 @@ class WorkSessionBuffer:
         self._has_settled_turn = True
         trace = builder.finalize(outcome=outcome, day=day, enrichment=merged or None)
         if trace is not None:
-            if builder.safety is not None and (builder.safety.witness, builder.safety_only) == self._witness():
+            if (
+                builder.safety is not None
+                and (builder.safety.witness, builder.safety_only) == self._witness()
+            ):
                 # The typed partition belongs to the original collection and
                 # processor generations. Freeze erases its correlation salt.
                 builder.finish_approvals(self.config_dir)
@@ -1626,6 +1636,7 @@ def note_final_verdict(
     args: Mapping[str, Any] | None = None,
     cwd: str | None = None,
     checked: bool = True,
+    expected: SafetyCounters | None = None,
 ) -> None:
     """One settled dispatch, never a preview or the legacy per-rule events."""
     from local_operator.guardrails import check
@@ -1633,9 +1644,11 @@ def note_final_verdict(
     from .work_safety import Reason, RuleSource
 
     trace = current_active_trace()
-    if not trace or not trace.safety:
+    if not trace or not trace.safety or trace.safety_only:
         return
     counters = trace.safety
+    if expected is not None and counters is not expected:
+        return
     if not checked:
         counters.interrupt()
         return
@@ -1839,9 +1852,21 @@ class WorkV2Uploader:
         enriched: bool | None = None
         observed: Mapping[str, Any] = {}
 
-        def remember(status: Mapping[str, Any]) -> None:
-            nonlocal observed
-            observed = status
+        def read_capability() -> bool | None:
+            # The status call runs outside both the queue and consent locks.
+            # Pin before I/O so an older reply cannot narrow a newer decision.
+            choices = OptionalConsent(host)
+            stamp = choices.lease_stamp(account_id, tenant_id, install_id)
+
+            def remember(status: Mapping[str, Any]) -> None:
+                nonlocal observed
+                observed = status
+                if stamp is not None:
+                    choices.narrow_collection(tenant_id, stamp, status)
+
+            return read_observability_enrichment(
+                client, tenant_id, install_id, on_status=remember if stamp is not None else None
+            )
 
         # 1. Event families batches (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
         event_ceiling: int | None = None
@@ -1873,9 +1898,7 @@ class WorkV2Uploader:
             if enriched is None:
                 # Probe only for authorized, nonempty work. A valid observation
                 # re-enters preparation (and rechecks authority) without spending a send.
-                enriched = read_observability_enrichment(
-                    client, tenant_id, install_id, on_status=remember
-                )
+                enriched = read_capability()
                 if enriched is not None:
                     continue
                 res = ingest.IngestResult("retry", "guard_capability_unknown")
@@ -1886,10 +1909,7 @@ class WorkV2Uploader:
                 res = ingest.send(client, envelope)
                 if self._enriched_invalid(res, envelope):
                     if ingest.is_wire_rejection(res.status_code, res.code) and (
-                        read_observability_enrichment(
-                            client, tenant_id, install_id, on_status=remember
-                        )
-                        is False
+                        read_capability() is False
                     ):
                         # Re-prepare and sign the deterministic legacy projection;
                         # queue rows and per-record IDs stay unchanged.
@@ -1968,9 +1988,7 @@ class WorkV2Uploader:
             chunk_traces: list[QueuedV2Row] = prep["rows"]
             namespace_epoch = prep["namespace_epoch"]
             if enriched is None:
-                enriched = read_observability_enrichment(
-                    client, tenant_id, install_id, on_status=remember
-                )
+                enriched = read_capability()
                 if enriched is not None:
                     continue
                 tres = ingest.IngestResult("retry", "guard_capability_unknown")
@@ -1981,10 +1999,7 @@ class WorkV2Uploader:
                 tres = ingest.send_traces(client, envelope)
                 if self._enriched_invalid(tres, envelope):
                     if ingest.is_wire_rejection(tres.status_code, tres.code) and (
-                        read_observability_enrichment(
-                            client, tenant_id, install_id, on_status=remember
-                        )
-                        is False
+                        read_capability() is False
                     ):
                         enriched = False
                         continue
@@ -2240,7 +2255,11 @@ class WorkV2Uploader:
                 )
                 discard_ids.extend(dropped)
             typed = OptionalConsent(host).managed(tenant_id)
-            if typed and enriched is not None and any("work_safety_v1" in r.body for r in valid_traces):
+            if (
+                typed
+                and enriched is not None
+                and any("work_safety_v1" in r.body for r in valid_traces)
+            ):
                 # A fresh live read can veto but NEVER supply a generation. Drop
                 # stale rows alone: stripping a witness would change their receipt.
                 remote = witness(observed or {}, consent.get("namespace_epoch"))
@@ -2274,11 +2293,15 @@ class WorkV2Uploader:
                 namespace_epoch=prepared["namespace_epoch"],
             )
             upload_traces = [
-                ingest.trace_for_upload(r.body) if typed else _reconcile_trace_work_safety(
-                    ingest.trace_for_upload(r.body),
-                    live_safety_gen=live_safety_gen,
-                    live_proc_gen=live_proc_gen,
-                    namespace_epoch=clean_epoch,
+                (
+                    ingest.trace_for_upload(r.body)
+                    if typed
+                    else _reconcile_trace_work_safety(
+                        ingest.trace_for_upload(r.body),
+                        live_safety_gen=live_safety_gen,
+                        live_proc_gen=live_proc_gen,
+                        namespace_epoch=clean_epoch,
+                    )
                 )
                 for r in valid_traces
             ]

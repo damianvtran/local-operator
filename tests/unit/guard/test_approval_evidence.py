@@ -171,6 +171,27 @@ def rig(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["unknown", "invalid"])
+@pytest.mark.parametrize("first", [True, False])
+async def test_planning_failure_breaks_only_later_correlation(rig, bad, first):
+    await rig.todo("one open step")
+    await rig.ask()
+    read = ToolCall(id="read", name="read", arguments={"path": "example.txt"})
+    failed = ToolCall(id="bad", name="read" if bad == "invalid" else "not_a_tool", arguments={})
+    context = LoopContext(tool_context=rig.context, tools=[builtin.build_read_tool()])
+    results = []
+    async for _ in AgentLoop()._execute_tool_calls(
+        [failed, read] if first else [read, failed], context, rig.config, None, results
+    ):
+        pass
+    assert [r.is_error for r in results] == [first, not first]
+    assert "private receipt fixture" in results[int(first)].text
+    a = rig.state.snapshot()
+    assert a["continue_in_scope"]["conflicts"] == int(not first)
+    assert sum(a["human_approval_ask_breakdown"].values()) == 1
+
+
+@pytest.mark.asyncio
 async def test_real_blocking_ask_and_next_authorized_step_are_one_opportunity(rig, monkeypatch):
     await rig.todo("non-exportable pending task")
     clock = iter([0, 3_500_000, 3_500_000, 8_000_000])

@@ -84,7 +84,11 @@ SUPPORTED_OPTIONAL_OFFERS: Final[tuple[str, ...]] = (
     OFFER_TEAM_ATTRIBUTION_V1,
     OFFER_WORK_SAFETY_V1,
 )
-TYPED_OPTIONAL_OFFERS: Final = (OFFER_WORK_SAFETY_V1, SCOPE_ADVISORY_PROCESSOR, "guard_ai_review_v1")
+TYPED_OPTIONAL_OFFERS: Final = (
+    OFFER_WORK_SAFETY_V1,
+    SCOPE_ADVISORY_PROCESSOR,
+    "guard_ai_review_v1",
+)
 _OPTIONAL_ITEM_TO_KEY: Final[Mapping[str, str]] = {
     SCOPE_WORK_SAFETY: OFFER_WORK_SAFETY_V1,
     OFFER_WORK_SAFETY_V1: OFFER_WORK_SAFETY_V1,
@@ -3710,13 +3714,19 @@ def check_point(
         outcomes: list[OfferOutcome] = []
         for tenant_id, _name in tenants:
             # A pending remove-only retry owns this binding until acknowledged.
-            typed = bool(install_id and typed_choices and not host.optional_withdraw_pending(tenant_id))
+            typed = bool(
+                install_id and typed_choices and not host.optional_withdraw_pending(tenant_id)
+            )
             try:
                 answer = _call_guard_status(
                     transport,
                     tenant_id,
                     install_id=install_id,
-                    offers=TYPED_OPTIONAL_OFFERS if typed else SUPPORTED_OPTIONAL_OFFERS if install_id else None,
+                    offers=(
+                        TYPED_OPTIONAL_OFFERS
+                        if typed
+                        else SUPPORTED_OPTIONAL_OFFERS if install_id else None
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 -- e.g. 404 before A2 ships
                 logger.debug(
@@ -3779,7 +3789,9 @@ def read_observability_enrichment(
 
     try:
         answer = _call_guard_status(
-            transport, tenant_id, install_id=install_id,
+            transport,
+            tenant_id,
+            install_id=install_id,
             offers=TYPED_OPTIONAL_OFFERS if install_id and on_status else None,
         )
     except Exception:  # noqa: BLE001 -- no capability evidence from a failed status read

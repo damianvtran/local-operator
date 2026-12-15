@@ -189,6 +189,21 @@ def _snapshot(status: Mapping[str, Any], base: dict[str, Any], org: str) -> dict
         )
         if not card:
             return empty
+        # Retired stops contain an opaque server-side consent id. They still
+        # cannot reuse base/offer terms, and a live safety stop is fully
+        # checkable just as on the safety-only client.
+        rev, era, digest = card["collection_rev"], card["era"], card["rendered_terms_digest"]
+        if digest == c.base_terms_digest_v1(tenant, rev, card["scopes"]):
+            return empty
+        if item == SAFETY:
+            active = status.get("active_grants")
+            if isinstance(active, dict) and KEYS[item] in active:
+                if digest != c.optional_withdraw_digest_work_safety(tenant, rev, era):
+                    return empty
+            elif digest == c.optional_terms_digest_work_safety(
+                tenant, rev, sorted(set(card["scopes"]) | {item}), 1, era
+            ):
+                return empty
         result["stops"][item] = card
     if status.get("status") == "sharing":
         for item, key in KEYS.items():
@@ -202,9 +217,11 @@ def _snapshot(status: Mapping[str, Any], base: dict[str, Any], org: str) -> dict
             ):
                 result["offers"][item] = card
         authority = witness(status, epoch)
-        if authority and not result["offers"].get(SAFETY):
+        if authority and SAFETY in held and not result["offers"].get(SAFETY):
             result["safety"] = authority.safety
-            if authority.processor and KEYS[AI] not in offers:
+            # A generation reported to an old/untyped client alone is not
+            # enough. Both purposes must have their own removal capability.
+            if authority.processor and AI in held and KEYS[AI] not in offers:
                 result["processor"] = authority.processor
     return result
 
@@ -313,6 +330,51 @@ class OptionalConsent:
             return None
         return self._view(saved, binding[0]).authority
 
+    def lease_stamp(self, account: str, tenant: str, install: str) -> str | None:
+        """Pin a pending collection lease before the authenticated status read."""
+        saved = self._read(tenant)
+        if not saved or saved["state"] != c.PROMPT_PENDING:
+            return None
+        binding = self._binding(tenant)
+        if not binding or binding[1] != install or account_id_for_config(self.root) != account:
+            return None
+        return str(saved["stamp"]) if saved["binding"] == binding[2] else None
+
+    def narrow_collection(self, tenant: str, stamp: str, status: Mapping[str, Any]) -> None:
+        """An upload read can subtract authority, never grant it or renew its TTL."""
+        saved = self._read(tenant)
+        if not saved or saved["stamp"] != stamp or saved["state"] != c.PROMPT_PENDING:
+            return
+        binding = self._binding(tenant)
+        if not binding or saved["binding"] != binding[2]:
+            return
+        base = binding[0]
+        epoch = status.get("namespace_epoch")
+        if not positive(epoch) or epoch != base["namespace_epoch"]:
+            return
+        data = json.loads(saved["snapshot"])
+        if not data.get("safety"):
+            return
+        remote = witness(status, epoch)
+        if not remote or remote.safety != data["safety"]:
+            data.pop("safety", None)
+            data.pop("processor", None)
+        elif data.get("processor") and data["processor"] != remote.processor:
+            data.pop("processor")
+        else:
+            return
+        # Remove obsolete stops and refresh only already-held, remove-only
+        # descriptors. A stop can change the scopes remaining on another card.
+        fresh = _snapshot(status, base, data["org"])
+        data["stops"] = {k: v for k, v in fresh["stops"].items() if k in data["stops"]}
+        # CAS the original snapshot as well as the member decision: concurrent
+        # flushes must never restore a generation another read just removed.
+        self.host._exec(
+            "UPDATE guard_optional SET snapshot=? WHERE tenant=? AND binding=? "
+            "AND state='pending' AND stamp=? AND snapshot=?",
+            (json.dumps(data, sort_keys=True), tenant, binding[2], stamp, saved["snapshot"]),
+        )
+
     def observe(
         self,
         tenant: str,
@@ -384,8 +446,14 @@ class OptionalConsent:
                     if not review:
                         skip.add(SAFETY)
                         skips = json.dumps(sorted(skip))
-                conn.execute("DELETE FROM guard_optional_cards WHERE tenant=?", (tenant,))
-                conn.execute("DELETE FROM guard_active_grants WHERE tenant=?", (tenant,))
+                conn.execute(
+                    "DELETE FROM guard_optional_cards WHERE tenant=? AND card_key=?",
+                    (tenant, KEYS[SAFETY]),
+                )
+                conn.execute(
+                    "DELETE FROM guard_active_grants WHERE tenant=? AND grant_key IN (?, ?)",
+                    (tenant, KEYS[SAFETY], KEYS[AI]),
+                )
             current = conn.execute(
                 "SELECT stamp FROM guard_optional WHERE tenant=?", (tenant,)
             ).fetchone()
@@ -438,7 +506,9 @@ class OptionalConsent:
             transport = self.host._resolve_transport()
             install = self.host.enrolled_install_id()
             if transport and install:
-                status = c._call_guard_status(transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS)
+                status = c._call_guard_status(
+                    transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS
+                )
                 self.observe(
                     tenant, org, status, review=review, skipped=skipped, expected_stamp=stamp
                 )
@@ -517,7 +587,9 @@ class OptionalConsent:
                 transport = self.host._resolve_transport()
                 if not transport:
                     return c.AcceptOutcome("failed", "guard_signed_out")
-                status = c._call_guard_status(transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS)
+                status = c._call_guard_status(
+                    transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS
+                )
                 fresh = _snapshot(status, base, shown.org_display_name)
                 card = fresh["stops" if shown.removing else "offers"].get(shown.item)
                 if (

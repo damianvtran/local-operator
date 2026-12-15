@@ -199,9 +199,10 @@ class _Evidence:
             return
         if pending is not None and pending.waits:
             self.unresolved -= len(pending.waits)
-            if mark not in self.opportunities:
-                self.conflicts.add(mark)
-                self.waits[mark.kind].extend(pending.waits)
+            # An unpaused step may precede a verified pause on the same
+            # task. Only the counts are sets; union every qualifying interval.
+            self.conflicts.add(mark)
+            self.waits[mark.kind].extend(pending.waits)
         self.opportunities.add(mark)
 
     def snapshot(self) -> dict[str, Any] | None:

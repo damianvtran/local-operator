@@ -91,8 +91,9 @@ class Server:
         self.traces.append(envelope["payload"])
         return {"batch_id": envelope["payload"]["batch_id"]}
 
-    def guard_status(self, tenant_id: str, *, install_id: str | None = None,
-                     offers: Sequence[str] | None = None) -> dict[str, Any]:
+    def guard_status(
+        self, tenant_id: str, *, install_id: str | None = None, offers: Sequence[str] | None = None
+    ) -> dict[str, Any]:
         assert tenant_id == TENANT and install_id == self.install
         self.fx.status = self.status_override if self.status_override is not None else self.status()
         return self.client.guard_status(tenant_id, install_id=install_id, offers=offers)

@@ -198,6 +198,13 @@ def require_deny_safe(record: Mapping[str, Any], root: Path | None) -> None:
     rev = payload.get("collection_rev")
     if not tenant or not isinstance(rev, int) or isinstance(rev, bool):
         return
+    if payload.get("version") == 2 and record.get("state") in ("approved", "connecting"):
+        # Refresh may have replaced the tenant's single current card. Under
+        # the decision lock the settled per-id receipt is still authoritative:
+        # only a pending card can be skipped. Stop is a distinct choice.
+        raise _refuse(
+            "approval_decision_conflict", "this optional Guard choice has already been answered"
+        )
     try:
         # ``root`` may be the store's default (None): the queue lives beside ``network/``.
         queue_root = network_root(root).parent
