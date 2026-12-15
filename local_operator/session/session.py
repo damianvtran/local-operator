@@ -569,7 +569,6 @@ def _needs_visual_audit(
     """
     del has_final_screen
     req_text = request_text or ""
-    req_lower = req_text.lower()
     base_dir = Path(cwd).expanduser() if cwd else None
     resolved_base_dir: Path | None = None
     if base_dir is not None:
@@ -602,14 +601,26 @@ def _needs_visual_audit(
         if not req_text:
             return False
         posix_raw = raw_path_str.replace("\\", "/")
-        if posix_raw.lower() in req_lower or raw_path_str.lower() in req_lower:
-            return True
-        if basename and re.search(
-            rf"(?<![A-Za-z0-9_.\-]){re.escape(basename)}(?!\.[A-Za-z0-9]|[A-Za-z0-9_\-])",
-            req_text,
-            re.IGNORECASE,
-        ):
-            return True
+        candidates: list[str] = [posix_raw]
+        if posix_raw.startswith("./"):
+            candidates.append(posix_raw[2:])
+        if raw_path_str != posix_raw:
+            candidates.append(raw_path_str)
+        if basename:
+            candidates.append(basename)
+        for candidate in candidates:
+            if not candidate:
+                continue
+            # Anchor both full-path and bare-basename matches at path-token
+            # boundaries so "/tmp/a.png" never matches "/tmp/a.png.bak",
+            # "/var/tmp/a.png", or "my_a.png", while exact path mentions and
+            # bare filename mentions ("Save a.png.") still match.
+            pattern = (
+                rf"(?<![A-Za-z0-9_.\-/\\]){re.escape(candidate)}"
+                r"(?!\.[A-Za-z0-9]|[A-Za-z0-9_\-/\\])"
+            )
+            if re.search(pattern, req_text, re.IGNORECASE):
+                return True
         return False
 
     base_is_temp_root = (

@@ -7660,11 +7660,15 @@ def test_gen13_needs_visual_audit_excludes_hidden_dotdirs_and_temp_previews(
     assert _needs_visual_audit([str(outside_tmp)], request_text="Verify workbook", cwd=ws) is False
     assert _needs_visual_audit(["scratchpad://preview/slide_1.png"], request_text="Check") is False
 
-    # Substring basename collision must NOT mistakenly opt in a temp preview.
+    # Substring basename and full-path boundary collisions must NOT opt in a temp/hidden preview.
     assert (
         _needs_visual_audit(["/tmp/chart.png"], request_text="Create my_chart.png in Documents")
         is False
     )
+    assert _needs_visual_audit(["/tmp/a.png"], request_text="Inspect /tmp/a.png.bak") is False
+    assert _needs_visual_audit(["/tmp/a.png"], request_text="Inspect /var/tmp/a.png") is False
+    assert _needs_visual_audit([".config/a.png"], request_text="Check my.config/a.png.bak") is False
+    assert _needs_visual_audit(["/tmp/a.png"], request_text="Inspect /tmp/a.png.") is True
 
     # Explicitly named path or basename in request_text overrides exclusion.
     assert (

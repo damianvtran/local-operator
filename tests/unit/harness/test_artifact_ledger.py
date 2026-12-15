@@ -1008,10 +1008,16 @@ def test_git_diff_stat_filters_sensitive_paths_across_git_renames(tmp_path: Path
         'out = Path("notes.txt").read_text().replace("old", "new")',
         'df2 = df.replace({"a": "b"})',
         "dt2 = dt.replace(year=2026, month=1)",
-        # Read-only SQLite / DB queries (including comments, CTEs, EXPLAIN, query PRAGMA).
+        # Read-only SQLite / DB queries (including comments, CRLF, CTEs, EXPLAIN, query PRAGMA).
         'conn.execute("SELECT * FROM bookmarks WHERE id = ?", (1,))',
+        'conn.execute("SELECT\\r\\n* FROM items")',
+        'conn.execute("WITH\\r\\ncte AS (SELECT 1) SELECT * FROM cte")',
+        'conn.execute("EXPLAIN\\r\\nQUERY PLAN SELECT * FROM items")',
+        "conn.execute(\"PRAGMA\\r\\ntable_info('bookmarks')\")",
+        'conn.execute("PRAGMA integrity_check(10)")',
         'cur.execute("  -- check count\\n/* block */\\nselect count(*) from items;")',
         "cur.execute(\"SELECT ';' FROM items\")",
+        "cur.execute(\"SELECT 'into' FROM items\")",
         'cur.execute("EXPLAIN QUERY PLAN SELECT * FROM items")',
         "cur.execute(\"PRAGMA table_info('bookmarks')\")",
         'cur.execute("PRAGMA database_list")',
@@ -1025,16 +1031,34 @@ def test_git_diff_stat_filters_sensitive_paths_across_git_renames(tmp_path: Path
             "msg = \"shutil.rmtree('tmp') open('a', 'w')\"\n"
             "print(msg)"
         ),
-        # Read-only file opens, image opens, read-only subprocess, GET HTTP, stdout.
+        # Read-only file opens, image/tarfile/shelve/dbm opens, read-only subprocess,
+        # GET HTTP clients, ast.literal_eval, non-HTTP queue.put, stdout.
         'with open("data.csv", "r") as f:\n    rows = f.read()',
         'data = open("data.csv").read()',
         'raw = Path("data.csv").open("rb").read()',
+        'raw = Path("data.csv").open("r", -1).read()',
+        'raw = Path("data.csv").open().read()',
         'img = Image.open("raw_chart.png")',
+        'tar = tarfile.open("a.tar.gz", "r|gz")',
+        'db = shelve.open("store", "r")',
+        'db = shelve.open("store", flag="r")',
+        'db = dbm.open("store", "r")',
         'subprocess.run(["ls", "-la"], capture_output=True)',
+        'subprocess.run(["ls"], stdout=-1)',
+        'subprocess.Popen(["ls"], -1, None, None, subprocess.PIPE, subprocess.DEVNULL)',
         'subprocess.check_output(["git", "status"])',
         'subprocess.run(["curl", "-sS", "http://127.0.0.1:8080/health"])',
         'urllib.request.urlopen("http://127.0.0.1:8080/api")',
         'requests.get("https://example.com/data.json")',
+        "import requests\ns = requests.Session()\ns.get(url)",
+        'import requests\ns = requests.Session()\ns.request("GET", url)',
+        (
+            "import http.client\n"
+            'conn = http.client.HTTPConnection("localhost", 8080)\n'
+            'conn.request("GET", "/items")'
+        ),
+        "queue.put(item)",
+        'parsed = ast.literal_eval("{\\"a\\": 1}")',
         'sys.stdout.write("hello\\n")',
         'payload = json.dumps({"ok": True})',
         # SyntaxError fallback must also avoid false positives on bare str.replace.
@@ -1066,6 +1090,14 @@ def test_gen13_eval_ast_classifier_readonly_cases(code: str) -> None:
         'conn.execute("VACUUM")',
         "conn.execute(\"ATTACH DATABASE 'other.db' AS o\")",
         'conn.execute("PRAGMA foreign_keys = ON")',
+        'conn.execute("PRAGMA journal_mode(WAL)")',
+        'conn.execute("PRAGMA user_version(42)")',
+        'conn.execute("PRAGMA foreign_keys(1)")',
+        'conn.execute("PRAGMA main.user_version(42)")',
+        'conn.execute("SELECT * INTO new_table FROM old_table")',
+        "conn.execute(\"SELECT * INTO OUTFILE '/tmp/x.csv' FROM t\")",
+        "conn.execute(\"SELECT * INTO DUMPFILE '/tmp/x.bin' FROM t\")",
+        'conn.execute("WITH cte AS (SELECT 1) SELECT * INTO new_t FROM cte")',
         'conn.execute("SELECT 1; DROP TABLE items")',
         (
             'conn.execute("WITH cte AS (SELECT id FROM items) '
@@ -1077,11 +1109,22 @@ def test_gen13_eval_ast_classifier_readonly_cases(code: str) -> None:
         'conn.executemany("INSERT INTO t VALUES (?)", [(1,)])',
         'conn.executescript("SELECT 1")',
         "conn.commit()",
-        # File opens & writes, Path/shutil/os/subprocess/HTTP mutations.
+        # File opens & writes, shelve/dbm, tarfile streaming, OS/subprocess/eval/HTTP mutations.
         'open("out.txt", "w").write("hi")',
         'open("out.txt", mode="a")',
         'open("out.txt", "r+")',
+        'open("out.txt", **opts)',
+        'tarfile.open("a.tar.gz", "w|gz")',
+        'shelve.open("store")',
+        'shelve.open("store", "c")',
+        'shelve.open("store", flag="w")',
+        'dbm.open("store", "n")',
+        'dbm.open("store")',
+        'shelve.open("store", mode_var)',
+        'shelve.open("store", **opts)',
         'Path("out.txt").open("wb")',
+        'Path("out.txt").open(mode_var)',
+        'Path("out.txt").open(**opts)',
         'Path("out.txt").write_text("hi")',
         'Path("out.txt").write_bytes(b"hi")',
         'Path("out.txt").unlink()',
@@ -1096,17 +1139,87 @@ def test_gen13_eval_ast_classifier_readonly_cases(code: str) -> None:
         'os.makedirs("a/b", exist_ok=True)',
         'os.symlink("a.txt", "b.txt")',
         'os.system("touch x")',
+        "eval(\"open('x', 'w').write('hi')\")",
+        "builtins.eval(expr)",
         'subprocess.run(["rm", "-f", "a.txt"])',
         "subprocess.run(dynamic_cmd)",
         'subprocess.run(["ls"], stdout=out_fp)',
+        'subprocess.run(["ls", "foo"], executable="/bin/rm")',
+        'subprocess.run(["ls"], **kw)',
+        'subprocess.Popen(["ls"], -1, "/bin/rm")',
+        'subprocess.Popen(["ls"], -1, None, None, out_fp)',
+        'subprocess.Popen(["ls"], -1, None, None, None, err_fp)',
+        'subprocess.run(["ls"], stdout=-0)',
+        'subprocess.run(["ls"], stdout=-False)',
+        'subprocess.run(["ls"], stderr=-True)',
         'requests.post("http://127.0.0.1:8080/items", json={"a": 1})',
         'httpx.delete("http://127.0.0.1:8080/items/1")',
+        'import requests\ns = requests.Session()\ns.post(url, json={"a": 1})',
+        "import requests\ns = requests.Session()\ns.post(url)",
+        'import requests\ns = requests.Session()\ns.post(f"{base}/items", json={"a": 1})',
+        's.post(url="http://localhost:8080/items", json={"a": 1})',
+        "s.post(url=endpoint)",
+        's.post(f"http://localhost:8080/{item}")',
+        's.patch(url, headers={"Authorization": "Bearer tok"})',
+        's.put(url, files={"file": fh})',
+        's.delete(url, cookies={"sid": "1"})',
+        's.post(url, auth=("u", "p"))',
+        "s.post(url, timeout=5)",
+        "import httpx\nwith httpx.Client() as c:\n    c.post(url, json=data)",
+        "import httpx\nwith httpx.Client() as c:\n    c.post(url)",
+        (
+            "import httpx\nasync def f():\n"
+            "    async with httpx.AsyncClient() as c:\n"
+            "        await c.delete(url)"
+        ),
+        (
+            "import aiohttp\nasync def f():\n"
+            "    async with aiohttp.ClientSession() as s:\n"
+            "        await s.put(url)"
+        ),
+        'import urllib3\npm = urllib3.PoolManager()\npm.request("POST", url)',
+        (
+            "import urllib3\n"
+            'pool = urllib3.HTTPConnectionPool("localhost", 8080)\n'
+            'pool.request("DELETE", "/items/1")'
+        ),
+        (
+            "import urllib3\n"
+            'pool = urllib3.HTTPSConnectionPool("example.com")\n'
+            'pool.request("POST", "/items")'
+        ),
+        'import requests\ns = requests.Session()\ns.request("POST", url)',
+        "import requests\ns = requests.Session()\ns.request(verb, url)",
+        's.request("POST", url, headers={"X-Test": "1"})',
+        "s.request(verb, url, timeout=5)",
+        (
+            "import http.client\n"
+            'conn = http.client.HTTPConnection("localhost", 8080)\n'
+            'conn.request("POST", "/items", b"x=1")'
+        ),
+        (
+            "import http.client\n"
+            'conn = http.client.HTTPSConnection("example.com")\n'
+            'conn.request("PUT", "/items/1", b"x=1")'
+        ),
+        "requests.Session().post(url)",
         'urllib.request.urlopen("http://127.0.0.1:8080/items", data=b"x=1")',
         'urllib.request.urlretrieve("http://127.0.0.1:8080/a.png", "a.png")',
         'img.save("out.png")',
+        'cv2.imwrite("out.png", img)',
+        'from cv2 import imwrite\nimwrite("out.png", img)',
+        'plt.imsave("out.png", arr)',
+        'imageio.imwrite("out.png", arr)',
+        'np.savetxt("out.csv", arr)',
+        'np.savez("out.npz", a=arr)',
+        'np.savez_compressed("out.npz", a=arr)',
+        'doc.ez_save("out.pdf")',
         'df.to_csv("out.csv")',
         'df.to_excel("out.xlsx")',
         "json.dump(obj, fh)",
+        "yaml.safe_dump(obj, fp)",
+        "yaml.dump_all(docs, fp)",
+        "yaml.safe_dump_all(docs, fp)",
         # SyntaxError fallback still catches real file writes.
         'def broken(\nPath("out.txt").write_text("x")',
     ],
@@ -1190,6 +1303,30 @@ def test_gen13_desktop_actions_readonly_vs_mutating_and_file_mutation_count(
     assert ledger.file_mutation_count == 1
     assert ledger.mutation_count == ledger.file_mutation_count + ledger.gui_mutation_count == 7
 
+    # Wave 1 MINOR-3: _is_readonly_desktop_actions must ONLY exempt desktop_actions
+    # tools with no explicit mutating ``action`` — never browser/computer/other tools.
+    ledger.record_tool_execution(
+        "browser",
+        {"action": "click", "actions": [{"type": "screenshot"}]},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "computer",
+        {"actions": [{"type": "screenshot"}]},
+        "ok",
+        False,
+    )
+    ledger.record_tool_execution(
+        "mcp__desktop_click",
+        {"actions": [{"type": "screenshot"}]},
+        "ok",
+        False,
+    )
+    assert ledger.gui_mutation_count == 9
+    assert ledger.file_mutation_count == 1
+    assert ledger.mutation_count == 10
+
 
 @pytest.mark.parametrize(
     "command",
@@ -1201,6 +1338,7 @@ def test_gen13_desktop_actions_readonly_vs_mutating_and_file_mutation_count(
         "curl --request HEAD https://example.com",
         "curl --request=GET https://example.com",
         "curl -sSXGET http://localhost:8000/health",
+        'curl --expand-header "Authorization: Bearer {{TOK}}" https://example.com/data.json',
     ],
 )
 def test_gen13_curl_get_is_readonly_shell_command(command: str) -> None:
@@ -1228,6 +1366,19 @@ def test_gen13_curl_get_is_readonly_shell_command(command: str) -> None:
         "curl --remote-name https://example.com/data.json",
         "curl https://example.com/data.json > out.json",
         "curl https://example.com/data.json | tee out.json",
+        # Wave 1 MINOR-2: file-writing, SMTP, and curl 8.3+ --expand-* mutating flags.
+        "curl --stderr err.log https://example.com/data.json",
+        "curl --etag-save etag.txt https://example.com/data.json",
+        "curl --hsts hsts.txt https://example.com/data.json",
+        "curl --alt-svc altsvc.txt https://example.com/data.json",
+        "curl --mail-from a@example.com smtp://mail.example.com",
+        "curl --mail-rcpt b@example.com smtp://mail.example.com",
+        'curl --expand-data "x={{y}}" http://localhost:8000/items',
+        'curl --expand-data-raw "x={{y}}" http://localhost:8000/items',
+        'curl --expand-form "file=@{{path}}" http://localhost:8000/upload',
+        'curl --expand-json \'{"a":"{{b}}"}\' http://localhost:8000/items',
+        'curl --expand-output "{{out}}" https://example.com/data.json',
+        'curl --expand-request "{{METHOD}}" https://example.com/data.json',
     ],
 )
 def test_gen13_curl_mutating_flags_and_redirects_stay_mutating(command: str) -> None:

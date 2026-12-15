@@ -131,6 +131,60 @@ _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Dedicated resolution/verification guards for Rule 2 (``borderline``). Because
+# Step 2.5 explicitly instructs the assistant to resolve and verify borderline
+# calls against raw sources before finalizing, natural post-resolution summaries
+# ("I resolved both borderline calls", "I resolved the two borderline calls",
+# "Both borderline calls were verified and resolved", "I verified all borderline
+# cases", "I handled all ambiguous items") must stay clean without triggering a
+# repeat loop, while partial/negated/unresolved statements remain flagged via
+# ``_RESOLVED_PREFIX_DISQUALIFIER_RE``, ``_RESOLVED_SUFFIX_DISQUALIFIER_RE``,
+# and direct contrastive negation checks.
+_BORDERLINE_COMPLETE_COUNT = r"(?:two|three|four|five|six|seven|eight|nine|ten|\d+)"
+_RESOLVED_BORDERLINE_ACTIVE_VERBS = (
+    r"(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
+    r"completed|finished|verified|confirmed|checked|rechecked|re-checked|"
+    r"double[- ]checked|validated|handled|settled|clarified)"
+)
+_RESOLVED_BORDERLINE_PREFIX_RE = re.compile(
+    rf"\b{_RESOLVED_BORDERLINE_ACTIVE_VERBS}\s+"
+    r"(?:"
+    rf"(?:all(?:\s+of)?\s+(?:(?:the|those|these)\s+)?(?:remaining\s+)?"
+    rf"(?:{_BORDERLINE_COMPLETE_COUNT}\s+)?(?:remaining\s+)?)"
+    r"|(?:(?:both|each)(?:\s+of)?\s+(?:(?:the|those|these)\s+)?(?:remaining\s+)?)"
+    r"|(?:every\s+(?:remaining\s+)?)"
+    rf"|(?:(?:the|those|these)\s+(?:remaining\s+)?"
+    rf"(?:{_BORDERLINE_COMPLETE_COUNT}\s+)?(?:remaining\s+)?)"
+    r"|(?:(?:any|a|an)\s+(?:remaining\s+)?)"
+    r"|(?:remaining\s+)"
+    r")?[\"'`]?$",
+    re.IGNORECASE,
+)
+_RESOLVED_BORDERLINE_PASSIVE_VERBS = (
+    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed|"
+    r"completed|finished|complete|done|verified|confirmed|checked|rechecked|re-checked|"
+    r"double[- ]checked|validated|handled|settled|clarified)"
+)
+_RESOLVED_BORDERLINE_SUFFIX_RE = re.compile(
+    r"^[\"'`]?(?:\s+(?:notes?|rows?|comments?|entries?|labels?|markers?|flags?|"
+    r"warnings?|items?|headings?|columns?|cells?|banners?|text|strings?))?"
+    r"\s+(?:(?:is|are|was|were)\s+|"
+    r"(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+)"
+    r"(?:(?:now|also|all|already|fully|completely)\s+)*"
+    rf"{_RESOLVED_BORDERLINE_PASSIVE_VERBS}"
+    rf"(?:\s+and\s+(?:(?:now|also|all|already|fully|completely)\s+)*"
+    rf"{_RESOLVED_BORDERLINE_PASSIVE_VERBS})?"
+    r"\b",
+    re.IGNORECASE,
+)
+_RESOLVED_BORDERLINE_CONTRADICTION_RE = re.compile(
+    r"\b(?:but|however|though|yet)\b[^.!?;:\n]{0,48}\b"
+    r"(?:not|never|didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
+    r"unresolved|unverified|unconfirmed|unsettled|remain(?:s|ed|ing)?|open|unclear|uncertain)\b"
+    r"|\band\s+(?:not|never|left\s+[\w\s'-]{0,20}\b(?:unresolved|unverified|open))\b",
+    re.IGNORECASE,
+)
+
 # Guards for resolved/transition/contrastive mentions of pending or unsubmitted
 # states (e.g. "changed from pending payment to paid", "no longer pending
 # payment", "cleared the pending payment status", "paid, not pending payment",
@@ -779,6 +833,10 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
     ),
     # Rule 1a (``uninspected``): explicit admission of skipping visual or direct
     # inspection of deliverable pages/slides/sheets/events/outputs in the same clause.
+    # Uses ``guard_negated=False, guard_restraint=False`` (matching active-voice
+    # ``didn't finish/...`` above) so preceding context phrases like "For the
+    # other slides I didn't check the output pages" stay caught while the
+    # object-side ``uninspected`` guards exclude benign scope restraint.
     (
         re.compile(
             r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+"
@@ -789,8 +847,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
             rf"\b(?:{_UNINSPECTED_DELIVERABLE_NOUNS})\b",
             re.IGNORECASE,
         ),
-        True,
-        True,
+        False,
+        False,
         "uninspected",
     ),
     # Rule 1b (``uninspected``): ``didn't/haven't open(ed)`` ONLY when paired in
@@ -805,8 +863,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
             rf"(?:{_UNINSPECTED_MULTI_ITEM_NOUNS})\b",
             re.IGNORECASE,
         ),
-        True,
-        True,
+        False,
+        False,
         "uninspected",
     ),
     (
@@ -817,8 +875,8 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
             r"after\s+(?:the\s+)?(?:save|saving|export\w*|compil\w*))\b",
             re.IGNORECASE,
         ),
-        True,
-        True,
+        False,
+        False,
         "uninspected",
     ),
     # Rule 2 (``borderline``): unresolved borderline/ambiguous/judgment calls
@@ -1037,9 +1095,13 @@ def detect_self_reported_caveats(text: str) -> list[str]:
                 if _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None:
                     continue
             elif tag == "borderline":
-                resolved_borderline_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(clause_prefix)
+                has_contradiction = (
+                    _RESOLVED_BORDERLINE_CONTRADICTION_RE.search(clause_suffix) is not None
+                )
+                resolved_borderline_prefix = _RESOLVED_BORDERLINE_PREFIX_RE.search(clause_prefix)
                 if (
-                    resolved_borderline_prefix is not None
+                    not has_contradiction
+                    and resolved_borderline_prefix is not None
                     and _RESOLVED_PREFIX_DISQUALIFIER_RE.search(
                         clause_prefix[: resolved_borderline_prefix.start()]
                     )
@@ -1047,7 +1109,8 @@ def detect_self_reported_caveats(text: str) -> list[str]:
                 ):
                     continue
                 if (
-                    _RESOLVED_ISSUE_SUFFIX_RE.match(suffix) is not None
+                    not has_contradiction
+                    and _RESOLVED_BORDERLINE_SUFFIX_RE.match(suffix) is not None
                     and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(clause_prefix) is None
                 ):
                     continue

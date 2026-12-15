@@ -30,6 +30,7 @@ import subprocess
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -639,10 +640,11 @@ _EVAL_MUTATING_FALLBACK_RE = re.compile(
     r"""
     \bopen\s*\(\s*[^,()]+,\s*(?:mode\s*=\s*)?[rbt]?['"][rbtU]*[wax+]
     | \bmode\s*=\s*['"][rbtU]*[wax+]
-    | \.(?:write_text|write_bytes|write|writelines|save|savefig|to_csv|to_excel|to_parquet
+    | \.(?:write_text|write_bytes|write|writelines|save|savefig|imwrite|imsave
+           |savetxt|savez|savez_compressed|ez_save|to_csv|to_excel|to_parquet
            |to_json|to_html|to_markdown|to_pickle|to_sql|write_videofile|write_audiofile
            |unlink|rmdir|touch|mkdir|rename|chmod|symlink_to|hardlink_to
-           |dump|commit|executemany|executescript)\s*\(
+           |dump|safe_dump|dump_all|safe_dump_all|commit|executemany|executescript)\s*\(
     | \b(?:os\.(?:remove|unlink|rename|renames|replace|rmdir|removedirs|makedirs|mkdir
                   |chmod|chown|symlink|link|kill|system|popen)
            |shutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)
@@ -654,11 +656,14 @@ _EVAL_MUTATING_FALLBACK_RE = re.compile(
     re.X,
 )
 
-#: Strict Python file-open mode pattern (including ``tarfile`` compression modes)
-#: so filenames like ``Image.open("raw_chart.png")`` are never misread as modes.
-_FILE_MODE_RE = re.compile(r"^[rbtUwax+]+(?::(?:gz|bz2|xz)?)?$")
+#: Strict Python file-open mode pattern (including ``tarfile`` ``:`` and ``|``
+#: streaming compression modes) so filenames like ``Image.open("raw_chart.png")``
+#: are never misread as modes.
+_FILE_MODE_RE = re.compile(r"^[rbtUwax+]+(?:[:|](?:gz|bz2|xz|\*)?)?$")
 #: Read-only curl HTTP methods permitted with ``-X``/``--request``.
 _CURL_READONLY_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+#: Read-only Python HTTP client methods permitted with ``.request(...)``.
+_HTTP_READONLY_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
 #: Curl long flags that write local files, upload/send mutating payloads, or
 #: read external option files that can hide mutating flags.
 _CURL_MUTATING_LONG_FLAGS: frozenset[str] = frozenset(
@@ -684,6 +689,12 @@ _CURL_MUTATING_LONG_FLAGS: frozenset[str] = frozenset(
         "--trace-ascii",
         "--config",
         "--quote",
+        "--stderr",
+        "--etag-save",
+        "--hsts",
+        "--alt-svc",
+        "--mail-from",
+        "--mail-rcpt",
     }
 )
 _CURL_MUTATING_SHORT_FLAGS: frozenset[str] = frozenset(
@@ -728,6 +739,12 @@ _EVAL_MUTATING_METHODS: frozenset[str] = frozenset(
         "writelines",
         "save",
         "savefig",
+        "imwrite",
+        "imsave",
+        "savetxt",
+        "savez",
+        "savez_compressed",
+        "ez_save",
         "to_csv",
         "to_excel",
         "to_parquet",
@@ -753,6 +770,9 @@ _EVAL_MUTATING_METHODS: frozenset[str] = frozenset(
         "symlink_to",
         "hardlink_to",
         "dump",
+        "safe_dump",
+        "dump_all",
+        "safe_dump_all",
         "commit",
         "executemany",
         "executescript",
@@ -766,6 +786,8 @@ _EVAL_MUTATING_DOTTED_FUNCS: frozenset[str] = frozenset(
     {
         "exec",
         "builtins.exec",
+        "eval",
+        "builtins.eval",
         "os.remove",
         "os.unlink",
         "os.rename",
@@ -826,6 +848,19 @@ _EVAL_MUTATING_DOTTED_FUNCS: frozenset[str] = frozenset(
         "webbrowser.open",
         "webbrowser.open_new",
         "webbrowser.open_new_tab",
+        "cv2.imwrite",
+        "imageio.imwrite",
+        "imageio.v3.imwrite",
+        "matplotlib.pyplot.imsave",
+        "numpy.savetxt",
+        "numpy.savez",
+        "numpy.savez_compressed",
+        "yaml.dump",
+        "yaml.safe_dump",
+        "yaml.dump_all",
+        "yaml.safe_dump_all",
+        "json.dump",
+        "pickle.dump",
     }
 )
 _EVAL_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
@@ -839,6 +874,18 @@ _EVAL_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
         "subprocess.getstatusoutput",
     }
 )
+#: ``shelve`` / ``dbm`` open helpers use ``flag`` (``"r"``/``"w"``/``"c"``/``"n"``)
+#: rather than standard Python file modes, and ``shelve.open`` defaults to ``"c"``.
+_EVAL_DBM_OPEN_FUNCS: frozenset[str] = frozenset(
+    {
+        "shelve.open",
+        "dbm.open",
+        "dbm.ndbm.open",
+        "dbm.gnu.open",
+        "dbm.dumb.open",
+        "dbm.sqlite3.open",
+    }
+)
 _EVAL_PATH_OPEN_FUNCS: frozenset[str] = frozenset(
     {
         "open",
@@ -850,8 +897,6 @@ _EVAL_PATH_OPEN_FUNCS: frozenset[str] = frozenset(
         "lzma.open",
         "tarfile.open",
         "wave.open",
-        "shelve.open",
-        "dbm.open",
         "zipfile.ZipFile",
         "ZipFile",
         "tarfile.TarFile",
@@ -863,6 +908,7 @@ _EVAL_NON_PATH_OPEN_MODULES: frozenset[str] = frozenset(
         "Image",
         "PIL.Image",
         "fitz",
+        "pymupdf",
         "pdfplumber",
         "tarfile",
         "gzip",
@@ -877,15 +923,71 @@ _EVAL_NON_PATH_OPEN_MODULES: frozenset[str] = frozenset(
     }
 )
 _EVAL_HTTP_RECEIVER_HINTS: tuple[str, ...] = ("http", "client", "session", "req", "api")
+_EVAL_HTTP_CLIENT_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "requests.Session",
+        "requests.session",
+        "httpx.Client",
+        "httpx.AsyncClient",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
+        "aiohttp.ClientSession",
+        "urllib3.PoolManager",
+        "urllib3.ProxyManager",
+        "urllib3.HTTPConnectionPool",
+        "urllib3.HTTPSConnectionPool",
+        "urllib3.connection_from_url",
+    }
+)
+_EVAL_HTTP_CALL_KWARGS: frozenset[str] = frozenset(
+    {"json", "headers", "files", "cookies", "auth", "timeout", "url"}
+)
 _SQL_MUTATING_KEYWORD_RE = re.compile(
     r"\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH|MERGE|"
     r"TRUNCATE|GRANT|REVOKE|REINDEX)\b|\bREPLACE\s+INTO\b",
     re.IGNORECASE,
 )
+_SQL_SELECT_HEAD_RE = re.compile(r"^SELECT(?:\s|\(|$)", re.IGNORECASE)
+_SQL_EXPLAIN_HEAD_RE = re.compile(r"^EXPLAIN\s", re.IGNORECASE)
+_SQL_PRAGMA_HEAD_RE = re.compile(r"^PRAGMA\s", re.IGNORECASE)
+_SQL_WITH_HEAD_RE = re.compile(r"^WITH\s", re.IGNORECASE)
+_SQL_SELECT_INTO_RE = re.compile(r"\bINTO\b", re.IGNORECASE)
 _SQL_MUTATING_PRAGMA_RE = re.compile(
     r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
     r"(?:optimize|incremental_vacuum|wal_checkpoint|shrink_memory)\b",
     re.IGNORECASE,
+)
+_SQL_BARE_PRAGMA_RE = re.compile(
+    r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*$",
+    re.IGNORECASE,
+)
+_SQL_CALL_PRAGMA_RE = re.compile(
+    r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)$",
+    re.IGNORECASE,
+)
+#: SQLite PRAGMAs that accept a parenthesized argument solely to query metadata
+#: or run read-only checks. All other ``PRAGMA name(val)`` forms set state
+#: (equivalent to ``PRAGMA name = val``) and are classified as mutating.
+_SQL_READONLY_CALL_PRAGMAS: frozenset[str] = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "table_list",
+        "index_list",
+        "index_info",
+        "index_xinfo",
+        "foreign_key_list",
+        "foreign_key_check",
+        "database_list",
+        "collation_list",
+        "function_list",
+        "module_list",
+        "pragma_list",
+        "compile_options",
+        "integrity_check",
+        "quick_check",
+        "stats",
+    }
 )
 
 #: Exit status extraction patterns from bash/eval tool result text.
@@ -1495,13 +1597,19 @@ def _is_mutating_curl_invocation(args: Sequence[str]) -> bool:
             continue
         if tok.startswith("--"):
             flag_name = tok.split("=", 1)[0]
+            is_expand = flag_name.startswith("--expand-")
+            effective_flag = f"--{flag_name[len('--expand-'):]}" if is_expand else flag_name
             if (
                 flag_name in _CURL_MUTATING_LONG_FLAGS
-                or flag_name.startswith("--data")
-                or flag_name.startswith("--form")
+                or effective_flag in _CURL_MUTATING_LONG_FLAGS
+                or effective_flag.startswith(("--data", "--form"))
+                or (is_expand and effective_flag == "--request")
             ):
                 return True
-            if "=" not in tok and flag_name in _CURL_READONLY_VALUE_LONG_FLAGS:
+            if "=" not in tok and (
+                flag_name in _CURL_READONLY_VALUE_LONG_FLAGS
+                or effective_flag in _CURL_READONLY_VALUE_LONG_FLAGS
+            ):
                 idx += 2
                 continue
             idx += 1
@@ -1723,24 +1831,33 @@ def _is_readonly_sql(sql: str) -> bool:
     cleaned = _sanitize_sql_for_classification(sql)
     if not cleaned or ";" in cleaned:
         return False
-    upper = cleaned.upper()
-    if upper == "SELECT" or upper.startswith(("SELECT ", "SELECT\t", "SELECT\n", "SELECT(")):
-        return True
-    if upper.startswith(("EXPLAIN ", "EXPLAIN\t", "EXPLAIN\n")):
+    if _SQL_SELECT_HEAD_RE.match(cleaned) is not None:
+        # Reject ``SELECT ... INTO <table|OUTFILE|DUMPFILE>`` table/file writes.
+        return _SQL_SELECT_INTO_RE.search(cleaned) is None
+    if _SQL_EXPLAIN_HEAD_RE.match(cleaned) is not None:
         # Postgres ``EXPLAIN ANALYZE <DML>`` executes the inner statement; verify
         # that any ANALYZE-bearing EXPLAIN wraps a read-only query.
-        if re.search(r"\bANALYZE\b", upper):
+        if re.search(r"\bANALYZE\b", cleaned, re.IGNORECASE):
             return bool(
-                re.search(r"\bSELECT\b", upper) and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+                re.search(r"\bSELECT\b", cleaned, re.IGNORECASE)
+                and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+                and _SQL_SELECT_INTO_RE.search(cleaned) is None
             )
         return True
-    if upper.startswith(("PRAGMA ", "PRAGMA\t", "PRAGMA\n")):
+    if _SQL_PRAGMA_HEAD_RE.match(cleaned) is not None:
         if "=" in cleaned or _SQL_MUTATING_PRAGMA_RE.match(cleaned) is not None:
             return False
-        return True
-    if upper.startswith(("WITH ", "WITH\t", "WITH\n")):
+        if "(" in cleaned:
+            pragma_match = _SQL_CALL_PRAGMA_RE.match(cleaned)
+            if pragma_match is None:
+                return False
+            return pragma_match.group(1).lower() in _SQL_READONLY_CALL_PRAGMAS
+        return _SQL_BARE_PRAGMA_RE.match(cleaned) is not None
+    if _SQL_WITH_HEAD_RE.match(cleaned) is not None:
         return bool(
-            re.search(r"\bSELECT\b", upper) and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+            re.search(r"\bSELECT\b", cleaned, re.IGNORECASE)
+            and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+            and _SQL_SELECT_INTO_RE.search(cleaned) is None
         )
     return False
 
@@ -1766,6 +1883,16 @@ def _collect_eval_imports(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]
     return module_aliases, symbol_aliases
 
 
+def _raw_ast_dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _raw_ast_dotted_name(node.value)
+        if base:
+            return f"{base}.{node.attr}"
+    return None
+
+
 def _resolve_ast_dotted_name(
     node: ast.AST,
     module_aliases: Mapping[str, str],
@@ -1782,6 +1909,86 @@ def _resolve_ast_dotted_name(
     return None
 
 
+def _is_http_client_ctor_call(
+    node: ast.AST,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    dotted = _resolve_ast_dotted_name(node.func, module_aliases, symbol_aliases) or ""
+    return dotted in _EVAL_HTTP_CLIENT_CONSTRUCTORS
+
+
+def _collect_eval_http_clients(
+    tree: ast.AST,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> set[str]:
+    """Collect locally assigned and ``with``/``async with``-bound HTTP client names."""
+    clients: set[str] = set()
+    aliases: list[tuple[str, str]] = []
+
+    def _record_binding(target: ast.AST, value: ast.AST) -> None:
+        target_name = _raw_ast_dotted_name(target)
+        if not target_name:
+            return
+        if _is_http_client_ctor_call(value, module_aliases, symbol_aliases):
+            clients.add(target_name)
+        else:
+            src_name = _raw_ast_dotted_name(value)
+            if src_name:
+                aliases.append((target_name, src_name))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                _record_binding(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _record_binding(node.target, node.value)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _record_binding(item.optional_vars, item.context_expr)
+        elif isinstance(node, ast.NamedExpr):
+            _record_binding(node.target, node.value)
+
+    changed = True
+    while changed:
+        changed = False
+        for dst, src in aliases:
+            if src in clients and dst not in clients:
+                clients.add(dst)
+                changed = True
+    return clients
+
+
+def _looks_like_http_url_node(node: ast.AST) -> bool:
+    static = _extract_constant_str(node)
+    if static is not None:
+        return static.strip().lower().startswith(("http://", "https://"))
+    if isinstance(node, ast.JoinedStr) and node.values:
+        first = node.values[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return first.value.strip().lower().startswith(("http://", "https://"))
+    return False
+
+
+def _is_http_client_receiver(
+    receiver: ast.AST,
+    http_clients: AbstractSet[str],
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+    dotted: str,
+) -> bool:
+    if _is_http_client_ctor_call(receiver, module_aliases, symbol_aliases):
+        return True
+    raw_receiver = _raw_ast_dotted_name(receiver)
+    if raw_receiver and raw_receiver in http_clients:
+        return True
+    return any(hint in dotted.lower() for hint in _EVAL_HTTP_RECEIVER_HINTS)
+
+
 def _get_call_keyword(call: ast.Call, name: str) -> ast.expr | None:
     for kw in call.keywords:
         if kw.arg == name:
@@ -1794,14 +2001,20 @@ def _is_safe_subprocess_stream(
 ) -> bool:
     if _is_constant_none(node):
         return True
-    if isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value < 0:
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+        and node.value < 0
+    ):
         return True
     if (
         isinstance(node, ast.UnaryOp)
         and isinstance(node.op, ast.USub)
         and isinstance(node.operand, ast.Constant)
     ):
-        return isinstance(node.operand.value, int)
+        val = node.operand.value
+        return isinstance(val, int) and not isinstance(val, bool) and val > 0
     resolved = _resolve_ast_dotted_name(node, module_aliases, symbol_aliases) or ""
     leaf = resolved.rsplit(".", 1)[-1]
     return leaf in {"PIPE", "DEVNULL", "STDOUT"}
@@ -1812,6 +2025,28 @@ def _is_mutating_subprocess_call(
     module_aliases: Mapping[str, str],
     symbol_aliases: Mapping[str, str],
 ) -> bool:
+    if any(kw.arg is None for kw in call.keywords) or any(
+        isinstance(arg, ast.Starred) for arg in call.args
+    ):
+        return True
+    # Fail closed on ``executable=`` / ``preexec_fn=`` overrides and positional
+    # ``Popen(args, bufsize, executable, stdin, stdout, stderr, preexec_fn, ...)``.
+    for dangerous_kw in ("executable", "preexec_fn"):
+        val = _get_call_keyword(call, dangerous_kw)
+        if val is not None and not _is_constant_none(val):
+            return True
+    if len(call.args) >= 3 and not _is_constant_none(call.args[2]):
+        return True
+    if len(call.args) >= 5 and not _is_safe_subprocess_stream(
+        call.args[4], module_aliases, symbol_aliases
+    ):
+        return True
+    if len(call.args) >= 6 and not _is_safe_subprocess_stream(
+        call.args[5], module_aliases, symbol_aliases
+    ):
+        return True
+    if len(call.args) >= 7:
+        return True
     for stream_kw in ("stdout", "stderr"):
         val = _get_call_keyword(call, stream_kw)
         if val is not None and not _is_safe_subprocess_stream(val, module_aliases, symbol_aliases):
@@ -1820,6 +2055,8 @@ def _is_mutating_subprocess_call(
     if cmd_node is None:
         return True
     shell_kw = _get_call_keyword(call, "shell")
+    if shell_kw is not None and not isinstance(shell_kw, ast.Constant):
+        return True
     shell_is_true = isinstance(shell_kw, ast.Constant) and bool(shell_kw.value)
     cmd_str = _extract_constant_str(cmd_node)
     if cmd_str is not None:
@@ -1841,9 +2078,12 @@ def _is_mutating_eval_call(
     call: ast.Call,
     module_aliases: Mapping[str, str],
     symbol_aliases: Mapping[str, str],
+    http_clients: AbstractSet[str] = frozenset(),
 ) -> bool:
     dotted = _resolve_ast_dotted_name(call.func, module_aliases, symbol_aliases) or ""
     attr = call.func.attr if isinstance(call.func, ast.Attribute) else None
+    has_kw_unpack = any(kw.arg is None for kw in call.keywords)
+    has_arg_unpack = any(isinstance(arg, ast.Starred) for arg in call.args)
 
     if dotted in _EVAL_MUTATING_DOTTED_FUNCS:
         return True
@@ -1855,7 +2095,22 @@ def _is_mutating_eval_call(
     if dotted in _EVAL_SUBPROCESS_FUNCS:
         return _is_mutating_subprocess_call(call, module_aliases, symbol_aliases)
 
-    # 2) ``open(...)`` / ``Path.open(...)`` / ``ZipFile(...)`` / ``mode=...``.
+    # 2a) ``shelve.open`` / ``dbm.open``: mutating unless ``flag`` / ``args[1]``
+    #     is explicitly the constant string ``"r"``.
+    if dotted in _EVAL_DBM_OPEN_FUNCS:
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        flag_kw = _get_call_keyword(call, "flag")
+        if flag_kw is not None and len(call.args) >= 2:
+            return True
+        flag_node = (
+            flag_kw if flag_kw is not None else (call.args[1] if len(call.args) >= 2 else None)
+        )
+        if flag_node is None:
+            return True
+        return _extract_constant_str(flag_node) != "r"
+
+    # 2b) ``open(...)`` / ``Path.open(...)`` / ``ZipFile(...)`` / ``mode=...``.
     mode_kw = _get_call_keyword(call, "mode")
     if mode_kw is not None:
         mode_str = _extract_constant_str(mode_kw)
@@ -1865,6 +2120,8 @@ def _is_mutating_eval_call(
             return True
 
     if dotted in _EVAL_PATH_OPEN_FUNCS:
+        if has_kw_unpack or has_arg_unpack:
+            return True
         if len(call.args) >= 2:
             arg_mode = _extract_constant_str(call.args[1])
             if arg_mode is None or _is_mutating_file_mode(arg_mode):
@@ -1882,17 +2139,25 @@ def _is_mutating_eval_call(
                 if arg_mode is not None and _is_mutating_file_mode(arg_mode):
                     return True
             return False
+        if has_kw_unpack or has_arg_unpack:
+            return True
         if len(call.args) >= 1:
             first_str = _extract_constant_str(call.args[0])
-            if first_str is not None and _is_mutating_file_mode(first_str):
+            if first_str is None:
                 return True
-        if len(call.args) >= 2:
-            second_str = _extract_constant_str(call.args[1])
-            if second_str is not None and _is_mutating_file_mode(second_str):
+            if _is_mutating_file_mode(first_str):
                 return True
+            if _FILE_MODE_RE.fullmatch(first_str):
+                return False
+            if len(call.args) >= 2:
+                second_str = _extract_constant_str(call.args[1])
+                if second_str is None or _is_mutating_file_mode(second_str):
+                    return True
         return False
 
     if dotted == "os.open":
+        if has_kw_unpack or has_arg_unpack:
+            return True
         if len(call.args) >= 2:
             flag_name = _resolve_ast_dotted_name(call.args[1], module_aliases, symbol_aliases) or ""
             if flag_name in {"os.O_RDONLY", "O_RDONLY"}:
@@ -1932,8 +2197,11 @@ def _is_mutating_eval_call(
             return True
         return not _is_readonly_sql(sql_str)
 
-    # 5) HTTP mutations via ``urllib.request`` or ``requests``/``httpx`` clients.
+    # 5) HTTP mutations via ``urllib.request``, ``requests``, ``httpx``,
+    #    ``http.client``, ``aiohttp``, or ``urllib3`` clients.
     if dotted in {"urllib.request.urlopen", "urlopen"}:
+        if has_kw_unpack or has_arg_unpack:
+            return True
         if len(call.args) >= 2 and not _is_constant_none(call.args[1]):
             return True
         data_kw = _get_call_keyword(call, "data")
@@ -1942,6 +2210,8 @@ def _is_mutating_eval_call(
         return False
 
     if dotted in {"urllib.request.Request", "Request"}:
+        if has_kw_unpack or has_arg_unpack:
+            return True
         if len(call.args) >= 2 and not _is_constant_none(call.args[1]):
             return True
         data_kw = _get_call_keyword(call, "data")
@@ -1950,24 +2220,37 @@ def _is_mutating_eval_call(
         method_kw = _get_call_keyword(call, "method")
         if method_kw is not None:
             method_str = _extract_constant_str(method_kw)
-            if method_str is None or method_str.strip().upper() not in {"GET", "HEAD", "OPTIONS"}:
+            if method_str is None or method_str.strip().upper() not in _HTTP_READONLY_METHODS:
                 return True
         return False
 
-    if dotted in {"requests.request", "httpx.request"} or (
-        attr == "request" and any(hint in dotted.lower() for hint in _EVAL_HTTP_RECEIVER_HINTS)
+    has_http_kwarg = any(kw.arg in _EVAL_HTTP_CALL_KWARGS for kw in call.keywords)
+    if dotted in {"requests.request", "httpx.request", "urllib3.request"} or (
+        attr in {"request", "putrequest"}
+        and isinstance(call.func, ast.Attribute)
+        and (
+            _is_http_client_receiver(
+                call.func.value, http_clients, module_aliases, symbol_aliases, dotted
+            )
+            or has_http_kwarg
+            or (len(call.args) >= 2 and _looks_like_http_url_node(call.args[1]))
+        )
     ):
         method_node = call.args[0] if call.args else _get_call_keyword(call, "method")
         if method_node is None:
             return True
         method_str = _extract_constant_str(method_node)
-        return method_str is None or method_str.strip().upper() not in {"GET", "HEAD", "OPTIONS"}
+        return method_str is None or method_str.strip().upper() not in _HTTP_READONLY_METHODS
 
-    if attr in {"post", "put", "patch", "delete"}:
-        first_url = _extract_constant_str(call.args[0]) if call.args else None
-        if first_url and first_url.lower().startswith(("http://", "https://")):
+    if attr in {"post", "put", "patch", "delete"} and isinstance(call.func, ast.Attribute):
+        if _is_http_client_receiver(
+            call.func.value, http_clients, module_aliases, symbol_aliases, dotted
+        ):
             return True
-        if any(hint in dotted.lower() for hint in _EVAL_HTTP_RECEIVER_HINTS):
+        if has_http_kwarg:
+            return True
+        url_node = call.args[0] if call.args else _get_call_keyword(call, "url")
+        if url_node is not None and _looks_like_http_url_node(url_node):
             return True
 
     # 6) General mutating file/save/export/archive/DB methods.
@@ -1995,9 +2278,10 @@ def _is_mutating_eval_code(code: str) -> bool:
     except (SyntaxError, ValueError):
         return _EVAL_MUTATING_FALLBACK_RE.search(stripped) is not None
     module_aliases, symbol_aliases = _collect_eval_imports(tree)
+    http_clients = _collect_eval_http_clients(tree, module_aliases, symbol_aliases)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _is_mutating_eval_call(
-            node, module_aliases, symbol_aliases
+            node, module_aliases, symbol_aliases, http_clients
         ):
             return True
     return False
@@ -2909,7 +3193,14 @@ class ExecutionArtifactLedger:
             if action and action in _READ_ONLY_BROWSER_ACTIONS:
                 self._note_post_mutation_read_check(is_error)
                 return
-            if _is_readonly_desktop_actions(arguments):
+            if (
+                not action
+                and (
+                    name in {"mcp__desktop_actions", "desktop_actions"}
+                    or name.endswith("__desktop_actions")
+                )
+                and _is_readonly_desktop_actions(arguments)
+            ):
                 self._note_post_mutation_read_check(is_error)
                 return
             self._gui_mutation_count += 1
