@@ -162,9 +162,9 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
 #: ``ask_user`` default so the MCP client never cuts a legitimate user reply.
 DESKTOP_MCP_TIMEOUT_MS = 360_000
 
-#: Default Critic v4 limits for guest-worker completion verification.
-DEFAULT_VERIFIER_MAX_COMMANDS = 4
-DEFAULT_VERIFIER_WALL_S = 150.0
+#: Default Critic v5 limits for guest-worker completion verification.
+DEFAULT_VERIFIER_MAX_COMMANDS = 5
+DEFAULT_VERIFIER_WALL_S = 135.0
 
 #: Minimum remaining wall-clock budget (seconds) required to start another
 #: completion verification round.

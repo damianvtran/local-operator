@@ -4810,6 +4810,15 @@ class LoopConfig(BaseModel):
     # reserving the final request for a concise handoff). Returning a string
     # refuses the call with that cue instead of executing the tool.
     tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
+    #: Tool names exempted from :attr:`tool_gate` (e.g. Critic v5's terminal
+    #: ``submit_verdict`` host tool, which must never be refused on the final
+    #: answer turn even when request budget caps are reached).
+    ungated_tools: frozenset[str] = Field(default_factory=frozenset, exclude=True)
+    #: Optional loop-termination predicate checked right after a tool batch
+    #: executes and its results are appended (before the next LLM request).
+    #: Returning True ends the run cleanly (``aborted=False``, normal
+    #: ``AgentEndEvent``) with zero extra post-verdict LLM request.
+    stop_when: Callable[[], bool] | None = Field(default=None, exclude=True)
     #: Enable high-step strategic checkpoint nudges (``AUTONOMOUS_CHECKPOINT_STEPS``)
     #: for long autonomous turns without a human in the loop. Off by default so
     #: interactive TUI/Desktop turns and direct loop embedders are unaffected.

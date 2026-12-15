@@ -5112,6 +5112,32 @@ class AgentLoop:
                         message=public_turn_message,
                         tool_results=public_tool_results,
                     )
+                    # Polled right after tool execution + result appending (and
+                    # TurnEndEvent settlement) so a terminal host tool such as
+                    # Critic v5's ``submit_verdict`` can end the turn cleanly
+                    # with zero extra post-verdict LLM request.
+                    if (
+                        assistant.tool_calls
+                        and stop_reason != "length"
+                        and config.stop_when is not None
+                    ):
+                        should_stop = False
+                        try:
+                            should_stop = bool(config.stop_when())
+                        except (
+                            Exception
+                        ):  # noqa: BLE001 — fail open so a broken predicate never breaks the loop
+                            logger.warning(
+                                "stop_when predicate raised; continuing loop", exc_info=True
+                            )
+                        if should_stop:
+                            yield AgentEndEvent(
+                                messages=new_messages,
+                                aborted=False,
+                                generation=generation,
+                            )
+                            self._discard_pending_custom(pending)
+                            return
                     if assistant.tool_calls:
                         tool_steps += 1
                         if _is_gui_tool_step(assistant.tool_calls, tool_results):
@@ -7570,7 +7596,7 @@ class AgentLoop:
         forwarding_refusal = self._one_turn_forwarding_refusal(item, context, config)
         if forwarding_refusal is not None:
             return forwarding_refusal
-        if config.tool_gate is not None:
+        if config.tool_gate is not None and tool.name not in config.ungated_tools:
             gate_refusal = config.tool_gate()
             if gate_refusal is not None:
                 # Refuse BEFORE approvals, guardrails, file_provenance, and

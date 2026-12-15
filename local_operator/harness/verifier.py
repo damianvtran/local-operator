@@ -593,6 +593,8 @@ class VerifierVerdict:
     caps_hit: tuple[str, ...] = ()
     local_tools: int = 0
     unmet_images: tuple[ImageContent, ...] = ()
+    submit_verdict_used: bool = False
+    dossier_chars: int = 0
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -607,6 +609,8 @@ class VerifierVerdict:
             "wall_s": round(self.wall_s, 3),
             "usage": self.usage,
             "cost_usd": self.cost_usd,
+            "submit_verdict_used": self.submit_verdict_used,
+            "dossier_chars": self.dossier_chars,
         }
 
 
