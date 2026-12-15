@@ -304,6 +304,8 @@ export interface TodoItem {
 	text: string;
 	status: TodoStatus;
 	reason: string;
+	/** Explicit work selection, omitted for inactive and non-pending items. */
+	active?: boolean;
 }
 
 /** One named group of todos. The server stores todos phased; a single

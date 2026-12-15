@@ -42,7 +42,8 @@ import {
 } from "../lib/quiet-groups";
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
-import type { TranscriptEntry } from "../types";
+import type { TodoPhase, TranscriptEntry } from "../types";
+import { useInlineTodos } from "./inline-todos";
 import {
 	bridgeReceiptSenderOf,
 	certifiedPeerCycleMemberIds,
@@ -633,8 +634,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 }
 
 function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
+	progress, items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
 }: {
+	progress?: ReadonlyMap<string, ReactNode>;
 	items: readonly CondenseEntry[];
 	liveTextIds: ReadonlySet<string>;
 	pid: string;
@@ -657,6 +659,7 @@ function CondensedRows({
 					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
 				</div>
 				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
+				{progress?.get(rowKey(item.entry))}
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
@@ -670,6 +673,7 @@ function CondensedRows({
 				open={openRuns.has(item.segment.key)}
 				activeFallbackElapsedS={seeded ? Math.max(activeFallbackElapsedS ?? 0, pendingSeed.elapsedS) : activeFallbackElapsedS}
 				inheritsPendingClock={seeded}
+				progress={progress?.size ? item.segment.segmentIds.map(id => progress.get(id)).find(Boolean) : null}
 				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
 			>
 				{children}
@@ -964,6 +968,7 @@ function SeamLine() {
 export function Transcript({
 	pid,
 	entries,
+	todos,
 	jobId,
 	scrollKey = `${pid}:${jobId ?? "root"}`,
 	pending = [],
@@ -987,6 +992,7 @@ export function Transcript({
 }: {
 	pid: string;
 	entries: TranscriptEntry[];
+	todos?: TodoPhase[];
 	inlineUi?: InlineUiMessages;
 	jobId?: string;
 	scrollKey?: string;
@@ -1488,6 +1494,24 @@ export function Transcript({
 		renderItems.push(item);
 	}
 	const pagedItems = renderItems.slice(-windowSize);
+	const inline = useInlineTodos({
+		entries: merged, todos, scope: scrollKey,
+		live: effectiveActiveTurn && !pending.length, blocked: activeBlocked,
+		onPress: button => {
+			const el = scrollRef.current;
+			if (!el) return;
+			pressedHeaderRef.current = {
+				id: button.id, sel: `#${CSS.escape(button.id)}`,
+				top: button.getBoundingClientRect().top - el.getBoundingClientRect().top,
+			};
+			pinnedRef.current = false;
+		},
+	});
+	// Only a trailing working bar follows the live plan. A later paragraph or
+	// peer update must move the plan with it, not strand it at the first tool.
+	const last = pagedItems.at(-1);
+	const beforeBar = last?.kind === "turn" && (last.segment.active ||
+		(last.segment.turnActive && last.segment.facts.activeTool !== null));
 	/* THE SLOT AND THE SEAM. Rows the reader cannot see sit between the pinned
 	   opener and the oldest MOUNTED row in two shapes: held but outside the window
 	   (`windowHidden`) and not fetched yet (`hasMore`). Both are directly under the
@@ -1933,7 +1957,7 @@ export function Transcript({
 		anchorRows.current = rows;
 		prevFollowScrollTop.current = el.scrollTop;
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, contentResized]);
+	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, inline.expanded, contentResized]);
 
 	/* The chip's jump: back to the tail, re-engaging the follow exactly as a
 	   flick to the bottom would — the scroller's own `onScroll` then keeps the
@@ -2042,19 +2066,25 @@ export function Transcript({
 				{slotState !== null ? <HistorySlot state={slotState} onActivate={onSlot} /> : null}
 				{detachedOpener ? <div data-detached-opener="true"><Entry entry={detachedOpener} pid={pid} overlay={overlayFor(detachedOpener)} /></div> : null}
 				{seamOpen ? <SeamLine /> : null}
-				{pagedItems.map((item) => {
+				{/* One flat keyed list keeps the plan and existing work bars mounted
+				    when a new paragraph or a working bar changes their order. */}
+				{pagedItems.flatMap<ReactNode>((item) => {
 					if (item.kind === "quiet") {
-						return <RowBoundary key={item.key}>
+						const quiet = <RowBoundary key={item.key}>
 							<QuietGroupRow group={item.group} partial={headCut && item.group.rowIds[0] === (merged[0] ? rowKey(merged[0]) : undefined)}>
 								{item.group.rowIds.map((id) => {
 									const member = merged.find((entry) => rowKey(entry) === id);
 									return member ? transcriptRow(member, true) : null;
 								})}
 							</QuietGroupRow>
+							{item.group.rowIds.map(id => inline.receipts.get(id))}
 						</RowBoundary>;
+						return item === last && inline.current ? [quiet, inline.current] : quiet;
 					}
-					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
+					const row = <CondensedRows progress={inline.receipts} liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
 						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} />;
+					if (item !== last || !inline.current) return row;
+					return beforeBar ? [inline.current, row] : [row, inline.current];
 				})}
 				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} stilled={activeBlocked} /> : null}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
