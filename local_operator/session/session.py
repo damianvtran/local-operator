@@ -545,12 +545,23 @@ _VISUAL_OFFICE_CUE_RE = re.compile(
 )
 
 
+#: Ambient VM/runtime desktop screenshot filenames created outside explicit
+#: worker file writes (e.g. X11/harness screenshot probes). Excluded from
+#: Finisher's ``has_local_visual_deliverables`` when only discovered by passive
+#: workspace delta scanning, unless explicitly named in the user's request.
+_AMBIENT_SCREENSHOT_NAME_RE = re.compile(
+    r"^(?:final_screen|screenshot|screen[_-]?\d*)\.(?:png|jpe?g|webp)$",
+    re.IGNORECASE,
+)
+
+
 def _needs_visual_audit(
     mutated_files: Sequence[str],
     *,
     request_text: str = "",
     has_final_screen: bool = False,
     cwd: str | Path | None = None,
+    explicit_mutated_files: Collection[str] | None = None,
 ) -> bool:
     """Return True when mutated deliverables warrant mandatory visual image verification.
 
@@ -629,6 +640,11 @@ def _needs_visual_audit(
     base_is_temp_root = (
         resolved_base_dir is not None and resolved_base_dir.as_posix().rstrip("/") in temp_roots
     )
+    explicit_set: frozenset[str] | None = (
+        frozenset(str(p).strip() for p in explicit_mutated_files if str(p).strip())
+        if explicit_mutated_files is not None
+        else None
+    )
     has_office_deliverable = False
     for raw_path in mutated_files:
         raw_str = str(raw_path).strip()
@@ -642,6 +658,12 @@ def _needs_visual_audit(
 
         if not _is_explicitly_named(raw_str, path_obj.name):
             if posix_raw.lower().startswith("scratchpad://"):
+                continue
+            if (
+                explicit_set is not None
+                and raw_str not in explicit_set
+                and _AMBIENT_SCREENSHOT_NAME_RE.match(path_obj.name) is not None
+            ):
                 continue
 
             # Strip cwd ancestor components so workspaces nested inside hidden
@@ -5544,8 +5566,8 @@ class Session:
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
         self._completion_verification_strategy: Literal["finisher", "critic"] = "finisher"
         self._completion_verification_effort: str | None = "adaptive"
-        self._completion_finisher_max_requests: int = 10
-        self._completion_finisher_wall_s: float = 150.0
+        self._completion_finisher_max_requests: int = 12
+        self._completion_finisher_wall_s: float = 180.0
         self._completion_challenge_on_inconclusive: bool = bool(
             completion_challenge_on_inconclusive
         )
@@ -32710,8 +32732,10 @@ class Session:
             needs_visual_audit=needs_visual_audit,
             has_local_visual_deliverables=has_local_visual_deliverables,
             can_send_images=can_send_images,
+            limits=limits,
+            irreversible_signals_detected=irreversible_signals_detected,
             # Require at least one remaining non-capped request after a Gate
-            # 2/3/4 rejection so the child can actually execute the requested
+            # 2/3/4/5 rejection so the child can actually execute the requested
             # inspection tool before ``tool_gate`` refuses non-``finish_qa``
             # tools at ``requests_used >= limits.max_requests``.
             can_retry_validation=lambda: finisher_state.requests_used < limits.max_requests - 1,
@@ -32842,9 +32866,14 @@ class Session:
             usage_dump = usage.model_dump(mode="json") if usage is not None else None
             total_requests = max(child_meta["observed_requests"], child_meta["assistant_messages"])
             mutated = finisher_state.mutating_tool_calls > 0
-            unverified_post_mutation = bool(finisher_state.mutated_since_last_read)
-
             accepted = finisher_state.accepted_params
+            unverified_post_mutation = bool(
+                finisher_state.deliverable_mutated_since_last_read
+                or (
+                    (accepted is None or accepted.outcome == "fixed")
+                    and finisher_state.mutated_since_last_read
+                )
+            )
             if accepted is not None:
                 return FinisherResult(
                     outcome=accepted.outcome,
@@ -37795,10 +37824,13 @@ class Session:
                 FinisherLimits,
                 resolve_finisher_effort,
             )
+            from local_operator.redaction_shapes import scrub_secrets
 
             self._turn_completion_recheck_eligible = False
             base_request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
             mutated_files = tuple(getattr(ledger, "mutated_files", ()) or ())
+            raw_explicit = getattr(ledger, "explicit_mutated_files", None)
+            explicit_mutated_files = tuple(raw_explicit) if raw_explicit is not None else None
             raw_sources = tuple(getattr(ledger, "source_files_read", ()) or ())
             ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
             has_local_visual_deliverables = _needs_visual_audit(
@@ -37806,6 +37838,7 @@ class Session:
                 request_text=base_request_text,
                 has_final_screen=False,
                 cwd=self._cwd or None,
+                explicit_mutated_files=explicit_mutated_files,
             )
             needs_visual_audit = has_local_visual_deliverables
             can_send_images = self._can_send_verifier_images()
@@ -37878,6 +37911,7 @@ class Session:
                 "trigger_reason": trigger_reason,
                 "needs_visual_audit": needs_visual_audit,
                 "has_local_visual_deliverables": has_local_visual_deliverables,
+                "mutated_files_sample": [scrub_secrets(p, secrets) for p in mutated_files[:5]],
                 "ledger_mutation_count": ledger_mutation_count,
                 "todo_calls": self._turn_todo_calls,
                 "challenge_kind": None,
@@ -37898,7 +37932,11 @@ class Session:
                 )
                 return []
 
-            if finisher_result.outcome == "needs_fix" and finisher_result.unfixed_risks:
+            if (
+                finisher_result.mode == "audit_only"
+                and finisher_result.outcome == "needs_fix"
+                and finisher_result.unfixed_risks
+            ):
                 # Interactive audit_only handoff: return ONE concise warm
                 # challenge so the interactive parent can propose targeted fixes
                 # through the user's normal approval UI.

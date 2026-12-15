@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from local_operator.harness.artifact_ledger import (
+    _SKIP_HOME_RUNTIME_DIRS,
     _SKIP_RUNTIME_SUBPATHS,
     DEFAULT_MANIFEST_MAX_CHARS,
     DEFAULT_SCAN_MAX_DENTRIES,
@@ -30,6 +31,7 @@ from local_operator.harness.artifact_ledger import (
     _extract_git_push_refs,
     _is_mutating_eval_code,
     _is_mutating_shell_command,
+    _is_skipped_runtime_dir,
 )
 
 
@@ -1428,3 +1430,76 @@ def test_gen13_skip_runtime_subpaths_in_workspace_delta_preserves_explicit_edits
     assert ".config/Code/User/settings.json" in ledger.mutated_files
     assert not any(p.endswith("ambient_preview.png") for p in delta.discovered_files)
     assert not any(p.endswith("ambient_preview.png") for p in ledger.mutated_files)
+
+
+def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 13.1 Fix #6 + Wave 1 MAJOR-1: ``$HOME/snap`` (and ONLY ``$HOME/snap``)
+    is skipped in passive delta scans, legitimate project/test ``snap/``
+    directories are always discovered, and ``explicit_mutated_files``
+    distinguishes direct worker tool writes from passive mtime-discovered files."""
+    assert "snap" not in _SKIP_RUNTIME_SUBPATHS
+    assert "snap" in _SKIP_HOME_RUNTIME_DIRS
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    time.sleep(0.02)
+    turn_start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    # Ambient $HOME/snap browser file + passive screenshot + genuine GUI export + explicit file.
+    snap_shot = home / "snap" / "firefox" / "common" / "preview.png"
+    snap_shot.parent.mkdir(parents=True)
+    snap_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # Legitimate project and test directories named "snap" must NEVER be skipped!
+    project_snap = home / "projects" / "myapp" / "snap" / "diagram.png"
+    project_snap.parent.mkdir(parents=True)
+    project_snap.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    tests_snap = home / "tests" / "snap" / "snapshot_out.txt"
+    tests_snap.parent.mkdir(parents=True)
+    tests_snap.write_text("expected snapshot\n", encoding="utf-8")
+
+    ambient_shot = home / "screenshot.png"
+    ambient_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    gui_export = home / "group_photo_2022_modified.jpg"
+    gui_export.write_bytes(b"\xff\xd8\xff\xe0")
+
+    explicit_file = home / "chart.png"
+    explicit_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    assert _is_skipped_runtime_dir(home / "snap") is True
+    assert _is_skipped_runtime_dir(home / "snap" / "firefox") is True
+    assert _is_skipped_runtime_dir(project_snap.parent) is False
+    assert _is_skipped_runtime_dir(tests_snap.parent) is False
+
+    ledger = ExecutionArtifactLedger(cwd=home, turn_start_ns=turn_start_ns)
+    ledger.record_tool_execution("write", {"path": "chart.png"}, "wrote", False)
+    ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_ns)
+
+    assert "snap/firefox/common/preview.png" not in ledger.mutated_files
+    assert "projects/myapp/snap/diagram.png" in ledger.mutated_files
+    assert "tests/snap/snapshot_out.txt" in ledger.mutated_files
+    assert "screenshot.png" in ledger.mutated_files
+    assert "group_photo_2022_modified.jpg" in ledger.mutated_files
+    assert "chart.png" in ledger.mutated_files
+
+    # Scanning directly inside a project workspace also discovers snap/ deliverables.
+    proj_root = home / "projects" / "myapp"
+    proj_tests_snap = proj_root / "tests" / "snap" / "snapshot_out.txt"
+    proj_tests_snap.parent.mkdir(parents=True)
+    proj_tests_snap.write_text("unit snapshot\n", encoding="utf-8")
+    proj_ledger = ExecutionArtifactLedger(cwd=proj_root, turn_start_ns=turn_start_ns)
+    proj_delta = proj_ledger.snapshot_workspace_delta(proj_root, turn_start_ns=turn_start_ns)
+    assert "snap/diagram.png" in proj_delta.discovered_files
+    assert "tests/snap/snapshot_out.txt" in proj_delta.discovered_files
+    assert "snap/diagram.png" in proj_ledger.mutated_files
+    assert "tests/snap/snapshot_out.txt" in proj_ledger.mutated_files
+
+    # Only direct tool writes belong in explicit_mutated_files (and survive passive rescan).
+    assert ledger.explicit_mutated_files == ("chart.png",)
+    assert "screenshot.png" not in ledger.explicit_mutated_files
+    assert "group_photo_2022_modified.jpg" not in ledger.explicit_mutated_files

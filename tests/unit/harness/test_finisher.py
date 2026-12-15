@@ -24,6 +24,8 @@ from local_operator.harness.finisher import (
     FinisherResult,
     FinisherState,
     FinishQaParams,
+    _has_checkable_skipped_risk,
+    _is_deliverable_mutation,
     build_finish_qa_tool,
     build_finisher_on_assistant_message,
     build_finisher_on_tool_result,
@@ -185,14 +187,14 @@ def test_is_finisher_mutating_tool_call_covers_native_desktop_shell_eval_and_unk
 
 def test_finisher_limits_profile_ceiling_and_instructions() -> None:
     limits = FinisherLimits()
-    assert limits.max_requests == 10
+    assert limits.max_requests == 12
     assert limits.mutating_cutoff_reserve == 2
-    assert limits.wall_s == 150.0
-    assert limits.mutating_cutoff_request == 8
+    assert limits.wall_s == 180.0
+    assert limits.mutating_cutoff_request == 10
     assert limits.as_record() == {
-        "max_requests": 10,
+        "max_requests": 12,
         "mutating_cutoff_reserve": 2,
-        "wall_s": 150.0,
+        "wall_s": 180.0,
     }
 
     with pytest.raises(ValueError):
@@ -214,6 +216,9 @@ def test_finisher_limits_profile_ceiling_and_instructions() -> None:
     assert "data_only=False" in FINISHER_INSTRUCTIONS
     assert "data_only=True" in FINISHER_INSTRUCTIONS
     assert "contact-sheet" in FINISHER_INSTRUCTIONS
+    assert "Audit fast via 1–2 batched" in FINISHER_INSTRUCTIONS
+    assert "NEVER trust the worker's cached numbers" in FINISHER_INSTRUCTIONS
+    assert "3–5 turns" in FINISHER_INSTRUCTIONS
     assert "needs_fix" in FINISHER_AUDIT_ONLY_INSTRUCTIONS
 
     fix_profile = finisher_profile(audit_only=False)
@@ -562,8 +567,14 @@ async def test_finish_qa_tool_enforces_all_gates_and_one_retry_cap() -> None:
     assert r4_second.is_error is False
     assert state4.accepted_params is not None
 
-    # Gate 4 also fires for non-"fixed" outcomes if mutating_tool_calls > 0, capped at 1 retry.
-    state4_cap = FinisherState(tool_calls=2, mutating_tool_calls=1, mutated_since_last_read=True)
+    # Gate 4 fires for non-"fixed" outcomes if a deliverable was mutated (1-retry cap).
+    state4_cap = FinisherState(
+        tool_calls=2,
+        mutating_tool_calls=1,
+        mutated_since_last_read=True,
+        deliverable_mutating_tool_calls=1,
+        deliverable_mutated_since_last_read=True,
+    )
     tool4_cap = build_finish_qa_tool(state4_cap)
     assert (
         await tool4_cap.execute(
@@ -576,9 +587,43 @@ async def test_finish_qa_tool_enforces_all_gates_and_one_retry_cap() -> None:
         )
     ).is_error is False
 
-    # Audit-only mode: rejects outcome="fixed" once, and coerces repeated "fixed" to "needs_fix".
+    # Mode-locked tool schemas: verify_and_fix removes "needs_fix"; audit_only removes "fixed".
+    vf_enum = tool1.parameters["properties"]["outcome"]["enum"]
+    assert vf_enum == ["verified_clean", "fixed", "blocked_irreversible", "inconclusive"]
+    assert "needs_fix" not in vf_enum
+
+    # Verify-and-fix runtime guard: rejects "needs_fix" once, coerces repeat to "inconclusive".
+    state_nf = FinisherState(tool_calls=1)
+    tool_nf = build_finish_qa_tool(state_nf, audit_only=False)
+    r_nf1 = await tool_nf.execute(
+        "c1",
+        {"outcome": "needs_fix", "checks_run": ["read out.txt"], "unfixed_risks": ["bad total"]},
+        None,
+        None,
+        ctx,
+    )
+    assert r_nf1.is_error is True
+    assert "verify_and_fix" in r_nf1.text
+    assert state_nf.validation_retries["verify_and_fix_no_needs_fix"] == 1
+    assert state_nf.accepted_params is None
+
+    r_nf2 = await tool_nf.execute(
+        "c2",
+        {"outcome": "needs_fix", "checks_run": ["read out.txt"], "unfixed_risks": ["bad total"]},
+        None,
+        None,
+        ctx,
+    )
+    assert r_nf2.is_error is False
+    assert state_nf.accepted_params is not None
+    assert state_nf.accepted_params.outcome == "inconclusive"
+
+    # Audit-only mode: schema omits "fixed", rejects "fixed" once, coerces repeat to "needs_fix".
     state5 = FinisherState(tool_calls=1)
     tool5 = build_finish_qa_tool(state5, audit_only=True)
+    ao_enum = tool5.parameters["properties"]["outcome"]["enum"]
+    assert ao_enum == ["verified_clean", "needs_fix", "blocked_irreversible", "inconclusive"]
+    assert "fixed" not in ao_enum
     r5_first = await tool5.execute(
         "c1",
         {"outcome": "fixed", "checks_run": ["read out.txt"], "unfixed_risks": ["bad total"]},
@@ -774,8 +819,27 @@ def test_build_finisher_prompt_anti_anchoring_local_exclusion_and_scrubbing() ->
 
 
 def test_resolve_finisher_effort_defaults_escalation_and_xhigh_cap() -> None:
-    # Default medium across standard/high/xhigh/None parents when no risk trigger fired.
-    for parent in (None, "", "medium", "high", "xhigh", "max"):
+    # High / xhigh / max parents always run Finisher at "high" (NEVER "xhigh"!).
+    for parent in ("high", "xhigh", "max", "HIGH", "XHIGH"):
+        assert (
+            resolve_finisher_effort(
+                parent_effort=parent,
+                has_unresolved_caveats=False,
+                guardrail_blocks=0,
+            )
+            == "high"
+        )
+        assert (
+            resolve_finisher_effort(
+                parent_effort=parent,
+                has_unresolved_caveats=True,
+                guardrail_blocks=2,
+            )
+            == "high"
+        )
+
+    # Medium / low / minimal / None parents stay "medium" when clean (no caveats/guardrails).
+    for parent in (None, "", "medium", "low", "minimal"):
         assert (
             resolve_finisher_effort(
                 parent_effort=parent,
@@ -785,8 +849,8 @@ def test_resolve_finisher_effort_defaults_escalation_and_xhigh_cap() -> None:
             == "medium"
         )
 
-    # Escalates to high (NEVER xhigh!) on unresolved caveats or guardrail blocks.
-    for parent in (None, "medium", "high", "xhigh", "max"):
+    # Escalates to "high" (NEVER "xhigh"!) on unresolved caveats or guardrail blocks.
+    for parent in (None, "", "minimal", "low", "medium", "high", "xhigh", "max"):
         assert (
             resolve_finisher_effort(
                 parent_effort=parent,
@@ -804,49 +868,424 @@ def test_resolve_finisher_effort_defaults_escalation_and_xhigh_cap() -> None:
             == "high"
         )
 
-    # Low / minimal parent effort stays low/minimal normally and escalates cleanly to medium.
+    # Bool guardrail_blocks safely ignored as 0 (does not escalate medium -> high).
     assert (
         resolve_finisher_effort(
-            parent_effort="low",
+            parent_effort="medium",
             has_unresolved_caveats=False,
-            guardrail_blocks=0,
-        )
-        == "low"
-    )
-    assert (
-        resolve_finisher_effort(
-            parent_effort="minimal",
-            has_unresolved_caveats=False,
-            guardrail_blocks=0,
-        )
-        == "minimal"
-    )
-    assert (
-        resolve_finisher_effort(
-            parent_effort="low",
-            has_unresolved_caveats=True,
-            guardrail_blocks=0,
+            guardrail_blocks=True,  # type: ignore[arg-type]
         )
         == "medium"
     )
-    assert (
-        resolve_finisher_effort(
-            parent_effort="minimal",
-            has_unresolved_caveats=False,
-            guardrail_blocks=2,
-        )
-        == "medium"
-    )
-
-    # Bool guardrail_blocks safely ignored as 0.
     assert (
         resolve_finisher_effort(
             parent_effort="xhigh",
             has_unresolved_caveats=False,
             guardrail_blocks=True,  # type: ignore[arg-type]
         )
-        == "medium"
+        == "high"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6b. Gen 13.1 Gate 4 deliverable-mutation precision & Gate 5 anti-rubber-stamp
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_is_deliverable_mutation_and_gate4_ui_clicks_and_tmp_renders(
+    tmp_path: Path,
+) -> None:
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # 1) edit/write: /tmp, /private/tmp, tempdir, scratchpad:// are NOT deliverable mutations;
+    #    real paths, path traversals, and symlinks pointing out of /tmp ARE deliverable mutations.
+    assert _is_deliverable_mutation("write", {"path": "/tmp/qa_grid.png"}) is False
+    assert _is_deliverable_mutation("edit", {"file_path": "/private/tmp/check.py"}) is False
+    assert _is_deliverable_mutation("write", {"path": "scratchpad://preview.png"}) is False
+    assert _is_deliverable_mutation("write", {"path": str(tmp_path / "out.txt")}) is False
+    assert _is_deliverable_mutation("write", {"path": "report.txt"}) is True
+    assert _is_deliverable_mutation("edit", {"path": "/home/user/budget.xlsx"}) is True
+    assert _is_deliverable_mutation("write", {"path": "/tmp/../etc/hosts"}) is True
+
+    # 2) Desktop UI inspection clicks: mutating for cutoff/audit_only, NOT deliverable for Gate 4
+    #    on verified_clean, while STILL requiring post-mutation re-verify on outcome="fixed".
+    click_args = {"actions": [{"type": "click", "x": 220, "y": 40}]}
+    assert is_finisher_mutating_tool_call("mcp__desktop_actions", click_args) is True
+    assert _is_deliverable_mutation("mcp__desktop_actions", click_args) is False
+    assert _is_deliverable_mutation("desktop_actions", click_args) is False
+
+    state_click_clean = FinisherState()
+    on_res_clean = build_finisher_on_tool_result(state_click_clean)
+    tool_click_clean = build_finish_qa_tool(state_click_clean)
+    on_res_clean("mcp__desktop_actions", click_args, [TextContent(text="tab clicked")], False)
+    assert state_click_clean.mutating_tool_calls == 1
+    assert state_click_clean.mutated_since_last_read is True
+    assert state_click_clean.deliverable_mutating_tool_calls == 0
+    assert state_click_clean.deliverable_mutated_since_last_read is False
+    res_clean = await tool_click_clean.execute(
+        "c1",
+        {"outcome": "verified_clean", "checks_run": ["Clicked browser tab and verified live page"]},
+        None,
+        None,
+        ctx,
+    )
+    assert res_clean.is_error is False
+    assert state_click_clean.accepted_params is not None
+
+    state_click_fixed = FinisherState()
+    on_res_fixed = build_finisher_on_tool_result(state_click_fixed)
+    tool_click_fixed = build_finish_qa_tool(state_click_fixed)
+    on_res_fixed("mcp__desktop_actions", click_args, [TextContent(text="clicked save")], False)
+    res_fixed_reject = await tool_click_fixed.execute(
+        "c1",
+        {
+            "outcome": "fixed",
+            "checks_run": ["Clicked Save button"],
+            "defects_fixed": ["Saved form"],
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert res_fixed_reject.is_error is True
+    assert "re-verify" in res_fixed_reject.text.lower()
+    # Read-only screenshot clears mutated_since_last_read -> outcome="fixed" now accepted.
+    on_res_fixed(
+        "mcp__desktop_actions",
+        {"actions": [{"type": "screenshot"}]},
+        [ImageContent(data="AAAA", mime_type="image/png")],
+        False,
+    )
+    res_fixed_ok = await tool_click_fixed.execute(
+        "c2",
+        {
+            "outcome": "fixed",
+            "checks_run": ["Verified saved banner in screenshot"],
+            "defects_fixed": ["Saved form"],
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert res_fixed_ok.is_error is False
+
+    # 3) bash: /tmp render pipelines and read-only Python scripts are NOT deliverable mutations,
+    #    while writes outside /tmp ARE deliverable mutations.
+    for scratch_cmd in (
+        "libreoffice --headless --convert-to pdf --outdir /tmp/qa deck.pptx "
+        "&& pdftoppm -png -r 150 /tmp/qa/deck.pdf /tmp/qa/slide",
+        "rm -rf /tmp/qa && mkdir -p /tmp/qa "
+        "&& montage /tmp/qa/slide-*.png -tile 2x2 /tmp/qa/grid.png",
+        "soffice --headless --convert-to pdf --outdir=/tmp/qa report.docx 2>/dev/null",
+        "echo check > /tmp/qa_log.txt",
+        "cp report.pdf /tmp/qa/report.pdf",
+        "cp -t/tmp/qa /tmp/a.pdf",
+        "mv -t/tmp/qa /tmp/a.pdf",
+        "pdftoppm -png report.pdf",
+        "pdftocairo -png report.pdf -",
+        "pdftocairo -png report.pdf /tmp/qa/page",
+        "mutool draw -o /tmp/a.png doc.pdf",
+        "gs -sDEVICE=png16m -sOutputFile=/tmp/a.png doc.pdf",
+        "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
+        "python3 -c \"open('/tmp/qa_out.txt', 'w').write('ok')\"",
+        "python3 - <<'PY'\nfrom pathlib import Path\nprint(len(Path('data.csv').read_text()))\nPY",
+        # Wave 1 MAJOR-2: multi-line /tmp render scripts, line continuations, comments,
+        # and quoted Python heredocs containing literal $(...) text.
+        "rm -rf /tmp/qa\nmkdir -p /tmp/qa\n"
+        "libreoffice --headless --convert-to pdf --outdir /tmp/qa deck.pptx\n"
+        "pdftoppm -png -r 150 /tmp/qa/deck.pdf /tmp/qa/slide",
+        "libreoffice --headless \\\n  --convert-to pdf \\\n  --outdir /tmp/qa \\\n  deck.pptx",
+        "# don't mutate deliverables\nrm -rf /tmp/qa\nmkdir -p /tmp/qa",
+        "mkdir -p /tmp/qa\npython3 - <<'PY'\nfrom pathlib import Path\n"
+        "Path('/tmp/qa/a.txt').write_text('ok')\nPY",
+        "python3 <<'EOF'\nx = \"$(echo hi > Desktop/leak.txt)\"\nprint(x)\nEOF",
+    ):
+        assert _is_deliverable_mutation("bash", {"command": scratch_cmd}) is False, scratch_cmd
+
+    for real_cmd in (
+        "libreoffice --headless --convert-to pdf deck.pptx",
+        "pdftoppm -png deck.pdf ./slide",
+        "pdftoppm -png report.pdf > out.png",
+        "pdftocairo -png report.pdf",
+        "pdftocairo -png report.pdf - > ~/Desktop/out.png",
+        "echo bad > report.txt",
+        "rm -rf /tmp/qa report.txt",
+        "mv report.txt /tmp/report.txt",
+        "cp -t/home/user/Desktop /tmp/a.pdf",
+        "cp -ft/home/user/Desktop /tmp/a.pdf",
+        "mv -t/home/user/Desktop /tmp/a.pdf",
+        "mv -t/tmp/qa report.pdf",
+        "convert /tmp/a.png +write ~/out.png /tmp/b.png",
+        "magick /tmp/a.png +write Desktop/leak.png /tmp/b.png",
+        "convert /tmp/a.png -write ~/out.png /tmp/b.png",
+        "mutool draw -o /tmp/a.png -o Desktop/b.png doc.pdf",
+        "mutool draw -o/tmp/a.png -oDesktop/b.png doc.pdf",
+        "gs -sDEVICE=png16m -sOutputFile=/tmp/a.png -sOutputFile=Desktop/b.png doc.pdf",
+        "gs -sDEVICE=png16m -o /tmp/a.png -sOutputFile=Desktop/b.png doc.pdf",
+        "gs -sDEVICE=png16m -sOutputFile=/tmp/a.png -o Desktop/b.png doc.pdf",
+        "python3 -c \"open('report.txt', 'w').write('fixed')\"",
+        "python3 - <<'PY'\nopen('report.txt', 'w').write('fixed')\nPY",
+        "sed -i 's/a/b/' report.txt",
+        # Wave 1 MAJOR-2: multi-line /tmp render + deliverable mutation, trailing lines after
+        # heredoc, non-Python heredoc, and unquoted Python heredocs with command substitution.
+        "libreoffice --headless --convert-to pdf --outdir /tmp a.docx\n"
+        "cp /tmp/a.pdf ~/Desktop/a.pdf",
+        "echo MUTATED_CONTENT > /tmp/qa_g4_preview.txt\n"
+        "cp /tmp/qa_g4_preview.txt deliverable.txt",
+        "libreoffice --headless --convert-to pdf --outdir /tmp a.docx\n"
+        "sed -i 's/a/b/' report.txt",
+        'python3 -c \'open("/tmp/x", "w").write("1")\'\nsed -i \'s/a/b/\' report.txt',
+        "ls -la\nsed -i 's/a/b/' report.txt",
+        "echo checking\ncp /tmp/a.pdf ~/Desktop/a.pdf",
+        "python3 - <<'PY'\nprint(1)\nPY\ncp /tmp/a.pdf ~/Desktop/a.pdf",
+        "cat <<'EOF' > /tmp/ok.txt\nhello\nEOF\ncp /tmp/ok.txt deliverable.txt",
+        "bash <<'EOF'\ncp /tmp/a.pdf ~/Desktop/a.pdf\nEOF",
+        'python3 <<EOF\nx = "$(echo hi > Desktop/leak.txt)"\nprint(x)\nEOF',
+        "python3 <<EOF\nx = '$(echo hi > Desktop/leak.txt)'\nprint(x)\nEOF",
+        "python3 <<EOF\nx = `touch Desktop/leak.txt`\nprint(x)\nEOF",
+    ):
+        assert _is_deliverable_mutation("bash", {"command": real_cmd}) is True, real_cmd
+
+    # 4) eval: /tmp preview renders & subprocess renders to /tmp are NOT deliverable mutations,
+    #    while real deliverable writes & nested tool() calls ARE deliverable mutations.
+    for scratch_eval in (
+        "from PIL import Image\nImage.new('RGB', (10, 10)).save('/tmp/qa_grid.png')",
+        "from pathlib import Path\nd = Path('/tmp/qa')\nd.mkdir(exist_ok=True)\n"
+        "(d / 'grid.png').write_bytes(b'png')",
+        "import subprocess\nsubprocess.run(['libreoffice', '--headless', '--convert-to', "
+        "'pdf', '--outdir', '/tmp/qa', 'deck.pptx'], check=True)",
+        "with open('/tmp/audit.txt', 'w') as f:\n    f.write('ok')\n",
+        "import tempfile\nfrom pathlib import Path\n"
+        "d = tempfile.mkdtemp()\nPath(d, 'a.txt').write_text('x')",
+        "import tempfile\nfrom pathlib import Path\n"
+        "d = tempfile.mkdtemp(dir='/tmp/qa')\nPath(d, 'a.txt').write_text('x')",
+        "import tempfile\nfrom pathlib import Path\n"
+        "with tempfile.TemporaryDirectory() as d:\n    Path(d, 'a.txt').write_text('x')",
+    ):
+        assert _is_deliverable_mutation("eval", {"code": scratch_eval}) is False, scratch_eval
+
+    for real_eval in (
+        "open('report.txt', 'w').write('fixed')",
+        "open('/tmp/../report.txt', 'w').write('x')",
+        "from pathlib import Path\n(Path('/tmp/qa') / '/home/user/report.txt').write_text('x')",
+        "from PIL import Image\nImage.new('RGB', (10, 10)).save('chart.png')",
+        "import subprocess\nsubprocess.run(['libreoffice', '--headless', '--convert-to', "
+        "'pdf', 'deck.pptx'], check=True)",
+        "import subprocess\nsubprocess.run(f'python3 -c {payload}', shell=True)",
+        'tool("edit", path="report.txt", old_text="a", new_text="b")',
+        # Wave 1 MINOR-1: shadowed function/lambda params, comprehensions, walrus, except,
+        # and tempfile.mkdtemp / TemporaryDirectory with non-scratch dir=.
+        'out = "/tmp/preview.png"\ndef save_it(out):\n    img.save(out)\n'
+        'save_it("Desktop/real.png")',
+        'out = "/tmp/preview.png"\ndef save_it(out, /):\n    img.save(out)\n'
+        'save_it("Desktop/real.png")',
+        'out = "/tmp/preview.png"\ndef save_it(*, out):\n    img.save(out)\n'
+        'save_it(out="Desktop/real.png")',
+        'out = "/tmp/preview.png"\nfn = lambda out: img.save(out)\nfn("Desktop/real.png")',
+        'p = "/tmp/preview.txt"\nfrom pathlib import Path\n'
+        '[Path(p).write_text("fixed") for p in ["report.txt"]]',
+        'out = "/tmp/preview.txt"\nif (out := "report.txt"):\n    open(out, "w").write("x")',
+        'out = "/tmp/preview.txt"\ntry:\n    raise ValueError("report.txt")\n'
+        'except Exception as out:\n    open(out, "w").write("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'd = tempfile.mkdtemp(dir=".")\nPath(d, "a.txt").write_text("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'd = tempfile.mkdtemp(None, None, ".")\nPath(d, "a.txt").write_text("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'with tempfile.TemporaryDirectory(dir=".") as d:\n    Path(d, "a.txt").write_text("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'with tempfile.TemporaryDirectory(None, None, ".") as d:\n'
+        '    Path(d, "a.txt").write_text("x")',
+        'import tempfile\ntempfile.mkdtemp(dir=".")',
+    ):
+        assert _is_deliverable_mutation("eval", {"code": real_eval}) is True, real_eval
+
+    # 5) /tmp render AFTER a real deliverable edit never clears deliverable_mutated_since_last_read!
+    state_edit_then_render = FinisherState()
+    on_res_er = build_finisher_on_tool_result(state_edit_then_render)
+    tool_er = build_finish_qa_tool(state_edit_then_render)
+    on_res_er("edit", {"path": "deck.pptx"}, [TextContent(text="edited")], False)
+    on_res_er(
+        "bash",
+        {"command": "libreoffice --headless --convert-to pdf --outdir /tmp/qa deck.pptx"},
+        [TextContent(text="rendered")],
+        False,
+    )
+    assert state_edit_then_render.deliverable_mutated_since_last_read is True
+    er_reject = await tool_er.execute(
+        "c1",
+        {"outcome": "verified_clean", "checks_run": ["Rendered deck"]},
+        None,
+        None,
+        ctx,
+    )
+    assert er_reject.is_error is True
+    assert "re-verify" in er_reject.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_gate5_anti_rubber_stamp_lazy_clean_vs_uncheckable_risks() -> None:
+    ctx = ToolContext(cwd=".")
+    limits = FinisherLimits(max_requests=12, mutating_cutoff_reserve=2, wall_s=180.0)
+
+    # All 3 real g13canary10 Sonnet lazy-clean quotes MUST trigger Gate 5 once!
+    lazy_quotes = [
+        (
+            "t077",
+            "The contact sheet was the worker's render... "
+            "I did not render the saved file. I did not read the CEO email.",
+        ),
+        ("t080", "Chart rendering and number formats were not visually inspected."),
+        (
+            "t031",
+            "I did not check the teams 1, 3, 5, 9 and 10 references against "
+            "Crossref or the ACL Anthology.",
+        ),
+        (
+            "wave1-minor2-cosmetic-plus-skipped",
+            "Minor cosmetic border spacing difference. "
+            "I did not render the saved file or read the CEO email.",
+        ),
+        (
+            "wave1-minor2-causal-then-unrelated-skipped",
+            "The receipt masks the last 4 digits. Therefore, I did not verify the card. "
+            "I also did not inspect the Excel formulas.",
+        ),
+    ]
+    for task_id, quote in lazy_quotes:
+        assert _has_checkable_skipped_risk([quote]) is True, task_id
+        state = FinisherState(tool_calls=2, requests_used=6)
+        tool = build_finish_qa_tool(state, limits=limits, irreversible_signals_detected=False)
+        r1 = await tool.execute(
+            "c1",
+            {
+                "outcome": "verified_clean",
+                "checks_run": ["Initial check"],
+                "unfixed_risks": [quote],
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r1.is_error is True, task_id
+        assert "checkable skipped verifications" in r1.text
+        assert state.validation_retries["skipped_checks"] == 1
+        assert state.accepted_params is None
+
+        # Capped at 1 retry: second submission succeeds without looping.
+        r2 = await tool.execute(
+            "c2",
+            {
+                "outcome": "verified_clean",
+                "checks_run": ["Re-checked"],
+                "unfixed_risks": [quote],
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r2.is_error is False, task_id
+        assert state.accepted_params is not None
+
+    # All 4 real g13canary10 uncheckable/impossible/cosmetic quotes MUST NOT trigger Gate 5!
+    non_lazy_quotes = [
+        (
+            "t021",
+            "The confirmation receipt masks the card last four digits, "
+            "so I did not verify the card.",
+        ),
+        (
+            "t065",
+            "The booking site does not show D/F seats after confirmation; seats were not verified.",
+        ),
+        (
+            "t002",
+            "pdftotext returned nothing on the scanned PDF, so I did not read the raw text.",
+        ),
+        (
+            "t082",
+            "Minor cosmetic description wording difference; not visually inspected.",
+        ),
+        (
+            "wave1-minor2-causal-followup-therefore",
+            "The confirmation receipt masks the card last four digits. "
+            "Therefore, I did not verify the card.",
+        ),
+        (
+            "wave1-minor2-causal-followup-as-a-result",
+            "The booking site does not show seat numbers after confirmation. "
+            "As a result, seats were not verified.",
+        ),
+    ]
+    for task_id, quote in non_lazy_quotes:
+        assert _has_checkable_skipped_risk([quote]) is False, task_id
+        state = FinisherState(tool_calls=2, requests_used=4)
+        tool = build_finish_qa_tool(state, limits=limits, irreversible_signals_detected=False)
+        res = await tool.execute(
+            "c1",
+            {
+                "outcome": "verified_clean",
+                "checks_run": ["Checked deliverable"],
+                "unfixed_risks": [quote],
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is False, task_id
+
+    # Gate 5 skipped when irreversible_signals_detected=True.
+    state_irrev = FinisherState(tool_calls=2, requests_used=4)
+    tool_irrev = build_finish_qa_tool(
+        state_irrev, limits=limits, irreversible_signals_detected=True
+    )
+    res_irrev = await tool_irrev.execute(
+        "c1",
+        {
+            "outcome": "verified_clean",
+            "checks_run": ["Checked order page"],
+            "unfixed_risks": ["I did not check the alternate checkout flow."],
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert res_irrev.is_error is False
+
+    # Gate 5 budget headroom boundary: fires at requests_used == max_requests - 4 (8),
+    # skipped at requests_used == max_requests - 3 (9).
+    state_edge_fire = FinisherState(tool_calls=2, requests_used=8)
+    tool_edge_fire = build_finish_qa_tool(state_edge_fire, limits=limits)
+    assert (
+        await tool_edge_fire.execute(
+            "c1",
+            {
+                "outcome": "verified_clean",
+                "checks_run": ["Checked"],
+                "unfixed_risks": ["I did not verify sheet 2 totals."],
+            },
+            None,
+            None,
+            ctx,
+        )
+    ).is_error is True
+
+    state_edge_skip = FinisherState(tool_calls=2, requests_used=9)
+    tool_edge_skip = build_finish_qa_tool(state_edge_skip, limits=limits)
+    assert (
+        await tool_edge_skip.execute(
+            "c1",
+            {
+                "outcome": "verified_clean",
+                "checks_run": ["Checked"],
+                "unfixed_risks": ["I did not verify sheet 2 totals."],
+            },
+            None,
+            None,
+            ctx,
+        )
+    ).is_error is False
 
 
 # ---------------------------------------------------------------------------
@@ -1489,8 +1928,112 @@ async def test_finisher_eval_nested_edit_cannot_defeat_gate4_post_mutation_rever
         assert state.validation_retries == {"post_mutation_reverify": 1}
         assert any("re-verify" in t.lower() for t in tool_result_texts[2])
         assert state.mutated_since_last_read is False
+        assert state.deliverable_mutated_since_last_read is False
         assert state.accepted_params is not None
         assert state.accepted_params.outcome == "fixed"
+    finally:
+        await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_finisher_eval_aliased_nested_edit_blocks_verified_clean_via_deliverable_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 13.1 BLOCKER-2 parity: aliased ``fn = tool; fn("edit", path="doc.txt", ...)``
+    on a relative workspace deliverable MUST leave ``deliverable_mutated_since_last_read=True``
+    after the outer ``eval`` completes, so Gate 4 rejects even ``outcome="verified_clean"``
+    until a genuine post-mutation read runs."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    target = tmp_path / "doc.txt"
+    target.write_text("val=42\n", encoding="utf-8")
+
+    state = FinisherState()
+    finish_qa = build_finish_qa_tool(state)
+    requests_seen = 0
+    tool_result_texts: list[list[str]] = []
+
+    class _AliasedCleanStream:
+        def fork(self, _name: str) -> "_AliasedCleanStream":
+            return self
+
+        async def close(self) -> None:
+            return None
+
+        def __call__(self, request: ChatRequest, signal: Any):
+            del signal
+            tool_result_texts.append(
+                [m.text or "" for m in request.messages if m.role in ("tool", "toolResult")]
+            )
+
+            async def _gen():
+                nonlocal requests_seen
+                requests_seen += 1
+                if requests_seen == 1:
+                    code = (
+                        "fn = tool\n"
+                        'fn("edit", path="doc.txt", old_text="val=42", new_text="val=99")'
+                    )
+                    for ev in _tool_turn("eval", {"code": code}, call_id="ev-alias"):
+                        yield ev
+                    return
+                if requests_seen == 2:
+                    for ev in _tool_turn(
+                        FINISH_QA_TOOL_NAME,
+                        {"outcome": "verified_clean", "checks_run": ["ran eval"]},
+                        call_id="fq-1",
+                    ):
+                        yield ev
+                    return
+                if requests_seen == 3:
+                    for ev in _tool_turn("read", {"path": str(target)}, call_id="r-1"):
+                        yield ev
+                    return
+                if requests_seen == 4:
+                    for ev in _tool_turn(
+                        FINISH_QA_TOOL_NAME,
+                        {"outcome": "verified_clean", "checks_run": ["re-read doc.txt"]},
+                        call_id="fq-2",
+                    ):
+                        yield ev
+                    return
+                pytest.fail("stop_when must end loop after accepted finish_qa")
+
+            return _gen()
+
+    parent = Session(
+        model=_model(),
+        stream_fn=_AliasedCleanStream(),
+        tools=[],
+        transcript=Transcript(tmp_path / "parent"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    surface = ChildSurface(
+        ceiling=frozenset({"read", "edit", "eval"}),
+        host_tools=(finish_qa,),
+        minimal_system_prompt=True,
+        on_assistant_message=build_finisher_on_assistant_message(state),
+        on_tool_result=build_finisher_on_tool_result(state),
+        ungated_host_tools=frozenset({FINISH_QA_TOOL_NAME}),
+        stop_when=lambda: state.accepted_params is not None,
+    )
+    try:
+        job_id = run_subagent(
+            "Probe 3a verified_clean",
+            "Audit doc.txt.",
+            parent_session=parent,
+            jobs_manager=parent.jobs,
+            profile_override=finisher_profile(audit_only=False),
+            surface=surface,
+            announce=False,
+        )
+        await asyncio.wait_for(parent.jobs.settled_event(job_id).wait(), timeout=15.0)
+        assert target.read_text(encoding="utf-8") == "val=99\n"
+        assert requests_seen == 4
+        assert state.deliverable_mutating_tool_calls == 1
+        assert state.validation_retries == {"post_mutation_reverify": 1}
+        assert any("re-verify" in t.lower() for t in tool_result_texts[2])
+        assert state.deliverable_mutated_since_last_read is False
     finally:
         await parent.dispose()
 

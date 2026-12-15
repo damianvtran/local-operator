@@ -372,8 +372,8 @@ class GuestWorkerConfig(BaseModel):
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
     completion_verification_strategy: Literal["finisher", "critic"] = "finisher"
-    finisher_max_requests: int = Field(default=10, ge=1)
-    finisher_wall_s: float = Field(default=150.0, gt=0.0)
+    finisher_max_requests: int = Field(default=12, ge=1)
+    finisher_wall_s: float = Field(default=180.0, gt=0.0)
     warm_audit_only_on_caveats: bool = False
     warm_audit_require_tool_check: bool = True
     warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
@@ -895,19 +895,20 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines.extend(
         [
             (
-                "Use native tools (`read`, `edit`, `bash`, persistent `eval`) for local "
-                "files, code, data, and batch checks, and use the live browser/GUI for "
-                "interactive or authenticated web/desktop apps (do not bypass live UIs or "
-                "browser sessions with raw HTTP/SVG scripts when visual layout or session "
-                "cookies matter). Combine independent checks into one call, keep scripts "
-                "terse (prefer `edit` over rewriting files with `write`), inspect "
-                "multi-page/slide visuals via one labeled contact-sheet grid + `read`, "
-                "and batch predictable GUI actions. Before irreversible commits "
-                "(purchases, bookings, submissions, sends), visually verify the live UI "
-                "and compare viable candidates. Update existing target files in place "
-                "unless a new name is requested, treat the task as explicit "
-                "authorization, and verify final deliverables against raw primary sources "
-                f"and rendered visuals.{ask_guidance}"
+                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
+                "`read`, `edit`) whenever faster or more reliable than GUI driving — "
+                "including reading/parsing data, running scripts, and checking local "
+                "files — while keeping interactive web-app submissions and session-cookie "
+                "state in the live browser. Combine independent checks into one call, "
+                "keep scripts terse (prefer `edit` over rewriting files with `write`), "
+                "inspect multi-page/slide visuals via one labeled contact-sheet grid + "
+                "`read`, and batch predictable GUI actions (avoid standalone "
+                "screenshot-only turns). Before irreversible commits (purchases, "
+                "bookings, submissions, sends), visually inspect the live UI and compare "
+                "viable candidates rather than relying on raw coordinate math alone. "
+                "Update existing target files in place unless a new name is requested, "
+                "treat the task as explicit authorization, and verify final deliverables "
+                f"against raw primary sources and rendered visuals.{ask_guidance}"
             ),
         ]
     )
@@ -3078,13 +3079,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--finisher-max-requests",
         type=int,
         default=None,
-        help=("Override config.finisher_max_requests (default 10 in GuestWorkerConfig)."),
+        help=("Override config.finisher_max_requests (default 12 in GuestWorkerConfig)."),
     )
     parser.add_argument(
         "--finisher-wall-s",
         type=float,
         default=None,
-        help=("Override config.finisher_wall_s (default 150.0 in GuestWorkerConfig)."),
+        help=("Override config.finisher_wall_s (default 180.0 in GuestWorkerConfig)."),
     )
     parser.add_argument(
         "--verifier-reasoning-effort",
