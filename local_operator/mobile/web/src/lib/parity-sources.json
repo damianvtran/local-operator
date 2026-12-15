@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "645837a69064a87dd3bbc4184fbdd4392c638375",
-		"revisionNote": "Audited six inputs since 4e844e04e9c2. Relay: tool-row-model/tool-result-details file path fallback (#2393), transcript-reducer final answer photos and prose_ended (#2395, #2404), journal-order transient and dropped steer anchors (#2399, #2403). Desktop-only: desktop-contract import pagination (#2386) and trace-fold-model memoization (#2405).",
-		"sha256": "a76fcca3e20c755a17d4db446c824b685984f376674ce63012c33b949b98ccae",
-		"sourceHash": "d50182d971a68fecf24f144fab98e29a467c918d0db83f79504cca7d0129469f"
+		"revision": "6ffee0cf6710ed12d02c91d2439d389b9a7e4187",
+		"revisionNote": "Seven Desktop inputs since 645837a69064: inline-ui-parts added; desktop-control-contract, guard-consent, journal-order, transcript-reducer, trace-fold-model and turn-collapse-model changed. All 710 cases and latch unchanged. Relay counts loaded actions, not compressed history buckets. No opener or card port: actions/preferences invalidate the whole relay overlay, even with a chart; empty text leaves no prose fallback.",
+		"sha256": "fdea09065f9b9479e8a392ef1e1c4595e282870aac854e2d86fb122f706c617b",
+		"sourceHash": "b75bc92538ac543293de7c3765d19f39fd8703cbdb7134f1c23a6c117a96da89"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
