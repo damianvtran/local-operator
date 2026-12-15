@@ -69,7 +69,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, NamedTuple, cast, get_args, get_origin
+from typing import (
+    Any,
+    BinaryIO,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    TypedDict,
+    cast,
+    get_args,
+    get_origin,
+)
 from urllib.parse import parse_qsl, quote, urlparse, urlsplit, urlunsplit
 
 from pydantic import (
@@ -16428,17 +16438,20 @@ def build_grep_tool() -> AgentTool:
 # todo
 # ---------------------------------------------------------------------------
 
-#: The persisted shape. An owner maps to a list of PHASES, each phase a
-#: ``{"name", "items"}`` dict whose ``items`` are the SAME item dicts the tool
-#: has always used (``{"text", "status"[, "reason"]}``). Keeping the item dict
-#: unchanged is the back-compat lever: ``_match_todos``, ``_todo_rows``,
-#: ``_TODO_MARKS`` and the panel's row builder all still operate on one item
-#: dict once a phase's ``items`` list is in hand. A flat ``init`` becomes ONE
-#: implicit phase named ``"Todos"`` (rendered headerless, so an existing
-#: caller sees the identical panel it saw before phases existed).
 # The marker identifies a producer receipt, not an arbitrary handle in prose.
 TODO_BLOCK_REF = re.compile(r"^\[(wake|monitor|ask):([A-Za-z0-9_-]+)\](?:\s|$)")
-TodoItem = dict[str, str]  # {"text", "status"[, "reason", "block_binding"]}
+
+
+class TodoItem(TypedDict):
+    text: str
+    status: str
+    reason: NotRequired[str]
+    block_binding: NotRequired[str]
+    # Activity is display metadata on pending rows, not resolution. It travels
+    # with the snapshot but deliberately never enters the continuation fingerprint.
+    active: NotRequired[Literal[True]]
+
+
 TodoPhase = dict[str, Any]  # {"name": str, "items": list[TodoItem]}
 
 
@@ -16472,9 +16485,8 @@ _CONTEXT_TODO_STORE: dict[str, list[TodoPhase]] = {}
 #: let a stalled list read as a finished one.
 _TODO_RESOLVED = ("done", "dropped")
 
-#: Checkbox marks per status, shared by ``view`` and the error path. The TUI
-#: panel renders the same four marks (tui/widgets/todo_panel.py) so the
-#: transcript receipt and the dock band cannot describe one list differently.
+#: Lifecycle marks shared with the TUI. Model receipts distinguish explicitly
+#: active work with ``[>]`` so an agent can recover the set after compaction.
 _TODO_MARKS = {"pending": " ", "done": "x", "blocked": "~", "dropped": "-"}
 
 
@@ -16499,15 +16511,14 @@ class TodoParams(BaseModel):
 
     # Per-op semantics live in ``read tool://todo`` (``TOOL_NOTES["todo"]``):
     # the enum literals are self-describing and this text rode every request.
-    op: Literal["init", "add", "done", "block", "drop", "view"] = Field(
+    op: Literal["init", "add", "start", "done", "block", "drop", "view"] = Field(
         description="init replaces the list; block needs 'reason'. Per-op: `read tool://todo`."
     )
     items: list[str] = Field(
         default_factory=list,
         description=(
-            "Todo texts. Required for every op except 'view'. For "
-            "done/block/drop each entry must repeat an existing item's text "
-            "exactly; several items may be resolved in one call."
+            "Todo texts. Use exact titles for start/done/block/drop. "
+            "'start': list ALL active pending items, no duplicates."
         ),
     )
     # NEW — phased init payload. Mutually exclusive with a flat ``items`` on
@@ -16521,16 +16532,12 @@ class TodoParams(BaseModel):
             "as headers with their items indented beneath."
         ),
     )
-    # NEW — phase target for add/done/drop/block. For 'add' it names the phase
-    # to append into (lazily created if new); for done/drop/block WITHOUT
-    # 'items' it resolves every open item in that phase at once.
     phase: str = Field(
         default="",
         description=(
-            "Phase to address. For 'add', append into this phase (lazily "
-            "created if new). For 'done'/'drop'/'block' with no 'items', "
-            "resolve EVERY open item in this phase. Omit to target the whole "
-            "list (add \u2192 implicit 'Todos' phase)."
+            "'add': append here (create if new; default 'Todos'). "
+            "'start': match titles here only. For done/drop/block without "
+            "items, resolve EVERY open item in this phase."
         ),
     )
     reason: str = Field(
@@ -16545,7 +16552,7 @@ class TodoParams(BaseModel):
 
 #: Every todo store — host-attached or module-level — maps one owner key to
 #: that owner's list of PHASES (``{"name", "items"}``); each phase's ``items``
-#: are ``{"text", "status"[, "reason"]}`` item dicts. A flat ``init`` still
+#: are ``TodoItem`` dicts. A flat ``init`` still
 #: works: it becomes one implicit ``"Todos"`` phase (see :func:`_as_phases`).
 TodoStore = dict[str, list[TodoPhase]]
 
@@ -16592,7 +16599,7 @@ def _todo_store_and_key(context: ToolContext | None) -> tuple[TodoStore, str]:
     return _CONTEXT_TODO_STORE, str(id(context))
 
 
-def open_todos(session_id: str) -> list[dict[str, str]]:
+def open_todos(session_id: str) -> list[TodoItem]:
     """Copies of the ``pending`` items for ``session_id`` (``[]`` when there
     are none, or the id is unknown).
 
@@ -16633,7 +16640,7 @@ def open_todos(session_id: str) -> list[dict[str, str]]:
     if not raw:
         return []
     return [
-        dict(item)
+        item.copy()
         for phase in _as_phases(raw)
         for item in phase["items"]
         if item.get("status") == "pending"
@@ -16785,7 +16792,7 @@ def todo_fingerprint(session_id: str) -> tuple[tuple[str, str, str, str], ...]:
     )
 
 
-def _todo_progress(current: list[dict[str, str]]) -> str:
+def _todo_progress(current: list[TodoItem]) -> str:
     """``n/total`` counting RESOLVED items (done or dropped).
 
     The TUI panel header counts the same way, so the receipt the model reads
@@ -16826,12 +16833,13 @@ def _todo_receipt_names(texts: list[str]) -> str:
     return f"{len(texts)} item(s): {listed}"
 
 
-def _todo_rows(items: list[dict[str, str]]) -> list[str]:
+def _todo_rows(items: list[TodoItem]) -> list[str]:
     """One ``- [mark] text`` row per item, blocked rows carrying their reason."""
     rows: list[str] = []
     for item in items:
         status = item.get("status", "pending")
-        row = f"- [{_TODO_MARKS.get(status, ' ')}] {item['text']}"
+        mark = ">" if status == "pending" and item.get("active") else _TODO_MARKS.get(status, " ")
+        row = f"- [{mark}] {item['text']}"
         if status == "blocked":
             reason = item.get("reason", "")
             row += f" — blocked: {reason}" if reason else " — blocked"
@@ -16894,7 +16902,7 @@ def _match_todos(
     *,
     target: str,
     select_scoped: Callable[[list[TodoItem]], list[TodoItem]] | None = None,
-) -> tuple[list[dict[str, str]], list[str]]:
+) -> tuple[list[TodoItem], list[str]]:
     """Resolve item texts to items: ``(matched, missing_texts)``.
 
     One lookup shared by done/block/drop so the three cannot drift in what
@@ -16904,7 +16912,7 @@ def _match_todos(
     — a retried tool call must not read as a mistake the model then tries to
     correct.
     """
-    matched: list[dict[str, str]] = []
+    matched: list[TodoItem] = []
     missing: list[str] = []
     for text in texts:
         candidates = [item for item in current if item["text"] == text]
@@ -16922,9 +16930,9 @@ def _match_todos(
 def _todo_miss_error(
     tool_call_id: str,
     op: str,
-    applied: list[dict[str, str]],
+    applied: list[TodoItem],
     missing: list[str],
-    current: list[dict[str, str]],
+    current: list[TodoItem],
 ) -> ToolResult:
     """The partial-match failure: name the texts that missed AND show what is
     still open.
@@ -17102,6 +17110,53 @@ async def execute_todo(
             f"Added {_todo_receipt_names(added)} ({_todo_progress(current)} resolved).",
         )
 
+    if params.op == "start":
+        requested = set(params.items)
+        if params.phases or not requested:
+            return _error(tool_call_id, "todo", "'start' requires nonempty `items`, not `phases`.")
+        if len(requested) != len(params.items) or any(not text.strip() for text in requested):
+            return _error(tool_call_id, "todo", "'start' requires distinct, nonblank titles.")
+        # Unlike resolution, this is one replacement, not a batch of independent
+        # edits. Validate the whole set before changing even a single row.
+        selected: dict[str, TodoItem] = {}
+        for phase in phases:
+            if params.phase and phase["name"] != params.phase:
+                continue
+            for row in phase["items"]:
+                text = row["text"]
+                if text not in requested or row.get("status") != "pending":
+                    continue
+                if text in selected:
+                    return _error(
+                        tool_call_id, "todo", f"Ambiguous pending todo {text!r}; specify `phase`."
+                    )
+                selected[text] = row
+        missing = [text for text in params.items if text not in selected]
+        if missing:
+            return _error(
+                tool_call_id, "todo", f"No pending match for {_todo_receipt_names(missing)}."
+            )
+
+        # Phase narrows lookup, not replacement. Compare by identity: two rows
+        # in different phases can have identical text and status.
+        updated = False
+        for row in current:
+            active = selected.get(row["text"]) is row
+            if active == row.get("active", False):
+                continue
+            if active:
+                row["active"] = True
+            else:
+                row.pop("active", None)
+            updated = True
+        if updated:
+            changed()
+        return _text(
+            tool_call_id,
+            "todo",
+            f"Active: {_todo_receipt_names(params.items)} ({_todo_progress(current)} resolved).",
+        )
+
     if params.op in ("done", "block", "drop"):
         reason = params.reason.strip()
         if params.op == "block" and not reason:
@@ -17158,6 +17213,7 @@ async def execute_todo(
             return matches
 
         def resolve_item(item: TodoItem) -> None:
+            item.pop("active", None)
             item["status"] = target
             if target == "blocked":
                 binding = bindings.get(id(item))
@@ -17257,8 +17313,8 @@ def build_todo_tool() -> AgentTool:
         name="todo",
         label="Todo",
         description=(
-            "Track a visible task list: op='init', items=[...] (or add/done/block/drop/view), "
-            "optionally grouped into named phases."
+            "Track a visible task list: op='init', items=[...] (or add/start/done/block/drop/"
+            "view), optionally grouped into named phases."
         ),
         parameters=TodoParams.model_json_schema(),
         # read tier exemption: todo mutates only session-local bookkeeping

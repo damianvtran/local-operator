@@ -759,6 +759,12 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb="Append newly discovered work without rewriting the list, "
                 "optionally into a named `phase`.",
             ),
+            ToolDocOp(
+                op="start",
+                blurb="Replace activity across ALL phases for parallel or out-of-order work. "
+                "Pass nonempty `items`; each must match one pending row. `phase` narrows "
+                "lookup only. `view` marks active rows [>]. Skip for sequential work.",
+            ),
             ToolDocOp(op="done", blurb="Mark items finished."),
             ToolDocOp(
                 op="block",
