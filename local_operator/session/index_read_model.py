@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 import zlib
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -313,6 +313,9 @@ class CondensedWindowSelection:
     #: ``selected_positions``/``has_more``/``has_newer`` still describe the WHOLE
     #: selection, so a caller that never needs the older runs pays nothing for them.
     deferred_older: DeferredOlderRuns | None = None
+    #: Only the newest raw run can be partial. At and above ``loaded_from``
+    #: an absent ordinal really is a hole; below it we have not looked yet.
+    raw_ranges: DeferredRawRanges | None = None
 
 
 @dataclass(frozen=True)
@@ -334,6 +337,13 @@ class PublicationWitness:
     st_ino: int
     st_size: int
     st_mtime_ns: int
+
+
+@dataclass(frozen=True)
+class DeferredRawRanges:
+    witness: PublicationWitness
+    loaded_from: int
+    loaded_through: int
 
 
 @dataclass(frozen=True)
@@ -406,6 +416,11 @@ def token_for(index: ti.TranscriptIndex) -> str:
 
 def _identity(st: os.stat_result) -> tuple[int, int, int]:
     return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _file_identity(path: Path) -> tuple[int, int, int, int]:
+    st = os.stat(path)
+    return (st.st_dev, *_identity(st))
 
 
 def _directory(root: str | Path) -> Path:
@@ -1627,6 +1642,7 @@ def _read(
     *,
     with_publication: bool = False,
     prefix_ok: bool = False,
+    witness_file: bool = False,
 ) -> Result:
     """One read-only handle per attempt; bounded retry on publication motion.
 
@@ -1657,12 +1673,18 @@ def _read(
         if not current(pub):
             continue
         try:
+            # Bracket the original handle too: if a same-token replacement lands
+            # after open, a witness first statted inside select would name the NEW
+            # file even though SQLite read the OLD one. Retry that selection.
+            initial = _file_identity(pub.path) if witness_file else None
             with closing(
                 sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)
             ) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA query_only=ON")
                 value = select(db, pub, _meta(db, pub))
+            if initial is not None and _file_identity(pub.path) != initial:
+                continue
             if current(pub):
                 return Result("ready", (pub, value) if with_publication else value)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
@@ -2285,6 +2307,25 @@ def cold_tail_facts(
     return _read(root, sid, select, prefix_ok=prefix_ok)
 
 
+def _fetch_seq_range(
+    db: sqlite3.Connection,
+    seq_lo: int,
+    seq_hi: int,
+    covered_end: int,
+    node_ranges: dict[int, tuple[str, int, int]],
+) -> None:
+    """Use the same coordinate checks for eager and batch-wise raw reads."""
+    for nid, nseq, bstart, bend in db.execute(
+        "SELECT id, seq, byte_start, byte_end FROM nodes "
+        "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
+        (seq_lo, seq_hi),
+    ):
+        s_i, e_i = int(bstart), int(bend)
+        if not (0 <= s_i < e_i <= covered_end):
+            raise ValueError("node byte range outside covered journal")
+        node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+
+
 def _fetch_run_ranges(
     db: sqlite3.Connection,
     runs: Iterable[CondensedRunSummary],
@@ -2306,17 +2347,6 @@ def _fetch_run_ranges(
     needed_seqs: set[int] = set()
     pre_expand_span_ids: list[str] = []
 
-    def _fetch_seq_range(seq_lo: int, seq_hi: int) -> None:
-        for nid, nseq, bstart, bend in db.execute(
-            "SELECT id, seq, byte_start, byte_end FROM nodes "
-            "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
-            (seq_lo, seq_hi),
-        ):
-            s_i, e_i = int(bstart), int(bend)
-            if not (0 <= s_i < e_i <= covered_end):
-                raise ValueError("node byte range outside covered journal")
-            node_ranges[int(nseq)] = (str(nid), s_i, e_i)
-
     for run in runs:
         hi_seq = (
             cursor_seq - 1
@@ -2327,11 +2357,11 @@ def _fetch_run_ranges(
             # Honor ``cursor_seq`` even on an unsettled run: ``before_id`` is
             # strictly exclusive, so rows ``>= cursor_seq`` must never be
             # loaded or emitted when paging backward inside an unsettled run.
-            _fetch_seq_range(run.first_seq, hi_seq)
+            _fetch_seq_range(db, run.first_seq, hi_seq, covered_end, node_ranges)
             continue
         if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
             # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
-            _fetch_seq_range(run.first_seq, hi_seq)
+            _fetch_seq_range(db, run.first_seq, hi_seq, covered_end, node_ranges)
             continue
         needed_seqs.update(run.visible_seqs_by_turn)
         if display_mode == "by-response":
@@ -2350,7 +2380,7 @@ def _fetch_run_ranges(
                 and seg.first_seq <= target_seq <= seg.last_seq
             ):
                 pre_expand_span_ids.append(seg.id)
-                _fetch_seq_range(seg.first_seq, seg.last_seq)
+                _fetch_seq_range(db, seg.first_seq, seg.last_seq, covered_end, node_ranges)
 
     # Fetch remaining discrete visible/media seqs in bounded chunks
     missing_seqs = sorted(s for s in needed_seqs if s not in node_ranges)
@@ -2379,6 +2409,7 @@ def condensed_window(
     source: tuple[int, int, float] | None = None,
     prefix_ok: bool = False,
     defer_older_runs: bool = False,
+    raw_batch_rows: int | None = None,
 ) -> Result:
     """Select ``limit_turns`` condensed runs and their visible/media row byte ranges in O(limit).
 
@@ -2394,6 +2425,11 @@ def condensed_window(
     older runs, and decoding them was most of a ``before_id`` page's selector
     cost; a reader that does need them calls :func:`materialize_deferred_runs`.
     The SQL and the selected positions are identical either way.
+
+    ``raw_batch_rows`` opts the backward reader into fetching only its first
+    batch of a large exact unsettled tail here. The unconsumed prefix still
+    gets the eager coordinate check in SQLite, without exporting its rows.
+    Direct callers get all ranges unless they opt in.
     """
     limit_clamped = max(1, min(int(limit_turns), 50))
 
@@ -2491,6 +2527,11 @@ def condensed_window(
         has_more = bool(positions and positions[0] > 0)
         has_newer = bool(positions and positions[-1] < total_runs - 1)
 
+        def witness() -> PublicationWitness:
+            return PublicationWitness(
+                pub, pub.path, pub.signature, generation, *_file_identity(pub.path)
+            )
+
         runs: list[CondensedRunSummary] = []
         deferred: DeferredOlderRuns | None = None
         # The newest run, once decoded to test ``settled``, is reused below so a
@@ -2502,18 +2543,8 @@ def condensed_window(
             if not newest.settled:
                 # Capture the witness HERE, while this publication's handle is open:
                 # it is what proves a later materialization reads these same bytes.
-                st = os.stat(pub.path)
                 deferred = DeferredOlderRuns(
-                    witness=PublicationWitness(
-                        pub=pub,
-                        path=pub.path,
-                        signature=pub.signature,
-                        journal_generation=generation,
-                        st_dev=st.st_dev,
-                        st_ino=st.st_ino,
-                        st_size=st.st_size,
-                        st_mtime_ns=st.st_mtime_ns,
-                    ),
+                    witness=witness(),
                     rows=tuple((int(pos), blob) for pos, blob in rows_fetched[:-1]),
                     cursor_seq=cursor_seq,
                     target_seq=target_seq,
@@ -2527,14 +2558,52 @@ def condensed_window(
             else:
                 runs = [_condensed_run(blob) for _pos, blob in rows_fetched]
 
+        raw_ranges = None
+        if (
+            raw_batch_rows is not None
+            and raw_batch_rows > 0
+            and runs
+            and not runs[-1].settled
+            and not is_prefix
+            and not has_newer
+            and around_id is None
+            and (cursor_seq is None or runs[-1].first_seq < cursor_seq <= runs[-1].last_seq)
+        ):
+            tail = runs[-1]
+            hi = tail.last_seq if cursor_seq is None else cursor_seq - 1
+            lo = hi - raw_batch_rows + 1
+            if lo > tail.first_seq:
+                # Even a bad coordinate that the wire budget would never reach
+                # invalidated the eager selection. Keep that fail-closed rule:
+                # this is a linear SQLite check, NOT a prefix fetch into Python.
+                # Eager SQLite also decodes every TEXT id. Only skip printable
+                # ASCII; GLOB stops at NUL, so check that separately. Unusual
+                # but valid ids and non-integer coordinates take the eager path.
+                suspect = db.execute(
+                    "SELECT 1 FROM nodes WHERE seq BETWEEN ? AND ? AND ("
+                    "typeof(byte_start) != 'integer' OR typeof(byte_end) != 'integer' "
+                    "OR byte_start < 0 OR byte_end <= byte_start OR byte_end > ? "
+                    "OR typeof(id) != 'text' OR id GLOB '*[^ -~]*' OR instr(id, char(0)) > 0) "
+                    "LIMIT 1",
+                    (tail.first_seq, lo - 1, covered_end),
+                ).fetchone()
+                if suspect is None:
+                    raw_ranges = DeferredRawRanges(
+                        deferred.witness if deferred else witness(), lo, hi
+                    )
+
         node_ranges, pre_expand_span_ids = _fetch_run_ranges(
             db,
-            runs,
+            runs if raw_ranges is None else runs[:-1],
             cursor_seq=cursor_seq,
             target_seq=target_seq,
             display_mode=display_mode,
             covered_end=covered_end,
         )
+        if raw_ranges is not None:
+            _fetch_seq_range(
+                db, raw_ranges.loaded_from, raw_ranges.loaded_through, covered_end, node_ranges
+            )
         return CondensedWindowSelection(
             runs=runs,
             node_ranges=node_ranges,
@@ -2552,9 +2621,16 @@ def condensed_window(
             total_runs=total_runs,
             selected_positions=tuple(positions),
             deferred_older=deferred,
+            raw_ranges=raw_ranges,
         )
 
-    result = _read(root, sid, select, prefix_ok=prefix_ok)
+    result = _read(
+        root,
+        sid,
+        select,
+        prefix_ok=prefix_ok,
+        witness_file=around_id is None and (defer_older_runs or raw_batch_rows is not None),
+    )
     if result.state == "ready" and result.value is None:
         return Result("missing")
     return result
@@ -2587,24 +2663,69 @@ def materialize_deferred_runs(
     retried that from the top). Any other error propagates: the caller maps it to
     the route an eager select error takes (``_read`` -> ``Result("corrupt")``).
     """
-    wit = deferred.witness
-    # No ``fstat`` after the open is needed: the path is content-addressed
-    # (``_token_for`` hashes schema, version, signature, scan and generation),
-    # publishes swap via ``os.replace`` (a new inode), and publication id,
-    # signature and generation are re-checked inside the file below, so a
-    # stat-then-open race cannot serve another publication's bytes.
-    try:
-        st = os.stat(wit.path)
-    except OSError as exc:
-        raise DeferredWitnessLost(f"publication gone: {exc}") from exc
-    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
-        wit.st_dev,
-        wit.st_ino,
-        wit.st_size,
-        wit.st_mtime_ns,
-    ):
-        raise DeferredWitnessLost("publication file replaced")
+    with _witnessed_reader(deferred.witness) as db:
+        runs = [_condensed_run(blob) for _pos, blob in deferred.rows]
+        node_ranges, _pre_expand = _fetch_run_ranges(
+            db,
+            runs,
+            cursor_seq=deferred.cursor_seq,
+            target_seq=deferred.target_seq,
+            display_mode=deferred.display_mode,
+            covered_end=deferred.covered_end,
+        )
+    return runs, node_ranges
+
+
+RawRangeFetch = Callable[[int, int], dict[int, tuple[str, int, int]]]
+
+
+@contextmanager
+def raw_range_reader(witness: PublicationWitness) -> Iterator[RawRangeFetch]:
+    """Share one immutable handle for the rest of a single backward span.
+
+    Open only if the first batch doesn't suffice or needs a replay proof.
+    ExitStack closes on budget exit, retry, or cancellation during journal I/O.
+    """
+    with ExitStack() as stack:
+        db: sqlite3.Connection | None = None
+
+        def fetch(lo: int, hi: int) -> dict[int, tuple[str, int, int]]:
+            nonlocal db
+            if db is None:
+                if not _current(witness.pub):
+                    raise DeferredWitnessLost("publication moved before batch read")
+                db = stack.enter_context(_witnessed_reader(witness))
+            ranges: dict[int, tuple[str, int, int]] = {}
+            _fetch_seq_range(db, lo, hi, witness.signature[1], ranges)
+            return ranges
+
+        yield fetch
+        if db is not None:
+            # The handle pins the same immutable bytes between batches. Recheck
+            # generation before accepting the span; _witnessed_reader brackets
+            # the file identity and checks the canonical head on exit.
+            try:
+                meta = _witnessed_meta(db)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
+                raise DeferredWitnessLost("publication metadata lost during span") from exc
+            if meta != (witness.signature, witness.journal_generation):
+                raise DeferredWitnessLost("publication signature/generation moved")
+
+
+@contextmanager
+def _witnessed_reader(wit: PublicationWitness) -> Iterator[sqlite3.Connection]:
+    """Bracket each reopen: even an identical-token replacement changes inode."""
     pub = wit.pub
+
+    def check_file() -> None:
+        try:
+            identity = _file_identity(wit.path)
+        except OSError as exc:
+            raise DeferredWitnessLost(f"publication gone: {exc}") from exc
+        if identity != (wit.st_dev, wit.st_ino, wit.st_size, wit.st_mtime_ns):
+            raise DeferredWitnessLost("publication file replaced")
+
+    check_file()
     try:
         with closing(sqlite3.connect(pub.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
@@ -2614,22 +2735,17 @@ def materialize_deferred_runs(
             if _witnessed_meta(db) != (wit.signature, wit.journal_generation):
                 raise DeferredWitnessLost("publication signature/generation moved")
             _meta(db, pub)
-            runs = [_condensed_run(blob) for _pos, blob in deferred.rows]
-            node_ranges, _pre_expand = _fetch_run_ranges(
-                db,
-                runs,
-                cursor_seq=deferred.cursor_seq,
-                target_seq=deferred.target_seq,
-                display_mode=deferred.display_mode,
-                covered_end=deferred.covered_end,
-            )
+            yield db
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
         # Mirror ``_read``: an error on a publication that moved is a retry from the
         # top (here: the caller's eager redo), on a current one it is corruption.
+        check_file()
         if not (_current(pub) or _prefix_current(pub)):
             raise DeferredWitnessLost(f"publication moved during read: {exc}") from exc
         raise
-    return runs, node_ranges
+    check_file()
+    if not _current(pub):
+        raise DeferredWitnessLost("publication moved during read")
 
 
 def schedule_materialize(root: str | Path, sid: str, index: ti.TranscriptIndex) -> None:
