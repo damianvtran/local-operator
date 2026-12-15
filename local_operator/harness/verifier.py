@@ -776,10 +776,11 @@ DOSSIER_TIER1_HEADING = "[Tier 1: Clarifications]"
 DOSSIER_TIER2_HEADING = "[Tier 2: External/Interactive Source Reads]"
 DOSSIER_TIER3_HEADING = "[Tier 3: Recent Tool Evidence]"
 
+_DOSSIER_SHELL_TOOLS: frozenset[str] = frozenset({"bash", "shell", "eval"})
 _DOSSIER_HTTP_API_RE = re.compile(
-    r"(?:https?://|\bcurl\b|\bwget\b|\burllib\b|\brequests\.|\bhttpx\b|"
-    r"\bfetch\s*\(|\bhttp\.client\b|\baiohttp\b|\blocalhost(?::\d+)?\b|"
-    r"\b127\.0\.0\.1(?::\d+)?\b|(?<![A-Za-z0-9_])api/)",
+    r"(?:https?://|\bcurl\b|\bwget\b|\burllib\b|\brequests\.\w+|\bhttpx\b|"
+    r"\bfetch\s*\(|\bhttp\.client\b|\baiohttp\b|\blocalhost:\d+\b|"
+    r"\b127\.0\.0\.1(?::\d+)?\b|['\"]/api/)",
     re.IGNORECASE,
 )
 _DOSSIER_OTHER_ENDPOINT_RE = re.compile(
@@ -967,13 +968,13 @@ def _is_external_interactive_call(
         return True
     if _is_readonly_browser_tool(name, args):
         return True
-    if base in {"bash", "eval"}:
+    if base in _DOSSIER_SHELL_TOOLS:
         code_text = _extract_exec_code_text(args, args_text)
         has_http_api = _DOSSIER_HTTP_API_RE.search(code_text) is not None
         has_other_external = _DOSSIER_OTHER_ENDPOINT_RE.search(code_text) is not None
-        # Never spoon-feed local source file parses from bash/eval unless the call
-        # actually queries an HTTP/API endpoint — forces Critic to read local files
-        # fresh on disk.
+        # Never spoon-feed local source file parses from bash/shell/eval unless
+        # the call actually queries an HTTP/API endpoint — forces Critic to read
+        # local files fresh on disk.
         if _references_local_source(code_text, full_paths, base_patterns) and not has_http_api:
             return False
         return has_http_api or has_other_external
@@ -990,7 +991,7 @@ def _is_trivial_tier3_noise(name: str, args: Any, output_text: str) -> bool:
         return True
     if "screenshot" in base and len(stripped) <= 60:
         return True
-    if base in {"bash", "shell"}:
+    if base in _DOSSIER_SHELL_TOOLS:
         cmd = _extract_exec_code_text(args, "")
         if cmd and _DOSSIER_TRIVIAL_BASH_RE.match(cmd):
             return True
@@ -1146,15 +1147,19 @@ def build_source_evidence_dossier(
             continue
         if _is_trivial_tier3_noise(name, args, scrubbed_output):
             continue
-        if _is_local_file_read_tool(name) and _references_local_source(
-            raw_args, full_paths, base_patterns
+        if _is_local_file_read_tool(name) and (
+            _references_local_source(raw_args, full_paths, base_patterns)
+            or _references_local_source(raw_output, full_paths, base_patterns)
         ):
             continue
         base_name = name.lower().rsplit("__", 1)[-1]
-        if base_name in {"bash", "eval"}:
+        if base_name in _DOSSIER_SHELL_TOOLS:
             code_text = _extract_exec_code_text(args, raw_args)
             has_http_api = _DOSSIER_HTTP_API_RE.search(code_text) is not None
-            if _references_local_source(code_text, full_paths, base_patterns) and not has_http_api:
+            if not has_http_api and (
+                _references_local_source(code_text, full_paths, base_patterns)
+                or _references_local_source(raw_output, full_paths, base_patterns)
+            ):
                 continue
         marker = " [error]" if is_error else ""
         if scrubbed_output.startswith(VERDICT_CHALLENGE_HEAD):
@@ -1800,6 +1805,7 @@ def should_verify_completion(
         return False, "auto-simple-verified"
     if (
         safe_mutations == 0
+        and effective_mutated_files == 0
         and not has_caveats
         and safe_guardrails == 0
         and not needs_visual_audit

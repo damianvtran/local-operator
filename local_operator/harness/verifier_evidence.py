@@ -767,6 +767,15 @@ def build_submit_verdict_tool(
         tool_call_id, args, signal=None, on_update=None, context=None
     ) -> ToolResult:
         del signal, on_update, context
+        # Guard duplicate submit_verdict calls in a single assistant turn so the
+        # first accepted verdict is never overwritten and on_accepted fires once.
+        if state.get("submitted_assessment") is not None:
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[TextContent(text="Verdict already recorded.")],
+                is_error=False,
+            )
         if is_parallel_with_inspect is not None and is_parallel_with_inspect():
             return _error_result(
                 tool_call_id,

@@ -608,7 +608,7 @@ def test_gen12_should_verify_completion_simple_skip_gates_and_child_surface_stop
         final_text="Done, though I could not verify the second sheet.",
     ) == (True, "auto-caveat")
 
-    # 2) Pure Q&A skip (0 mutations, no caveats, < 6 tool calls).
+    # 2) Pure Q&A skip (0 mutations AND 0 mutated files, no caveats, < 6 tool calls).
     assert should_verify_completion(
         mode="auto",
         already_attempted=False,
@@ -616,6 +616,28 @@ def test_gen12_should_verify_completion_simple_skip_gates_and_child_surface_stop
         has_workspace=True,
         mutation_count=0,
         turn_tool_calls=5,
+        final_text="The answer is 42.",
+    ) == (False, "auto-simple-qa")
+    # Regression (Wave 1 MAJOR-4): multi-file workspace mutations with mutation_count=0
+    # MUST NOT skip via auto-simple-qa.
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        mutated_file_count=3,
+        turn_tool_calls=4,
+        final_text="Generated all 3 reports cleanly.",
+    ) == (True, "auto-mutations")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        mutated_file_count=0,
+        turn_tool_calls=4,
         final_text="The answer is 42.",
     ) == (False, "auto-simple-qa")
     assert should_verify_completion(
@@ -772,6 +794,39 @@ def test_gen12_build_source_evidence_dossier_three_tiers_local_exclusion_and_scr
             {"command": "sqlite3 /home/user/budget.db 'SELECT * FROM items'"},
             "BUGGY_LOCAL_DB_NEVER_SPOONFEED",
         ),
+        # Wave 1 MAJOR-5 regressions: local paths containing ``api/`` and grep/glob
+        # outputs referencing local sources must NEVER leak into Tier 2 or Tier 3,
+        # while ``shell`` aligns with ``bash``/``eval``.
+        *_pair(
+            "local-api-bash",
+            "bash",
+            {"command": "python3 -c 'print(open(\"src/api/sales.csv\").read())'"},
+            "LOCAL_API_CSV_NEVER_LEAK_TIER2",
+        ),
+        *_pair(
+            "local-api-shell",
+            "shell",
+            {"command": "cat src/api/sales.csv"},
+            "LOCAL_SHELL_CSV_NEVER_LEAK",
+        ),
+        *_pair(
+            "local-grep-output",
+            "grep",
+            {"path": ".", "pattern": "total"},
+            "src/api/sales.csv:2:total,999 LOCAL_GREP_NEVER_LEAK_TIER3",
+        ),
+        *_pair(
+            "local-glob-output",
+            "glob",
+            {"pattern": "**/*.csv"},
+            "src/api/sales.csv LOCAL_GLOB_NEVER_LEAK_TIER3",
+        ),
+        *_pair(
+            "t2-shell-http",
+            "shell",
+            {"command": "curl -s http://localhost:8080/api/orders"},
+            "SHELL_HTTP_ORDER_COUNT=7",
+        ),
         # Tier 3 noise (MUST be filtered out): todo, image-only screenshot, trivial ls/pwd/stat
         *_pair("noise-todo", "todo", {"op": "done", "items": ["step 1"]}, "Marked done."),
         *_pair("noise-img", "browser_screenshot", {}, "", image_only=True),
@@ -788,7 +843,12 @@ def test_gen12_build_source_evidence_dossier_three_tiers_local_exclusion_and_scr
 
     dossier = build_source_evidence_dossier(
         messages,
-        local_source_paths=("/home/user/meetings.doc", "docs/requirement.pdf", "budget.db"),
+        local_source_paths=(
+            "/home/user/meetings.doc",
+            "docs/requirement.pdf",
+            "budget.db",
+            "src/api/sales.csv",
+        ),
         max_chars=5_600,
         secrets=(secret_val,),
     )
@@ -815,6 +875,11 @@ def test_gen12_build_source_evidence_dossier_three_tiers_local_exclusion_and_scr
     assert "BUGGY_PDF_PARSE_NEVER_SPOONFEED" not in dossier
     assert "BUGGY_BASH_PARSE_NEVER_SPOONFEED" not in dossier
     assert "BUGGY_LOCAL_DB_NEVER_SPOONFEED" not in dossier
+    assert "LOCAL_API_CSV_NEVER_LEAK_TIER2" not in dossier
+    assert "LOCAL_SHELL_CSV_NEVER_LEAK" not in dossier
+    assert "LOCAL_GREP_NEVER_LEAK_TIER3" not in dossier
+    assert "LOCAL_GLOB_NEVER_LEAK_TIER3" not in dossier
+    assert "SHELL_HTTP_ORDER_COUNT=7" in dossier
 
     # Tier 3 filters noise and keeps only the last 4 high-signal calls.
     tier3_part = dossier.split(DOSSIER_TIER3_HEADING, 1)[1]

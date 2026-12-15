@@ -407,6 +407,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "own journal (which already travels), so nothing under this name is a session "
         "entry to copy or exclude.",
     ),
+    "local_operator/harness/verifier_evidence.py": (
+        1,
+        "``SUBMIT_VERDICT_TOOL_NAME`` ('submit_verdict') is a registered host tool "
+        "identifier for the Critic v5 completion verifier, not a file or "
+        "session-directory entry.",
+    ),
     "local_operator/vault_agent/eligibility.py": (
         7,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "

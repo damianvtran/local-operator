@@ -576,7 +576,27 @@ async def test_gen12_submit_verdict_tool_schema_guards_and_one_shot_retry() -> N
     ok_res = await tool.execute("sv-ok", valid_pass_args, None, None, ctx)
     assert ok_res.is_error is False
     assert ok_res.text == "Verdict recorded."
-    assert isinstance(state["submitted_assessment"], CompletionAssessment)
+    first_recorded = state["submitted_assessment"]
+    assert isinstance(first_recorded, CompletionAssessment)
+    assert accepted_calls == 1
+
+    # 3b) Duplicate submit_verdict call in the same turn is a benign idempotent no-op:
+    #     it MUST NOT overwrite submitted_assessment or double-fire on_accepted().
+    dup_args = {
+        "requirements": [
+            {
+                "requirement": "Different second payload",
+                "status": "UNMET",
+                "modality": "text",
+                "evidence_ids": ["inspection-1"],
+                "findings": "Should never overwrite.",
+            }
+        ]
+    }
+    dup_res = await tool.execute("sv-dup", dup_args, None, None, ctx)
+    assert dup_res.is_error is False
+    assert dup_res.text == "Verdict already recorded."
+    assert state["submitted_assessment"] is first_recorded
     assert accepted_calls == 1
 
     # 4) Missing required modality triggers at most 1 retry; a 2nd deficient submission records
