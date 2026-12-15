@@ -330,9 +330,8 @@ class TestConfigAndSurface:
             "grep",
             "bash",
             "eval",
-            "todo",
         )
-        assert "todo" in GUEST_WORKER_NATIVE_TOOLS
+        assert "todo" not in GUEST_WORKER_NATIVE_TOOLS
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
 
@@ -352,6 +351,7 @@ class TestConfigAndSurface:
             "agent",
             "hub",
             "team",
+            "todo",
             "web_search",
             "web_fetch",
             "browser",
@@ -424,7 +424,7 @@ class TestConfigAndSurface:
         assert "Current date: 2026-12-02" in prompt
         assert "Sort rows in data.csv" in prompt
         assert "task, jobs, wait" not in prompt
-        assert "todo" in prompt.lower()
+        assert "todo" not in prompt.lower()
 
 
 class TestGuestWorkerExecution:
@@ -4911,48 +4911,46 @@ class TestMatchedEvaluationHooks:
             "stop open-ended search or parameter-tuning loops now" not in _CONVERGENCE_STEER_PROMPT
         )
         assert "~6 min left" in _CONVERGENCE_STEER_PROMPT
-        assert len(GUEST_WORKER_NATIVE_TOOLS) == 8
-        for excluded in ("task", "wait", "jobs"):
+        assert len(GUEST_WORKER_NATIVE_TOOLS) == 7
+        for excluded in ("task", "wait", "jobs", "todo"):
             assert excluded not in GUEST_WORKER_NATIVE_TOOLS
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
         assert (
-            "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-            "`read`, `edit`) whenever faster or more reliable than GUI driving"
+            "Use native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
+            "for files, data, scripts, and headless rendering"
         ) in kickoff
         assert (
-            "while keeping interactive web-app submissions and session-cookie state "
-            "in the live browser"
+            "keep interactive web-app submissions and session cookies in the live browser "
+            "(respecting any task rule against programmatic/DOM bypasses)"
         ) in kickoff
-        assert "Combine independent checks into one call" in kickoff
-        assert "prefer `edit` over rewriting files with `write`" in kickoff
-        assert "inspect documents/slides/videos directly with `read`" in kickoff
+        assert "Batch work coarsely:" in kickoff
+        assert "edit(edits=[...])" in kickoff
         assert "`visual=true`" in kickoff
         assert "`eval` `show_image`" in kickoff
-        assert "contact sheet for overview" in kickoff
-        assert "full-resolution pages/slides for fine text, numbers, or layout" in kickoff
-        assert "contact-sheet grid + `read`" not in kickoff
-        assert "batch predictable GUI actions (avoid standalone screenshot-only turns)" in kickoff
-        assert (
-            "Before irreversible commits (purchases, bookings, submissions, sends), "
-            "visually inspect the live UI and compare viable candidates rather than "
-            "relying on raw coordinate math alone."
-        ) in kickoff
-        assert "Update existing target files in place unless a new name is requested" in kickoff
-        assert (
-            "verify final deliverables against raw primary sources and rendered visuals" in kickoff
+        assert "compact labeled grids first, full-res zoom only for dense text/numbers/defects" in (
+            kickoff
         )
+        assert "Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
+        assert "exact source precision" in kickoff
+        assert "complete checkout even if a site marks a selected preference as best-effort" in (
+            kickoff
+        )
+        assert (
+            "send routine chat/email replies directly after programmatic verification "
+            "without per-message draft screenshots"
+        ) in kickoff
+        assert "todo" not in kickoff.lower()
+        assert "Before irreversible commits" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
         guidance_line = next(
-            line
-            for line in kickoff.splitlines()
-            if line.startswith("Prefer direct native file/shell/Python tools (")
+            line for line in kickoff.splitlines() if line.startswith("Use native tools (")
         )
-        assert 105 <= len(guidance_line.split()) <= 155
+        assert 125 <= len(guidance_line.split()) <= 175
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -5486,7 +5484,11 @@ class TestMatchedEvaluationHooks:
         assert "clarify instead of guessing" in with_ask
         assert "active user-clarification channel" in with_ask
         assert "abandoning the task incomplete" in with_ask
-        assert "full-resolution pages/slides" in without_ask
+        assert "complete checkout even if a site marks a selected preference as best-effort" in (
+            without_ask
+        )
+        assert "clarify via `mcp__desktop_ask_user` when needed or complete checkout" in with_ask
+        assert "full-res zoom" in without_ask
         assert "`visual=true`" in without_ask
         assert "in place" in without_ask
 
@@ -6649,7 +6651,7 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg_default.completion_verification == "auto"
-        assert cfg_default.completion_verification_strategy == "deterministic"
+        assert cfg_default.completion_verification_strategy == "verified"
         assert cfg_default.finisher_max_requests == 12
         assert cfg_default.finisher_wall_s == 180.0
 
@@ -6672,6 +6674,16 @@ class TestMatchedEvaluationHooks:
         assert bare.completion_verification_strategy is None
         assert bare.finisher_max_requests is None
         assert bare.finisher_wall_s is None
+
+        parsed_verified = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "verified",
+            ]
+        )
+        assert parsed_verified.completion_verification_strategy == "verified"
 
         parsed_det = parser.parse_args(
             [
@@ -6810,6 +6822,12 @@ class TestMatchedEvaluationHooks:
             "visual_gate_triggered_count": 1,
             "visual_gate_paths": ["chart.png"],
             "visual_gate_requests": 1,
+            "warm_verify_triggered": True,
+            "warm_verify_requests": 3,
+            "warm_verify_tool_calls": 2,
+            "warm_verify_nudge_sent": True,
+            "structural_diff_defects": 1,
+            "git_secret_leak_defects": 2,
         }
 
         @asynccontextmanager
@@ -6851,6 +6869,12 @@ class TestMatchedEvaluationHooks:
             assert target["visual_gate_triggered_count"] == 1
             assert target["visual_gate_paths"] == ["chart.png"]
             assert target["visual_gate_requests"] == 1
+            assert target["warm_verify_triggered"] is True
+            assert target["warm_verify_requests"] == 3
+            assert target["warm_verify_tool_calls"] == 2
+            assert target["warm_verify_nudge_sent"] is True
+            assert target["structural_diff_defects"] == 1
+            assert target["git_secret_leak_defects"] == 2
             assert "fin-job-1" in target["verifier_transcripts"]
             assert (
                 tmp_path / "out_g13_def" / target["verifier_transcripts"]["fin-job-1"]

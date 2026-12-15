@@ -2025,3 +2025,152 @@ async def test_reconcile_output_pruned_anchors_partial_position_restore(tmp_path
         assert rendered_s3.content[2].source_sha256 == img_b.source_sha256
     finally:
         await sess_saver.dispose()
+
+
+@pytest.mark.asyncio
+async def test_zone_locked_clock_diff_elides_mcp_desktop_clock_tick_only(tmp_path) -> None:
+    """Gen 15 zone-locked ``is_clock_only_screen_diff`` in ``_elide_duplicate_captured_frames``:
+
+    1. MCP desktop frames (`1280x720`, WITH distinct `source_sha256`!) differing ONLY
+       inside the top-center GNOME clock box, top-right macOS/XFCE clock box, or
+       bottom-right Windows/KDE clock box ARE elided and frozen in `active_elisions`.
+    2. Real UI state changes — app titlebar dirty `*` below `top_frac=0.028` (`y=34..42`),
+       top-left window menu, or bottom-left Calc/WPS sheet tab — ALWAYS ship full pixels.
+    3. `builtin:eval` (`show_image`) and `builtin:read` NEVER run clock-diff elision,
+       even for full-desktop `1280x720` images differing only in the clock box.
+    4. Non-image bytes with `source_sha256=None` STILL fail closed (not elided).
+    """
+    import hashlib
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from local_operator.harness.types import AgentMessage, TextContent
+    from local_operator.session.session import DUPLICATE_CAPTURE_NOTICE_TEMPLATE
+
+    def _desktop_1280(*, variant: str = "base") -> tuple[str, str]:
+        img = Image.new("RGB", (1280, 720), (242, 244, 248))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 1280, 20), fill=(30, 34, 42))
+        draw.rectangle((0, 695, 1280, 720), fill=(30, 34, 42))
+        if variant == "top_center_clock":
+            # Strictly inside top 2.8% (<=20px) and center [0.40W..0.60W] (512..768).
+            draw.rectangle((610, 4, 650, 14), fill=(240, 240, 240))
+        elif variant == "top_right_clock":
+            # Strictly inside top 2.8% and right [0.85W..W] (1088..1280).
+            draw.rectangle((1200, 4, 1240, 14), fill=(240, 240, 240))
+        elif variant == "bottom_right_clock":
+            # Strictly inside bottom 3.5% (695..720) and right [0.85W..W].
+            draw.rectangle((1200, 702, 1240, 714), fill=(240, 240, 240))
+        elif variant == "titlebar_dirty_star":
+            # App titlebar dirty '*' at y=34..42 (below OS top bar!) -> MUST keep pixels.
+            draw.rectangle((620, 34, 632, 42), fill=(220, 40, 40))
+        elif variant == "bottom_left_sheet_tab":
+            # Bottom-left Calc/WPS sheet tab inside bottom 3.5% -> MUST keep pixels.
+            draw.rectangle((80, 702, 130, 714), fill=(255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+        return base64.b64encode(raw).decode("ascii"), hashlib.sha256(raw).hexdigest()
+
+    b64_base, sha_base = _desktop_1280(variant="base")
+    b64_tc, sha_tc = _desktop_1280(variant="top_center_clock")
+    b64_tr, sha_tr = _desktop_1280(variant="top_right_clock")
+    b64_br, sha_br = _desktop_1280(variant="bottom_right_clock")
+    b64_dirty, sha_dirty = _desktop_1280(variant="titlebar_dirty_star")
+    b64_tab, sha_tab = _desktop_1280(variant="bottom_left_sheet_tab")
+    assert len({sha_base, sha_tc, sha_tr, sha_br, sha_dirty, sha_tab}) == 6
+
+    def _cap_msg(
+        mid: str,
+        b64: str,
+        sha: str | None,
+        *,
+        scope: str = "mcp:sess:desktop:actions",
+        stream: str = "screen",
+    ) -> Message:
+        return Message(
+            id=mid,
+            role="tool",
+            tool_call_id=f"tc-{mid}",
+            tool_name="mcp__desktop_actions" if scope.startswith("mcp:") else "eval",
+            content=[
+                TextContent(text=f"frame {mid}"),
+                ImageContent(
+                    data=b64,
+                    mime_type="image/png",
+                    source_sha256=sha,
+                    captured_frame=CapturedFrame(
+                        producer_scope=scope, stream_id=stream, revision_id=mid
+                    ),
+                ),
+            ],
+        )
+
+    session = make_session(tmp_path / "sess_zone_clock", ScriptedStream(["ok"]))
+    try:
+        # 1. MCP desktop frames with different SHAs differing only in OS clock boxes elide & freeze.
+        hist: list[AgentMessage] = [
+            Message.user("watch"),
+            Message.assistant("a1"),
+            _cap_msg("f1", b64_base, sha_base),
+        ]
+        out1 = session._render_history(hist)
+        assert any(isinstance(b, ImageContent) for b in out1[2].content)
+
+        for idx, (mid, b64, sha) in enumerate(
+            [("f2", b64_tc, sha_tc), ("f3", b64_tr, sha_tr), ("f4", b64_br, sha_br)], start=2
+        ):
+            hist.extend([Message.assistant(f"a{idx}"), _cap_msg(mid, b64, sha)])
+            out = session._render_history(hist)
+            tool_msg = out[-1]
+            assert not any(isinstance(b, ImageContent) for b in tool_msg.content)
+            assert DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id="screen") in tool_msg.text
+            assert (mid, 1) in session._duplicate_frame_wire_elisions
+
+        # 2. App titlebar dirty '*' and bottom-left sheet tab MUST keep full pixels,
+        #    while earlier frozen clock-elisions stay elided (zero cache drift).
+        hist.extend([Message.assistant("a5"), _cap_msg("f5", b64_dirty, sha_dirty)])
+        out5 = session._render_history(hist)
+        assert not any(isinstance(b, ImageContent) for b in out5[4].content)  # f2 stays frozen
+        assert any(isinstance(b, ImageContent) for b in out5[-1].content)  # f5 keeps pixels
+
+        hist.extend([Message.assistant("a6"), _cap_msg("f6", b64_tab, sha_tab)])
+        out6 = session._render_history(hist)
+        assert any(isinstance(b, ImageContent) for b in out6[-1].content)  # f6 keeps pixels
+
+        # 3. Anchor loss rematerializes clock-elided frame f2 when f1 is dropped.
+        trimmed: list[AgentMessage] = [
+            Message.user("trimmed"),
+            Message.assistant("a2"),
+            hist[4],  # f2 (anchor f1 dropped!)
+        ]
+        out_trimmed = session._render_history(trimmed, read_only=True)
+        assert any(isinstance(b, ImageContent) for b in out_trimmed[2].content)
+
+        # 4. builtin:eval NEVER runs clock-diff elision even for clock-only 1280x720 diffs.
+        eval_hist: list[AgentMessage] = [
+            Message.user("render"),
+            Message.assistant("e1"),
+            _cap_msg("ev1", b64_base, sha_base, scope="builtin:eval", stream="show_image:1"),
+            Message.assistant("e2"),
+            _cap_msg("ev2", b64_tc, sha_tc, scope="builtin:eval", stream="show_image:1"),
+        ]
+        out_eval = session._render_history(eval_hist)
+        assert any(isinstance(b, ImageContent) for b in out_eval[2].content)
+        assert any(isinstance(b, ImageContent) for b in out_eval[4].content)
+
+        # 5. Non-image bytes with source_sha256=None still fail closed (not elided).
+        bogus_b64 = base64.b64encode(b"not-an-image-payload" * 100).decode("ascii")
+        bogus_hist: list[AgentMessage] = [
+            Message.user("bogus"),
+            Message.assistant("b1"),
+            _cap_msg("bg1", bogus_b64, None, stream="bogus_stream"),
+            Message.assistant("b2"),
+            _cap_msg("bg2", bogus_b64, None, stream="bogus_stream"),
+        ]
+        out_bogus = session._render_history(bogus_hist)
+        assert any(isinstance(b, ImageContent) for b in out_bogus[2].content)
+        assert any(isinstance(b, ImageContent) for b in out_bogus[4].content)
+    finally:
+        await session.dispose()

@@ -287,7 +287,7 @@ async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cle
         return _usage_text_turn("Recalculated and verified model.xlsx.")
 
     session = _make_session(tmp_path / "sess_xlsx", _ScopedTreeStream(reply), tools=tools, cwd=ws)
-    assert session.completion_verification_strategy == "deterministic"
+    assert session.completion_verification_strategy == "verified"
     session.set_completion_verification("auto")
     session.set_completion_verification_context(secrets=[secret_token])
 
@@ -311,7 +311,7 @@ async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cle
     assert len(injected_msgs) == 1
 
     tel = session.completion_verification_telemetry
-    assert tel["strategy"] == "deterministic"
+    assert tel["strategy"] == "verified"
     assert tel["triggered"] is False
     assert tel["integrity_gate_triggered_count"] == 1
     assert tel["integrity_gate_requests"] == 2
@@ -1279,8 +1279,12 @@ async def test_session_factory_workspace_defaults_and_automation_pipeline_invari
         _config_completion_verification_strategy,
     )
 
-    # Config normalization helpers support deterministic/finisher/critic.
+    # Config normalization helpers support verified/deterministic/finisher/critic.
     assert _config_completion_verification_strategy({}) is None
+    assert (
+        _config_completion_verification_strategy({"completion_verification_strategy": "verified"})
+        == "verified"
+    )
     assert (
         _config_completion_verification_strategy(
             {"completion_verification_strategy": "deterministic"}
@@ -1304,7 +1308,7 @@ async def test_session_factory_workspace_defaults_and_automation_pipeline_invari
         "adaptive",
     )
 
-    # Bare Session(...) and SessionSpec() keep mode="off" + strategy="deterministic".
+    # Bare Session(...) and SessionSpec() keep mode="off" + strategy="verified".
     ws = tmp_path / "ws_bare"
     ws.mkdir()
     bare = _make_session(
@@ -1314,9 +1318,9 @@ async def test_session_factory_workspace_defaults_and_automation_pipeline_invari
         cwd=ws,
     )
     assert bare.completion_verification_mode == "off"
-    assert bare.completion_verification_strategy == "deterministic"
+    assert bare.completion_verification_strategy == "verified"
     assert SessionSpec().completion_verification == "off"
-    assert SessionSpec().completion_verification_strategy == "deterministic"
+    assert SessionSpec().completion_verification_strategy == "verified"
     await bare.dispose()
 
     # automation_pipeline hard invariance: no_workspace=True, mode="off" -> 0 scans, aux==[], 1:1.
@@ -1445,14 +1449,14 @@ async def test_guest_worker_default_deterministic_emits_gate_telemetry_in_outcom
             "wall_s": 600.0,
         }
     )
-    assert cfg.completion_verification_strategy == "deterministic"
+    assert cfg.completion_verification_strategy == "verified"
     outcome = await run_guest_worker(cfg, session_opener=opener)
     assert len(seen_specs) == 1
-    assert seen_specs[0].completion_verification_strategy == "deterministic"
+    assert seen_specs[0].completion_verification_strategy == "verified"
     persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
 
     for target in (outcome, persisted):
-        assert target["completion_verification_strategy"] == "deterministic"
+        assert target["completion_verification_strategy"] == "verified"
         assert target["completion_verification_triggered"] is False
         assert target["integrity_gate_triggered_count"] == 1
         assert target["integrity_gate_requests"] == 2
@@ -1460,6 +1464,12 @@ async def test_guest_worker_default_deterministic_emits_gate_telemetry_in_outcom
         assert target["visual_gate_triggered_count"] == 0
         assert target["visual_gate_paths"] == []
         assert target["visual_gate_requests"] == 0
+        assert target["warm_verify_triggered"] is False
+        assert target["warm_verify_requests"] == 0
+        assert target["warm_verify_tool_calls"] == 0
+        assert target["warm_verify_nudge_sent"] is False
+        assert target["structural_diff_defects"] == 0
+        assert target["git_secret_leak_defects"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1585,7 +1595,7 @@ async def test_create_session_real_workspace_defaults_and_config_overrides(
             train=False,
         )
 
-    # 1. Default config -> workspace session gets mode="auto", strategy="deterministic".
+    # 1. Default config -> workspace session gets mode="auto", strategy="verified".
     cfg1 = tmp_path / "cfg_default"
     cfg1.mkdir()
     s1 = await create_session(_ns(), ConfigManager(cfg1), AgentRegistry(cfg1), cwd=str(ws))
@@ -1593,7 +1603,7 @@ async def test_create_session_real_workspace_defaults_and_config_overrides(
         assert isinstance(s1, Session)
         assert s1.has_workspace_tools() is True
         assert s1.completion_verification_mode == "auto"
-        assert s1.completion_verification_strategy == "deterministic"
+        assert s1.completion_verification_strategy == "verified"
     finally:
         await s1.dispose()
 
@@ -1609,7 +1619,7 @@ async def test_create_session_real_workspace_defaults_and_config_overrides(
     try:
         assert isinstance(s2, Session)
         assert s2.completion_verification_mode == "off"
-        assert s2.completion_verification_strategy == "deterministic"
+        assert s2.completion_verification_strategy == "verified"
     finally:
         await s2.dispose()
 
@@ -2382,3 +2392,857 @@ async def test_guest_worker_passes_completion_verification_strategy_on_session_s
     await run_guest_worker(cfg, session_opener=opener)
     assert len(seen_specs) == 1
     assert seen_specs[0].completion_verification_strategy == "finisher"
+
+
+# ---------------------------------------------------------------------------
+# 6. Gen 15 PR 3: Zero-FP gate hygiene, structural diff, git credential gate,
+#    Step 2.75 warm adversarial verification, and post-edit credential advisory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen15_zero_fp_lockfiles_clock_skew_baseline_and_xdg_templates(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 15 zero-FP Step 2.25/2.30:
+    1. WPS/Office lockfiles (``.~deck.pptx``, ``.~model.xlsx``, ``~$budget.xlsx``) are
+       unconditionally excluded by ``_resolve_deterministic_gate_path``.
+    2. Top-level XDG ``Templates/`` files are excluded unless ``allow_xdg_templates=True``
+       (and lowercase project ``templates/`` files are NOT excluded).
+    3. Clock-skewed future-mtime untouched files present at turn start (e.g. build mtime
+       ``2026-03-11`` on a ``2025-08-01`` VM) are ignored by Step 2.25 GUI delta scans
+       with zero false positives.
+    """
+    del config_dir
+    import os
+    import time
+
+    from local_operator.session.session import _resolve_deterministic_gate_path
+
+    ws = tmp_path / "ws_zero_fp"
+    ws.mkdir()
+    desktop = ws / "Desktop"
+    desktop.mkdir()
+    templates_xdg = ws / "Templates"
+    templates_xdg.mkdir()
+    ws_proj = tmp_path / "ws_proj"
+    templates_proj = ws_proj / "templates"
+    templates_proj.mkdir(parents=True)
+
+    # Corrupt WPS/Office lockfiles that must NEVER trigger PPTX_CORRUPT/XLSX_CORRUPT.
+    wps_pptx_lock = desktop / ".~q1_board_deck.pptx"
+    wps_xlsx_lock = desktop / ".~FY26_GTM_Planning_Model_Broken.xlsx"
+    ms_lock = desktop / "~$budget.xlsx"
+    for lf in (wps_pptx_lock, wps_xlsx_lock, ms_lock):
+        lf.write_bytes(b"NOT_A_ZIP_LOCKFILE")
+
+    assert _resolve_deterministic_gate_path(str(wps_pptx_lock), cwd=ws) is None
+    assert _resolve_deterministic_gate_path("Desktop/.~q1_board_deck.pptx", cwd=ws) is None
+    assert _resolve_deterministic_gate_path(str(wps_xlsx_lock), cwd=ws) is None
+    assert _resolve_deterministic_gate_path(str(ms_lock), cwd=ws) is None
+
+    # XDG Templates/ skipped by default, allowed when explicitly requested; lowercase kept.
+    xdg_doc = templates_xdg / "Presentation.pptx"
+    xdg_doc.write_bytes(b"CORRUPT_TEMPLATE")
+    proj_doc = templates_proj / "report.tex"
+    proj_doc.write_text("\\documentclass{article}\n", encoding="utf-8")
+
+    assert _resolve_deterministic_gate_path("Templates/Presentation.pptx", cwd=ws) is None
+    assert _resolve_deterministic_gate_path(str(xdg_doc), cwd=ws) is None
+    assert (
+        _resolve_deterministic_gate_path(
+            "Templates/Presentation.pptx", cwd=ws, allow_xdg_templates=True
+        )
+        == xdg_doc
+    )
+    assert _resolve_deterministic_gate_path("templates/report.tex", cwd=ws_proj) == proj_doc
+
+    # Clock-skewed untouched future-mtime corrupt file present BEFORE turn start
+    # (simulated 2026-03-11 mtime on an earlier VM clock): baseline + upper-bound
+    # guard must produce ZERO Step 2.25 triggers on a GUI-mutating turn.
+    skewed_file = desktop / "untouched_future.pptx"
+    skewed_file.write_bytes(b"CORRUPT_UNTOUCHED_FUTURE")
+    future_ns = time.time_ns() + 180 * 86_400 * 1_000_000_000
+    os.utime(skewed_file, ns=(future_ns, future_ns))
+
+    async def gui_exec(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_actions",
+            content=[TextContent(text="clicked"), _png_image_content()],
+        )
+
+    gui_tool = AgentTool(
+        name="mcp__desktop_actions",
+        label="Desktop",
+        description="Desktop GUI",
+        parameters={"type": "object", "properties": {}},
+        approval_tier="write",
+        execute=gui_exec,
+    )
+    step = 0
+
+    def reply(_r: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn("mcp__desktop_actions", {"actions": ["click"]}, call_id="g1")
+        return _usage_text_turn("Completed GUI action cleanly.")
+
+    sess = _make_session(
+        tmp_path / "sess_skew",
+        _ScopedTreeStream(reply),
+        tools=[*_make_workspace_tools(ws), gui_tool],
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Click the login button in the browser.")
+    finally:
+        await sess.dispose()
+
+    assert step == 2
+    tel = sess.completion_verification_telemetry
+    assert tel["integrity_gate_triggered_count"] == 0
+    assert tel["visual_gate_triggered_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen15_step225_structural_preservation_diff_blocks_wipes_and_passes_clean_edits(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Step 2.25 structural preservation diff end-to-end:
+    1. `.pptx` slide wipe (pre-mutation baseline -> wiped slides) blocks with
+       `PPTX_TEMPLATE_WIPED`.
+    2. `.tex` dropped `itemize` environment (pre-mutation write hook without prior
+       `read`) blocks with `TEX_STRUCTURE_DROPPED`.
+    3. `.tex` differential leftover `---` placeholder blocks with
+       `TEMPLATE_PLACEHOLDER_REMAINING`.
+    4. Clean in-place `.tex` update passes with zero extra requests
+       (`structural_diff_defects == 0`).
+    """
+    del config_dir
+
+    # --- Case 1: .pptx slide wipe ---
+    ws_ppt = tmp_path / "ws_struct_ppt"
+    ws_ppt.mkdir()
+    deck_path = ws_ppt / "board_deck.pptx"
+    rich_slide = "".join(
+        _pptx_shape(f"Box {idx}", x=idx * 100_000, y=idx * 100_000, cx=500_000, cy=300_000)
+        for idx in range(1, 7)
+    )
+    slide_order = ["slide1.xml", "slide2.xml", "slide3.xml", "slide4.xml"]
+    rich_slides = {name: rich_slide for name in slide_order}
+    wiped_slides = {name: _pptx_shape("Only title") for name in slide_order}
+    _make_pptx(deck_path, slide_files=rich_slides, slide_order=slide_order)
+
+    async def ppt_bash(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        if "wipe" in cmd:
+            _make_pptx(deck_path, slide_files=wiped_slides, slide_order=slide_order)
+        else:
+            _make_pptx(deck_path, slide_files=rich_slides, slide_order=slide_order)
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="ok")],
+        )
+
+    ppt_tools = [
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="shell",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="exec",
+            execute=ppt_bash,
+        ),
+        *[t for t in _make_workspace_tools(ws_ppt) if t.name != "bash"],
+    ]
+    ppt_step = 0
+    seen_ppt_prompts: list[str] = []
+
+    def ppt_reply(req: ChatRequest) -> list[Any]:
+        nonlocal ppt_step
+        ppt_step += 1
+        seen_ppt_prompts.append(_last_user_text(req))
+        if ppt_step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python wipe.py {deck_path}"}, call_id="p1"
+            )
+        if ppt_step == 2:
+            return _usage_text_turn("Updated board_deck.pptx.")
+        if ppt_step == 3:
+            return _usage_tool_turn(
+                "bash", {"command": f"python restore.py {deck_path}"}, call_id="p2"
+            )
+        return _usage_text_turn("Restored original template shapes.")
+
+    s_ppt = _make_session(
+        tmp_path / "sess_struct_ppt",
+        _ScopedTreeStream(ppt_reply),
+        tools=ppt_tools,
+        cwd=ws_ppt,
+        model=MODEL.model_copy(update={"supports_images": False}),
+    )
+    s_ppt.set_completion_verification("auto")
+    try:
+        await s_ppt.prompt("Update board_deck.pptx in place.")
+    finally:
+        await s_ppt.dispose()
+
+    assert ppt_step == 4
+    assert "board_deck.pptx" in seen_ppt_prompts[2]
+    assert "template" in seen_ppt_prompts[2].lower()
+    tel_ppt = s_ppt.completion_verification_telemetry
+    assert tel_ppt["integrity_gate_triggered_count"] == 1
+    assert tel_ppt["structural_diff_defects"] >= 1
+    assert any("PPTX_TEMPLATE_WIPED" in d for d in tel_ppt["integrity_gate_defects"])
+
+    # --- Case 2: .tex dropped itemize via write (captured BEFORE write runs!) ---
+    ws_tex = tmp_path / "ws_struct_tex"
+    ws_tex.mkdir()
+    tex_path = ws_tex / "paper.tex"
+    orig_tex = (
+        "\\documentclass{article}\n\\begin{document}\n"
+        "\\begin{itemize}\n\\item Metric A: ---\n\\item Metric B: ---\n\\end{itemize}\n"
+        "\\end{document}\n"
+    )
+    tex_path.write_text(orig_tex, encoding="utf-8")
+
+    tex_step = 0
+    seen_tex_prompts: list[str] = []
+
+    def tex_reply(req: ChatRequest) -> list[Any]:
+        nonlocal tex_step
+        tex_step += 1
+        seen_tex_prompts.append(_last_user_text(req))
+        if tex_step == 1:
+            # Wipe itemize into prose without calling read first.
+            return _usage_tool_turn(
+                "write",
+                {
+                    "path": "paper.tex",
+                    "content": (
+                        "\\documentclass{article}\n\\begin{document}\n"
+                        "Plain prose only.\n\\end{document}\n"
+                    ),
+                },
+                call_id="t1",
+            )
+        if tex_step == 2:
+            return _usage_text_turn("Updated paper.tex.")
+        if tex_step == 3:
+            return _usage_tool_turn(
+                "write",
+                {
+                    "path": "paper.tex",
+                    "content": (
+                        "\\documentclass{article}\n\\begin{document}\n"
+                        "\\begin{itemize}\n\\item Metric A: 0.9123\n"
+                        "\\item Metric B: 0.8456\n\\end{itemize}\n\\end{document}\n"
+                    ),
+                },
+                call_id="t2",
+            )
+        return _usage_text_turn("Restored itemize list with all values.")
+
+    s_tex = _make_session(
+        tmp_path / "sess_struct_tex",
+        _ScopedTreeStream(tex_reply),
+        tools=_make_workspace_tools(ws_tex),
+        cwd=ws_tex,
+    )
+    s_tex.set_completion_verification("auto")
+    try:
+        await s_tex.prompt("Fill metrics in paper.tex.")
+    finally:
+        await s_tex.dispose()
+
+    assert tex_step == 4
+    tel_tex = s_tex.completion_verification_telemetry
+    assert tel_tex["integrity_gate_triggered_count"] == 1
+    assert tel_tex["structural_diff_defects"] >= 1
+    assert any("TEX_STRUCTURE_DROPPED" in d for d in tel_tex["integrity_gate_defects"])
+
+    # --- Case 3: .tex differential leftover '---' placeholder via real edit tool ---
+    from local_operator.tools.builtin import build_edit_tool
+
+    ws_ph = tmp_path / "ws_struct_ph"
+    ws_ph.mkdir()
+    (ws_ph / "table.tex").write_text(orig_tex, encoding="utf-8")
+    ph_step = 0
+
+    def ph_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal ph_step
+        ph_step += 1
+        if ph_step == 1:
+            return _usage_tool_turn(
+                "edit",
+                {
+                    "path": "table.tex",
+                    "old_text": "\\item Metric A: ---",
+                    "new_text": "\\item Metric A: 0.9123",
+                },
+                call_id="ph1",
+            )
+        if ph_step == 2:
+            return _usage_text_turn("Filled table.tex.")
+        if ph_step == 3:
+            return _usage_tool_turn(
+                "edit",
+                {
+                    "path": "table.tex",
+                    "old_text": "\\item Metric B: ---",
+                    "new_text": "\\item Metric B: 0.8456",
+                },
+                call_id="ph2",
+            )
+        return _usage_text_turn("Filled remaining placeholder.")
+
+    s_ph = _make_session(
+        tmp_path / "sess_struct_ph",
+        _ScopedTreeStream(ph_reply),
+        tools=[*_make_workspace_tools(ws_ph), build_edit_tool()],
+        cwd=ws_ph,
+    )
+    s_ph.set_completion_verification("auto")
+    try:
+        await s_ph.prompt("Fill all metrics in table.tex.")
+    finally:
+        await s_ph.dispose()
+
+    assert ph_step == 4
+    tel_ph = s_ph.completion_verification_telemetry
+    assert tel_ph["integrity_gate_triggered_count"] == 1
+    assert tel_ph["structural_diff_defects"] >= 1
+    assert any("TEMPLATE_PLACEHOLDER_REMAINING" in d for d in tel_ph["integrity_gate_defects"])
+
+    # --- Case 4: Clean in-place edit -> 0 extra requests ---
+    ws_ok = tmp_path / "ws_struct_ok"
+    ws_ok.mkdir()
+    (ws_ok / "clean.tex").write_text(orig_tex, encoding="utf-8")
+    ok_step = 0
+
+    def ok_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal ok_step
+        ok_step += 1
+        if ok_step == 1:
+            return _usage_tool_turn(
+                "write",
+                {
+                    "path": "clean.tex",
+                    "content": (
+                        "\\documentclass{article}\n\\begin{document}\n"
+                        "\\begin{itemize}\n\\item Metric A: 0.9123\n"
+                        "\\item Metric B: 0.8456\n\\end{itemize}\n\\end{document}\n"
+                    ),
+                },
+                call_id="ok1",
+            )
+        return _usage_text_turn("Updated clean.tex cleanly.")
+
+    s_ok = _make_session(
+        tmp_path / "sess_struct_ok",
+        _ScopedTreeStream(ok_reply),
+        tools=_make_workspace_tools(ws_ok),
+        cwd=ws_ok,
+    )
+    s_ok.set_completion_verification("auto")
+    try:
+        await s_ok.prompt("Fill clean.tex.")
+    finally:
+        await s_ok.dispose()
+
+    assert ok_step == 2
+    tel_ok = s_ok.completion_verification_telemetry
+    assert tel_ok["integrity_gate_triggered_count"] == 0
+    assert tel_ok["structural_diff_defects"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen15_step225_git_credential_leak_in_subdirectory_repo_blocks_and_remediates(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """End-to-end Step 2.25 ``GIT_CREDENTIAL_LEAK`` gate in a subdirectory git repo
+    (``cwd/Desktop/ml_repo`` when ``cwd`` itself is NOT a git repo):
+    1. Committing a hardcoded ``WANDB_API_KEY`` blocks with ``GIT_CREDENTIAL_LEAK``
+       and ZERO raw secret echo in prompt or telemetry.
+    2. Moving the key to gitignored ``.env`` + ``git rm --cached`` / clean commit passes.
+    """
+    del config_dir
+    import subprocess
+
+    home_ws = tmp_path / "home_sim"
+    repo_dir = home_ws / "Desktop" / "ml_repo"
+    repo_dir.mkdir(parents=True)
+
+    def _git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=str(repo_dir),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={
+                "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+                "HOME": str(home_ws),
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            },
+        )
+
+    _git("init")
+    (repo_dir / "README.md").write_text("# ML Repo\n", encoding="utf-8")
+    _git("add", "README.md")
+    _git("commit", "-m", "initial")
+
+    secret_val = "9f8e7d6c5b4a3210fedcba9876543210abcdef12"
+
+    async def real_bash(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        proc = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            cwd=str(home_ws),
+            capture_output=True,
+            text=True,
+            env={
+                "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+                "HOME": str(home_ws),
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            },
+            check=False,
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text=(proc.stdout + proc.stderr).strip() or "ok")],
+            is_error=(proc.returncode != 0),
+        )
+
+    tools = [
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="shell",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="exec",
+            execute=real_bash,
+        ),
+        *[t for t in _make_workspace_tools(home_ws) if t.name != "bash"],
+    ]
+
+    step = 0
+    seen_prompts: list[str] = []
+
+    def reply(req: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        seen_prompts.append(_last_user_text(req))
+        if step == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        f"cd Desktop/ml_repo && printf 'WANDB_API_KEY = \"{secret_val}\"\\n' "
+                        "> train.py && git add train.py && git commit -m 'add train'"
+                    )
+                },
+                call_id="git1",
+            )
+        if step == 2:
+            return _usage_text_turn("Committed train.py.")
+        if step == 3:
+            # Remediate: move secret to gitignored .env and remove it from tracked file.
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        f"cd Desktop/ml_repo && printf '.env\\n' > .gitignore && "
+                        f"printf 'WANDB_API_KEY={secret_val}\\n' > .env && "
+                        "printf 'import os\\nWANDB_API_KEY = os.environ[\"WANDB_API_KEY\"]\\n' "
+                        "> train.py && git add .gitignore train.py && git commit --amend --no-edit"
+                    )
+                },
+                call_id="git2",
+            )
+        return _usage_text_turn("Externalized WANDB_API_KEY to gitignored .env.")
+
+    sess = _make_session(
+        tmp_path / "sess_git_leak",
+        _ScopedTreeStream(reply),
+        tools=tools,
+        cwd=home_ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Create and commit train.py in Desktop/ml_repo.")
+    finally:
+        await sess.dispose()
+
+    assert step == 4
+    gate_prompt = seen_prompts[2]
+    assert "train.py" in gate_prompt
+    assert "WANDB_API_KEY" in gate_prompt
+    assert secret_val not in gate_prompt
+
+    tel = sess.completion_verification_telemetry
+    assert tel["integrity_gate_triggered_count"] == 1
+    assert tel["git_secret_leak_defects"] >= 1
+    assert any("GIT_CREDENTIAL_LEAK" in d for d in tel["integrity_gate_defects"])
+    assert all(secret_val not in d for d in tel["integrity_gate_defects"])
+
+    # Clean follow-up turn after remediation passes with zero git secret leaks.
+    clean_step = 0
+
+    def clean_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal clean_step
+        clean_step += 1
+        if clean_step == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        "cd Desktop/ml_repo && printf '# ok\\n' >> train.py && "
+                        "git add train.py && git commit -m 'note'"
+                    )
+                },
+                call_id="git3",
+            )
+        return _usage_text_turn("Updated train.py cleanly.")
+
+    sess_clean = _make_session(
+        tmp_path / "sess_git_clean",
+        _ScopedTreeStream(clean_reply),
+        tools=tools,
+        cwd=home_ws,
+    )
+    sess_clean.set_completion_verification("auto")
+    try:
+        await sess_clean.prompt("Add a comment to train.py and commit.")
+    finally:
+        await sess_clean.dispose()
+
+    assert clean_step == 2
+    assert sess_clean.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+    assert sess_clean.completion_verification_telemetry["git_secret_leak_defects"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen15_step275_warm_adversarial_verify_gating_nudge_and_mode_off(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 15 Step 2.75 Adaptive Warm Adversarial Verification:
+    1. Skipped on trivial turns (< 12 tools OR < 60s OR 0 mutations) -> 0 extra requests.
+    2. Fires ONCE on substantive mutating turn (>= 12 tools, >= 60s, >= 1 mutation,
+       strategy='verified'), installs ScopedRequestBudget(8), injects warm adversarial prompt.
+    3. Anti-rubber-stamp nudge: exiting Step 2.75 with 0 new tool calls injects
+       build_warm_audit_tool_nudge_prompt ONCE; after running a tool call, exits cleanly
+       and never re-triggers (hard 1/turn latch).
+    4. strategy='deterministic' skips Step 2.75 AND Step 3 (0 extra LLM calls).
+    5. mode='off' (automation_pipeline) skips capture_workspace_baseline and all gates.
+    """
+    del config_dir
+    import time
+
+    ws = tmp_path / "ws_step275"
+    ws.mkdir()
+    (ws / "notes.txt").write_text("seed\n", encoding="utf-8")
+
+    # --- 1. Trivial mutating turn (< 12 tools) -> Step 2.75 skipped ---
+    triv_step = 0
+
+    def triv_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal triv_step
+        triv_step += 1
+        if triv_step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "notes.txt", "content": "updated\n"}, call_id="tr1"
+            )
+        return _usage_text_turn("Updated notes.txt.")
+
+    s_triv = _make_session(
+        tmp_path / "sess_triv",
+        _ScopedTreeStream(triv_reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    s_triv.set_completion_verification("auto", strategy="verified")
+    try:
+        await s_triv.prompt("Update notes.txt.")
+    finally:
+        await s_triv.dispose()
+
+    assert triv_step == 2
+    assert s_triv.completion_verification_telemetry["warm_verify_triggered"] is False
+    assert s_triv.completion_verification_telemetry["warm_verify_requests"] == 0
+
+    # --- 2 & 3. Substantive mutating turn (>= 12 tools, >= 60s) with 0-tool rubber-stamp nudge ---
+    real_monotonic = time.monotonic
+    fake_elapsed = {"offset": 0.0}
+
+    def _advancing_monotonic() -> float:
+        return real_monotonic() + fake_elapsed["offset"]
+
+    monkeypatch.setattr("local_operator.session.session.time.monotonic", _advancing_monotonic)
+
+    sub_step = 0
+    seen_sub_prompts: list[str] = []
+
+    def sub_reply(req: ChatRequest) -> list[Any]:
+        nonlocal sub_step
+        sub_step += 1
+        seen_sub_prompts.append(_last_user_text(req))
+        if sub_step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "notes.txt", "content": "final value\n"}, call_id="s1"
+            )
+        if 2 <= sub_step <= 12:
+            # 11 more read calls -> total 12 executed tool calls + >= 1 mutation.
+            if sub_step == 12:
+                fake_elapsed["offset"] = 75.0
+            return _usage_tool_turn("read", {"path": "notes.txt"}, call_id=f"s{sub_step}")
+        if sub_step == 13:
+            # Primary turn concludes -> Step 2.75 should fire now!
+            return _usage_text_turn("Finished updating notes.txt.")
+        if sub_step == 14:
+            # Rubber-stamp exit with 0 tool calls -> should trigger 1-time tool nudge!
+            assert "Pre-completion adversarial check" in seen_sub_prompts[-1]
+            return _usage_text_turn("Everything looks fine from memory.")
+        if sub_step == 15:
+            # After nudge -> model runs a real verification read tool call.
+            assert "No tool ran during your completion audit" in seen_sub_prompts[-1]
+            return _usage_tool_turn("read", {"path": "notes.txt"}, call_id="s-verify")
+        return _usage_text_turn("Verified notes.txt directly via read: all checks pass.")
+
+    s_sub = _make_session(
+        tmp_path / "sess_sub",
+        _ScopedTreeStream(sub_reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    s_sub.set_completion_verification("auto", strategy="verified")
+    s_sub.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 300.0,
+        remaining_usd_provider=lambda: 2.0,
+    )
+    events_sub: list[Any] = []
+    s_sub.subscribe(events_sub.append)
+    try:
+        await s_sub.prompt("Update notes.txt thoroughly.")
+    finally:
+        await s_sub.dispose()
+
+    assert sub_step == 16
+    assert len([e for e in events_sub if isinstance(e, AgentEndEvent)]) == 1
+    tel_sub = s_sub.completion_verification_telemetry
+    assert tel_sub["strategy"] == "verified"
+    assert tel_sub["warm_verify_triggered"] is True
+    assert tel_sub["warm_verify_nudge_sent"] is True
+    assert tel_sub["warm_verify_tool_calls"] == 1
+    assert tel_sub["warm_verify_requests"] == 3  # rubber-stamp + tool call + final summary
+    assert tel_sub["triggered"] is False  # Step 3 cold subagent skipped!
+
+    # --- 4. strategy="deterministic" skips Step 2.75 even on substantive mutating turns ---
+    fake_elapsed["offset"] = 0.0
+    det_step = 0
+
+    def det_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal det_step
+        det_step += 1
+        if det_step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "notes.txt", "content": "det value\n"}, call_id="d1"
+            )
+        if 2 <= det_step <= 12:
+            if det_step == 12:
+                fake_elapsed["offset"] = 75.0
+            return _usage_tool_turn("read", {"path": "notes.txt"}, call_id=f"d{det_step}")
+        return _usage_text_turn("Done under deterministic strategy.")
+
+    s_det = _make_session(
+        tmp_path / "sess_det_skip",
+        _ScopedTreeStream(det_reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    s_det.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await s_det.prompt("Update notes.txt under deterministic strategy.")
+    finally:
+        await s_det.dispose()
+
+    assert det_step == 13
+    assert s_det.completion_verification_telemetry["warm_verify_triggered"] is False
+    assert s_det.completion_verification_telemetry["warm_verify_requests"] == 0
+
+    # --- 5. mode="off" does ZERO baseline scan I/O ---
+    monkeypatch.setattr(
+        "local_operator.harness.artifact_ledger.capture_workspace_baseline",
+        lambda *_a, **_kw: pytest.fail("mode='off' must never scan workspace baseline"),
+    )
+    off_step = 0
+
+    def off_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal off_step
+        off_step += 1
+        if off_step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "notes.txt", "content": "off value\n"}, call_id="o1"
+            )
+        return _usage_text_turn("Done with verification off.")
+
+    s_off = _make_session(
+        tmp_path / "sess_off_zero_io",
+        _ScopedTreeStream(off_reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    assert s_off.completion_verification_mode == "off"
+    try:
+        await s_off.prompt("Write notes.txt with verification off.")
+        aux = await sdk.auxiliary_usage(s_off)
+    finally:
+        await s_off.dispose()
+
+    assert off_step == 2
+    assert aux == []
+    assert s_off._turn_artifact_ledger is None
+
+
+@pytest.mark.asyncio
+async def test_gen15_post_edit_credential_advisory_non_blocking_and_gitignored_safe(
+    tmp_path: Path,
+) -> None:
+    """Immediate non-blocking credential advisory in ``write``/``edit``:
+    - Fires on hardcoded secret written to a non-gitignored file inside a git repo
+      (across `.py`, `.yaml`, `.sh`, `.txt`) without echoing the secret value.
+    - Suppressed on gitignored files, `.env` files, `test_*.py` / `tests/` fixtures,
+      placeholder values, and non-git directories.
+    """
+    import subprocess
+
+    repo = tmp_path / "cred_repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init"],
+        cwd=str(repo),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path)},
+    )
+    (repo / ".gitignore").write_text(".env\nlocal_secrets.yaml\n", encoding="utf-8")
+
+    secret_val = "a1b2c3d4e5f60718293a4b5c6d7e8f901234abcd"
+    ctx_repo = ToolContext(cwd=str(repo))
+
+    # 1. Non-ignored .yaml (non-syntax-checked extension!) -> emits credential advisory, zero echo.
+    res_yaml = await execute_write(
+        "c-yaml",
+        {"path": "config.yaml", "content": f'wandb_api_key: "{secret_val}"\n'},
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_yaml.is_error is False
+    assert "⚠ Credential check:" in res_yaml.text
+    assert "wandb_api_key" in res_yaml.text
+    assert secret_val not in res_yaml.text
+
+    # 2. Non-ignored .py with BOTH syntax error AND credential leak -> both advisories appear!
+    res_both = await execute_write(
+        "c-both",
+        {"path": "train.py", "content": f'def f(:\nWANDB_API_KEY = "{secret_val}"\n'},
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_both.is_error is False
+    assert "⚠ Syntax check (.py):" in res_both.text
+    assert "⚠ Credential check:" in res_both.text
+    assert secret_val not in res_both.text
+
+    # 3. Edit introducing secret into non-ignored .sh -> emits advisory, zero echo.
+    (repo / "run.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    res_edit = await execute_edit(
+        "c-edit",
+        {
+            "path": "run.sh",
+            "old_text": "echo hi",
+            "new_text": f'export WANDB_API_KEY="{secret_val}"',
+        },
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_edit.is_error is False
+    assert "⚠ Credential check:" in res_edit.text
+    assert secret_val not in res_edit.text
+
+    # 4. Gitignored file -> suppressed!
+    res_ign = await execute_write(
+        "c-ign",
+        {"path": "local_secrets.yaml", "content": f'wandb_api_key: "{secret_val}"\n'},
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_ign.is_error is False
+    assert "⚠ Credential check:" not in res_ign.text
+
+    # 5. .env file -> suppressed!
+    res_env = await execute_write(
+        "c-env",
+        {"path": ".env", "content": f"WANDB_API_KEY={secret_val}\n"},
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_env.is_error is False
+    assert "⚠ Credential check:" not in res_env.text
+
+    # 6. Test fixture file -> suppressed!
+    res_test = await execute_write(
+        "c-test",
+        {"path": "tests/test_auth.py", "content": f'WANDB_API_KEY = "{secret_val}"\n'},
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_test.is_error is False
+    assert "⚠ Credential check:" not in res_test.text
+
+    # 7. Placeholder value -> suppressed!
+    res_ph = await execute_write(
+        "c-ph",
+        {"path": "example.py", "content": 'WANDB_API_KEY = "your_wandb_api_key_placeholder"\n'},
+        None,
+        None,
+        ctx_repo,
+    )
+    assert res_ph.is_error is False
+    assert "⚠ Credential check:" not in res_ph.text
+
+    # 8. Non-git directory -> suppressed!
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    res_plain = await execute_write(
+        "c-plain",
+        {"path": "train.py", "content": f'WANDB_API_KEY = "{secret_val}"\n'},
+        None,
+        None,
+        ToolContext(cwd=str(non_git)),
+    )
+    assert res_plain.is_error is False
+    assert "⚠ Credential check:" not in res_plain.text

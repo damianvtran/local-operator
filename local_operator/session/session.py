@@ -724,6 +724,14 @@ ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES = 50 * 1024 * 1024
 ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
 ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS = 100.0
 ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED = 8
+ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS = 4
+
+#: Matches ``cd <dir>`` or ``git -C <dir>`` prefixes in shell commands so Step 2.25
+#: can locate subdirectory git repositories even when ``cwd`` is a non-git parent
+#: directory (e.g. ``~`` while the git repo lives in ``~/Desktop/<repo>``).
+_GIT_COMMAND_DIR_RE = re.compile(
+    r"""(?:^|[;&|]\s*)(?:cd|git\s+-C)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'&;|]+))"""
+)
 
 #: Step 2.30 post-mutation visual inspection gate bounds & request cap.
 VISUAL_INSPECTION_GATE_MAX_REQUESTS = 6
@@ -746,21 +754,39 @@ def _has_runtime_subpath(dir_parts: tuple[str, ...]) -> bool:
     return False
 
 
+def _is_xdg_template_explicitly_requested(raw_path: str, request_text: str) -> bool:
+    """Return True only when the user request explicitly names an XDG Templates target."""
+    req_lower = (request_text or "").lower()
+    if "templates" not in req_lower:
+        return False
+    basename = Path(str(raw_path or "").replace("\\", "/")).name.lower()
+    if basename and basename in req_lower:
+        return True
+    return "templates/" in req_lower or "templates\\" in req_lower
+
+
 def _resolve_deterministic_gate_path(
     raw_path: str,
     *,
     cwd: str | Path | None = None,
     scratchpad_dir: str | Path | None = None,
+    allow_xdg_templates: bool = False,
 ) -> Path | None:
     """Resolve ``raw_path`` to an existing regular deliverable file, or ``None`` if excluded.
 
-    Excludes ``scratchpad://`` and resolved session scratchpad files, hidden
+    Excludes ``scratchpad://`` and resolved session scratchpad files, ephemeral/lock
+    filenames (``.~*``, ``~$*``, ``.#*``, ``._*``, ``.tmp``, ``.swp``, dotfiles),
+    XDG ``Templates/`` stub directories (unless ``allow_xdg_templates=True``), hidden
     dot-directories (relative to ``cwd`` so workspaces nested under hidden roots
     like ``.worktrees/...`` still validate their own deliverables), ambient
     runtime subpaths (``_SKIP_RUNTIME_SUBPATHS`` / ``~/snap``), and ``/tmp`` /
     ``tempfile.gettempdir()`` scratch outputs outside the workspace.
     """
-    from local_operator.harness.artifact_ledger import _is_skipped_runtime_dir
+    from local_operator.harness.artifact_ledger import (
+        _is_ephemeral_or_lock_filename,
+        _is_skipped_runtime_dir,
+        _is_xdg_template_path,
+    )
 
     raw_str = str(raw_path or "").strip()
     if not raw_str:
@@ -784,6 +810,8 @@ def _resolve_deterministic_gate_path(
         if expanded.is_absolute()
         else ((base_dir / expanded) if base_dir is not None else expanded)
     )
+    if _is_ephemeral_or_lock_filename(resolved.name):
+        return None
 
     if scratchpad_dir:
         try:
@@ -820,10 +848,12 @@ def _resolve_deterministic_gate_path(
 
     in_workspace = False
     dir_parts: tuple[str, ...] = path_obj.parts[:-1]
+    rel_to_cwd_posix = ""
     if resolved_base_dir is not None:
         if not expanded.is_absolute():
             in_workspace = True
             dir_parts = path_obj.parts[:-1]
+            rel_to_cwd_posix = path_obj.as_posix()
         else:
             try:
                 real_parent = Path(os.path.realpath(str(expanded.parent)))
@@ -831,9 +861,24 @@ def _resolve_deterministic_gate_path(
                 rel = real_candidate.relative_to(resolved_base_dir)
                 in_workspace = True
                 dir_parts = rel.parts[:-1]
+                rel_to_cwd_posix = rel.as_posix()
             except (OSError, ValueError):
                 in_workspace = False
                 dir_parts = expanded.parts[:-1]
+    elif not expanded.is_absolute():
+        rel_to_cwd_posix = path_obj.as_posix()
+
+    if not allow_xdg_templates:
+        if rel_to_cwd_posix and _is_xdg_template_path(rel_to_cwd_posix):
+            return None
+        try:
+            real_home = Path(os.path.realpath(str(Path.home())))
+            real_cand = Path(os.path.realpath(str(resolved)))
+            rel_home = real_cand.relative_to(real_home).as_posix()
+            if _is_xdg_template_path(rel_home):
+                return None
+        except (OSError, ValueError):
+            pass
 
     if _has_runtime_subpath(dir_parts) or _has_runtime_subpath(resolved.parts[:-1]):
         return None
@@ -858,6 +903,183 @@ def _resolve_deterministic_gate_path(
     except OSError:
         return None
     return resolved
+
+
+def _lookup_pre_mutation_fingerprint(
+    pre_fingerprints: Mapping[str, Any],
+    raw_path: str,
+    resolved: Path,
+    *,
+    cwd: Path | None = None,
+) -> Any:
+    """Resolve a stored pre-mutation ``StructuralFingerprint`` across relative/real path forms."""
+    if not pre_fingerprints:
+        return None
+    from local_operator.harness.artifact_ledger import _normalize_path_str
+
+    candidates: list[str] = [raw_path]
+    rel_display = _relative_gate_display_path(resolved, cwd=cwd)
+    if rel_display:
+        candidates.append(rel_display)
+    candidates.append(resolved.as_posix())
+    try:
+        real_str = os.path.realpath(str(resolved))
+        candidates.append(real_str)
+        norm_real = _normalize_path_str(real_str, cwd)
+        if norm_real:
+            candidates.append(norm_real)
+    except OSError:
+        pass
+    norm_res = _normalize_path_str(str(resolved), cwd)
+    if norm_res:
+        candidates.append(norm_res)
+    for key in candidates:
+        fp = pre_fingerprints.get(key)
+        if fp is not None:
+            return fp
+    return None
+
+
+def _extract_git_probe_dirs_from_commands(
+    commands: Sequence[Any],
+    *,
+    cwd: Path | None = None,
+) -> list[Path]:
+    """Extract existing directory targets from ``cd`` / ``git -C`` shell commands."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for entry in commands:
+        summary = getattr(entry, "summary", None) or str(entry or "")
+        if not summary:
+            continue
+        for match in _GIT_COMMAND_DIR_RE.finditer(summary):
+            raw_dir = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+            if not raw_dir or raw_dir in {"-", "."}:
+                continue
+            try:
+                cand = Path(raw_dir).expanduser()
+                if not cand.is_absolute():
+                    if cwd is None:
+                        continue
+                    cand = cwd / cand
+                if not cand.is_dir():
+                    continue
+                real_key = os.path.realpath(str(cand))
+            except OSError:
+                continue
+            if real_key in seen:
+                continue
+            seen.add(real_key)
+            dirs.append(Path(real_key))
+            if len(dirs) >= 8:
+                return dirs
+    return dirs
+
+
+def _run_step225_checks_sync(
+    *,
+    candidate_entries: Sequence[tuple[str, Path]],
+    cwd: Path | None,
+    pre_fingerprints: Mapping[str, Any],
+    has_git_write_activity: bool,
+    git_start_head: str | None,
+    extra_git_probe_dirs: Sequence[Path],
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
+    from local_operator.harness.artifact_integrity import (
+        _locate_git_root,
+        check_artifacts_batch,
+        check_git_tracked_credentials,
+        check_structural_preservation,
+    )
+
+    candidate_paths = [resolved for _raw, resolved in candidate_entries]
+    integrity_blocking: list[Any] = []
+    if candidate_paths:
+        batch_findings = check_artifacts_batch(
+            candidate_paths,
+            max_files=ARTIFACT_INTEGRITY_GATE_MAX_FILES,
+            max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+            max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
+        )
+        integrity_blocking = [f for f in batch_findings if getattr(f, "blocking", False)]
+
+    struct_blocking: list[Any] = []
+    if pre_fingerprints and candidate_entries:
+        for raw_path, resolved in candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]:
+            pre_fp = _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
+            if pre_fp is None:
+                continue
+            struct_findings = check_structural_preservation(
+                resolved,
+                pre_fp,
+                max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+            )
+            for finding in struct_findings:
+                if getattr(finding, "blocking", False):
+                    struct_blocking.append(finding)
+
+    git_blocking: list[Any] = []
+    cwd_git_root = _locate_git_root(cwd) if cwd is not None else None
+    repo_order: list[Path] = []
+    repo_candidates: dict[Path, list[str]] = {}
+
+    def _register_repo(probe: Path | None) -> Path | None:
+        if probe is None:
+            return None
+        root = _locate_git_root(probe)
+        if root is None:
+            return None
+        if root not in repo_candidates:
+            if len(repo_order) >= ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS:
+                return None
+            repo_order.append(root)
+            repo_candidates[root] = []
+        return root
+
+    if cwd_git_root is not None and (has_git_write_activity or git_start_head is not None):
+        _register_repo(cwd_git_root)
+
+    for resolved in candidate_paths:
+        root = _register_repo(resolved.parent)
+        if root is None:
+            continue
+        try:
+            rel_to_repo = Path(os.path.realpath(str(resolved))).relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel_to_repo and rel_to_repo not in repo_candidates[root]:
+            repo_candidates[root].append(rel_to_repo)
+
+    if has_git_write_activity:
+        for probe_dir in extra_git_probe_dirs:
+            if len(repo_order) >= ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS:
+                break
+            _register_repo(probe_dir)
+
+    for repo_root in repo_order:
+        cand_rels = repo_candidates.get(repo_root, [])
+        if not has_git_write_activity and not cand_rels:
+            continue
+        if repo_root == cwd_git_root:
+            effective_start_head = git_start_head
+        elif has_git_write_activity:
+            effective_start_head = None
+        else:
+            # No git write command recorded for this subdirectory repo: anchor diff at
+            # HEAD so only tracked files actually modified/staged this turn are scanned,
+            # never pre-existing untouched tracked files.
+            effective_start_head = "HEAD"
+        repo_findings = check_git_tracked_credentials(
+            repo_root,
+            git_start_head=effective_start_head,
+            candidate_relpaths=cand_rels,
+        )
+        for finding in repo_findings:
+            if getattr(finding, "blocking", False):
+                git_blocking.append(finding)
+
+    return integrity_blocking, struct_blocking, git_blocking
 
 
 def _relative_gate_display_path(path: str | Path, *, cwd: str | Path | None = None) -> str:
@@ -5796,14 +6018,16 @@ class Session:
         # auxiliary calls); workspace interactive sessions (via
         # ``session_factory``), ``lop exec``, and ``guest_worker`` enable
         # ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
-        # Default strategy is ``"deterministic"`` (Gen 14 zero-cost Step 2.25
-        # integrity gate + Step 2.30 visual inspection gate + Step 2.5
-        # self-confession fix, skipping Step 3 cold LLM subagent); ``"finisher"``
-        # and ``"critic"`` remain opt-in for instant rollback.
+        # Default strategy is ``"verified"`` (Gen 15 zero-FP Step 2.25
+        # integrity + structural diff + git credential gate, Step 2.30 visual
+        # inspection gate, Step 2.5 self-confession fix, and Step 2.75 adaptive
+        # warm adversarial verification on substantive mutating turns, skipping
+        # Step 3 cold LLM subagent); ``"deterministic"`` skips Step 2.75 & 3,
+        # while ``"finisher"`` and ``"critic"`` remain opt-in rollbacks.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
-        self._completion_verification_strategy: Literal["deterministic", "finisher", "critic"] = (
-            "deterministic"
-        )
+        self._completion_verification_strategy: Literal[
+            "verified", "deterministic", "finisher", "critic"
+        ] = "verified"
         self._completion_verification_effort: str | None = "adaptive"
         self._completion_finisher_max_requests: int = 12
         self._completion_finisher_wall_s: float = 180.0
@@ -5829,6 +6053,12 @@ class Session:
         self._visual_gate_triggered_count: int = 0
         self._visual_gate_paths: list[str] = []
         self._visual_gate_completed_requests: int = 0
+        self._warm_verify_triggered: bool = False
+        self._warm_verify_completed_requests: int = 0
+        self._warm_verify_completed_tool_calls: int = 0
+        self._warm_verify_nudge_sent: bool = False
+        self._structural_diff_defects: int = 0
+        self._git_secret_leak_defects: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -7342,7 +7572,10 @@ class Session:
         # Per-turn completion-verification ledger, hard 1/turn latch, and
         # bounded warm-repair state (reset in _run_turn_pipeline).
         self._turn_start_ns: int = 0
+        self._turn_start_monotonic: float = 0.0
         self._turn_git_start_head: str | None = None
+        self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
+        self._turn_initial_fingerprints: dict[str, Any] = {}
         self._turn_artifact_ledger: Any = None
         self._turn_ledger_folded: bool = False
         self._turn_executed_tool_calls: int = 0
@@ -7378,6 +7611,17 @@ class Session:
         self._turn_visual_gate_budget: Any = None
         self._turn_visual_gate_uninstall: Callable[[], None] | None = None
         self._turn_visual_gate_requests: int = 0
+        self._turn_integrity_gate_checked_watermark: tuple[int, int, bool] | None = None
+        self._turn_warm_verify_ran: bool = False
+        self._turn_in_warm_verify: bool = False
+        self._turn_warm_verify_budget: Any = None
+        self._turn_warm_verify_uninstall: Callable[[], None] | None = None
+        self._turn_warm_verify_start_step_seq: int = 0
+        self._turn_warm_verify_nudge_sent: bool = False
+        self._turn_warm_verify_requests: int = 0
+        self._turn_warm_verify_tool_calls: int = 0
+        self._turn_structural_diff_defects: int = 0
+        self._turn_git_secret_leak_defects: int = 0
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -8274,10 +8518,12 @@ class Session:
 
         1. Harness-stamped ``captured_frame`` provenance, matching the most
            recent still-present (unpruned) pixel-bearing frame on the same
-           ``(producer_scope, stream_id)`` strictly by exact pre-compression
-           ``source_sha256`` (or exact raw byte equality when ``source_sha256``
-           is absent — never heuristic top/bottom strip diffs, which can hide
-           real UI state such as dirty markers, tabs, or status indicators).
+           ``(producer_scope, stream_id)`` by exact pre-compression
+           ``source_sha256``, exact raw byte equality of a recognized image
+           when ``source_sha256`` is absent, or strictly zone-locked OS
+           clock-box diff (:func:`local_operator.imaging.is_clock_only_screen_diff`)
+           for desktop captures (never ``builtin:eval`` or ``builtin:read``,
+           and never overlapping app titlebars, dirty ``*``, or sheet tabs).
         2. Built-in ``read`` tool images carrying ``source_sha256`` and
            ``provider_payload["details"]["path"]`` (scoped by ``(path, range,
            pos)`` for multi-image or ``rich_document`` reads), matching strictly
@@ -8408,33 +8654,47 @@ class Session:
                             if is_captured_frame
                             else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                         )
-                    elif is_captured_frame and (sha is None or prior_sha is None):
-                        # Only exact byte-for-byte identity of a recognized image
-                        # payload may elide a captured frame lacking
-                        # ``source_sha256``. Strip/clock-box diff elision is
-                        # intentionally disabled so top/bottom bar state changes
-                        # (dirty ``*``, tabs, status banners) never get silently
-                        # hidden, and non-image bytes fail closed just as image
-                        # decoding previously did.
+                    elif is_captured_frame:
+                        # Fallback when exact pre-compression SHA match misses:
+                        # (1) exact byte-for-byte identity of a recognized image
+                        # payload when ``source_sha256`` is absent (non-image
+                        # bytes fail closed), or (2) strictly zone-locked OS
+                        # clock-box diff on desktop captures (never ``builtin:eval``
+                        # or ``builtin:read``).
                         from local_operator.media import sniff_image
 
-                        prior_id = id(prior_block)
-                        if prior_id not in raw_cache:
-                            raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
-                        prev_raw = raw_cache[prior_id]
-                        if prev_raw is not None:
-                            cur_id = id(block)
-                            if cur_id not in raw_cache:
-                                raw_cache[cur_id] = _captured_block_raw_bytes(block)
-                            cur_raw = raw_cache[cur_id]
-                            if (
-                                cur_raw is not None
-                                and prev_raw == cur_raw
-                                and sniff_image(cur_raw) is not None
-                            ):
-                                elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
-                                    stream_id=stream_id
-                                )
+                        need_raw_bytes = (
+                            sha is None or prior_sha is None or producer_scope != "builtin:eval"
+                        )
+                        if need_raw_bytes:
+                            prior_id = id(prior_block)
+                            if prior_id not in raw_cache:
+                                raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
+                            prev_raw = raw_cache[prior_id]
+                            if prev_raw is not None:
+                                cur_id = id(block)
+                                if cur_id not in raw_cache:
+                                    raw_cache[cur_id] = _captured_block_raw_bytes(block)
+                                cur_raw = raw_cache[cur_id]
+                                if cur_raw is not None and sniff_image(cur_raw) is not None:
+                                    if (sha is None or prior_sha is None) and prev_raw == cur_raw:
+                                        elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                            stream_id=stream_id
+                                        )
+                                    elif (
+                                        producer_scope != "builtin:eval"
+                                        and sniff_image(prev_raw) is not None
+                                    ):
+                                        from local_operator.imaging import (
+                                            is_clock_only_screen_diff,
+                                        )
+
+                                        if is_clock_only_screen_diff(prev_raw, cur_raw):
+                                            elided_notice = (
+                                                DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                                    stream_id=stream_id
+                                                )
+                                            )
                     if elided_notice is not None:
                         if new_content is None:
                             new_content = list(message.content[:pos])
@@ -21227,7 +21487,9 @@ class Session:
         *,
         effort: str | None | _UnsetType = _UNSET,
         screenshot_provider: Callable[[], Any] | None | _UnsetType = _UNSET,
-        strategy: Literal["deterministic", "finisher", "critic"] | None | _UnsetType = _UNSET,
+        strategy: (
+            Literal["verified", "deterministic", "finisher", "critic"] | None | _UnsetType
+        ) = _UNSET,
         finisher_max_requests: int | None | _UnsetType = _UNSET,
         finisher_wall_s: float | None | _UnsetType = _UNSET,
     ) -> None:
@@ -21235,15 +21497,17 @@ class Session:
 
         ``"off"`` (default on bare ``Session``) incurs zero filesystem scans and
         zero auxiliary LLM calls. ``"auto"`` activates deterministic local gates
-        (Steps 2.25/2.30/2.5) and, when ``strategy`` is ``"finisher"`` or
-        ``"critic"``, fresh-context verification on substantive workspace
-        mutations or self-reported caveats. ``"on"`` runs active gates on every
-        clean turn whose remaining budget permits.
+        (Steps 2.25/2.30/2.5), Step 2.75 adaptive warm adversarial verification
+        when ``strategy == "verified"``, and fresh-context Step 3 verification
+        when ``strategy`` is ``"finisher"`` or ``"critic"``. ``"on"`` runs
+        active gates on every clean turn whose remaining budget permits.
 
-        ``strategy`` selects between the default Gen 14 deterministic gates
-        (``"deterministic"`` — skips Step 3 cold LLM subagent), the opt-in Gen 13
-        Independent Finisher (``"finisher"``), and the opt-in read-only Critic v5
-        (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
+        ``strategy`` selects between the default Gen 15 verified mode
+        (``"verified"`` — Steps 2.25/2.30/2.5 + gated Step 2.75 warm verify,
+        skipping Step 3 cold LLM subagent), ``"deterministic"`` (Steps
+        2.25/2.30/2.5 only, zero extra LLM calls on clean runs), the opt-in
+        Gen 13 Independent Finisher (``"finisher"``), and the opt-in read-only
+        Critic v5 (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
         ``strategy``, ``finisher_max_requests``, or ``finisher_wall_s`` (or
         passing ``None`` for strategy/finisher limits) preserves existing
         configuration. Passing ``effort=None`` or ``effort="inherit"``
@@ -21267,10 +21531,10 @@ class Session:
                 raise ValueError("completion_screenshot_provider must be callable or None")
             self._completion_screenshot_provider = screenshot_provider
         if not isinstance(strategy, _UnsetType) and strategy is not None:
-            if strategy not in ("deterministic", "finisher", "critic"):
+            if strategy not in ("verified", "deterministic", "finisher", "critic"):
                 raise ValueError(
-                    "completion_verification strategy must be 'deterministic', 'finisher', "
-                    f"or 'critic' (got {strategy!r})"
+                    "completion_verification strategy must be 'verified', 'deterministic', "
+                    f"'finisher', or 'critic' (got {strategy!r})"
                 )
             self._completion_verification_strategy = strategy
         if not isinstance(finisher_max_requests, _UnsetType) and finisher_max_requests is not None:
@@ -21338,7 +21602,9 @@ class Session:
         return self._completion_verification_mode
 
     @property
-    def completion_verification_strategy(self) -> Literal["deterministic", "finisher", "critic"]:
+    def completion_verification_strategy(
+        self,
+    ) -> Literal["verified", "deterministic", "finisher", "critic"]:
         return self._completion_verification_strategy
 
     @property
@@ -21435,6 +21701,28 @@ class Session:
             active_visual_gate_requests = max(
                 active_vg_budget_used, self._turn_visual_gate_requests
             )
+        active_warm_verify_requests = 0
+        active_warm_verify_tool_calls = 0
+        if self._turn_in_warm_verify:
+            active_wv_budget_used = (
+                int(getattr(self._turn_warm_verify_budget, "used", 0) or 0)
+                if self._turn_warm_verify_budget is not None
+                else 0
+            )
+            active_warm_verify_requests = max(
+                active_wv_budget_used, self._turn_warm_verify_requests
+            )
+            wv_ledger = self._turn_artifact_ledger
+            live_wv_tools = (
+                max(
+                    0,
+                    int(getattr(wv_ledger, "step_seq", 0) or 0)
+                    - self._turn_warm_verify_start_step_seq,
+                )
+                if wv_ledger is not None
+                else 0
+            )
+            active_warm_verify_tool_calls = max(self._turn_warm_verify_tool_calls, live_wv_tools)
         return {
             "mode": self._completion_verification_mode,
             "strategy": self._completion_verification_strategy,
@@ -21525,6 +21813,16 @@ class Session:
             "visual_gate_requests": (
                 self._visual_gate_completed_requests + active_visual_gate_requests
             ),
+            "warm_verify_triggered": self._warm_verify_triggered,
+            "warm_verify_requests": (
+                self._warm_verify_completed_requests + active_warm_verify_requests
+            ),
+            "warm_verify_tool_calls": (
+                self._warm_verify_completed_tool_calls + active_warm_verify_tool_calls
+            ),
+            "warm_verify_nudge_sent": self._warm_verify_nudge_sent,
+            "structural_diff_defects": self._structural_diff_defects,
+            "git_secret_leak_defects": self._git_secret_leak_defects,
             "submit_verdict_used": sum(
                 1 for row in verdicts if bool(row.get("submit_verdict_used"))
             ),
@@ -28061,13 +28359,24 @@ class Session:
             and self.has_workspace_tools()
             and self._cwd
         ):
-            # Capture turn-start timestamp and optional git HEAD off the event
-            # loop ONLY when completion verification is active on a workspace
-            # session; ``mode == "off"`` and no-workspace runs do zero I/O.
+            # Capture turn-start timestamp, optional git HEAD, and bounded
+            # workspace baseline + initial structural fingerprints off the
+            # event loop ONLY when completion verification is active on a
+            # workspace session; ``mode == "off"`` and no-workspace runs do
+            # zero I/O.
             self._turn_start_ns = time.time_ns()
-            self._turn_git_start_head = await asyncio.to_thread(
-                self._capture_git_head_sync, self._cwd
-            )
+            self._turn_start_monotonic = time.monotonic()
+            (
+                self._turn_git_start_head,
+                self._turn_baseline_stats,
+                self._turn_initial_fingerprints,
+            ) = await asyncio.to_thread(self._capture_turn_start_workspace_snapshot_sync, self._cwd)
+            if self._turn_artifact_ledger is not None:
+                self._turn_artifact_ledger.set_workspace_baseline(
+                    self._turn_baseline_stats,
+                    self._turn_initial_fingerprints,
+                    git_start_head=self._turn_git_start_head,
+                )
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -30317,6 +30626,12 @@ class Session:
                         and event.message.usage is not None
                     ):
                         self._turn_visual_gate_requests += 1
+                    if (
+                        self._turn_in_warm_verify
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_warm_verify_requests += 1
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -33426,6 +33741,16 @@ class Session:
                 owner.native_calls[value.id] = (call_event, input_ticket)
                 facts["call_event"] = call_event
                 facts["references"] = references
+                if (
+                    self._completion_verification_mode != "off"
+                    and not self._parent_session_id
+                    and not self._side_conversation
+                    and self.has_workspace_tools()
+                    and facts.get("tool") in {"write", "edit"}
+                ):
+                    raw_args = facts.get("arguments")
+                    if isinstance(raw_args, Mapping):
+                        await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
             elif stage == "executed":
                 # Capture output arguments immediately after the real executor,
                 # before result copies, post hooks or queued completion events.
@@ -37041,11 +37366,25 @@ class Session:
         sha = raw.strip() if raw else ""
         return sha or None
 
+    @staticmethod
+    def _capture_turn_start_workspace_snapshot_sync(
+        cwd: str,
+    ) -> tuple[str | None, dict[str, tuple[int, int]], dict[str, Any]]:
+        """Capture turn-start git HEAD, workspace stat baseline, and initial fingerprints."""
+        from local_operator.harness.artifact_ledger import capture_workspace_baseline
+
+        git_head = Session._capture_git_head_sync(cwd)
+        baseline_stats, initial_fps = capture_workspace_baseline(cwd)
+        return git_head, baseline_stats, initial_fps
+
     def _reset_completion_verification_turn_state(self) -> None:
         """Reset per-turn completion verification ledger, latch, and repair state."""
         self._finalize_completion_verification_turn()
         self._turn_start_ns = 0
+        self._turn_start_monotonic = 0.0
         self._turn_git_start_head = None
+        self._turn_baseline_stats = {}
+        self._turn_initial_fingerprints = {}
         self._turn_artifact_ledger = None
         self._turn_ledger_folded = False
         self._turn_executed_tool_calls = 0
@@ -37080,6 +37419,17 @@ class Session:
         self._turn_visual_gate_budget = None
         self._turn_visual_gate_uninstall = None
         self._turn_visual_gate_requests = 0
+        self._turn_integrity_gate_checked_watermark = None
+        self._turn_warm_verify_ran = False
+        self._turn_in_warm_verify = False
+        self._turn_warm_verify_budget = None
+        self._turn_warm_verify_uninstall = None
+        self._turn_warm_verify_start_step_seq = 0
+        self._turn_warm_verify_nudge_sent = False
+        self._turn_warm_verify_requests = 0
+        self._turn_warm_verify_tool_calls = 0
+        self._turn_structural_diff_defects = 0
+        self._turn_git_secret_leak_defects = 0
         self._turn_hard_human_denial = False
         self._turn_unrecovered_denial = False
 
@@ -37115,9 +37465,42 @@ class Session:
                 secrets=self._verification_secrets(),
                 turn_start_ns=(self._turn_start_ns if self._turn_start_ns > 0 else None),
             )
+            if (
+                self._turn_baseline_stats
+                or self._turn_initial_fingerprints
+                or self._turn_git_start_head
+            ):
+                self._turn_artifact_ledger.set_workspace_baseline(
+                    self._turn_baseline_stats,
+                    self._turn_initial_fingerprints,
+                    git_start_head=self._turn_git_start_head,
+                )
             if self._turn_start_ns <= 0:
                 self._turn_start_ns = time.time_ns()
+            if self._turn_start_monotonic <= 0.0:
+                self._turn_start_monotonic = time.monotonic()
         return self._turn_artifact_ledger
+
+    async def _maybe_capture_pre_mutation_fingerprint_for_write(
+        self,
+        tool_args: Mapping[str, Any],
+    ) -> None:
+        """Lazily capture a pre-mutation structural fingerprint BEFORE ``write``/``edit`` runs."""
+        raw_target = tool_args.get("path") or tool_args.get("file_path")
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            return
+        from local_operator.harness.artifact_integrity import (
+            STRUCTURAL_FINGERPRINT_EXTENSIONS,
+        )
+
+        target_str = raw_target.strip()
+        if Path(target_str).suffix.lower() not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            return
+        try:
+            ledger = self._ensure_turn_artifact_ledger()
+            await asyncio.to_thread(ledger.capture_pre_mutation_fingerprint, target_str)
+        except Exception:  # noqa: BLE001 — fingerprinting must never break tool execution
+            logger.debug("pre-mutation structural fingerprint capture failed", exc_info=True)
 
     def _record_completion_ledger_tool_end(
         self,
@@ -37346,11 +37729,46 @@ class Session:
         self._turn_visual_gate_requests = 0
         return exhausted
 
+    def _finalize_active_warm_verify(self) -> bool:
+        """Uninstall any active Step 2.75 warm verify budget and fold its telemetry once."""
+        budget = self._turn_warm_verify_budget
+        uninstall = self._turn_warm_verify_uninstall
+        self._turn_warm_verify_budget = None
+        self._turn_warm_verify_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("warm verify budget uninstall failed", exc_info=True)
+
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_warm_verify or budget is not None or self._turn_warm_verify_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._warm_verify_completed_requests += max(
+                budget_used, self._turn_warm_verify_requests
+            )
+            ledger = self._turn_artifact_ledger
+            if ledger is not None:
+                step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+                new_tools = max(0, step_seq - self._turn_warm_verify_start_step_seq)
+                self._turn_warm_verify_tool_calls = max(
+                    self._turn_warm_verify_tool_calls, new_tools
+                )
+            self._warm_verify_completed_tool_calls += self._turn_warm_verify_tool_calls
+        self._turn_in_warm_verify = False
+        self._turn_warm_verify_requests = 0
+        self._turn_warm_verify_tool_calls = 0
+        return exhausted
+
     def _finalize_completion_verification_turn(self) -> None:
         """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
         self._finalize_active_integrity_gate()
         self._finalize_active_visual_gate()
         self._finalize_active_self_confession_fix()
+        self._finalize_active_warm_verify()
         self._finalize_active_completion_repair()
         if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
             self._completed_turns_mutation_count += int(
@@ -37943,8 +38361,35 @@ class Session:
             return []
 
         secrets = self._verification_secrets()
-        raw_candidates: list[str] = list(getattr(ledger, "explicit_mutated_files", ()) or ())
+        explicit_files: list[str] = list(getattr(ledger, "explicit_mutated_files", ()) or ())
+        explicit_set = set(explicit_files)
+        raw_candidates: list[str] = list(explicit_files)
         gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
+        has_git_write_activity = bool(
+            getattr(ledger, "has_git_write_activity", False)
+            or getattr(ledger, "git_pushed_refs", ())
+        )
+        if not has_git_write_activity:
+            git_act = getattr(ledger, "git_activity", None)
+            if git_act is not None and (
+                getattr(git_act, "commits", ())
+                or getattr(git_act, "dirty_files", ())
+                or getattr(git_act, "pushed_refs", ())
+            ):
+                has_git_write_activity = True
+
+        watermark = (
+            int(getattr(ledger, "mutation_count", 0) or 0),
+            len(explicit_files),
+            has_git_write_activity,
+        )
+        if (
+            self._turn_integrity_gate_checked_watermark is not None
+            and watermark == self._turn_integrity_gate_checked_watermark
+            and gui_mutations == 0
+        ):
+            return []
+
         if gui_mutations > 0 and self._cwd:
             try:
                 delta = await asyncio.to_thread(
@@ -37955,8 +38400,16 @@ class Session:
                     secrets=secrets,
                     scan_budget_ms=ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS,
                     git_timeout_s=0.1,
+                    baseline_stats=(self._turn_baseline_stats or None),
                 )
                 raw_candidates.extend(getattr(delta, "discovered_files", ()) or ())
+                delta_git = getattr(delta, "git", None)
+                if delta_git is not None and (
+                    getattr(delta_git, "commits", ())
+                    or getattr(delta_git, "dirty_files", ())
+                    or getattr(delta_git, "pushed_refs", ())
+                ):
+                    has_git_write_activity = True
             except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
                 logger.debug("integrity gate workspace delta scan failed", exc_info=True)
             if self._completion_verify_forbidden() or (
@@ -37964,17 +38417,28 @@ class Session:
             ):
                 return []
 
-        if not raw_candidates:
+        if not raw_candidates and not has_git_write_activity:
             return []
 
+        from local_operator.harness.verifier import MAX_REQUEST_CHARS
+
+        request_text = (
+            self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            if raw_candidates
+            else ""
+        )
         scratchpad_dir = self._scratchpad_dir()
-        candidate_paths: list[Path] = []
+        candidate_entries: list[tuple[str, Path]] = []
         seen_real: set[str] = set()
         for raw_path in raw_candidates:
+            allow_templates = raw_path in explicit_set and _is_xdg_template_explicitly_requested(
+                raw_path, request_text
+            )
             resolved = _resolve_deterministic_gate_path(
                 raw_path,
                 cwd=self._cwd or None,
                 scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=allow_templates,
             )
             if resolved is None:
                 continue
@@ -37985,20 +38449,50 @@ class Session:
             if key in seen_real:
                 continue
             seen_real.add(key)
-            candidate_paths.append(resolved)
+            candidate_entries.append((raw_path, resolved))
 
-        if not candidate_paths:
+        if not candidate_entries and not has_git_write_activity:
+            self._turn_integrity_gate_checked_watermark = watermark
             return []
 
-        from local_operator.harness.artifact_integrity import check_artifacts_batch
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        raw_pre_fps = getattr(ledger, "pre_mutation_fingerprints", None)
+        pre_fingerprints: dict[str, Any] = (
+            dict(raw_pre_fps) if isinstance(raw_pre_fps, Mapping) else {}
+        )
+        extra_git_probe_dirs: list[Path] = []
+        if has_git_write_activity:
+            extra_git_probe_dirs.extend(
+                _extract_git_probe_dirs_from_commands(
+                    getattr(ledger, "mutating_commands", ()) or (),
+                    cwd=cwd_path,
+                )
+            )
+            for read_raw in getattr(ledger, "source_files_read", ()) or ():
+                if not isinstance(read_raw, str) or not read_raw.strip():
+                    continue
+                try:
+                    rc = Path(read_raw.strip()).expanduser()
+                    if not rc.is_absolute() and cwd_path is not None:
+                        rc = cwd_path / rc
+                    parent = rc.parent if rc.is_file() else (rc if rc.is_dir() else rc.parent)
+                    if parent.is_dir():
+                        extra_git_probe_dirs.append(parent)
+                except OSError:
+                    continue
 
+        effective_git_start_head = self._turn_git_start_head or getattr(
+            ledger, "git_start_head", None
+        )
         try:
-            all_findings = await asyncio.to_thread(
-                check_artifacts_batch,
-                candidate_paths,
-                max_files=ARTIFACT_INTEGRITY_GATE_MAX_FILES,
-                max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
-                max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
+            integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
+                _run_step225_checks_sync,
+                candidate_entries=candidate_entries,
+                cwd=cwd_path,
+                pre_fingerprints=pre_fingerprints,
+                has_git_write_activity=has_git_write_activity,
+                git_start_head=effective_git_start_head,
+                extra_git_probe_dirs=extra_git_probe_dirs,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -38009,9 +38503,29 @@ class Session:
         ):
             return []
 
-        blocking_findings = [f for f in all_findings if getattr(f, "blocking", False)]
+        blocking_findings: list[Any] = []
+        seen_findings: set[tuple[str, str, str]] = set()
+        for finding in (*integrity_blocking, *struct_blocking, *git_blocking):
+            dedup_key = (
+                str(getattr(finding, "code", "")),
+                str(getattr(finding, "path", "")),
+                str(getattr(finding, "location", "")),
+            )
+            if dedup_key in seen_findings:
+                continue
+            seen_findings.add(dedup_key)
+            blocking_findings.append(finding)
+
         if not blocking_findings:
+            self._turn_integrity_gate_checked_watermark = watermark
             return []
+
+        if struct_blocking:
+            self._turn_structural_diff_defects += len(struct_blocking)
+            self._structural_diff_defects += len(struct_blocking)
+        if git_blocking:
+            self._turn_git_secret_leak_defects += len(git_blocking)
+            self._git_secret_leak_defects += len(git_blocking)
 
         from local_operator.harness.request_admission import ScopedRequestBudget
 
@@ -38114,6 +38628,7 @@ class Session:
                 raw_path,
                 cwd=self._cwd or None,
                 scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=_is_xdg_template_explicitly_requested(raw_path, request_text),
             )
             if resolved is None:
                 continue
@@ -38270,6 +38785,155 @@ class Session:
             )
         ]
 
+    def _handle_active_warm_verify_yield(self) -> list[AgentMessage]:
+        """Finalize Step 2.75 or issue its 1-time zero-tool anti-rubber-stamp nudge."""
+        ledger = self._turn_artifact_ledger
+        step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
+        new_tool_calls = max(0, step_seq - self._turn_warm_verify_start_step_seq)
+        self._turn_warm_verify_tool_calls = max(self._turn_warm_verify_tool_calls, new_tool_calls)
+
+        budget = self._turn_warm_verify_budget
+        if budget is not None:
+            max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+            used_reqs = max(int(getattr(budget, "used", 0) or 0), self._turn_warm_verify_requests)
+            budget_remaining = max(0, max_reqs - used_reqs)
+        else:
+            budget_remaining = 0
+
+        if (
+            new_tool_calls == 0
+            and not self._turn_warm_verify_nudge_sent
+            and budget_remaining >= 2
+            and self._completion_turn_ended_cleanly()
+        ):
+            from local_operator.harness.completion_gate import (
+                WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD,
+                WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+                build_warm_audit_tool_nudge_prompt,
+            )
+
+            remaining_wall_s = self._remaining_wall_s()
+            remaining_usd = self._remaining_usd()
+            wall_ok = remaining_wall_s is None or (
+                math.isfinite(remaining_wall_s)
+                and remaining_wall_s >= WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S
+            )
+            usd_ok = remaining_usd is None or (
+                math.isfinite(remaining_usd)
+                and remaining_usd >= WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD
+            )
+            if wall_ok and usd_ok:
+                self._turn_warm_verify_nudge_sent = True
+                self._warm_verify_nudge_sent = True
+                has_visual = bool(
+                    ledger is not None
+                    and (
+                        int(getattr(ledger, "gui_tool_calls", 0) or 0) > 0
+                        or bool(getattr(ledger, "visual_deliverables", ()))
+                    )
+                )
+                return [
+                    Message.user(
+                        build_warm_audit_tool_nudge_prompt(has_visual_surface=has_visual),
+                        provider_payload={RENDERED_INJECTION_KEY: True},
+                    )
+                ]
+
+        self._finalize_active_warm_verify()
+        return []
+
+    async def _warm_adversarial_verify_continuation(self) -> list[AgentMessage]:
+        """Step 2.75 of ``_guardrail_continuations``: adaptive warm adversarial verification.
+
+        Runs at most once per turn (hard 1/turn latch) ONLY when
+        ``mode != "off"``, ``strategy == "verified"``, workspace tools are
+        present, the turn ended cleanly with no active scoped request budget,
+        and :func:`should_run_warm_adversarial_verify` approves (substantive
+        mutating turn: ``>= 12`` executed tool calls, ``>= 60s`` elapsed,
+        ``>= 1`` mutation, and sufficient wall/USD headroom).
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "verified":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_warm_verify_ran:
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+
+        from local_operator.harness.completion_gate import (
+            WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
+            WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+            build_warm_adversarial_verify_prompt,
+            should_run_warm_adversarial_verify,
+        )
+
+        if self._turn_start_monotonic > 0.0:
+            turn_elapsed_s = max(0.0, time.monotonic() - self._turn_start_monotonic)
+        elif self._turn_start_ns > 0:
+            turn_elapsed_s = max(0.0, (time.time_ns() - self._turn_start_ns) / 1e9)
+        else:
+            turn_elapsed_s = 0.0
+
+        raw_remaining_wall = self._remaining_wall_s()
+        effective_remaining_wall = (
+            raw_remaining_wall
+            if raw_remaining_wall is not None
+            else (WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S + 1.0)
+        )
+        remaining_usd = self._remaining_usd()
+        aborted = bool(self._signal is not None and self._signal.aborted)
+
+        if not should_run_warm_adversarial_verify(
+            executed_tool_calls=self._turn_executed_tool_calls,
+            turn_elapsed_s=turn_elapsed_s,
+            mutation_count=int(getattr(ledger, "mutation_count", 0) or 0),
+            remaining_wall_s=effective_remaining_wall,
+            remaining_usd=remaining_usd,
+            already_ran=self._turn_warm_verify_ran,
+            aborted=aborted,
+        ):
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.75 in this turn.
+        self._turn_warm_verify_ran = True
+        self._warm_verify_triggered = True
+        self._turn_warm_verify_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+        self._turn_warm_verify_nudge_sent = False
+
+        verify_budget = ScopedRequestBudget(
+            WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
+            scope="warm-adversarial-verify",
+        )
+        uninstall = self.install_scoped_request_budget(verify_budget)
+        self._turn_warm_verify_budget = verify_budget
+        self._turn_warm_verify_uninstall = uninstall
+        self._turn_in_warm_verify = True
+        self._turn_warm_verify_requests = 0
+        self._turn_warm_verify_tool_calls = 0
+
+        return [
+            Message.user(
+                build_warm_adversarial_verify_prompt(),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
         """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check.
 
@@ -38311,7 +38975,7 @@ class Session:
         """
         if self._completion_verification_mode == "off":
             return []
-        if self._completion_verification_strategy == "deterministic":
+        if self._completion_verification_strategy in ("verified", "deterministic"):
             return []
         from local_operator.harness.completion_gate import detect_self_reported_caveats
         from local_operator.harness.verifier import (
@@ -38975,11 +39639,13 @@ class Session:
         ``_collect_yield_injections`` / the outer-loop tail), so all producers
         compose here instead of registering through a second seam the charging
         rule does not know about. Order is stable — finalize active warm gate
-        budgets, then todos (Step 1), projects (Step 2), deterministic artifact
-        integrity gate (Step 2.25), post-mutation visual inspection gate
-        (Step 2.30), warm self-confession auto-fix (Step 2.5), then Step 3
-        fresh-context completion verification (skipped when
-        ``strategy == "deterministic"``).
+        budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
+        (Step 1), projects (Step 2), deterministic artifact integrity +
+        structural diff + git secret gate (Step 2.25), post-mutation visual
+        inspection gate (Step 2.30), warm self-confession auto-fix (Step 2.5),
+        adaptive warm adversarial verification (Step 2.75 when
+        ``strategy == "verified"``), then Step 3 fresh-context completion
+        verification (only for ``strategy in ("finisher", "critic")``).
         """
         if self._turn_in_integrity_gate:
             self._finalize_active_integrity_gate()
@@ -38987,8 +39653,12 @@ class Session:
             self._finalize_active_visual_gate()
         if self._turn_in_self_confession_fix:
             # Uninstall the Step 2.5 scoped budget and fold its request count
-            # before evaluating open todos, projects, or Step 3 Critic.
+            # before evaluating open todos, projects, Step 2.75, or Step 3.
             self._finalize_active_self_confession_fix()
+        if self._turn_in_warm_verify:
+            warm_nudge = self._handle_active_warm_verify_yield()
+            if warm_nudge:
+                return warm_nudge
         todos = await self._todo_continuation()
         projects = await self._project_continuation(allow_sync_fork=not todos)
         if todos or projects:
@@ -39002,6 +39672,9 @@ class Session:
         confession_fix = await self._self_confession_continuation()
         if confession_fix:
             return confession_fix
+        warm_verify = await self._warm_adversarial_verify_continuation()
+        if warm_verify:
+            return warm_verify
         return await self._completion_verification_continuation()
 
     # -- compaction ------------------------------------------------------------
