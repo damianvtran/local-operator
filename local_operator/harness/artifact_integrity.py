@@ -181,13 +181,14 @@ _HIGH_PRECISION_CREDENTIAL_SHAPES: tuple[redaction_shapes.Shape, ...] = tuple(
     if shape.label in _HIGH_PRECISION_CREDENTIAL_LABELS
 )
 
-#: High-confidence quoted key-assignment pattern (catches e.g. ``WANDB_API_KEY = "..."``
-#: where the token has no issuer prefix).
+#: High-confidence quoted key-assignment pattern (catches e.g. ``WANDB_API_KEY = "..."``,
+#: ``os.environ["WANDB_API_KEY"] = "..."``, JSON/Python dict ``{"wandb_api_key": "..."}``,
+#: and ``AWS_SECRET_ACCESS_KEY = "..."`` where the token has no issuer prefix).
 _CREDENTIAL_KEY_ASSIGN_QUOTED_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
     r"(?P<key>(?:WANDB|OPENAI|ANTHROPIC|HF|HUGGING_FACE|GITHUB|GITLAB|"
-    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_)?(?:KEY|TOKEN|SECRET))"
-    r"""\s*[:=]\s*["'](?P<val>[A-Za-z0-9_\-.]{16,})["']""",
+    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_|ACCESS_)?(?:KEY|TOKEN|SECRET))"
+    r"""(?:["']\s*\]?)?\s*[:=]\s*(?P<q>["'])(?P<val>[A-Za-z0-9_\-./+=]{16,})(?P=q)""",
     re.IGNORECASE,
 )
 #: High-confidence unquoted key-assignment pattern for ``.env`` / shell / YAML lines
@@ -196,8 +197,8 @@ _CREDENTIAL_KEY_ASSIGN_QUOTED_RE = re.compile(
 _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE = re.compile(
     r"(?<![A-Za-z0-9_])"
     r"(?P<key>(?:WANDB|OPENAI|ANTHROPIC|HF|HUGGING_FACE|GITHUB|GITLAB|"
-    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_)?(?:KEY|TOKEN|SECRET))"
-    r"\s*[:=]\s*(?P<val>(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{20,})(?=\s*(?:#|$))",
+    r"AWS_SECRET|STRIPE|SLACK|API)_?(?:API_|ACCESS_)?(?:KEY|TOKEN|SECRET))"
+    r"\s*[:=]\s*(?P<val>(?=[A-Za-z0-9_\-./+=]*\d)[A-Za-z0-9_\-./+=]{20,})(?=\s*(?:#|$))",
     re.IGNORECASE,
 )
 
@@ -240,6 +241,19 @@ _GENERIC_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     }
 )
 _TEMPLATE_VALUE_RE = re.compile(r"<[^<>\s]{1,64}>|\$\{[^}\s]{1,64}\}|\{\{[^}\s]{1,64}\}\}")
+#: Identifier-style environment variable name (requires ``_`` so uppercase hex tokens
+#: like ``ABCDEF0123...`` are never mistaken for env-var lookup identifiers).
+_ENV_VAR_IDENT_RE = re.compile(r"^[A-Z][A-Z0-9_]*_[A-Z0-9_]+$")
+#: Filesystem path and URL prefixes rejected by :func:`_is_placeholder_secret_value`
+#: (except ``slack-webhook-url``) so permitting ``/+=`` in base64/AWS secrets never
+#: false-positives on paths or URLs.
+_NON_SECRET_PATH_OR_URL_PREFIXES: tuple[str, ...] = (
+    "/",
+    "./",
+    "../",
+    "http://",
+    "https://",
+)
 _TEST_FIXTURE_DIR_NAMES: frozenset[str] = frozenset({"tests", "fixtures"})
 _NON_TEXT_CREDENTIAL_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -3429,10 +3443,9 @@ def _fingerprint_docx(path: Path) -> StructuralFingerprint | None:
                 if local == "p":
                     if _docx_heading_level(child) > 0:
                         heading_count += 1
-                    else:
-                        text = _extract_docx_paragraph_text(child)
-                        if text:
-                            placeholder_count += _count_text_placeholders(text)
+                    text = _extract_docx_paragraph_text(child)
+                    if text:
+                        placeholder_count += _count_text_placeholders(text)
                 elif local == "tbl":
                     table_count += 1
                     for row in _extract_docx_table(child):
@@ -3678,7 +3691,21 @@ def _is_placeholder_secret_value(value: str, line: str, *, label: str = "") -> b
     if not stripped:
         return True
     val_lower = stripped.lower()
-    if any(marker in val_lower for marker in _PLACEHOLDER_SECRET_SUBSTRINGS):
+    # Stripe publishable client-side keys (pk_live_/pk_test_) are public by design;
+    # only secret/restricted keys (sk_live_/sk_test_/rk_live_/rk_test_) should block.
+    if val_lower.startswith(("pk_live_", "pk_test_")):
+        return True
+    # Reject filesystem paths and non-webhook HTTP(S) URLs so allowing `/+=` in
+    # base64/AWS secret values never false-positives on paths like `/path/to/file`.
+    if label != "slack-webhook-url" and val_lower.startswith(_NON_SECRET_PATH_OR_URL_PREFIXES):
+        return True
+    # Strip Stripe's own `sk_test_`/`rk_test_` issuer prefix before checking `"test_"`
+    # placeholder markers so real test-mode secret keys are still caught, while
+    # `sk_test_example...` or `WANDB_API_KEY = "test_key_..."` remain exempted.
+    marker_check_val = (
+        val_lower[8:] if val_lower.startswith(("sk_test_", "rk_test_")) else val_lower
+    )
+    if any(marker in marker_check_val for marker in _PLACEHOLDER_SECRET_SUBSTRINGS):
         return True
     if _TEMPLATE_VALUE_RE.search(stripped) is not None or stripped.startswith("$"):
         return True
@@ -3689,7 +3716,16 @@ def _is_placeholder_secret_value(value: str, line: str, *, label: str = "") -> b
         return True
     line_lower = line.lower()
     if ("os.environ" in line_lower or "os.getenv" in line_lower) and (
-        stripped.isupper() or stripped in {"os.environ", "os.getenv"}
+        stripped in {"os.environ", "os.getenv"}
+        or (
+            _ENV_VAR_IDENT_RE.fullmatch(stripped) is not None
+            and re.search(
+                r"""os\.(?:getenv|environ(?:\.(?:get|pop|setdefault))?)"""
+                rf"""\s*[\[(]\s*["']{re.escape(stripped)}["']""",
+                line,
+            )
+            is not None
+        )
     ):
         return True
     return False
@@ -3796,12 +3832,13 @@ def _locate_git_root(path: Path) -> Path | None:
 
 
 def _run_git_text(cwd: Path, args: Sequence[str], *, timeout_s: float = 2.0) -> str | None:
-    """Run one non-interactive git query with ``timeout_s`` and ``GIT_TERMINAL_PROMPT=0``."""
+    """Run one non-interactive git query with ``timeout_s`` and isolated git config."""
     env = {
         key: val
         for key, val in os.environ.items()
         if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
     }
+    env["GIT_CONFIG_SYSTEM"] = "/dev/null"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = "/bin/false"
     try:
@@ -3833,15 +3870,25 @@ def _parse_porcelain_tracked_paths(raw: str) -> list[str]:
         if len(entry) < 4:
             continue
         status = entry[:2]
-        rel_path = entry[3:].strip()
+        rel_path = entry[3:]
         if "R" in status or "C" in status:
             if idx < len(tokens):
                 idx += 1
-        if status in ("??", "!!") or status[1] == "D":
+        # Skip untracked, ignored, staged-deleted (`D  .env` from `git rm --cached`),
+        # and worktree-deleted (` D .env`) entries.
+        if status in ("??", "!!") or "D" in status:
             continue
         if rel_path and not rel_path.endswith("/"):
             paths.append(rel_path)
     return paths
+
+
+def _normalize_git_relpath(rel: str) -> str:
+    """Normalize a git-relative POSIX path, returning empty string if invalid/escaping."""
+    norm = posixpath.normpath(rel.replace("\\", "/").lstrip("/"))
+    if not norm or norm == "." or norm.startswith(".."):
+        return ""
+    return norm
 
 
 def check_git_tracked_credentials(
@@ -3857,43 +3904,54 @@ def check_git_tracked_credentials(
 
     Excludes ``.gitignore``-ignored and untracked ``.env`` files while STILL
     catching ``.env`` files that were force-staged (``git add -f .env``) or
-    committed into git. Bounded by ``max_files``, ``max_file_bytes``, and
-    ``max_wall_ms``.
+    committed into git. When ``git_start_head`` is valid and ``git diff`` succeeds,
+    restricts scanning to modified/staged/committed/candidate files currently in the
+    git index (``git ls-files``) so pre-existing untouched tracked files are not
+    flagged. Bounded by ``max_files``, ``max_file_bytes``, and ``max_wall_ms``.
     """
     git_root = _locate_git_root(Path(repo_root))
     if git_root is None:
         return []
 
     ls_raw = _run_git_text(git_root, ("ls-files", "-z"), timeout_s=2.0)
-    tracked_list = [p for p in (ls_raw.split("\0") if ls_raw else []) if p]
-    tracked_set = set(tracked_list)
+    tracked_list: list[str] = []
+    tracked_set: set[str] = set()
+    for p in ls_raw.split("\0") if ls_raw else []:
+        if not p:
+            continue
+        norm = _normalize_git_relpath(p)
+        if norm and norm not in tracked_set:
+            tracked_set.add(norm)
+            tracked_list.append(norm)
 
     status_raw = _run_git_text(git_root, ("status", "--porcelain", "-z"), timeout_s=2.0)
     status_tracked = _parse_porcelain_tracked_paths(status_raw) if status_raw else []
 
     diff_committed: list[str] = []
+    diff_ok = False
     if git_start_head and git_start_head.strip():
         diff_raw = _run_git_text(
             git_root,
-            ("diff", "--name-only", "-z", f"{git_start_head.strip()}..HEAD"),
+            ("diff", "--name-only", "--diff-filter=d", "-z", f"{git_start_head.strip()}..HEAD"),
             timeout_s=2.0,
         )
-        if diff_raw:
+        if diff_raw is not None:
+            diff_ok = True
             diff_committed = [p for p in diff_raw.split("\0") if p]
 
     # Start the file-scan wall budget AFTER the bounded git metadata queries so
     # subprocess fork latency on loaded hosts never starves scanning changed files.
     deadline = time.monotonic() + (max(0.0, float(max_wall_ms)) / 1000.0)
 
-    # Prioritize tracked candidates: modified/staged -> committed since start ->
-    # explicit caller candidates (only if tracked/staged!) -> tracked .env* -> rest of ls-files.
-    active_tracked = tracked_set | set(status_tracked) | set(diff_committed)
+    # Gate EVERY enqueued path on ``tracked_set`` (exact current git index from
+    # ``git ls-files -z``) so files removed via ``git rm --cached`` (staged or
+    # committed) while left on disk are never scanned with ``allow_env_file=True``.
     ordered_relpaths: list[str] = []
     seen_rel: set[str] = set()
 
     def _enqueue(rel: str) -> None:
-        norm = posixpath.normpath(rel.replace("\\", "/").lstrip("/"))
-        if not norm or norm == "." or norm.startswith("..") or norm in seen_rel:
+        norm = _normalize_git_relpath(rel)
+        if not norm or norm not in tracked_set or norm in seen_rel:
             return
         seen_rel.add(norm)
         ordered_relpaths.append(norm)
@@ -3901,18 +3959,18 @@ def check_git_tracked_credentials(
     for rel in status_tracked:
         _enqueue(rel)
     for rel in diff_committed:
-        if rel in active_tracked:
-            _enqueue(rel)
-    for rel in candidate_relpaths:
-        norm_cand = posixpath.normpath(str(rel).replace("\\", "/").lstrip("/"))
-        if norm_cand in active_tracked:
-            _enqueue(norm_cand)
-    # Prioritize any tracked .env* file ahead of ordinary repo files.
-    for rel in tracked_list:
-        if _is_env_filename(posixpath.basename(rel)):
-            _enqueue(rel)
-    for rel in tracked_list:
         _enqueue(rel)
+    for rel in candidate_relpaths:
+        _enqueue(str(rel))
+
+    # Only fall back to scanning all tracked files when no valid ``git_start_head``
+    # diff is available (e.g., fresh ``git init``, mid-turn clone, or unborn/invalid ref).
+    if not diff_ok:
+        for rel in tracked_list:
+            if _is_env_filename(posixpath.basename(rel)):
+                _enqueue(rel)
+        for rel in tracked_list:
+            _enqueue(rel)
 
     findings: list[IntegrityFinding] = []
     scanned = 0

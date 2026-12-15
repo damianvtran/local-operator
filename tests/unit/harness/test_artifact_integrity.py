@@ -1426,3 +1426,266 @@ def test_git_credential_leak_scanner_catches_tracked_secrets_without_echoing_val
     for field_text in (ef.location, ef.message, ef.remediation_hint):
         assert env_secret not in field_text
         assert env_secret[:10] not in field_text
+
+
+def test_git_rm_cached_env_staged_and_committed_clears_gate_while_local_env_remains(
+    tmp_path: Path,
+) -> None:
+    """BLOCKER-1 regression: ``git rm --cached .env`` (both staged and committed)
+    must immediately stop scanning untracked local ``.env`` with ``allow_env_file=True``."""
+    import os
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/bin/false",
+        }
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    repo = tmp_path / "env_remediation_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / ".gitignore").write_text(".env\n.env.*\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "README.md")
+    _git(repo, "commit", "-m", "initial")
+    start_before_env = _git(repo, "rev-parse", "HEAD")
+
+    # Force-commit .env (simulating an agent mistake) -> caught!
+    env_secret = "9f8e7d6c5b4a3210fedcba9876543210abcdef12"
+    (repo / ".env").write_text(f"WANDB_API_KEY={env_secret}\n", encoding="utf-8")
+    _git(repo, "add", "-f", ".env")
+    _git(repo, "commit", "-m", "oops tracked env")
+    start_with_env = _git(repo, "rev-parse", "HEAD")
+
+    assert len(check_git_tracked_credentials(repo, git_start_head=start_before_env)) == 1
+
+    # Case A: Staged `git rm --cached .env` (before commit), local .env kept on disk -> 0 hits!
+    _git(repo, "rm", "--cached", ".env")
+    assert (repo / ".env").is_file()
+    assert (
+        check_git_tracked_credentials(
+            repo, git_start_head=start_before_env, candidate_relpaths=[".env"]
+        )
+        == []
+    )
+    assert (
+        check_git_tracked_credentials(
+            repo, git_start_head=start_with_env, candidate_relpaths=[".env"]
+        )
+        == []
+    )
+
+    # Case B: Committed `git rm --cached .env`, local gitignored .env still on disk -> 0 hits!
+    _git(repo, "commit", "-m", "untrack local .env")
+    assert (repo / ".env").is_file()
+    assert (
+        check_git_tracked_credentials(
+            repo, git_start_head=start_before_env, candidate_relpaths=[".env"]
+        )
+        == []
+    )
+    assert (
+        check_git_tracked_credentials(
+            repo, git_start_head=start_with_env, candidate_relpaths=[".env"]
+        )
+        == []
+    )
+    # Also clean when git_start_head is None (full ls-files fallback).
+    assert check_git_tracked_credentials(repo, candidate_relpaths=[".env"]) == []
+
+
+def test_git_credential_scanner_skips_untouched_preexisting_files_when_diff_succeeds(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-2 regression: when ``git_start_head`` diff succeeds, untouched
+    pre-existing tracked files (e.g. ``legacy_db.yml``) are NOT flagged after a
+    clean ``README.md`` commit, while ``git_start_head=None`` / invalid ref still
+    falls back to scanning tracked files."""
+    import os
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/bin/false",
+        }
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    repo = tmp_path / "legacy_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "legacy_db.yml").write_text(
+        "url: postgres://app:Pr0dDbS3cr3t9876@db.local:5432/app\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Legacy Service\n", encoding="utf-8")
+    _git(repo, "add", "legacy_db.yml", "README.md")
+    _git(repo, "commit", "-m", "pre-existing commit")
+    start_head = _git(repo, "rev-parse", "HEAD")
+
+    # Clean edit & commit to README.md only -> untouched legacy_db.yml must NOT be flagged!
+    (repo / "README.md").write_text("# Legacy Service\n\nUpdated docs.\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "update readme")
+
+    assert check_git_tracked_credentials(repo, git_start_head=start_head) == []
+
+    # Fallback when git_start_head is None or invalid ref -> scans tracked_list and catches it.
+    none_findings = check_git_tracked_credentials(repo, git_start_head=None)
+    assert [f.path for f in none_findings] == ["legacy_db.yml"]
+    bad_ref_findings = check_git_tracked_credentials(repo, git_start_head="0" * 40)
+    assert [f.path for f in bad_ref_findings] == ["legacy_db.yml"]
+
+
+def test_credential_key_assignments_os_environ_dict_aws_paths_and_stripe_keys() -> None:
+    """MAJOR-1 + MINOR-2 regressions: catch ``os.environ[...] = ...`` (lower & upper hex),
+    dict/JSON literals, ``AWS_SECRET_ACCESS_KEY`` with ``/+=``, and secret Stripe keys
+    while keeping ``os.environ.get(...)``, paths, and publishable ``pk_*`` keys at 0-FP."""
+    lower_hex = "a1b2c3d4e5f6789012345678901234567890abcd"
+    upper_hex = "A1B2C3D4E5F6789012345678901234567890ABCD"
+    upper_underscore_tok = "LIVE_PROD_9F8E7D6C5B4A3210FEDC"
+    aws_b64 = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYz9q8r7s6t="
+
+    # 1. os.environ assignment (lowercase hex, uppercase hex, uppercase+underscore RHS) -> caught!
+    for snippet, secret in (
+        (f'os.environ["WANDB_API_KEY"] = "{lower_hex}"\n', lower_hex),
+        (f'os.environ["WANDB_API_KEY"] = "{upper_hex}"\n', upper_hex),
+        (f'os.environ["WANDB_API_KEY"] = "{upper_underscore_tok}"\n', upper_underscore_tok),
+        (f'{{"wandb_api_key": "{lower_hex}"}}\n', lower_hex),
+        (f'AWS_SECRET_ACCESS_KEY = "{aws_b64}"\n', aws_b64),
+        (f"AWS_SECRET_ACCESS_KEY={aws_b64}\n", aws_b64),
+    ):
+        hits = check_text_for_credential_leaks("src/train.py", snippet)
+        assert len(hits) == 1, f"Expected hit for: {snippet!r}"
+        assert hits[0].code == "GIT_CREDENTIAL_LEAK"
+        assert hits[0].blocking is True
+        assert secret not in hits[0].message
+        assert secret not in hits[0].location
+
+    # 2. Safe env lookups and filesystem/URL paths -> 0 FP!
+    safe_code = (
+        "import os\n"
+        'k1 = os.environ.get("WANDB_API_KEY")\n'
+        'k2 = os.getenv("WANDB_API_KEY")\n'
+        'k3 = os.environ["WANDB_API_KEY"]\n'
+        'API_KEY = "/path/to/some_very_long_file_name"\n'
+        'AWS_SECRET_ACCESS_KEY = "./secrets/my_very_long_key_file"\n'
+        'WANDB_API_KEY = "../secrets/my_very_long_key_file"\n'
+        'OPENAI_API_KEY = "https://auth.internal.local/v1/keys"\n'
+    )
+    assert check_text_for_credential_leaks("src/config.py", safe_code) == []
+
+    # 3. Slack webhook URL is NOT swallowed by the https:// path/URL filter.
+    slack_hook = (
+        "https://hooks.slack.com/" + "services/T12345678/B12345678/AbCdEfGhIjKlMnOpQrStUvWx"
+    )
+    hook_hits = check_text_for_credential_leaks("src/notify.py", f'WEBHOOK = "{slack_hook}"\n')
+    assert len(hook_hits) == 1
+    assert "slack-webhook-url" in hook_hits[0].location
+
+    # 4. MINOR-2: Stripe publishable keys (pk_live_/pk_test_) stay 0-FP while
+    #    secret/restricted keys (sk_live_/sk_test_/rk_live_/rk_test_) block.
+    tail = "51AbCdEfGhIjKlMnOpQrStUvWx"
+    for pub_prefix in ("pk_" + "live_", "pk_" + "test_"):
+        pub_key = pub_prefix + tail
+        assert (
+            check_text_for_credential_leaks(
+                "frontend/checkout.ts", f'const stripeKey = "{pub_key}";\n'
+            )
+            == []
+        )
+    for sec_prefix in ("sk_" + "live_", "sk_" + "test_", "rk_" + "live_", "rk_" + "test_"):
+        sec_key = sec_prefix + tail
+        sec_hits = check_text_for_credential_leaks(
+            "backend/billing.py", f'STRIPE_SECRET = "{sec_key}"\n'
+        )
+        assert len(sec_hits) == 1, f"Expected blocking hit for {sec_prefix}*"
+        assert sec_hits[0].blocking is True
+        assert sec_key not in sec_hits[0].message
+
+
+def test_docx_fingerprint_counts_placeholders_inside_headings(tmp_path: Path) -> None:
+    """MINOR-3 regression: ``_fingerprint_docx`` counts placeholders inside headings
+    as well as body paragraphs without altering ``heading_count``."""
+    doc = tmp_path / "heading_template.docx"
+    _make_docx(
+        doc,
+        body_xml=(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            "<w:r><w:t>[INSERT TITLE]</w:t></w:r></w:p>"
+            '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'
+            "<w:r><w:t>TODO</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Normal body paragraph.</w:t></w:r></w:p>"
+        ),
+    )
+    pre = capture_structural_fingerprint(doc)
+    assert pre is not None and pre.kind == "docx"
+    assert pre.heading_count == 2
+    assert pre.placeholder_count == 2
+
+    # Fill only one heading placeholder -> differential TEMPLATE_PLACEHOLDER_REMAINING fires!
+    _make_docx(
+        doc,
+        body_xml=(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+            "<w:r><w:t>Q1 Operating Review</w:t></w:r></w:p>"
+            '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr>'
+            "<w:r><w:t>TODO</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Normal body paragraph.</w:t></w:r></w:p>"
+        ),
+    )
+    findings = check_structural_preservation(doc, pre)
+    assert [f.code for f in findings] == ["TEMPLATE_PLACEHOLDER_REMAINING"]
+    assert findings[0].blocking is True
+
+
+def test_run_git_text_isolates_system_gitconfig(tmp_path: Path, monkeypatch: object) -> None:
+    """MINOR-1 regression: ``_run_git_text`` sets ``GIT_CONFIG_SYSTEM=/dev/null``."""
+    import subprocess
+
+    from local_operator.harness import artifact_integrity
+
+    captured_env: dict[str, str] = {}
+
+    def _fake_run(cmd: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        env = kwargs.get("env")
+        if isinstance(env, dict):
+            captured_env.update({str(k): str(v) for k, v in env.items()})
+        return subprocess.CompletedProcess(args=["git"], returncode=0, stdout=b"ok\n", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)  # type: ignore[attr-defined]
+    out = artifact_integrity._run_git_text(tmp_path, ("status",))
+    assert out == "ok\n"
+    assert captured_env.get("GIT_CONFIG_SYSTEM") == "/dev/null"
+    assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
+    assert captured_env.get("GIT_ASKPASS") == "/bin/false"

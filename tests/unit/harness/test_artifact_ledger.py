@@ -1687,3 +1687,77 @@ def test_gen15_lazy_pre_mutation_fingerprints_and_git_write_activity(tmp_path: P
     assert ledger.baseline_stats == {"other.txt": (123, 45)}
     assert ledger.git_start_head == "def5678"
     assert ledger.pre_mutation_fingerprints["draft.tex"].placeholder_count == 2
+
+
+def test_gen15_workspace_baseline_prioritizes_desktop_and_documents_over_noisy_downloads(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-3 regression: under the 500-entry budget, a 600-file ``Downloads/``
+    sibling and macOS ``Library/`` root directory never starve ``Desktop/`` or
+    ``Documents/`` deliverables from ``baseline_stats`` or ``initial_fingerprints``."""
+    import zipfile
+
+    home = tmp_path / "home"
+    home.mkdir()
+
+    # Populate noisy Downloads/ (600 files) and macOS Library/ BEFORE Desktop/Documents.
+    downloads = home / "Downloads"
+    downloads.mkdir()
+    for idx in range(600):
+        (downloads / f"archive_{idx:04d}.txt").write_text("noise\n", encoding="utf-8")
+
+    library = home / "Library" / "Caches"
+    library.mkdir(parents=True)
+    for idx in range(200):
+        (library / f"cache_{idx:04d}.dat").write_text("os-cache\n", encoding="utf-8")
+
+    desktop = home / "Desktop"
+    desktop.mkdir()
+    pptx_path = desktop / "q1_board_deck.pptx"
+    with zipfile.ZipFile(pptx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "ppt/presentation.xml",
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+            ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+        )
+        zf.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1"'
+            ' Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"'
+            ' Target="slides/slide1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+            ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<p:cSld><p:spTree>"
+            '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            "<p:grpSpPr/>"
+            "<p:sp>"
+            '<p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            "<a:p><a:r><a:t>Q1 Board Deck</a:t></a:r></a:p>"
+            "</p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:sld>",
+        )
+
+    documents = home / "Documents"
+    documents.mkdir()
+    doc_tex = documents / "summary.tex"
+    doc_tex.write_text(
+        r"\begin{itemize}\item Revenue up\end{itemize}",
+        encoding="utf-8",
+    )
+
+    baseline_stats, fps = capture_workspace_baseline(home, max_entries=500, max_wall_ms=500.0)
+
+    assert "Desktop/q1_board_deck.pptx" in baseline_stats
+    assert "Desktop/q1_board_deck.pptx" in fps
+    assert fps["Desktop/q1_board_deck.pptx"].kind == "pptx"
+    assert fps["Desktop/q1_board_deck.pptx"].slide_count == 1
+    assert "Documents/summary.tex" in baseline_stats
+    assert "Documents/summary.tex" in fps
+    assert fps["Documents/summary.tex"].kind == "tex"
+    assert not any(rel.startswith("Library/") for rel in baseline_stats)

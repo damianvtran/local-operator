@@ -83,6 +83,14 @@ DEFAULT_GIT_TIMEOUT_S = 2.0
 DEFAULT_BASELINE_MAX_ENTRIES = 500
 DEFAULT_BASELINE_MAX_WALL_MS = 25.0
 DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
+#: Root-level subdirectories prioritized at the front of
+#: :func:`capture_workspace_baseline` BFS so noisy sibling folders (e.g.
+#: ``Downloads/`` with hundreds of files) never starve primary deliverable
+#: directories under the 500-entry / 25 ms budget.
+_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
+#: Root-level OS stub/system directories skipped during
+#: :func:`capture_workspace_baseline` (Linux XDG ``Templates/`` and macOS ``Library/``).
+_BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
 #: Hard cap on pre-mutation structural fingerprints retained per turn (<6 KiB).
 MAX_PRE_MUTATION_FINGERPRINTS = 32
 #: Upper clock-skew slack (2 s) on passive mtime delta scans so future-dated OS
@@ -1201,18 +1209,25 @@ def capture_workspace_baseline(
 ) -> tuple[dict[str, tuple[int, int]], dict[str, StructuralFingerprint]]:
     """Bounded off-loop turn-start snapshot of workspace file stats & structural fingerprints.
 
-    Walks non-hidden user directories under ``cwd`` (skipping runtime subpaths,
-    hidden directories, lock/temp filenames, sensitive paths, and XDG
-    ``Templates/``) within ``max_entries`` and ``max_wall_ms``, returning
+    Walks non-hidden user directories under ``cwd`` (prioritizing root
+    ``Desktop/`` and ``Documents/`` ahead of noisy siblings such as
+    ``Downloads/``, and skipping runtime subpaths, hidden directories,
+    lock/temp filenames, sensitive paths, XDG ``Templates/``, and macOS
+    ``Library/``) within ``max_entries`` and ``max_wall_ms``, returning
     ``(baseline_stats, initial_fingerprints)``. Captures up to
     ``max_fingerprints`` structural fingerprints for existing ``.pptx``,
     ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex`` deliverables while wall budget
     remains.
     """
     scan_start = time.monotonic()
-    deadline = scan_start + max(0.001, float(max_wall_ms) / 1000.0)
+    budget_s = max(0.001, float(max_wall_ms) / 1000.0)
+    deadline = scan_start + budget_s
     entry_limit = max(1, int(max_entries))
     fp_limit = max(0, int(max_fingerprints))
+    # Reserve up to 25% (capped at 5 ms) of wall budget for fingerprinting
+    # discovered deliverables so a slow trailing sibling (e.g. Downloads/)
+    # never starves Desktop/Documents fingerprinting under the wall cap.
+    fp_reserve_s = min(0.005, budget_s * 0.25) if fp_limit > 0 else 0.0
 
     try:
         cwd_path = Path(cwd).expanduser()
@@ -1224,19 +1239,31 @@ def capture_workspace_baseline(
 
     baseline_stats: dict[str, tuple[int, int]] = {}
     fp_candidates: list[tuple[str, Path]] = []
-    dirs: deque[Path] = deque([resolved_cwd])
+    priority_dirs: deque[Path] = deque()
+    other_dirs: deque[Path] = deque([resolved_cwd])
     visited_dirs: set[str] = {str(resolved_cwd)}
     scanned = 0
+    priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
 
-    while dirs:
-        if scanned >= entry_limit or time.monotonic() >= deadline:
+    while priority_dirs or other_dirs:
+        walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
+        if scanned >= entry_limit or time.monotonic() >= walk_deadline:
             break
-        current_dir = dirs.popleft()
+        if priority_dirs:
+            current_dir = priority_dirs.popleft()
+            is_priority = True
+        else:
+            current_dir = other_dirs.popleft()
+            is_priority = False
+        is_root = current_dir == resolved_cwd
+        root_priority_children: list[tuple[int, Path]] = []
+        root_other_children: list[tuple[str, Path]] = []
         try:
             with os.scandir(current_dir) as it:
                 for entry in it:
                     scanned += 1
-                    if scanned > entry_limit or time.monotonic() >= deadline:
+                    walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
+                    if scanned > entry_limit or time.monotonic() >= walk_deadline:
                         break
                     entry_name = entry.name
                     if entry_name in SKIP_DIR_NAMES or entry_name.startswith("."):
@@ -1245,7 +1272,7 @@ def capture_workspace_baseline(
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if current_dir == resolved_cwd and entry_name == "Templates":
+                            if is_root and entry_name in _BASELINE_SKIP_ROOT_DIRS:
                                 continue
                             child_dir = Path(entry.path)
                             if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
@@ -1253,7 +1280,16 @@ def capture_workspace_baseline(
                             dir_key = str(child_dir)
                             if dir_key not in visited_dirs:
                                 visited_dirs.add(dir_key)
-                                dirs.append(child_dir)
+                                if is_root:
+                                    rank = priority_rank.get(entry_name)
+                                    if rank is not None:
+                                        root_priority_children.append((rank, child_dir))
+                                    else:
+                                        root_other_children.append((entry_name.lower(), child_dir))
+                                elif is_priority:
+                                    priority_dirs.append(child_dir)
+                                else:
+                                    other_dirs.append(child_dir)
                         elif entry.is_file(follow_symlinks=False):
                             if _is_ephemeral_or_lock_filename(entry_name) or _is_sensitive_path(
                                 entry.path
@@ -1279,6 +1315,12 @@ def capture_workspace_baseline(
                         continue
         except OSError:
             continue
+
+        if is_root:
+            for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
+                priority_dirs.append(child_dir)
+            for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
+                other_dirs.append(child_dir)
 
     initial_fingerprints: dict[str, StructuralFingerprint] = {}
     for rel_path, file_path in fp_candidates:
