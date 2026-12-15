@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "relay.transcript",
-  "history_sha256": "7cc55c514759ef2de66d27bd6464b1ac6a7e20d6442dcf9833cd66952d291356",
+  "history_sha256": "698fdea604325649302d2514189c0b4627439c441bc878237a7abedf0893bd59",
   "entries": [
     {
       "locale": "ur",
@@ -284,6 +284,42 @@
       "status": "passed",
       "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
       "note": "One addition vs 6607277d0268. چیک لسٹ has feminine agreement in نہیں ہو سکی۔ The respectful دوبارہ کوشش کریں۔ follows in logical RTL order, with Urdu stops and no mixed-direction tokens. Exact render_record; 48 Rich cells, no cap. No app layout claim."
+    },
+    {
+      "locale": "ur",
+      "namespace": "relay.transcript",
+      "source_sha256": "2fa2f42a4b0aff87d8630fffc796bb047b5f1028eed7913c271490efd16c9d27",
+      "target_sha256": "447a2384ddc24fd581fa793f370a2e81d54fc1f638e5bfcd67c550ed03437641",
+      "context_sha256": "7efb3e005f38758d9d3212482039e2786d016df03ffbb31fa38216c8c6dc1c2e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "1c709a16978f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "provenance": "Identity and actual model from manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "795366f6850e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.transcript.todos.progress",
+        "relay.transcript.todos.active",
+        "relay.transcript.todos.paused",
+        "relay.transcript.todos.pending",
+        "relay.transcript.todos.done",
+        "relay.transcript.todos.blocked",
+        "relay.transcript.todos.dropped"
+      ],
+      "note": "R1: 7 new keys. Invariant کام after the Latin ratio. موقوف is paused, مسدود blocked, چھوڑ دیا گیا dropped rather than مکمل. Logical RTL order without embedded controls. Evidence: i18n/audits/evidence/ur/relay.transcript/inline-relay-todos-795366f6850e/record.json"
     }
   ]
 }
