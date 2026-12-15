@@ -50,12 +50,14 @@ importable without side effects.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import io
 import json
 import os
 import reprlib
 import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -92,6 +94,24 @@ from local_operator.session.variable_ops import (
 STREAM_CHAR_LIMIT = 1_000_000
 DISPLAY_CHAR_LIMIT = 256_000
 TRUNCATED_MARKER = "\n[…worker output truncated before protocol serialization]"
+
+#: Per-cell ``show_image()`` caps. Four images at 3 MiB raw each encode to
+#: 16 MiB base64; keeping the serialized ``images`` JSON under 16 MiB (with a
+#: 32 KiB margin for secret-scrubbing caption expansion) guarantees the total
+#: response stays comfortably inside the parent's 32 MiB ``_PROTOCOL_FRAME_LIMIT``
+#: even alongside worst-case JSON-escaped stdout/stderr/display payloads.
+IMAGE_MAX_COUNT = 4
+IMAGE_MAX_RAW_BYTES = 3 * 1024 * 1024
+IMAGE_SOURCE_MAX_BYTES = 16 * 1024 * 1024
+IMAGE_CAPTION_CHAR_LIMIT = 512
+IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
+#: Matches ``local_operator.imaging.IMAGE_MAX_PIXELS`` without eagerly
+#: importing ``imaging`` / Pillow in the worker.
+_IMAGE_SHRINK_MAX_PIXELS = 50_000_000
+#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` so worker-side
+#: downscaling for >3 MiB inputs preserves full parent-side fidelity up to 1280px.
+_IMAGE_SHRINK_MAX_EDGE = 1280
+_IMAGE_SHRINK_MIN_EDGE = 256
 
 #: The protocol's own stdout, captured at import BEFORE any request can
 #: redirect ``sys.stdout``. Streaming frames are written through this handle so
@@ -889,6 +909,319 @@ class _DisplaySink:
         return self.items
 
 
+class _ImageSink:
+    """Per-cell bounded image channel for ``show_image()``.
+
+    Lifecycle matches :class:`_DisplaySink`: freshly instantiated per request in
+    ``_handle`` and closed in ``finally:`` so stale references or detached
+    threads from an earlier cell cannot leak images into a later response.
+    """
+
+    def __init__(
+        self,
+        max_count: int = IMAGE_MAX_COUNT,
+        max_raw_bytes: int = IMAGE_MAX_RAW_BYTES,
+        ipc_budget_bytes: int = IMAGE_IPC_BUDGET_BYTES,
+    ) -> None:
+        self.max_count = max_count
+        self.max_raw_bytes = max_raw_bytes
+        self.ipc_budget_bytes = ipc_budget_bytes
+        self.items: list[dict[str, Any]] = []
+        self._ipc_bytes = 2  # JSON array brackets "[]"
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def is_full(self) -> bool:
+        return len(self.items) >= self.max_count
+
+    def remaining_raw_budget(self, caption: str, max_edge: int | None) -> int:
+        """Largest raw byte length whose encoded JSON entry fits the IPC budget."""
+        # Exact overhead of the entry excluding base64 bytes (plus comma/space).
+        shell = {"data_b64": "", "caption": caption, "max_edge": max_edge}
+        overhead = len(json.dumps(shell).encode("utf-8")) + 2
+        remaining_b64 = self.ipc_budget_bytes - self._ipc_bytes - overhead
+        if remaining_b64 <= 0:
+            return 0
+        # Base64 encodes every 3 raw bytes into 4 ASCII bytes (rounded up).
+        return (remaining_b64 // 4) * 3
+
+    def add(self, raw: bytes, caption: str, max_edge: int | None) -> tuple[bool, int]:
+        """Append one captured image if within count and IPC budget.
+
+        Returns ``(accepted, slot_index_1_based)``.
+        """
+        if self._closed:
+            raise RuntimeError(
+                "show_image() reference expired; call show_image() directly in the current cell."
+            )
+        if len(self.items) >= self.max_count:
+            return False, len(self.items)
+        data_b64 = base64.b64encode(raw).decode("ascii")
+        entry: dict[str, Any] = {
+            "data_b64": data_b64,
+            "caption": caption,
+            "max_edge": max_edge,
+        }
+        entry_bytes = len(json.dumps(entry).encode("utf-8")) + (2 if self.items else 0)
+        if self._ipc_bytes + entry_bytes > self.ipc_budget_bytes:
+            return False, len(self.items)
+        self.items.append(entry)
+        self._ipc_bytes += entry_bytes
+        return True, len(self.items)
+
+    def close(self) -> None:
+        self._closed = True
+
+    def finish(self) -> list[dict[str, Any]]:
+        return list(self.items)
+
+
+def _shrink_image_for_ipc(
+    raw: bytes, target_bytes: int, *, max_edge_hint: int | None = None
+) -> bytes | None:
+    """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow.
+
+    Only called when a valid source exceeds ``target_bytes`` (never on the
+    normal ``<= 3 MiB`` path), so workers that never send oversized images pay
+    zero Pillow import cost and preserve original bytes verbatim for parent
+    ``source_sha256`` hashing.
+    """
+    if target_bytes <= 0:
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            width, height = opened.size
+            if width <= 0 or height <= 0 or width * height > _IMAGE_SHRINK_MAX_PIXELS:
+                return None
+            opened.load()
+            image = ImageOps.exif_transpose(opened)
+    except Exception:  # noqa: BLE001 — unreadable/corrupt bytes fall back to caller's error
+        return None
+
+    base_edge = _IMAGE_SHRINK_MAX_EDGE
+    if max_edge_hint is not None:
+        base_edge = max(_IMAGE_SHRINK_MIN_EDGE, min(max_edge_hint, _IMAGE_SHRINK_MAX_EDGE))
+
+    edges: list[int] = [base_edge]
+    for fallback in (1024, 768, 512, 384, _IMAGE_SHRINK_MIN_EDGE):
+        if fallback < base_edge:
+            edges.append(fallback)
+
+    for edge in edges:
+        cur = image
+        long_edge = max(cur.size)
+        if long_edge > edge:
+            scale = edge / long_edge
+            new_size = (max(1, round(cur.width * scale)), max(1, round(cur.height * scale)))
+            cur = cur.resize(new_size, Image.Resampling.LANCZOS)
+
+        # Try lossless PNG first at the top edge so charts/diagrams stay crisp.
+        if edge == base_edge:
+            png_img = cur if cur.mode in ("L", "LA", "RGB", "RGBA") else cur.convert("RGB")
+            buf = io.BytesIO()
+            try:
+                png_img.save(buf, format="PNG", optimize=True)
+                encoded = buf.getvalue()
+                if len(encoded) <= target_bytes:
+                    return encoded
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Fall back to JPEG (compositing alpha onto white so transparent plots
+        # never render onto black).
+        if cur.mode in ("RGBA", "LA") or (cur.mode == "P" and "transparency" in cur.info):
+            rgba = cur.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.getchannel("A"))
+            jpeg_img = flat
+        elif cur.mode not in ("L", "RGB"):
+            jpeg_img = cur.convert("RGB")
+        else:
+            jpeg_img = cur
+
+        for quality in (85, 75, 60):
+            buf = io.BytesIO()
+            try:
+                jpeg_img.save(buf, format="JPEG", quality=quality, optimize=True)
+                encoded = buf.getvalue()
+                if len(encoded) <= target_bytes:
+                    return encoded
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
+def _capture_image_bytes(source: Any) -> bytes:
+    """Capture raw image bytes from ``source`` immediately at call time.
+
+    Reading files, snapshotting buffers, and encoding PIL/matplotlib objects
+    inside ``show_image()`` ensures temporary files deleted or objects mutated
+    before cell exit still deliver intact images to the parent.
+    """
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        path_label = os.fsdecode(path)
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"show_image: file not found: {path_label}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"show_image: path is not a regular file: {path_label}")
+        if st.st_size > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: file too large ({st.st_size:,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes): {path_label}"
+            )
+        with open(path, "rb") as handle:
+            raw = handle.read(IMAGE_SOURCE_MAX_BYTES + 1)
+        if not raw:
+            raise ValueError(f"show_image: file is empty: {path_label}")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: file too large (>{IMAGE_SOURCE_MAX_BYTES:,} bytes): {path_label}"
+            )
+        return raw
+
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        nbytes = source.nbytes if isinstance(source, memoryview) else len(source)
+        if nbytes == 0:
+            raise ValueError("show_image: image bytes are empty")
+        if nbytes > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: image bytes too large ({nbytes:,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes)"
+            )
+        return bytes(source)
+
+    # Duck-typed matplotlib.figure.Figure — checked without importing matplotlib.
+    savefig = getattr(source, "savefig", None)
+    if callable(savefig):
+        buf = io.BytesIO()
+        savefig(buf, format="png", bbox_inches="tight", dpi=150)
+        raw = buf.getvalue()
+        if not raw:
+            raise ValueError("show_image: figure savefig() produced empty output")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: rendered figure too large ({len(raw):,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes)"
+            )
+        return raw
+
+    # Duck-typed PIL.Image.Image — checked without eagerly importing PIL.
+    save = getattr(source, "save", None)
+    if callable(save) and hasattr(source, "size"):
+        buf = io.BytesIO()
+        try:
+            save(buf, format="PNG")
+        except (OSError, ValueError):
+            convert = getattr(source, "convert", None)
+            if not callable(convert):
+                raise
+            buf = io.BytesIO()
+            converted: Any = convert("RGB")
+            converted.save(buf, format="PNG")
+        raw = buf.getvalue()
+        if not raw:
+            raise ValueError("show_image: image save() produced empty output")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: encoded image too large ({len(raw):,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes)"
+            )
+        return raw
+
+    raise TypeError(
+        f"show_image: unsupported source type {type(source).__name__}; "
+        "expected a file path, bytes/bytearray/memoryview, PIL Image, or matplotlib Figure"
+    )
+
+
+def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
+    """Per-request ``show_image`` builtin queuing model-visible images in ``sink``.
+
+    Rebound on every request alongside ``display`` and ``tool`` so images from
+    cell N never leak into cell N+1 and stale aliases fail loudly once the cell
+    finishes.
+    """
+
+    def show_image(source: Any, caption: str = "", *, max_edge: int | None = None) -> str:
+        """Attach an image to this eval call's result for the model to inspect."""
+        if threading.get_ident() != _EXECUTION_THREAD:
+            raise RuntimeError("show_image() requires the foreground eval execution thread.")
+        if _BACKGROUND_CELL:
+            raise RuntimeError(
+                "show_image() is unavailable in this eval context: a background kernel "
+                "cannot attach images to a turn. Run this cell in the foreground, or save "
+                "the image to a file and inspect it with read."
+            )
+        if sink.closed:
+            raise RuntimeError(
+                "show_image() reference expired; call show_image() directly in the current cell."
+            )
+        if max_edge is not None:
+            if isinstance(max_edge, bool) or not isinstance(max_edge, int):
+                raise TypeError(
+                    f"show_image: max_edge must be a positive int or None, "
+                    f"not {type(max_edge).__name__}"
+                )
+            if max_edge <= 0:
+                raise ValueError(f"show_image: max_edge must be a positive int, got {max_edge}")
+
+        if caption is None:
+            clean_caption = ""
+        else:
+            clean_caption = " ".join(str(caption).splitlines()).strip()
+            if len(clean_caption) > IMAGE_CAPTION_CHAR_LIMIT:
+                clean_caption = clean_caption[: IMAGE_CAPTION_CHAR_LIMIT - 1].rstrip() + "…"
+
+        if sink.is_full():
+            return (
+                f"Image limit reached ({sink.max_count} images per eval call); "
+                "skipped extra image. Combine visuals or inspect remaining images "
+                "in a follow-up call."
+            )
+
+        raw = _capture_image_bytes(source)
+        ipc_raw_cap = sink.remaining_raw_budget(clean_caption, max_edge)
+        effective_cap = min(sink.max_raw_bytes, ipc_raw_cap)
+
+        if len(raw) > effective_cap:
+            shrunk = _shrink_image_for_ipc(raw, effective_cap, max_edge_hint=max_edge)
+            if shrunk is not None and len(shrunk) <= effective_cap:
+                raw = shrunk
+            elif len(raw) > sink.max_raw_bytes:
+                raise ValueError(
+                    f"show_image: image is {len(raw):,} bytes, exceeding the "
+                    f"{sink.max_raw_bytes:,}-byte per-image limit and could not be "
+                    "downscaled to fit"
+                )
+            else:
+                return (
+                    "Image IPC payload limit reached for this eval call; "
+                    "skipped image to stay within protocol frame bounds."
+                )
+
+        accepted, slot = sink.add(raw, clean_caption, max_edge)
+        if not accepted:
+            return (
+                f"Image limit reached ({sink.max_count} images per eval call); "
+                "skipped extra image."
+            )
+        suffix = f": {clean_caption}" if clean_caption else ""
+        return f"Queued image {slot}/{sink.max_count} ({len(raw)} bytes){suffix}"
+
+    return show_image
+
+
 #: Filename stamped into compiled code so tracebacks name the tool's cell
 #: instead of a real path the model never wrote (or worse, one it did).
 _FILENAME = "<eval>"
@@ -904,11 +1237,16 @@ call are still present in the next. The kernel runs in the session's working
 directory. Use display(value) to show a value to the USER only — it is never
 added to the model's context.
 
+Use show_image(source, caption='', *, max_edge=None) in foreground calls to
+return up to 4 images per call directly to the model's context. Accepts a file
+path, bytes/bytearray/memoryview, PIL Image, or matplotlib Figure; max_edge
+clamps to 256..1280px (default 1024px).
+
 secrets["NAME"] retrieves a stored secret from the encrypted long-term store
 (`lop secret list` names them). The value stays in this process: it is scrubbed
-out of stdout, stderr, display and the cell's result, so use it directly in the
-call that needs it and never print it. `import secrets` still gets the stdlib
-module, as usual.
+out of stdout, stderr, display, show_image captions and the cell's result, so
+use it directly in the call that needs it and never print it. `import secrets`
+still gets the stdlib module, as usual.
 """
 
 
@@ -1230,8 +1568,10 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
     # and the mark only chooses which refusal ``tool()`` gives.
     _BACKGROUND_CELL = bool(request.get("background"))
     display_sink = _DisplaySink(DISPLAY_CHAR_LIMIT)
-    # Rebound per request (see _make_display).
+    image_sink = _ImageSink(IMAGE_MAX_COUNT, IMAGE_MAX_RAW_BYTES)
+    # Rebound per request (see _make_display / _make_show_image).
     namespace["display"] = _make_display(display_sink)
+    namespace["show_image"] = _make_show_image(image_sink)
     namespace["tool"] = _call_tool
     global _ACTIVE_BRIDGE
     _ACTIVE_BRIDGE = (str(request.get("id", "")), bool(request.get("tool_bridge")))
@@ -1295,6 +1635,7 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         # tool calls between cells using an expired turn's authority.
         _ACTIVE_BRIDGE = ("", False)
         _CELL_STDOUT = None
+        image_sink.close()
         if bound_secrets is not None:
             bound_secrets._clear_overlay()
     # RELEASE WHAT THE WINDOW HELD BACK, before the response is assembled. A
@@ -1323,6 +1664,14 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         "error": _scrub_secrets(error) if error is not None else None,
         "result": _scrub_secrets(result) if result is not None else None,
         "display": [_scrub_secrets(item) for item in display_sink.finish()],
+        "images": [
+            {
+                "data_b64": item["data_b64"],
+                "caption": _scrub_secrets(item["caption"]),
+                "max_edge": item["max_edge"],
+            }
+            for item in image_sink.finish()
+        ],
         # The failed ``tool()`` calls this cell made, for the parent's result
         # text. Structured (not pre-rendered) so the parent owns the wording
         # and the tests can assert on the data, not on prose. Scrubbed at the
