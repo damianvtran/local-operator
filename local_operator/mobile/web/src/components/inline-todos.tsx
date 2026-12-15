@@ -1,5 +1,5 @@
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { revealRow } from "../lib/stream-reveal";
+import { revealRow, revealRowUpdate } from "../lib/stream-reveal";
 import { cn } from "../lib/cn";
 import { projectTurnTodos, todoPreview } from "../lib/inline-todos";
 import { messageRuntime, useLocaleSnapshot } from "../store";
@@ -16,49 +16,74 @@ const statusKeys = {
 	dropped: "relay.transcript.todos.dropped",
 } as const;
 
-function Step({ item, focus, running, reveal }: {
+function Step({ item, focus, running, reveal, onPress }: {
 	item: TodoItem;
 	focus: boolean;
 	running: boolean;
 	reveal: (node: HTMLLIElement | null) => void;
+	onPress: (button: HTMLButtonElement) => void;
 }) {
 	const { status } = item;
+	const id = useId();
+	const [open, setOpen] = useState(false);
+	const row = useRef<HTMLLIElement>(null);
+	const previous = useRef({ status, reason: item.reason, focus });
+	useLayoutEffect(() => {
+		if (!row.current) return;
+		const before = previous.current;
+		if (before.status !== status || before.reason !== item.reason || before.focus !== focus) {
+			revealRowUpdate(row.current);
+		} else reveal(row.current);
+		previous.current = { status, reason: item.reason, focus };
+	}, [status, item.reason, focus, reveal]);
 	const spinning = focus && running;
 	// The fallback wheel is a reading cue, not an agent selection. Only a
 	// real start operation is announced as work in progress.
 	const state = focus && !running ? "paused" : spinning && item.active ? "active" : status;
 	return (
-		<li ref={reveal} data-todo-status={status} data-todo-focus={focus ? spinning ? "live" : "paused" : undefined}
-			className={cn("flex min-w-0 items-start gap-2 py-1 text-body-sm",
-				status === "done" || status === "dropped" ? "text-ink-dim" : "text-ink")}>
-			<span aria-hidden className={cn("flex h-[1lh] w-4 shrink-0 items-center justify-center",
-				status === "blocked" ? "text-warning" : "text-ink-dim")}>
-				{spinning ? <Spinner className="size-3.5 motion-reduce:animate-none" /> : (
-					<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
-						strokeLinecap="round" strokeLinejoin="round" className="size-4">
-						{!focus && <circle cx="8" cy="8" r="6.25" />}
-						{status === "done" && <path d="m5 8 2 2 4-4" />}
-						{status === "dropped" && <path d="M5 8h6" />}
-						{status === "blocked" && <path d="M8 5v3m0 2.5v.1" />}
-						{focus && <path d="M6 4v8m4-8v8" strokeWidth="2.5" />}
-					</svg>
-				)}
-			</span>
-			<span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">
-				<span className="sr-only">{messageRuntime.t(statusKeys[state])} </span>
-				<bdi className={status === "dropped" ? "line-through" : undefined}>{item.text}</bdi>
-				{status === "blocked" && item.reason && <bdi className="block text-ink-muted">{item.reason}</bdi>}
-			</span>
+		<li ref={row} data-todo-status={status} data-todo-focus={focus ? spinning ? "live" : "paused" : undefined}>
+			<button type="button" id={`${id}-step`} data-todo-anchor={id} aria-expanded={open} aria-controls={id}
+				onClick={event => {
+					onPress(event.currentTarget);
+					setOpen(value => !value);
+				}}
+				className={cn("flex min-h-11 w-full min-w-0 items-start gap-2 rounded-md py-3 text-start text-body-sm hover:bg-surface active:bg-surface",
+					status === "done" || status === "dropped" ? "text-ink-dim" : "text-ink")}>
+				<span aria-hidden className={cn("flex h-[1lh] w-4 shrink-0 items-center justify-center",
+					status === "blocked" ? "text-warning" : "text-ink-dim")}>
+					{spinning ? <Spinner className="size-3.5 motion-reduce:animate-none" /> : (
+						<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
+							strokeLinecap="round" strokeLinejoin="round" className="size-4">
+							{!focus && <circle cx="8" cy="8" r="6.25" />}
+							{status === "done" && <path d="m5 8 2 2 4-4" />}
+							{status === "dropped" && <path d="M5 8h6" />}
+							{status === "blocked" && <path d="M8 5v3m0 2.5v.1" />}
+							{focus && <path d="M6 4v8m4-8v8" strokeWidth="2.5" />}
+						</svg>
+					)}
+				</span>
+				<span id={id} className={cn("min-w-0 flex-1", open ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate")}>
+					<span className="sr-only">{messageRuntime.t(statusKeys[state])} </span>
+					<bdi className={status === "dropped" ? "line-through" : undefined}>{item.text}</bdi>
+					{status === "blocked" && item.reason && (
+						<span className={cn("text-ink-muted", open && "block")}>
+							{!open && " — "}<bdi>{item.reason}</bdi>
+						</span>
+					)}
+				</span>
+				<InlineChevron open={open} className="h-[1lh] text-ink-dim" />
+			</button>
 		</li>
 	);
 }
 
-function InlineTodos({ phases, live, running, open, onPress }: {
+function InlineTodos({ phases, live, running, open, onPress, onStepPress }: {
 	phases: TodoPhase[];
 	live: boolean;
 	running: boolean;
 	open: boolean;
 	onPress: (button: HTMLButtonElement) => void;
+	onStepPress: (button: HTMLButtonElement) => void;
 }) {
 	useLocaleSnapshot();
 	const id = useId();
@@ -70,8 +95,8 @@ function InlineTodos({ phases, live, running, open, onPress }: {
 		"aria-controls": id,
 		onClick: (event: React.MouseEvent<HTMLButtonElement>) => onPress(event.currentTarget),
 	};
-	// The section owns the first fade. Later mounts (a new item or a changed
-	// visual state) use the transcript's one-shot opacity reveal instead. No
+	// The section owns the first fade. Later steps and status updates
+	// use the transcript's one-shot opacity reveal instead. No
 	// timers, height transitions, or effects on identical streaming repaints.
 	const showing = live || open;
 	const mounted = useRef(false);
@@ -117,8 +142,8 @@ function InlineTodos({ phases, live, running, open, onPress }: {
 							counts.set(item.text, ordinal + 1);
 							if (preview && !keep.has(item)) return [];
 							const focused = focus.has(item);
-							const key = JSON.stringify([item.text, ordinal, item.status, item.reason, focused]);
-							return [<Step key={key} item={item} focus={focused} running={running} reveal={revealStep} />];
+							const key = JSON.stringify([item.text, ordinal]);
+							return [<Step key={key} item={item} focus={focused} running={running} reveal={revealStep} onPress={onStepPress} />];
 						});
 						if (!rows.length) return null;
 						return <div key={`${index}:${phase.name}`}>
@@ -155,7 +180,7 @@ export function useInlineTodos({ entries, todos, scope, live, blocked, onPress }
 		const active = live && plan.owner === owner;
 		const key = `${active ? "live" : "closed"}:${plan.owner}`;
 		const view = <InlineTodos key={key} phases={plan.phases} live={active} running={active && !blocked}
-			open={expanded.keys.has(key)} onPress={button => {
+			open={expanded.keys.has(key)} onStepPress={onPress} onPress={button => {
 				onPress(button);
 				setExpanded(prev => {
 					const keys = new Set(prev.keys);

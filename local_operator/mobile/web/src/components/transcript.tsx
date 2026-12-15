@@ -1505,6 +1505,9 @@ export function Transcript({
 				top: button.getBoundingClientRect().top - el.getBoundingClientRect().top,
 			};
 			pinnedRef.current = false;
+			// A step owns only its open state; the scroller must still get a
+			// layout pass to hold that pressed row, just like a trace disclosure.
+			setContentResized(n => n + 1);
 		},
 	});
 	// Only a trailing working bar follows the live plan. A later paragraph or
@@ -1815,8 +1818,10 @@ export function Transcript({
 		userPagedRef.current = true;
 		const el = scrollRef.current;
 		if (!el) return;
-		pinnedRef.current =
-			el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+		// One row back in a plan is already deliberate reading. Use the same
+		// subpixel tail tolerance as followScrollTop, not the normal 48px band.
+		const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+		pinnedRef.current = el.querySelector("[data-inline-todos]") ? gap <= 1 : gap < 48;
 		/* Back at the tail by ANY means — a flick, a drag, the chip's own jump,
 		   the keyboard re-pinning — so the way back is no longer needed, and the
 		   content key to measure new arrivals against is the one they are seeing. */
@@ -1874,7 +1879,8 @@ export function Transcript({
 	   reader moved by the rung's height). When the row the reader was nearest
 	   is gone (it was the one the window dropped), the next-nearest surviving
 	   row answers instead; when nothing survives, nothing is written. */
-	type AnchorRow = { id: string; top: number; bottom: number };
+	type AnchorRow = { id: string; top: number; bottom: number; step: boolean };
+	const previousScrollMax = useRef(0);
 	const anchorRows = useRef<AnchorRow[] | null>(null);
 	const prevFollowScrollTop = useRef(0);
 	const prevReserve = useRef(0);
@@ -1906,9 +1912,12 @@ export function Transcript({
 		const shiftRows = (shift: number) => {
 			for (const row of rows) { row.top -= shift; row.bottom -= shift; }
 		};
-		for (const candidate of el.querySelectorAll("[data-completion-anchor]")) {
+		// A reader inside a long plan is anchored to their step, not the
+		// nearest prose outside it when an external update inserts text above.
+		for (const candidate of el.querySelectorAll("[data-completion-anchor], [data-todo-anchor]")) {
 			const rect = candidate.getBoundingClientRect();
-			rows.push({ id: candidate.getAttribute("data-completion-anchor") ?? "", top: rect.top - box.top, bottom: rect.bottom - box.top });
+			const id = candidate.getAttribute("data-completion-anchor") ?? `todo:${candidate.id}`;
+			rows.push({ id, top: rect.top - box.top, bottom: rect.bottom - box.top, step: candidate.hasAttribute("data-todo-anchor") });
 		}
 		const pressed = pressedHeaderRef.current;
 		if (pressed) {
@@ -1946,7 +1955,12 @@ export function Transcript({
 					reserveEdge,
 				});
 				if (next !== null) {
-					el.scrollTop = next;
+					// The working bar can vanish below the plan at the same time
+					// prose lands above it. If holding the step would hit the end,
+					// keep the reader's prior gap instead of re-enabling tail follow.
+					const gap = previousScrollMax.current - scrollTop;
+					el.scrollTop = row.step && !pinnedRef.current && gap > 1 && max - next <= 1
+						? Math.max(0, max - gap) : next;
 					/* The recorded offsets describe the frame the writer just
 					   left: a scroll write moves every row by the same amount. */
 					const shift = next - scrollTop;
@@ -1955,6 +1969,7 @@ export function Transcript({
 			}
 		}
 		anchorRows.current = rows;
+		previousScrollMax.current = max;
 		prevFollowScrollTop.current = el.scrollTop;
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, inline.expanded, contentResized]);

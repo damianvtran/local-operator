@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
 import type { TodoPhase, TranscriptEntry } from "./types";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const row = (id: string, kind: TranscriptEntry["kind"], text = ""): TranscriptEntry => ({
 	id, kind, text, final: true, tool_call_id: "", tool_name: "", tool_state: "done",
@@ -107,6 +107,68 @@ it("does not hide excess parallel work, or carry previous starts past phase-scop
 	view.rerender(renderPlan([...progress, todo("scoped", { op: "start", items: ["Ship"], phase: "Delivery" })], true));
 	expect(view.container.querySelectorAll(".lo-spinner")).toHaveLength(1);
 	expect(view.container.querySelector('[data-todo-focus="live"]')?.textContent).toContain("Ship");
+});
+
+const longRows = [user, todo("many", { op: "init" })];
+const tall = (reason: string): TodoPhase[] => [{ name: "Todos", items: Array.from({ length: 18 }, (_, i) => ({
+	text: `Check ${i} ` + "unbroken".repeat(24), status: "blocked", reason: `${reason}\n${"more detail ".repeat(32)}`,
+})) }];
+
+it("bounds blocker-heavy previews and expands duplicate rows independently across updates", () => {
+	const phases = tall("Waiting");
+	phases[0].items[1].text = phases[0].items[0].text;
+	const view = render(renderPlan(longRows, true, phases));
+	const steps = () => view.container.querySelectorAll<HTMLButtonElement>("[data-inline-todos] li button");
+	expect(view.container.querySelectorAll("[data-inline-todos] li")).toHaveLength(6);
+	expect(steps()).toHaveLength(6);
+	const [first, second] = steps();
+	expect(first.getAttribute("aria-expanded")).toBe("false");
+	expect(first.querySelector(".truncate")?.textContent).toContain("Waiting");
+	fireEvent.click(first);
+	expect(first.getAttribute("aria-expanded")).toBe("true");
+	expect(first.querySelector(".truncate")).toBeNull();
+	expect(second.getAttribute("aria-expanded")).toBe("false");
+	const changed = structuredClone(phases);
+	changed[0].items[0].reason = "New evidence";
+	view.rerender(renderPlan(longRows, true, changed));
+	expect(steps()[0] === first).toBe(true);
+	expect(first.textContent).toContain("New evidence");
+	expect(first.getAttribute("aria-expanded")).toBe("true");
+	fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+	expect(steps()).toHaveLength(18);
+	expect(steps()[1] === second).toBe(true);
+	fireEvent.click(first);
+	expect(first.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("does not reclaim the tail on a remote update when the reader scrolled back one line", () => {
+	// Model the measured transition: prose inserts 81px above the plan,
+	// but the trailing work bar disappears, so the scroll range grows by 29.
+	let shift = 0;
+	let height = 1200;
+	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+		const el = this.closest<HTMLElement>(".lo-scroll");
+		if (!el || el === this) return new DOMRect();
+		const offset = this.hasAttribute("data-todo-anchor") ? 760 + shift : 0;
+		return new DOMRect(0, offset - el.scrollTop, 320, 44);
+	});
+	const wire = tall("Waiting");
+	const view = render(renderPlan(longRows, true, wire));
+	const el = view.container.querySelector<HTMLElement>(".lo-scroll")!;
+	Object.defineProperties(el, { scrollHeight: { get: () => height }, clientHeight: { value: 400 } });
+	el.scrollTop = 776;
+	fireEvent.scroll(el);
+	view.rerender(renderPlan(longRows, true, wire));
+	expect(el.scrollTop).toBe(776);
+	shift = 81;
+	height += 29;
+	view.rerender(renderPlan([...longRows, row("new", "assistant", "External update")], true, wire));
+	expect(el.scrollHeight - el.clientHeight - el.scrollTop).toBe(24);
+	fireEvent.scroll(el);
+	shift += 21;
+	height += 21;
+	view.rerender(renderPlan([...longRows, row("new", "assistant", "External update with more text")], true, wire));
+	expect(el.scrollHeight - el.clientHeight - el.scrollTop).toBe(24);
 });
 
 it("does not create plans from errors, reads, unowned mutations, or interrupted calls", () => {

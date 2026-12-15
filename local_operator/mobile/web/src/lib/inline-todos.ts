@@ -163,9 +163,11 @@ export function todoPreview(phases: TodoPhase[], live: boolean) {
 	const open = all.filter(t => t.status === "pending");
 	const focus = new Set(open.filter(t => t.active === true));
 	if (live && !focus.size && open.length) focus.add(open[0]);
-	const keep = new Set([...focus, ...all.filter(t => t.status === "blocked")]);
+	// A long queue of blockers must not take over the conversation. Preserve
+	// parallel work and at least one blocker, with the rest under Show more.
+	const blockers = all.filter(t => t.status === "blocked");
+	const keep = new Set([...focus, ...blockers.slice(0, Math.max(1, 6 - focus.size))]);
 	const closed = all.filter(t => t.status === "done" || t.status === "dropped").reverse();
-	// Six is the preview budget, not a cap on parallel work or blockers.
 	for (const item of [...closed.slice(0, 2), ...open, ...closed]) {
 		if (keep.size >= 6) break;
 		keep.add(item);
