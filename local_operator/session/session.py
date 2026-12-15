@@ -751,8 +751,8 @@ def _build_finisher_needs_fix_challenge(result: "FinisherResult") -> str:
     if result.checks_run:
         checks_summary = "; ".join(" ".join(str(c).split()) for c in result.checks_run[:4] if c)
         if checks_summary:
-            lines.append(f"Checks run: {checks_summary}")
-    lines.append(
+            lines.append(f"Checks run: {checks_summary}")  # i18n: ignore model-facing prompt
+    lines.append(  # i18n: ignore model-facing prompt
         "Fix ONLY the concrete defects above (proposing any required file/command edits "
         "through normal approval), directly verify the corrected output, and present "
         "an accurate final response."
@@ -31649,8 +31649,13 @@ class Session:
             model_selector=model,
         )
 
-    def _resolve_verifier_model(self, reasoning_effort: str | None) -> ModelSpec | None:
-        """Build a child ``ModelSpec`` capped at ``reasoning_effort``, or ``None``.
+    def _resolve_verifier_model(
+        self,
+        reasoning_effort: str | None,
+        *,
+        allow_raise: bool = False,
+    ) -> ModelSpec | None:
+        """Build a child ``ModelSpec`` adjusted to ``reasoning_effort``, or ``None``.
 
         WHY A REAL ``ModelSpec`` AND NEVER ``run_subagent(effort=...)``:
         ``run_subagent``'s ``effort`` argument is display metadata only — the
@@ -31658,10 +31663,14 @@ class Session:
         copy puts the resolved rung on every verifier provider request without
         mutating ``self._model``.
 
-        NEVER RAISES AN ALREADY-LOWER PARENT EFFORT. If the parent is already
-        running at or below the requested rung (e.g. parent ``low``, verifier
+        By default (``allow_raise=False``, used by passive Critic v5), NEVER
+        RAISES AN ALREADY-LOWER PARENT EFFORT: if the parent is already running
+        at or below the requested rung (e.g. parent ``low``, verifier
         ``medium``), return ``None`` so the verifier inherits the parent's model
-        and effort unchanged.
+        and effort unchanged. When ``allow_raise=True`` (used by the Gen 13
+        Independent Finisher), allows escalating above a lower parent rung
+        (strictly capped at ``"high"``, never ``"xhigh"``/``"max"``), returning
+        ``None`` only when the parent already matches the resolved rung.
         """
         if reasoning_effort is None:
             return None
@@ -31694,17 +31703,35 @@ class Session:
         resolved = resolve_effort_in(levels, default_effort, wanted)
         if resolved is None or resolved not in EFFORT_ORDER:
             return None
+        if allow_raise and EFFORT_ORDER.index(resolved) > EFFORT_ORDER.index("high"):
+            # Even when escalation is allowed (Finisher), strictly cap at "high"
+            # so sparse ladders can never jump above "high" to "xhigh"/"max".
+            capped_levels = tuple(
+                lvl
+                for lvl in levels
+                if lvl in EFFORT_ORDER and EFFORT_ORDER.index(lvl) <= EFFORT_ORDER.index("high")
+            )
+            if not capped_levels:
+                return None
+            resolved = resolve_effort_in(capped_levels, None, "high")
+            if resolved is None or resolved not in EFFORT_ORDER:
+                return None
         parent_current = getattr(parent, "reasoning_effort", None)
         if not parent_current or parent_current not in EFFORT_ORDER:
             if default_effort in levels and default_effort in EFFORT_ORDER:
                 parent_current = default_effort
             else:
                 parent_current = None
-        if parent_current is not None and EFFORT_ORDER.index(parent_current) <= EFFORT_ORDER.index(
-            resolved
-        ):
-            # Parent is already at or below the requested ceiling; keep it.
-            return None
+        if parent_current is not None:
+            parent_idx = EFFORT_ORDER.index(parent_current)
+            resolved_idx = EFFORT_ORDER.index(resolved)
+            if allow_raise:
+                if parent_idx == resolved_idx:
+                    # Parent is already at the exact requested rung; keep it.
+                    return None
+            elif parent_idx <= resolved_idx:
+                # Parent is already at or below the requested ceiling; keep it.
+                return None
         update: dict[str, Any] = {"reasoning_effort": resolved}
         if used_fallback_ladder and levels:
             # ``providers/clients.py:_reasoning_effort`` re-checks the effort
@@ -32360,7 +32387,7 @@ class Session:
         mode) on default interactive manual-approval sessions so no surprise approval
         popups fire after the assistant finishes answering.
         """
-        if self._yolo:
+        if self._yolo and self._request_approval is None:
             return True
         if self._declared_tools_unattended and self._declared_tools:
             return True
@@ -32443,6 +32470,7 @@ class Session:
         approval prompts ever fire after the assistant finishes answering.
         """
         from local_operator import memory_guard
+        from local_operator.harness.completion_gate import detect_self_reported_caveats
         from local_operator.harness.finisher import (
             FINISH_QA_TOOL_NAME,
             FINISHER_ROLE,
@@ -32457,6 +32485,7 @@ class Session:
             build_finisher_tool_gate,
             finisher_ceiling,
             finisher_profile,
+            resolve_finisher_effort,
         )
         from local_operator.harness.subagent import ChildSurface, run_subagent
         from local_operator.harness.verifier import CANCEL_JOIN_S
@@ -32467,6 +32496,9 @@ class Session:
         started = time.monotonic()
 
         # Cap Finisher effort at "high" — never "xhigh"/"max" even if explicitly passed.
+        # Normalize ``"adaptive"`` here as well so direct callers of
+        # ``run_completion_finisher(reasoning_effort="adaptive")`` resolve cleanly
+        # via ``resolve_finisher_effort`` instead of bypassing the cap.
         parent_effort_norm = (
             str(
                 getattr(self._model, "reasoning_effort", None)
@@ -32481,13 +32513,34 @@ class Session:
             wanted = str(reasoning_effort).strip().lower()
             if wanted in ("", "inherit"):
                 effective_effort = "high" if parent_effort_norm in ("xhigh", "max") else None
+            elif wanted == "adaptive":
+                effective_effort = resolve_finisher_effort(
+                    parent_effort=parent_effort_norm or None,
+                    has_unresolved_caveats=bool(detect_self_reported_caveats(claim or "")),
+                    guardrail_blocks=0,
+                )
             elif wanted in ("xhigh", "max"):
                 effective_effort = "high"
             else:
                 effective_effort = wanted
         else:
             effective_effort = "high" if parent_effort_norm in ("xhigh", "max") else None
-        reported_effort = effective_effort or (parent_effort_norm or "inherit")
+
+        # Resolve the actual child ModelSpec upfront (allowing Finisher to raise
+        # above a lower parent effort up to "high") and derive telemetry from the
+        # resolved child spec so wire behavior and ``reported_effort`` never diverge.
+        finisher_model = self._resolve_verifier_model(effective_effort, allow_raise=True)
+        resolved_child_model = finisher_model if finisher_model is not None else self._model
+        actual_child_effort = (
+            str(
+                getattr(resolved_child_model, "reasoning_effort", None)
+                or getattr(resolved_child_model, "reasoning_default_effort", None)
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        reported_effort = actual_child_effort or "inherit"
 
         def refused(reason: str, *, ended_by: str = "refused") -> FinisherResult:
             return FinisherResult(
@@ -32526,6 +32579,39 @@ class Session:
             for tool in self._tools
             if isinstance(getattr(tool, "name", None), str) and tool.name
         ]
+        # Preserve already-discovered deferred MCP tools (``_mcp_deferred_origins``)
+        # in the child's ``ChildSurface.ceiling`` so ``_resolve_tool_outside_inventory``
+        # allows calling them via ``resolve_deferred`` while still excluding
+        # ``ownTurnOnly`` servers, ``FINISHER_EXCLUDED_TOOLS``, and any undiscovered
+        # MCP servers/tools (enforced by ``restricted=True``).
+        if not audit_only and self.mcp_manager is not None:
+            deferred_origins = set(getattr(self, "_mcp_deferred_origins", ()) or ())
+            if deferred_origins:
+                from local_operator.mcp.config import server_own_turn_only
+
+                manager = self.mcp_manager
+                seen_tool_names = set(parent_tool_names)
+                for mcp_tool in manager.get_tools():
+                    tool_name = getattr(mcp_tool, "name", None)
+                    if (
+                        not isinstance(tool_name, str)
+                        or not tool_name
+                        or tool_name in seen_tool_names
+                    ):
+                        continue
+                    meta = manager.get_tool_meta(tool_name)
+                    if not isinstance(meta, dict):
+                        continue
+                    origin = (
+                        str(meta.get("server_name", "")),
+                        str(meta.get("mcp_tool_name", "")),
+                    )
+                    if origin not in deferred_origins:
+                        continue
+                    if server_own_turn_only(manager.get_server_config(origin[0])):
+                        continue
+                    parent_tool_names.append(tool_name)
+                    seen_tool_names.add(tool_name)
         ceiling = finisher_ceiling(parent_tool_names, audit_only=audit_only)
         no_shell_sandbox = False
         if audit_only:
@@ -32606,15 +32692,17 @@ class Session:
             if isinstance(final_screen, ImageContent) and bool((final_screen.data or "").strip())
             else None
         )
-        # Attach final desktop screenshot ONLY when visual audit is needed, a
-        # non-empty frame exists, and the model accepts images. Note that
-        # ``finisher_state.saw_image`` is updated ONLY by ``on_tool_result``,
-        # never by ``initial_images``, preserving Gate 3 for local deliverables.
+        # Attach final desktop screenshot whenever a non-empty frame is supplied
+        # and the model accepts images (e.g. GUI/browser turns even when
+        # ``needs_visual_audit`` is False). When ``has_local_visual_deliverables``
+        # is True, Gate 3 still requires inspecting an actual rendered deliverable
+        # image via a tool call (``initial_images`` alone never satisfies
+        # ``saw_image``); on pure GUI/browser visual turns with no local visual
+        # deliverables, the attached ``final_screen`` satisfies ``saw_image``.
         initial_images: tuple[ImageContent, ...] = (
-            (valid_final_screen,)
-            if (needs_visual_audit and valid_final_screen is not None and can_send_images)
-            else ()
+            (valid_final_screen,) if (valid_final_screen is not None and can_send_images) else ()
         )
+        finisher_state.saw_image = bool(initial_images) and not has_local_visual_deliverables
 
         finish_qa_tool = build_finish_qa_tool(
             finisher_state,
@@ -32622,7 +32710,11 @@ class Session:
             needs_visual_audit=needs_visual_audit,
             has_local_visual_deliverables=has_local_visual_deliverables,
             can_send_images=can_send_images,
-            can_retry_validation=lambda: finisher_state.requests_used < limits.max_requests,
+            # Require at least one remaining non-capped request after a Gate
+            # 2/3/4 rejection so the child can actually execute the requested
+            # inspection tool before ``tool_gate`` refuses non-``finish_qa``
+            # tools at ``requests_used >= limits.max_requests``.
+            can_retry_validation=lambda: finisher_state.requests_used < limits.max_requests - 1,
         )
         tool_gate = build_finisher_tool_gate(finisher_state, limits, audit_only=audit_only)
         on_tool_result = build_finisher_on_tool_result(finisher_state)
@@ -32655,7 +32747,6 @@ class Session:
             limits=limits,
         )
 
-        finisher_model = self._resolve_verifier_model(effective_effort)
         primary_route = (self._model.provider, self._model.model_id)
         if (
             self._active_fallback is None
@@ -37719,11 +37810,13 @@ class Session:
             needs_visual_audit = has_local_visual_deliverables
             can_send_images = self._can_send_verifier_images()
 
+            # Capture ``final_screen`` ONLY on GUI/browser or GUI app-launch turns
+            # (matching Critic v5) — never on pure CLI/code/file turns.
             captured_final_screen: ImageContent | None = None
             if (
                 self._completion_screenshot_provider is not None
                 and can_send_images
-                and needs_visual_audit
+                and (gui_calls > 0 or has_gui_app_launch)
             ):
                 captured_final_screen = await self._invoke_completion_screenshot_provider()
 

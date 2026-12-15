@@ -642,6 +642,26 @@ async def test_can_run_unattended_finisher_matrix_and_interactive_audit_only_nee
     )
     assert s_none._can_run_unattended_finisher() is False
 
+    s_yolo_manual = _make_finisher_session(
+        tmp_path / "m_yolo_manual",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+        request_approval=manual_approval,
+    )
+    assert s_yolo_manual._can_run_unattended_finisher() is False
+
+    s_yolo_auto = _make_finisher_session(
+        tmp_path / "m_yolo_auto",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+    )
+    sdk._install_approval_policy(s_yolo_auto, ApprovalPolicy.auto())
+    assert s_yolo_auto._can_run_unattended_finisher() is True
+
     s_refuse = _make_finisher_session(
         tmp_path / "m_refuse",
         _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
@@ -652,7 +672,16 @@ async def test_can_run_unattended_finisher_matrix_and_interactive_audit_only_nee
     sdk._install_approval_policy(s_refuse, ApprovalPolicy.refuse())
     assert s_refuse._can_run_unattended_finisher() is False
 
-    for sess in (s_yolo, s_auto_sdk, s_declared, s_manual, s_none, s_refuse):
+    for sess in (
+        s_yolo,
+        s_auto_sdk,
+        s_declared,
+        s_manual,
+        s_none,
+        s_yolo_manual,
+        s_yolo_auto,
+        s_refuse,
+    ):
         await sess.dispose()
 
     # Now run a REAL interactive manual-approval session end-to-end!
@@ -872,9 +901,22 @@ async def test_loop_surface_tool_gate_refuses_late_mutation_before_approvals_and
 
 
 @pytest.mark.asyncio
-async def test_finisher_visual_deliverable_gate3_requires_tool_image_even_with_final_screen(
+async def test_finisher_visual_deliverable_gate3_and_gui_screenshot_attachment(
     tmp_path: Path, config_dir: Path
 ) -> None:
+    """Covers all three visual-audit / screenshot paths for Finisher:
+    (a) Pure CLI visual-file turn (``gui_calls=0``, ``chart.png``): does NOT
+        invoke ``screenshot_provider``, attaches no initial screenshot, and
+        Gate 3 STILL requires reading ``chart.png`` via a tool call.
+    (b) Hybrid local visual deliverable WITH ``final_screen`` attached:
+        ``final_screen`` is attached as ``initial_images`` yet does NOT satisfy
+        ``saw_image``, so Gate 3 STILL requires reading ``chart.png``.
+    (c) Pure GUI/browser turn (``gui_calls > 0``, no local visual deliverables):
+        captures & attaches ``final_screen`` even when ``needs_visual_audit=False``,
+        and a pure GUI visual run (``needs_visual_audit=True``,
+        ``has_local_visual_deliverables=False``) passes Gate 3 without false
+        rejection.
+    """
     del config_dir
     workspace = tmp_path / "ws_visual"
     workspace.mkdir()
@@ -886,23 +928,34 @@ async def test_finisher_visual_deliverable_gate3_requires_tool_image_even_with_f
         supports_images=True,
         supports_images_stated=True,
     )
+    screen_frame = ImageContent(
+        data=base64.b64encode(_png_bytes(40, 30)).decode("ascii"),
+        mime_type="image/png",
+    )
 
-    finisher_initial_had_image = False
-    gate3_rejection_seen = False
-    finisher_step = 0
-    parent_step = 0
+    # --- (a) Pure CLI visual-file turn: gui_calls=0, chart.png ---
+    cli_screenshot_calls = 0
 
-    def reply(request: ChatRequest) -> list[Any]:
-        nonlocal finisher_initial_had_image, gate3_rejection_seen, finisher_step, parent_step
+    def cli_screenshot_provider() -> ImageContent:
+        nonlocal cli_screenshot_calls
+        cli_screenshot_calls += 1
+        return screen_frame
+
+    cli_initial_had_image = False
+    cli_gate3_rejection_seen = False
+    cli_finisher_step = 0
+    cli_parent_step = 0
+
+    def cli_reply(request: ChatRequest) -> list[Any]:
+        nonlocal cli_initial_had_image, cli_gate3_rejection_seen
+        nonlocal cli_finisher_step, cli_parent_step
         if _is_finisher_request(request):
-            finisher_step += 1
-            if finisher_step == 1:
+            cli_finisher_step += 1
+            if cli_finisher_step == 1:
                 first_user = next(m for m in request.messages if m.role == "user")
-                finisher_initial_had_image = any(
-                    isinstance(b, ImageContent) for b in first_user.content
-                )
+                cli_initial_had_image = any(isinstance(b, ImageContent) for b in first_user.content)
                 return tool_turn("read", {"path": str(workspace / "notes.txt")})
-            if finisher_step == 2:
+            if cli_finisher_step == 2:
                 # Try calling finish_qa BEFORE viewing chart.png -> Gate 3 must reject!
                 return tool_turn(
                     FINISH_QA_TOOL_NAME,
@@ -911,10 +964,9 @@ async def test_finisher_visual_deliverable_gate3_requires_tool_image_even_with_f
                         "checks_run": ["Read notes.txt only"],
                     },
                 )
-            if finisher_step == 3:
+            if cli_finisher_step == 3:
                 tool_texts = _tool_result_texts(request)
-                gate3_rejection_seen = any("direct visual inspection" in t for t in tool_texts)
-                # Now inspect chart.png via read (returns real ImageContent!).
+                cli_gate3_rejection_seen = any("direct visual inspection" in t for t in tool_texts)
                 return tool_turn("read", {"path": str(workspace / "chart.png")})
             return tool_turn(
                 FINISH_QA_TOOL_NAME,
@@ -924,48 +976,222 @@ async def test_finisher_visual_deliverable_gate3_requires_tool_image_even_with_f
                 },
             )
 
-        parent_step += 1
-        if parent_step == 1:
+        cli_parent_step += 1
+        if cli_parent_step == 1:
             (workspace / "chart.png").write_bytes(_png_bytes(48, 36))
             return _usage_tool_turn(
                 "write", {"path": "notes.txt", "content": "chart rendered\n"}, call_id="v-1"
             )
-        if parent_step == 2:
+        if cli_parent_step == 2:
             return _usage_tool_turn("write", {"path": "meta.txt", "content": "ok\n"}, call_id="v-2")
-        if parent_step == 3:
+        if cli_parent_step == 3:
             return _usage_tool_turn("read", {"path": "notes.txt"}, call_id="v-3")
-        if parent_step == 4:
+        if cli_parent_step == 4:
             return _usage_tool_turn("read", {"path": "meta.txt"}, call_id="v-4")
         return _usage_text_turn("Created chart.png.")
 
-    stream = _ScopedTreeStream(reply)
-    session = _make_finisher_session(
-        tmp_path / "sess_visual",
-        stream,
+    s_cli = _make_finisher_session(
+        tmp_path / "sess_visual_cli",
+        _ScopedTreeStream(cli_reply),
         tools=_make_workspace_tools(workspace),
         cwd=workspace,
         yolo=True,
         model=vision_model,
     )
-    session.set_completion_verification(
-        "auto",
-        screenshot_provider=lambda: ImageContent(
-            data=base64.b64encode(_png_bytes(40, 30)).decode("ascii"),
-            mime_type="image/png",
-        ),
+    s_cli.set_completion_verification("auto", screenshot_provider=cli_screenshot_provider)
+    try:
+        await s_cli.prompt("Generate chart.png.")
+    finally:
+        await s_cli.dispose()
+
+    assert cli_screenshot_calls == 0, "Pure CLI turn must NOT invoke screenshot_provider"
+    assert cli_initial_had_image is False
+    assert cli_gate3_rejection_seen is True
+    assert cli_finisher_step == 4
+    cli_tel = s_cli.completion_verification_telemetry
+    assert cli_tel["needs_visual_audit"] is True
+    assert cli_tel["finisher_saw_image"] is True
+    assert cli_tel["finisher_outcome"] == "verified_clean"
+
+    # --- (b) Local visual deliverable WITH final_screen attached still requires tool image ---
+    hybrid_initial_had_image = False
+    hybrid_gate3_rejection_seen = False
+    hybrid_step = 0
+
+    def hybrid_reply(request: ChatRequest) -> list[Any]:
+        nonlocal hybrid_initial_had_image, hybrid_gate3_rejection_seen, hybrid_step
+        if _is_finisher_request(request):
+            hybrid_step += 1
+            if hybrid_step == 1:
+                first_user = next(m for m in request.messages if m.role == "user")
+                hybrid_initial_had_image = any(
+                    isinstance(b, ImageContent) for b in first_user.content
+                )
+                return tool_turn("read", {"path": str(workspace / "notes.txt")})
+            if hybrid_step == 2:
+                return tool_turn(
+                    FINISH_QA_TOOL_NAME,
+                    {"outcome": "verified_clean", "checks_run": ["Read notes.txt only"]},
+                )
+            if hybrid_step == 3:
+                hybrid_gate3_rejection_seen = any(
+                    "direct visual inspection" in t for t in _tool_result_texts(request)
+                )
+                return tool_turn("read", {"path": str(workspace / "chart.png")})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {"outcome": "verified_clean", "checks_run": ["Inspected chart.png via read"]},
+            )
+        return _usage_text_turn("Done.")
+
+    s_hybrid = _make_finisher_session(
+        tmp_path / "sess_visual_hybrid",
+        _ScopedTreeStream(hybrid_reply),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+        model=vision_model,
     )
     try:
-        await session.prompt("Generate chart.png.")
+        hybrid_res = await s_hybrid.run_completion_finisher(
+            request="Generate chart.png.",
+            claim="Created chart.png.",
+            needs_visual_audit=True,
+            has_local_visual_deliverables=True,
+            final_screen=screen_frame,
+        )
     finally:
-        await session.dispose()
+        await s_hybrid.dispose()
 
-    assert finisher_initial_had_image is True
-    assert gate3_rejection_seen is True
-    assert finisher_step == 4
-    tel = session.completion_verification_telemetry
-    assert tel["needs_visual_audit"] is True
-    assert tel["finisher_saw_image"] is True
-    assert tel["finisher_outcome"] == "verified_clean"
+    assert hybrid_initial_had_image is True
+    assert hybrid_gate3_rejection_seen is True
+    assert hybrid_step == 4
+    assert hybrid_res.saw_image is True
+    assert hybrid_res.outcome == "verified_clean"
+
+    # --- (c) Pure GUI/browser turn: captures & attaches final_screen, no Gate 3 false reject ---
+    gui_screenshot_calls = 0
+
+    def gui_screenshot_provider() -> ImageContent:
+        nonlocal gui_screenshot_calls
+        gui_screenshot_calls += 1
+        return screen_frame
+
+    async def _desktop_actions_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_actions",
+            content=[TextContent(text="clicked submit button")],
+        )
+
+    desktop_tool = AgentTool(
+        name="mcp__desktop_actions",
+        label="Desktop Actions",
+        description="Run desktop actions.",
+        parameters={"type": "object", "properties": {"actions": {"type": "array"}}},
+        approval_tier="read",
+        execute=_desktop_actions_exec,
+    )
+
+    gui_initial_had_image = False
+    gui_finisher_step = 0
+    gui_parent_step = 0
+
+    def gui_reply(request: ChatRequest) -> list[Any]:
+        nonlocal gui_initial_had_image, gui_finisher_step, gui_parent_step
+        if _is_finisher_request(request):
+            gui_finisher_step += 1
+            if gui_finisher_step == 1:
+                first_user = next(m for m in request.messages if m.role == "user")
+                gui_initial_had_image = any(isinstance(b, ImageContent) for b in first_user.content)
+                return tool_turn("read", {"path": str(workspace / "notes.txt")})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "verified_clean",
+                    "checks_run": ["Checked final desktop screenshot and state"],
+                },
+            )
+        gui_parent_step += 1
+        if gui_parent_step == 1:
+            return _usage_tool_turn(
+                "mcp__desktop_actions",
+                {"actions": [{"type": "click", "x": 100, "y": 100}]},
+                call_id="g-1",
+            )
+        return _usage_text_turn("Submitted the form in the browser.")
+
+    s_gui = _make_finisher_session(
+        tmp_path / "sess_visual_gui",
+        _ScopedTreeStream(gui_reply),
+        tools=[*_make_workspace_tools(workspace), desktop_tool],
+        cwd=workspace,
+        yolo=True,
+        model=vision_model,
+    )
+    s_gui.set_completion_verification("on", screenshot_provider=gui_screenshot_provider)
+    try:
+        await s_gui.prompt("Click the submit button in the browser.")
+    finally:
+        await s_gui.dispose()
+
+    assert gui_screenshot_calls == 1, "GUI turn must invoke screenshot_provider"
+    assert gui_initial_had_image is True, "GUI turn must attach final_screen to Finisher"
+    assert gui_finisher_step == 2, "Pure GUI turn must pass Gate 3 without false rejection"
+    gui_tel = s_gui.completion_verification_telemetry
+    assert gui_tel["finisher_saw_image"] is True
+    assert gui_tel["finisher_outcome"] == "verified_clean"
+
+    # Also verify direct pure-GUI visual call (needs_visual_audit=True,
+    # has_local_visual_deliverables=False, final_screen attached) does NOT trip Gate 3!
+    pure_gui_step = 0
+    pure_gui_initial_image = False
+
+    def pure_gui_reply(request: ChatRequest) -> list[Any]:
+        nonlocal pure_gui_step, pure_gui_initial_image
+        if _is_finisher_request(request):
+            pure_gui_step += 1
+            if pure_gui_step == 1:
+                first_user = next(m for m in request.messages if m.role == "user")
+                pure_gui_initial_image = any(
+                    isinstance(b, ImageContent) for b in first_user.content
+                )
+                return tool_turn("read", {"path": str(workspace / "notes.txt")})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "verified_clean",
+                    "checks_run": ["Verified final GUI screenshot visually"],
+                },
+            )
+        return _usage_text_turn("Done.")
+
+    s_pure_gui = _make_finisher_session(
+        tmp_path / "sess_visual_pure_gui",
+        _ScopedTreeStream(pure_gui_reply),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+        model=vision_model,
+    )
+    try:
+        pure_gui_res = await s_pure_gui.run_completion_finisher(
+            request="Verify the browser dashboard state.",
+            claim="Browser dashboard shows updated metrics.",
+            needs_visual_audit=True,
+            has_local_visual_deliverables=False,
+            final_screen=screen_frame,
+        )
+    finally:
+        await s_pure_gui.dispose()
+
+    assert pure_gui_initial_image is True
+    assert pure_gui_step == 2, "Gate 3 must NOT falsely reject pure GUI turn with final_screen"
+    assert pure_gui_res.saw_image is True
+    assert pure_gui_res.outcome == "verified_clean"
 
 
 # ---------------------------------------------------------------------------
@@ -1337,3 +1563,422 @@ async def test_guest_worker_real_session_finisher_default_captures_final_text_an
     job_id = outcome["completion_verification_finisher_runs"][0]["job_id"]
     assert job_id and job_id in outcome["verifier_transcripts"]
     assert (out_dir / outcome["verifier_transcripts"][job_id]).is_file()
+
+
+# ---------------------------------------------------------------------------
+# 9. Non-mocked wire reasoning_effort escalation, cap, and telemetry parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_finisher_wire_reasoning_effort_escalation_cap_and_telemetry_parity(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Non-mocked integration proof for wire ``ChatRequest.model.reasoning_effort``
+    and telemetry parity across all four Wave-1 effort repros, plus Critic v5
+    ``allow_raise=False`` preservation:
+    1. ``medium`` parent + caveat (``adaptive``) -> wire ``"high"``, reported ``"high"``;
+    2. ``low`` parent + caveat (``adaptive``) -> wire ``"medium"``, reported ``"medium"``;
+    3. ``medium`` parent + explicit ``reasoning_effort="high"`` -> wire ``"high"``,
+       reported ``"high"``;
+    4. ``xhigh`` parent + direct ``run_completion_finisher(reasoning_effort="adaptive")``
+       -> wire ``"medium"`` (clean) / ``"high"`` (caveat), NEVER ``"xhigh"``,
+       wire == reported!
+    """
+    del config_dir
+    ws = tmp_path / "ws_wire_effort"
+    ws.mkdir()
+    (ws / "deliverable.txt").write_text("ok\n", encoding="utf-8")
+
+    def _make_model(effort: str) -> ModelSpec:
+        return ModelSpec(
+            provider="openai",
+            model_id="gpt-5.4",
+            context_window=200_000,
+            reasoning_effort=effort,
+            reasoning_efforts=("low", "medium", "high", "xhigh"),
+            reasoning_default_effort="medium",
+        )
+
+    def _make_finisher_only_reply(wire_efforts: list[str | None], parent_reply_text: str) -> Any:
+        step = 0
+
+        def reply(request: ChatRequest) -> list[Any]:
+            nonlocal step
+            if _is_finisher_request(request):
+                wire_efforts.append(request.model.reasoning_effort)
+                step += 1
+                if step == 1:
+                    return tool_turn("read", {"path": str(ws / "deliverable.txt")})
+                return tool_turn(
+                    FINISH_QA_TOOL_NAME,
+                    {"outcome": "verified_clean", "checks_run": ["Read deliverable.txt"]},
+                )
+            return _usage_text_turn(parent_reply_text)
+
+        return reply
+
+    # Repro 1: medium parent + caveat (adaptive) -> wire "high", reported "high"
+    wire_r1: list[str | None] = []
+    s_r1 = _make_finisher_session(
+        tmp_path / "eff_r1",
+        _ScopedTreeStream(
+            _make_finisher_only_reply(wire_r1, "Done, though I could not verify the final chart.")
+        ),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=_make_model("medium"),
+    )
+    # Critic v5 default (allow_raise=False) must still NEVER raise medium -> high.
+    assert s_r1._resolve_verifier_model("high") is None
+    s_r1.set_completion_verification("on", effort="adaptive")
+    try:
+        await s_r1.prompt("Check deliverable.")
+    finally:
+        await s_r1.dispose()
+    assert wire_r1 and all(eff == "high" for eff in wire_r1)
+    assert s_r1.completion_verification_telemetry["finisher_effort"] == "high"
+    assert s_r1.completion_verification_telemetry["critic_efforts"] == ["high"]
+
+    # Repro 2: low parent + caveat (adaptive) -> resolve_finisher_effort => "medium",
+    # wire "medium", reported "medium"
+    wire_r2: list[str | None] = []
+    s_r2 = _make_finisher_session(
+        tmp_path / "eff_r2",
+        _ScopedTreeStream(
+            _make_finisher_only_reply(wire_r2, "Finished, but I was unable to verify the totals.")
+        ),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=_make_model("low"),
+    )
+    # Critic v5 default (allow_raise=False) must still NEVER raise low -> medium.
+    assert s_r2._resolve_verifier_model("medium") is None
+    s_r2.set_completion_verification("on", effort="adaptive")
+    try:
+        await s_r2.prompt("Check deliverable.")
+    finally:
+        await s_r2.dispose()
+    assert wire_r2 and all(eff == "medium" for eff in wire_r2)
+    assert s_r2.completion_verification_telemetry["finisher_effort"] == "medium"
+    assert s_r2.completion_verification_telemetry["critic_efforts"] == ["medium"]
+
+    # Repro 3: medium parent + explicit reasoning_effort="high" -> wire "high", reported "high"
+    wire_r3: list[str | None] = []
+    s_r3 = _make_finisher_session(
+        tmp_path / "eff_r3",
+        _ScopedTreeStream(_make_finisher_only_reply(wire_r3, "All done.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=_make_model("medium"),
+    )
+    try:
+        res_r3 = await s_r3.run_completion_finisher(
+            request="Check deliverable.",
+            claim="All done.",
+            reasoning_effort="high",
+        )
+    finally:
+        await s_r3.dispose()
+    assert wire_r3 and all(eff == "high" for eff in wire_r3)
+    assert res_r3.effort == "high"
+
+    # Repro 4a: xhigh parent + direct run_completion_finisher(reasoning_effort="adaptive")
+    # with clean claim -> wire "medium", reported "medium" (NEVER "xhigh")
+    wire_r4_clean: list[str | None] = []
+    s_r4_clean = _make_finisher_session(
+        tmp_path / "eff_r4_clean",
+        _ScopedTreeStream(_make_finisher_only_reply(wire_r4_clean, "All done.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=_make_model("xhigh"),
+    )
+    try:
+        res_r4_clean = await s_r4_clean.run_completion_finisher(
+            request="Check deliverable.",
+            claim="All done cleanly.",
+            reasoning_effort="adaptive",
+        )
+    finally:
+        await s_r4_clean.dispose()
+    assert wire_r4_clean and all(eff == "medium" for eff in wire_r4_clean)
+    assert "xhigh" not in wire_r4_clean
+    assert res_r4_clean.effort == "medium"
+
+    # Repro 4b: xhigh parent + direct run_completion_finisher(reasoning_effort="adaptive")
+    # with caveat claim -> wire "high", reported "high" (NEVER "xhigh")
+    wire_r4_cav: list[str | None] = []
+    s_r4_cav = _make_finisher_session(
+        tmp_path / "eff_r4_cav",
+        _ScopedTreeStream(_make_finisher_only_reply(wire_r4_cav, "All done.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=_make_model("xhigh"),
+    )
+    try:
+        res_r4_cav = await s_r4_cav.run_completion_finisher(
+            request="Check deliverable.",
+            claim="Done, though I could not verify slide 4.",
+            reasoning_effort="adaptive",
+        )
+    finally:
+        await s_r4_cav.dispose()
+    assert wire_r4_cav and all(eff == "high" for eff in wire_r4_cav)
+    assert "xhigh" not in wire_r4_cav
+    assert res_r4_cav.effort == "high"
+
+
+# ---------------------------------------------------------------------------
+# 10. Inherited deferred MCP tools remain callable by Finisher while excluded /
+#     ownTurnOnly / undiscovered tools remain blocked
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_finisher_resolves_and_calls_parent_deferred_mcp_tools(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+    workspace = tmp_path / "ws_deferred_mcp"
+    workspace.mkdir()
+
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    def _make_mcp_tool(name: str) -> AgentTool:
+        async def _exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            executed.append((name, dict(args)))
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=name,
+                content=[TextContent(text=f"{name}:ok")],
+            )
+
+        return AgentTool(
+            name=name,
+            label=name,
+            description=f"MCP tool {name}.",
+            parameters={"type": "object", "properties": {"sheet": {"type": "string"}}},
+            approval_tier="read",
+            execute=_exec,
+        )
+
+    sheets_read = _make_mcp_tool("mcp__sheets_read")
+    desktop_ask_user = _make_mcp_tool("mcp__desktop_ask_user")
+    own_turn_secret = _make_mcp_tool("mcp__private_secret")
+    undiscovered_tool = _make_mcp_tool("mcp__admin_nuke")
+
+    class _DeferredMcpManager:
+        def __init__(self) -> None:
+            self._all = [sheets_read, desktop_ask_user, own_turn_secret, undiscovered_tool]
+            self._meta = {
+                "mcp__sheets_read": {"server_name": "sheets", "mcp_tool_name": "read"},
+                "mcp__desktop_ask_user": {"server_name": "desktop", "mcp_tool_name": "ask_user"},
+                "mcp__private_secret": {"server_name": "private", "mcp_tool_name": "secret"},
+                "mcp__admin_nuke": {"server_name": "admin", "mcp_tool_name": "nuke"},
+            }
+
+        def get_tools(self) -> list[AgentTool]:
+            return list(self._all)
+
+        def get_tool_meta(self, name: str) -> dict[str, str] | None:
+            return self._meta.get(name)
+
+        def get_server_config(self, server: str) -> Any:
+            from types import SimpleNamespace
+
+            if server == "private":
+                return SimpleNamespace(own_turn_only=True)
+            return SimpleNamespace(own_turn_only=False)
+
+        def get_all_server_names(self) -> list[str]:
+            return ["sheets", "desktop", "private", "admin"]
+
+        def get_connection_status(self, _name: str) -> str:
+            return "connected"
+
+        def get_server_tools(self, server: str) -> list[AgentTool]:
+            return [t for t in self._all if self._meta[t.name]["server_name"] == server]
+
+    advertised_tools: set[str] = set()
+    tool_outputs: list[str] = []
+    step = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        if _is_finisher_request(request):
+            step += 1
+            if step == 1:
+                advertised_tools.update(t.name for t in (request.tools or ()))
+                return tool_turn("mcp__sheets_read", {"sheet": "Summary"})
+            if step == 2:
+                tool_outputs.extend(_tool_result_texts(request))
+                # Excluded, ownTurnOnly, and undiscovered MCP tools must all fail.
+                return tool_turn("mcp__desktop_ask_user", {})
+            if step == 3:
+                return tool_turn("mcp__private_secret", {})
+            if step == 4:
+                return tool_turn("mcp__admin_nuke", {})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "verified_clean",
+                    "checks_run": ["Called deferred mcp__sheets_read to inspect Summary"],
+                },
+            )
+        return _usage_text_turn("Done.")
+
+    session = _make_finisher_session(
+        tmp_path / "sess_deferred_mcp",
+        _ScopedTreeStream(reply),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+    )
+    session.mcp_manager = _DeferredMcpManager()  # type: ignore[assignment]
+    # Parent discovered sheets/read, desktop/ask_user, and private/secret lazily
+    # (none of them are materialized in ``session._tools``).
+    session._mcp_deferred_origins = {  # type: ignore[attr-defined]
+        ("sheets", "read"),
+        ("desktop", "ask_user"),
+        ("private", "secret"),
+    }
+    try:
+        result = await session.run_completion_finisher(
+            request="Verify Summary sheet totals.",
+            claim="Summary sheet updated.",
+        )
+    finally:
+        await session.dispose()
+
+    assert result.outcome == "verified_clean"
+    # Deferred tool stays deferred (not published into advertised prefix) yet IS callable!
+    assert "mcp__sheets_read" not in advertised_tools
+    assert executed == [("mcp__sheets_read", {"sheet": "Summary"})]
+    assert any("mcp__sheets_read:ok" in txt for txt in tool_outputs)
+
+
+# ---------------------------------------------------------------------------
+# 11. Gate retry budget stops at max_requests - 1 so final request isn't wasted
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_finisher_gate_retry_stops_at_max_requests_minus_one(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+    workspace = tmp_path / "ws_retry_cap"
+    workspace.mkdir()
+    (workspace / "out.txt").write_text("old\n", encoding="utf-8")
+
+    # Case A: max_requests=3. Request 1 mutates, Request 2 (== max_requests - 1)
+    # calls finish_qa without a post-mutation read. Because Request 3 would have
+    # all non-finish_qa tools refused by tool_gate, Gate 4 must NOT futilely
+    # reject finish_qa on Request 2.
+    step_a = 0
+
+    def reply_a(request: ChatRequest) -> list[Any]:
+        nonlocal step_a
+        if _is_finisher_request(request):
+            step_a += 1
+            if step_a == 1:
+                return tool_turn("write", {"path": str(workspace / "out.txt"), "content": "new\n"})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "fixed",
+                    "checks_run": ["Updated out.txt directly"],
+                    "defects_fixed": ["Fixed out.txt value"],
+                },
+            )
+        return _usage_text_turn("Done.")
+
+    s_a = _make_finisher_session(
+        tmp_path / "sess_retry_a",
+        _ScopedTreeStream(reply_a),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+    )
+    try:
+        res_a = await s_a.run_completion_finisher(
+            request="Fix out.txt.",
+            claim="Done.",
+            limits=FinisherLimits(max_requests=3, mutating_cutoff_reserve=0, wall_s=30.0),
+        )
+    finally:
+        await s_a.dispose()
+
+    assert step_a == 2
+    assert res_a.ended_by == "finish_qa"
+    assert res_a.outcome == "fixed"
+    assert res_a.requests == 2
+    assert res_a.unverified_post_mutation is True
+
+    # Case B: max_requests=4. Request 1 mutates, Request 2 (< max_requests - 1)
+    # calls finish_qa -> Gate 4 DOES reject because Request 3 still has headroom
+    # to run a real verification read before Request 4 calls finish_qa!
+    step_b = 0
+    gate4_rejected = False
+
+    def reply_b(request: ChatRequest) -> list[Any]:
+        nonlocal step_b, gate4_rejected
+        if _is_finisher_request(request):
+            step_b += 1
+            if step_b == 1:
+                return tool_turn(
+                    "write", {"path": str(workspace / "out.txt"), "content": "newer\n"}
+                )
+            if step_b == 2:
+                return tool_turn(
+                    FINISH_QA_TOOL_NAME,
+                    {
+                        "outcome": "fixed",
+                        "checks_run": ["Updated out.txt"],
+                        "defects_fixed": ["Fixed out.txt value"],
+                    },
+                )
+            if step_b == 3:
+                gate4_rejected = any(
+                    "State was mutated since your last verification read" in t
+                    for t in _tool_result_texts(request)
+                )
+                return tool_turn("read", {"path": str(workspace / "out.txt")})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "fixed",
+                    "checks_run": ["Re-read out.txt after edit"],
+                    "defects_fixed": ["Fixed out.txt value"],
+                },
+            )
+        return _usage_text_turn("Done.")
+
+    s_b = _make_finisher_session(
+        tmp_path / "sess_retry_b",
+        _ScopedTreeStream(reply_b),
+        tools=_make_workspace_tools(workspace),
+        cwd=workspace,
+        yolo=True,
+    )
+    try:
+        res_b = await s_b.run_completion_finisher(
+            request="Fix out.txt.",
+            claim="Done.",
+            limits=FinisherLimits(max_requests=4, mutating_cutoff_reserve=0, wall_s=30.0),
+        )
+    finally:
+        await s_b.dispose()
+
+    assert gate4_rejected is True
+    assert step_b == 4
+    assert res_b.ended_by == "finish_qa"
+    assert res_b.outcome == "fixed"
+    assert res_b.unverified_post_mutation is False

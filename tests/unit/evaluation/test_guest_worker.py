@@ -6812,3 +6812,72 @@ class TestMatchedEvaluationHooks:
             assert (
                 tmp_path / "out_g13_def" / target["verifier_transcripts"]["fin-job-1"]
             ).is_file()
+
+    @pytest.mark.asyncio
+    async def test_gen13_finisher_rejects_bool_max_requests_and_derives_reduced_double_fallbacks(
+        self, tmp_path: Path
+    ) -> None:
+        """MINOR-1 & MINOR-4 regressions:
+        * ``finisher_max_requests`` rejects ``True``/``False`` instead of coercing to ``1``/``0``.
+        * Reduced test doubles omitting top-level ``challenge_kinds`` / ``critic_efforts`` /
+          ``needs_visual_audit`` still derive them from ``finisher_runs``.
+        """
+        for bad_val in (True, False):
+            with pytest.raises(ValidationError):
+                GuestWorkerConfig.model_validate(
+                    {
+                        "instruction": "Verify output.",
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-5-5",
+                        "cwd": str(tmp_path),
+                        "output_dir": str(tmp_path / "out_bool"),
+                        "config_dir": str(tmp_path / "cfg_bool"),
+                        "finisher_max_requests": bad_val,
+                    }
+                )
+
+        async def on_prompt(
+            _s: FakeSession, _text: str, _images: Sequence[ImageContent] | None = None
+        ) -> None:
+            return None
+
+        fake = FakeSession(on_prompt=on_prompt)
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "strategy": "finisher",
+            "verdicts": [],
+            "finisher_runs": [
+                {
+                    "outcome": "needs_fix",
+                    "mode": "audit_only",
+                    "effort": "high",
+                    "needs_visual_audit": True,
+                    "challenge_kind": "finisher_needs_fix",
+                    "requests": 2,
+                    "tool_calls": 1,
+                    "mutating_tool_calls": 0,
+                    "cost_usd": 0.01,
+                    "ended_by": "finish_qa",
+                }
+            ],
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify visual slide deck.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_reduced"),
+                "config_dir": str(tmp_path / "cfg_reduced"),
+            }
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        assert outcome["completion_verification_challenge_kinds"] == ["finisher_needs_fix"]
+        assert outcome["completion_verification_critic_efforts"] == ["high"]
+        assert outcome["completion_verification_needs_visual_audit"] is True
