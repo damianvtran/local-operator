@@ -8160,11 +8160,15 @@ class Session:
                             else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                         )
                     elif is_captured_frame and (sha is None or prior_sha is None):
-                        # Only exact byte-for-byte identity may elide a captured
-                        # frame lacking ``source_sha256``. Strip/clock-box diff
-                        # elision is intentionally disabled so top/bottom bar
-                        # state changes (dirty ``*``, tabs, status banners) never
-                        # get silently hidden.
+                        # Only exact byte-for-byte identity of a recognized image
+                        # payload may elide a captured frame lacking
+                        # ``source_sha256``. Strip/clock-box diff elision is
+                        # intentionally disabled so top/bottom bar state changes
+                        # (dirty ``*``, tabs, status banners) never get silently
+                        # hidden, and non-image bytes fail closed just as image
+                        # decoding previously did.
+                        from local_operator.media import sniff_image
+
                         prior_id = id(prior_block)
                         if prior_id not in raw_cache:
                             raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
@@ -8174,7 +8178,11 @@ class Session:
                             if cur_id not in raw_cache:
                                 raw_cache[cur_id] = _captured_block_raw_bytes(block)
                             cur_raw = raw_cache[cur_id]
-                            if cur_raw is not None and prev_raw == cur_raw:
+                            if (
+                                cur_raw is not None
+                                and prev_raw == cur_raw
+                                and sniff_image(cur_raw) is not None
+                            ):
                                 elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
                                     stream_id=stream_id
                                 )
