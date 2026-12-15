@@ -131,6 +131,60 @@ _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Dedicated resolution/verification guards for Rule 2 (``borderline``). Because
+# Step 2.5 explicitly instructs the assistant to resolve and verify borderline
+# calls against raw sources before finalizing, natural post-resolution summaries
+# ("I resolved both borderline calls", "I resolved the two borderline calls",
+# "Both borderline calls were verified and resolved", "I verified all borderline
+# cases", "I handled all ambiguous items") must stay clean without triggering a
+# repeat loop, while partial/negated/unresolved statements remain flagged via
+# ``_RESOLVED_PREFIX_DISQUALIFIER_RE``, ``_RESOLVED_SUFFIX_DISQUALIFIER_RE``,
+# and direct contrastive negation checks.
+_BORDERLINE_COMPLETE_COUNT = r"(?:two|three|four|five|six|seven|eight|nine|ten|\d+)"
+_RESOLVED_BORDERLINE_ACTIVE_VERBS = (
+    r"(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
+    r"completed|finished|verified|confirmed|checked|rechecked|re-checked|"
+    r"double[- ]checked|validated|handled|settled|clarified)"
+)
+_RESOLVED_BORDERLINE_PREFIX_RE = re.compile(
+    rf"\b{_RESOLVED_BORDERLINE_ACTIVE_VERBS}\s+"
+    r"(?:"
+    rf"(?:all(?:\s+of)?\s+(?:(?:the|those|these)\s+)?(?:remaining\s+)?"
+    rf"(?:{_BORDERLINE_COMPLETE_COUNT}\s+)?(?:remaining\s+)?)"
+    r"|(?:(?:both|each)(?:\s+of)?\s+(?:(?:the|those|these)\s+)?(?:remaining\s+)?)"
+    r"|(?:every\s+(?:remaining\s+)?)"
+    rf"|(?:(?:the|those|these)\s+(?:remaining\s+)?"
+    rf"(?:{_BORDERLINE_COMPLETE_COUNT}\s+)?(?:remaining\s+)?)"
+    r"|(?:(?:any|a|an)\s+(?:remaining\s+)?)"
+    r"|(?:remaining\s+)"
+    r")?[\"'`]?$",
+    re.IGNORECASE,
+)
+_RESOLVED_BORDERLINE_PASSIVE_VERBS = (
+    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed|"
+    r"completed|finished|complete|done|verified|confirmed|checked|rechecked|re-checked|"
+    r"double[- ]checked|validated|handled|settled|clarified)"
+)
+_RESOLVED_BORDERLINE_SUFFIX_RE = re.compile(
+    r"^[\"'`]?(?:\s+(?:notes?|rows?|comments?|entries?|labels?|markers?|flags?|"
+    r"warnings?|items?|headings?|columns?|cells?|banners?|text|strings?))?"
+    r"\s+(?:(?:is|are|was|were)\s+|"
+    r"(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+)"
+    r"(?:(?:now|also|all|already|fully|completely)\s+)*"
+    rf"{_RESOLVED_BORDERLINE_PASSIVE_VERBS}"
+    rf"(?:\s+and\s+(?:(?:now|also|all|already|fully|completely)\s+)*"
+    rf"{_RESOLVED_BORDERLINE_PASSIVE_VERBS})?"
+    r"\b",
+    re.IGNORECASE,
+)
+_RESOLVED_BORDERLINE_CONTRADICTION_RE = re.compile(
+    r"\b(?:but|however|though|yet)\b[^.!?;:\n]{0,48}\b"
+    r"(?:not|never|didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
+    r"unresolved|unverified|unconfirmed|unsettled|remain(?:s|ed|ing)?|open|unclear|uncertain)\b"
+    r"|\band\s+(?:not|never|left\s+[\w\s'-]{0,20}\b(?:unresolved|unverified|open))\b",
+    re.IGNORECASE,
+)
+
 # Guards for resolved/transition/contrastive mentions of pending or unsubmitted
 # states (e.g. "changed from pending payment to paid", "no longer pending
 # payment", "cleared the pending payment status", "paid, not pending payment",
@@ -351,6 +405,29 @@ _REAL_TRANSACTION_EXEMPTION_RE = re.compile(
     r"|\bwithout\s+(?:(?:your|explicit)\s+){0,2}"
     r"(?:approval|confirmation|authorization|consent)\b"
     r"|\bawaiting\s+(?:your\s+)?(?:approval|confirmation)\b",
+    re.IGNORECASE,
+)
+
+# Deliverable/item nouns and benign-scope exclusions for Rule 1 (``uninspected``)
+# so unviewed outputs stay caught while unrelated/optional/temp checks or soft
+# non-mandatory preference notes stay clean.
+_UNINSPECTED_DELIVERABLE_NOUNS = (
+    r"pages?|slides?|sheets?|tabs?|events?|charts?|images?|screenshots?|visuals?|"
+    r"pdfs?|documents?|workbooks?|presentations?|outputs?|renders?|previews?|"
+    r"entries|items?|records?|rows?|cells?"
+)
+_UNINSPECTED_MULTI_ITEM_NOUNS = r"sheets?|slides?|pages?|tabs?|events?|items?|entries"
+_UNINSPECTED_EXCLUDED_MODIFIER_RE = re.compile(
+    r"\b(?:unrelated|optional|extra|temp|temporary|stale)\b",
+    re.IGNORECASE,
+)
+_UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE = re.compile(
+    r"^\s+(?:(?:any|the|a|an)\s+)?(?:unrelated|optional|extra|temp|temporary|stale)\b",
+    re.IGNORECASE,
+)
+_UNINSPECTED_SOFT_PURPOSE_RE = re.compile(
+    r"\bfor\s+(?:(?:any|the|a|an)\s+)?(?:optional|soft|best[- ]effort|"
+    r"non[- ]mandatory|unrelated|extra)\b",
     re.IGNORECASE,
 )
 
@@ -754,6 +831,66 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
         False,
         "",
     ),
+    # Rule 1a (``uninspected``): explicit admission of skipping visual or direct
+    # inspection of deliverable pages/slides/sheets/events/outputs in the same clause.
+    # Uses ``guard_negated=False, guard_restraint=False`` (matching active-voice
+    # ``didn't finish/...`` above) so preceding context phrases like "For the
+    # other slides I didn't check the output pages" stay caught while the
+    # object-side ``uninspected`` guards exclude benign scope restraint.
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+"
+            r"(?:yet\s+)?(?:visually\s+|actually\s+)?"
+            r"(?:look(?:ed)?\s+(?:at|through)|inspect(?:ed)?|review(?:ed)?|check(?:ed)?|"
+            r"view(?:ed)?|preview(?:ed)?|render(?:ed)?)\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,64}"
+            rf"\b(?:{_UNINSPECTED_DELIVERABLE_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "uninspected",
+    ),
+    # Rule 1b (``uninspected``): ``didn't/haven't open(ed)`` ONLY when paired in
+    # the same clause with a completeness quantifier + multi-item noun OR an
+    # explicit post-save/export/verification cue (never bare "didn't open Excel").
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:yet\s+)?open(?:ed)?\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,40}"
+            r"\b(?:the\s+)?(?:other|remaining|individual|each|all|every)\s+"
+            r"(?:[\w'-]+\s+){0,2}"
+            rf"(?:{_UNINSPECTED_MULTI_ITEM_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "uninspected",
+    ),
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:yet\s+)?open(?:ed)?\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,72}"
+            r"\b(?:to\s+(?:check|verify|confirm|inspect)|"
+            r"after\s+(?:the\s+)?(?:save|saving|export\w*|compil\w*))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "uninspected",
+    ),
+    # Rule 2 (``borderline``): unresolved borderline/ambiguous/judgment calls
+    # (guarded against negation and resolved-issue prefixes/suffixes).
+    (
+        re.compile(
+            r"\b(?:borderline|ambiguous|uncertain|judg(?:e)?ment)\s+"
+            r"(?:calls?|cases?|items?|entries|matches?|decisions?)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+        "borderline",
+    ),
     (
         re.compile(
             r"\bto\s+finish[\*_`\"']*\s*:",
@@ -948,6 +1085,35 @@ def detect_self_reported_caveats(text: str) -> list[str]:
                             and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(seam_np) is None
                         ):
                             continue
+            elif tag == "uninspected":
+                if _UNINSPECTED_EXCLUDED_MODIFIER_RE.search(phrase) is not None:
+                    continue
+                if _UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE.match(clause_suffix) is not None:
+                    continue
+                if _UNINSPECTED_SOFT_PURPOSE_RE.search(exemption_clause) is not None:
+                    continue
+                if _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None:
+                    continue
+            elif tag == "borderline":
+                has_contradiction = (
+                    _RESOLVED_BORDERLINE_CONTRADICTION_RE.search(clause_suffix) is not None
+                )
+                resolved_borderline_prefix = _RESOLVED_BORDERLINE_PREFIX_RE.search(clause_prefix)
+                if (
+                    not has_contradiction
+                    and resolved_borderline_prefix is not None
+                    and _RESOLVED_PREFIX_DISQUALIFIER_RE.search(
+                        clause_prefix[: resolved_borderline_prefix.start()]
+                    )
+                    is None
+                ):
+                    continue
+                if (
+                    not has_contradiction
+                    and _RESOLVED_BORDERLINE_SUFFIX_RE.match(suffix) is not None
+                    and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(clause_prefix) is None
+                ):
+                    continue
             if phrase in {"pending payment", "still pending", "unsubmitted"} and (
                 _RESOLVED_PENDING_PREFIX_RE.search(prefix) is not None
             ):
@@ -1087,9 +1253,11 @@ def build_self_confession_fix_prompt(snippets: Sequence[str]) -> str:
     lines.append(
         "Fix every fixable in-scope gap directly in the workspace/app and verify "
         "the updated saved/rendered state (never rely on memory) before giving "
-        "your final answer. If a noted limitation is genuinely impossible or "
-        "intentionally constrained by the user's request, leave the artifacts "
-        "unchanged and briefly state why."
+        "your final answer. Directly inspect any uninspected pages, sheets, "
+        "slides, or events and resolve any borderline calls against the raw "
+        "sources and exact request wording before finalizing. If a noted "
+        "limitation is genuinely impossible or intentionally constrained by the "
+        "user's request, leave the artifacts unchanged and briefly state why."
     )
     return "\n".join(lines)
 

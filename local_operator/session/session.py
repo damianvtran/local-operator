@@ -552,7 +552,10 @@ def _needs_visual_audit(
     """Return True when mutated deliverables warrant mandatory visual image verification.
 
     Strictly excludes ``.html``/``.htm`` and any extension unsupported by
-    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, gates Office docs/sheets
+    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, excludes ambient hidden
+    dot-directory paths (e.g. ``.config/...``, ``.local/...``, ``.cache/...``)
+    and ``/tmp`` / ``tempfile.gettempdir()`` / ``scratchpad://`` scratch previews
+    unless explicitly named in ``request_text``, gates Office docs/sheets
     (``.docx``/``.doc``/``.odt``/``.xlsx``/``.xls``/``.ods``) on explicit
     visual/layout/chart cues in ``request_text``, and when ``cwd`` is provided
     skips deleted, non-regular, or empty (0-byte) files so ``git rm`` or
@@ -565,16 +568,113 @@ def _needs_visual_audit(
     non-visual deliverables.
     """
     del has_final_screen
-    base_dir = Path(cwd) if cwd else None
+    req_text = request_text or ""
+    base_dir = Path(cwd).expanduser() if cwd else None
+    resolved_base_dir: Path | None = None
+    if base_dir is not None:
+        try:
+            resolved_base_dir = Path(os.path.realpath(str(base_dir)))
+        except OSError:
+            resolved_base_dir = base_dir
+
+    temp_roots: set[str] = set()
+    for raw_tmp in ("/tmp", "/private/tmp", tempfile.gettempdir()):
+        if not raw_tmp:
+            continue
+        norm_tmp = Path(raw_tmp).as_posix().rstrip("/")
+        if norm_tmp:
+            temp_roots.add(norm_tmp)
+        try:
+            real_tmp = Path(os.path.realpath(raw_tmp)).as_posix().rstrip("/")
+            if real_tmp:
+                temp_roots.add(real_tmp)
+        except OSError:
+            pass
+
+    def _is_under_temp_root(candidate_posix: str) -> bool:
+        for root in temp_roots:
+            if candidate_posix == root or candidate_posix.startswith(root + "/"):
+                return True
+        return False
+
+    def _is_explicitly_named(raw_path_str: str, basename: str) -> bool:
+        if not req_text:
+            return False
+        posix_raw = raw_path_str.replace("\\", "/")
+        candidates: list[str] = [posix_raw]
+        if posix_raw.startswith("./"):
+            candidates.append(posix_raw[2:])
+        if raw_path_str != posix_raw:
+            candidates.append(raw_path_str)
+        if basename:
+            candidates.append(basename)
+        for candidate in candidates:
+            if not candidate:
+                continue
+            # Anchor both full-path and bare-basename matches at path-token
+            # boundaries so "/tmp/a.png" never matches "/tmp/a.png.bak",
+            # "/var/tmp/a.png", or "my_a.png", while exact path mentions and
+            # bare filename mentions ("Save a.png.") still match.
+            pattern = (
+                rf"(?<![A-Za-z0-9_.\-/\\]){re.escape(candidate)}"
+                r"(?!\.[A-Za-z0-9]|[A-Za-z0-9_\-/\\])"
+            )
+            if re.search(pattern, req_text, re.IGNORECASE):
+                return True
+        return False
+
+    base_is_temp_root = (
+        resolved_base_dir is not None and resolved_base_dir.as_posix().rstrip("/") in temp_roots
+    )
     has_office_deliverable = False
     for raw_path in mutated_files:
         raw_str = str(raw_path).strip()
         if not raw_str:
             continue
-        path_obj = Path(raw_str)
+        posix_raw = raw_str.replace("\\", "/")
+        path_obj = Path(posix_raw)
         suffix = path_obj.suffix.lower()
         if suffix not in STRICT_VISUAL_EXTENSIONS and suffix not in VISUAL_CUED_OFFICE_EXTENSIONS:
             continue
+
+        if not _is_explicitly_named(raw_str, path_obj.name):
+            if posix_raw.lower().startswith("scratchpad://"):
+                continue
+
+            # Strip cwd ancestor components so workspaces nested inside hidden
+            # roots (e.g. ``.worktrees/...``) still audit their own deliverables.
+            expanded = path_obj.expanduser()
+            in_workspace = False
+            dir_parts: tuple[str, ...] = path_obj.parts[:-1]
+            if resolved_base_dir is not None:
+                if not expanded.is_absolute():
+                    in_workspace = True
+                    dir_parts = path_obj.parts[:-1]
+                else:
+                    try:
+                        real_parent = Path(os.path.realpath(str(expanded.parent)))
+                        real_candidate = real_parent / expanded.name
+                        rel = real_candidate.relative_to(resolved_base_dir)
+                        in_workspace = True
+                        dir_parts = rel.parts[:-1]
+                    except (OSError, ValueError):
+                        in_workspace = False
+                        dir_parts = expanded.parts[:-1]
+
+            if any(part.startswith(".") and part not in {".", ".."} for part in dir_parts):
+                continue
+
+            if expanded.is_absolute() and (not in_workspace or base_is_temp_root):
+                raw_check = expanded.as_posix()
+                if _is_under_temp_root(raw_check):
+                    continue
+                try:
+                    real_check = Path(os.path.realpath(str(expanded))).as_posix()
+                    if _is_under_temp_root(real_check):
+                        continue
+                except OSError:
+                    pass
+
         if base_dir is not None:
             resolved = path_obj.expanduser()
             if not resolved.is_absolute():
@@ -587,7 +687,7 @@ def _needs_visual_audit(
         if suffix in STRICT_VISUAL_EXTENSIONS:
             return True
         has_office_deliverable = True
-    if has_office_deliverable and _VISUAL_OFFICE_CUE_RE.search(request_text or "") is not None:
+    if has_office_deliverable and _VISUAL_OFFICE_CUE_RE.search(req_text) is not None:
         return True
     return False
 
