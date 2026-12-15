@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 import zlib
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -2576,11 +2576,15 @@ def condensed_window(
                 # Even a bad coordinate that the wire budget would never reach
                 # invalidated the eager selection. Keep that fail-closed rule:
                 # this is a linear SQLite check, NOT a prefix fetch into Python.
-                # Leave questionable types to the original eager int conversion.
+                # Eager SQLite also decodes every TEXT id. Only skip printable
+                # ASCII; GLOB stops at NUL, so check that separately. Unusual
+                # but valid ids and non-integer coordinates take the eager path.
                 suspect = db.execute(
                     "SELECT 1 FROM nodes WHERE seq BETWEEN ? AND ? AND ("
                     "typeof(byte_start) != 'integer' OR typeof(byte_end) != 'integer' "
-                    "OR byte_start < 0 OR byte_end <= byte_start OR byte_end > ?) LIMIT 1",
+                    "OR byte_start < 0 OR byte_end <= byte_start OR byte_end > ? "
+                    "OR typeof(id) != 'text' OR id GLOB '*[^ -~]*' OR instr(id, char(0)) > 0) "
+                    "LIMIT 1",
                     (tail.first_seq, lo - 1, covered_end),
                 ).fetchone()
                 if suspect is None:
@@ -2672,14 +2676,40 @@ def materialize_deferred_runs(
     return runs, node_ranges
 
 
-def materialize_raw_ranges(
-    witness: PublicationWitness, seq_lo: int, seq_hi: int
-) -> dict[int, tuple[str, int, int]]:
-    """One consumed batch (or replay proof); no handle survives into journal I/O."""
-    ranges: dict[int, tuple[str, int, int]] = {}
-    with _witnessed_reader(witness) as db:
-        _fetch_seq_range(db, seq_lo, seq_hi, witness.signature[1], ranges)
-    return ranges
+RawRangeFetch = Callable[[int, int], dict[int, tuple[str, int, int]]]
+
+
+@contextmanager
+def raw_range_reader(witness: PublicationWitness) -> Iterator[RawRangeFetch]:
+    """Share one immutable handle for the rest of a single backward span.
+
+    Open only if the first batch doesn't suffice or needs a replay proof.
+    ExitStack closes on budget exit, retry, or cancellation during journal I/O.
+    """
+    with ExitStack() as stack:
+        db: sqlite3.Connection | None = None
+
+        def fetch(lo: int, hi: int) -> dict[int, tuple[str, int, int]]:
+            nonlocal db
+            if db is None:
+                if not _current(witness.pub):
+                    raise DeferredWitnessLost("publication moved before batch read")
+                db = stack.enter_context(_witnessed_reader(witness))
+            ranges: dict[int, tuple[str, int, int]] = {}
+            _fetch_seq_range(db, lo, hi, witness.signature[1], ranges)
+            return ranges
+
+        yield fetch
+        if db is not None:
+            # The handle pins the same immutable bytes between batches. Recheck
+            # generation before accepting the span; _witnessed_reader brackets
+            # the file identity and checks the canonical head on exit.
+            try:
+                meta = _witnessed_meta(db)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError) as exc:
+                raise DeferredWitnessLost("publication metadata lost during span") from exc
+            if meta != (witness.signature, witness.journal_generation):
+                raise DeferredWitnessLost("publication signature/generation moved")
 
 
 @contextmanager

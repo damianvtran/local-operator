@@ -6001,6 +6001,7 @@ class _DeferCounters:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.decodes = 0
         self.statements: list[str] = []
+        self.handles: list[sqlite3.Connection] = []
         self.loads: list[tuple[int, int, str, int]] = []
         self.materialized = 0
         orig_run = index_read_model._condensed_run
@@ -6014,6 +6015,7 @@ class _DeferCounters:
 
         def _connect(*a: Any, **kw: Any) -> sqlite3.Connection:
             conn = orig_connect(*a, **kw)
+            self.handles.append(conn)
             conn.set_trace_callback(self.statements.append)
             return conn
 
@@ -6033,6 +6035,7 @@ class _DeferCounters:
     def reset(self) -> None:
         self.decodes = 0
         self.statements.clear()
+        self.handles.clear()
         self.loads.clear()
         self.materialized = 0
 
@@ -6046,7 +6049,9 @@ class _DeferCounters:
 
 
 @pytest.mark.parametrize("before", [None, "gtr-280"])
-@pytest.mark.parametrize("shape,budget", [("main", 40_000), ("c0s", 40_000), ("c0s", None)])
+@pytest.mark.parametrize(
+    "shape,budget", [("main", 40_000), ("c0s", 40_000), ("c0s", 200_000), ("c0s", None)]
+)
 def test_raw_range_sql_tracks_consumed_batches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -6088,8 +6093,17 @@ def test_raw_range_sql_tracks_consumed_batches(
         ]
     else:
         assert got.has_more and got.next_before_id
-        assert preads == [(hi - batch + 1, hi)]
+        # Exercise both budget exits: before opening a reader, and after
+        # consuming one additional batch with a third batch still available.
+        expected_batches = 1 if budget == 40_000 else 2
+        assert preads == [
+            (hi - (i + 1) * batch + 1, hi - i * batch) for i in range(expected_batches)
+        ]
     assert counters.materialized == 0 and counters.in_selects == 0
+    assert len(counters.handles) == (1 if len(preads) == 1 else 2)
+    for db in counters.handles:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
     selects = [s for s in counters.statements if "SELECT id, seq, byte_start, byte_end" in s]
     assert len(selects) == len(preads)
     for (lo, end), sql in zip(preads, selects, strict=True):
@@ -6106,7 +6120,7 @@ def test_raw_range_sql_tracks_consumed_batches(
         )
 
 
-@pytest.mark.parametrize("race", ["initial_open", "batch_open", "generation"])
+@pytest.mark.parametrize("race", ["initial_open", "batch_open", "generation", "generation_close"])
 def test_raw_range_replacement_never_combines_publications(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
 ) -> None:
@@ -6136,14 +6150,24 @@ def test_raw_range_replacement_never_combines_publications(
     with monkeypatch.context() as m:
         m.setattr(sqlite3, "connect", _connect)
         m.setattr(index_read_model, "condensed_window", _window)
-        if race == "generation":
+        if race in ("generation", "generation_close"):
             meta = index_read_model._witnessed_meta
-            m.setattr(index_read_model, "_witnessed_meta", lambda db: (meta(db)[0], "moved"))
+            checks = 0
+
+            def _meta(db: sqlite3.Connection) -> Any:
+                nonlocal checks
+                checks += 1
+                signature, generation = meta(db)
+                if race == "generation" or checks > 1:
+                    generation = "moved"
+                return signature, generation
+
+            m.setattr(index_read_model, "_witnessed_meta", _meta)
         got = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
     assert got.condensed_state == "indexed" and selections[0] is not None
     if race == "initial_open":
-        # Retry the initial select before delivering its witness: 3 batches + 1 retry.
-        assert len(opens) == 4 and len(selections) == 1
+        # Initial select + retry, then one scoped handle for both remaining batches.
+        assert len(opens) == 3 and len(selections) == 1
     else:
         assert selections[1:] == [None], "one fresh eager selection, not a partial retry"
     for db in opens:
@@ -6156,29 +6180,30 @@ def test_raw_range_replacement_never_combines_publications(
 def test_raw_range_cancellation_closes_batch_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, sid = _defer_fixture(tmp_path, "c0s")
-    batch = condensed_reader._RAW_RUN_BATCH_ROWS
-    selection = index_read_model.condensed_window(tmp_path, sid, raw_batch_rows=batch).value
-    raw = selection.raw_ranges
-    handles: list[sqlite3.Connection] = []
+    sdir, sid = _defer_fixture(tmp_path, "c0s")
+    counters = _DeferCounters(monkeypatch)
+    pread = condensed_reader._pread_entries_by_seq
 
-    def cancel(db: sqlite3.Connection, *_: Any) -> None:
-        handles.append(db)
-        raise asyncio.CancelledError
+    def cancel(*a: Any, **kw: Any) -> Any:
+        if len(counters.handles) == 2:
+            raise asyncio.CancelledError
+        return pread(*a, **kw)
 
-    monkeypatch.setattr(index_read_model, "_fetch_seq_range", cancel)
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", cancel)
     with pytest.raises(asyncio.CancelledError):
-        index_read_model.materialize_raw_ranges(
-            raw.witness, raw.loaded_from - batch, raw.loaded_from - 1
-        )
-    with pytest.raises(sqlite3.ProgrammingError):
-        handles[0].execute("SELECT 1")
+        condensed_reader.read_condensed_page(sdir, session_id=sid)
+    assert len(counters.handles) == 2
+    for db in counters.handles:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
 
 
 @pytest.mark.parametrize(
     "mutation,budget",
     [
         ("DELETE FROM nodes WHERE seq=300", None),  # hole in the second batch
+        ("UPDATE nodes SET id=CAST(X'80' AS TEXT) WHERE seq=0", 40_000),
+        ("UPDATE nodes SET id=CAST(X'610080' AS TEXT) WHERE seq=0", 40_000),
         ("UPDATE nodes SET byte_start=-1 WHERE seq=0", 40_000),  # never consumed
         ("UPDATE nodes SET byte_end=byte_start WHERE seq=600", 40_000),
     ],
@@ -6196,6 +6221,27 @@ def test_raw_range_hole_or_bad_coordinates_keep_eager_fallback(
     assert got.condensed_state == "streaming"
     _force_eager(monkeypatch)
     assert got == condensed_reader.read_condensed_page(sdir, session_id=sid, max_wire_bytes=budget)
+
+
+def test_raw_range_resident_recovers_unproven_hole_like_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "sess-resident-hole"
+    lines, _ = _build_unsettled_giant_lines(num_tool_pairs=300, payload_chars=200)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    idx = _build_index_and_companion(tmp_path, sid)
+    ti._remember(ti._key(tmp_path, sid), idx, None)
+    assert ti.resident(tmp_path, sid) is not None
+    with closing(sqlite3.connect(index_read_model.header(tmp_path, sid).value.path)) as db:
+        assert db.execute("DELETE FROM nodes WHERE seq=300").rowcount == 1
+        db.commit()
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        expected = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+    assert expected.condensed_state == "indexed"
+    assert any(row["journal_seq"] == 300 for row in expected.entries)
+    got = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+    assert got == expected
 
 
 def _second_page(sdir: Path, sid: str, budget: int) -> tuple[str, str]:

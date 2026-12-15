@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal, Mapping, Sequence
@@ -193,10 +194,10 @@ def _materialize_deferred(
 
 
 def _materialize_raw_ranges(
-    witness: index_read_model.PublicationWitness, lo: int, hi: int
+    fetch: index_read_model.RawRangeFetch, lo: int, hi: int
 ) -> dict[int, tuple[str, int, int]]:
     try:
-        return index_read_model.materialize_raw_ranges(witness, lo, hi)
+        return fetch(lo, hi)
     except index_read_model.DeferredWitnessLost as exc:
         raise _DeferredRedo(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — same path as an eager range query failure
@@ -1267,7 +1268,7 @@ def _witness_adjacent_replay_hole(
     live_size: int,
     appended_entries: Mapping[int, TranscriptEntry],
     node_ranges: Mapping[int, tuple[str, int, int]],
-    witness: index_read_model.PublicationWitness | None = None,
+    fetch_ranges: index_read_model.RawRangeFetch | None = None,
 ) -> bool:
     """Prove ``hole_seq`` is an adjacent, ts-only re-append of the row at ``hole_seq + 1``.
 
@@ -1305,10 +1306,10 @@ def _witness_adjacent_replay_hole(
     h = hole_seq
     if h <= 0 or h + 1 >= covered_rows or h in appended_entries or (h + 1) in appended_entries:
         return False
-    if witness is not None:
+    if fetch_ranges is not None:
         # A neighbour may sit beyond this batch or the cursor. Never combine
         # an observed hole with neighbours from a newer or resident index.
-        neighbours = _materialize_raw_ranges(witness, h - 1, h + 1)
+        neighbours = _materialize_raw_ranges(fetch_ranges, h - 1, h + 1)
     else:
         neighbours = _fetch_seq_range_from_store(
             root,
@@ -1650,15 +1651,15 @@ def _load_and_strip_span_bounded(
     att_starts_by_seq: dict[int, tuple[str, int]] = {}
 
     def _process_batch(
-        b_lo: int, b_hi: int
+        b_lo: int, b_hi: int, fetch_ranges: index_read_model.RawRangeFetch | None = None
     ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
-        if raw_ranges is not None:
+        if raw_ranges is not None and fetch_ranges is not None:
             # The selector already read the first (newest) batch. Each older
             # batch is visited once, in descending order. After its query, an
             # absent seq is a real hole, not an invitation to try another store.
             hi = min(b_hi, raw_ranges.loaded_from - 1)
             if b_lo <= hi:
-                node_ranges.update(_materialize_raw_ranges(raw_ranges.witness, b_lo, hi))
+                node_ranges.update(_materialize_raw_ranges(fetch_ranges, b_lo, hi))
         else:
             missing = [
                 s
@@ -1697,11 +1698,16 @@ def _load_and_strip_span_bounded(
                     live_size=live_size,
                     appended_entries=appended_entries,
                     node_ranges=node_ranges,
-                    witness=raw_ranges.witness if raw_ranges is not None else None,
+                    fetch_ranges=fetch_ranges,
                 ):
                     # Witnessed ts-only twin of ``s + 1``: emit nothing here; the
                     # canonical row is read at its own (later) ordinal.
                     continue
+                if fetch_ranges is not None and resident_index is not None:
+                    # Eager reads can recover a real hole from the resident
+                    # index. Reproduce that path from scratch rather than mix
+                    # an unwitnessed repair into this span's pinned ranges.
+                    raise _DeferredRedo(f"resident recovery for missing seq {s}")
                 raise _CompanionMismatch(f"missing byte range for seq {s}")
             batch_ranges[s] = rng
 
@@ -1795,15 +1801,21 @@ def _load_and_strip_span_bounded(
         acc_bytes = 0
         cur_hi = span_hi
         omitted_older = False
-        while cur_hi >= span_lo:
-            cur_lo = max(span_lo, cur_hi - _RAW_RUN_BATCH_ROWS + 1)
-            w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi)
-            chunks.append((w_e, r_e, e_sq))
-            acc_bytes += b_bytes
-            cur_hi = cur_lo - 1
-            if acc_bytes >= budget_bytes:
-                omitted_older = cur_hi >= span_lo
-                break
+        reader = (
+            index_read_model.raw_range_reader(raw_ranges.witness)
+            if raw_ranges is not None
+            else nullcontext()
+        )
+        with reader as fetch_ranges:
+            while cur_hi >= span_lo:
+                cur_lo = max(span_lo, cur_hi - _RAW_RUN_BATCH_ROWS + 1)
+                w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi, fetch_ranges)
+                chunks.append((w_e, r_e, e_sq))
+                acc_bytes += b_bytes
+                cur_hi = cur_lo - 1
+                if acc_bytes >= budget_bytes:
+                    omitted_older = cur_hi >= span_lo
+                    break
         chunks.reverse()
         out_w, out_r, out_s = _flatten(chunks)
         return out_w, out_r, out_s, acc_bytes, omitted_older, False
@@ -3466,9 +3478,9 @@ def read_condensed_page(
 
     try:
         page = _indexed_attempt(defer_older_runs=True)
-    except _DeferredRedo:
-        # The selection's publication moved before a later batch or older runs
-        # were needed. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
+    except (_DeferredRedo, index_read_model.DeferredWitnessLost):
+        # A witness moved (including at span close) or a hole needs resident
+        # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
         # selection, i.e. exactly the pre-deferral path at a later instant.
         page = _indexed_attempt(defer_older_runs=False)
     if page is not None:
