@@ -2853,7 +2853,9 @@ def test_todo_history_preserves_exact_phase_selector_and_marks_partial_names() -
 
     for name in ("A  B", " A\tB ", "👌" * TOOL_ARGS_CHARS, "a" * TOOL_ARGS_CHARS + "b"):
         call = ToolCall(id="phase", name="todo", arguments={"op": "done", "phase": name})
-        result = ToolResult(tool_call_id="phase", tool_name="todo", content=[TextContent(text="ok")])
+        result = ToolResult(
+            tool_call_id="phase", tool_name="todo", content=[TextContent(text="ok")]
+        )
         history = fold_messages_to_entries(
             [Message.assistant(tool_calls=[call]), Message.tool_result(result)]
         )
