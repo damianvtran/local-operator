@@ -1086,3 +1086,76 @@ def test_diagnose_asks_member_and_admin_offline_validation_and_advisory_codes(
     )
     assert p_org.advisory_code == "org_excessive_human_approval_asks"
     assert no_network == []
+
+
+def test_diagnose_asks_confinement_relative_repo_path_and_team_filter(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_network: list[str],
+) -> None:
+    """S-4, MAJOR-4, MINOR-2: fail-closed confinement, cwd-anchored relative repo_path, team."""
+
+    _team(monkeypatch, "admin")
+    _raise_guard(root)
+    monkeypatch.setattr(C, "default_transport", lambda _: pytest.fail("unexpected transport"))
+
+    # Workspace with a relative subproject (distinct from process os.getcwd())
+    workspace = tmp_path / "ws"
+    subproj = workspace / "subproj"
+    (subproj / ".git").mkdir(parents=True)
+    (subproj / "AGENTS.md").write_text(
+        "Always require human PR review before merging.\n",
+        encoding="utf-8",
+    )
+
+    # S-4: Confined session MUST fail closed with guard_confined_session
+    confined_ctx = ToolContext(cwd=str(workspace), confinement_root=str(workspace))
+    res_confined = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-confined",
+            {"action": "diagnose_asks", "repo_path": "subproj"},
+            context=confined_ctx,
+        )
+    )
+    assert res_confined.is_error
+    assert res_confined.details is not None
+    assert res_confined.details["code"] == "guard_confined_session"
+
+    # MAJOR-4: Unconfined session anchors relative repo_path against context.cwd
+    res_rel = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-rel",
+            {"action": "diagnose_asks", "repo_path": "subproj"},
+            context=ToolContext(cwd=str(workspace)),
+        )
+    )
+    assert not res_rel.is_error
+    assert "stale_human_pr_review" in _text(res_rel)
+
+    # MINOR-2: team parameter filters team guidance scan cleanly
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    t_reg = TeamRegistry(root)
+    t_alpha = t_reg.create_team(TeamEditFields(name="alpha-team", manager="manager"))
+    t_beta = t_reg.create_team(TeamEditFields(name="beta-team", manager="manager"))
+    (root / "teams" / t_alpha.id / "instructions.md").write_text(
+        "Human operator only for alpha deploys.\n",
+        encoding="utf-8",
+    )
+    (root / "teams" / t_beta.id / "instructions.md").write_text(
+        "Pause at each step for sign-off in beta.\n",
+        encoding="utf-8",
+    )
+    res_team = asyncio.run(
+        guard_tool.execute_guard(
+            "call-diag-team",
+            {"action": "diagnose_asks", "repo_path": "subproj", "team": "alpha-team"},
+            context=ToolContext(cwd=str(workspace)),
+        )
+    )
+    assert not res_team.is_error
+    txt_team = _text(res_team)
+    assert "stale_manual_deploy_gate" in txt_team
+    assert "micro_sliced_per_step_ask" not in txt_team
+    assert no_network == []

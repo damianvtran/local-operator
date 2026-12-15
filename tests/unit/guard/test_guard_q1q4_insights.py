@@ -8733,3 +8733,20 @@ def test_work_safety_approval_and_approval_advisory_formatting() -> None:
     assert "0 observed · partial coverage" in diag_txt
     assert "all clear" not in diag_txt.lower()
     assert "not measured — not measured does not mean zero" in diag_txt
+
+    # 3. S-7: Hostile / non-YYYY-MM-DD from/to in work_safety_approval are ignored
+    hostile_approval = {
+        "summary": {"total_sessions": 1},
+        "work_safety_approval": {
+            "coverage": "complete",
+            "from": "2026-12-08 INJECT",
+            "to": "not-a-date",
+            "merge": {"opportunities": 1, "conflicts": 0, "conflict_wait_ms": 0},
+        },
+    }
+    hostile_txt = guard_tool._format_my_insights(
+        "Acme", guard_tool._sanitize_data(hostile_approval)
+    )
+    assert "INJECT" not in hostile_txt
+    assert "not-a-date" not in hostile_txt
+    assert "window=" not in hostile_txt

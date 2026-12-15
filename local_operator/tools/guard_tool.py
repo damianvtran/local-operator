@@ -1447,8 +1447,10 @@ def _format_work_safety_approval(approval: Any, *, indent: str = "") -> list[str
     coverage = raw_cov if raw_cov in {"complete", "partial", "unknown"} else "unknown"
 
     meta_bits: list[str] = []
-    win_from = _safe_text(approval.get("from") or "", cap=32)
-    win_to = _safe_text(approval.get("to") or "", cap=32)
+    raw_from = _safe_text(approval.get("from") or "", cap=32)
+    raw_to = _safe_text(approval.get("to") or "", cap=32)
+    win_from = raw_from if _DAY_RE.fullmatch(raw_from) else ""
+    win_to = raw_to if _DAY_RE.fullmatch(raw_to) else ""
     if win_from or win_to:
         meta_bits.append(f"window={win_from or '?'}..{win_to or '?'}")
     eligible = _session_count(approval.get("eligible_members"))
@@ -3286,6 +3288,7 @@ async def execute_guard(
     context: ToolContext | None = None,
 ) -> ToolResult:
     from local_operator.tools.builtin import _error, _validation_error
+    from local_operator.tools.confinement import confinement_of
 
     del signal, on_update
     session_cwd: str | None = (
@@ -3293,10 +3296,20 @@ async def execute_guard(
         if context is not None and isinstance(getattr(context, "cwd", None), str) and context.cwd
         else None
     )
+    confined = confinement_of(context) is not None
     try:
         params = GuardParams(**args)
     except ValidationError as exc:
         return _validation_error(tool_call_id, TOOL_NAME, exc)
+
+    if params.action == "diagnose_asks" and confined:
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            "diagnose_asks is disabled inside a confined session because it inspects "
+            "host-level ask history and guidance outside the confined workspace.",
+            details={"action": "diagnose_asks", "code": "guard_confined_session"},
+        )
 
     from local_operator.guard import surface
 
@@ -3315,7 +3328,9 @@ async def execute_guard(
         # client performs blocking I/O. asyncio.to_thread keeps the session/TUI loop
         # unblocked and preserves ContextVar state (e.g., _ACTIVE_SESSION) via
         # contextvars.copy_context().
-        return await asyncio.to_thread(_execute, tool_call_id, params, root, cwd=session_cwd)
+        return await asyncio.to_thread(
+            _execute, tool_call_id, params, root, cwd=session_cwd, confined=confined
+        )
     except (GuardConsentRefused, GuardReportRefused) as exc:
         damaged = exc.code.endswith("_damaged")
         return _error(
@@ -3457,14 +3472,28 @@ def _handle_diagnose_asks(
     root: Path,
     *,
     cwd: str | None = None,
+    confined: bool = False,
 ) -> ToolResult:
     """Run the 100% local offline ask & guidance-poisoning diagnostic (zero network)."""
 
     from local_operator.guard import ask_diagnosis
     from local_operator.tools.builtin import _error, _text
 
+    if confined:
+        return _error(
+            tool_call_id,
+            TOOL_NAME,
+            "diagnose_asks is disabled inside a confined session because it inspects "
+            "host-level ask history and guidance outside the confined workspace.",
+            details={"action": "diagnose_asks", "code": "guard_confined_session"},
+        )
+
+    resolved_repo_path: str | None = None
     if params.repo_path is not None:
         candidate = Path(params.repo_path).expanduser()
+        # Anchor relative repo_path against the session cwd rather than process os.getcwd().
+        if not candidate.is_absolute() and cwd:
+            candidate = Path(cwd).expanduser() / candidate
         if not candidate.is_dir():
             return _error(
                 tool_call_id,
@@ -3473,12 +3502,14 @@ def _handle_diagnose_asks(
                 f"{json.dumps(_safe_text(params.repo_path, cap=240), ensure_ascii=False)}",
                 details={"action": "diagnose_asks", "code": "guard_invalid_repo_path"},
             )
+        resolved_repo_path = str(candidate.resolve(strict=False))
 
     days = params.days if params.days is not None else ask_diagnosis.DEFAULT_DAYS
     report = ask_diagnosis.diagnose_asks(
         root,
         days=days,
-        repo_path=params.repo_path,
+        repo_path=resolved_repo_path,
+        team=params.team,
         cwd=cwd,
     )
     rendered = ask_diagnosis.format_diagnosis_markdown(report)
@@ -3507,12 +3538,13 @@ def _execute(
     root: Path,
     *,
     cwd: str | None = None,
+    confined: bool = False,
 ) -> ToolResult:
     from local_operator.guard import surface
     from local_operator.tools.builtin import _error, _text
 
     if params.action == "diagnose_asks":
-        return _handle_diagnose_asks(tool_call_id, params, root, cwd=cwd)
+        return _handle_diagnose_asks(tool_call_id, params, root, cwd=cwd, confined=confined)
 
     if params.action in ADMIN_ACTIONS:
         admins = surface.guard_insights_tenants(root)

@@ -75,7 +75,6 @@ def add_parser(
     diag.add_argument(
         "--json",
         action="store_true",
-        dest="as_json",
         help=_help(_gh.json(), help_locale),
     )
     diag.add_argument(
@@ -87,7 +86,7 @@ def add_parser(
     )
 
 
-def _render_human_report(report: Any, format_duration: Any) -> str:
+def _render_human_report(report: Any, format_duration: Any, sanitize_text: Any) -> str:
     ov = report.history.overall
     lines: list[str] = [
         _t(_g.header(days=report.days)),
@@ -140,7 +139,7 @@ def _render_human_report(report: Any, format_duration: Any) -> str:
             lines.append(
                 _t(
                     _g.bucket_row(
-                        name=bucket.name,
+                        name=sanitize_text(bucket.name, max_chars=240),
                         friction=str(bucket.friction_asks),
                         total=str(bucket.total_asks),
                         rubber_stamp_pct=f"{bucket.rubber_stamp_pct:.1f}",
@@ -157,12 +156,15 @@ def _render_human_report(report: Any, format_duration: Any) -> str:
         lines.append(_t(_g.no_findings()))
     else:
         for finding in report.findings:
+            safe_file = sanitize_text(finding.file, max_chars=240)
+            safe_target = sanitize_text(finding.correlated_repo_or_team, max_chars=240)
+            safe_excerpt = sanitize_text(finding.redacted_excerpt, max_chars=180)
             lines.append(
                 _t(
                     _g.finding_header(
                         rank=str(finding.rank),
                         severity=finding.severity.upper(),
-                        location=f"{finding.file}:{finding.line}",
+                        location=f"{safe_file}:{finding.line}",
                         surface=finding.surface,
                         rule_id=finding.rule_id,
                     )
@@ -171,13 +173,13 @@ def _render_human_report(report: Any, format_duration: Any) -> str:
             lines.append(
                 _t(
                     _g.finding_correlation(
-                        target=finding.correlated_repo_or_team,
+                        target=safe_target,
                         asks=str(finding.correlated_asks),
                         rubber_stamp_pct=f"{finding.rubber_stamp_pct:.1f}",
                     )
                 )
             )
-            lines.append(_t(_g.finding_excerpt(excerpt=finding.redacted_excerpt)))
+            lines.append(_t(_g.finding_excerpt(excerpt=safe_excerpt)))
             lines.append(_t(_g.finding_fix(fix=finding.suggested_fix)))
 
     lines.append("")
@@ -230,10 +232,16 @@ def main(args: argparse.Namespace) -> int:
         team=team,
         max_findings=max_findings,
     )
-    if getattr(args, "as_json", False):
+    if getattr(args, "json", False):
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
-        print(_render_human_report(report, ask_diagnosis.format_human_duration_ms))
+        print(
+            _render_human_report(
+                report,
+                ask_diagnosis.format_human_duration_ms,
+                ask_diagnosis.sanitize_display_text,
+            )
+        )
     return 0
 
 
