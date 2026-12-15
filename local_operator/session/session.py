@@ -481,6 +481,118 @@ REMOTE_PROMPT_KEY = "lop_remote_prompt"
 # distinct from remote_origin: a remote operator is still a person.
 MACHINE_INPUT_KEY = "lop_machine_input"
 
+#: Deliverable extensions that unconditionally require visual image verification
+#: when mutated during a turn. Kept a strict subset of
+#: :data:`local_operator.harness.verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS`
+#: (explicitly excluding ``.html``/``.htm``, ``.tiff``/``.tif``, and ``.key``)
+#: so unsupported preview formats never deadlock into ``INCONCLUSIVE``.
+STRICT_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".svg",
+        ".pdf",
+        ".pptx",
+        ".ppt",
+        ".odp",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".m4v",
+    }
+)
+
+#: Office document/spreadsheet extensions that require visual image verification
+#: ONLY when the user request context contains explicit visual/layout/chart cues
+#: (strict subset of ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``).
+VISUAL_CUED_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".docx",
+        ".doc",
+        ".odt",
+        ".xlsx",
+        ".xls",
+        ".ods",
+    }
+)
+
+#: Explicit visual/layout/formatting cues in user request context that elevate
+#: mutated Office deliverables into mandatory visual inspection.
+_VISUAL_OFFICE_CUE_RE = re.compile(
+    r"\b(?:"
+    r"visual(?:ly|s)?|layout(?:s)?|chart(?:s)?|formatting|figure(?:s)?|"
+    r"screenshot(?:s)?|preview(?:s)?|diagram(?:s)?|slide(?:s)?|image(?:s)?|"
+    r"render(?:ed|ing)?|plot(?:s)?|graph(?:s)?|appearance|font(?:s)?|"
+    r"margin(?:s)?|border(?:s)?|overlap(?:ping|ped)?|clip(?:ping|ped)?|"
+    r"page\s*break(?:s)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_visual_audit(
+    mutated_files: Sequence[str],
+    *,
+    request_text: str = "",
+    has_final_screen: bool = False,
+    cwd: str | Path | None = None,
+) -> bool:
+    """Return True when mutated deliverables or desktop state warrant visual image verification.
+
+    Strictly excludes ``.html``/``.htm`` and any extension unsupported by
+    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, gates Office docs/sheets
+    (``.docx``/``.doc``/``.odt``/``.xlsx``/``.xls``/``.ods``) on explicit
+    visual/layout/chart cues in ``request_text``, and when ``cwd`` is provided
+    skips deleted, non-regular, or empty (0-byte) files so ``git rm`` or
+    transient visual files never deadlock ``render_preview`` into ``INCONCLUSIVE``.
+    """
+    if has_final_screen:
+        return True
+    base_dir = Path(cwd) if cwd else None
+    has_office_deliverable = False
+    for raw_path in mutated_files:
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            continue
+        path_obj = Path(raw_str)
+        suffix = path_obj.suffix.lower()
+        if suffix not in STRICT_VISUAL_EXTENSIONS and suffix not in VISUAL_CUED_OFFICE_EXTENSIONS:
+            continue
+        if base_dir is not None:
+            resolved = path_obj.expanduser()
+            if not resolved.is_absolute():
+                resolved = base_dir / resolved
+            try:
+                if not resolved.is_file() or resolved.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+        if suffix in STRICT_VISUAL_EXTENSIONS:
+            return True
+        has_office_deliverable = True
+    if has_office_deliverable and _VISUAL_OFFICE_CUE_RE.search(request_text or "") is not None:
+        return True
+    return False
+
+
+def _host_tools_can_render_images(host_tools: Sequence[AgentTool]) -> bool:
+    """Return True when any verifier host tool exposes visual preview/browser capture."""
+    for tool in host_tools:
+        params = tool.parameters
+        if not isinstance(params, Mapping):
+            continue
+        props = params.get("properties")
+        if isinstance(props, Mapping) and ("render_preview" in props or "browser_inspect" in props):
+            return True
+    return False
+
+
 #: Bind the deciding callback to the run that actually called it. A shared
 #: Session can serve a monitor while its foreground pipeline is active; a
 #: session-wide busy flag or the last driver alone would lend it that grant.
@@ -20708,6 +20820,10 @@ class Session:
                 for row in verdicts
                 if row.get("critic_effort_resolved")
             ],
+            "needs_visual_audit": any(bool(row.get("needs_visual_audit")) for row in verdicts),
+            "repair_attached_unmet_images": sum(
+                int(row.get("repair_attached_unmet_images") or 0) for row in verdicts
+            ),
             "artifact_ledger_mutation_count": (
                 self._completed_turns_mutation_count + current_turn_mutations
             ),
@@ -29098,7 +29214,7 @@ class Session:
                 # session — enforces the same thing the host installed via
                 # ``set_output_contract``.
                 final_response_gate=self._output_contract,
-                # Strategic checkpoint nudges (steps 65, 110) only on autonomous
+                # Strategic checkpoint nudges (steps 80, 140) only on autonomous
                 # non-ask turns (``lop exec``, headless SDK workers, subagents),
                 # never on interactive human-in-the-loop sessions.
                 autonomous_checkpoints=(
@@ -31273,6 +31389,7 @@ class Session:
             TYPED_REQUEST_BUDGET_REFUSAL,
             VerifierEvidence,
             assess_completion,
+            cited_unmet_images,
         )
 
         # Receipts belong to this invocation: reusing an SDK evidence envelope
@@ -31310,6 +31427,7 @@ class Session:
             typed_evidence is not None
             and "image" in typed_evidence.required_modalities
             and not typed_evidence.images
+            and not _host_tools_can_render_images(host_tools)
         ):
             return refused("required image evidence is unavailable")
         if self._side_conversation:
@@ -31495,15 +31613,15 @@ class Session:
             # Read before launch, from this session's own context: the worker
             # is parked (the caller awaits the verdict), so the list is stable.
             # When a deterministic Artifact Manifest is provided, preserve a
-            # compact tail of recent tool calls alongside it (up to 3 calls /
-            # 350 chars each / 1,200 chars total) so late command outputs and
+            # compact tail of recent tool calls alongside it (up to 5 calls /
+            # 600 chars each / 2,400 chars total) so late command outputs and
             # check results remain visible without duplicating full history.
             if has_manifest:
                 evidence = recent_tool_evidence(
                     list(self._context.messages),
-                    max_calls=3,
-                    per_call_chars=350,
-                    total_chars=1_200,
+                    max_calls=5,
+                    per_call_chars=600,
+                    total_chars=2_400,
                 )
             else:
                 evidence = recent_tool_evidence(list(self._context.messages))
@@ -31637,8 +31755,17 @@ class Session:
             # discarded a ``VERDICT: PASS`` exactly here.
             if status_text == "completed" and job is not None:
                 verdict_status, findings = decode(job.result_text)
+                extracted_unmet_images = (
+                    cited_unmet_images(job.result_text, typed_evidence, max_images=2)
+                    if typed_evidence is not None and verdict_status == "FAIL"
+                    else ()
+                )
                 return VerifierVerdict(
-                    status=verdict_status, findings=findings, ended_by="verdict", **common
+                    status=verdict_status,
+                    findings=findings,
+                    ended_by="verdict",
+                    unmet_images=extracted_unmet_images,
+                    **common,
                 )
             # Never from a job that FAILED: its last message is whatever the
             # error left, and a failed check is INCONCLUSIVE, never a pass
@@ -31653,8 +31780,17 @@ class Session:
                 else None
             )
             if rescued is not None:
+                rescued_unmet_images = (
+                    cited_unmet_images(state["answer"], typed_evidence, max_images=2)
+                    if typed_evidence is not None and rescued[0] == "FAIL"
+                    else ()
+                )
                 return VerifierVerdict(
-                    status=rescued[0], findings=rescued[1], ended_by="verdict", **common
+                    status=rescued[0],
+                    findings=rescued[1],
+                    ended_by="verdict",
+                    unmet_images=rescued_unmet_images,
+                    **common,
                 )
             ended_by = ended_by or "failed"
             detail = (
@@ -36195,33 +36331,42 @@ class Session:
         return None
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
-        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v3 check.
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v4 check.
 
         Runs ONLY after ``_todo_continuation`` and ``_project_continuation``
         return ``[]``, with at most TWO rounds per turn (hard-latched):
 
         * **Round 1:** Runs when :func:`should_verify_completion` approves,
-          using :data:`CRITIC_V3_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
-          strict ``allow_minor_unverified=False``, adaptive effort (``medium`` on
-          routine multi-step turns, inheriting parent effort only on anomaly
-          signals such as self-reported caveats or guardrail blocks),
-          source-grounded manifest with pre-listed loopback CDP tabs on
-          GUI/localhost turns, and ``frame:final_screen`` ONLY on GUI/app-launch
-          turns. Challenges on ``FAIL`` verdicts with concrete ``UNMET`` items
-          (``ScopedRequestBudget(18, scope="verifier-repair")``) and, only when
-          ``completion_challenge_on_inconclusive=True`` is explicitly opted in,
-          on evidenced Round-1 ``INCONCLUSIVE`` verdicts with concrete
-          ``UNVERIFIED`` items
-          (``ScopedRequestBudget(8, scope="verifier-unverified")``, hard-latched
+          using :data:`CRITIC_V4_LIMITS` (4 cmds / 0 local / 6 reqs / 150 s),
+          strict ``allow_minor_unverified=False``, mandatory
+          ``required_modalities={"image"}`` whenever ``needs_visual_audit`` holds
+          (strict visual deliverables excluding ``.html``/``.htm``, visual-cued
+          Office deliverables, or an attached desktop screen, with automatic
+          graceful relaxation when host preview renderers are unavailable),
+          risk-stratified adaptive effort (``medium`` on routine single-file
+          checks, inheriting parent effort on caveats, guardrail blocks, visual
+          audits, multi-source cross-checks, zero post-mutation read checks, or
+          complex GUI/browser work), source-grounded manifest with pre-listed
+          loopback CDP tabs on GUI/localhost turns, and ``frame:final_screen``
+          ONLY on GUI/app-launch turns. Challenges on ``FAIL`` verdicts with
+          concrete ``UNMET`` items using ``strict_evidence_repair=True``,
+          forwarding up to 2 Critic-cited ``verdict.unmet_images`` directly into
+          the repair prompt (``ScopedRequestBudget(10, scope="verifier-repair")``)
+          and, only when ``completion_challenge_on_inconclusive=True`` is
+          explicitly opted in, on evidenced Round-1 ``INCONCLUSIVE`` verdicts
+          with concrete ``UNVERIFIED`` items
+          (``ScopedRequestBudget(4, scope="verifier-unverified")``, hard-latched
           with NO Round-2 cold Critic recheck).
-        * **Selective Round 2:** Fires ONLY after a Round-1 ``FAIL`` repair
-          when ``(len(r1_unmet) >= 2 or is_visual_unmet)`` AND remaining
-          budgets satisfy ``remaining_wall_s >= 90.0`` and
-          ``remaining_usd >= 0.40`` (when caps are set). Uses
-          :data:`CRITIC_V2_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), scopes the
-          prompt strictly to Round 1's ``UNMET`` items, and if still ``FAIL``
-          triggers at most ONE final bounded repair
-          (``ScopedRequestBudget(8, scope="verifier-repair-r2")``) before hard
+        * **Universal Round 2:** Fires after EVERY Round-1 ``FAIL`` repair
+          whenever the repair did not exhaust its budget, the turn ended cleanly,
+          and remaining budgets satisfy ``remaining_wall_s >= 75.0`` and
+          ``remaining_usd >= 0.30`` (when caps are set). Uses
+          :data:`CRITIC_V4_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), resolves
+          adaptive effort to ``low`` (single non-visual ``UNMET``) or ``medium``
+          (visual or multi-item ``UNMET``), scopes the prompt strictly to Round
+          1's ``UNMET`` items, and if still ``FAIL`` triggers at most ONE final
+          bounded strategy-change repair (``is_round_two=True``,
+          ``ScopedRequestBudget(6, scope="verifier-repair-r2")``) before hard
           latching so the turn still emits a single ``AgentEndEvent``.
         """
         if self._completion_verification_mode == "off":
@@ -36234,8 +36379,8 @@ class Session:
             COMPLETION_REPAIR_R2_MAX_REQUESTS,
             COMPLETION_UNVERIFIED_MAX_REQUESTS,
             COMPLETION_VERIFY_MAX_ROUNDS,
-            CRITIC_V2_RECHECK_LIMITS,
-            CRITIC_V3_LIMITS,
+            CRITIC_V4_LIMITS,
+            CRITIC_V4_RECHECK_LIMITS,
             MAX_REQUEST_CHARS,
             VerifierLimits,
             build_unverified_verification_challenge,
@@ -36274,7 +36419,7 @@ class Session:
             repair_exhausted = self._finalize_active_completion_repair()
             if repair_exhausted or not self._completion_turn_ended_cleanly():
                 return []
-            if not (len(r1_unmet) >= 2 or r1_is_visual):
+            if not r1_unmet:
                 return []
             if remaining_wall_s is not None and (
                 not math.isfinite(remaining_wall_s)
@@ -36287,7 +36432,7 @@ class Session:
                 return []
             round_num = 2
             trigger_reason = "recheck-round-2"
-            base_limits = CRITIC_V2_RECHECK_LIMITS
+            base_limits = CRITIC_V4_RECHECK_LIMITS
         else:
             clean_end = self._completion_turn_ended_cleanly()
             mutation_count = (
@@ -36315,11 +36460,12 @@ class Session:
             round_num = 1
             r1_unmet = ()
             r1_is_visual = False
-            base_limits = CRITIC_V3_LIMITS
+            base_limits = CRITIC_V4_LIMITS
 
         from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
         from local_operator.harness.request_admission import ScopedRequestBudget
         from local_operator.harness.verifier_evidence import (
+            Modality,
             VerifierEvidence,
             VerifierEvidenceItem,
         )
@@ -36393,13 +36539,14 @@ class Session:
                 )
             )
 
+        can_send_images = self._can_send_verifier_images()
         # Attach ``frame:final_screen`` ONLY on GUI/browser turns, GUI app-launch
         # turns, or visual Round-2 rechecks — never on pure CLI/code/file turns.
         evidence_items: list[VerifierEvidenceItem] = []
         captured_final_screen: ImageContent | None = None
         if (
             self._completion_screenshot_provider is not None
-            and self._can_send_verifier_images()
+            and can_send_images
             and (gui_calls > 0 or has_gui_app_launch or (is_round_2 and r1_is_visual))
         ):
             captured_final_screen = await self._invoke_completion_screenshot_provider()
@@ -36412,11 +36559,6 @@ class Session:
                     )
                 )
 
-        typed_evidence = VerifierEvidence(
-            items=tuple(evidence_items),
-            required_modalities=frozenset(),
-            allow_minor_unverified=False,
-        )
         if is_round_2:
             listed_unmet = "\n".join(f"{idx}. {item}" for idx, item in enumerate(r1_unmet, 1))
             recheck_prefix = (
@@ -36433,23 +36575,76 @@ class Session:
             request_text = f"{recheck_prefix}{base_request_text}"
             verify_label = "Verify completion (round 2 recheck)"
         else:
-            request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            base_request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            request_text = base_request_text
             verify_label = "Verify completion"
 
+        mutated_files = tuple(getattr(ledger, "mutated_files", ()) or ())
+        if is_round_2:
+            # Round 2 audits only Round 1's UNMET items, so require visual
+            # image modality iff Round 1's UNMET defect(s) were visual.
+            needs_visual_audit = bool(r1_is_visual)
+        else:
+            needs_visual_audit = _needs_visual_audit(
+                mutated_files,
+                request_text=base_request_text,
+                has_final_screen=captured_final_screen is not None,
+                cwd=self._cwd or None,
+            )
+
+        required_modalities: frozenset[Modality] = (
+            frozenset({"image"})
+            if (
+                needs_visual_audit
+                and can_send_images
+                and (captured_final_screen is not None or _host_tools_can_render_images(host_tools))
+            )
+            else frozenset()
+        )
+
+        typed_evidence = VerifierEvidence(
+            items=tuple(evidence_items),
+            required_modalities=required_modalities,
+            allow_minor_unverified=False,
+        )
+
         # Resolve Critic effort with strict same-model parity:
-        # - "adaptive" -> "medium" on routine turns, None (inherit parent effort)
-        #   only on anomaly signals (self-reported caveats or guardrail blocks).
+        # - "adaptive" Round 1 -> "medium" on routine single-file checks, None
+        #   (inherit parent effort) when any Gen 11 risk signal fires.
+        # - "adaptive" Round 2 -> "low" on a single non-visual UNMET, "medium"
+        #   on visual or multi-item UNMETs (fast/cheap targeted recheck).
         # - Explicit pins ("low"/"medium"/"high") and None/"inherit" are honored verbatim.
         ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
+        # Count distinct external sources read (excluding mutated deliverables the
+        # worker merely read back to verify its own edits) so routine 1-source ->
+        # 1-output + read-back turns stay at ``medium`` instead of falsely
+        # triggering multi-source cross-check escalation.
+        mutated_set = set(mutated_files)
+        raw_sources = tuple(getattr(ledger, "source_files_read", ()) or ())
+        source_count = sum(1 for p in raw_sources if p not in mutated_set)
+        mutated_count = len(mutated_files)
+        post_mutation_read_checks = int(getattr(ledger, "post_mutation_read_checks", 0) or 0)
+        open_tab_count = len(open_tabs)
         configured_effort = self._completion_verification_effort
         if configured_effort == "adaptive":
-            escalate = should_escalate_critic_effort(
-                mutation_count=ledger_mutation_count,
-                turn_tool_calls=self._turn_executed_tool_calls,
-                caveats=bool(caveats),
-                guardrail_blocks=len(getattr(ledger, "guardrail_blocks", ()) or ()),
-            )
-            resolved_effort: str | None = None if escalate else "medium"
+            if is_round_2:
+                resolved_effort: str | None = (
+                    "low" if (len(r1_unmet) == 1 and not r1_is_visual) else "medium"
+                )
+            else:
+                escalate = should_escalate_critic_effort(
+                    mutation_count=ledger_mutation_count,
+                    turn_tool_calls=self._turn_executed_tool_calls,
+                    caveats=bool(caveats),
+                    guardrail_blocks=len(getattr(ledger, "guardrail_blocks", ()) or ()),
+                    needs_visual_audit=needs_visual_audit,
+                    source_count=source_count,
+                    mutated_count=mutated_count,
+                    post_mutation_read_checks=post_mutation_read_checks,
+                    gui_tool_calls=gui_calls,
+                    open_tab_count=open_tab_count,
+                )
+                resolved_effort = None if escalate else "medium"
         else:
             resolved_effort = configured_effort
         critic_effort_resolved = "inherit" if resolved_effort is None else str(resolved_effort)
@@ -36502,22 +36697,42 @@ class Session:
             if should_repair
             else ("inconclusive_verify" if should_unverified_check else None)
         )
+        # Filter Critic-cited UNMET images first so empty/invalid payloads are
+        # never forwarded or counted, and so a FAIL whose UNMET row cited an
+        # image (even without visual keywords in prose) marks ``is_visual_unmet``
+        # for Round-2 visual modality and effort preservation.
+        valid_unmet_images: tuple[ImageContent, ...] = (
+            tuple(
+                img
+                for img in (getattr(verdict, "unmet_images", ()) or ())
+                if isinstance(img, ImageContent) and bool((img.data or "").strip())
+            )[:2]
+            if should_repair
+            else ()
+        )
+        valid_final_screen: ImageContent | None = (
+            captured_final_screen
+            if isinstance(captured_final_screen, ImageContent)
+            and bool((captured_final_screen.data or "").strip())
+            else None
+        )
         is_visual_unmet = bool(
-            should_repair and is_visual_unmet_finding(verdict.findings, unmet_items)
+            should_repair
+            and (bool(valid_unmet_images) or is_visual_unmet_finding(verdict.findings, unmet_items))
         )
 
+        # Evidence-carrying warm repair: forward up to 2 valid Critic-cited
+        # UNMET rendered/cropped/browser images directly to the repairing
+        # parent turn; otherwise fall back to ``valid_final_screen`` ONLY when
+        # ``is_visual_unmet`` and a non-empty desktop frame was already captured.
+        attached_unmet_images: tuple[ImageContent, ...] = ()
         repair_images: list[ImageContent] = []
-        if is_visual_unmet:
-            # Reuse the freshly captured screen from this verification round
-            # (strictly read-only check left desktop unchanged) to avoid a
-            # redundant screenshot call; otherwise capture lazily now.
-            screen_img = (
-                captured_final_screen
-                if captured_final_screen is not None
-                else await self._invoke_completion_screenshot_provider()
-            )
-            if screen_img is not None:
-                repair_images.append(screen_img)
+        if should_repair and can_send_images:
+            if valid_unmet_images:
+                attached_unmet_images = valid_unmet_images
+                repair_images.extend(valid_unmet_images)
+            elif is_visual_unmet and valid_final_screen is not None:
+                repair_images.append(valid_final_screen)
 
         verdict_record: dict[str, Any] = {
             "round": round_num,
@@ -36541,11 +36756,13 @@ class Session:
             "trigger_reason": trigger_reason,
             "challenge_kind": challenge_kind,
             "critic_effort_resolved": critic_effort_resolved,
+            "needs_visual_audit": needs_visual_audit,
             "repair_attempted": should_repair,
             "repair_requests": 0,
             "repair_budget_hit": False,
             "repair_cache_read_share": None,
             "repair_attached_screenshot": bool(repair_images),
+            "repair_attached_unmet_images": len(attached_unmet_images),
             "unverified_check_attempted": should_unverified_check,
             "unverified_check_requests": 0,
             "unverified_check_budget_hit": False,
@@ -36591,7 +36808,7 @@ class Session:
         if not should_repair:
             return []
 
-        if not is_round_2 and (len(unmet_items) >= 2 or is_visual_unmet):
+        if not is_round_2 and unmet_items:
             self._turn_completion_r1_unmet = tuple(unmet_items)
             self._turn_completion_r1_is_visual = is_visual_unmet
             self._turn_completion_recheck_eligible = True
@@ -36614,6 +36831,8 @@ class Session:
             verdict.status,
             verdict.findings,
             allow_rebuttal=True,
+            strict_evidence_repair=True,
+            is_round_two=is_round_2,
         )
         return [
             Message.user(

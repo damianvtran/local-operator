@@ -93,9 +93,10 @@ COMPLETION_UNVERIFIED_MIN_USD = 0.25
 #: anomaly signals (``caveats`` / ``guardrail_blocks``).
 CRITIC_ESCALATE_MIN_MUTATIONS = 5
 CRITIC_ESCALATE_MIN_TOOL_CALLS = 15
-#: Remaining wall-clock and USD gates for selective Round-2 UNMET-only rechecks.
-COMPLETION_RECHECK_MIN_WALL_S = 90.0
-COMPLETION_RECHECK_MIN_USD = 0.40
+#: Remaining wall-clock and USD gates for universal Round-2 UNMET-only rechecks
+#: after Round-1 FAIL repair (Gen 11 Critic v4).
+COMPLETION_RECHECK_MIN_WALL_S = 75.0
+COMPLETION_RECHECK_MIN_USD = 0.30
 #: Hard ceiling on completion-verification rounds per turn.
 COMPLETION_VERIFY_MAX_ROUNDS = 2
 
