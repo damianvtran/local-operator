@@ -1107,6 +1107,9 @@ class SessionSidebar(Widget, can_focus=True):
 
         Evaluated after ``for_sidebar()`` strips legacy queued-ask mirrors so
         queued asks land in Lane 1 while real blocking gates own Lane 0.
+        Wedged runtimes (stale health check) are not errors: they stay in
+        ``Running`` or ``★ Pinned`` (preserving their ``≈`` mark) unless an
+        independent queued ask or urgent notification elevates them.
         """
         sidebar_entry = entry.for_sidebar()
         # Unreachable remote rows cannot be acted on from this surface; keep
@@ -1119,8 +1122,6 @@ class SessionSidebar(Widget, can_focus=True):
             return 1
         if self._urgent_time(sidebar_entry) > 0:
             return 2
-        if sidebar_entry.status_code == "wedged":
-            return 3
         if (
             sidebar_entry.human_token
             and sidebar_entry.human_kind == "error"
@@ -1136,7 +1137,7 @@ class SessionSidebar(Widget, can_focus=True):
             return self._ask_times.get(entry.id, 0) or fallback
         if lane == 2:
             return self._urgent_time(entry) or fallback
-        if lane == 3 and entry.status_code != "wedged":
+        if lane == 3:
             return entry.human_at_ms or fallback
         return fallback
 
@@ -2926,22 +2927,6 @@ class SessionSidebar(Widget, can_focus=True):
                     style=theme_mod.semantic_color("muted"),
                 )
                 continue
-            if kind == "header:needs_you":
-                count = sum(1 for row in self.entries if self._section_of(row) == _RANK_NEEDS_YOU)
-                label = _t_ss(_ss.section_needs_you())
-                suffix = f" · {count}"
-                suffix_cells = cell_len(suffix)
-                if width <= suffix_cells:
-                    result.append(
-                        truncate_cells(suffix.lstrip(), width).ljust(width),
-                        style=theme_mod.semantic_color("muted"),
-                    )
-                else:
-                    shown_label = truncate_cells(label, width - suffix_cells)
-                    pad = max(0, width - cell_len(shown_label) - suffix_cells)
-                    result.append(shown_label, style=theme_mod.semantic_color("fg"))
-                    result.append(suffix + (" " * pad), style=theme_mod.semantic_color("muted"))
-                continue
             if kind.startswith("header:"):
                 # The section names, and nothing else: sections are built
                 # from rows and named by `_SECTION_NAMES` alone, so the kind IS
@@ -2953,6 +2938,7 @@ class SessionSidebar(Widget, can_focus=True):
                 # Share the session-specific Older with the relay. The inbox
                 # adjective agrees with notifications, not sessions, in Urdu.
                 glyph, translate, heading = {
+                    "header:needs_you": ("", _t_ss, _ss.section_needs_you),
                     "header:pinned": ("★ ", _t_ss, _ss.section_pinned),
                     "header:unread": ("", _t_ss, _ss.section_unread),
                     "header:running": ("", _t_ss, _ss.section_running),

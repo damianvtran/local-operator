@@ -321,7 +321,7 @@ function SessionCard({
 	// Running heading. Gates, wedged runtimes and children already have more specific marks.
 	const working = !wedged && (s.streaming || Boolean((s.running || s.background_work) &&
 		!decision && !delegating && !leaving && !s.degraded && !s.ended));
-	const visibleError = failed && !working;
+	const visibleError = failed && !working && !wedged;
 	const hasPassiveNotify = (s.agent_unread_at_ms ?? 0) > 0 && !urgent;
 	// A visible failure or urgent mark already says more than a dot. Restore the
 	// dot if a decision/work/failure owns the slot and an independent passive reply exists.
@@ -1597,11 +1597,7 @@ export function SessionListScreen() {
 					</section> : null}
 					{needsYou.length > 0 ? (
 						<section data-section="needs_you">
-							<h2 className="sticky top-0 z-10 flex items-baseline justify-between gap-2 bg-canvas px-4 pt-4 pb-1 text-meta font-medium text-ink-muted">
-								<span className="min-w-0 truncate">{messageRuntime.t("relay.chrome.list.section.needs_you")}</span>
-								{" "}
-								<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-dim">{needsYou.length}</span>
-							</h2>
+							<h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.needs_you")}</h2>
 							{needsYou.map((s) => renderCard(s, true))}
 						</section>
 					) : null}

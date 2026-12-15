@@ -244,8 +244,8 @@ describe("grouped rendering", () => {
 		];
 		render(<SessionListScreen />);
 		await screen.findByRole("heading", { name: "Work", hidden: true });
-		expect(headings()).toEqual(["Needs you 2", "Pinned", "Work"]);
-		const elevatedCards = within(section("Needs you 2"))
+		expect(headings()).toEqual(["Needs you", "Pinned", "Work"]);
+		const elevatedCards = within(section("Needs you"))
 			.getAllByRole("button", { hidden: true })
 			.filter(button => button.hasAttribute("aria-haspopup"));
 		expect(elevatedCards).toHaveLength(2);

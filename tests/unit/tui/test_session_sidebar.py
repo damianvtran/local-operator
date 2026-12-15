@@ -1429,9 +1429,7 @@ async def test_an_empty_section_draws_no_header():
                 )
             ]
             return [
-                line.strip()
-                for line in lines
-                if line.strip() in {"Needs you · 1", "Running", "Older"}
+                line.strip() for line in lines if line.strip() in {"Needs you", "Running", "Older"}
             ]
 
     now = 1_700_000_000.0
@@ -1444,7 +1442,7 @@ async def test_an_empty_section_draws_no_header():
     ]
     assert await headers(only_previous) == ["Older"]
     assert await headers(only_active) == ["Running"]
-    assert await headers(_mixed_entries()) == ["Needs you · 1", "Older"]
+    assert await headers(_mixed_entries()) == ["Needs you", "Older"]
 
 
 @pytest.mark.asyncio
@@ -1519,7 +1517,7 @@ async def test_the_outer_title_yields_to_section_headers_but_survives_quiet_stat
             ]
 
     populated = await first_lines(lambda sidebar: sidebar.set_entries(_mixed_entries()))
-    assert populated[0] == "Needs you · 1"
+    assert populated[0] == "Needs you"
     assert "Sessions" not in populated[:1] or populated[0] != "Sessions"
     # The word appears only inside the two headings, never on its own line.
     assert not any(line == "Sessions" for line in populated)
@@ -3307,6 +3305,7 @@ def _section_of_line(lines: list[str], needle: str) -> str:
     about what the user sees, which is the thing the sectioning rule is about.
     """
     headings = {
+        "Needs you",
         "★ Pinned",
         "Unread",
         "Running",
@@ -3319,9 +3318,7 @@ def _section_of_line(lines: list[str], needle: str) -> str:
     current = ""
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("Needs you ·"):
-            current = "Needs you"
-        elif stripped in headings:
+        if stripped in headings:
             current = stripped
         elif needle in line:
             return current
@@ -4045,7 +4042,7 @@ async def test_a_pinned_row_keeps_its_urgency_glyph():
         row = next(
             line
             for line in sidebar.render().plain.splitlines()
-            if "Needs you" in line and not line.strip().startswith("Needs you ·")
+            if "Needs you" in line and line.strip() != "Needs you"
         )
         expected, _ink = row_state_mark(entry.row, sidebar._frame)
         assert expected == "!", "fixture must be a needs-you row"
@@ -6328,7 +6325,10 @@ async def test_needs_you_four_lanes_pinned_elevation_and_marks():
     and render `▴` (Col 4 or trailing when busy) in `chip-warning`."""
     from local_operator.tui.terminal_title import SPINNER_FRAMES
     from local_operator.tui.widgets.ask_queue import ASK_MARKER
-    from local_operator.tui.widgets.session_picker import HIGH_NOTIFY_MARKER
+    from local_operator.tui.widgets.session_picker import (
+        HIGH_NOTIFY_MARKER,
+        WEDGED_MARKER,
+    )
 
     assert cell_len(HIGH_NOTIFY_MARKER) == 1
 
@@ -6389,23 +6389,31 @@ async def test_needs_you_four_lanes_pinned_elevation_and_marks():
         await pilot.pause()
 
         # Order: Lane 0 (gate1), Lane 1 (askpin), Lane 2 (urg1 @ 900, urg2 @ 800),
-        # Lane 3 (wedg1 vs err1 by clock), then Pinned (pinpass), then Unread (unr1).
+        # Lane 3 (err1), then Pinned (pinpass), Unread (unr1), Running (wedg1).
         ids = [e.id for e in sidebar.entries]
-        assert ids[:4] == ["gate1", "askpin", "urg1", "urg2"]
-        assert set(ids[4:6]) == {"wedg1", "err1"}
-        assert ids[6:] == ["pinpass", "unr1"]
+        assert ids == ["gate1", "askpin", "urg1", "urg2", "err1", "pinpass", "unr1", "wedg1"]
 
         rendered = sidebar.render()
         lines = rendered.plain.splitlines()
-        assert lines[0].strip() == "Needs you · 6"
+        assert lines[0].strip() == "Needs you"
+        # `Needs you` heading uses the same muted style as other section headers (no count).
+        from local_operator.tui import theme as theme_mod
+
+        first_line_spans = [
+            span for span in rendered.spans if span.start < len(lines[0]) and span.end > 0
+        ]
+        assert first_line_spans
+        assert all(span.style == theme_mod.semantic_color("muted") for span in first_line_spans)
         assert _section_of_line(lines, "Gate row") == "Needs you"
         assert _section_of_line(lines, "Pinned ask") == "Needs you"
         assert _section_of_line(lines, "Urgent idle") == "Needs you"
         assert _section_of_line(lines, "Urgent busy") == "Needs you"
-        assert _section_of_line(lines, "Wedged row") == "Needs you"
         assert _section_of_line(lines, "Error row") == "Needs you"
         assert _section_of_line(lines, "Pinned passive") == "★ Pinned"
         assert _section_of_line(lines, "Passive reply") == "Unread"
+        assert _section_of_line(lines, "Wedged row") == "Running"
+        wedged_line = next(line for line in lines if "Wedged row" in line)
+        assert wedged_line[_ROW_MARK_COLUMN] == WEDGED_MARKER
 
         # Elevated pinned row keeps ★ in Col 0 and `?2` in Needs you.
         pin_ask_line = next(line for line in lines if "Pinned ask" in line)
@@ -6422,15 +6430,16 @@ async def test_needs_you_four_lanes_pinned_elevation_and_marks():
         sidebar.set_asking({})
         await pilot.pause()
         lines_after = sidebar.render().plain.splitlines()
-        assert lines_after[0].strip() == "Needs you · 5"
+        assert lines_after[0].strip() == "Needs you"
         assert _section_of_line(lines_after, "Pinned ask") == "★ Pinned"
 
 
 @pytest.mark.asyncio
 async def test_needs_you_header_narrow_truncation_and_age_shedding_and_pinned_overflow():
-    """Header reserves ` · N` first on narrow widths, drops age before shedding
-    Needs-you marks when `title_width < 10`, and places pinned overflow directly
-    after Pinned (`_RANK_PINNED = 1`), never under Needs you."""
+    """Needs-you heading truncates cleanly on narrow widths without a count,
+    drops age before shedding Needs-you marks when `title_width < 10`, and
+    places pinned overflow directly after Pinned (`_RANK_PINNED = 1`), never
+    under Needs you."""
     from local_operator.tui.widgets.session_picker import HIGH_NOTIFY_MARKER
 
     app = OperatorApp(lambda: _factory(FakeSession()))
@@ -6458,15 +6467,16 @@ async def test_needs_you_header_narrow_truncation_and_age_shedding_and_pinned_ov
         )
         assert overflow_idx > pinned_header_idx
 
-        # Narrow width (10 cols): Needs-you heading reserves ` · 1` first and truncates label;
+        # Narrow width (6 cols): Needs-you heading truncates cleanly with `…` (no count);
         # at width=28 age would normally render, but title_width < 10 drops age on Needs you.
         from textual.geometry import Size
 
-        with patch.object(SessionSidebar, "size", property(lambda _self: Size(10, 18))):
+        with patch.object(SessionSidebar, "size", property(lambda _self: Size(6, 18))):
             narrow_lines = sidebar.render().plain.splitlines()
-        assert narrow_lines[0].rstrip().endswith(" · 1"), repr(narrow_lines[0])
+        assert narrow_lines[0].startswith("Needs"), repr(narrow_lines[0])
         assert "…" in narrow_lines[0], repr(narrow_lines[0])
-        assert cell_len(narrow_lines[0]) == 10
+        assert "·" not in narrow_lines[0], repr(narrow_lines[0])
+        assert cell_len(narrow_lines[0]) == 6
 
         sidebar.set_asking({"gate0": 2})
         with patch.object(SessionSidebar, "size", property(lambda _self: Size(28, 18))):
@@ -6481,7 +6491,7 @@ async def test_needs_you_header_narrow_truncation_and_age_shedding_and_pinned_ov
 async def test_unreachable_remote_rows_stay_out_of_needs_you_while_reachable_elevate():
     """Unreachable remote rows cannot be acted on and stay out of `Needs you`
     (matching Mobile Web `session-sections.ts`), while reachable remote rows
-    with blocking gates, queued asks, or wedged state still elevate."""
+    with blocking gates or queued asks still elevate."""
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -6554,7 +6564,7 @@ async def test_unreachable_remote_rows_stay_out_of_needs_you_while_reachable_ele
         await pilot.pause()
 
         lines = sidebar.render().plain.splitlines()
-        assert lines[0].strip() == "Needs you · 2"
+        assert lines[0].strip() == "Needs you"
         assert _section_of_line(lines, "Live remote gate") == "Needs you"
         assert _section_of_line(lines, "Live remote ask") == "Needs you"
         assert _section_of_line(lines, "Dead remote gate") != "Needs you"
@@ -6595,3 +6605,76 @@ async def test_needs_you_pushing_all_pinned_off_page_inserts_blank_above_pinned_
         assert "+3 more pinned" in rendered_lines[-2] or any(
             "+3 more pinned" in line for line in rendered_lines
         )
+
+
+@pytest.mark.asyncio
+async def test_wedged_sessions_stay_in_running_or_pinned_not_needs_you():
+    """Wedged runtimes (stale health check) stay in `Running` (unpinned) or
+    `★ Pinned` (pinned) with their `≈` mark even with a stale unread error or
+    stale pending gate, while an independent open queued ask still enters
+    `Needs you` Lane 1."""
+    from local_operator.tui.widgets.session_picker import WEDGED_MARKER
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        unpinned_wedged = CatalogEntry(
+            SessionRow("w-run", now - 400, "Unpinned wedged", live_state="wedged")
+        )
+        pinned_wedged = CatalogEntry(
+            SessionRow("w-pin", now - 300, "Pinned wedged", live_state="wedged")
+        )
+        wedged_err = CatalogEntry(
+            SessionRow("w-err", now - 200, "Wedged with error", live_state="wedged"),
+            unseen=True,
+            completion_kind="error",
+            human_token="tok-w-err",
+            human_kind="error",
+            human_at_ms=900,
+        )
+        wedged_gate = CatalogEntry(
+            SessionRow(
+                "w-gate",
+                now - 150,
+                "Wedged with gate",
+                live_state="wedged",
+                pending="approval",
+            )
+        )
+        wedged_ask = CatalogEntry(
+            SessionRow("w-ask", now - 100, "Wedged with ask", live_state="wedged")
+        )
+        sidebar = await _sidebar_with(
+            pilot,
+            app,
+            [unpinned_wedged, pinned_wedged, wedged_err, wedged_gate, wedged_ask],
+            pins=("w-pin",),
+        )
+        sidebar.set_asking({"w-ask": 2})
+        sidebar.set_attention_times({"w-ask": 500}, {}, {})
+        await pilot.pause()
+
+        lines = sidebar.render().plain.splitlines()
+        assert lines[0].strip() == "Needs you"
+        assert _section_of_line(lines, "Wedged with ask") == "Needs you"
+        assert _section_of_line(lines, "Pinned wedged") == "★ Pinned"
+        assert _section_of_line(lines, "Unpinned wedged") == "Running"
+        assert _section_of_line(lines, "Wedged with error") == "Running"
+        assert _section_of_line(lines, "Wedged with gate") == "Running"
+
+        assert sidebar._needs_you_lane(unpinned_wedged) is None
+        assert sidebar._needs_you_lane(pinned_wedged) is None
+        assert sidebar._needs_you_lane(wedged_err) is None
+        assert sidebar._needs_you_lane(wedged_gate) is None
+        assert sidebar._needs_you_lane(wedged_ask) == 1
+
+        # All wedged rows preserve their `≈` mark; pinned wedged keeps `★`.
+        for title in ("Unpinned wedged", "Pinned wedged", "Wedged with error", "Wedged with gate"):
+            line = next(row for row in lines if title in row)
+            assert line[_ROW_MARK_COLUMN] == WEDGED_MARKER, repr(line)
+        pin_line = next(row for row in lines if "Pinned wedged" in row)
+        assert pin_line[0] == PIN_MARK
+        ask_line = next(row for row in lines if "Wedged with ask" in row)
+        assert ask_line[_ROW_MARK_COLUMN] == WEDGED_MARKER
+        assert "2?" in ask_line

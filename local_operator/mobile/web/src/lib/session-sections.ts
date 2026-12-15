@@ -55,13 +55,15 @@ export function isDirectUnreadError(row: SessionSummary): boolean {
  *  Lane 0: blocking gate (approval / legacy blocking question)
  *  Lane 1: open queued ask
  *  Lane 2: unread `notify(priority="high")`
- *  Lane 3: wedged runtime, or direct unread error while not actively busy. */
+ *  Lane 3: direct unread error while not actively busy or wedged.
+ *  Wedged runtimes (stale health check) stay in `Running` or `Pinned` rather
+ *  than elevating into `Needs you` unless an independent ask or urgent notice
+ *  puts them there. */
 export function needsYouLane(row: SessionSummary): 0 | 1 | 2 | 3 | null {
 	if (isSessionBlockingGate(row)) return 0;
 	if (isSessionAsking(row)) return 1;
 	if (isSessionUrgentNotice(row)) return 2;
-	if (isSessionWedged(row)) return 3;
-	if (isDirectUnreadError(row) && !isSessionBusy(row)) return 3;
+	if (isDirectUnreadError(row) && !isSessionBusy(row) && !isSessionWedged(row)) return 3;
 	return null;
 }
 
@@ -75,7 +77,7 @@ export function needsYouOrderMs(row: SessionSummary, lane: 0 | 1 | 2 | 3): numbe
 	const fallback = (row.last_user_at || row.created_at || 0) * 1000;
 	if (lane === 1) return row.ask_opened_at_ms || fallback;
 	if (lane === 2) return row.agent_urgent_at_ms || fallback;
-	if (lane === 3 && !isSessionWedged(row)) return row.human_unread?.at_ms || fallback;
+	if (lane === 3) return row.human_unread?.at_ms || fallback;
 	return fallback;
 }
 
@@ -133,7 +135,7 @@ function position(row: SessionSummary, today: number): [Section, number, number]
 	if (lane !== null) {
 		return ["needs_you", needsYouOrderMs(row, lane), lane];
 	}
-	if (isSessionBusy(row)) {
+	if (isSessionBusy(row) || isSessionWedged(row)) {
 		return ["running", row.last_user_at || row.created_at || 0, 0];
 	}
 	if (isPassiveUnread(row)) {
