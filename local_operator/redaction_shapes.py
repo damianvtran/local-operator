@@ -3092,6 +3092,37 @@ def _client_inline_password_guard(match: Match[str]) -> bool:
     return words[-1].lower() != "kubectl"
 
 
+#: The assignment scanner reads a colon inside a raw workflow check as a binding
+#: and can register the entire regex tail. Prove the *literal*, not just a word
+#: or a credential-shaped key: only the fixed GitHub Actions permission and a
+#: closed set of anchors, whitespace and boundaries, between matching quotes.
+_PERMISSION_PREFIX = re.compile(
+    r"(?<![^\s(,=])r(?P<quote>[\"'])(?:\(\?m\))?(?:\^|\\A)(?:\\s[*+?]?)?(?:\\b)?id-token\Z"
+)
+_LONGEST_PERMISSION_PREFIX = len(r'r"(?m)\A\s*\bid-token')
+_PERMISSION_VALUE = re.compile(r"(?:\\s[*+?]?)?write(?:\\b|(?:\\b)?(?:\\s[*+?]?)?(?:\$|\\Z))")
+
+
+def _is_permission_pattern(match: Match[str]) -> bool:
+    """Recognize a complete source expression, never a prefix of the greedy value."""
+    if match.group("separator") != ":" or match.group(3):
+        return False
+    if not _PERMISSION_VALUE.fullmatch(match.group(4)):
+        return False
+    # An escape like \A or \b can glue its letter to the scanner's name. Prove
+    # the exact key back from the colon instead, keeping the lookbehind on the
+    # original string so an identifier or 'fr' cannot supply the raw prefix.
+    colon = match.end("name")
+    text = match.string
+    prefix = _PERMISSION_PREFIX.search(text, max(0, colon - _LONGEST_PERMISSION_PREFIX), colon)
+    if prefix is None:
+        return False
+    end = match.end(4)
+    return text.startswith(prefix["quote"], end) and (
+        end + 1 == len(text) or text[end + 1] in ",) \t\r\n"
+    )
+
+
 def _assignment_value_guard(match: Match[str]) -> bool:
     """The checks both spellings of the named-assignment rule share.
 
@@ -3138,6 +3169,8 @@ def _assignment_value_guard(match: Match[str]) -> bool:
             return False
         if _value_is_a_reference_to_a_credential(match.group(4)):
             return False
+    if _is_permission_pattern(match):
+        return False
     # The VALUE is read the way the NAME is: the rendering's line breaks are line
     # breaks for the judgement too, so what is judged is the run before the first
     # of them while the mask covers the whole run (see
