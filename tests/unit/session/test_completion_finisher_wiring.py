@@ -1244,7 +1244,7 @@ async def test_finisher_effort_caps_xhigh_and_strategy_critic_rollback(
             model="openai/gpt-5.4",
         )
 
-    # Case A: adaptive clean -> "medium" (never xhigh).
+    # Case A: adaptive clean on xhigh parent -> "high" (NEVER "xhigh").
     s_clean = _make_finisher_session(
         tmp_path / "s_clean",
         _ScopedTreeStream(lambda _r: _usage_text_turn("All set.")),
@@ -1259,6 +1259,23 @@ async def test_finisher_effort_caps_xhigh_and_strategy_critic_rollback(
         await s_clean.prompt("Check clean effort.")
     finally:
         await s_clean.dispose()
+
+    # Case A2: adaptive clean on medium parent -> stays "medium" (interactive restraint).
+    medium_model = xhigh_model.model_copy(update={"reasoning_effort": "medium"})
+    s_med_clean = _make_finisher_session(
+        tmp_path / "s_med_clean",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("All set.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=medium_model,
+    )
+    s_med_clean.set_completion_verification("on", effort="adaptive")
+    monkeypatch.setattr(s_med_clean, "run_completion_finisher", spy_finisher)
+    try:
+        await s_med_clean.prompt("Check clean medium effort.")
+    finally:
+        await s_med_clean.dispose()
 
     # Case B: explicit "xhigh" pin -> capped at "high" (NEVER "xhigh").
     s_xhigh = _make_finisher_session(
@@ -1276,7 +1293,7 @@ async def test_finisher_effort_caps_xhigh_and_strategy_critic_rollback(
     finally:
         await s_xhigh.dispose()
 
-    # Case C: adaptive with unresolved caveat -> escalates to "high" (never "xhigh").
+    # Case C: adaptive with unresolved caveat on medium parent -> escalates to "high".
     s_cav = _make_finisher_session(
         tmp_path / "s_cav",
         _ScopedTreeStream(
@@ -1285,7 +1302,7 @@ async def test_finisher_effort_caps_xhigh_and_strategy_critic_rollback(
         tools=_make_workspace_tools(ws),
         cwd=ws,
         yolo=True,
-        model=xhigh_model,
+        model=medium_model,
     )
     s_cav.set_completion_verification("on", effort="adaptive")
     monkeypatch.setattr(s_cav, "run_completion_finisher", spy_finisher)
@@ -1294,7 +1311,7 @@ async def test_finisher_effort_caps_xhigh_and_strategy_critic_rollback(
     finally:
         await s_cav.dispose()
 
-    assert observed_efforts == ["medium", "high", "high"]
+    assert observed_efforts == ["high", "medium", "high", "high"]
 
     # Case D: instant 1-flag rollback to strategy="critic".
     from local_operator.harness.verifier import VerifierVerdict
@@ -1641,8 +1658,30 @@ async def test_finisher_wire_reasoning_effort_escalation_cap_and_telemetry_parit
     assert s_r1.completion_verification_telemetry["finisher_effort"] == "high"
     assert s_r1.completion_verification_telemetry["critic_efforts"] == ["high"]
 
-    # Repro 2: low parent + caveat (adaptive) -> resolve_finisher_effort => "medium",
+    # Repro 2a: low parent + clean (adaptive) -> resolve_finisher_effort => "medium",
     # wire "medium", reported "medium"
+    wire_r2_clean: list[str | None] = []
+    s_r2_clean = _make_finisher_session(
+        tmp_path / "eff_r2_clean",
+        _ScopedTreeStream(_make_finisher_only_reply(wire_r2_clean, "All totals verified cleanly.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+        model=_make_model("low"),
+    )
+    # Critic v5 default (allow_raise=False) must still NEVER raise low -> medium.
+    assert s_r2_clean._resolve_verifier_model("medium") is None
+    s_r2_clean.set_completion_verification("on", effort="adaptive")
+    try:
+        await s_r2_clean.prompt("Check deliverable.")
+    finally:
+        await s_r2_clean.dispose()
+    assert wire_r2_clean and all(eff == "medium" for eff in wire_r2_clean)
+    assert s_r2_clean.completion_verification_telemetry["finisher_effort"] == "medium"
+    assert s_r2_clean.completion_verification_telemetry["critic_efforts"] == ["medium"]
+
+    # Repro 2b: low parent + caveat (adaptive) -> resolve_finisher_effort => "high",
+    # wire "high", reported "high"
     wire_r2: list[str | None] = []
     s_r2 = _make_finisher_session(
         tmp_path / "eff_r2",
@@ -1654,16 +1693,16 @@ async def test_finisher_wire_reasoning_effort_escalation_cap_and_telemetry_parit
         yolo=True,
         model=_make_model("low"),
     )
-    # Critic v5 default (allow_raise=False) must still NEVER raise low -> medium.
-    assert s_r2._resolve_verifier_model("medium") is None
+    # Critic v5 default (allow_raise=False) must still NEVER raise low -> high.
+    assert s_r2._resolve_verifier_model("high") is None
     s_r2.set_completion_verification("on", effort="adaptive")
     try:
         await s_r2.prompt("Check deliverable.")
     finally:
         await s_r2.dispose()
-    assert wire_r2 and all(eff == "medium" for eff in wire_r2)
-    assert s_r2.completion_verification_telemetry["finisher_effort"] == "medium"
-    assert s_r2.completion_verification_telemetry["critic_efforts"] == ["medium"]
+    assert wire_r2 and all(eff == "high" for eff in wire_r2)
+    assert s_r2.completion_verification_telemetry["finisher_effort"] == "high"
+    assert s_r2.completion_verification_telemetry["critic_efforts"] == ["high"]
 
     # Repro 3: medium parent + explicit reasoning_effort="high" -> wire "high", reported "high"
     wire_r3: list[str | None] = []
@@ -1687,7 +1726,7 @@ async def test_finisher_wire_reasoning_effort_escalation_cap_and_telemetry_parit
     assert res_r3.effort == "high"
 
     # Repro 4a: xhigh parent + direct run_completion_finisher(reasoning_effort="adaptive")
-    # with clean claim -> wire "medium", reported "medium" (NEVER "xhigh")
+    # with clean claim -> wire "high", reported "high" (NEVER "xhigh")
     wire_r4_clean: list[str | None] = []
     s_r4_clean = _make_finisher_session(
         tmp_path / "eff_r4_clean",
@@ -1705,9 +1744,9 @@ async def test_finisher_wire_reasoning_effort_escalation_cap_and_telemetry_parit
         )
     finally:
         await s_r4_clean.dispose()
-    assert wire_r4_clean and all(eff == "medium" for eff in wire_r4_clean)
+    assert wire_r4_clean and all(eff == "high" for eff in wire_r4_clean)
     assert "xhigh" not in wire_r4_clean
-    assert res_r4_clean.effort == "medium"
+    assert res_r4_clean.effort == "high"
 
     # Repro 4b: xhigh parent + direct run_completion_finisher(reasoning_effort="adaptive")
     # with caveat claim -> wire "high", reported "high" (NEVER "xhigh")
@@ -1982,3 +2021,347 @@ async def test_finisher_gate_retry_stops_at_max_requests_minus_one(
     assert res_b.ended_by == "finish_qa"
     assert res_b.outcome == "fixed"
     assert res_b.unverified_post_mutation is False
+
+
+# ---------------------------------------------------------------------------
+# 12. Gen 13.1 real-path wiring: no needs_fix in verify_and_fix, Gate 5,
+#     ambient screenshot filtering & mutated_files_sample telemetry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen13_1_finisher_wiring_no_needs_fix_gate5_and_ambient_screenshot_filtering(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del config_dir
+
+    # --- Part A: verify_and_fix schema omits "needs_fix", runtime rejects & coerces to
+    #             "inconclusive", and Session NEVER triggers warm challenge in verify_and_fix ---
+    ws_a = tmp_path / "ws_g13_1_a"
+    ws_a.mkdir()
+    (ws_a / "report.txt").write_text("bad\n", encoding="utf-8")
+
+    observed_finish_qa_enum: list[str] = []
+    finisher_step_a = 0
+    parent_step_a = 0
+
+    def reply_a(request: ChatRequest) -> list[Any]:
+        nonlocal finisher_step_a, parent_step_a
+        if _is_finisher_request(request):
+            finisher_step_a += 1
+            if finisher_step_a == 1:
+                fq = next(t for t in (request.tools or ()) if t.name == FINISH_QA_TOOL_NAME)
+                observed_finish_qa_enum.extend(fq.parameters["properties"]["outcome"]["enum"])
+                return tool_turn("read", {"path": str(ws_a / "report.txt")})
+            # Attempt outcome="needs_fix" twice -> 1st rejected, 2nd coerced to "inconclusive".
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "needs_fix",
+                    "checks_run": ["Read report.txt"],
+                    "unfixed_risks": ["report.txt says bad instead of good"],
+                },
+            )
+        parent_step_a += 1
+        if parent_step_a == 1:
+            return _usage_tool_turn(
+                "write", {"path": "report.txt", "content": "bad\n"}, call_id="a-1"
+            )
+        return _usage_text_turn("Created report.txt.")
+
+    s_a = _make_finisher_session(
+        tmp_path / "sess_g13_1_a",
+        _ScopedTreeStream(reply_a),
+        tools=_make_workspace_tools(ws_a),
+        cwd=ws_a,
+        yolo=True,
+    )
+    s_a.set_completion_verification("on")
+    try:
+        await s_a.prompt("Create report.txt with good.")
+    finally:
+        await s_a.dispose()
+
+    assert observed_finish_qa_enum == [
+        "verified_clean",
+        "fixed",
+        "blocked_irreversible",
+        "inconclusive",
+    ]
+    assert "needs_fix" not in observed_finish_qa_enum
+    assert finisher_step_a == 3  # read -> needs_fix rejected -> needs_fix coerced to inconclusive
+    assert parent_step_a == 2  # ZERO warm-parent challenge turns!
+    tel_a = s_a.completion_verification_telemetry
+    assert tel_a["finisher_mode"] == "verify_and_fix"
+    assert tel_a["finisher_outcome"] == "inconclusive"
+    assert tel_a["challenge_kinds"] == []
+
+    # Defense-in-depth: even if run_completion_finisher somehow returned needs_fix
+    # in verify_and_fix mode, _completion_verification_continuation MUST NOT warm-challenge!
+    from local_operator.harness.finisher import FinisherResult
+
+    parent_step_guard = 0
+
+    def reply_guard(_request: ChatRequest) -> list[Any]:
+        nonlocal parent_step_guard
+        parent_step_guard += 1
+        return _usage_text_turn("Done.")
+
+    async def fake_needs_fix_vf(**_kw: Any) -> FinisherResult:
+        return FinisherResult(
+            outcome="needs_fix",
+            mode="verify_and_fix",
+            checks_run=("checked",),
+            defects_fixed=(),
+            unfixed_risks=("defect",),
+            updated_final_response="",
+            mutated=False,
+            ended_by="finish_qa",
+            requests=2,
+            tool_calls=1,
+            mutating_tool_calls=0,
+            saw_image=False,
+            effort="high",
+            wall_s=0.1,
+            cost_usd=0.0,
+            usage=None,
+            job_id="j-guard",
+            transcript_dir=None,
+            model="test/m",
+        )
+
+    s_guard = _make_finisher_session(
+        tmp_path / "sess_g13_1_guard",
+        _ScopedTreeStream(reply_guard),
+        tools=_make_workspace_tools(ws_a),
+        cwd=ws_a,
+        yolo=True,
+    )
+    s_guard.set_completion_verification("on")
+    monkeypatch.setattr(s_guard, "run_completion_finisher", fake_needs_fix_vf)
+    try:
+        await s_guard.prompt("Check guard.")
+    finally:
+        await s_guard.dispose()
+    assert parent_step_guard == 1
+    assert s_guard.completion_verification_telemetry["challenge_kinds"] == []
+
+    # --- Part B: Gate 5 real-path in Session.run_completion_finisher ---
+    ws_b = tmp_path / "ws_g13_1_b"
+    ws_b.mkdir()
+    (ws_b / "totals.txt").write_text("44.055M\n", encoding="utf-8")
+    step_b = 0
+    saw_gate5_reject = False
+
+    def reply_b(request: ChatRequest) -> list[Any]:
+        nonlocal step_b, saw_gate5_reject
+        if _is_finisher_request(request):
+            step_b += 1
+            if step_b == 1:
+                return tool_turn("read", {"path": str(ws_b / "totals.txt")})
+            if step_b == 2:
+                return tool_turn(
+                    FINISH_QA_TOOL_NAME,
+                    {
+                        "outcome": "verified_clean",
+                        "checks_run": ["Checked totals.txt"],
+                        "unfixed_risks": [
+                            "Chart rendering and number formats were not visually inspected."
+                        ],
+                    },
+                )
+            if step_b == 3:
+                saw_gate5_reject = any(
+                    "checkable skipped verifications" in t for t in _tool_result_texts(request)
+                )
+                return tool_turn("read", {"path": str(ws_b / "totals.txt")})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "verified_clean",
+                    "checks_run": ["Checked totals.txt and verified formatting directly"],
+                },
+            )
+        return _usage_text_turn("Done.")
+
+    s_b = _make_finisher_session(
+        tmp_path / "sess_g13_1_b",
+        _ScopedTreeStream(reply_b),
+        tools=_make_workspace_tools(ws_b),
+        cwd=ws_b,
+        yolo=True,
+    )
+    try:
+        res_b = await s_b.run_completion_finisher(
+            request="Check totals and formatting.",
+            claim="All verified.",
+            limits=FinisherLimits(max_requests=12, mutating_cutoff_reserve=2, wall_s=60.0),
+            irreversible_signals_detected=False,
+        )
+    finally:
+        await s_b.dispose()
+    assert saw_gate5_reject is True
+    assert step_b == 4
+    assert res_b.outcome == "verified_clean"
+
+    # --- Part C: Ambient screenshot.png & ~/snap filtering + mutated_files_sample telemetry ---
+    ws_c = tmp_path / "ws_g13_1_c"
+    ws_c.mkdir()
+    vision_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        supports_images=True,
+        supports_images_stated=True,
+    )
+    screen_frame = ImageContent(
+        data=base64.b64encode(_png_bytes(40, 30)).decode("ascii"),
+        mime_type="image/png",
+    )
+
+    async def _desktop_click_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        # Simulate ambient VM runtime writing screenshot.png & ~/snap/... passively!
+        (ws_c / "screenshot.png").write_bytes(_png_bytes(32, 24))
+        snap_file = ws_c / "snap" / "chromium" / "common" / "tab.png"
+        snap_file.parent.mkdir(parents=True, exist_ok=True)
+        snap_file.write_bytes(_png_bytes(16, 16))
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_actions",
+            content=[TextContent(text="clicked")],
+        )
+
+    desktop_tool = AgentTool(
+        name="mcp__desktop_actions",
+        label="Desktop Actions",
+        description="Run desktop actions.",
+        parameters={"type": "object", "properties": {"actions": {"type": "array"}}},
+        approval_tier="read",
+        execute=_desktop_click_exec,
+    )
+
+    class _DesktopMcpManager:
+        def get_tools(self) -> list[AgentTool]:
+            return [desktop_tool]
+
+        def get_tool_meta(self, name: str) -> dict[str, str] | None:
+            if name == "mcp__desktop_actions":
+                return {"server_name": "desktop", "mcp_tool_name": "actions"}
+            return None
+
+        def get_server_config(self, _server: str) -> dict[str, Any]:
+            return {}
+
+        def get_all_server_names(self) -> list[str]:
+            return ["desktop"]
+
+        def get_connection_status(self, _name: str) -> str:
+            return "connected"
+
+        def get_server_tools(self, server: str) -> list[AgentTool]:
+            return [desktop_tool] if server == "desktop" else []
+
+    parent_step_c = 0
+    finisher_step_c = 0
+
+    def reply_c(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step_c, finisher_step_c
+        if _is_finisher_request(request):
+            finisher_step_c += 1
+            if finisher_step_c == 1:
+                # Click browser tab to inspect -> must NOT trip Gate 4 on verified_clean!
+                return tool_turn(
+                    "mcp__desktop_actions",
+                    {"actions": [{"type": "click", "x": 100, "y": 40}]},
+                )
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {
+                    "outcome": "verified_clean",
+                    "checks_run": ["Clicked browser tab and verified order summary"],
+                },
+            )
+        parent_step_c += 1
+        if parent_step_c == 1:
+            return _usage_tool_turn(
+                "mcp__desktop_actions",
+                {"actions": [{"type": "click", "x": 50, "y": 50}]},
+                call_id="c-1",
+            )
+        return _usage_text_turn("Updated browser profile settings.")
+
+    s_c = _make_finisher_session(
+        tmp_path / "sess_g13_1_c",
+        _ScopedTreeStream(reply_c),
+        tools=[*_make_workspace_tools(ws_c), desktop_tool],
+        cwd=ws_c,
+        yolo=True,
+        model=vision_model,
+    )
+    s_c.mcp_manager = _DesktopMcpManager()  # type: ignore[assignment]
+    s_c.set_completion_verification("on", screenshot_provider=lambda: screen_frame)
+    try:
+        await s_c.prompt("Update the profile settings in the web app.")
+    finally:
+        await s_c.dispose()
+
+    # Pure web turn with passive ambient screenshot.png + snap/... must have:
+    # - has_local_visual_deliverables == False (no Gate 3 false reject!)
+    # - 0 Gate 4 false rejects on browser tab click -> finishes in exactly 2 finisher requests!
+    # - mutated_files_sample logged in finisher_runs telemetry!
+    assert finisher_step_c == 2
+    tel_c = s_c.completion_verification_telemetry
+    assert tel_c["finisher_outcome"] == "verified_clean"
+    assert len(tel_c["finisher_runs"]) == 1
+    run_rec = tel_c["finisher_runs"][0]
+    assert run_rec["tool_calls"] == 1
+    assert run_rec["mutating_tool_calls"] == 1
+    assert run_rec["unverified_post_mutation"] is False
+    assert run_rec["has_local_visual_deliverables"] is False
+    assert "mutated_files_sample" in run_rec
+    assert "snap/chromium/common/tab.png" not in run_rec["mutated_files_sample"]
+
+    # Contrast: passive GUI-exported visual deliverable (group_photo_2022_modified.jpg)
+    # AND explicit screenshot request STILL set has_local_visual_deliverables=True!
+    from local_operator.session.session import _needs_visual_audit
+
+    (ws_c / "group_photo_2022_modified.jpg").write_bytes(_png_bytes(24, 24))
+    assert (
+        _needs_visual_audit(
+            ("screenshot.png",),
+            request_text="Update profile settings in the web app.",
+            cwd=ws_c,
+            explicit_mutated_files=(),
+        )
+        is False
+    )
+    assert (
+        _needs_visual_audit(
+            ("screenshot.png",),
+            request_text="Take a screenshot and save it to screenshot.png.",
+            cwd=ws_c,
+            explicit_mutated_files=(),
+        )
+        is True
+    )
+    assert (
+        _needs_visual_audit(
+            ("screenshot.png",),
+            request_text="Update profile settings in the web app.",
+            cwd=ws_c,
+            explicit_mutated_files=("screenshot.png",),
+        )
+        is True
+    )
+    assert (
+        _needs_visual_audit(
+            ("screenshot.png", "group_photo_2022_modified.jpg"),
+            request_text="Touch up the photo.",
+            cwd=ws_c,
+            explicit_mutated_files=(),
+        )
+        is True
+    )

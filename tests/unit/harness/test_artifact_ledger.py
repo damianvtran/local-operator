@@ -1428,3 +1428,43 @@ def test_gen13_skip_runtime_subpaths_in_workspace_delta_preserves_explicit_edits
     assert ".config/Code/User/settings.json" in ledger.mutated_files
     assert not any(p.endswith("ambient_preview.png") for p in delta.discovered_files)
     assert not any(p.endswith("ambient_preview.png") for p in ledger.mutated_files)
+
+
+def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(tmp_path: Path) -> None:
+    """Gen 13.1 Fix #6: ``snap`` is skipped in passive delta scans, and
+    ``explicit_mutated_files`` distinguishes direct worker tool writes from
+    passive mtime-discovered files."""
+    assert "snap" in _SKIP_RUNTIME_SUBPATHS
+    home = tmp_path / "home"
+    home.mkdir()
+    time.sleep(0.02)
+    turn_start_ns = time.time_ns()
+    time.sleep(0.02)
+
+    # Ambient snap browser file + passive ambient screenshot + genuine GUI export + explicit file.
+    snap_shot = home / "snap" / "firefox" / "common" / "preview.png"
+    snap_shot.parent.mkdir(parents=True)
+    snap_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    ambient_shot = home / "screenshot.png"
+    ambient_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    gui_export = home / "group_photo_2022_modified.jpg"
+    gui_export.write_bytes(b"\xff\xd8\xff\xe0")
+
+    explicit_file = home / "chart.png"
+    explicit_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    ledger = ExecutionArtifactLedger(cwd=home, turn_start_ns=turn_start_ns)
+    ledger.record_tool_execution("write", {"path": "chart.png"}, "wrote", False)
+    ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_ns)
+
+    assert "snap/firefox/common/preview.png" not in ledger.mutated_files
+    assert "screenshot.png" in ledger.mutated_files
+    assert "group_photo_2022_modified.jpg" in ledger.mutated_files
+    assert "chart.png" in ledger.mutated_files
+
+    # Only direct tool writes belong in explicit_mutated_files (and survive passive rescan).
+    assert ledger.explicit_mutated_files == ("chart.png",)
+    assert "screenshot.png" not in ledger.explicit_mutated_files
+    assert "group_photo_2022_modified.jpg" not in ledger.explicit_mutated_files

@@ -356,6 +356,7 @@ _SKIP_RUNTIME_SUBPATHS: tuple[str, ...] = (
     ".dbus",
     ".pki",
     ".gnupg",
+    "snap",
 )
 _SKIP_RUNTIME_SUBPATH_PARTS: tuple[tuple[str, ...], ...] = tuple(
     tuple(sub.split("/")) for sub in _SKIP_RUNTIME_SUBPATHS
@@ -2778,6 +2779,9 @@ class ExecutionArtifactLedger:
         self._primary_source_reads: dict[str, None] = {}
         self._other_source_reads: dict[str, None] = {}
         self._mutated_files: dict[str, None] = {}
+        # Mutated files tracked directly from explicit tool executions (write/edit/
+        # bash/eval), excluding passive turn-end filesystem/git delta scans.
+        self._explicit_mutated_files: dict[str, None] = {}
         self._mutating_commands: deque[_StoredCommandEntry] = deque(maxlen=MAX_MUTATING_COMMANDS)
         self._referenced_urls: dict[str, None] = {}
         self._guardrail_blocks: list[_StoredGuardrailBlock] = []
@@ -2885,6 +2889,11 @@ class ExecutionArtifactLedger:
         return tuple(self._mutated_files.keys())
 
     @property
+    def explicit_mutated_files(self) -> tuple[str, ...]:
+        """Mutated files recorded directly from tool executions (excluding passive delta scans)."""
+        return tuple(self._explicit_mutated_files.keys())
+
+    @property
     def visual_deliverables(self) -> tuple[str, ...]:
         return tuple(path for path in self._mutated_files if _is_visual_path(path))
 
@@ -2946,7 +2955,13 @@ class ExecutionArtifactLedger:
             self._other_source_reads.pop(cleaned, None)
             self._other_source_reads[cleaned] = None
 
-    def _add_mutated_file(self, raw_path: Any, *, secrets: Sequence[str] = ()) -> None:
+    def _add_mutated_file(
+        self,
+        raw_path: Any,
+        *,
+        secrets: Sequence[str] = (),
+        explicit: bool = False,
+    ) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return
         if _has_skipped_path_segment(raw_path) or _is_sensitive_candidate(raw_path, self._cwd):
@@ -2964,6 +2979,9 @@ class ExecutionArtifactLedger:
             return
         self._mutated_files.pop(cleaned, None)
         self._mutated_files[cleaned] = None
+        if explicit:
+            self._explicit_mutated_files.pop(cleaned, None)
+            self._explicit_mutated_files[cleaned] = None
 
     def _add_url(self, raw_url: Any) -> None:
         if not isinstance(raw_url, str) or not raw_url.strip():
@@ -3026,7 +3044,7 @@ class ExecutionArtifactLedger:
         if modified_this_turn or (
             is_write_target and not is_error and (not from_eval or exists_regular)
         ):
-            self._add_mutated_file(cleaned)
+            self._add_mutated_file(cleaned, explicit=True)
             return
 
         if is_error:
@@ -3090,12 +3108,12 @@ class ExecutionArtifactLedger:
                 self._file_mutation_count += 1
                 canonical = detail_map.get("path")
                 if isinstance(canonical, str) and canonical.strip():
-                    self._add_mutated_file(canonical)
+                    self._add_mutated_file(canonical, explicit=True)
                 else:
                     for key in ("path", "file_path", "output_path", "target_path", "destination"):
                         val = arguments.get(key)
                         if isinstance(val, str) and val.strip():
-                            self._add_mutated_file(val)
+                            self._add_mutated_file(val, explicit=True)
             return
 
         # 3) Shell execution (``bash`` / ``shell``).

@@ -4918,37 +4918,36 @@ class TestMatchedEvaluationHooks:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
         assert (
-            "Use native tools (`read`, `edit`, `bash`, persistent `eval`) for local files, "
-            "code, data, and batch checks"
+            "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
+            "`read`, `edit`) whenever faster or more reliable than GUI driving"
         ) in kickoff
         assert (
-            "use the live browser/GUI for interactive or authenticated web/desktop apps"
-        ) in kickoff
-        assert (
-            "do not bypass live UIs or browser sessions with raw HTTP/SVG scripts "
-            "when visual layout or session cookies matter"
+            "while keeping interactive web-app submissions and session-cookie state "
+            "in the live browser"
         ) in kickoff
         assert "Combine independent checks into one call" in kickoff
         assert "prefer `edit` over rewriting files with `write`" in kickoff
         assert "contact-sheet grid + `read`" in kickoff
-        assert "batch predictable GUI actions" in kickoff
+        assert "batch predictable GUI actions (avoid standalone screenshot-only turns)" in kickoff
         assert (
             "Before irreversible commits (purchases, bookings, submissions, sends), "
-            "visually verify the live UI and compare viable candidates."
+            "visually inspect the live UI and compare viable candidates rather than "
+            "relying on raw coordinate math alone."
         ) in kickoff
         assert "Update existing target files in place unless a new name is requested" in kickoff
         assert (
             "verify final deliverables against raw primary sources and rendered visuals" in kickoff
         )
-        assert "Prefer direct native file/shell/Python tools" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
         guidance_line = next(
-            line for line in kickoff.splitlines() if line.startswith("Use native tools (")
+            line
+            for line in kickoff.splitlines()
+            if line.startswith("Prefer direct native file/shell/Python tools (")
         )
-        assert 95 <= len(guidance_line.split()) <= 125
+        assert 105 <= len(guidance_line.split()) <= 130
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -6644,8 +6643,8 @@ class TestMatchedEvaluationHooks:
         )
         assert cfg_default.completion_verification == "auto"
         assert cfg_default.completion_verification_strategy == "finisher"
-        assert cfg_default.finisher_max_requests == 10
-        assert cfg_default.finisher_wall_s == 150.0
+        assert cfg_default.finisher_max_requests == 12
+        assert cfg_default.finisher_wall_s == 180.0
 
         # CLI flag parsing + override validation.
         parser = build_parser()
@@ -6789,8 +6788,8 @@ class TestMatchedEvaluationHooks:
         assert len(cv_calls) == 1
         assert cv_calls[0]["mode"] == "auto"
         assert cv_calls[0]["strategy"] == "finisher"
-        assert cv_calls[0]["finisher_max_requests"] == 10
-        assert cv_calls[0]["finisher_wall_s"] == 150.0
+        assert cv_calls[0]["finisher_max_requests"] == 12
+        assert cv_calls[0]["finisher_wall_s"] == 180.0
 
         for target in (outcome, persisted):
             assert target["completion_verification_strategy"] == "finisher"
