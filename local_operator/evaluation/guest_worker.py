@@ -2241,6 +2241,7 @@ async def run_guest_worker(
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
             unverified_check_stopped_at_budget = False
+            warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
             try:
                 await _prompt_with_recovery(
@@ -2595,6 +2596,8 @@ async def run_guest_worker(
                         repair_stopped_at_budget = True
                     if core_cv_telemetry.get("unverified_check_budget_hit"):
                         unverified_check_stopped_at_budget = True
+                    if core_cv_telemetry.get("warm_verify_budget_hit"):
+                        warm_verify_stopped_at_budget = True
                 if convergence_timer is not None:
                     convergence_timer.cancel()
                     convergence_timer = None
@@ -2660,6 +2663,9 @@ async def run_guest_worker(
         elif unverified_check_stopped_at_budget:
             status = "completed"
             terminal_reason = "unverified-check-request-budget"
+        elif warm_verify_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "warm-verify-request-budget"
         elif warm_audit_stopped_at_budget:
             status = "completed"
             terminal_reason = "warm-audit-request-budget"
@@ -2987,6 +2993,9 @@ async def run_guest_worker(
             core_warm_verify_nudge_sent = bool(
                 core_cv_telemetry.get("warm_verify_nudge_sent", False)
             )
+            core_warm_verify_budget_hit = bool(
+                core_cv_telemetry.get("warm_verify_budget_hit", False)
+            )
             raw_struct_defects = core_cv_telemetry.get("structural_diff_defects", 0)
             core_structural_diff_defects = (
                 int(raw_struct_defects)
@@ -3069,6 +3078,7 @@ async def run_guest_worker(
                 "warm_verify_requests": core_warm_verify_requests,
                 "warm_verify_tool_calls": core_warm_verify_tool_calls,
                 "warm_verify_nudge_sent": core_warm_verify_nudge_sent,
+                "warm_verify_budget_hit": core_warm_verify_budget_hit,
                 "structural_diff_defects": core_structural_diff_defects,
                 "git_secret_leak_defects": core_git_secret_leak_defects,
                 "warm_audit_triggered": warm_audit_triggered,

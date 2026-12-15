@@ -2402,13 +2402,14 @@ async def test_guest_worker_passes_completion_verification_strategy_on_session_s
 
 @pytest.mark.asyncio
 async def test_gen15_zero_fp_lockfiles_clock_skew_baseline_and_xdg_templates(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Gen 15 zero-FP Step 2.25/2.30:
     1. WPS/Office lockfiles (``.~deck.pptx``, ``.~model.xlsx``, ``~$budget.xlsx``) are
        unconditionally excluded by ``_resolve_deterministic_gate_path``.
-    2. Top-level XDG ``Templates/`` files are excluded unless ``allow_xdg_templates=True``
-       (and lowercase project ``templates/`` files are NOT excluded).
+    2. XDG ``~/Templates/`` files are excluded unless ``allow_xdg_templates=True``,
+       while a software repo's own ``~/projects/myapp/Templates/`` or lowercase
+       ``templates/`` directory is NOT excluded (PR #5328 MINOR-2).
     3. Clock-skewed future-mtime untouched files present at turn start (e.g. build mtime
        ``2026-03-11`` on a ``2025-08-01`` VM) are ignored by Step 2.25 GUI delta scans
        with zero false positives.
@@ -2421,13 +2422,20 @@ async def test_gen15_zero_fp_lockfiles_clock_skew_baseline_and_xdg_templates(
 
     ws = tmp_path / "ws_zero_fp"
     ws.mkdir()
+    monkeypatch.setenv("HOME", str(ws))
     desktop = ws / "Desktop"
     desktop.mkdir()
     templates_xdg = ws / "Templates"
     templates_xdg.mkdir()
+    myapp_dir = ws / "projects" / "myapp"
+    myapp_templates = myapp_dir / "Templates"
+    myapp_templates.mkdir(parents=True)
     ws_proj = tmp_path / "ws_proj"
     templates_proj = ws_proj / "templates"
     templates_proj.mkdir(parents=True)
+    ws_proj_cap = tmp_path / "ws_proj_cap"
+    proj_cap_templates = ws_proj_cap / "Templates"
+    proj_cap_templates.mkdir(parents=True)
 
     # Corrupt WPS/Office lockfiles that must NEVER trigger PPTX_CORRUPT/XLSX_CORRUPT.
     wps_pptx_lock = desktop / ".~q1_board_deck.pptx"
@@ -2441,20 +2449,32 @@ async def test_gen15_zero_fp_lockfiles_clock_skew_baseline_and_xdg_templates(
     assert _resolve_deterministic_gate_path(str(wps_xlsx_lock), cwd=ws) is None
     assert _resolve_deterministic_gate_path(str(ms_lock), cwd=ws) is None
 
-    # XDG Templates/ skipped by default, allowed when explicitly requested; lowercase kept.
+    # XDG ~/Templates/ skipped by default, allowed when explicitly requested;
+    # project-local Templates/ (inside or outside HOME) and lowercase templates/ kept.
     xdg_doc = templates_xdg / "Presentation.pptx"
     xdg_doc.write_bytes(b"CORRUPT_TEMPLATE")
+    myapp_doc = myapp_templates / "report.pptx"
+    myapp_doc.write_bytes(b"PK\x03\x04")
+    proj_cap_doc = proj_cap_templates / "deck.pptx"
+    proj_cap_doc.write_bytes(b"PK\x03\x04")
     proj_doc = templates_proj / "report.tex"
     proj_doc.write_text("\\documentclass{article}\n", encoding="utf-8")
 
     assert _resolve_deterministic_gate_path("Templates/Presentation.pptx", cwd=ws) is None
     assert _resolve_deterministic_gate_path(str(xdg_doc), cwd=ws) is None
+    assert _resolve_deterministic_gate_path(str(xdg_doc), cwd=myapp_dir) is None
     assert (
         _resolve_deterministic_gate_path(
             "Templates/Presentation.pptx", cwd=ws, allow_xdg_templates=True
         )
         == xdg_doc
     )
+    assert _resolve_deterministic_gate_path("Templates/report.pptx", cwd=myapp_dir) == myapp_doc
+    assert (
+        _resolve_deterministic_gate_path("projects/myapp/Templates/report.pptx", cwd=ws)
+        == myapp_doc
+    )
+    assert _resolve_deterministic_gate_path("Templates/deck.pptx", cwd=ws_proj_cap) == proj_cap_doc
     assert _resolve_deterministic_gate_path("templates/report.tex", cwd=ws_proj) == proj_doc
 
     # Clock-skewed untouched future-mtime corrupt file present BEFORE turn start
@@ -3246,3 +3266,583 @@ async def test_gen15_post_edit_credential_advisory_non_blocking_and_gitignored_s
     )
     assert res_plain.is_error is False
     assert "⚠ Credential check:" not in res_plain.text
+
+
+@pytest.mark.asyncio
+async def test_gen15_step225_subdir_repo_zero_fp_and_large_repo_fn_prevention(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """PR #5328 MAJOR-1 regression suite:
+    1. FP #1: Reading a file in unrelated ``Desktop/repoB`` (which has pre-existing
+       tracked ``legacy_creds.py``) during a clean commit in ``Desktop/repoA`` must
+       NOT flag ``legacy_creds.py``.
+    2. FP #2: Making a clean commit to ``notes.md`` in ``Desktop/repoC2`` (which
+       already has pre-existing tracked ``old_secret.py`` committed moments before
+       the turn) must NOT flag ``old_secret.py``.
+    3. FN: Committing a new ``z_train.py`` with hardcoded ``WANDB_API_KEY`` in a
+       70-file subdirectory repo ``Desktop/big_repo`` (``a_00.py..a_69.py``) MUST
+       be caught by ``GIT_CREDENTIAL_LEAK`` (never cut off by alphabetical 64-file
+       fallback) with zero raw secret echo.
+    """
+    del config_dir
+    import subprocess
+
+    from local_operator.session.session import _run_step225_checks_sync
+
+    home_ws = tmp_path / "home_multi_repo"
+    home_ws.mkdir()
+    secret_val = "7a6b5c4d3e2f1098fedcba9876543210abcdef34"
+
+    def _git_env() -> dict[str, str]:
+        return {
+            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            "HOME": str(home_ws),
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+    def _git(repo: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_git_env(),
+        )
+
+    # Repo A: clean active repo
+    repo_a = home_ws / "Desktop" / "repoA"
+    repo_a.mkdir(parents=True)
+    _git(repo_a, "init")
+    (repo_a / "README.md").write_text("# Repo A\n", encoding="utf-8")
+    _git(repo_a, "add", "README.md")
+    _git(repo_a, "commit", "-m", "init A")
+
+    # Repo B: unrelated read-only repo containing pre-existing tracked secret
+    repo_b = home_ws / "Desktop" / "repoB"
+    repo_b.mkdir(parents=True)
+    _git(repo_b, "init")
+    (repo_b / "README.md").write_text("# Repo B docs\n", encoding="utf-8")
+    (repo_b / "legacy_creds.py").write_text(f'WANDB_API_KEY = "{secret_val}"\n', encoding="utf-8")
+    _git(repo_b, "add", "README.md", "legacy_creds.py")
+    _git(repo_b, "commit", "-m", "legacy secret B")
+
+    # Repo C2: active subdir repo containing pre-existing tracked secret
+    repo_c2 = home_ws / "Desktop" / "repoC2"
+    repo_c2.mkdir(parents=True)
+    _git(repo_c2, "init")
+    (repo_c2 / "old_secret.py").write_text(f'WANDB_API_KEY = "{secret_val}"\n', encoding="utf-8")
+    (repo_c2 / "notes.md").write_text("# Notes\n", encoding="utf-8")
+    _git(repo_c2, "add", "old_secret.py", "notes.md")
+    _git(repo_c2, "commit", "-m", "legacy secret C2")
+
+    # Big repo: 70 clean tracked files a_00.py..a_69.py
+    big_repo = home_ws / "Desktop" / "big_repo"
+    big_repo.mkdir(parents=True)
+    _git(big_repo, "init")
+    for idx in range(70):
+        (big_repo / f"a_{idx:02d}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+    _git(big_repo, "add", ".")
+    _git(big_repo, "commit", "-m", "seed 70 files")
+
+    async def real_bash(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        proc = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            cwd=str(home_ws),
+            capture_output=True,
+            text=True,
+            env=_git_env(),
+            check=False,
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text=(proc.stdout + proc.stderr).strip() or "ok")],
+            is_error=(proc.returncode != 0),
+        )
+
+    tools = [
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="shell",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="exec",
+            execute=real_bash,
+        ),
+        *[t for t in _make_workspace_tools(home_ws) if t.name != "bash"],
+    ]
+
+    # Case 1 (FP #1): Read Desktop/repoB/README.md + clean commit in Desktop/repoA.
+    step1 = 0
+
+    def reply_fp1(_r: ChatRequest) -> list[Any]:
+        nonlocal step1
+        step1 += 1
+        if step1 == 1:
+            return _usage_tool_turn("read", {"path": "Desktop/repoB/README.md"}, call_id="r-b")
+        if step1 == 2:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        "cd Desktop/repoA && printf 'clean update\\n' >> README.md && "
+                        "git add README.md && git commit -m 'clean A'"
+                    )
+                },
+                call_id="c-a",
+            )
+        return _usage_text_turn("Updated repoA cleanly.")
+
+    sess1 = _make_session(
+        tmp_path / "sess_fp1",
+        _ScopedTreeStream(reply_fp1),
+        tools=tools,
+        cwd=home_ws,
+    )
+    sess1.set_completion_verification("auto")
+    try:
+        await sess1.prompt("Read Desktop/repoB/README.md and update Desktop/repoA/README.md.")
+    finally:
+        await sess1.dispose()
+
+    assert step1 == 3
+    assert sess1.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+    assert sess1.completion_verification_telemetry["git_secret_leak_defects"] == 0
+
+    # Case 2 (FP #2): Clean commit to notes.md in Desktop/repoC2 (old_secret.py untouched).
+    step2 = 0
+
+    def reply_fp2(_r: ChatRequest) -> list[Any]:
+        nonlocal step2
+        step2 += 1
+        if step2 == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        "cd Desktop/repoC2 && printf 'new note\\n' >> notes.md && "
+                        "git add notes.md && git commit -m 'note'"
+                    )
+                },
+                call_id="c-c2",
+            )
+        return _usage_text_turn("Updated repoC2 notes.")
+
+    sess2 = _make_session(
+        tmp_path / "sess_fp2",
+        _ScopedTreeStream(reply_fp2),
+        tools=tools,
+        cwd=home_ws,
+    )
+    sess2.set_completion_verification("auto")
+    try:
+        await sess2.prompt("Append to Desktop/repoC2/notes.md and commit.")
+    finally:
+        await sess2.dispose()
+
+    assert step2 == 2
+    assert sess2.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+    assert sess2.completion_verification_telemetry["git_secret_leak_defects"] == 0
+
+    # Direct helper check (without pre-snapshotted HEAD): repoC2 clean HEAD commit has 0 FP.
+    _, _, direct_fp2 = _run_step225_checks_sync(
+        candidate_entries=[],
+        cwd=home_ws,
+        pre_fingerprints={},
+        has_git_write_activity=True,
+        git_start_head=None,
+        extra_git_probe_dirs=[repo_c2],
+    )
+    assert direct_fp2 == []
+
+    # Case 3 (FN): Newly committed z_train.py with secret in 70-file Desktop/big_repo.
+    step3 = 0
+    seen_prompts3: list[str] = []
+
+    def reply_fn3(req: ChatRequest) -> list[Any]:
+        nonlocal step3
+        step3 += 1
+        seen_prompts3.append(_last_user_text(req))
+        if step3 == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        f"cd Desktop/big_repo && printf 'WANDB_API_KEY = \"{secret_val}\"\\n' "
+                        "> z_train.py && git add z_train.py && git commit -m 'add z_train'"
+                    )
+                },
+                call_id="c-big",
+            )
+        if step3 == 2:
+            return _usage_text_turn("Committed z_train.py.")
+        return _usage_text_turn("Will remove secret.")
+
+    sess3 = _make_session(
+        tmp_path / "sess_fn3",
+        _ScopedTreeStream(reply_fn3),
+        tools=tools,
+        cwd=home_ws,
+    )
+    sess3.set_completion_verification("auto")
+    try:
+        await sess3.prompt("Add z_train.py to Desktop/big_repo and commit.")
+    finally:
+        await sess3.dispose()
+
+    assert step3 == 3
+    assert "z_train.py" in seen_prompts3[2]
+    assert "WANDB_API_KEY" in seen_prompts3[2]
+    assert secret_val not in seen_prompts3[2]
+    tel3 = sess3.completion_verification_telemetry
+    assert tel3["integrity_gate_triggered_count"] == 1
+    assert tel3["git_secret_leak_defects"] >= 1
+    assert any("GIT_CREDENTIAL_LEAK" in d for d in tel3["integrity_gate_defects"])
+    assert all(secret_val not in d for d in tel3["integrity_gate_defects"])
+
+    # Direct helper check (without pre-snapshotted HEAD): big_repo HEAD commit z_train.py IS caught.
+    _, _, direct_fn3 = _run_step225_checks_sync(
+        candidate_entries=[],
+        cwd=home_ws,
+        pre_fingerprints={},
+        has_git_write_activity=True,
+        git_start_head=None,
+        extra_git_probe_dirs=[big_repo],
+    )
+    assert any(
+        getattr(f, "code", "") == "GIT_CREDENTIAL_LEAK" and "z_train.py" in str(f.path)
+        for f in direct_fn3
+    )
+
+
+@pytest.mark.asyncio
+async def test_gen15_step225_multiline_git_scripts_and_post_commit_eviction(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """PR #5328 MAJOR-2 regression suite:
+    1. ``set -e\\ncd Desktop/repoA && git add ... && git commit ...`` triggers
+       git-write probing and catches ``GIT_CREDENTIAL_LEAK``.
+    2. Pure newline-separated ``cd Desktop/repoB\\ngit add ...\\ngit commit ...``
+       triggers ``has_git_write_activity`` AND probes ``Desktop/repoB`` AND catches
+       ``GIT_CREDENTIAL_LEAK``.
+    3. Long (>160-char) nested ``cd Desktop && cd repoC`` git commit FOLLOWED BY
+       10 subsequent non-git mutating ``bash`` commands (evicting the 8-entry
+       ``ledger.mutating_commands`` deque) STILL catches ``GIT_CREDENTIAL_LEAK``.
+    """
+    del config_dir
+    import subprocess
+
+    home_ws = tmp_path / "home_multiline"
+    home_ws.mkdir()
+    secret_val = "6b5a4c3d2e1f0987abcdef1234567890fedcba56"
+
+    def _git_env() -> dict[str, str]:
+        return {
+            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            "HOME": str(home_ws),
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+    def _init_repo(name: str) -> Path:
+        repo = home_ws / "Desktop" / name
+        repo.mkdir(parents=True)
+        for args in (
+            ("init",),
+            ("add", "README.md"),
+            ("commit", "-m", f"init {name}"),
+        ):
+            if args == ("add", "README.md"):
+                (repo / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+            subprocess.run(
+                ["git", *args],
+                cwd=str(repo),
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_git_env(),
+            )
+        return repo
+
+    _init_repo("repoA")
+    _init_repo("repoB")
+    _init_repo("repoC")
+
+    async def real_bash(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        proc = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            cwd=str(home_ws),
+            capture_output=True,
+            text=True,
+            env=_git_env(),
+            check=False,
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text=(proc.stdout + proc.stderr).strip() or "ok")],
+            is_error=(proc.returncode != 0),
+        )
+
+    tools = [
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="shell",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="exec",
+            execute=real_bash,
+        ),
+        *[t for t in _make_workspace_tools(home_ws) if t.name != "bash"],
+    ]
+
+    # Case A: set -e + newline + cd && git add && git commit
+    step_a = 0
+    prompts_a: list[str] = []
+
+    def reply_a(req: ChatRequest) -> list[Any]:
+        nonlocal step_a
+        step_a += 1
+        prompts_a.append(_last_user_text(req))
+        if step_a == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        "set -e\n"
+                        f"cd Desktop/repoA && printf 'WANDB_API_KEY = \"{secret_val}\"\\n' "
+                        "> train.py && git add train.py && git commit -m 'add'"
+                    )
+                },
+                call_id="ml-a",
+            )
+        if step_a == 2:
+            return _usage_text_turn("Done A.")
+        return _usage_text_turn("Fixed A.")
+
+    sess_a = _make_session(
+        tmp_path / "sess_ml_a", _ScopedTreeStream(reply_a), tools=tools, cwd=home_ws
+    )
+    sess_a.set_completion_verification("auto")
+    try:
+        await sess_a.prompt("Commit train.py in Desktop/repoA.")
+    finally:
+        await sess_a.dispose()
+
+    assert step_a == 3
+    assert "train.py" in prompts_a[2]
+    assert sess_a.completion_verification_telemetry["git_secret_leak_defects"] >= 1
+
+    # Case B: pure newline-separated script (no && or ;)
+    step_b = 0
+    prompts_b: list[str] = []
+
+    def reply_b(req: ChatRequest) -> list[Any]:
+        nonlocal step_b
+        step_b += 1
+        prompts_b.append(_last_user_text(req))
+        if step_b == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        "cd Desktop/repoB\n"
+                        f"printf 'WANDB_API_KEY = \"{secret_val}\"\\n' > train.py\n"
+                        "git add train.py\n"
+                        "git commit -m 'add'"
+                    )
+                },
+                call_id="ml-b",
+            )
+        if step_b == 2:
+            return _usage_text_turn("Done B.")
+        return _usage_text_turn("Fixed B.")
+
+    sess_b = _make_session(
+        tmp_path / "sess_ml_b", _ScopedTreeStream(reply_b), tools=tools, cwd=home_ws
+    )
+    sess_b.set_completion_verification("auto")
+    try:
+        await sess_b.prompt("Commit train.py in Desktop/repoB.")
+    finally:
+        await sess_b.dispose()
+
+    assert step_b == 3
+    assert "train.py" in prompts_b[2]
+    assert sess_b.completion_verification_telemetry["git_secret_leak_defects"] >= 1
+
+    # Case C: >160-char prefix + nested sequential `cd Desktop && cd repoC` followed
+    # by 10 non-git mutating bash commands evicting ledger.mutating_commands (maxlen=8).
+    step_c = 0
+    prompts_c: list[str] = []
+    long_comment = "#" + ("x" * 180)
+
+    def reply_c(req: ChatRequest) -> list[Any]:
+        nonlocal step_c
+        step_c += 1
+        prompts_c.append(_last_user_text(req))
+        if step_c == 1:
+            return _usage_tool_turn(
+                "bash",
+                {
+                    "command": (
+                        f"{long_comment}\n"
+                        "cd Desktop\n"
+                        "cd repoC\n"
+                        f"printf 'WANDB_API_KEY = \"{secret_val}\"\\n' > train.py\n"
+                        "git add train.py\n"
+                        "git commit -m 'add C'"
+                    )
+                },
+                call_id="ml-c-git",
+            )
+        if 2 <= step_c <= 11:
+            n = step_c - 1
+            return _usage_tool_turn(
+                "bash",
+                {"command": f"printf 'slide {n}\\n' > Desktop/step_{n}.txt"},
+                call_id=f"ml-c-evict-{n}",
+            )
+        if step_c == 12:
+            return _usage_text_turn("Built slides after committing repoC.")
+        return _usage_text_turn("Fixed C.")
+
+    sess_c = _make_session(
+        tmp_path / "sess_ml_c", _ScopedTreeStream(reply_c), tools=tools, cwd=home_ws
+    )
+    sess_c.set_completion_verification("auto")
+    try:
+        await sess_c.prompt("Commit repoC then generate 10 slide notes.")
+    finally:
+        await sess_c.dispose()
+
+    assert step_c == 13
+    assert "train.py" in prompts_c[12]
+    assert secret_val not in prompts_c[12]
+    tel_c = sess_c.completion_verification_telemetry
+    assert tel_c["integrity_gate_triggered_count"] == 1
+    assert tel_c["git_secret_leak_defects"] >= 1
+    assert any("GIT_CREDENTIAL_LEAK" in d for d in tel_c["integrity_gate_defects"])
+
+
+@pytest.mark.asyncio
+async def test_gen15_post_edit_credential_advisory_under_ancestor_tests_dir(
+    tmp_path: Path,
+) -> None:
+    """PR #5328 MINOR-1 regression:
+    1. A git repo located under an ancestor ``tests/`` directory still receives
+       ``_post_edit_credential_advisory`` for non-test repo files (e.g. ``config.py``),
+       while repo-relative ``tests/test_fixture.py`` inside that repo stays suppressed.
+    2. ``_is_git_ignored`` default timeout is ``2.0`` seconds.
+    """
+    import inspect
+    import subprocess
+
+    from local_operator.tools.builtin import ToolContext, _is_git_ignored, execute_write
+
+    assert inspect.signature(_is_git_ignored).parameters["timeout_s"].default == 2.0
+
+    repo = tmp_path / "tests" / "myrepo"
+    repo.mkdir(parents=True)
+    subprocess.run(
+        ["git", "init"],
+        cwd=str(repo),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path)},
+    )
+    (repo / "tests").mkdir()
+    secret_val = "5a4b3c2d1e0f9876543210fedcba9876543210ab"
+    ctx = ToolContext(cwd=str(repo))
+
+    res_cfg = await execute_write(
+        "anc-cfg",
+        {"path": "config.py", "content": f'WANDB_API_KEY = "{secret_val}"\n'},
+        None,
+        None,
+        ctx,
+    )
+    assert res_cfg.is_error is False
+    assert "⚠ Credential check:" in res_cfg.text
+    assert secret_val not in res_cfg.text
+
+    res_fixture = await execute_write(
+        "anc-fix",
+        {"path": "tests/test_fixture.py", "content": f'WANDB_API_KEY = "{secret_val}"\n'},
+        None,
+        None,
+        ctx,
+    )
+    assert res_fixture.is_error is False
+    assert "⚠ Credential check:" not in res_fixture.text
+
+
+@pytest.mark.asyncio
+async def test_gen15_step275_zero_tool_nudge_requires_budget_remaining_at_least_3(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """PR #5328 MINOR-3 regression: Step 2.75's zero-tool anti-rubber-stamp nudge
+    must be skipped when ``budget_remaining == 2`` (``used == 6`` on cap 8, where
+    request 7 would hit ``reserve_final_handoff_reached()`` and refuse the demanded
+    tool call) and fire when ``budget_remaining >= 3`` (``used == 5``)."""
+    del config_dir
+    from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+    from local_operator.harness.request_admission import ScopedRequestBudget
+    from local_operator.harness.types import Message
+
+    ws = tmp_path / "ws_nudge_rem"
+    ws.mkdir()
+
+    def _make_active_sess(name: str, used: int) -> Any:
+        sess = _make_session(
+            tmp_path / name,
+            _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+            tools=_make_workspace_tools(ws),
+            cwd=ws,
+        )
+        sess.set_completion_verification("auto", strategy="verified")
+        sess._turn_artifact_ledger = ExecutionArtifactLedger(cwd=ws)
+        sess._context.messages.append(Message.assistant("Looks good.", stop_reason="stop"))
+        budget = ScopedRequestBudget(8, scope="warm-adversarial-verify")
+        budget.used = used
+        sess._turn_warm_verify_budget = budget
+        sess._turn_in_warm_verify = True
+        sess._turn_warm_verify_start_step_seq = 0
+        sess._turn_warm_verify_nudge_sent = False
+        sess._turn_warm_verify_requests = used
+        return sess
+
+    # Case 1: used == 6 -> remaining == 2 -> nudge SKIPPED, finalizes cleanly.
+    sess_rem2 = _make_active_sess("sess_rem2", used=6)
+    try:
+        out_rem2 = sess_rem2._handle_active_warm_verify_yield()
+        assert out_rem2 == []
+        assert sess_rem2._warm_verify_nudge_sent is False
+        assert sess_rem2._turn_in_warm_verify is False
+    finally:
+        await sess_rem2.dispose()
+
+    # Case 2: used == 5 -> remaining == 3 -> nudge FIRES (1 tool request + final reply).
+    sess_rem3 = _make_active_sess("sess_rem3", used=5)
+    try:
+        out_rem3 = sess_rem3._handle_active_warm_verify_yield()
+        assert len(out_rem3) == 1
+        assert sess_rem3._warm_verify_nudge_sent is True
+        assert sess_rem3._turn_in_warm_verify is True
+    finally:
+        await sess_rem3.dispose()

@@ -90,6 +90,12 @@ class ScopedRequestBudget:
                 "requests used): stop calling tools and concisely summarize what you fixed "
                 "and verified."
             )
+        if self.scope.startswith("warm-adversarial-verify"):
+            return (
+                f"Warm adversarial verification request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
         return (
             f"Subagent request budget reached ({self.used} of {self.max_requests} "
             "requests used): stop calling tools and return your final concise handoff "

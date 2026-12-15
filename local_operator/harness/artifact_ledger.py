@@ -621,7 +621,7 @@ _AWK_VALUE_FLAGS: frozenset[str] = frozenset(
 _AWK_PRINT_RE = re.compile(r"\b(?:print|printf)\b")
 _AWK_SYSTEM_RE = re.compile(r"\bsystem\s*\(")
 _BENIGN_REDIRECT_TARGETS: frozenset[str] = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
-_SHELL_SEGMENT_OPS: frozenset[str] = frozenset({";", "&", "&&", "|", "||", "|&"})
+_SHELL_SEGMENT_OPS: frozenset[str] = frozenset({";", "&", "&&", "|", "||", "|&", "\n"})
 _SHELL_REDIRECT_OPS: frozenset[str] = frozenset({">", ">>", ">|", "&>", ">&", "<>"})
 _GIT_BRANCH_MUTATING_FLAGS: frozenset[str] = frozenset(
     {
@@ -1498,9 +1498,13 @@ class _ShellToken:
 
 
 def _tokenize_shell(command: str) -> list[_ShellToken]:
-    """Quote-aware POSIX shell tokenizer preserving unquoted operators.
+    """Quote-aware POSIX shell tokenizer preserving unquoted operators and newlines.
 
-    Raises ``ValueError`` on unterminated quotes or trailing escapes.
+    Unquoted newlines emit a ``"\\n"`` segment-separator operator (respecting
+    backslash line continuations and skipping ``<<`` / ``<<-`` heredoc bodies)
+    so newline-separated multi-line shell scripts split into per-command
+    segments just like ``;``-separated commands. Raises ``ValueError`` on
+    unterminated quotes or trailing escapes.
     """
     tokens: list[_ShellToken] = []
     idx = 0
@@ -1508,12 +1512,48 @@ def _tokenize_shell(command: str) -> list[_ShellToken]:
     two_char_ops = ("&&", "||", "|&", ">>", ">&", "&>", ">|", "<<", "<>")
     one_char_ops = frozenset({";", "&", "|", ">", "<"})
     prev_was_space = True
+    pending_heredocs: list[tuple[str, bool]] = []
+    expect_heredoc_strip: bool | None = None
 
     while idx < length:
         ch = command[idx]
-        if ch in " \t\r\n":
+        if ch == "\\" and idx + 1 < length:
+            # Backslash line continuation joins lines inside the same command segment.
+            if command[idx + 1] == "\n":
+                prev_was_space = True
+                idx += 2
+                continue
+            if command[idx + 1] == "\r" and idx + 2 < length and command[idx + 2] == "\n":
+                prev_was_space = True
+                idx += 3
+                continue
+        if ch in " \t\r":
             prev_was_space = True
             idx += 1
+            continue
+        if ch == "\n":
+            expect_heredoc_strip = None
+            tokens.append(_ShellToken("\n", is_op=True, adjacent_prev=False))
+            prev_was_space = True
+            idx += 1
+            if pending_heredocs:
+                # Consume queued heredoc bodies verbatim so literal lines inside
+                # heredocs (e.g. README/script text) are never parsed as commands.
+                for delim, strip_tabs in pending_heredocs:
+                    while idx < length:
+                        nl = command.find("\n", idx)
+                        if nl == -1:
+                            line = command[idx:]
+                            idx = length
+                        else:
+                            line = command[idx:nl]
+                            idx = nl + 1
+                        candidate = line.rstrip("\r")
+                        if strip_tabs:
+                            candidate = candidate.lstrip("\t")
+                        if candidate == delim:
+                            break
+                pending_heredocs.clear()
             continue
         if ch == "#":
             # Unquoted comment runs to end of line.
@@ -1522,14 +1562,27 @@ def _tokenize_shell(command: str) -> list[_ShellToken]:
             prev_was_space = True
             continue
         # Unquoted operators.
+        if command[idx : idx + 3] == "<<<":
+            expect_heredoc_strip = None
+            tokens.append(_ShellToken("<<<", is_op=True, adjacent_prev=not prev_was_space))
+            idx += 3
+            prev_was_space = False
+            continue
+        if command[idx : idx + 3] == "<<-":
+            expect_heredoc_strip = True
+            tokens.append(_ShellToken("<<", is_op=True, adjacent_prev=not prev_was_space))
+            idx += 3
+            prev_was_space = False
+            continue
         if idx + 1 < length and command[idx : idx + 2] in two_char_ops:
-            tokens.append(
-                _ShellToken(command[idx : idx + 2], is_op=True, adjacent_prev=not prev_was_space)
-            )
+            op = command[idx : idx + 2]
+            expect_heredoc_strip = False if op == "<<" else None
+            tokens.append(_ShellToken(op, is_op=True, adjacent_prev=not prev_was_space))
             idx += 2
             prev_was_space = False
             continue
         if ch in one_char_ops:
+            expect_heredoc_strip = None
             tokens.append(_ShellToken(ch, is_op=True, adjacent_prev=not prev_was_space))
             idx += 1
             prev_was_space = False
@@ -1570,18 +1623,28 @@ def _tokenize_shell(command: str) -> list[_ShellToken]:
             elif c == "\\":
                 if idx + 1 >= length:
                     raise ValueError("trailing escape")
-                buf.append(command[idx + 1])
-                idx += 2
+                if command[idx + 1] == "\n":
+                    idx += 2
+                elif command[idx + 1] == "\r" and idx + 2 < length and command[idx + 2] == "\n":
+                    idx += 3
+                else:
+                    buf.append(command[idx + 1])
+                    idx += 2
             else:
                 buf.append(c)
                 idx += 1
-        tokens.append(_ShellToken("".join(buf), is_op=False, adjacent_prev=adjacent_prev))
+        word_val = "".join(buf)
+        if expect_heredoc_strip is not None:
+            if word_val:
+                pending_heredocs.append((word_val, expect_heredoc_strip))
+            expect_heredoc_strip = None
+        tokens.append(_ShellToken(word_val, is_op=False, adjacent_prev=adjacent_prev))
         prev_was_space = False
     return tokens
 
 
 def _split_shell_segments(tokens: Sequence[_ShellToken]) -> list[list[_ShellToken]]:
-    """Split tokenized shell input on unquoted ``;``, ``&``, ``&&``, ``|``, ``||``, ``|&``."""
+    """Split shell tokens on unquoted ``;``, ``&``, ``&&``, ``|``, ``||``, ``|&``, ``\\n``."""
     segments: list[list[_ShellToken]] = []
     current: list[_ShellToken] = []
     for tok in tokens:
@@ -1619,7 +1682,7 @@ def _extract_segment_words_and_check_redirects(
                 return words, True
             idx += 2
             continue
-        if tok.is_op and tok.value in {"<", "<<"}:
+        if tok.is_op and tok.value in {"<", "<<", "<<<"}:
             # Input redirection / heredoc is read-only; drop optional fd prefix & target.
             if tok.adjacent_prev and words and words[-1].isdigit():
                 words.pop()
@@ -2789,7 +2852,7 @@ def _extract_bash_path_candidates(
                     continue
                 idx += 1
                 continue
-            if tok.is_op and tok.value in {"<", "<<"}:
+            if tok.is_op and tok.value in {"<", "<<", "<<<"}:
                 if idx + 1 < seg_len and not segment[idx + 1].is_op and tok.value == "<":
                     _add(segment[idx + 1].value, False)
                 idx += 2

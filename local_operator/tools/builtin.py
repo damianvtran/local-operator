@@ -13314,14 +13314,15 @@ _SYNTAX_ADVISORY_KEY = "_syntax_advisory"
 _SYNTAX_ADVISORY_MAX_BYTES = 1024 * 1024
 
 
-def _is_git_ignored(repo_root: Path, path: Path, *, timeout_s: float = 1.0) -> bool | None:
+def _is_git_ignored(repo_root: Path, path: Path, *, timeout_s: float = 2.0) -> bool | None:
     """Return True if ``path`` is gitignored in ``repo_root``, False if not, None on error.
 
     Uses ``git check-ignore -q`` with isolated git environment and bounded
-    timeout (``1.0 s`` accommodates macOS's ``/usr/bin/git`` shim while staying
-    fast because this only runs after a literal credential matches). Fails open
-    (returns ``None``) if ``git`` is missing or errors so non-blocking
-    advisories never stall or break ``write``/``edit``.
+    timeout (``2.0 s`` matches ``artifact_integrity._run_git_text`` so macOS's
+    ``/usr/bin/git`` shim never flakes under concurrent load while staying off
+    the hot path because this only runs after a literal credential matches).
+    Fails open (returns ``None``) if ``git`` is missing or errors so
+    non-blocking advisories never stall or break ``write``/``edit``.
     """
     import subprocess
 
@@ -13383,11 +13384,7 @@ def _post_edit_credential_advisory(path: Path, content: str) -> str | None:
         if len(content) > DEFAULT_MAX_CREDENTIAL_FILE_BYTES:
             return None
         ext = path.suffix.lower()
-        if (
-            ext in _NON_TEXT_CREDENTIAL_EXTENSIONS
-            or _is_test_fixture_path(path)
-            or _is_env_filename(path.name)
-        ):
+        if ext in _NON_TEXT_CREDENTIAL_EXTENSIONS or _is_env_filename(path.name):
             return None
         # Pure-string fast path: avoid UTF-8 encode, stat walk, and git subprocess
         # on the ~99.9% of edits containing no credential shape or key assignment.
@@ -13400,8 +13397,17 @@ def _post_edit_credential_advisory(path: Path, content: str) -> str | None:
         repo_root = _locate_git_root(path)
         if repo_root is None:
             return None
+        # Evaluate test-fixture exclusion against the repo-relative path so
+        # repositories checked out beneath an ancestor dir named ``tests/`` or
+        # ``fixtures/`` still receive advisories for non-test repo files.
+        try:
+            rel_path = path.resolve().relative_to(repo_root)
+        except (OSError, ValueError):
+            rel_path = Path(path.name)
+        if _is_test_fixture_path(rel_path):
+            return None
         findings = check_text_for_credential_leaks(
-            path,
+            rel_path,
             content,
             max_bytes=DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
         )

@@ -726,11 +726,12 @@ ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS = 100.0
 ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED = 8
 ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS = 4
 
-#: Matches ``cd <dir>`` or ``git -C <dir>`` prefixes in shell commands so Step 2.25
-#: can locate subdirectory git repositories even when ``cwd`` is a non-git parent
+#: Matches ``cd <dir>`` or ``git -C <dir>`` prefixes in raw shell commands
+#: (including newline-separated scripts and subshells) so Step 2.25 can locate
+#: subdirectory git repositories even when ``cwd`` is a non-git parent
 #: directory (e.g. ``~`` while the git repo lives in ``~/Desktop/<repo>``).
 _GIT_COMMAND_DIR_RE = re.compile(
-    r"""(?:^|[;&|]\s*)(?:cd|git\s+-C)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'&;|]+))"""
+    r"""(?:^|[\r\n;&|(]\s*)(?:(cd)|(git)\s+-C)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'&;|)\r\n]+))"""
 )
 
 #: Step 2.30 post-mutation visual inspection gate bounds & request cap.
@@ -869,16 +870,27 @@ def _resolve_deterministic_gate_path(
         rel_to_cwd_posix = path_obj.as_posix()
 
     if not allow_xdg_templates:
-        if rel_to_cwd_posix and _is_xdg_template_path(rel_to_cwd_posix):
-            return None
         try:
             real_home = Path(os.path.realpath(str(Path.home())))
-            real_cand = Path(os.path.realpath(str(resolved)))
-            rel_home = real_cand.relative_to(real_home).as_posix()
-            if _is_xdg_template_path(rel_home):
+        except OSError:
+            real_home = None
+        if real_home is not None:
+            # Restrict XDG ``Templates/`` exclusion strictly to ``~/Templates``
+            # (never a software project's own ``~/projects/myapp/Templates/``).
+            if (
+                resolved_base_dir is not None
+                and resolved_base_dir == real_home
+                and rel_to_cwd_posix
+                and _is_xdg_template_path(rel_to_cwd_posix)
+            ):
                 return None
-        except (OSError, ValueError):
-            pass
+            try:
+                real_cand = Path(os.path.realpath(str(resolved)))
+                rel_home = real_cand.relative_to(real_home).as_posix()
+                if _is_xdg_template_path(rel_home):
+                    return None
+            except (OSError, ValueError):
+                pass
 
     if _has_runtime_subpath(dir_parts) or _has_runtime_subpath(resolved.parts[:-1]):
         return None
@@ -940,6 +952,68 @@ def _lookup_pre_mutation_fingerprint(
     return None
 
 
+def _extract_git_probe_dirs_from_raw_command(
+    command: str,
+    *,
+    cwd: Path | None = None,
+    limit: int = 8,
+) -> list[Path]:
+    """Extract existing directory targets from ``cd`` / ``git -C`` in a raw shell string.
+
+    Preserves newlines (no whitespace collapsing or summary truncation) and
+    tracks sequential ``cd`` hops within the command so nested navigation like
+    ``cd Desktop && cd repoA && git commit`` resolves ``Desktop/repoA``.
+    """
+    if not command:
+        return []
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    base_cwd: Path | None = None
+    if cwd is not None:
+        try:
+            base_cwd = Path(os.path.realpath(str(cwd.expanduser())))
+        except OSError:
+            base_cwd = cwd.expanduser()
+    current_dir: Path | None = base_cwd
+
+    for match in _GIT_COMMAND_DIR_RE.finditer(command):
+        is_cd = match.group(1) is not None
+        raw_dir = (match.group(3) or match.group(4) or match.group(5) or "").strip()
+        if not raw_dir or raw_dir in {"-", "."}:
+            continue
+        try:
+            cand_raw = Path(raw_dir).expanduser()
+            resolved_dir: Path | None = None
+            if cand_raw.is_absolute():
+                if cand_raw.is_dir():
+                    resolved_dir = Path(os.path.realpath(str(cand_raw)))
+            else:
+                # Prefer sequential current_dir for chained ``cd a && cd b``;
+                # fall back to base_cwd when an earlier ``cd`` ran in a subshell.
+                if current_dir is not None:
+                    rel_from_cur = current_dir / cand_raw
+                    if rel_from_cur.is_dir():
+                        resolved_dir = Path(os.path.realpath(str(rel_from_cur)))
+                if resolved_dir is None and base_cwd is not None and base_cwd != current_dir:
+                    rel_from_base = base_cwd / cand_raw
+                    if rel_from_base.is_dir():
+                        resolved_dir = Path(os.path.realpath(str(rel_from_base)))
+            if resolved_dir is None:
+                continue
+            if is_cd:
+                current_dir = resolved_dir
+            real_key = str(resolved_dir)
+        except OSError:
+            continue
+        if real_key in seen:
+            continue
+        seen.add(real_key)
+        dirs.append(resolved_dir)
+        if len(dirs) >= limit:
+            return dirs
+    return dirs
+
+
 def _extract_git_probe_dirs_from_commands(
     commands: Sequence[Any],
     *,
@@ -952,28 +1026,57 @@ def _extract_git_probe_dirs_from_commands(
         summary = getattr(entry, "summary", None) or str(entry or "")
         if not summary:
             continue
-        for match in _GIT_COMMAND_DIR_RE.finditer(summary):
-            raw_dir = (match.group(1) or match.group(2) or match.group(3) or "").strip()
-            if not raw_dir or raw_dir in {"-", "."}:
-                continue
-            try:
-                cand = Path(raw_dir).expanduser()
-                if not cand.is_absolute():
-                    if cwd is None:
-                        continue
-                    cand = cwd / cand
-                if not cand.is_dir():
-                    continue
-                real_key = os.path.realpath(str(cand))
-            except OSError:
-                continue
+        for resolved_dir in _extract_git_probe_dirs_from_raw_command(summary, cwd=cwd, limit=8):
+            real_key = str(resolved_dir)
             if real_key in seen:
                 continue
             seen.add(real_key)
-            dirs.append(Path(real_key))
+            dirs.append(resolved_dir)
             if len(dirs) >= 8:
                 return dirs
     return dirs
+
+
+def _git_repo_head_and_turn_committed_paths(
+    repo_root: Path,
+    *,
+    turn_start_ns: int = 0,
+    all_commits: bool = False,
+) -> tuple[bool, list[str]]:
+    """Return ``(has_head, committed_relpaths)`` for a repo lacking a pre-turn SHA.
+
+    Checks ``git rev-parse --verify HEAD`` first so unborn repositories (zero
+    commits) return ``(False, [])``. When ``HEAD`` exists, queries files
+    committed during this turn (via ``--since=@<turn_start_s - 2>``, all
+    commits when ``all_commits=True`` for a repo observed unborn at turn start,
+    or ``-n 1`` when no ``turn_start_ns`` is available) in newest-first order.
+    """
+    from local_operator.harness.artifact_integrity import _run_git_text
+
+    head_sha = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD"), timeout_s=2.0)
+    if head_sha is None or not head_sha.strip():
+        return False, []
+    base_args = ("log", "--format=", "--name-only", "--diff-filter=d", "-z")
+    if all_commits:
+        git_args: tuple[str, ...] = (*base_args, "HEAD")
+    elif turn_start_ns > 0:
+        # Subtract 2s to absorb 1-second git commit timestamp granularity
+        # (clamp to >= 1 because git approxidate treats `@0` as unset).
+        since_s = max(1, int(turn_start_ns // 1_000_000_000) - 2)
+        git_args = (*base_args, f"--since=@{since_s}", "HEAD")
+    else:
+        git_args = (*base_args, "-n", "1", "HEAD")
+    log_raw = _run_git_text(repo_root, git_args, timeout_s=2.0)
+    if not log_raw:
+        return True, []
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in log_raw.split("\0"):
+        cleaned = entry.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            paths.append(cleaned)
+    return True, paths
 
 
 def _run_step225_checks_sync(
@@ -984,6 +1087,9 @@ def _run_step225_checks_sync(
     has_git_write_activity: bool,
     git_start_head: str | None,
     extra_git_probe_dirs: Sequence[Path],
+    subdir_git_start_heads: Mapping[Path, str | None] | None = None,
+    turn_start_ns: int = 0,
+    extra_git_mutated_paths: Sequence[Path] = (),
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
@@ -1040,7 +1146,7 @@ def _run_step225_checks_sync(
     if cwd_git_root is not None and (has_git_write_activity or git_start_head is not None):
         _register_repo(cwd_git_root)
 
-    for resolved in candidate_paths:
+    for resolved in (*candidate_paths, *extra_git_mutated_paths):
         root = _register_repo(resolved.parent)
         if root is None:
             continue
@@ -1057,23 +1163,47 @@ def _run_step225_checks_sync(
                 break
             _register_repo(probe_dir)
 
+    subdir_heads: dict[Path, str | None] = {}
+    if subdir_git_start_heads:
+        for raw_root, head_val in subdir_git_start_heads.items():
+            norm_root = _locate_git_root(raw_root)
+            if norm_root is not None and norm_root not in subdir_heads:
+                subdir_heads[norm_root] = head_val
+
     for repo_root in repo_order:
-        cand_rels = repo_candidates.get(repo_root, [])
+        cand_rels = list(repo_candidates.get(repo_root, ()))
         if not has_git_write_activity and not cand_rels:
             continue
-        if repo_root == cwd_git_root:
-            effective_start_head = git_start_head
-        elif has_git_write_activity:
-            effective_start_head = None
-        else:
+        effective_candidates = cand_rels
+        if repo_root == cwd_git_root and git_start_head:
+            effective_start_head: str | None = git_start_head
+        elif repo_root in subdir_heads and subdir_heads[repo_root]:
+            effective_start_head = subdir_heads[repo_root]
+        elif not has_git_write_activity:
             # No git write command recorded for this subdirectory repo: anchor diff at
             # HEAD so only tracked files actually modified/staged this turn are scanned,
             # never pre-existing untouched tracked files.
             effective_start_head = "HEAD"
+        else:
+            # No pre-turn commit SHA for this repo (e.g. newly initialized mid-turn
+            # or invoked without pre-tool snapshotting). Anchor diff at HEAD when
+            # HEAD exists and pass turn-committed relpaths so check_git_tracked_credentials
+            # never falls back to an alphabetical 64-file sweep over legacy files.
+            observed_unborn = repo_root in subdir_heads and subdir_heads[repo_root] is None
+            has_head, turn_committed = _git_repo_head_and_turn_committed_paths(
+                repo_root,
+                turn_start_ns=turn_start_ns,
+                all_commits=observed_unborn,
+            )
+            if has_head:
+                effective_start_head = "HEAD"
+                effective_candidates = list(dict.fromkeys([*turn_committed, *cand_rels]))
+            else:
+                effective_start_head = None
         repo_findings = check_git_tracked_credentials(
             repo_root,
             git_start_head=effective_start_head,
-            candidate_relpaths=cand_rels,
+            candidate_relpaths=effective_candidates,
         )
         for finding in repo_findings:
             if getattr(finding, "blocking", False):
@@ -6057,6 +6187,7 @@ class Session:
         self._warm_verify_completed_requests: int = 0
         self._warm_verify_completed_tool_calls: int = 0
         self._warm_verify_nudge_sent: bool = False
+        self._warm_verify_budget_hit: bool = False
         self._structural_diff_defects: int = 0
         self._git_secret_leak_defects: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
@@ -7574,6 +7705,8 @@ class Session:
         self._turn_start_ns: int = 0
         self._turn_start_monotonic: float = 0.0
         self._turn_git_start_head: str | None = None
+        self._turn_subdir_git_start_heads: dict[Path, str | None] = {}
+        self._turn_git_write_probe_dirs: list[Path] = []
         self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
         self._turn_initial_fingerprints: dict[str, Any] = {}
         self._turn_artifact_ledger: Any = None
@@ -21821,6 +21954,13 @@ class Session:
                 self._warm_verify_completed_tool_calls + active_warm_verify_tool_calls
             ),
             "warm_verify_nudge_sent": self._warm_verify_nudge_sent,
+            "warm_verify_budget_hit": bool(
+                self._warm_verify_budget_hit
+                or (
+                    self._turn_warm_verify_budget is not None
+                    and getattr(self._turn_warm_verify_budget, "exhausted", False)
+                )
+            ),
             "structural_diff_defects": self._structural_diff_defects,
             "git_secret_leak_defects": self._git_secret_leak_defects,
             "submit_verdict_used": sum(
@@ -33746,11 +33886,15 @@ class Session:
                     and not self._parent_session_id
                     and not self._side_conversation
                     and self.has_workspace_tools()
-                    and facts.get("tool") in {"write", "edit"}
                 ):
+                    exec_tool = str(facts.get("tool") or "")
                     raw_args = facts.get("arguments")
                     if isinstance(raw_args, Mapping):
-                        await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
+                        if exec_tool in {"write", "edit"}:
+                            await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
+                            await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
+                        elif exec_tool == "bash":
+                            await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
             elif stage == "executed":
                 # Capture output arguments immediately after the real executor,
                 # before result copies, post hooks or queued completion events.
@@ -37383,6 +37527,8 @@ class Session:
         self._turn_start_ns = 0
         self._turn_start_monotonic = 0.0
         self._turn_git_start_head = None
+        self._turn_subdir_git_start_heads = {}
+        self._turn_git_write_probe_dirs = []
         self._turn_baseline_stats = {}
         self._turn_initial_fingerprints = {}
         self._turn_artifact_ledger = None
@@ -37426,6 +37572,7 @@ class Session:
         self._turn_warm_verify_uninstall = None
         self._turn_warm_verify_start_step_seq = 0
         self._turn_warm_verify_nudge_sent = False
+        self._warm_verify_budget_hit = False
         self._turn_warm_verify_requests = 0
         self._turn_warm_verify_tool_calls = 0
         self._turn_structural_diff_defects = 0
@@ -37502,6 +37649,65 @@ class Session:
         except Exception:  # noqa: BLE001 — fingerprinting must never break tool execution
             logger.debug("pre-mutation structural fingerprint capture failed", exc_info=True)
 
+    async def _maybe_capture_pre_mutation_git_heads(
+        self,
+        tool_name: str,
+        tool_args: Mapping[str, Any],
+    ) -> None:
+        """Lazily snapshot ``HEAD`` of subdirectory git repos BEFORE mutating tool runs.
+
+        Capturing each subdirectory repo's pre-turn ``HEAD`` SHA before the
+        first ``write``/``edit`` or git-write ``bash`` command lets Step 2.25
+        diff ``pre_head..HEAD`` deterministically (zero timestamp-granularity
+        race and zero false positives on pre-existing untouched tracked files).
+        """
+        if len(self._turn_subdir_git_start_heads) >= 8:
+            return
+        from local_operator.harness.artifact_integrity import _locate_git_root
+
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        cwd_git_root = _locate_git_root(cwd_path) if cwd_path is not None else None
+        probe_dirs: list[Path] = []
+        if tool_name in {"write", "edit"}:
+            raw_target = tool_args.get("path") or tool_args.get("file_path")
+            if isinstance(raw_target, str) and raw_target.strip():
+                try:
+                    cand = Path(raw_target.strip()).expanduser()
+                    if not cand.is_absolute() and cwd_path is not None:
+                        cand = cwd_path / cand
+                    probe_dirs.append(cand.parent if not cand.is_dir() else cand)
+                except OSError:
+                    return
+        elif tool_name == "bash":
+            raw_cmd = tool_args.get("command") or tool_args.get("cmd")
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                return
+            from local_operator.harness.artifact_ledger import (
+                _detect_git_write_activity,
+            )
+
+            if not _detect_git_write_activity(raw_cmd):
+                return
+            probe_dirs.extend(
+                _extract_git_probe_dirs_from_raw_command(raw_cmd, cwd=cwd_path, limit=32)
+            )
+        else:
+            return
+
+        for probe in probe_dirs:
+            if len(self._turn_subdir_git_start_heads) >= 8:
+                break
+            repo_root = _locate_git_root(probe)
+            if repo_root is None or repo_root == cwd_git_root:
+                continue
+            if repo_root in self._turn_subdir_git_start_heads:
+                continue
+            try:
+                head_sha = await asyncio.to_thread(Session._capture_git_head_sync, str(repo_root))
+                self._turn_subdir_git_start_heads[repo_root] = head_sha
+            except Exception:  # noqa: BLE001 — snapshotting must never break tool execution
+                logger.debug("subdir git HEAD snapshot failed", exc_info=True)
+
     def _record_completion_ledger_tool_end(
         self,
         tool_name: str,
@@ -37519,6 +37725,31 @@ class Session:
             return
         if self._completion_verification_mode == "auto" and not self.has_workspace_tools():
             return
+        if tool_name == "bash" and isinstance(tool_args, Mapping):
+            raw_cmd = tool_args.get("command") or tool_args.get("cmd")
+            if isinstance(raw_cmd, str) and raw_cmd.strip():
+                try:
+                    from local_operator.harness.artifact_integrity import (
+                        _locate_git_root,
+                    )
+                    from local_operator.harness.artifact_ledger import (
+                        _detect_git_write_activity,
+                    )
+
+                    if _detect_git_write_activity(raw_cmd):
+                        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+                        for probe in _extract_git_probe_dirs_from_raw_command(
+                            raw_cmd, cwd=cwd_path, limit=32
+                        ):
+                            repo_root = _locate_git_root(probe)
+                            if repo_root is None:
+                                continue
+                            if repo_root not in self._turn_git_write_probe_dirs:
+                                if len(self._turn_git_write_probe_dirs) >= 8:
+                                    break
+                                self._turn_git_write_probe_dirs.append(repo_root)
+                except Exception:  # noqa: BLE001 — probe tracking must never fail a tool step
+                    logger.debug("git write probe dir tracking failed", exc_info=True)
         try:
             ledger = self._ensure_turn_artifact_ledger()
             ledger.record_tool_execution(
@@ -37742,6 +37973,8 @@ class Session:
                 logger.debug("warm verify budget uninstall failed", exc_info=True)
 
         exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        if exhausted:
+            self._warm_verify_budget_hit = True
         was_active = bool(
             self._turn_in_warm_verify or budget is not None or self._turn_warm_verify_requests > 0
         )
@@ -38461,25 +38694,42 @@ class Session:
             dict(raw_pre_fps) if isinstance(raw_pre_fps, Mapping) else {}
         )
         extra_git_probe_dirs: list[Path] = []
+        extra_git_mutated_paths: list[Path] = []
+        seen_mut_real: set[str] = set()
+        for raw_mut in raw_candidates:
+            if not isinstance(raw_mut, str) or not raw_mut.strip():
+                continue
+            try:
+                mc = Path(raw_mut.strip()).expanduser()
+                if not mc.is_absolute() and cwd_path is not None:
+                    mc = cwd_path / mc
+                if not mc.is_file():
+                    continue
+                real_mut = os.path.realpath(str(mc))
+            except OSError:
+                continue
+            if real_mut in seen_mut_real:
+                continue
+            seen_mut_real.add(real_mut)
+            extra_git_mutated_paths.append(Path(real_mut))
+
         if has_git_write_activity:
-            extra_git_probe_dirs.extend(
-                _extract_git_probe_dirs_from_commands(
+            # Never feed read-only ``source_files_read`` into git repo probing;
+            # only probe repos observed in git-write bash commands (retained in
+            # ``_turn_git_write_probe_dirs`` across non-git eviction) plus any
+            # fallback ``mutating_commands`` entries.
+            seen_probe: set[str] = set()
+            for probe in (
+                *self._turn_git_write_probe_dirs,
+                *_extract_git_probe_dirs_from_commands(
                     getattr(ledger, "mutating_commands", ()) or (),
                     cwd=cwd_path,
-                )
-            )
-            for read_raw in getattr(ledger, "source_files_read", ()) or ():
-                if not isinstance(read_raw, str) or not read_raw.strip():
-                    continue
-                try:
-                    rc = Path(read_raw.strip()).expanduser()
-                    if not rc.is_absolute() and cwd_path is not None:
-                        rc = cwd_path / rc
-                    parent = rc.parent if rc.is_file() else (rc if rc.is_dir() else rc.parent)
-                    if parent.is_dir():
-                        extra_git_probe_dirs.append(parent)
-                except OSError:
-                    continue
+                ),
+            ):
+                key = str(probe)
+                if key not in seen_probe:
+                    seen_probe.add(key)
+                    extra_git_probe_dirs.append(probe)
 
         effective_git_start_head = self._turn_git_start_head or getattr(
             ledger, "git_start_head", None
@@ -38493,6 +38743,9 @@ class Session:
                 has_git_write_activity=has_git_write_activity,
                 git_start_head=effective_git_start_head,
                 extra_git_probe_dirs=extra_git_probe_dirs,
+                subdir_git_start_heads=dict(self._turn_subdir_git_start_heads),
+                turn_start_ns=self._turn_start_ns,
+                extra_git_mutated_paths=extra_git_mutated_paths,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -38803,7 +39056,11 @@ class Session:
         if (
             new_tool_calls == 0
             and not self._turn_warm_verify_nudge_sent
-            and budget_remaining >= 2
+            # ScopedRequestBudget(N>=3) reserves the final request at
+            # ``used >= N - 1`` (remaining <= 1), so ``remaining == 2`` leaves
+            # only the reserved handoff slot and would refuse the tool call
+            # this nudge demands. Require >= 3 for >= 1 tool call + final reply.
+            and budget_remaining >= 3
             and self._completion_turn_ended_cleanly()
         ):
             from local_operator.harness.completion_gate import (
