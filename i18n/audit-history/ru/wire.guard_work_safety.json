@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.guard_work_safety",
+  "history_sha256": "d0d6da43a3bb2df785a3bba13ee7791ec88a6a58e95308a3107a91bd1176ce0d",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.guard_work_safety",
+      "source_sha256": "a15100e055150bfc9d550fece0835f6c87a197f3ea6760d2249b62c3a9b03089",
+      "translator": {
+        "agent": "i18n-translator (session d167a5ec-850e-45a8-b301-fbf84519cd8a)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-15 (git: 6ccb71586d, 3a169b1180)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 767adda6-c97b-4856-9728-62aeb200fcde)",
+        "session": "767adda6-c97b-4856-9728-62aeb200fcde",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-15",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Wave 2 audit passed (3a169b1180): continue_in_scope.label fixed to \"Продолжать в рамках задачи\" (26<=29 cells). All 11 keys, ё, одобрение, PR/MR/CI/merge preservation, safety honesty, NFC, and check.py clean. Target ru/wire.guard_work_safety.json sha256 47778917477632ef688f2c8740a38176bf567e27da989b2206f503b9ca47c022."
+    }
+  ]
+}

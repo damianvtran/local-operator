@@ -1630,17 +1630,36 @@ class RadientClient:
     def _guard_stop_invalid_constant(_: str) -> Any:
         raise ValueError("invalid Guard stop response")
 
-    def guard_status(self, tenant_id: str, *, install_id: str | None = None) -> Dict[str, Any]:
-        """``GET /v1/guard/status?tenant=[&install_id=]``: ``{status, prompt?}``.
+    def guard_status(
+        self,
+        tenant_id: str,
+        *,
+        install_id: str | None = None,
+        offers: Sequence[str] | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/status?tenant=[&install_id=][&offers=]``: ``{status, prompt?, ...}``.
 
         ``install_id`` is optional on the wire (agent-server A2): with it the
         server answers per (account, tenant, install) and can offer a
-        ``new_device`` prompt; without it, per account.
+        ``new_device`` prompt; without it, per account. ``offers`` advertises
+        recognized client optional-card rendering capabilities (never a grant).
         """
 
         params = {"tenant": tenant_id}
         if install_id:
             params["install_id"] = install_id
+        if offers:
+            # Deduplicate while preserving deterministic caller order; never send
+            # unrecognized or blank tokens (RFC 433f0efb §2).
+            seen: set[str] = set()
+            clean_offers: list[str] = []
+            for raw_token in offers:
+                token = str(raw_token).strip()
+                if token and token not in seen:
+                    seen.add(token)
+                    clean_offers.append(token)
+            if clean_offers:
+                params["offers"] = ",".join(clean_offers)
         return self._guard_call("GET", "status", action="read Radient Guard status", params=params)
 
     def guard_grant(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:

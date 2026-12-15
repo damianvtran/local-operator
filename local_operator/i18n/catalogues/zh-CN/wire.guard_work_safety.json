@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "否（需要审批；排除）",
+  "wire.guard_work_safety.choice.unknown": "未知（不计入暂停）",
+  "wire.guard_work_safety.choice.yes": "是（无需询问即授权）",
+  "wire.guard_work_safety.continue_in_scope.help": "已授权的多步骤工作是否可在步骤间无需询问继续进行。仅限本地；绝不绕过真实检查。",
+  "wire.guard_work_safety.continue_in_scope.label": "继续范围内工作",
+  "wire.guard_work_safety.deploy_autonomous.help": "已授权的部署和发布是否可无需询问直接进行。仅限本地；绝不绕过真实检查。",
+  "wire.guard_work_safety.deploy_autonomous.label": "自主部署",
+  "wire.guard_work_safety.merge_autonomous.help": "审查和CI通过后，常规PR/MR的merge是否可无需询问直接进行。仅限本地；绝不绕过真实检查。",
+  "wire.guard_work_safety.merge_autonomous.label": "自主merge PR/MR",
+  "wire.guard_work_safety.section.description": "仅供本地使用的长期默认值，供Radient Guard检测不必要的审批暂停。绝不上传，也不会被仓库文件绕过。",
+  "wire.guard_work_safety.section.title": "Guard工作安全策略"
+}

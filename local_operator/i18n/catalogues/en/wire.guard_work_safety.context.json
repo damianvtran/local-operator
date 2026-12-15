@@ -1,0 +1,60 @@
+{
+  "wire.guard_work_safety.choice.no": {
+    "role": "choice description",
+    "tone": "terse, factual",
+    "note": "Enum choice for guard.work_safety.standing_policy_v1.* meaning explicit human approval is required, so pauses are excluded from unnecessary-pause counts."
+  },
+  "wire.guard_work_safety.choice.unknown": {
+    "role": "choice description",
+    "tone": "terse, factual",
+    "note": "Default enum choice for guard.work_safety.standing_policy_v1.* meaning standing policy is unspecified and pauses are not counted as conflicts."
+  },
+  "wire.guard_work_safety.choice.yes": {
+    "role": "choice description",
+    "tone": "terse, factual",
+    "note": "Enum choice for guard.work_safety.standing_policy_v1.* meaning routine actions of this kind are authorized without asking."
+  },
+  "wire.guard_work_safety.continue_in_scope.help": {
+    "role": "setting help",
+    "tone": "plain, factual",
+    "note": "Explains guard.work_safety.standing_policy_v1.continue_in_scope. Keep the safety fact that this setting is local only and never waives a real tool or policy gate."
+  },
+  "wire.guard_work_safety.continue_in_scope.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Label for guard.work_safety.standing_policy_v1.continue_in_scope. Must fit the 29-cell settings label column."
+  },
+  "wire.guard_work_safety.deploy_autonomous.help": {
+    "role": "setting help",
+    "tone": "plain, factual",
+    "note": "Explains guard.work_safety.standing_policy_v1.deploy_autonomous. Keep the safety fact that this setting is local only and never waives a real tool or policy gate."
+  },
+  "wire.guard_work_safety.deploy_autonomous.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Label for guard.work_safety.standing_policy_v1.deploy_autonomous. Must fit the 29-cell settings label column."
+  },
+  "wire.guard_work_safety.merge_autonomous.help": {
+    "role": "setting help",
+    "tone": "plain, factual",
+    "note": "Explains guard.work_safety.standing_policy_v1.merge_autonomous. Keep PR/MR and CI verbatim, and keep the safety fact that this setting is local only and never waives a real tool or policy gate."
+  },
+  "wire.guard_work_safety.merge_autonomous.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Label for guard.work_safety.standing_policy_v1.merge_autonomous. Keep PR/MR verbatim. Must fit the 29-cell settings label column."
+  },
+  "wire.guard_work_safety.section.description": {
+    "role": "settings section description",
+    "tone": "plain, factual",
+    "note": "Keep Radient Guard verbatim. Explains that these local-only standing defaults are never uploaded and never read from repository files."
+  },
+  "wire.guard_work_safety.section.title": {
+    "role": "settings section title",
+    "tone": "terse",
+    "note": "Title of the guard_work_safety section in /settings."
+  }
+}

@@ -667,6 +667,13 @@ def _workset() -> Any:
     return workset
 
 
+def _guard_standing_policy(watcher: Any) -> Any:
+    """``guard.work_safety_approval.read_standing_policy_v1``, read per use from disk."""
+    from local_operator.guard.work_safety_approval import read_standing_policy_v1
+
+    return read_standing_policy_v1(watcher.config_dir)
+
+
 def _librarian_name(watcher: Any) -> str:
     from local_operator.librarian import bootstrap
 
@@ -1213,6 +1220,21 @@ LIVE_KEY_PROBES: dict[str, tuple[Any, Any]] = {
     "mesh.move.working_set_roots": (
         ["~/code", "~/work"],
         lambda s, w: list(_workset().restore_roots(w.config_dir)),
+    ),
+    # -- guard_work_safety: standing work-safety policy (S-25.2 local-only) ----
+    # LIVE because ``read_standing_policy_v1`` re-reads ``config.yml`` directly
+    # on each pause/milestone classification rather than caching on ``Session``.
+    "guard.work_safety.standing_policy_v1.merge_autonomous": (
+        "yes",
+        lambda s, w: _guard_standing_policy(w).merge_autonomous,
+    ),
+    "guard.work_safety.standing_policy_v1.deploy_autonomous": (
+        "yes",
+        lambda s, w: _guard_standing_policy(w).deploy_autonomous,
+    ),
+    "guard.work_safety.standing_policy_v1.continue_in_scope": (
+        "yes",
+        lambda s, w: _guard_standing_policy(w).continue_in_scope,
     ),
 }
 

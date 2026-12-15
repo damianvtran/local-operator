@@ -41401,10 +41401,32 @@ async def execute_ask(
     # function is: the runtime package is not on the tool module's path.
     from local_operator.session.runtime.serving import AskUnavailableError
 
+    _guard_ask_start_ns = (
+        time.monotonic_ns() if "local_operator.guard.work_runtime" in sys.modules else None
+    )
+    _guard_ask_outcome = "answered"
     try:
         answers = await ask_user(questions)
     except AskUnavailableError as exc:
+        _guard_ask_outcome = "unavailable"
         return _error(tool_call_id, "ask", str(exc))
+    except asyncio.CancelledError:
+        _guard_ask_outcome = "cancelled"
+        raise
+    except BaseException:
+        _guard_ask_outcome = "error"
+        raise
+    finally:
+        if _guard_ask_start_ns is not None and _guard_ask_outcome != "unavailable":
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.observe_blocking_ask_pause(
+                    questions,
+                    start_ns=_guard_ask_start_ns,
+                    end_ns=time.monotonic_ns(),
+                    outcome=_guard_ask_outcome,
+                    browser_handoff=bool(params.browser_handoff),
+                )
     if not answers or not any(any(text.strip() for text in chosen) for chosen in answers.values()):
         # One outcome, whether the host answered None (escaped) or handed back
         # a mapping with nothing in it (confirmed an empty multi-select): the
