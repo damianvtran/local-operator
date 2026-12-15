@@ -7700,6 +7700,10 @@ class ReadParams(BaseModel):
             "default (Python files read without a range)."
         ),
     )
+    visual: bool = Field(
+        default=False,
+        description="Render pages/slides/frames as images (PDF/Office/video).",
+    )
 
 
 # The dash group is optional so a bare start line (``"76"``) parses: models
@@ -11479,6 +11483,43 @@ async def _read_scratchpad(
     return _scratchpad_address(result, url, target.path)
 
 
+def _read_rich_document_locked(
+    tool_call_id: str,
+    path: Path,
+    params: ReadParams,
+    display_path: str | None,
+    context: ToolContext | None,
+) -> ToolResult | None:
+    """Classify and read a rich document under the per-path mutation stripe.
+
+    Runs inside ``asyncio.to_thread`` so PDF/OOXML parsing and visual rendering
+    never block the event loop, and holds ``_file_transaction(path)`` so a
+    concurrent in-process write cannot swap the file mid-read.
+    """
+    from local_operator.tools.rich_documents import (
+        is_rich_document_candidate,
+        read_rich_document,
+    )
+
+    with _file_transaction(path):
+        if not is_rich_document_candidate(
+            path,
+            visual=params.visual,
+            raw=params.raw,
+            range_spec=params.range,
+        ):
+            return None
+        return read_rich_document(
+            tool_call_id,
+            path,
+            range_spec=params.range,
+            raw=params.raw,
+            visual=params.visual,
+            display_path=display_path,
+            redact=lambda text: _redact_tool_text(text, context),
+        )
+
+
 async def _read_path(
     tool_call_id: str,
     params: ReadParams,
@@ -11556,6 +11597,25 @@ async def _read_path(
             listing,
             details={"path": str(path), **(spill_details or {})},
         )
+
+    # Rich documents (PDF, Office OOXML, video, ICS, plus visual SVG/BMP)
+    # dispatch BEFORE the ranged-text and 2 MiB whole-file snapshot paths so
+    # >2 MiB deliverables and page/slide ranges bypass the 2 MiB text cap and
+    # NUL-byte refusal while raster images (.png/.jpg/.gif/.webp/.heic) remain
+    # byte-identical on the standard ladder below.
+    try:
+        rich_result = await asyncio.to_thread(
+            _read_rich_document_locked,
+            tool_call_id,
+            path,
+            params,
+            display_path,
+            context,
+        )
+    except InvalidToolArgumentsError as exc:
+        return _invalid_arguments(tool_call_id, "read", str(exc))
+    if rich_result is not None:
+        return rich_result
 
     # A ranged read streams the window off disk instead of loading the file.
     # The 2 MiB cap below is a CONTEXT budget for a whole-file read, and a
@@ -11776,7 +11836,8 @@ def build_read_tool() -> AgentTool:
         description=(
             "Read a file, line range, or internal URL (skill://, guide://, mcp://, "
             "scratchpad://, tool://). "
-            "PNG/JPEG/GIF/WebP/HEIC files come back as a viewable image. "
+            "Images return viewable; PDF/Office/video/ICS extract text "
+            "(visual=true renders images). "
             "Python files read whole return a structural summary; use a "
             "range or raw=true for exact text."
         ),
