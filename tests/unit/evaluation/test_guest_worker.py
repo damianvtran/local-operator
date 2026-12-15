@@ -6624,3 +6624,191 @@ class TestMatchedEvaluationHooks:
         )
         outcome_none = await run_guest_worker(cfg_none, session_opener=opener_none)
         assert outcome_none["completion_verification_needs_visual_audit"] is True
+
+    @pytest.mark.asyncio
+    async def test_gen13_finisher_config_cli_flags_and_outcome_telemetry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gen 13 PR 3: ``GuestWorkerConfig`` defaults to ``strategy='finisher'``,
+        CLI flags override strategy/limits, ``set_completion_verification`` receives
+        them, and Finisher telemetry + transcript dirs persist to ``outcome.json``."""
+        cfg_default = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify spreadsheet totals.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g13_def"),
+                "config_dir": str(tmp_path / "cfg_g13_def"),
+            }
+        )
+        assert cfg_default.completion_verification == "auto"
+        assert cfg_default.completion_verification_strategy == "finisher"
+        assert cfg_default.finisher_max_requests == 10
+        assert cfg_default.finisher_wall_s == 150.0
+
+        # CLI flag parsing + override validation.
+        parser = build_parser()
+        bare = parser.parse_args(["--config", str(tmp_path / "c.json")])
+        assert bare.completion_verification_strategy is None
+        assert bare.finisher_max_requests is None
+        assert bare.finisher_wall_s is None
+
+        parsed = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "critic",
+                "--finisher-max-requests",
+                "8",
+                "--finisher-wall-s",
+                "120.5",
+            ]
+        )
+        assert parsed.completion_verification_strategy == "critic"
+        assert parsed.finisher_max_requests == 8
+        assert parsed.finisher_wall_s == pytest.approx(120.5)
+
+        cfg_path = tmp_path / "g13_cli_cfg.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do work.",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-5-5",
+                    "cwd": str(tmp_path),
+                    "output_dir": str(tmp_path / "out_g13_cli"),
+                    "config_dir": str(tmp_path / "cfg_g13_cli"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        seen_configs: list[GuestWorkerConfig] = []
+
+        def fake_runner(cfg: GuestWorkerConfig, **_kw: Any) -> tuple[dict[str, Any], None, bool]:
+            seen_configs.append(cfg)
+            return ({"status": "completed"}, None, False)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._run_cli_with_bounded_loop_shutdown",
+            fake_runner,
+        )
+        rc = main(
+            [
+                "--config",
+                str(cfg_path),
+                "--completion-verification-strategy",
+                "critic",
+                "--finisher-max-requests",
+                "7",
+                "--finisher-wall-s",
+                "95.0",
+            ]
+        )
+        assert rc == 0
+        assert len(seen_configs) == 1
+        assert seen_configs[0].completion_verification_strategy == "critic"
+        assert seen_configs[0].finisher_max_requests == 7
+        assert seen_configs[0].finisher_wall_s == pytest.approx(95.0)
+
+        # Verify run_guest_worker forwards strategy/limits into session.set_completion_verification
+        # and persists Finisher telemetry + transcript copy into outcome.json.
+        finisher_tdir = tmp_path / "finisher_transcript_src"
+        finisher_tdir.mkdir()
+        (finisher_tdir / "transcript.jsonl").write_text(
+            '{"role":"assistant","text":"fixed"}\n', encoding="utf-8"
+        )
+        cv_calls: list[dict[str, Any]] = []
+
+        async def on_prompt(
+            _s: FakeSession, _text: str, _images: Sequence[ImageContent] | None = None
+        ) -> None:
+            return None
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        def record_set_cv(mode: str, **kwargs: Any) -> None:
+            cv_calls.append({"mode": mode, **kwargs})
+
+        fake.set_completion_verification = record_set_cv  # type: ignore[attr-defined]
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "strategy": "finisher",
+            "effort": "adaptive",
+            "triggered": True,
+            "verdicts": [],
+            "finisher_runs": [
+                {
+                    "outcome": "fixed",
+                    "mode": "verify_and_fix",
+                    "checks_run": ["Verified sheet totals"],
+                    "defects_fixed": ["Fixed cell B12 formula"],
+                    "unfixed_risks": [],
+                    "updated_final_response": "Corrected B12 formula.",
+                    "mutated": True,
+                    "ended_by": "finish_qa",
+                    "requests": 4,
+                    "tool_calls": 3,
+                    "mutating_tool_calls": 1,
+                    "saw_image": False,
+                    "effort": "medium",
+                    "wall_s": 12.5,
+                    "cost_usd": 0.042,
+                    "usage": None,
+                    "job_id": "fin-job-1",
+                    "transcript_dir": str(finisher_tdir),
+                    "model": "anthropic/claude-sonnet-5-5",
+                    "needs_visual_audit": False,
+                }
+            ],
+            "finisher_outcome": "fixed",
+            "finisher_mode": "verify_and_fix",
+            "finisher_mutated": True,
+            "finisher_defects_fixed": ["Fixed cell B12 formula"],
+            "finisher_unfixed_risks": [],
+            "finisher_effort": "medium",
+            "finisher_requests": 4,
+            "finisher_tool_calls": 3,
+            "finisher_mutating_tool_calls": 1,
+            "finisher_cost_usd": 0.042,
+            "finisher_ended_by": "finish_qa",
+            "critic_efforts": ["medium"],
+            "needs_visual_audit": False,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        outcome = await run_guest_worker(cfg_default, session_opener=opener)
+        persisted = json.loads(
+            (tmp_path / "out_g13_def" / "outcome.json").read_text(encoding="utf-8")
+        )
+        assert len(cv_calls) == 1
+        assert cv_calls[0]["mode"] == "auto"
+        assert cv_calls[0]["strategy"] == "finisher"
+        assert cv_calls[0]["finisher_max_requests"] == 10
+        assert cv_calls[0]["finisher_wall_s"] == 150.0
+
+        for target in (outcome, persisted):
+            assert target["completion_verification_strategy"] == "finisher"
+            assert target["completion_verification_triggered"] is True
+            assert len(target["completion_verification_finisher_runs"]) == 1
+            assert target["completion_verification_finisher_outcome"] == "fixed"
+            assert target["completion_verification_finisher_mode"] == "verify_and_fix"
+            assert target["completion_verification_finisher_mutated"] is True
+            assert target["completion_verification_finisher_defects_fixed"] == [
+                "Fixed cell B12 formula"
+            ]
+            assert target["completion_verification_finisher_effort"] == "medium"
+            assert target["completion_verification_finisher_requests"] == 4
+            assert target["completion_verification_finisher_tool_calls"] == 3
+            assert target["completion_verification_finisher_mutating_tool_calls"] == 1
+            assert target["completion_verification_finisher_cost_usd"] == pytest.approx(0.042)
+            assert target["completion_verification_finisher_ended_by"] == "finish_qa"
+            assert "fin-job-1" in target["verifier_transcripts"]
+            assert (
+                tmp_path / "out_g13_def" / target["verifier_transcripts"]["fin-job-1"]
+            ).is_file()

@@ -241,11 +241,13 @@ from local_operator.harness.types import (
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
+    ToolGate,
     ToolResult,
     TurnEndEvent,
     TurnStartEvent,
     Usage,
     WakeDeliveredEvent,
+    invoke_tool_gate,
 )
 from local_operator.harness.wake import (
     LOAD_GRACE_MS,
@@ -429,6 +431,7 @@ if TYPE_CHECKING:
     # It only holds the manager the composition root hands it.
     # Type-only: the consent intent is a harness value, held without being
     # constructed here.
+    from local_operator.harness.finisher import FinisherLimits, FinisherResult
     from local_operator.harness.types import DurableWriteIntent
     from local_operator.harness.verifier import VerifierLimits, VerifierVerdict
     from local_operator.harness.verifier_evidence import VerifierEvidence
@@ -702,6 +705,59 @@ def _host_tools_can_render_images(host_tools: Sequence[AgentTool]) -> bool:
         if isinstance(props, Mapping) and ("render_preview" in props or "browser_inspect" in props):
             return True
     return False
+
+
+#: Precision cues indicating that the user request or worker claim involves an
+#: irreversible transaction/external action (purchase, booking, payment, email
+#: send, merge, order/form submission). Used to add an explicit Irreversible-Action
+#: Lock reminder into the Independent Finisher's Structural Constraints block.
+_IRREVERSIBLE_SIGNAL_RE = re.compile(
+    r"\b(?:"
+    r"purchas(?:e|ed|ing)|buy(?:ing)?|bought|checkout|check\s+out|"
+    r"pay(?:ment|ing|ed)?|paid|book(?:ed|ing)?|reserv(?:e|ed|ation|ing)|"
+    r"order(?:ed|ing)?\s+(?:confirm(?:ed|ation)?|placed|number|#)|"
+    r"enroll(?:ed|ment|ing)?|register(?:ed|ing)?|submit(?:ted|ting)?|"
+    r"confirmation\s+(?:number|code|id|page|email)|receipt|invoice\s+paid|"
+    r"email\s+(?:sent|dispatched)|sent\s+(?:the\s+)?email|"
+    r"pull\s+request\s+merged|merged\s+(?:the\s+)?(?:pr|mr|branch)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_irreversible_signals(request_text: str, claim_text: str = "") -> bool:
+    """Return True when request or worker claim signals an irreversible action."""
+    return bool(
+        (request_text and _IRREVERSIBLE_SIGNAL_RE.search(request_text))
+        or (claim_text and _IRREVERSIBLE_SIGNAL_RE.search(claim_text))
+    )
+
+
+def _build_finisher_needs_fix_challenge(result: "FinisherResult") -> str:
+    """Build ONE concise warm challenge when an ``audit_only`` Finisher finds defects.
+
+    Used only on manual-approval interactive sessions where unattended edits
+    are barred, so the parent session can propose targeted fixes through the
+    user's normal approval UI.
+    """
+    lines: list[str] = [
+        "Independent read-only QA audit found concrete defect(s) in your deliverable "
+        "(read-only mode did not edit files directly):"
+    ]
+    for risk in result.unfixed_risks:
+        cleaned = " ".join(str(risk).split())
+        if cleaned:
+            lines.append(f"- {cleaned}")
+    if result.checks_run:
+        checks_summary = "; ".join(" ".join(str(c).split()) for c in result.checks_run[:4] if c)
+        if checks_summary:
+            lines.append(f"Checks run: {checks_summary}")
+    lines.append(
+        "Fix ONLY the concrete defects above (proposing any required file/command edits "
+        "through normal approval), directly verify the corrected output, and present "
+        "an accurate final response."
+    )
+    return "\n".join(lines)
 
 
 #: Bind the deciding callback to the run that actually called it. A shared
@@ -5469,8 +5525,10 @@ class Session:
         # stream_fn does not expose ``_scoped_request_budgets``.
         self._scoped_request_budgets: list[Any] = []
         # Optional harness-injected loop controls propagated from ChildSurface
-        # (Critic v5 ``stop_when`` early exit and ``ungated_host_tools``).
+        # (Critic v5 / Independent Finisher ``stop_when``, ``tool_gate``, and
+        # ``ungated_host_tools``).
         self._loop_stop_when: Callable[[], bool] | None = None
+        self._loop_surface_tool_gate: ToolGate | None = None
         self._loop_ungated_tools: frozenset[str] = frozenset()
         # Discretionary turn-end EOQ economic compaction assumes an unbounded
         # multi-turn chat horizon; single-run autonomous sessions opt out via
@@ -5481,8 +5539,13 @@ class Session:
         # Interactive surfaces default to ``"off"`` (zero ledger scans, zero
         # auxiliary calls); ``lop exec`` and autonomous workspace SDK workers
         # enable ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
+        # Default strategy is ``"finisher"`` (Gen 13 Fresh-Context Independent
+        # Finisher); ``"critic"`` remains available for instant 1-flag rollback.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
+        self._completion_verification_strategy: Literal["finisher", "critic"] = "finisher"
         self._completion_verification_effort: str | None = "adaptive"
+        self._completion_finisher_max_requests: int = 10
+        self._completion_finisher_wall_s: float = 150.0
         self._completion_challenge_on_inconclusive: bool = bool(
             completion_challenge_on_inconclusive
         )
@@ -5492,6 +5555,7 @@ class Session:
         self._completion_excluded_env_names: frozenset[str] = frozenset()
         self._completion_secrets: tuple[str, ...] = ()
         self._completion_verification_verdicts: list[dict[str, Any]] = []
+        self._completion_verification_finisher_runs: list[dict[str, Any]] = []
         self._completion_verification_skip_reason: str | None = None
         self._completed_turns_mutation_count: int = 0
         self._session_todo_calls: int = 0
@@ -7031,6 +7095,7 @@ class Session:
         self._turn_repair_cache_read_tokens: int = 0
         self._turn_repair_requests: int = 0
         self._turn_completion_verdict_record: dict[str, Any] | None = None
+        self._turn_pending_finisher_update: AgentMessage | None = None
         self._turn_self_confession_fix_attempted: bool = False
         self._turn_in_self_confession_fix: bool = False
         self._turn_self_confession_fix_budget: Any = None
@@ -20843,6 +20908,9 @@ class Session:
         *,
         effort: str | None | _UnsetType = _UNSET,
         screenshot_provider: Callable[[], Any] | None | _UnsetType = _UNSET,
+        strategy: Literal["finisher", "critic"] | None | _UnsetType = _UNSET,
+        finisher_max_requests: int | None | _UnsetType = _UNSET,
+        finisher_wall_s: float | None | _UnsetType = _UNSET,
     ) -> None:
         """Configure core fresh-context completion verification at turn yield.
 
@@ -20851,11 +20919,13 @@ class Session:
         mutations or self-reported caveats. ``"on"`` verifies every clean turn
         whose remaining budget permits.
 
-        Omitting ``effort`` or ``screenshot_provider`` preserves any existing
-        configuration (for example ``completion_verification_effort`` loaded
-        from ``config.yml`` when ``lop exec`` applies its mode default). Passing
-        ``effort=None`` or ``effort="inherit"`` explicitly inherits the parent
-        model's reasoning effort.
+        ``strategy`` selects between the default Gen 13 Independent Finisher
+        (``"finisher"``) and the legacy read-only Critic v5 (``"critic"``) for
+        instant rollback. Omitting ``effort``, ``screenshot_provider``,
+        ``strategy``, ``finisher_max_requests``, or ``finisher_wall_s`` (or
+        passing ``None`` for strategy/finisher limits) preserves existing
+        configuration. Passing ``effort=None`` or ``effort="inherit"``
+        explicitly inherits the parent model's reasoning effort.
         """
         if mode not in ("off", "auto", "on"):
             raise ValueError(
@@ -20874,6 +20944,30 @@ class Session:
             if screenshot_provider is not None and not callable(screenshot_provider):
                 raise ValueError("completion_screenshot_provider must be callable or None")
             self._completion_screenshot_provider = screenshot_provider
+        if not isinstance(strategy, _UnsetType) and strategy is not None:
+            if strategy not in ("finisher", "critic"):
+                raise ValueError(
+                    f"completion_verification strategy must be 'finisher' or 'critic' "
+                    f"(got {strategy!r})"
+                )
+            self._completion_verification_strategy = strategy
+        if not isinstance(finisher_max_requests, _UnsetType) and finisher_max_requests is not None:
+            if (
+                isinstance(finisher_max_requests, bool)
+                or not isinstance(finisher_max_requests, int)
+                or finisher_max_requests < 1
+            ):
+                raise ValueError("finisher_max_requests must be an integer of at least 1")
+            self._completion_finisher_max_requests = finisher_max_requests
+        if not isinstance(finisher_wall_s, _UnsetType) and finisher_wall_s is not None:
+            if (
+                isinstance(finisher_wall_s, bool)
+                or not isinstance(finisher_wall_s, (int, float))
+                or not math.isfinite(finisher_wall_s)
+                or finisher_wall_s <= 0
+            ):
+                raise ValueError("finisher_wall_s must be a positive finite number")
+            self._completion_finisher_wall_s = float(finisher_wall_s)
         self._completion_verification_mode = mode
 
     def set_completion_verification_context(
@@ -20922,8 +21016,16 @@ class Session:
         return self._completion_verification_mode
 
     @property
+    def completion_verification_strategy(self) -> Literal["finisher", "critic"]:
+        return self._completion_verification_strategy
+
+    @property
     def completion_verification_verdicts(self) -> list[dict[str, Any]]:
         return [dict(row) for row in self._completion_verification_verdicts]
+
+    @property
+    def completion_verification_finisher_runs(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._completion_verification_finisher_runs]
 
     @property
     def completion_verification_telemetry(self) -> dict[str, Any]:
@@ -20931,6 +21033,8 @@ class Session:
         from local_operator.harness.verifier import compute_cache_read_share
 
         verdicts = [dict(row) for row in self._completion_verification_verdicts]
+        finisher_runs = [dict(row) for row in self._completion_verification_finisher_runs]
+        latest_finisher = finisher_runs[-1] if finisher_runs else None
         live_share: float | None = None
         if self._turn_in_completion_repair and self._turn_completion_followup_kind == "fail_repair":
             # While a repair pass is actively running, report ONLY the active
@@ -20991,9 +21095,44 @@ class Session:
             )
         return {
             "mode": self._completion_verification_mode,
+            "strategy": self._completion_verification_strategy,
             "effort": self._completion_verification_effort,
-            "triggered": bool(verdicts),
+            "triggered": bool(verdicts or finisher_runs),
             "verdicts": verdicts,
+            "finisher_runs": finisher_runs,
+            "finisher_outcome": (
+                latest_finisher.get("outcome") if latest_finisher is not None else None
+            ),
+            "finisher_mode": (latest_finisher.get("mode") if latest_finisher is not None else None),
+            "finisher_mutated": any(bool(row.get("mutated")) for row in finisher_runs),
+            "finisher_defects_fixed": [
+                str(item)
+                for row in finisher_runs
+                for item in (row.get("defects_fixed") or ())
+                if item
+            ],
+            "finisher_unfixed_risks": [
+                str(item)
+                for row in finisher_runs
+                for item in (row.get("unfixed_risks") or ())
+                if item
+            ],
+            "finisher_effort": (
+                latest_finisher.get("effort") if latest_finisher is not None else None
+            ),
+            "finisher_requests": sum(int(row.get("requests") or 0) for row in finisher_runs),
+            "finisher_tool_calls": sum(int(row.get("tool_calls") or 0) for row in finisher_runs),
+            "finisher_mutating_tool_calls": sum(
+                int(row.get("mutating_tool_calls") or 0) for row in finisher_runs
+            ),
+            "finisher_cost_usd": sum(float(row.get("cost_usd") or 0.0) for row in finisher_runs),
+            "finisher_ended_by": (
+                latest_finisher.get("ended_by") if latest_finisher is not None else None
+            ),
+            "finisher_saw_image": any(bool(row.get("saw_image")) for row in finisher_runs),
+            "finisher_unverified_post_mutation": any(
+                bool(row.get("unverified_post_mutation")) for row in finisher_runs
+            ),
             "repair_attempted": any(bool(row.get("repair_attempted")) for row in verdicts),
             "repair_budget_hit": any(bool(row.get("repair_budget_hit")) for row in verdicts),
             "repair_cache_read_share": live_share,
@@ -21009,14 +21148,19 @@ class Session:
             ),
             "unverified_check_cache_read_share": live_unverified_share,
             "challenge_kinds": [
-                str(row["challenge_kind"]) for row in verdicts if row.get("challenge_kind")
+                str(row["challenge_kind"])
+                for row in (*verdicts, *finisher_runs)
+                if row.get("challenge_kind")
             ],
             "critic_efforts": [
                 str(row["critic_effort_resolved"])
                 for row in verdicts
                 if row.get("critic_effort_resolved")
-            ],
-            "needs_visual_audit": any(bool(row.get("needs_visual_audit")) for row in verdicts),
+            ]
+            + [str(row["effort"]) for row in finisher_runs if row.get("effort")],
+            "needs_visual_audit": any(
+                bool(row.get("needs_visual_audit")) for row in (*verdicts, *finisher_runs)
+            ),
             "repair_attached_unmet_images": sum(
                 int(row.get("repair_attached_unmet_images") or 0) for row in verdicts
             ),
@@ -21079,8 +21223,18 @@ class Session:
 
         return uninstall
 
-    def _active_scoped_tool_gate(self) -> str | None:
-        """Gate tool execution when any active scoped budget reaches its reserve."""
+    def _active_scoped_tool_gate(
+        self,
+        tool_name: str = "",
+        arguments: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Gate tool execution for scoped request budgets and harness ``ChildSurface`` gates.
+
+        Runs inside ``AgentLoop._execute_tool_calls`` BEFORE ``ask_approval``,
+        guardrails, ``file_provenance``, and ``post_tool_hooks``. Checks both
+        active scoped budgets and any ``ChildSurface.tool_gate`` stashed on
+        ``self._loop_surface_tool_gate``, returning the first non-None refusal.
+        """
         stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
         seen: set[int] = set()
         for budget in (*stream_budgets, *self._scoped_request_budgets):
@@ -21093,6 +21247,15 @@ class Session:
                 refusal = msg_fn()
                 if refusal is not None:
                     return str(refusal)
+        surface_gate = getattr(self, "_loop_surface_tool_gate", None)
+        if callable(surface_gate):
+            refusal = invoke_tool_gate(
+                cast("ToolGate", surface_gate),
+                tool_name,
+                arguments,
+            )
+            if refusal is not None:
+                return str(refusal)
         return None
 
     def materialize_declared_tools(self) -> tuple[str, ...]:
@@ -29444,6 +29607,10 @@ class Session:
                 # session — enforces the same thing the host installed via
                 # ``set_output_contract``.
                 final_response_gate=self._output_contract,
+                # Polled once at the clean yield boundary (BEFORE final_response_gate)
+                # so the Gen 13 Independent Finisher can emit ONE synthetic assistant
+                # update (usage=None) without spending an extra warm-parent LLM turn.
+                get_terminal_assistant_message=self._pop_pending_finisher_update,
                 # Strategic checkpoint nudges (steps 65, 120) only on autonomous
                 # non-ask turns (``lop exec``, headless SDK workers, subagents),
                 # never on interactive human-in-the-loop sessions.
@@ -31921,6 +32088,16 @@ class Session:
                 "object)."
             )
 
+        def surface_request_budget_spent(
+            tool_name: str = "", _arguments: dict[str, Any] | None = None
+        ) -> str | None:
+            # Host tools gate themselves via ``counted_host_tools`` (checking
+            # command budget before request budget so ``caps_hit`` records both
+            # caps truthfully when the final request also exceeds max_commands).
+            if tool_name in host_names:
+                return None
+            return request_budget_spent()
+
         # ``readonly_shell`` confines this launch's ``bash`` by the launch
         # itself, never by the ``verifier`` name (an operator's registry role
         # of that name must keep its own shell: review R2 / QA Q1).
@@ -31936,7 +32113,7 @@ class Session:
             # The child's own tools (read/grep/bash) get the same cue on the
             # cap's request as the host tools, so a child is never cancelled
             # for a request past the cap it was not told to spend answering.
-            tool_gate=request_budget_spent,
+            tool_gate=surface_request_budget_spent,
             ungated_host_tools=surface_ungated_tools,
             follow_up_prompt=maybe_follow_up if typed else None,
             stop_when=surface_stop_when,
@@ -32173,6 +32350,480 @@ class Session:
                 with contextlib.suppress(Exception):
                     await asyncio.shield(self.jobs.cancel(job_id))
             raise
+        finally:
+            unsubscribe()
+
+    def _can_run_unattended_finisher(self) -> bool:
+        """Return True iff this session's approval posture permits unattended Finisher fixes.
+
+        Returns False (degrading Finisher cleanly to strictly read-only ``audit_only``
+        mode) on default interactive manual-approval sessions so no surprise approval
+        popups fire after the assistant finishes answering.
+        """
+        if self._yolo:
+            return True
+        if self._declared_tools_unattended and self._declared_tools:
+            return True
+        gate = self._request_approval
+        if gate is None:
+            return False
+        if bool(getattr(gate, "_is_auto_approve", False)) or bool(
+            getattr(gate, "auto_approve", False)
+        ):
+            return True
+        if getattr(gate, "mode", None) == "auto":
+            return True
+        gate_module = getattr(gate, "__module__", None)
+        gate_name = getattr(gate, "__name__", None)
+        # SDK ``ApprovalPolicy.auto()`` installs ``local_operator.sdk._auto_approve_gate``.
+        if gate_module == "local_operator.sdk" and gate_name == "_auto_approve_gate":
+            return True
+        # ``session_factory._make_request_approval(True)`` installs ``auto_approve``.
+        # Only explicit Auto (``implicit_local_scope is None``) guarantees unattended
+        # child execution without falling back to an interactive stdin prompt.
+        if gate_module == "local_operator.session_factory" and gate_name == "auto_approve":
+            try:
+                nonlocals = inspect.getclosurevars(gate).nonlocals
+                return nonlocals.get("implicit_local_scope") is None
+            except Exception:  # noqa: BLE001 — fail closed on unreadable closure
+                return False
+        # ``ServingSessionHandle._install_gates`` installs ``approval_gate`` closing
+        # over the live handle; honor explicit ``/approvals auto`` (not implicit local).
+        if gate_module == "local_operator.session.runtime.serving" and gate_name == "approval_gate":
+            try:
+                handle = inspect.getclosurevars(gate).nonlocals.get("self")
+                grant_fn = getattr(handle, "_approval_grant", None)
+                if callable(grant_fn):
+                    grant = grant_fn()
+                    return bool(
+                        getattr(grant, "auto", False)
+                        and not getattr(grant, "implicit_local", False)
+                    )
+            except Exception:  # noqa: BLE001 — fail closed on unreadable closure
+                return False
+        return False
+
+    def _pop_pending_finisher_update(self) -> AgentMessage | None:
+        """Return and clear any synthetic terminal assistant update produced by Finisher."""
+        message = self._turn_pending_finisher_update
+        self._turn_pending_finisher_update = None
+        return message
+
+    async def run_completion_finisher(
+        self,
+        *,
+        request: str,
+        claim: str,
+        artifact_manifest: str | None = None,
+        limits: "FinisherLimits | None" = None,
+        reasoning_effort: str | None = None,
+        needs_visual_audit: bool = False,
+        has_local_visual_deliverables: bool = False,
+        final_screen: "ImageContent | None" = None,
+        local_source_paths: "Collection[str]" = (),
+        irreversible_signals_detected: bool = False,
+        label: str = "QA Finisher",
+        on_started: "Callable[[dict[str, Any]], None] | None" = None,
+    ) -> "FinisherResult":
+        """Run the Gen 13 Fresh-Context Independent QA & Fix Finisher child.
+
+        Unlike passive read-only Critic v5 (:meth:`verify_completion`), the
+        Finisher dynamically inherits the parent's real native + already-enabled
+        MCP tools (excluding :data:`FINISHER_EXCLUDED_TOOLS` and pinned with
+        ``restricted=True`` so it can never activate new MCP servers), audits
+        deliverables against the verbatim request and raw primary sources before
+        editing, applies surgical bug-only fixes with direct post-edit
+        re-verification, and terminates via a single standalone ``finish_qa``
+        tool call.
+
+        On manual-approval interactive sessions
+        (``not self._can_run_unattended_finisher()``), degrades automatically to
+        strictly read-only ``audit_only`` mode (``readonly_shell=True``, ceiling
+        narrowed to ``FINISHER_AUDIT_ONLY_ALLOWED_TOOLS``) so no surprise
+        approval prompts ever fire after the assistant finishes answering.
+        """
+        from local_operator import memory_guard
+        from local_operator.harness.finisher import (
+            FINISH_QA_TOOL_NAME,
+            FINISHER_ROLE,
+            FinisherLimits,
+            FinisherMode,
+            FinisherResult,
+            FinisherState,
+            build_finish_qa_tool,
+            build_finisher_on_assistant_message,
+            build_finisher_on_tool_result,
+            build_finisher_prompt,
+            build_finisher_tool_gate,
+            finisher_ceiling,
+            finisher_profile,
+        )
+        from local_operator.harness.subagent import ChildSurface, run_subagent
+        from local_operator.harness.verifier import CANCEL_JOIN_S
+
+        audit_only = not self._can_run_unattended_finisher()
+        mode: FinisherMode = "audit_only" if audit_only else "verify_and_fix"
+        limits = limits or FinisherLimits()
+        started = time.monotonic()
+
+        # Cap Finisher effort at "high" — never "xhigh"/"max" even if explicitly passed.
+        parent_effort_norm = (
+            str(
+                getattr(self._model, "reasoning_effort", None)
+                or getattr(self._model, "reasoning_default_effort", None)
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        effective_effort: str | None
+        if reasoning_effort is not None:
+            wanted = str(reasoning_effort).strip().lower()
+            if wanted in ("", "inherit"):
+                effective_effort = "high" if parent_effort_norm in ("xhigh", "max") else None
+            elif wanted in ("xhigh", "max"):
+                effective_effort = "high"
+            else:
+                effective_effort = wanted
+        else:
+            effective_effort = "high" if parent_effort_norm in ("xhigh", "max") else None
+        reported_effort = effective_effort or (parent_effort_norm or "inherit")
+
+        def refused(reason: str, *, ended_by: str = "refused") -> FinisherResult:
+            return FinisherResult(
+                outcome="inconclusive",
+                mode=mode,
+                checks_run=(),
+                defects_fixed=(),
+                unfixed_risks=(reason,) if reason else (),
+                updated_final_response="",
+                mutated=False,
+                ended_by=ended_by,
+                requests=0,
+                tool_calls=0,
+                mutating_tool_calls=0,
+                saw_image=False,
+                effort=reported_effort,
+                wall_s=time.monotonic() - started,
+                cost_usd=0.0,
+                usage=None,
+                job_id=None,
+                transcript_dir=None,
+                model=None,
+                unverified_post_mutation=False,
+            )
+
+        if self._side_conversation:
+            return refused("side conversations cannot delegate to subagents")
+        if self._disposed or self._owned_work_closing:
+            return refused("this session is shutting down")
+        admission = memory_guard.admission_check("a completion finisher")
+        if not admission.admitted:
+            return refused(admission.reason or "memory admission refused")
+
+        parent_tool_names = [
+            tool.name
+            for tool in self._tools
+            if isinstance(getattr(tool, "name", None), str) and tool.name
+        ]
+        ceiling = finisher_ceiling(parent_tool_names, audit_only=audit_only)
+        no_shell_sandbox = False
+        if audit_only:
+            from local_operator.tools.confinement import (
+                shell_sandbox_unavailable_reason_async,
+            )
+
+            no_shell_sandbox = await shell_sandbox_unavailable_reason_async() is not None
+        effective_ceiling = ceiling - {"bash"} if (audit_only and no_shell_sandbox) else ceiling
+        if not effective_ceiling:
+            return refused("no inspectable tools available for QA finisher")
+
+        finisher_state = FinisherState()
+        # Hard safety ceiling above ``tool_gate``'s ``limits.max_requests`` so
+        # 1 validation retry + final standalone ``finish_qa`` can finish cleanly
+        # without tripping raw loop abort, while a runaway child still cancels.
+        subagent_max_requests = limits.max_requests + 2
+        child_meta: dict[str, Any] = {
+            "job_id": None,
+            "observed_requests": 0,
+            "assistant_messages": 0,
+            "request_usages": [],
+        }
+        overshoot = asyncio.Event()
+
+        def observe(observation: Any) -> None:
+            if child_meta["job_id"] is None or observation.job_id != child_meta["job_id"]:
+                return
+            child_meta["observed_requests"] += 1
+            finisher_state.requests_used = max(
+                child_meta["observed_requests"], child_meta["assistant_messages"]
+            )
+            obs_usage = getattr(observation, "usage", None)
+            if obs_usage is not None:
+                served_provider = getattr(observation, "served_provider", None)
+                served_model = getattr(observation, "served_model_id", None)
+                req_provider = getattr(observation, "requested_provider", None)
+                req_model = getattr(observation, "requested_model_id", None)
+                if served_provider and served_model:
+                    obs_model: Any = f"{served_provider}/{served_model}"
+                elif req_provider and req_model:
+                    obs_model = f"{req_provider}/{req_model}"
+                else:
+                    obs_model = getattr(observation, "model", None) or getattr(
+                        observation, "model_label", None
+                    )
+                    if not obs_model:
+                        usage_prov = getattr(obs_usage, "provider", None)
+                        usage_mid = getattr(obs_usage, "model_id", None)
+                        if usage_prov and usage_mid:
+                            obs_model = f"{usage_prov}/{usage_mid}"
+                child_meta["request_usages"].append(
+                    (obs_usage, str(obs_model) if obs_model else None)
+                )
+            if child_meta["observed_requests"] > subagent_max_requests:
+                overshoot.set()
+
+        base_on_assistant_message = build_finisher_on_assistant_message(finisher_state)
+
+        def on_message(text: str, tool_names: tuple[str, ...], stop_reason: str | None) -> None:
+            child_meta["assistant_messages"] += 1
+            finisher_state.requests_used = max(
+                child_meta["observed_requests"], child_meta["assistant_messages"]
+            )
+            base_on_assistant_message(text, tool_names, stop_reason)
+            non_finish_tools = tuple(n for n in tool_names if n != FINISH_QA_TOOL_NAME)
+            if non_finish_tools and finisher_state.requests_used >= subagent_max_requests:
+                overshoot.set()
+
+        try:
+            unsubscribe = self.subscribe_requests(observe)
+        except RuntimeError:
+            return refused("request observation unavailable; the request cap cannot be enforced")
+
+        can_send_images = self._can_send_verifier_images()
+        valid_final_screen: ImageContent | None = (
+            final_screen
+            if isinstance(final_screen, ImageContent) and bool((final_screen.data or "").strip())
+            else None
+        )
+        # Attach final desktop screenshot ONLY when visual audit is needed, a
+        # non-empty frame exists, and the model accepts images. Note that
+        # ``finisher_state.saw_image`` is updated ONLY by ``on_tool_result``,
+        # never by ``initial_images``, preserving Gate 3 for local deliverables.
+        initial_images: tuple[ImageContent, ...] = (
+            (valid_final_screen,)
+            if (needs_visual_audit and valid_final_screen is not None and can_send_images)
+            else ()
+        )
+
+        finish_qa_tool = build_finish_qa_tool(
+            finisher_state,
+            audit_only=audit_only,
+            needs_visual_audit=needs_visual_audit,
+            has_local_visual_deliverables=has_local_visual_deliverables,
+            can_send_images=can_send_images,
+            can_retry_validation=lambda: finisher_state.requests_used < limits.max_requests,
+        )
+        tool_gate = build_finisher_tool_gate(finisher_state, limits, audit_only=audit_only)
+        on_tool_result = build_finisher_on_tool_result(finisher_state)
+
+        surface = ChildSurface(
+            ceiling=ceiling,
+            host_tools=(finish_qa_tool,),
+            ungated_host_tools=frozenset({FINISH_QA_TOOL_NAME}),
+            initial_images=initial_images,
+            require_images=bool(initial_images),
+            readonly_shell=audit_only,
+            minimal_system_prompt=True,
+            on_assistant_message=on_message,
+            on_tool_result=on_tool_result,
+            tool_gate=tool_gate,
+            stop_when=lambda: finisher_state.accepted_params is not None,
+        )
+
+        prompt = build_finisher_prompt(
+            request=request,
+            claim=claim,
+            artifact_manifest=artifact_manifest,
+            messages=[m for m in self._context.messages if isinstance(m, Message)],
+            local_source_paths=local_source_paths,
+            secrets=self._verification_secrets(),
+            has_output_contract=(self._output_contract is not None),
+            needs_visual_audit=bool(needs_visual_audit or has_local_visual_deliverables),
+            irreversible_signals_detected=irreversible_signals_detected,
+            audit_only=audit_only,
+            limits=limits,
+        )
+
+        finisher_model = self._resolve_verifier_model(effective_effort)
+        primary_route = (self._model.provider, self._model.model_id)
+        if (
+            self._active_fallback is None
+            and not self._images_rejected
+            and self._images_accepted_live_route == primary_route
+            and self._model.supports_images
+            and not self._model.supports_images_stated
+        ):
+            base_model = finisher_model if finisher_model is not None else self._model
+            if (
+                (base_model.provider, base_model.model_id) == primary_route
+                and base_model.supports_images
+                and not base_model.supports_images_stated
+            ):
+                finisher_model = base_model.model_copy(update={"supports_images_stated": True})
+
+        job_id: str | None = None
+        settled: asyncio.Event | None = None
+        granted = surface.declaration(getattr(self, "_declared_tools", None)) or frozenset()
+        if audit_only and no_shell_sandbox:
+            granted = granted - {"bash"}
+        granted_tools = tuple(sorted(granted))
+        try:
+            try:
+                job_id = run_subagent(
+                    label,
+                    prompt,
+                    parent_session=self,
+                    jobs_manager=self.jobs,
+                    model_spec=finisher_model,
+                    pin_model=False,
+                    agent=FINISHER_ROLE,
+                    # ``restricted=True`` keeps parent-enabled MCP tools
+                    # inherited while permanently barring new MCP activations.
+                    restricted=True,
+                    profile_override=finisher_profile(audit_only=audit_only),
+                    surface=surface,
+                    announce=False,
+                    include_tool_intent=False,
+                )
+            except Exception as error:  # noqa: BLE001 — launch refusal fails open cleanly
+                logger.warning("completion finisher could not launch", exc_info=True)
+                return refused(f"launch refused: {error}", ended_by="error")
+
+            child_meta["job_id"] = job_id
+            job = self.jobs.get(job_id)
+            if on_started is not None:
+                on_started(
+                    {
+                        "job_id": job_id,
+                        "model": getattr(job, "model_label", None),
+                        "mode": mode,
+                        "tools": list(granted_tools),
+                        "limits": limits.as_record(),
+                    }
+                )
+            settled = self.jobs.settled_event(job_id)
+            deadline = started + float(limits.wall_s)
+
+            async def first_of(events: "tuple[asyncio.Event, ...]", timeout: float) -> None:
+                waiters = [asyncio.ensure_future(event.wait()) for event in events]
+                try:
+                    await asyncio.wait(
+                        waiters, timeout=max(0.0, timeout), return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    for waiter in waiters:
+                        waiter.cancel()
+
+            await first_of((settled, overshoot), deadline - time.monotonic())
+            timed_out_by: str | None = None
+            if not settled.is_set():
+                timed_out_by = "max_requests" if overshoot.is_set() else "wall"
+                await self.jobs.cancel(job_id)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(settled.wait(), timeout=CANCEL_JOIN_S)
+
+            job = self.jobs.get(job_id)
+            status_text = getattr(job, "status", None)
+            usage = getattr(job, "usage", None)
+            finisher_model_label = getattr(job, "model_label", None)
+            finisher_cost = self._sum_verifier_request_costs(
+                child_meta["request_usages"],
+                fallback_usage=usage,
+                fallback_model_label=finisher_model_label,
+            )
+            transcript_dir = (
+                str(directory)
+                if (comms := getattr(self, "subagent_comms", None)) is not None
+                and (directory := comms.session_dir_of(job_id)) is not None
+                else None
+            )
+            usage_dump = usage.model_dump(mode="json") if usage is not None else None
+            total_requests = max(child_meta["observed_requests"], child_meta["assistant_messages"])
+            mutated = finisher_state.mutating_tool_calls > 0
+            unverified_post_mutation = bool(finisher_state.mutated_since_last_read)
+
+            accepted = finisher_state.accepted_params
+            if accepted is not None:
+                return FinisherResult(
+                    outcome=accepted.outcome,
+                    mode=mode,
+                    checks_run=tuple(accepted.checks_run),
+                    defects_fixed=tuple(accepted.defects_fixed),
+                    unfixed_risks=tuple(accepted.unfixed_risks),
+                    updated_final_response=accepted.updated_final_response.strip(),
+                    mutated=mutated,
+                    ended_by="finish_qa",
+                    requests=total_requests,
+                    tool_calls=finisher_state.tool_calls,
+                    mutating_tool_calls=finisher_state.mutating_tool_calls,
+                    saw_image=finisher_state.saw_image,
+                    effort=reported_effort,
+                    wall_s=time.monotonic() - started,
+                    cost_usd=float(finisher_cost) if finisher_cost is not None else 0.0,
+                    usage=usage_dump,
+                    job_id=job_id,
+                    transcript_dir=transcript_dir,
+                    model=finisher_model_label,
+                    unverified_post_mutation=unverified_post_mutation,
+                )
+
+            if timed_out_by is not None:
+                ended_by = timed_out_by
+            elif status_text in ("failed", "interrupted"):
+                ended_by = "error"
+            elif total_requests >= limits.max_requests:
+                ended_by = "max_requests"
+            else:
+                ended_by = "error" if getattr(job, "error_text", None) else "no_finish_qa"
+
+            error_detail = getattr(job, "error_text", None)
+            risk_note = (
+                (str(error_detail).strip(),) if error_detail and str(error_detail).strip() else ()
+            )
+            return FinisherResult(
+                outcome="inconclusive",
+                mode=mode,
+                checks_run=(),
+                defects_fixed=(),
+                unfixed_risks=risk_note,
+                updated_final_response="",
+                mutated=mutated,
+                ended_by=ended_by,
+                requests=total_requests,
+                tool_calls=finisher_state.tool_calls,
+                mutating_tool_calls=finisher_state.mutating_tool_calls,
+                saw_image=finisher_state.saw_image,
+                effort=reported_effort,
+                wall_s=time.monotonic() - started,
+                cost_usd=float(finisher_cost) if finisher_cost is not None else 0.0,
+                usage=usage_dump,
+                job_id=job_id,
+                transcript_dir=transcript_dir,
+                model=finisher_model_label,
+                unverified_post_mutation=unverified_post_mutation,
+            )
+        except asyncio.CancelledError:
+            if job_id is not None and not (settled is not None and settled.is_set()):
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.jobs.cancel(job_id))
+            raise
+        except Exception as error:  # noqa: BLE001 — fail open without crashing parent
+            logger.warning("completion finisher failed; returning inconclusive", exc_info=True)
+            if job_id is not None and not (settled is not None and settled.is_set()):
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.jobs.cancel(job_id))
+            return refused(f"finisher error: {error}", ended_by="error")
         finally:
             unsubscribe()
 
@@ -35948,6 +36599,7 @@ class Session:
         self._turn_repair_cache_read_tokens = 0
         self._turn_repair_requests = 0
         self._turn_completion_verdict_record = None
+        self._turn_pending_finisher_update = None
         self._turn_self_confession_fix_attempted = False
         self._turn_in_self_confession_fix = False
         self._turn_self_confession_fix_budget = None
@@ -36888,7 +37540,10 @@ class Session:
         caveats: list[str] = []
 
         if is_round_2:
-            if not self._turn_completion_recheck_eligible:
+            if (
+                self._completion_verification_strategy != "critic"
+                or not self._turn_completion_recheck_eligible
+            ):
                 return []
             # Hard-latch Round 2 BEFORE any await so errors, cancellations, or
             # the post-R2 repair yield can never trigger a 3rd verification round.
@@ -37040,6 +37695,130 @@ class Session:
             todo_state=self._format_todo_state_for_manifest(),
             open_browser_tabs=open_tabs or None,
         )
+
+        # Gen 13 default strategy: Fresh-Context Full-Capability Independent
+        # Finisher (1-round hard latch; instant rollback via strategy="critic").
+        if self._completion_verification_strategy == "finisher":
+            from local_operator.harness.finisher import (
+                QA_FINISHER_UPDATE_PAYLOAD_KEY,
+                FinisherLimits,
+                resolve_finisher_effort,
+            )
+
+            self._turn_completion_recheck_eligible = False
+            base_request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            mutated_files = tuple(getattr(ledger, "mutated_files", ()) or ())
+            raw_sources = tuple(getattr(ledger, "source_files_read", ()) or ())
+            ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
+            has_local_visual_deliverables = _needs_visual_audit(
+                mutated_files,
+                request_text=base_request_text,
+                has_final_screen=False,
+                cwd=self._cwd or None,
+            )
+            needs_visual_audit = has_local_visual_deliverables
+            can_send_images = self._can_send_verifier_images()
+
+            captured_final_screen: ImageContent | None = None
+            if (
+                self._completion_screenshot_provider is not None
+                and can_send_images
+                and needs_visual_audit
+            ):
+                captured_final_screen = await self._invoke_completion_screenshot_provider()
+
+            parent_effort = getattr(self._model, "reasoning_effort", None) or getattr(
+                self._model, "reasoning_default_effort", None
+            )
+            configured_effort = self._completion_verification_effort
+            if configured_effort == "adaptive":
+                finisher_effort: str | None = resolve_finisher_effort(
+                    parent_effort=parent_effort,
+                    has_unresolved_caveats=bool(caveats),
+                    guardrail_blocks=len(getattr(ledger, "guardrail_blocks", ()) or ()),
+                )
+            elif configured_effort is None:
+                parent_norm = str(parent_effort or "").strip().lower()
+                finisher_effort = "high" if parent_norm in ("xhigh", "max") else None
+            else:
+                cfg_norm = str(configured_effort).strip().lower()
+                finisher_effort = "high" if cfg_norm in ("xhigh", "max") else cfg_norm
+
+            base_max_req = max(1, int(self._completion_finisher_max_requests))
+            base_wall = float(self._completion_finisher_wall_s)
+            effective_wall = (
+                min(base_wall, max(30.0, remaining_wall_s - 30.0))
+                if remaining_wall_s is not None and math.isfinite(remaining_wall_s)
+                else base_wall
+            )
+            effective_finisher_limits = FinisherLimits(
+                max_requests=base_max_req,
+                mutating_cutoff_reserve=min(2, base_max_req),
+                wall_s=effective_wall,
+            )
+            irreversible_detected = _has_irreversible_signals(base_request_text, final_text or "")
+
+            try:
+                finisher_result = await self.run_completion_finisher(
+                    request=base_request_text,
+                    claim=final_text,
+                    artifact_manifest=artifact_manifest or None,
+                    limits=effective_finisher_limits,
+                    reasoning_effort=finisher_effort,
+                    needs_visual_audit=needs_visual_audit,
+                    has_local_visual_deliverables=has_local_visual_deliverables,
+                    final_screen=captured_final_screen,
+                    local_source_paths=raw_sources,
+                    irreversible_signals_detected=irreversible_detected,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — fail open so finisher errors never break a turn
+                logger.debug("completion finisher failed; failing open", exc_info=True)
+                return []
+
+            aborted_during_check = self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            )
+            finisher_record: dict[str, Any] = {
+                **finisher_result.as_record(),
+                "trigger_reason": trigger_reason,
+                "needs_visual_audit": needs_visual_audit,
+                "has_local_visual_deliverables": has_local_visual_deliverables,
+                "ledger_mutation_count": ledger_mutation_count,
+                "todo_calls": self._turn_todo_calls,
+                "challenge_kind": None,
+            }
+            self._completion_verification_finisher_runs.append(finisher_record)
+
+            if aborted_during_check:
+                return []
+
+            updated_response = finisher_result.updated_final_response.strip()
+            if finisher_result.outcome in ("fixed", "blocked_irreversible") and updated_response:
+                # Emit ONE synthetic assistant update at the loop's clean yield
+                # boundary (usage=None, zero extra warm-parent LLM turns).
+                self._turn_pending_finisher_update = Message.assistant(
+                    text=updated_response,
+                    stop_reason="stop",
+                    provider_payload={QA_FINISHER_UPDATE_PAYLOAD_KEY: True},
+                )
+                return []
+
+            if finisher_result.outcome == "needs_fix" and finisher_result.unfixed_risks:
+                # Interactive audit_only handoff: return ONE concise warm
+                # challenge so the interactive parent can propose targeted fixes
+                # through the user's normal approval UI.
+                finisher_record["challenge_kind"] = "finisher_needs_fix"
+                challenge_text = _build_finisher_needs_fix_challenge(finisher_result)
+                return [
+                    Message.user(
+                        challenge_text,
+                        provider_payload={RENDERED_INJECTION_KEY: True},
+                    )
+                ]
+
+            return []
 
         effective_limits = base_limits
         if remaining_wall_s is not None and (remaining_wall_s - 30.0) < base_limits.wall_s:
