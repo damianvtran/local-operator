@@ -635,7 +635,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # new methods and the capacity/cleanup detail are the whole delta.
     # Native Computer Use companion tool (deferred; createIf-gated on host.json),
     # measured via render_tool_doc/count_text_tokens on the full default surface.
-    "computer": 1239,
+    "computer": 1263,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

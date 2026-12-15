@@ -21,6 +21,7 @@ Endpoints (all gated by ``Depends(require_desktop)``):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ from local_operator.computer_use.policy import (
     PolicyError,
     VoiceApprovalForbiddenError,
 )
+from local_operator.computer_use.protocol import ErrorCode
 from local_operator.computer_use.worker import (
     SteerCommand,
     find_live_worker,
@@ -87,13 +89,14 @@ class WorkerSteerBody(BaseModel):
     instruction: str | None = Field(default=None, max_length=4096)
 
 
-@router.get("/v1/desktop/computer/status", response_model=CRUDResponse)
-async def get_computer_status(request: Request) -> CRUDResponse:
+@router.get("/v1/desktop/computer/status", response_model=CRUDResponse[dict[str, Any]])
+async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
     """Strictly read-only status of the native Local Operator Computer host."""
     root = _config_root(request)
     liv, record = state_store.liveness(root)
     staged_path = default_staged_companion_path()
-    probe = verify_staged_companion(staged_path) if staged_path.exists() else None
+    staged_exists = await asyncio.to_thread(staged_path.exists)
+    probe = await asyncio.to_thread(verify_staged_companion, staged_path) if staged_exists else None
     host_dict = record.model_dump(mode="json") if record is not None else None
     if isinstance(host_dict, dict):
         # Never leak the loopback bearer secret over Desktop API status.
@@ -102,14 +105,14 @@ async def get_computer_status(request: Request) -> CRUDResponse:
     live_status: dict[str, Any] | None = None
     live_error: str | None = None
     if liv is not state_store.Liveness.ABSENT:
-        client = ComputerHostClient(root)
-        try:
-            live = await client.status(session_id="desktop-api-status", timeout_s=3.0)
-            live_status = live.model_dump(mode="json")
-        except (ComputerHostUnreachable, ComputerHostError) as exc:
-            live_error = str(exc)
+        async with ComputerHostClient(root) as client:
+            try:
+                live = await client.status(session_id="desktop-api-status", timeout_s=3.0)
+                live_status = live.model_dump(mode="json")
+            except (ComputerHostUnreachable, ComputerHostError) as exc:
+                live_error = str(exc)
 
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer status retrieved",
         result={
@@ -117,7 +120,7 @@ async def get_computer_status(request: Request) -> CRUDResponse:
             "host": host_dict,
             "staged": {
                 "path": str(staged_path),
-                "exists": staged_path.exists(),
+                "exists": staged_exists,
                 "verified": probe.ok if probe is not None else False,
                 "version": probe.version if probe is not None else "",
                 "bundle_id": probe.bundle_id if probe is not None else "",
@@ -130,15 +133,15 @@ async def get_computer_status(request: Request) -> CRUDResponse:
     )
 
 
-@router.get("/v1/desktop/computer/approvals", response_model=CRUDResponse)
+@router.get("/v1/desktop/computer/approvals", response_model=CRUDResponse[dict[str, Any]])
 async def list_computer_approvals(
     request: Request,
     session_id: str | None = Query(default=None),
-) -> CRUDResponse:
+) -> CRUDResponse[dict[str, Any]]:
     """List verified per-app computer-use approvals."""
     store = ComputerPolicyStore(_config_root(request))
     grants = store.list_grants(session_id=session_id)
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer approvals retrieved",
         result={
@@ -148,19 +151,30 @@ async def list_computer_approvals(
     )
 
 
-@router.post("/v1/desktop/computer/approvals", response_model=CRUDResponse)
+@router.post("/v1/desktop/computer/approvals", response_model=CRUDResponse[dict[str, Any]])
 async def grant_computer_approval(
     request: Request,
     body: GrantApprovalBody,
-) -> CRUDResponse:
+) -> CRUDResponse[dict[str, Any]]:
     """Grant a signed per-app computer-use approval via operator UI authority."""
     store = ComputerPolicyStore(_config_root(request))
     try:
+        # Preserve explicit V7 403 for voice attempts; enforce operator_ui on
+        # this Desktop UI route so callers cannot spoof CLI/signed authorities.
+        normalized_authority = body.authority.strip().lower()
+        if normalized_authority == "voice" or normalized_authority.startswith("voice"):
+            raise VoiceApprovalForbiddenError()
+        if body.authority != "operator_ui":
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                "desktop approvals route only accepts authority='operator_ui', "
+                f"got {body.authority!r}",
+            )
         grant = store.grant(
             body.app_id,
             scope=body.scope,
             session_id=body.session_id,
-            authority=body.authority,
+            authority="operator_ui",
             note=body.note,
             expires_at=body.expires_at,
         )
@@ -172,37 +186,39 @@ async def grant_computer_approval(
     except PolicyError as exc:
         raise HTTPException(
             status_code=400,
-            detail={"code": "policy_error", "message": str(exc)},
+            detail={"code": exc.code.value, "message": str(exc)},
         ) from exc
 
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer app approval granted",
         result={"approval": grant.model_dump(mode="json")},
     )
 
 
-@router.delete("/v1/desktop/computer/approvals/{app_id:path}", response_model=CRUDResponse)
+@router.delete(
+    "/v1/desktop/computer/approvals/{app_id:path}", response_model=CRUDResponse[dict[str, Any]]
+)
 async def revoke_computer_approval(
     request: Request,
     app_id: str,
     scope: ApprovalScope | None = Query(default=None),
     session_id: str | None = Query(default=None),
-) -> CRUDResponse:
+) -> CRUDResponse[dict[str, Any]]:
     """Revoke matching per-app computer-use approval grant(s)."""
     store = ComputerPolicyStore(_config_root(request))
     removed = store.revoke(app_id, scope=scope, session_id=session_id)
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer app approval revoked",
         result={"app_id": app_id, "removed": removed},
     )
 
 
-@router.get("/v1/desktop/computer/workers", response_model=CRUDResponse)
+@router.get("/v1/desktop/computer/workers", response_model=CRUDResponse[dict[str, Any]])
 async def list_computer_workers(
     session_id: str | None = Query(default=None),
-) -> CRUDResponse:
+) -> CRUDResponse[dict[str, Any]]:
     """List live computer-use workers across active sessions."""
     workers: list[dict[str, Any]] = []
     for controller in list_live_controllers():
@@ -210,21 +226,21 @@ async def list_computer_workers(
             continue
         workers.extend(controller.list_workers())
     workers.sort(key=lambda row: float(row.get("started_at") or 0.0), reverse=True)
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer workers retrieved",
         result={"workers": workers, "count": len(workers)},
     )
 
 
-@router.get("/v1/desktop/computer/workers/{worker_id}", response_model=CRUDResponse)
+@router.get("/v1/desktop/computer/workers/{worker_id}", response_model=CRUDResponse[dict[str, Any]])
 async def get_computer_worker(
     worker_id: str,
     from_step: int | None = Query(default=None, ge=0),
     to_step: int | None = Query(default=None, ge=0),
     tail: int | None = Query(default=None, ge=0, le=500),
     after_seq: int | None = Query(default=None, ge=0),
-) -> CRUDResponse:
+) -> CRUDResponse[dict[str, Any]]:
     """Inspect a live computer-use worker and query its redacted trajectory."""
     found = find_live_worker(worker_id)
     if found is None:
@@ -240,18 +256,21 @@ async def get_computer_worker(
         tail=tail,
         after_seq=after_seq,
     )
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer worker retrieved",
         result=snap,
     )
 
 
-@router.post("/v1/desktop/computer/workers/{worker_id}/steer", response_model=CRUDResponse)
+@router.post(
+    "/v1/desktop/computer/workers/{worker_id}/steer",
+    response_model=CRUDResponse[dict[str, Any]],
+)
 async def steer_computer_worker(
     worker_id: str,
     body: WorkerSteerBody,
-) -> CRUDResponse:
+) -> CRUDResponse[dict[str, Any]]:
     """Steer a running computer-use worker mid-flight."""
     found = find_live_worker(worker_id)
     if found is None:
@@ -271,15 +290,18 @@ async def steer_computer_worker(
             status_code=400,
             detail={"code": "invalid_steer", "message": str(exc)},
         ) from exc
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer worker steered",
         result=snap,
     )
 
 
-@router.post("/v1/desktop/computer/workers/{worker_id}/stop", response_model=CRUDResponse)
-async def stop_computer_worker(worker_id: str) -> CRUDResponse:
+@router.post(
+    "/v1/desktop/computer/workers/{worker_id}/stop",
+    response_model=CRUDResponse[dict[str, Any]],
+)
+async def stop_computer_worker(worker_id: str) -> CRUDResponse[dict[str, Any]]:
     """Cancel a computer-use worker and immediately release its desktop lease."""
     found = find_live_worker(worker_id)
     if found is None:
@@ -289,7 +311,7 @@ async def stop_computer_worker(worker_id: str) -> CRUDResponse:
         )
     controller, _record = found
     snap = await controller.stop(worker_id)
-    return CRUDResponse(
+    return CRUDResponse[dict[str, Any]](
         status=200,
         message="Computer worker stopped",
         result=snap,

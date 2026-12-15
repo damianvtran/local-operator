@@ -25,7 +25,9 @@ automation:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import os
 import tempfile
 import threading
 import time
@@ -45,11 +47,7 @@ from local_operator.computer_use.policy import (
     is_hard_denied_app,
     normalize_app_id,
 )
-from local_operator.computer_use.protocol import (
-    ErrorCode,
-    LeaseMode,
-    Target,
-)
+from local_operator.computer_use.protocol import ErrorCode, LeaseMode, Target
 from local_operator.computer_use.trajectory import (
     TrajectoryQueryResult,
     TrajectoryStore,
@@ -200,6 +198,7 @@ class ComputerUseWorkerRecord:
     _watcher_task: asyncio.Task[None] | None = field(default=None, repr=False)
     _custom_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _pause_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _lease_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def __post_init__(self) -> None:
         self._pause_event.set()
@@ -292,7 +291,7 @@ class ComputerUseWorkerController:
             parent_dir = getattr(parent, "_session_dir", None)
             if callable(parent_dir):
                 resolved = parent_dir()
-                if resolved:
+                if isinstance(resolved, (str, os.PathLike)) and str(resolved):
                     return Path(resolved)
         fallback = Path(tempfile.gettempdir()) / "lop-computer-use" / (self.session_id or "anon")
         fallback.mkdir(parents=True, exist_ok=True)
@@ -332,8 +331,8 @@ class ComputerUseWorkerController:
             name="computer_worker",
             description="Fast, steerable native desktop automation worker.",
             instructions=COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
-            tools=["computer"],
-            delegate=False,
+            tools=("computer",),
+            may_delegate=False,
         )
 
     def _make_worker_tool_gate(self, record: ComputerUseWorkerRecord) -> Callable[..., str | None]:
@@ -342,9 +341,7 @@ class ComputerUseWorkerController:
         def gate(tool_name: str, args: Mapping[str, Any] | None = None) -> str | None:
             del args
             if tool_name != "computer":
-                return (
-                    f"ComputerUseWorker may only call 'computer', not {tool_name!r}."
-                )
+                return f"ComputerUseWorker may only call 'computer', not {tool_name!r}."
             if record.state == "cancelled":
                 return "Worker has been cancelled. Release any lease and stop immediately."
             if record.state == "paused":
@@ -468,9 +465,7 @@ class ComputerUseWorkerController:
             summary=f"Starting computer-use worker: {clean_goal[:160]}",
             data={
                 "goal": clean_goal,
-                "target": (
-                    target.model_dump(mode="json", exclude_none=True) if target else None
-                ),
+                "target": (target.model_dump(mode="json", exclude_none=True) if target else None),
                 "app_ids": list(normalized_apps) if normalized_apps is not None else None,
                 "max_steps": bounded_steps,
             },
@@ -496,9 +491,7 @@ class ComputerUseWorkerController:
         if self._runner_factory is not None:
             record.state = "running"
             record.updated_at = time.time()
-            record._custom_task = asyncio.create_task(
-                self._run_custom_worker(record, worker_tool)
-            )
+            record._custom_task = asyncio.create_task(self._run_custom_worker(record, worker_tool))
             return record
 
         parent = self._parent_session()
@@ -546,8 +539,13 @@ class ComputerUseWorkerController:
                 record.state = "waiting_approval"
                 record.last_error = "policy_denied"
 
+        # Use an empty ceiling plus `host_tools=(worker_tool,)` so the child
+        # receives ONLY our restricted, non-recursive worker `computer` tool
+        # (never shadowed by the unrestricted builtin `computer` tool), while
+        # `ungated_host_tools` stays empty so `_loop_surface_tool_gate` still
+        # checks generation/pause/cancel/step-budget before every call.
         surface = ChildSurface(
-            ceiling=frozenset({"computer"}),
+            ceiling=frozenset(),
             host_tools=(worker_tool,),
             on_assistant_message=_on_assistant_message,
             on_tool_result=_on_tool_result,
@@ -627,25 +625,45 @@ class ComputerUseWorkerController:
     ) -> None:
         """Await settlement of the underlying subagent job and guarantee lease release."""
         try:
-            job = jobs_manager.get(job_id) if hasattr(jobs_manager, "get") else None
-            task = getattr(job, "task", None) if job is not None else None
-            if task is not None:
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception:  # noqa: BLE001 - inspect settled job state below
-                    pass
-            elif hasattr(jobs_manager, "wait"):
-                try:
-                    await jobs_manager.wait(job_id)
-                except Exception:  # noqa: BLE001
-                    pass
+            settled_evt_fn = getattr(jobs_manager, "settled_event", None)
+            if callable(settled_evt_fn):
+                evt = settled_evt_fn(job_id)
+                wait_fn = getattr(evt, "wait", None)
+                if callable(wait_fn):
+                    wait_res = wait_fn()
+                    if inspect.isawaitable(wait_res):
+                        try:
+                            await wait_res
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:  # noqa: BLE001 - inspect settled job state below
+                            pass
+            else:
+                job = jobs_manager.get(job_id) if hasattr(jobs_manager, "get") else None
+                task = getattr(job, "task", None) if job is not None else None
+                if task is not None:
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif hasattr(jobs_manager, "wait"):
+                    try:
+                        wait_res = jobs_manager.wait(job_id)
+                        if inspect.isawaitable(wait_res):
+                            await wait_res
+                    except Exception:  # noqa: BLE001
+                        pass
 
             settled = jobs_manager.get(job_id) if hasattr(jobs_manager, "get") else None
             job_status = getattr(settled, "status", None) if settled is not None else None
-            job_result = getattr(settled, "result", None) if settled is not None else None
-            job_error = getattr(settled, "error", None) if settled is not None else None
+            job_result = getattr(settled, "result_text", None) if settled is not None else None
+            if job_result is None and settled is not None:
+                job_result = getattr(settled, "result", None)
+            job_error = getattr(settled, "error_text", None) if settled is not None else None
+            if job_error is None and settled is not None:
+                job_error = getattr(settled, "error", None)
 
             if record.state == "cancelled" or job_status == "cancelled":
                 record.state = "cancelled"
@@ -678,27 +696,31 @@ class ComputerUseWorkerController:
             )
 
     async def _release_worker_lease_best_effort(self, record: ComputerUseWorkerRecord) -> None:
-        lease_id = record.lease_id
-        record.lease_id = None
-        record.lease_mode = None
-        if lease_id is None:
-            return
-        try:
-            await self._client.lease_release(
-                lease_id=lease_id,
-                session_id=self.session_id or "session",
-                worker_id=record.worker_id,
-                timeout_s=5.0,
-            )
-            record.trajectory.append(
-                "lease_released",
-                generation=record.generation,
-                target_app_id=record.target.app_id if record.target else None,
-                summary=f"Released lease {lease_id}",
-                data={"lease_id": lease_id},
-            )
-        except Exception:  # noqa: BLE001 - teardown must never raise
-            logger.debug("worker lease release failed for %s", record.worker_id, exc_info=True)
+        # Serialize lease teardown across concurrent cancel/pause/watcher paths
+        # so callers awaiting stop() or pause() never return while the companion
+        # /lease release RPC is still in flight on another coroutine.
+        async with record._lease_lock:
+            lease_id = record.lease_id
+            record.lease_id = None
+            record.lease_mode = None
+            if lease_id is None:
+                return
+            try:
+                await self._client.lease_release(
+                    lease_id=lease_id,
+                    session_id=self.session_id or "session",
+                    worker_id=record.worker_id,
+                    timeout_s=5.0,
+                )
+                record.trajectory.append(
+                    "lease_released",
+                    generation=record.generation,
+                    target_app_id=record.target.app_id if record.target else None,
+                    summary=f"Released lease {lease_id}",
+                    data={"lease_id": lease_id},
+                )
+            except Exception:  # noqa: BLE001 - teardown must never raise
+                logger.debug("worker lease release failed for %s", record.worker_id, exc_info=True)
 
     def status(
         self,
@@ -767,20 +789,27 @@ class ComputerUseWorkerController:
             comms = getattr(parent, "subagent_comms", None) if parent is not None else None
             jobs_manager = getattr(parent, "jobs", None) if parent is not None else None
 
+            async def _deliver_steer(text: str) -> None:
+                if comms is None or record.job_id is None or not hasattr(comms, "steer"):
+                    return
+                # SubagentComms.steer is synchronous in production; also support
+                # async test doubles via inspect.isawaitable.
+                res = comms.steer(record.job_id, text)
+                if inspect.isawaitable(res):
+                    await res
+
             if command == "pause":
                 if not record.is_terminal():
                     record.state = "paused"
                     record._pause_event.clear()
                 await self._release_worker_lease_best_effort(record)
-                if comms is not None and record.job_id is not None and hasattr(comms, "steer"):
-                    try:
-                        await comms.steer(
-                            record.job_id,
-                            f"[computer_worker steer gen={gen}: PAUSE] "
-                            "Desktop lease released; pause all actions until resumed.",
-                        )
-                    except Exception:  # noqa: BLE001 - best-effort delivery
-                        logger.debug("pause steer delivery skipped", exc_info=True)
+                try:
+                    await _deliver_steer(
+                        f"[computer_worker steer gen={gen}: PAUSE] "
+                        "Desktop lease released; pause all actions until resumed."
+                    )
+                except Exception:  # noqa: BLE001 - best-effort delivery
+                    logger.debug("pause steer delivery skipped", exc_info=True)
 
             elif command == "resume":
                 if record.is_terminal():
@@ -794,24 +823,19 @@ class ComputerUseWorkerController:
                 )
                 if clean_instruction:
                     resume_text += f" Instruction: {clean_instruction}"
-                if comms is not None and record.job_id is not None and hasattr(comms, "steer"):
-                    try:
-                        await comms.steer(record.job_id, resume_text)
-                    except Exception:  # noqa: BLE001
-                        logger.debug("resume steer delivery skipped", exc_info=True)
+                try:
+                    await _deliver_steer(resume_text)
+                except Exception:  # noqa: BLE001
+                    logger.debug("resume steer delivery skipped", exc_info=True)
 
             elif command == "instruct":
                 if record.is_terminal():
                     raise ValueError(f"cannot instruct terminal worker in state {record.state!r}")
                 assert clean_instruction is not None
-                if comms is not None and record.job_id is not None and hasattr(comms, "steer"):
-                    try:
-                        await comms.steer(
-                            record.job_id,
-                            f"[computer_worker steer gen={gen}] {clean_instruction}",
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.debug("instruct steer delivery skipped", exc_info=True)
+                try:
+                    await _deliver_steer(f"[computer_worker steer gen={gen}] {clean_instruction}")
+                except Exception:  # noqa: BLE001
+                    logger.debug("instruct steer delivery skipped", exc_info=True)
 
             elif command == "cancel":
                 record.state = "cancelled"
@@ -819,7 +843,9 @@ class ComputerUseWorkerController:
                 record.ended_at = time.time()
                 if jobs_manager is not None and record.job_id is not None:
                     try:
-                        jobs_manager.cancel(record.job_id)
+                        cancel_res = jobs_manager.cancel(record.job_id)
+                        if inspect.isawaitable(cancel_res):
+                            await cancel_res
                     except Exception:  # noqa: BLE001
                         logger.debug("subagent job cancel failed", exc_info=True)
                 if record._custom_task is not None and not record._custom_task.done():
@@ -870,7 +896,7 @@ class ComputerUseWorkerController:
                     await self._release_worker_lease_best_effort(record)
 
     async def dispose(self) -> None:
-        """Session disposal hook: cancel all active workers and release all leases."""
+        """Session disposal hook: cancel all active workers, release leases, close HTTP pool."""
         try:
             await self.cleanup_turn(cancel_workers=True)
             for record in list(self._workers.values()):
@@ -882,6 +908,10 @@ class ComputerUseWorkerController:
                         except (asyncio.CancelledError, Exception):  # noqa: BLE001
                             pass
         finally:
+            try:
+                await self._client.aclose()
+            except Exception:  # noqa: BLE001
+                logger.debug("computer client pool close failed", exc_info=True)
             unregister_live_controller(self)
 
 

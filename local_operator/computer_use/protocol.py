@@ -296,6 +296,7 @@ class LeaseInfo(_WireModel):
     target: Target | None = None
     acquired_at: float
     expires_at: float
+    ttl_s: int | None = Field(default=None, ge=1)
     interrupted: bool = False
 
 
@@ -406,6 +407,7 @@ class Receipt(_WireModel):
     settled: bool = False
     new_observation_id: str | None = None
     details: dict[str, Any] = Field(default_factory=dict)
+    post_observation: Observation | None = None
 
 
 class BatchResult(_WireModel):
@@ -413,6 +415,7 @@ class BatchResult(_WireModel):
     completed: int = Field(ge=0)
     failed_index: int | None = Field(default=None, ge=0)
     remaining: int = Field(ge=0)
+    post_observation: Observation | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -664,9 +667,12 @@ def validate_action_for_observation(
         else:
             frame.geometry.map_point(action.x, action.y)
     elif isinstance(action, AxAction) and observation.tree is not None:
-        refs = {node.ref for node in observation.tree.nodes}
-        if refs and action.ref not in refs:
-            raise ValueError(f"ax_action ref {action.ref!r} not found in observation tree")
+        if observation.tree.kind == "full":
+            refs = {node.ref for node in observation.tree.nodes}
+            if refs and action.ref not in refs:
+                raise ValueError(f"ax_action ref {action.ref!r} not found in observation tree")
+        elif action.ref in set(observation.tree.removed):
+            raise ValueError(f"ax_action ref {action.ref!r} was removed in observation diff")
 
 
 # ---------------------------------------------------------------------------

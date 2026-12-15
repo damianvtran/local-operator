@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import os
+import secrets
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from local_operator import permissions_cli
+from local_operator.computer_use import backend as computer_backend
 from local_operator.computer_use import cli as computer_cli
+from local_operator.computer_use import state as computer_state
 from local_operator.harness.types import ModelSpec
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -77,19 +82,131 @@ def test_lop_permissions_status_includes_companion_section_read_only(
     assert "Local Operator Computer (com.local-operator.computer):" in out
     assert "Companion host: not running" in out
 
-    # Test `lop permissions wizard` dispatches to launch_permissions_wizard
-    called: list[Any] = []
+    # Test `lop permissions wizard` and `lop computer permissions --wizard` through
+    # the REAL launch_permissions_wizard() without mocking away its return contract!
+    fake_bin = isolated_config_root.parent / "local-operator-computer"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    spawned: list[list[str]] = []
+
     monkeypatch.setattr(
-        computer_cli,
-        "launch_permissions_wizard",
-        lambda path=None: (called.append(path) or True, "Wizard opened"),
+        computer_backend,
+        "verify_staged_companion",
+        lambda path: computer_backend.CompanionProbeResult(
+            ok=True,
+            path=path,
+            proto=1,
+            platform="darwin",
+            arch="arm64",
+            bundle_id="com.local-operator.computer",
+            version="0.1.0",
+        ),
     )
+    monkeypatch.setattr(
+        computer_cli.subprocess,
+        "Popen",
+        lambda cmd, **kw: spawned.append(list(cmd)) or object(),
+    )
+
     rc_wiz = permissions_cli.permissions_command(
-        argparse.Namespace(permissions_command="wizard", path=None)
+        argparse.Namespace(permissions_command="wizard", path=str(fake_bin))
     )
     assert rc_wiz == 0
-    assert len(called) == 1
-    assert "Wizard opened" in capsys.readouterr().out
+    assert "Opened Local Operator Computer permissions wizard." in capsys.readouterr().out
+    assert spawned[-1] == [str(fake_bin), "--permissions-wizard"]
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="subcommand")
+    computer_cli.register(sub, None)
+    args_wiz = parser.parse_args(["computer", "permissions", "--wizard", "--path", str(fake_bin)])
+    assert computer_cli.main(args_wiz) == 0
+    assert "Opened Local Operator Computer permissions wizard." in capsys.readouterr().out
+
+    # Probe failure path returns non-zero cleanly on both CLI entry points
+    monkeypatch.setattr(
+        computer_backend,
+        "verify_staged_companion",
+        lambda path: computer_backend.CompanionProbeResult(
+            ok=False, path=path, error="staged companion not found"
+        ),
+    )
+    assert (
+        permissions_cli.permissions_command(
+            argparse.Namespace(permissions_command="wizard", path=str(fake_bin))
+        )
+        == 1
+    )
+    assert "staged companion not found" in capsys.readouterr().err
+    assert computer_cli.main(args_wiz) == 1
+    assert "staged companion not found" in capsys.readouterr().err
+
+
+def test_lop_computer_start_uses_staged_path_and_launch_verified_companion(
+    isolated_config_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """B4: `lop computer start` constructs ComputerHostClient(staged_path=...) cleanly."""
+    fake_bundle = tmp_path / "Local Operator Computer.app"
+    seen_staged: list[Path | None] = []
+
+    async def fake_launch(
+        self: computer_backend.ComputerHostClient, **kw: Any
+    ) -> computer_state.ComputerHostState:
+        del kw
+        seen_staged.append(self._staged_path)
+        return computer_state.ComputerHostState(
+            instance_id="inst-started",
+            pid=os.getpid(),
+            port=54321,
+            session_key=secrets.token_hex(32),
+            platform="darwin",
+            arch="arm64",
+        )
+
+    monkeypatch.setattr(
+        computer_backend.ComputerHostClient,
+        "launch_verified_companion",
+        fake_launch,
+    )
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="subcommand")
+    computer_cli.register(sub, None)
+    args = parser.parse_args(["computer", "start", "--path", str(fake_bundle), "--json"])
+    assert computer_cli.main(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["host"]["instance_id"] == "inst-started"
+    assert "session_key" not in out["host"]
+    assert seen_staged == [fake_bundle]
+
+
+def test_cli_status_zero_fd_leak(
+    mock_computer_host: MockComputerHostServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """m5: Repeated CLI status calls close pooled sockets cleanly with zero FD leak."""
+    fd_dir = Path("/dev/fd")
+    if not fd_dir.is_dir():
+        pytest.skip("/dev/fd unavailable on this platform")
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="subcommand")
+    computer_cli.register(sub, None)
+    args = parser.parse_args(["computer", "status", "--json"])
+
+    # Warm once, then measure across 5 consecutive invocations
+    assert computer_cli.main(args) == 0
+    capsys.readouterr()
+    gc.collect()
+    before = len(os.listdir(fd_dir))
+    for _ in range(5):
+        assert computer_cli.main(args) == 0
+        capsys.readouterr()
+    gc.collect()
+    after = len(os.listdir(fd_dir))
+    assert after - before <= 0, f"FD leak detected across CLI status calls: {before} -> {after}"
 
 
 @pytest.mark.asyncio

@@ -52760,9 +52760,7 @@ class Session:
                         release_session_lease_best_effort,
                     )
 
-                    await release_session_lease_best_effort(
-                        self._session_id, root=self._config_dir
-                    )
+                    await release_session_lease_best_effort(self._session_id, root=self._config_dir)
             finally:
                 # Own finally: a fault in the notice flush or console cleanup must
                 # not leak this session's servers (the reap never raises itself).

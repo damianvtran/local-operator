@@ -26,8 +26,10 @@ import asyncio
 import json
 import logging
 import os
+import plistlib
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -50,6 +52,7 @@ from local_operator.computer_use.protocol import (
     ObserveMode,
     PermissionName,
     Receipt,
+    RpcSuccessResponse,
     SettleMode,
     Target,
     encode_strict_json,
@@ -63,10 +66,17 @@ logger = logging.getLogger(__name__)
 HEALTH_PROBE_TIMEOUT_S = 1.5
 HEALTH_RETRY_TIMEOUT_S = 5.0
 HEALTH_RETRY_BACKOFF_S = 0.5
+HEALTH_CACHE_TTL_S = 5.0
 DEFAULT_CALL_TIMEOUT_S = 30.0
 LAUNCH_READY_TIMEOUT_S = 8.0
 PROBE_CLI_FLAG = "--lo-computer-probe"
 PROBE_MARKER = "LOCAL_OPERATOR_COMPUTER_PROBE "
+
+#: Pre-delivery 409 error codes returned when a rotated host rejects a stale
+#: pinned instance header before executing the RPC body.
+_PRE_DELIVERY_409_CODES: frozenset[str] = frozenset(
+    {ErrorCode.INSTANCE_MISMATCH.value, "instance_changed"}
+)
 
 #: Endpoints whose delivery may cause desktop side effects and therefore must
 #: NEVER be replayed after delivery begins.
@@ -131,9 +141,36 @@ def default_staged_companion_path(home: Path | None = None) -> Path:
 
 
 def companion_executable_for(staged_path: Path) -> Path:
-    """Resolve the executable inside a macOS ``.app`` bundle or return binary path."""
-    if sys.platform == "darwin" and staged_path.suffix == ".app":
+    """Resolve the executable inside a macOS ``.app`` bundle or return binary path.
+
+    Reads ``CFBundleExecutable`` from ``Contents/Info.plist`` when present (so
+    SwiftPM/Xcode bundle executables such as ``LocalOperatorComputer`` resolve
+    deterministically) and falls back to the known companion binary names.
+    """
+    if staged_path.suffix == ".app":
+        info_plist = staged_path / "Contents" / "Info.plist"
+        if info_plist.is_file():
+            try:
+                with info_plist.open("rb") as fh:
+                    plist_data = plistlib.load(fh)
+                if isinstance(plist_data, Mapping):
+                    exe_name = plist_data.get("CFBundleExecutable")
+                    if isinstance(exe_name, str):
+                        clean_name = exe_name.strip()
+                        if (
+                            clean_name
+                            and "/" not in clean_name
+                            and "\\" not in clean_name
+                            and clean_name not in {".", ".."}
+                        ):
+                            plist_candidate = staged_path / "Contents" / "MacOS" / clean_name
+                            if plist_candidate.is_file():
+                                return plist_candidate
+            except Exception:  # noqa: BLE001
+                pass
+
         candidates = (
+            staged_path / "Contents" / "MacOS" / "LocalOperatorComputer",
             staged_path / "Contents" / "MacOS" / "Local Operator Computer",
             staged_path / "Contents" / "MacOS" / "local-operator-computer",
         )
@@ -286,10 +323,27 @@ class ComputerHostClient:
         *,
         staged_path: Path | None = None,
         verify_codesign: bool = True,
+        health_cache_ttl_s: float = HEALTH_CACHE_TTL_S,
     ) -> None:
         self._root = root
         self._staged_path = staged_path
         self._verify_codesign = verify_codesign
+        self._health_cache_ttl_s = max(0.0, float(health_cache_ttl_s))
+        # Persistent keep-alive HTTP/1.1 client pool pinned to one
+        # (pid, port, instance_id, session_key) identity and event loop.
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
+        self._http_client_identity: tuple[int, int, str, str] | None = None
+        # TTL cache for verified GET /health on the pinned host identity.
+        self._verified_health_identity: tuple[int, int, str, str] | None = None
+        self._verified_health_until: float = 0.0
+
+    async def __aenter__(self) -> "ComputerHostClient":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        del exc_info
+        await self.aclose()
 
     @property
     def root(self) -> Path | None:
@@ -312,12 +366,74 @@ class ComputerHostClient:
             "Content-Type": "application/json",
         }
 
-    def _make_client(self, timeout_s: float) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_s),
+    def _invalidate_health_cache(self) -> None:
+        self._verified_health_identity = None
+        self._verified_health_until = 0.0
+
+    def _is_health_cached(self, current: ComputerHostState) -> bool:
+        if self._health_cache_ttl_s <= 0.0:
+            return False
+        return (
+            self._verified_health_identity == _record_identity(current)
+            and time.monotonic() < self._verified_health_until
+        )
+
+    def _mark_health_verified(self, current: ComputerHostState) -> None:
+        if self._health_cache_ttl_s <= 0.0:
+            return
+        self._verified_health_identity = _record_identity(current)
+        self._verified_health_until = time.monotonic() + self._health_cache_ttl_s
+
+    async def _reset_pooled_client(self) -> None:
+        client = self._http_client
+        loop = self._http_client_loop
+        self._http_client = None
+        self._http_client_loop = None
+        self._http_client_identity = None
+        if client is not None and not client.is_closed:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is None or loop is None or loop is running:
+                try:
+                    await client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def aclose(self) -> None:
+        """Close the pooled loopback HTTP/1.1 client and clear cached health."""
+        self._invalidate_health_cache()
+        await self._reset_pooled_client()
+
+    async def _get_pooled_client(self, current: ComputerHostState) -> httpx.AsyncClient:
+        """Return a persistent HTTP/1.1 keep-alive client pinned to ``current`` and this loop."""
+        loop = asyncio.get_running_loop()
+        ident = _record_identity(current)
+        existing = self._http_client
+        if (
+            existing is not None
+            and not existing.is_closed
+            and self._http_client_loop is loop
+            and self._http_client_identity == ident
+        ):
+            return existing
+        await self._reset_pooled_client()
+        new_client = httpx.AsyncClient(
+            base_url=self._base_url(current),
+            timeout=httpx.Timeout(DEFAULT_CALL_TIMEOUT_S),
+            limits=httpx.Limits(
+                max_keepalive_connections=4,
+                max_connections=8,
+                keepalive_expiry=30.0,
+            ),
             follow_redirects=False,
             trust_env=False,
         )
+        self._http_client = new_client
+        self._http_client_loop = loop
+        self._http_client_identity = ident
+        return new_client
 
     async def probe_health(
         self,
@@ -334,6 +450,8 @@ class ComputerHostClient:
                 # Abandon retry early if host.json rotated to a new instance.
                 latest = self._read_state()
                 if latest is not None and _record_identity(latest) != _record_identity(current):
+                    self._invalidate_health_cache()
+                    await self._reset_pooled_client()
                     raise ComputerPreDeliveryFailure("host.json rotated during health retry")
                 sleep_s = HEALTH_RETRY_BACKOFF_S
                 if deadline is not None:
@@ -345,55 +463,70 @@ class ComputerHostClient:
             if deadline is not None:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    self._invalidate_health_cache()
                     raise ComputerPreDeliveryFailure(
                         "computer host deadline exhausted before health probe"
                     )
                 req_timeout = min(req_timeout, remaining)
 
             try:
-                async with self._make_client(req_timeout) as client:
-                    resp = await client.get(
-                        f"{self._base_url(current)}/health",
-                        headers=self._health_headers(current),
-                    )
+                client = await self._get_pooled_client(current)
+                resp = await client.get(
+                    "/health",
+                    headers=self._health_headers(current),
+                    timeout=httpx.Timeout(req_timeout),
+                )
             except httpx.TimeoutException as exc:
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 last_exc = exc
                 continue
             except httpx.ConnectError as exc:
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerPreDeliveryFailure(
                     f"Local Operator Computer is not answering on 127.0.0.1:{current.port}"
                 ) from exc
             except httpx.HTTPError as exc:
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerPreDeliveryFailure(
                     f"Local Operator Computer health probe failed: {exc}"
                 ) from exc
 
             if resp.status_code == 401:
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerPreDeliveryFailure(
                     "Local Operator Computer rejected the state-file session key"
                 )
             if resp.status_code != 200:
+                self._invalidate_health_cache()
                 raise ComputerPreDeliveryFailure(
                     f"Local Operator Computer /health returned HTTP {resp.status_code}"
                 )
             try:
                 health = parse_health_bytes(resp.content)
             except Exception as exc:  # noqa: BLE001
+                self._invalidate_health_cache()
                 raise ComputerPreDeliveryFailure(
                     f"Local Operator Computer /health returned invalid JSON: {exc}"
                 ) from exc
 
             if health.instance_id != current.instance_id:
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerPreDeliveryFailure(
                     "Local Operator Computer instance_id mismatch (host restarted or port recycled)"
                 )
             if not health.ok or not health.ready:
+                self._invalidate_health_cache()
                 raise ComputerPreDeliveryFailure("Local Operator Computer reported not ready")
+            self._mark_health_verified(current)
             return health
 
-        raise ComputerPreDeliveryFailure(
-            f"Local Operator Computer /health timed out: {last_exc}"
-        )
+        self._invalidate_health_cache()
+        raise ComputerPreDeliveryFailure(f"Local Operator Computer /health timed out: {last_exc}")
 
     async def launch_verified_companion(
         self,
@@ -408,15 +541,22 @@ class ComputerHostClient:
             verify_codesign=self._verify_codesign,
         )
         if not probe.ok:
-            raise ComputerHostUnreachable(
-                f"Cannot launch Local Operator Computer: {probe.error}"
-            )
+            raise ComputerHostUnreachable(f"Cannot launch Local Operator Computer: {probe.error}")
         executable = companion_executable_for(probe.path)
         env = dict(os.environ)
         if self._root is not None:
             env["LOCAL_OPERATOR_CONFIG_DIR"] = str(self._root)
 
-        if sys.platform == "darwin" and probe.path.suffix == ".app" and self._root is None:
+        # Never use `/usr/bin/open -g -a` when config dir is redirected via
+        # `self._root` or `LOCAL_OPERATOR_CONFIG_DIR`: LaunchServices drops
+        # caller env vars on app activation, breaking isolated HOME/config runs.
+        has_config_dir_env = bool(os.environ.get("LOCAL_OPERATOR_CONFIG_DIR"))
+        if (
+            sys.platform == "darwin"
+            and probe.path.suffix == ".app"
+            and self._root is None
+            and not has_config_dir_env
+        ):
             cmd = ["/usr/bin/open", "-g", "-a", str(probe.path), "--args", *extra_args]
         else:
             cmd = [str(executable), *extra_args]
@@ -508,22 +648,25 @@ class ComputerHostClient:
 
         while True:
             current = await self._discover_live_state(auto_start=auto_start, deadline=deadline)
-            try:
-                await self.probe_health(current, deadline=deadline)
-            except ComputerPreDeliveryFailure:
-                if not rediscovered:
-                    latest = self._read_state()
-                    if latest is not None and _record_identity(latest) != _record_identity(current):
-                        rediscovered = True
-                        continue
-                    if auto_start:
-                        rediscovered = True
-                        remaining = max(1.0, deadline - loop.time())
-                        await self.launch_verified_companion(
-                            timeout_s=min(LAUNCH_READY_TIMEOUT_S, remaining)
-                        )
-                        continue
-                raise
+            if not self._is_health_cached(current):
+                try:
+                    await self.probe_health(current, deadline=deadline)
+                except ComputerPreDeliveryFailure:
+                    if not rediscovered:
+                        latest = self._read_state()
+                        if latest is not None and _record_identity(latest) != _record_identity(
+                            current
+                        ):
+                            rediscovered = True
+                            continue
+                        if auto_start:
+                            rediscovered = True
+                            remaining = max(1.0, deadline - loop.time())
+                            await self.launch_verified_companion(
+                                timeout_s=min(LAUNCH_READY_TIMEOUT_S, remaining)
+                            )
+                            continue
+                    raise
 
             request_id = uuid.uuid4().hex
             # Unconditionally stamp agent_tool — never trust caller overrides.
@@ -548,14 +691,17 @@ class ComputerHostClient:
                 )
 
             try:
-                async with self._make_client(remaining) as client:
-                    resp = await client.post(
-                        f"{self._base_url(current)}{endpoint}",
-                        content=body,
-                        headers=self._post_headers(current),
-                    )
+                client = await self._get_pooled_client(current)
+                resp = await client.post(
+                    endpoint,
+                    content=body,
+                    headers=self._post_headers(current),
+                    timeout=httpx.Timeout(remaining),
+                )
             except httpx.ConnectError as exc:
                 # ConnectError is a definite pre-delivery failure (no bytes reached host).
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 if not rediscovered:
                     latest = self._read_state()
                     if latest is not None and _record_identity(latest) != _record_identity(current):
@@ -567,6 +713,8 @@ class ComputerHostClient:
             except httpx.TimeoutException as exc:
                 # NEVER replay after a request was dispatched: mutating side effects
                 # may already have occurred on the desktop.
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerHostError(
                     ErrorCode.TIMEOUT.value,
                     f"Local Operator Computer accepted '{endpoint}' but did not answer "
@@ -576,12 +724,17 @@ class ComputerHostClient:
                 ) from exc
             except httpx.HTTPError as exc:
                 # Mid-request disconnect/read error: NEVER replay mutating calls.
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerHostUnreachable(
                     f"Local Operator Computer connection failed during '{endpoint}': {exc}"
                 ) from exc
 
             if resp.status_code == 401:
-                if not rediscovered and not mutating:
+                # 401 is rejected by pre-dispatch auth middleware before any side effects.
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
+                if not rediscovered:
                     latest = self._read_state()
                     if latest is not None and _record_identity(latest) != _record_identity(current):
                         rediscovered = True
@@ -604,7 +757,26 @@ class ComputerHostClient:
                     http_status=resp.status_code,
                 ) from exc
 
+            # Pre-delivery 409 instance_mismatch / instance_changed from a rotated host:
+            # invalidate cached health + pool and rediscover host.json once.
+            if resp.status_code == 409 and (
+                parsed.instance_id != current.instance_id
+                or (
+                    not isinstance(parsed, RpcSuccessResponse)
+                    and parsed.error.code in _PRE_DELIVERY_409_CODES
+                )
+            ):
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
+                if not rediscovered:
+                    latest = self._read_state()
+                    if latest is not None and _record_identity(latest) != _record_identity(current):
+                        rediscovered = True
+                        continue
+
             if parsed.instance_id != current.instance_id:
+                self._invalidate_health_cache()
+                await self._reset_pooled_client()
                 raise ComputerHostError(
                     ErrorCode.INSTANCE_MISMATCH.value,
                     "Local Operator Computer response instance_id did not match pinned host.",
@@ -619,7 +791,7 @@ class ComputerHostClient:
                     http_status=502,
                 )
 
-            if parsed.ok:
+            if isinstance(parsed, RpcSuccessResponse):
                 return dict(parsed.result)
             raise ComputerHostError(
                 parsed.error.code,
@@ -720,7 +892,9 @@ class ComputerHostClient:
         *,
         action: ComputerAction,
         session_id: str,
+        target: Target | None = None,
         settle: SettleMode = "change",
+        return_diff: bool = False,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -731,6 +905,10 @@ class ComputerHostClient:
             "action": action.model_dump(mode="json", exclude_none=True),
             "settle": settle,
         }
+        if target is not None:
+            params["target"] = target.model_dump(mode="json", exclude_none=True)
+        if return_diff:
+            params["return_diff"] = True
         raw = await self.call(
             "/act",
             params,
@@ -748,7 +926,9 @@ class ComputerHostClient:
         *,
         actions: Sequence[ComputerAction],
         session_id: str,
+        target: Target | None = None,
         settle: SettleMode = "change",
+        return_diff: bool = False,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -759,6 +939,10 @@ class ComputerHostClient:
             "actions": [a.model_dump(mode="json", exclude_none=True) for a in actions],
             "settle": settle,
         }
+        if target is not None:
+            params["target"] = target.model_dump(mode="json", exclude_none=True)
+        if return_diff:
+            params["return_diff"] = True
         return await self.call(
             "/batch",
             params,
@@ -880,10 +1064,13 @@ async def release_session_lease_best_effort(
     except Exception:  # noqa: BLE001 - teardown cleanup never masks caller error
         logger.debug("best-effort computer lease release skipped/failed", exc_info=True)
         return False
+    finally:
+        await client.aclose()
 
 
 __all__ = [
     "DEFAULT_CALL_TIMEOUT_S",
+    "HEALTH_CACHE_TTL_S",
     "HEALTH_PROBE_TIMEOUT_S",
     "HEALTH_RETRY_BACKOFF_S",
     "HEALTH_RETRY_TIMEOUT_S",

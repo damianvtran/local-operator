@@ -184,9 +184,13 @@ def _computer_companion_lines() -> list[str]:
             f"  Companion host: {liv.value} (pid={record.pid}, port={record.port}, "
             f"version={record.app_version or 'unknown'})"
         )
+
+        async def _fetch_live() -> Any:
+            async with ComputerHostClient() as client:
+                return await client.status(session_id="permissions-status", timeout_s=2.0)
+
         try:
-            client = ComputerHostClient()
-            live = asyncio.run(client.status(session_id="permissions-status", timeout_s=2.0))
+            live = asyncio.run(_fetch_live())
             perms = live.permissions
             lines.append(
                 f"  Permissions: accessibility={perms.accessibility}, "

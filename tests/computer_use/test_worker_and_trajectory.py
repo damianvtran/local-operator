@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,25 @@ from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
+    WORKER_ALLOWED_COMPUTER_OPS,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
 )
-from local_operator.harness.types import ImageContent, TextContent, ToolContext
+from local_operator.harness.types import (
+    ChatRequest,
+    ImageContent,
+    ModelSpec,
+    StreamEndEvent,
+    StreamTextDelta,
+    StreamToolCallDelta,
+    TextContent,
+    ToolContext,
+)
 from local_operator.secrets.runtime import _LEDGER
 from local_operator.server.desktop import require_desktop
 from local_operator.server.routes import desktop_computer
+from local_operator.session.session import Session
+from local_operator.session.transcript import Transcript
 from tests.computer_use.conftest import MockComputerHostServer
 
 
@@ -34,34 +47,42 @@ async def test_observe_window_screenshot_returns_bounded_image_content_no_base64
 
     session_dir = tmp_path / "session-img"
     session_dir.mkdir(parents=True)
+    controller = ComputerUseWorkerController(
+        session_id="sess-img",
+        config_dir=mock_computer_host.config_root,
+        session_dir=session_dir,
+    )
     ctx = ToolContext(
         session_id="sess-img",
         session_dir=str(session_dir),
         memory_config_dir=str(mock_computer_host.config_root),
+        computer_worker=controller,
     )
     tool = build_computer_tool(ctx)
     assert tool is not None
-
-    res = await tool.execute(
-        "call-obs",
-        {
-            "op": "observe",
-            "app_id": "com.example.Notes",
-            "mode": "window_screenshot",
-        },
-        None,
-        None,
-        ctx,
-    )
-    assert res.is_error is False
-    image_blocks = [b for b in res.content if isinstance(b, ImageContent)]
-    text_blocks = [b for b in res.content if isinstance(b, TextContent)]
-    assert len(image_blocks) == 1
-    assert image_blocks[0].mime_type in {"image/png", "image/jpeg", "image/webp"}
-    assert image_blocks[0].source_sha256 is not None
-    # Tool text carries concise AX tree summary, never raw base64!
-    assert "e2 [AXButton]" in text_blocks[0].text
-    assert mock_computer_host._tiny_png_b64 not in text_blocks[0].text
+    try:
+        res = await tool.execute(
+            "call-obs",
+            {
+                "op": "observe",
+                "app_id": "com.example.Notes",
+                "mode": "window_screenshot",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert res.is_error is False
+        image_blocks = [b for b in res.content if isinstance(b, ImageContent)]
+        text_blocks = [b for b in res.content if isinstance(b, TextContent)]
+        assert len(image_blocks) == 1
+        assert image_blocks[0].mime_type in {"image/png", "image/jpeg", "image/webp"}
+        assert image_blocks[0].source_sha256 is not None
+        # Tool text carries concise AX tree summary, never raw base64!
+        assert "e2 [AXButton]" in text_blocks[0].text
+        assert mock_computer_host._tiny_png_b64 not in text_blocks[0].text
+    finally:
+        await controller.dispose()
 
 
 def test_trajectory_redacts_secrets_and_never_persists_base64(tmp_path: Path) -> None:
@@ -219,6 +240,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             ctx,
         )
         assert start_res.is_error is False
+        assert start_res.details is not None
         worker_id = start_res.details["worker_id"]
         await asyncio.wait_for(step_gate.wait(), timeout=2.0)
 
@@ -236,6 +258,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             ctx,
         )
         assert steer_res.is_error is False
+        assert steer_res.details is not None
         assert steer_res.details["generation"] == 1
 
         # 3. Pause immediately releases the active lease on the companion host!
@@ -251,6 +274,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             ctx,
         )
         assert pause_res.is_error is False
+        assert pause_res.details is not None
         assert pause_res.details["state"] == "paused"
         assert mock_computer_host.active_lease is None
         assert len(mock_computer_host.released_leases) >= 1
@@ -268,6 +292,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             ctx,
         )
         assert resume_res.is_error is False
+        assert resume_res.details is not None
         assert resume_res.details["state"] == "running"
         await asyncio.sleep(0.15)
         assert observed_stale_rejection, "monotonic generation check should detect stale plan"
@@ -286,6 +311,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             ctx,
         )
         assert peer_res.is_error is False
+        assert peer_res.details is not None
         events = peer_res.details["trajectory"]["events"]
         assert any(e["event_type"] == "stale_plan_dropped" for e in events)
         assert any(e["event_type"] == "act" for e in events)
@@ -310,12 +336,24 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
             assert r_one.status_code == 200
             assert len(r_one.json()["result"]["trajectory"]["events"]) <= 2
 
-            # Approvals API: grant, V7 voice refusal (403), revoke
+            # Approvals API: grant, V7 voice refusal (403), spoofed authority (400 + code), revoke
             r_voice = http.post(
                 "/v1/desktop/computer/approvals",
                 json={"app_id": "com.example.Mail", "authority": "voice"},
             )
             assert r_voice.status_code == 403
+            r_spoof = http.post(
+                "/v1/desktop/computer/approvals",
+                json={"app_id": "com.example.Mail", "authority": "operator_signed"},
+            )
+            assert r_spoof.status_code == 400
+            assert r_spoof.json()["detail"]["code"] == "policy_denied"
+            r_denied = http.post(
+                "/v1/desktop/computer/approvals",
+                json={"app_id": "com.apple.SecurityAgent", "scope": "persistent"},
+            )
+            assert r_denied.status_code == 400
+            assert r_denied.json()["detail"]["code"] == "hard_denied_surface"
             r_grant = http.post(
                 "/v1/desktop/computer/approvals",
                 json={"app_id": "com.example.Mail", "scope": "persistent"},
@@ -348,3 +386,178 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
         assert mock_computer_host.active_lease is None
     finally:
         await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """B3: Exercise real run_subagent child surface, trajectory, steering, and cancel."""
+    store = ComputerPolicyStore(mock_computer_host.config_root)
+    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
+
+    seen_tool_names: list[list[str]] = []
+    seen_op_enums: list[list[str]] = []
+    turn_index = 0
+    ready_to_steer = asyncio.Event()
+    steer_done = asyncio.Event()
+
+    async def stub_stream(request: ChatRequest, signal: Any):
+        nonlocal turn_index
+        del signal
+        turn_index += 1
+        names = [t.name for t in request.tools]
+        seen_tool_names.append(names)
+        for t in request.tools:
+            if t.name == "computer":
+                enum = t.parameters.get("properties", {}).get("op", {}).get("enum")
+                if isinstance(enum, list):
+                    seen_op_enums.append(list(enum))
+
+        if turn_index == 1:
+            # Acquire lease through the restricted child worker_tool!
+            yield StreamToolCallDelta(index=0, id="tc-1", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {"op": "lease_acquire", "app_id": "com.example.Notes", "lease_mode": "input"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+
+        if turn_index == 2:
+            # Observe Notes (records step 1 in trajectory)
+            yield StreamToolCallDelta(index=0, id="tc-2", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+
+        if turn_index == 3:
+            # Pause briefly so the test can issue a real mid-flight steer before this call runs!
+            ready_to_steer.set()
+            await asyncio.wait_for(steer_done.wait(), timeout=3.0)
+            yield StreamToolCallDelta(index=0, id="tc-3", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+
+        # Turn 4+: finish cleanly with a factual summary
+        yield StreamTextDelta(delta="Completed Notes task after steering.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-real-subagent"
+    transcript = Transcript(transcript_dir)
+    model = ModelSpec(provider="test", model_id="m", context_window=8192)
+    session = Session(
+        model=model,
+        stream_fn=stub_stream,
+        tools=[],
+        transcript=transcript,
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Inspect Notes window",
+            target=None,
+            app_ids=["com.example.Notes"],
+            max_steps=10,
+        )
+        assert record.job_id is not None
+
+        # Wait until turn 3, then mid-flight steer via real SubagentComms.steer!
+        await asyncio.wait_for(ready_to_steer.wait(), timeout=5.0)
+        steer_snap = await controller.steer(
+            record.worker_id,
+            command="instruct",
+            instruction="Wrap up now",
+        )
+        assert steer_snap["generation"] == 1
+        steer_done.set()
+
+        # Wait for the watcher task (driven by jobs.settled_event) to finish cleanly.
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+
+        # Verify child received ONLY the restricted worker_tool!
+        assert seen_tool_names
+        assert all(names == ["computer"] for names in seen_tool_names)
+        assert seen_op_enums
+        assert all(set(enum) == set(WORKER_ALLOWED_COMPUTER_OPS) for enum in seen_op_enums)
+
+        # Verify settlement, trajectory recording, generation gate, and lease release!
+        assert record.state == "completed"
+        assert record.final_summary == "Completed Notes task after steering."
+        assert mock_computer_host.active_lease is None
+        assert len(mock_computer_host.released_leases) >= 1
+        snap = controller.status(record.worker_id)
+        event_types = [e["event_type"] for e in snap["trajectory"]["events"]]
+        assert "lease_acquired" in event_types
+        assert "observe" in event_types
+        assert "stale_plan_dropped" in event_types
+        assert "worker_end" in event_types
+
+        # Second worker: verify real cancel awaits jobs.cancel and releases lease!
+        cancel_gate = asyncio.Event()
+
+        async def blocking_stream(request: ChatRequest, signal: Any):
+            del request
+            if not cancel_gate.is_set():
+                yield StreamToolCallDelta(index=0, id="tc-c1", name="computer")
+                yield StreamToolCallDelta(
+                    index=0,
+                    argument_delta=json.dumps(
+                        {
+                            "op": "lease_acquire",
+                            "app_id": "com.example.Notes",
+                            "lease_mode": "input",
+                        }
+                    ),
+                )
+                yield StreamEndEvent(stop_reason="toolUse")
+                cancel_gate.set()
+                return
+            while signal is None or not signal.aborted:
+                await asyncio.sleep(0.02)
+            yield StreamEndEvent(stop_reason="aborted")
+
+        session._stream_fn = blocking_stream
+        rec2 = await controller.start(
+            goal="Long task to cancel",
+            app_ids=["com.example.Notes"],
+            max_steps=10,
+        )
+        await asyncio.wait_for(cancel_gate.wait(), timeout=5.0)
+        # Allow lease_acquire tool execution to complete before cancelling.
+        for _ in range(50):
+            if rec2.lease_id is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert rec2.lease_id is not None
+        stop_snap = await controller.stop(rec2.worker_id)
+        assert stop_snap["state"] == "cancelled"
+        assert mock_computer_host.active_lease is None
+        assert rec2._watcher_task is not None
+        await asyncio.wait_for(rec2._watcher_task, timeout=5.0)
+    finally:
+        await controller.dispose()
+        await session.dispose()

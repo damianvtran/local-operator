@@ -42181,4 +42181,3 @@ def build_computer_tool(context: ToolContext | None) -> AgentTool | None:
     from local_operator.computer_use.tool import build_computer_tool as _build
 
     return _build(context)
-

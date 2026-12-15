@@ -72,6 +72,8 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.local-operator.computer",
         "local-operator-computer",
         "local-operator-computer.exe",
+        "localoperatorcomputer",
+        "local operator computer",
         # Windows UAC / Secure Desktop / Credential UI
         "consent.exe",
         "credentialuibroker.exe",
@@ -334,13 +336,35 @@ class ComputerPolicyStore:
         if self._explicit_hmac_secret is not None:
             return self._explicit_hmac_secret
         key_file = self.key_path
-        if key_file.is_file():
+        if key_file.is_symlink():
+            if create:
+                raise PolicyError(
+                    ErrorCode.POLICY_DENIED,
+                    f"refusing symlinked computer-use policy signing key: {key_file}",
+                )
+            return None
+        if key_file.exists():
+            if not key_file.is_file():
+                if create:
+                    raise PolicyError(
+                        ErrorCode.INTERNAL_ERROR,
+                        f"computer-use policy signing key is not a regular file: {key_file}",
+                    )
+                return None
             try:
                 raw = key_file.read_bytes().strip()
                 if len(raw) >= 32:
                     return bytes.fromhex(raw.decode("ascii"))
             except (OSError, ValueError, UnicodeDecodeError):
-                return None
+                pass
+            # Corrupt or truncated key file: never silently overwrite (which would
+            # invalidate existing grants without operator awareness) and never assert.
+            if create:
+                raise PolicyError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"computer-use policy signing key is corrupt or unreadable: {key_file}",
+                )
+            return None
         if not create:
             return None
         key_bytes = secrets.token_bytes(32)
@@ -351,6 +375,10 @@ class ComputerPolicyStore:
         return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
 
     def _verify_grant_signature(self, grant: AppApprovalGrant) -> bool:
+        # Defense-in-depth: operator_signed grants MUST carry a verified ES256
+        # signature and can never downgrade to local HMAC verification.
+        if grant.authority == "operator_signed" and grant.sig_alg != "es256":
+            return False
         payload = grant.canonical_payload()
         if grant.sig_alg == "hmac-sha256":
             secret_bytes = self._load_or_create_hmac_secret(create=False)
@@ -363,27 +391,39 @@ class ComputerPolicyStore:
         return False
 
     def _verify_es256(self, payload: bytes, signature_b64: str) -> bool:
-        """Verify an ES256/DER operator signature when a public key/anchor is present."""
+        """Verify an ES256/DER operator signature when a public key/anchor is present.
+
+        Supports the operator trust anchor's 65-byte uncompressed P-256 point
+        (``OperatorAnchor.spki``), DER SubjectPublicKeyInfo bytes, and explicit
+        PEM-encoded public keys.
+        """
         try:
             from cryptography.exceptions import InvalidSignature
             from cryptography.hazmat.primitives import hashes, serialization
             from cryptography.hazmat.primitives.asymmetric import ec
         except Exception:  # noqa: BLE001
             return False
-        pem = self._operator_public_key_pem
-        if pem is None:
+
+        key_bytes: bytes | None = self._operator_public_key_pem
+        if key_bytes is None:
             try:
                 from local_operator.operator import trust as op_trust
 
-                anchor = op_trust.load_anchor()
-                if anchor is None:
+                loaded = op_trust.load_anchor()
+                if not loaded.usable or loaded.anchor is None:
                     return False
-                pem = anchor.public_key_pem.encode("utf-8")
+                key_bytes = loaded.anchor.spki
             except Exception:  # noqa: BLE001
                 return False
+
         try:
             sig_bytes = base64.b64decode(signature_b64.encode("ascii"), validate=True)
-            pub = serialization.load_pem_public_key(pem)
+            if len(key_bytes) == 65 and key_bytes[0] == 0x04:
+                pub: Any = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key_bytes)
+            elif key_bytes.lstrip().startswith(b"-----BEGIN "):
+                pub = serialization.load_pem_public_key(key_bytes)
+            else:
+                pub = serialization.load_der_public_key(key_bytes)
             if not isinstance(pub, ec.EllipticCurvePublicKey):
                 return False
             pub.verify(sig_bytes, payload, ec.ECDSA(hashes.SHA256()))
@@ -495,6 +535,12 @@ class ComputerPolicyStore:
             expires_at=computed_expires_at,
             authority=authority,
         )
+        if authority == "operator_signed" and not es256_signature:
+            raise PolicyError(
+                ErrorCode.UNAUTHORIZED,
+                "authority='operator_signed' requires a valid es256_signature "
+                "(HMAC downgrade forbidden)",
+            )
         if es256_signature is not None:
             if not self._verify_es256(payload, es256_signature):
                 raise PolicyError(
@@ -505,7 +551,11 @@ class ComputerPolicyStore:
             signature = es256_signature
         else:
             secret_bytes = self._load_or_create_hmac_secret(create=True)
-            assert secret_bytes is not None
+            if secret_bytes is None:
+                raise PolicyError(
+                    ErrorCode.INTERNAL_ERROR,
+                    "could not load or initialize computer-use policy signing key",
+                )
             sig_alg = "hmac-sha256"
             signature = self._compute_hmac(payload, secret_bytes)
 

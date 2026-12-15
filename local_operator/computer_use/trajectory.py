@@ -124,10 +124,7 @@ def _looks_like_base64_blob(text: str) -> bool:
     if not sample or any(ch.isspace() for ch in sample):
         return False
     return all(
-        ("A" <= ch <= "Z")
-        or ("a" <= ch <= "z")
-        or ("0" <= ch <= "9")
-        or ch in "+/="
+        ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "+/="
         for ch in sample
     )
 
@@ -280,11 +277,14 @@ class TrajectoryStore:
                 artifact_refs=list(artifact_refs or []),
             )
             self._ensure_dir(self._dir)
-            line = json.dumps(
-                event.model_dump(mode="json"),
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8") + b"\n"
+            line = (
+                json.dumps(
+                    event.model_dump(mode="json"),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                + b"\n"
+            )
             fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "ab") as handle:
                 handle.write(line)

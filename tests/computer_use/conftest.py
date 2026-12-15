@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,12 +53,16 @@ class MockComputerHostServer:
         self.session_key = session_key or secrets.token_hex(32)
         self.control_key = control_key or secrets.token_hex(32)
         self.requests: list[dict[str, Any]] = []
+        self.health_requests: int = 0
         self.active_lease: dict[str, Any] | None = None
         self.released_leases: list[str | None] = []
         self.fail_batch_at_index: int | None = None
         self.act_delay_s: float = 0.0
         self.drop_connection_on_act: bool = False
         self.user_interrupt_next_act: bool = False
+        self.next_act_ok: bool = True
+        self.next_act_details: dict[str, Any] = {"mock": True}
+        self.next_observe_overrides: list[dict[str, Any]] = []
         self.windows_created: int = 0
         self.focus_changes: int = 0
         self._obs_counter = 0
@@ -87,6 +92,7 @@ class MockComputerHostServer:
                 if self.path != "/health":
                     self._send_json(404, {"ok": False})
                     return
+                owner.health_requests += 1
                 if not self._check_session_key():
                     self._send_json(
                         401,
@@ -215,7 +221,34 @@ class MockComputerHostServer:
                     return
                 self._send_json(status_code, payload)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._active_sockets_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        self._handler_threads: list[threading.Thread] = []
+
+        class _CleanThreadingHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                if isinstance(request, socket.socket):
+                    with owner._active_sockets_lock:
+                        owner._active_sockets.add(request)
+                t = threading.Thread(
+                    target=self.process_request_thread,
+                    args=(request, client_address),
+                    daemon=True,
+                )
+                with owner._active_sockets_lock:
+                    owner._handler_threads.append(t)
+                t.start()
+
+            def shutdown_request(self, request: Any) -> None:
+                if isinstance(request, socket.socket):
+                    with owner._active_sockets_lock:
+                        owner._active_sockets.discard(request)
+                super().shutdown_request(request)
+
+        self._server = _CleanThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -341,9 +374,7 @@ class MockComputerHostServer:
             mode = params.get("mode", "ax")
             tree = {
                 "kind": (
-                    "diff"
-                    if mode == "ax_diff" and params.get("base_observation_id")
-                    else "full"
+                    "diff" if mode == "ax_diff" and params.get("base_observation_id") else "full"
                 ),
                 "base_observation_id": (
                     params.get("base_observation_id") if mode == "ax_diff" else None
@@ -400,17 +431,18 @@ class MockComputerHostServer:
                         },
                     },
                 }
-            return self._ok(
-                req_id,
-                {
-                    "observation_id": obs_id,
-                    "target": target,
-                    "mode": mode,
-                    "captured_at": 1797350000.0 + self._obs_counter,
-                    "tree": tree,
-                    "frame": frame,
-                },
-            )
+            obs_payload: dict[str, Any] = {
+                "observation_id": obs_id,
+                "target": target,
+                "mode": mode,
+                "captured_at": 1797350000.0 + self._obs_counter,
+                "tree": tree,
+                "frame": frame,
+            }
+            if self.next_observe_overrides:
+                override = self.next_observe_overrides.pop(0)
+                obs_payload.update(override)
+            return self._ok(req_id, obs_payload)
 
         if path == "/act":
             if self.act_delay_s > 0:
@@ -424,17 +456,50 @@ class MockComputerHostServer:
                 self.active_lease = None
                 return self._err(409, req_id, "user_interrupted", "human input detected")
             action = params.get("action") or {}
-            return self._ok(
-                req_id,
-                {
-                    "action_kind": action.get("kind", "unknown"),
-                    "observation_id": action.get("observation_id", "obs-1"),
-                    "ok": True,
-                    "elapsed_ms": 5.0,
-                    "settled": True,
-                    "details": {"mock": True},
-                },
-            )
+            act_ok = self.next_act_ok
+            act_details = dict(self.next_act_details)
+            self.next_act_ok = True
+            self.next_act_details = {"mock": True}
+            receipt_payload: dict[str, Any] = {
+                "action_kind": action.get("kind", "unknown"),
+                "observation_id": action.get("observation_id", "obs-1"),
+                "ok": act_ok,
+                "elapsed_ms": 5.0,
+                "settled": act_ok,
+                "details": act_details,
+            }
+            if params.get("return_diff") and act_ok:
+                self._obs_counter += 1
+                new_obs_id = f"obs-{self._obs_counter}"
+                receipt_payload["new_observation_id"] = new_obs_id
+                receipt_payload["post_observation"] = {
+                    "observation_id": new_obs_id,
+                    "target": params.get("target") or {"app_id": "com.example.Notes"},
+                    "mode": "ax_diff",
+                    "captured_at": 1797350000.0 + self._obs_counter,
+                    "tree": {
+                        "kind": "diff",
+                        "base_observation_id": action.get("observation_id", "obs-1"),
+                        "nodes": [
+                            {
+                                "ref": "e9",
+                                "parent": "e1",
+                                "index": 1,
+                                "role": "AXStaticText",
+                                "name": "Saved",
+                                "value": "Saved",
+                                "enabled": True,
+                                "focused": False,
+                                "actions": [],
+                                "redacted": False,
+                            }
+                        ],
+                        "removed": [],
+                        "truncated": False,
+                    },
+                    "frame": None,
+                }
+            return self._ok(req_id, receipt_payload)
 
         if path == "/batch":
             actions = params.get("actions") or []
@@ -463,15 +528,43 @@ class MockComputerHostServer:
                         "details": {"index": idx},
                     }
                 )
-            return self._ok(
-                req_id,
-                {
-                    "receipts": receipts,
-                    "completed": len(receipts),
-                    "failed_index": None,
-                    "remaining": 0,
-                },
-            )
+            batch_payload: dict[str, Any] = {
+                "receipts": receipts,
+                "completed": len(receipts),
+                "failed_index": None,
+                "remaining": 0,
+            }
+            if params.get("return_diff") and actions:
+                self._obs_counter += 1
+                new_obs_id = f"obs-{self._obs_counter}"
+                batch_payload["post_observation"] = {
+                    "observation_id": new_obs_id,
+                    "target": params.get("target") or {"app_id": "com.example.Notes"},
+                    "mode": "ax_diff",
+                    "captured_at": 1797350000.0 + self._obs_counter,
+                    "tree": {
+                        "kind": "diff",
+                        "base_observation_id": actions[0].get("observation_id", "obs-1"),
+                        "nodes": [
+                            {
+                                "ref": "e10",
+                                "parent": "e1",
+                                "index": 2,
+                                "role": "AXStaticText",
+                                "name": "BatchDone",
+                                "value": "BatchDone",
+                                "enabled": True,
+                                "focused": False,
+                                "actions": [],
+                                "redacted": False,
+                            }
+                        ],
+                        "removed": [],
+                        "truncated": False,
+                    },
+                    "frame": None,
+                }
+            return self._ok(req_id, batch_payload)
 
         if path == "/lease":
             op = params.get("operation")
@@ -518,6 +611,23 @@ class MockComputerHostServer:
 
     def close(self) -> None:
         self._server.shutdown()
+        # Close any keep-alive client sockets so handler threads unwind immediately.
+        with self._active_sockets_lock:
+            sockets = list(self._active_sockets)
+            threads = list(self._handler_threads)
+            self._active_sockets.clear()
+            self._handler_threads.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        for t in threads:
+            t.join(timeout=1.0)
         self._server.server_close()
         self._thread.join(timeout=2.0)
         state_store.remove(self.config_root)

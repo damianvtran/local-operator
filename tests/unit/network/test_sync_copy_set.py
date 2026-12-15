@@ -1683,6 +1683,19 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         2,
         "``run/ui-browser`` and its host record ``host.json``",
     ),
+    "local_operator/computer_use/state.py": (
+        2,
+        "``run/computer-use`` and its host record ``host.json`` — machine-local native "
+        "companion discovery state under ``<config_dir>/run/computer-use/host.json`` "
+        "(mirrors ``ui_browser/state.py``), never entries of a session directory",
+    ),
+    "local_operator/computer_use/policy.py": (
+        1,
+        "``POLICY_FILENAME`` (``computer-use-policy.json``) lives at the config root "
+        "``<config_dir>/computer-use-policy.json`` and carries machine-local signed per-app "
+        "approvals bound to this device's policy key / operator anchor; never an entry of a "
+        "session directory",
+    ),
     "local_operator/ui_browser/backend.py": (
         1,
         "``HEALTH_FAILURE_LOG_NAME`` ('browser-health.log') is the per-DEVICE record of "

@@ -10,12 +10,15 @@ Subcommands:
 * ``lop computer observe --app <app_id> [--window ...] [--mode ...] [--json]``
 * ``lop computer run --app <app_id> --action <json> [--settle none|change|idle] [--json]``
 * ``lop computer approvals list|grant|revoke ...`` — operator CLI approval store management.
+
+Module-level imports stay strictly stdlib-only so ``build_cli_parser()`` can
+register ``lop computer`` without pulling ``pydantic``, ``httpx``, ``asyncio``,
+or ``harness.types`` onto the CLI startup path.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import signal
@@ -25,22 +28,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from local_operator.computer_use import state as state_store
-from local_operator.computer_use.backend import (
-    ComputerHostClient,
-    ComputerHostError,
-    ComputerHostUnreachable,
-    companion_executable_for,
-    default_staged_companion_path,
-    verify_staged_companion,
-)
-from local_operator.computer_use.policy import ComputerPolicyStore, PolicyError
-from local_operator.computer_use.protocol import (
-    Target,
-    validate_action,
-)
-from local_operator.computer_use.tool import format_ax_tree
-
 
 def _print_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -48,6 +35,17 @@ def _print_json(payload: dict[str, Any]) -> None:
 
 def _status_snapshot(root: Path | None = None) -> dict[str, Any]:
     """Read-only status summary combining host.json liveness, staged probe, and live /status."""
+    import asyncio
+
+    from local_operator.computer_use import state as state_store
+    from local_operator.computer_use.backend import (
+        ComputerHostClient,
+        ComputerHostError,
+        ComputerHostUnreachable,
+        default_staged_companion_path,
+        verify_staged_companion,
+    )
+
     liv, record = state_store.liveness(root)
     staged_path = default_staged_companion_path()
     probe = verify_staged_companion(staged_path) if staged_path.exists() else None
@@ -71,10 +69,14 @@ def _status_snapshot(root: Path | None = None) -> dict[str, Any]:
         result["host"].pop("session_key", None)
 
     if liv is not state_store.Liveness.ABSENT:
-        client = ComputerHostClient(root)
+
+        async def _fetch_status() -> dict[str, Any]:
+            async with ComputerHostClient(root) as client:
+                live = await client.status(session_id="cli-status", timeout_s=3.0)
+                return live.model_dump(mode="json")
+
         try:
-            live = asyncio.run(client.status(session_id="cli-status", timeout_s=3.0))
-            result["live_status"] = live.model_dump(mode="json")
+            result["live_status"] = asyncio.run(_fetch_status())
         except (ComputerHostUnreachable, ComputerHostError) as exc:
             result["live_error"] = str(exc)
     return result
@@ -126,12 +128,24 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_start(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from local_operator.computer_use.backend import (
+        ComputerHostClient,
+        ComputerHostUnreachable,
+        default_staged_companion_path,
+    )
+
     companion_path = (
         Path(args.path) if getattr(args, "path", None) else default_staged_companion_path()
     )
-    client = ComputerHostClient(companion_path=companion_path)
+
+    async def _launch() -> Any:
+        async with ComputerHostClient(staged_path=companion_path) as client:
+            return await client.launch_verified_companion()
+
     try:
-        state = asyncio.run(client.launch_staged_companion())
+        state = asyncio.run(_launch())
     except ComputerHostUnreachable as exc:
         print(f"Failed to start Local Operator Computer: {exc}", file=sys.stderr)
         return 1
@@ -148,6 +162,8 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
 
 def _cmd_stop(args: argparse.Namespace) -> int:
+    from local_operator.computer_use import state as state_store
+
     record = state_store.read()
     if record is None or not state_store.pid_alive(record.pid):
         state_store.remove()
@@ -180,18 +196,25 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     return 0 if not still_alive else 1
 
 
-def launch_permissions_wizard(companion_path: Path | None = None) -> int:
-    """Verify and open the native companion permissions wizard."""
+def launch_permissions_wizard(companion_path: Path | None = None) -> tuple[bool, str]:
+    """Verify and open the native companion permissions wizard.
+
+    Returns ``(ok, message)`` so both ``lop computer permissions --wizard`` and
+    ``lop permissions wizard`` share one deterministic return contract.
+    """
+    from local_operator.computer_use.backend import (
+        companion_executable_for,
+        default_staged_companion_path,
+        verify_staged_companion,
+    )
+
     target = companion_path or default_staged_companion_path()
     probe = verify_staged_companion(target)
     if not probe.ok:
-        print(
-            f"Cannot open permissions wizard: {probe.error} ({target})",
-            file=sys.stderr,
-        )
-        return 1
+        return (False, f"Cannot open permissions wizard: {probe.error} ({target})")
     try:
-        if sys.platform == "darwin" and target.suffix == ".app":
+        has_config_dir_env = bool(os.environ.get("LOCAL_OPERATOR_CONFIG_DIR"))
+        if sys.platform == "darwin" and target.suffix == ".app" and not has_config_dir_env:
             subprocess.Popen(
                 ["/usr/bin/open", "-a", str(target), "--args", "--permissions-wizard"],
                 stdin=subprocess.DEVNULL,
@@ -207,16 +230,19 @@ def launch_permissions_wizard(companion_path: Path | None = None) -> int:
                 stderr=subprocess.DEVNULL,
             )
     except OSError as exc:
-        print(f"Failed to launch permissions wizard: {exc}", file=sys.stderr)
-        return 1
-    print("Opened Local Operator Computer permissions wizard.")
-    return 0
+        return (False, f"Failed to launch permissions wizard: {exc}")
+    return (True, "Opened Local Operator Computer permissions wizard.")
 
 
 def _cmd_permissions(args: argparse.Namespace) -> int:
     if getattr(args, "wizard", False):
         companion = Path(args.path) if getattr(args, "path", None) else None
-        return launch_permissions_wizard(companion)
+        ok, message = launch_permissions_wizard(companion)
+        if not ok:
+            print(message, file=sys.stderr)
+            return 1
+        print(message)
+        return 0
     snap = _status_snapshot()
     live = snap.get("live_status") or {}
     perms = live.get("permissions") or {
@@ -240,16 +266,27 @@ def _cmd_permissions(args: argparse.Namespace) -> int:
 
 
 def _cmd_observe(args: argparse.Namespace) -> int:
-    client = ComputerHostClient()
+    import asyncio
+
+    from local_operator.computer_use.backend import (
+        ComputerHostClient,
+        ComputerHostError,
+        ComputerHostUnreachable,
+    )
+    from local_operator.computer_use.policy import ComputerPolicyStore
+    from local_operator.computer_use.protocol import Target
+    from local_operator.computer_use.tool import format_ax_tree
+
     policy = ComputerPolicyStore()
     target = Target(app_id=args.app, window_id=getattr(args, "window", None))
     decision = policy.evaluate_target(target, session_id="cli-observe")
     if not decision.allowed:
         print(f"Policy denied: {decision.reason}", file=sys.stderr)
         return 1
-    try:
-        obs = asyncio.run(
-            client.observe(
+
+    async def _observe() -> Any:
+        async with ComputerHostClient() as client:
+            return await client.observe(
                 target=target,
                 mode=args.mode,
                 session_id="cli-observe",
@@ -257,9 +294,21 @@ def _cmd_observe(args: argparse.Namespace) -> int:
                 max_depth=getattr(args, "max_depth", None),
                 line_budget=getattr(args, "line_budget", None),
             )
-        )
+
+    try:
+        obs = asyncio.run(_observe())
     except (ComputerHostUnreachable, ComputerHostError) as exc:
         print(f"Observe failed: {exc}", file=sys.stderr)
+        return 1
+
+    obs_app = obs.target.app_id if obs.target is not None else target.app_id
+    post_decision = policy.evaluate_target(
+        obs_app,
+        session_id="cli-observe",
+        window_title=obs.window_title,
+    )
+    if not post_decision.allowed:
+        print(f"Policy denied: {post_decision.reason}", file=sys.stderr)
         return 1
 
     if getattr(args, "json", False):
@@ -268,9 +317,9 @@ def _cmd_observe(args: argparse.Namespace) -> int:
             out["frame"].pop("data_b64", None)
         _print_json(out)
     else:
-        print(f"Observation {obs.observation_id} ({obs.target.app_id}, mode={obs.mode})")
+        print(f"Observation {obs.observation_id} ({obs_app}, mode={obs.mode})")
         if obs.tree is not None:
-            print(format_ax_tree(obs.tree))
+            print(format_ax_tree(obs.tree, max_lines=getattr(args, "line_budget", None) or 120))
         if obs.frame is not None:
             mv = obs.frame.geometry.model_visible
             nat = obs.frame.geometry.native
@@ -282,7 +331,16 @@ def _cmd_observe(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    client = ComputerHostClient()
+    import asyncio
+
+    from local_operator.computer_use.backend import (
+        ComputerHostClient,
+        ComputerHostError,
+        ComputerHostUnreachable,
+    )
+    from local_operator.computer_use.policy import ComputerPolicyStore
+    from local_operator.computer_use.protocol import Target, validate_action
+
     policy = ComputerPolicyStore()
     target = Target(app_id=args.app, window_id=getattr(args, "window", None))
     decision = policy.evaluate_target(target, session_id="cli-run")
@@ -295,15 +353,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"Invalid action JSON: {exc}", file=sys.stderr)
         return 2
-    try:
-        receipt = asyncio.run(
-            client.act(
+
+    async def _act() -> Any:
+        async with ComputerHostClient() as client:
+            return await client.act(
                 action=parsed,
+                target=target,
                 settle=args.settle,
                 session_id="cli-run",
                 lease_id=getattr(args, "lease_id", None),
             )
-        )
+
+    try:
+        receipt = asyncio.run(_act())
     except (ComputerHostUnreachable, ComputerHostError) as exc:
         print(f"Run failed: {exc}", file=sys.stderr)
         return 1
@@ -319,6 +381,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_approvals(args: argparse.Namespace) -> int:
+    from local_operator.computer_use.policy import ComputerPolicyStore, PolicyError
+
     store = ComputerPolicyStore()
     action = getattr(args, "approvals_action", None) or "list"
     if action == "list":
