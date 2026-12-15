@@ -21,6 +21,7 @@ from local_operator.mcp.config import (
     owned_scope_for_source,
     remove_server,
 )
+from local_operator.mcp.connection_failure import failure_fields, failure_for
 from local_operator.mcp.grants import login_allowed, resolve_server, run_grant
 
 
@@ -264,6 +265,8 @@ class McpOperations:
                     await work(op)
             except asyncio.CancelledError:
                 op["status"] = "cancelled"
+                # Test may have finished its dial and still be tearing down.
+                op.pop("connection_failure", None)
                 raise
             except TimeoutError:
                 op["status"] = "failed"
@@ -425,6 +428,13 @@ class MCPDesktop:
                         ),
                     },
                     "status": status,
+                    # A retry timer already reads "connecting" even though the
+                    # last attempt failed. Don't hide that evidence from Reconnect.
+                    **failure_fields(
+                        failure_for(manager, name)
+                        if status != "connected" and name in loaded
+                        else None
+                    ),
                     "tool_count": len(manager.get_server_tools(name)),
                     # Additive, for the catalog's live overlay: whether THIS
                     # runtime loaded the server at all (one added after the

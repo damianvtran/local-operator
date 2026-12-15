@@ -57,6 +57,7 @@ from local_operator.mcp.catalog import (
     describe_servers,
     public_reason,
 )
+from local_operator.mcp.connection_failure import failure_fields, failure_for
 from local_operator.mcp.desktop import (
     MCPControl,
     McpOperations,
@@ -375,6 +376,7 @@ class McpHost:
 
         status: str
         reason: str | None = None
+        connection_failure = None
         count: int | None = None
         try:
             await manager.connect_configured_server(name, interactive=False)
@@ -396,6 +398,7 @@ class McpHost:
             else:
                 status = "error"
             reason = public_reason(text)
+            connection_failure = failure_for(manager, name)
         if self._facts_epoch == epoch:
             self._remember_probe(
                 cwd,
@@ -403,6 +406,7 @@ class McpHost:
                 ProbeResult(
                     status=status,  # type: ignore[arg-type]
                     reason=reason,
+                    connection_failure=connection_failure,
                     tool_count=count,
                     observed_at=time.time(),
                     digest=digest,
@@ -410,6 +414,7 @@ class McpHost:
             )
         op["status"] = "complete" if status == "connected" else "failed"
         op["message"] = reason
+        op.update(failure_fields(connection_failure))
 
     def _remember_probe(self, cwd: str, name: str, probe: ProbeResult) -> None:
         """Store one probe, and prune the ones the catalog would now ignore.

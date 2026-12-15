@@ -74,6 +74,7 @@ from local_operator.mcp.config import (
     tool_enabled_by_config,
     validate_server_config,
 )
+from local_operator.mcp.connection_failure import ConnectionFailure, failure_fields
 from local_operator.paths import config_dir
 
 #: How long a Test / sign-in outcome stays the row's answer. Long enough that
@@ -138,6 +139,7 @@ class ProbeResult:
     tool_count: int | None
     observed_at: float
     digest: str
+    connection_failure: ConnectionFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,7 @@ class LiveFacts:
     status: str
     tool_count: int
     failure: str | None = None
+    connection_failure: ConnectionFailure | None = None
 
 
 _URL_USERINFO = re.compile(r"(?i)\b(https?://)[^/\s@]+@")
@@ -596,6 +599,7 @@ def _row(
     status: CatalogStatus
     reason: str | None = None
     observed: float | None = None
+    connection_failure: ConnectionFailure | None = None
     basis: str
     tool_count: int | None = None
     tool_basis: str | None = None
@@ -619,6 +623,8 @@ def _row(
         status, basis = "connecting", "operation"
     elif facts is not None:
         basis, observed = "live", now
+        if facts.status != "connected":
+            connection_failure = facts.connection_failure
         if facts.status == "connected":
             status, tool_count, tool_basis = "connected", facts.tool_count, "live"
         elif facts.status == "connecting":
@@ -626,12 +632,14 @@ def _row(
         elif facts.status == "auth-required":
             status = "needs_sign_in"
             reason = public_reason(facts.failure)
-        elif facts.failure:
+        elif facts.failure or connection_failure:
             status, reason = "error", public_reason(facts.failure)
         else:
             status = "not_started"
     elif probe is not None and probe.digest == digest and now - probe.observed_at <= PROBE_TTL_S:
         status, reason, basis, observed = probe.status, probe.reason, "probe", probe.observed_at
+        if probe.status != "connected":
+            connection_failure = probe.connection_failure
         if probe.tool_count is not None and probe.status == "connected":
             tool_count, tool_basis = probe.tool_count, "probe"
     else:
@@ -722,6 +730,7 @@ def _row(
         },
         "status": status,
         "status_reason": reason,
+        **failure_fields(connection_failure),
         "credential_state": credential_state,
         "credential_reason": credential_reason,
         "status_observed_at": observed,
@@ -870,6 +879,7 @@ def live_facts_from_snapshot(rows: object) -> dict[str, LiveFacts]:
             status=status,
             tool_count=count if isinstance(count, int) else 0,
             failure=failure if isinstance(failure, str) else None,
+            connection_failure=ConnectionFailure.from_wire(row.get("connection_failure")),
         )
     return facts
 
