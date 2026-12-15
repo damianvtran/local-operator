@@ -43,7 +43,7 @@ normal picker open therefore re-reads only the handful of sessions that have
 actually changed since the last one, which is why the index can be built
 synchronously without the picker stalling.
 
-**Search is lexical — substring plus BOUNDED soft matching, not semantic.** No
+**Digest search is lexical — substring plus bounded soft matching.** No
 embedding model, no vector store: a provider call to open a picker would be
 slower than the thing it is searching, would fail offline, and would spend
 money per keystroke, and a local embedding model is the heaviest dependency
@@ -69,14 +69,11 @@ changed partway through and was re-titled — is findable by the subject it ende
 on, which is the human's own summary of what it became. This is how "find by
 meaning" is served honestly without a vector model.
 
-**What this does NOT do.** It is not a full-text index. :data:`SCAN_BYTES`
-bounds how much of each conversation's BODY is represented, so a phrase that
-appears only deep inside a long session and never in its title may not be
-found; see that constant for the measured recall and why the bound is where it
-is. Full-text recall past the scan window, and true vector semantics, are both
-deferred follow-ups behind a dependency-approval gate. The guarantee offered
-here is "findable by what the conversation was about", not "findable by any
-word ever typed in it".
+**This digest is not the full-text index.** :data:`SCAN_BYTES` bounds how
+much of each conversation's body it represents. Store search can also consult
+:mod:`local_operator.session.deep_search`, which indexes content beyond this
+window asynchronously. Its inputs come from the same visible, readable sources
+as the digests; the picker need not wait for it or scan whole transcripts.
 """
 
 from __future__ import annotations
@@ -88,7 +85,8 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.atomic_files import atomic_write_text
-from local_operator.resume import TITLE_SIDECAR_NAME, read_title_names
+from local_operator.resume import TITLE_SIDECAR_NAME, SearchScan, read_title_names
+from local_operator.stat_cache import StatFileCache
 
 #: Characters of prose kept per session. Enough to hold the subject matter of a
 #: long conversation's opening stretch — the part that says what the session was
@@ -112,9 +110,8 @@ DIGEST_CHARS = 4_000
 #: it opens, and the whole store has to be digestible inside a frame. Raising
 #: the window trades that budget for recall of words that appear only deep in a
 #: long conversation, which is the weaker half of the reported problem — the
-#: reported failure was not being able to find a session by its SUBJECT. If
-#: full-text recall is wanted later it belongs in a real index built off the
-#: hot path, not in a bigger synchronous read.
+#: reported failure was not being able to find a session by its SUBJECT.
+#: Deep search does that extra work off the hot path instead.
 SCAN_BYTES = 256_000
 
 #: Where the index is written, under the cache directory rather than in any
@@ -275,17 +272,32 @@ def _texts(content: object) -> list[str]:
     return out
 
 
-def _physical_source(session_dir: Path) -> tuple[Path, str | None]:
-    """The file holding this session's body, and its archive codec (``None`` = plain).
-
-    THE single answer to "where is the transcript", so ``build_index`` and the
-    reader tier cannot disagree. Imported lazily rather than at module scope:
-    ``session.compression`` is stdlib-only by contract, and this module is
-    imported by the picker before anything needs a codec at all.
-    """
+def _physical_source(
+    session_dir: Path, scan: SearchScan | None
+) -> tuple[Path, str | None, os.stat_result, os.stat_result | None] | None:
+    """Resolve in reader order, keeping the stat that already proved the file exists."""
     from local_operator.session import compression
 
-    return compression.transcript_source(session_dir)
+    # Only the listing from THIS search may lend its observations. Callers
+    # supplying their own rows (or missing a probe) take the independent path.
+    files = scan.pop(session_dir, None) if scan is not None else None
+    if files is not None:
+        name, info, title = files
+    else:
+        try:
+            observed = compression.observe_transcript_source(session_dir)
+        except OSError:
+            return None
+        if observed is None:
+            return None
+        name, info = observed
+        try:
+            title = (session_dir / TITLE_SIDECAR_NAME).stat()
+        except OSError:
+            title = None
+    path = session_dir / name
+    codec = None if name == compression.PLAIN_FILENAME else compression._codec_for(path)
+    return path, codec, info, title
 
 
 def _digest_archive_head(session_dir: Path) -> tuple[str, bool]:
@@ -306,24 +318,26 @@ def _digest_archive_head(session_dir: Path) -> tuple[str, bool]:
     return _digest_text(head.decode("utf-8", errors="replace")), True
 
 
-def _load(path: Path) -> dict[str, Any]:
-    """The cached index, or an empty one when it is absent, stale or corrupt.
+# A picker uses one store at a time. Keep only its last parsed, multi-MB
+# document; other stores may evict it, never borrow it. The file's identity is
+# checked on every lookup, including after another process replaces the index.
+_INDEX_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=1)
 
-    Every failure yields an empty index rather than raising. This is a cache:
-    the worst a bad file may cost is a rebuild, never the picker.
-    """
+
+def _read_index(path: Path) -> dict[str, Any] | None:
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}
-    try:
-        loaded = json.loads(raw)
-    except ValueError:
-        return {}
+        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
     if not isinstance(loaded, dict) or loaded.get("version") != INDEX_VERSION:
-        return {}
+        return None
     entries = loaded.get("entries")
-    return entries if isinstance(entries, dict) else {}
+    return entries if isinstance(entries, dict) else None
+
+
+def _load(path: Path) -> dict[str, Any]:
+    """Read-only snapshot, empty on failure. Both writers replace entries, never mutate them."""
+    return _INDEX_CACHE.get_or_load(path, _read_index) or {}
 
 
 def _save(path: Path, entries: dict[str, Any]) -> None:
@@ -349,14 +363,22 @@ def _save(path: Path, entries: dict[str, Any]) -> None:
         return
 
 
-def build_index(config_dir: Path, session_ids: list[str]) -> dict[str, str]:
+def build_index(
+    config_dir: Path,
+    session_ids: list[str],
+    *,
+    sources: dict[str, tuple[Path, str | None, int, int]] | None = None,
+    scan: SearchScan | None = None,
+) -> dict[str, str]:
     """``{session_id: digest}`` for ``session_ids``, reusing what is still valid.
 
     Only sessions whose transcript has changed since the cached entry was
-    written are re-digested, keyed on ``(size, mtime)``. That pair is what
-    makes calling this on every picker open affordable: a store where nothing
-    changed costs one file read, and the common case — one session appended to
-    since the last open — costs one re-digest.
+    written are re-digested. An unchanged store needs only metadata probes
+    after the parsed index is warm. If requested, ``sources`` receives this
+    call's readable physical sources (path, codec, size, mtime_ns) for deep
+    search, never the other sessions retained in the on-disk digest cache.
+    ``scan`` consumes the file stats collected by this query's row listing;
+    never retain those observations or pass them across queries.
 
     Entries for sessions this call was NOT asked about are PRESERVED. The
     previous behaviour rebuilt the file from the requested ids alone, which
@@ -377,55 +399,50 @@ def build_index(config_dir: Path, session_ids: list[str]) -> dict[str, str]:
     prune-to-requested behaviour because the docstring sounds prudent
     reintroduces the daemon thrash.
     """
+    if sources is not None:
+        sources.clear()
     cached = _load(index_path(config_dir))
-    # Seed from the cache rather than from scratch, then update only the ids
-    # this call was asked about (see the docstring): this is what preserves a
-    # wide caller's entries across a narrow caller.
     sessions_root = config_dir / "sessions"
+    # The transcript probe below already proves its directory exists. Only
+    # unrequested entries need a separate disposal check (e.g. a narrow page
+    # after a full-store query). They never feed digests or sources here.
+    requested = set(session_ids)
     entries: dict[str, Any] = {
         sid: entry
         for sid, entry in cached.items()
-        # The replacement bound for the pruning removed above: an entry whose
-        # session directory is gone can never be valid again, and a session
-        # only leaves the store by explicit disposal now. One stat per cached
-        # entry (~5 ms at 2700) buys a cache that tracks the live store
-        # instead of growing across every session that ever existed.
-        if isinstance(entry, dict) and os.path.isdir(os.path.join(sessions_root, sid))
+        if sid not in requested
+        and isinstance(entry, dict)
+        and os.path.isdir(os.path.join(sessions_root, sid))
     }
     digests: dict[str, str] = {}
     for session_id in session_ids:
-        session_dir = config_dir / "sessions" / session_id
-        # The PHYSICAL source: the plain transcript, or the compressed archive
-        # when compression has run. Using the plain name here would stat a file
-        # that no longer exists and drop a compressed session out of body search
-        # entirely — the regression this resolver exists to stop.
-        transcript, codec = _physical_source(session_dir)
-        try:
-            stat = transcript.stat()
-        except OSError:
-            # Vanished mid-scan (retention sweeps run concurrently). Skip it
-            # rather than caching an empty digest that would then be treated as
-            # valid if the file came back. The seeded entry is dropped with it:
-            # a transcript that cannot be stat'd cannot have its signature
-            # confirmed, and keeping a stale digest under a live directory
-            # would serve search results for a body that no longer exists.
-            entries.pop(session_id, None)
+        session_dir = sessions_root / session_id
+        source = _physical_source(session_dir, scan)
+        if source is None:
+            # Vanished or unreadable mid-scan. No stale entry survives even
+            # when the session directory itself is still present.
             continue
+        transcript, codec, stat, title = source
         # The title sidecar's mtime joins the signature so a RENAME re-folds the
         # digest even when the transcript is byte-identical (a rename appends to
         # the transcript too, but the sidecar is the authoritative source of the
         # names folded below, and keying on it makes the invalidation explicit).
         # ``0`` when there is no sidecar yet, so a pre-sidecar session keys the
         # same way it did under v1 until its backfill or next rename writes one.
-        try:
-            title_mtime = (session_dir / TITLE_SIDECAR_NAME).stat().st_mtime
-        except OSError:
-            title_mtime = 0
-        signature = [stat.st_size, stat.st_mtime, title_mtime]
+        signature = [stat.st_size, stat.st_mtime, title.st_mtime if title else 0]
+        # Detect atomic replacement at the same mtime and changes in read
+        # permissions too. Keep the v3 signature so existing digest and
+        # record_archive entries can acquire this proof without a full decode.
+        identity = [stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_mode]
+        if title is not None:
+            identity.extend(
+                [title.st_dev, title.st_ino, title.st_size, title.st_mtime_ns, title.st_mode]
+            )
         previous = cached.get(session_id)
         if (
             isinstance(previous, dict)
             and previous.get("signature") == signature
+            and previous.get("identity", identity) == identity
             # The codec joins the reuse test: a session that has just been
             # compressed has a NEW physical signature, but an entry the pass
             # already rewrote in place (``record_archive``) matches on both and
@@ -435,13 +452,15 @@ def build_index(config_dir: Path, session_ids: list[str]) -> dict[str, str]:
             and isinstance(previous.get("digest"), str)
         ):
             digest = previous["digest"]
+            entries[session_id] = (
+                previous if "identity" in previous else {**previous, "identity": identity}
+            )
         else:
             # Prepend the human's own summary of what the session became — its
             # title and every past name — to the body digest. This is what makes
             # a topic-pivot session findable by the subject it ended on rather
             # than only the one it opened with, WITHOUT enlarging the 256 KB scan
-            # window (see SCAN_BYTES: full-transcript recall is a deferred
-            # follow-up, not this change). Sliced with headroom so the folded
+            # window (deep search runs separately). Sliced with headroom so the folded
             # names always survive the DIGEST_CHARS cap the opening stretch would
             # otherwise fill.
             names = read_title_names(session_dir)
@@ -460,9 +479,15 @@ def build_index(config_dir: Path, session_ids: list[str]) -> dict[str, str]:
                 # make the row findable) and leave the cache alone so the next
                 # open re-reads. Same rule as ``resume._session_origin_read``.
                 digests[session_id] = digest
-                entries.pop(session_id, None)
                 continue
-        entries[session_id] = {"signature": signature, "codec": codec, "digest": digest}
+            entries[session_id] = {
+                "signature": signature,
+                "identity": identity,
+                "codec": codec,
+                "digest": digest,
+            }
+        if sources is not None:
+            sources[session_id] = (transcript, codec, stat.st_size, stat.st_mtime_ns)
         digests[session_id] = digest
     if entries != cached:
         _save(index_path(config_dir), entries)

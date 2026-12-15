@@ -3238,14 +3238,12 @@ async def search_sessions(
 ):
     """Past conversations matching ``q`` by name, id, or what was SAID in them.
 
-    The same search the CLI's ``/resume`` picker runs, through the one
-    implementation the picker and the phone daemon share
-    (``session_search.search_store``): name and id as exact case-insensitive
-    substrings over the haystack the row is RENDERED with, plus the cached body
-    digest index for an exact conversation match, plus a bounded soft tier
-    (prefix, word-order, edit distance <= 2 on words of 4+ characters) when the
-    query is not already precisely answered. Results come back best-first with
-    the tier and the reason attached.
+    ``session_search.search_store`` ranks the whole visible store before
+    applying ``limit``. It searches titles, ids, past names and conversation
+    text, including related word forms, reordered terms and conservative typo
+    matches. Indexed later turns supplement the opening digest as background
+    indexing catches up. Results come back best-first; the coarse match tier
+    and body marker explain each hit rather than defining a client-side sort.
 
     **Declared BEFORE ``/v1/desktop/sessions/{session_id}``** and that order is
     load-bearing: FastAPI matches routes in declaration order, so a parent route
@@ -3253,10 +3251,8 @@ async def search_sessions(
     snapshot of a session literally named "search" (a 404, in practice) instead
     of an answer.
 
-    The scan and the index build run off the event loop — they read every
-    session directory's head and one cache file — while ``q`` is bounded at 256
-    characters because the query is only ever a user's typing, and an unbounded
-    one would be projected into every digest comparison.
+    The scan and index lookup run off the event loop. ``q`` is bounded at 256
+    characters because the query is projected into every digest comparison.
 
     ``include_archived`` defaults FALSE and the default is the contract: an
     archived conversation is not a search result, which is why the archive had
