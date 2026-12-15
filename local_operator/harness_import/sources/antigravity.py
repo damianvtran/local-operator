@@ -137,9 +137,20 @@ def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
         raise UnsupportedBody(f"antigravity_transcript_exceeds_import_cap: line {line}")
     if not raw.strip():
         return None
+    ambiguous = False
+
+    def decode_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        # Preserve the existing chat decoder's last value, but don't let an
+        # overwritten field (even in another step) authorize a local team.
+        nonlocal ambiguous
+        result = dict(items)
+        ambiguous |= len(items) != len(result)
+        return result
+
     try:
         record = json.loads(
             raw.decode("utf-8"),
+            object_pairs_hook=decode_object,
             parse_constant=_invalid_json_constant,
             parse_float=_finite_json_float,
         )
@@ -202,6 +213,8 @@ def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
         if request is None:
             raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
         step.content, step.team_key = request
+    if ambiguous:
+        step.team_key = ""  # Veto the entire journal, not just this row.
     return step
 
 
@@ -230,7 +243,7 @@ def _team_key(request: str, metadata: str) -> str | None:
     prompt = request.lstrip()
     command = _SLASH_COMMAND.match(prompt)
     if not command:
-        return None
+        return "" if _SKILL_TAG.search(metadata) else None
     if _SLASH_COMMAND.match(prompt[command.end() :].lstrip()):
         return ""  # Multiple leading commands are not a single nomination.
     key = command[1].casefold()
@@ -253,7 +266,10 @@ def _parse_request(content: str) -> tuple[str, str | None] | None:
     settings_start, settings_end = "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"
     wrapper = content.lstrip()
     if not wrapper.startswith(prefix):
-        return content, None
+        return content, "" if _SLASH_COMMAND.match(wrapper) else None
+    # Extra tags may be literal user text. Keep that text, but a second
+    # possible request must veto nomination, even alongside a valid turn.
+    single_request = wrapper.count(prefix) == wrapper.count(end) == 1
     body = wrapper[len(prefix) :].rstrip()
     boundaries = _META_BOUNDARY.finditer(body)
     boundary = next(boundaries, None)
@@ -262,7 +278,7 @@ def _parse_request(content: str) -> tuple[str, str | None] | None:
         if not body.endswith(end):
             return None
         request = body[: -len(end)]
-        return request, _team_key(request, "")
+        return request, _team_key(request, "") if single_request else ""
     # The native journal separates the tags with a newline, not inline. Two
     # such separators are indistinguishable; never guess which ends the prompt.
     if next(boundaries, None) is not None:
@@ -283,7 +299,7 @@ def _parse_request(content: str) -> tuple[str, str | None] | None:
             return None
     else:
         return None
-    return request, _team_key(request, metadata)
+    return request, _team_key(request, metadata) if single_request else ""
 
 
 def _is_message(step: _Step) -> bool:

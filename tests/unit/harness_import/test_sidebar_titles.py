@@ -88,7 +88,7 @@ async def test_omp_slot_survives_a_hidden_title_change(isolated, sampled):
     await _round_trip(service, config, "omp", sid, "Current")
 
 
-def _index_line(sid, name, updated="2026-03-01T00:00:00Z"):
+def _index_line(sid, name, updated: str | None = "2026-03-01T00:00:00Z"):
     return json.dumps({"id": sid, "thread_name": name, "updated_at": updated}) + "\n"
 
 
@@ -112,6 +112,8 @@ async def test_codex_sidebar_rename_is_metadata_not_history(codex_store, indexed
     with index.open("a") as out:
         out.write(_index_line(sid, "  Revised\nheading  ", "2026-02-01T00:00:00Z"))
         out.write(_index_line(sid, " ") + _index_line(sid, 1) + _index_line([], "Bad ID"))
+        for duplicate in ('"id":"codex-rollback"', '"thread_name":"Other"'):
+            out.write("{" + duplicate + "," + _index_line(sid, "Conflicting")[1:])
         out.write(_index_line(sid, "Missing timestamp", None) + '[]\n{"partial":')
     before = index.read_bytes(), index.stat().st_mtime_ns
     for stale in ("Stale heading", "First name", "Orphan"):

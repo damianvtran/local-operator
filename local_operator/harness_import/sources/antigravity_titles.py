@@ -5,9 +5,9 @@ Schema: https://seanthegeek.net/doubleagent/research/antigravity.html#summaries-
 
 from __future__ import annotations
 
+import io
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import tempfile
@@ -56,7 +56,7 @@ def _snapshot(root: int, files: _State, directory: Path) -> None:
                 raise OSError("summary file replaced")
             remaining = stamp[0]
             while remaining:
-                chunk = source.read(min(remaining, shutil.COPY_BUFSIZE))
+                chunk = source.read(min(remaining, io.DEFAULT_BUFFER_SIZE))
                 if not chunk:
                     raise OSError("short summary file")
                 out.write(chunk)

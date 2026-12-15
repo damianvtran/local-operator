@@ -368,6 +368,13 @@ def _db_stamp(database: Path) -> tuple[tuple[int, ...] | None, ...]:
     )
 
 
+def _index_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    entry = dict(items)
+    if len(entry) != len(items):
+        raise ValueError  # An ambiguous row must not supersede a usable name.
+    return entry
+
+
 def _sidebar_titles(root: Path, source_ids: Collection[str]) -> dict[str, str]:
     """Join Codex's optional name journal to known IDs, never discover from it."""
     if not source_ids:
@@ -382,7 +389,7 @@ def _sidebar_titles(root: Path, source_ids: Collection[str]) -> dict[str, str]:
     titles: dict[str, str] = {}
     for line in io.BytesIO(data):
         try:
-            entry = json.loads(line.decode("utf-8"))
+            entry = json.loads(line.decode("utf-8"), object_pairs_hook=_index_object)
         except (ValueError, RecursionError):
             continue
         if not isinstance(entry, dict) or not isinstance(entry.get("updated_at"), str):

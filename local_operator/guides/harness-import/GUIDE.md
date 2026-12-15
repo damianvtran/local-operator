@@ -213,9 +213,10 @@ Without a usable title the importer tries a user request, then a visible reply.
 
 A leading `/name` in a wrapped user request can select an existing Local Operator
 team by name or alias, ignoring case. A native skill marker must agree if present;
-its path is never opened. Only the local team's canonical name is saved on a new
-session. Missing, conflicting or unreadable team information leaves an ordinary
-conversation. Re-importing into the same session preserves later team changes.
+its path is never opened. A new session binds to the local team's identity, so a
+replacement team cannot inherit the conversation by reusing the name. Missing,
+conflicting or unreadable team information leaves an ordinary conversation.
+Re-importing into the same session preserves later team changes.
 
 The adapter does not read arbitrary exports or stream formats, follow attachment
 URIs, import unverified media payloads, or migrate Antigravity memory or settings.
