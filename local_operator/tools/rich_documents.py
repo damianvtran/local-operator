@@ -31,6 +31,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import posixpath
 import re
 import shutil
 import tempfile
@@ -191,7 +192,7 @@ def _detect_rich_kind(
                 if len(infos) > OOXML_MAX_ENTRIES:
                     # Let OOXML reader emit the explicit ZIP-bomb error for Office files.
                     return ooxml_kind
-                names = {info.filename.lstrip("/").lower() for info in infos}
+                names = {posixpath.normpath(info.filename.lstrip("/")).lower() for info in infos}
                 if ooxml_kind == "xlsx" and "xl/workbook.xml" in names:
                     return "xlsx"
                 if ooxml_kind == "pptx" and "ppt/presentation.xml" in names:
@@ -422,20 +423,16 @@ def _size_limit_error(
     size: int,
     limit: int,
     suffix: str,
+    redact: Callable[[str], str] | None = None,
 ) -> ToolResult:
-    return ToolResult(
-        tool_call_id=tool_call_id,
-        tool_name="read",
-        content=[
-            TextContent(
-                text=(
-                    f"Rich document too large to read ({size} bytes; limit {limit} bytes): "
-                    f"{path}."
-                )
-            )
-        ],
-        details={"path": str(path), "range": "error", "rich_document": suffix},
+    return _rich_result(
+        tool_call_id,
+        f"Rich document too large to read ({size} bytes; limit {limit} bytes): {path}.",
+        path=path,
+        range_key="error",
+        suffix=suffix,
         is_error=True,
+        redact=redact,
     )
 
 
@@ -487,10 +484,16 @@ def _read_pdf(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_DOC_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_DOC_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     try:
@@ -503,6 +506,7 @@ def _read_pdf(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     try:
@@ -526,6 +530,7 @@ def _read_pdf(
                     range_key="encrypted",
                     suffix=suffix,
                     is_error=True,
+                    redact=redact,
                 )
         total_pages = len(reader.pages)
     except Exception as exc:  # noqa: BLE001
@@ -536,6 +541,7 @@ def _read_pdf(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     if total_pages <= 0:
@@ -546,6 +552,7 @@ def _read_pdf(
             range_key="empty",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     default_window = DEFAULT_VISUAL_WINDOW_PAGES if visual else DEFAULT_PDF_WINDOW_PAGES
@@ -568,6 +575,7 @@ def _read_pdf(
             range_key=f"pages:{range_spec}",
             suffix=suffix,
             useless=True,
+            redact=redact,
         )
 
     page_numbers = list(range(start, end + 1))
@@ -684,10 +692,16 @@ def _read_xlsx(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_DOC_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_DOC_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     row_start = 1
@@ -727,6 +741,7 @@ def _read_xlsx(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     sheet_inv = ", ".join(f"{s.name} [{s.row_count}x{s.col_count}]" for s in inspection.sheets)
@@ -849,10 +864,16 @@ def _read_pptx(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_DOC_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_DOC_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     inspection = inspect_pptx(path, max_file_bytes=MAX_RICH_DOC_BYTES)
@@ -865,6 +886,7 @@ def _read_pptx(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     total_slides = len(inspection.slides)
@@ -891,6 +913,7 @@ def _read_pptx(
             range_key=f"slides:{range_spec}",
             suffix=suffix,
             useless=True,
+            redact=redact,
         )
 
     window_slides = inspection.slides[start - 1 : end]
@@ -980,10 +1003,16 @@ def _read_docx(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_DOC_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_DOC_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     inspection = inspect_docx(path, max_file_bytes=MAX_RICH_DOC_BYTES)
@@ -997,6 +1026,7 @@ def _read_docx(
                 range_key="error",
                 suffix=suffix,
                 is_error=True,
+                redact=redact,
             )
 
     total_blocks = len(inspection.blocks)
@@ -1069,6 +1099,7 @@ def _read_docx(
             range_key=f"blocks:{range_spec}",
             suffix=suffix,
             useless=True,
+            redact=redact,
         )
 
     if start == 1 and inspection.headers:
@@ -1139,10 +1170,16 @@ def _read_video(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_VIDEO_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_VIDEO_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_VIDEO_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     pages_arg: list[int] | None = None
@@ -1172,6 +1209,7 @@ def _read_video(
             range_key=f"frames:{frame_key}",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     finalized = _finalize_preview_images(preview.images, max_edge=IMAGE_SCREEN_MAX_EDGE)
@@ -1183,6 +1221,7 @@ def _read_video(
             range_key=f"frames:{frame_key}",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     # Rewrite verifier_preview's internal ``render_preview`` hint to native ``read`` syntax.
@@ -1222,10 +1261,16 @@ def _read_ics(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_DOC_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_DOC_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     try:
@@ -1238,6 +1283,7 @@ def _read_ics(
             range_key="error",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
 
     inspection = inspect_ics(content, path=str(path))
@@ -1326,10 +1372,16 @@ def _read_visual_image_format(
             range_key="visual",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     if st.st_size > MAX_RICH_DOC_BYTES:
         return _size_limit_error(
-            tool_call_id, path, size=st.st_size, limit=MAX_RICH_DOC_BYTES, suffix=suffix
+            tool_call_id,
+            path,
+            size=st.st_size,
+            limit=MAX_RICH_DOC_BYTES,
+            suffix=suffix,
+            redact=redact,
         )
 
     preview = render_deliverable_preview(
@@ -1346,6 +1398,7 @@ def _read_visual_image_format(
             range_key="visual",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     finalized = _finalize_preview_images(preview.images, max_edge=IMAGE_SCREEN_MAX_EDGE)
     if not finalized:
@@ -1356,6 +1409,7 @@ def _read_visual_image_format(
             range_key="visual",
             suffix=suffix,
             is_error=True,
+            redact=redact,
         )
     return _rich_result(
         tool_call_id,

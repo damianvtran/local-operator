@@ -28,8 +28,8 @@ All OOXML archive reads enforce ZIP-bomb and XXE defenses before XML parsing:
   streaming (defending against spoofed central-directory sizes).
 * Maximum 48 MiB total uncompressed XML read per archive.
 * Reject compression ratios ``> 100x`` for entries exceeding 1 MiB uncompressed.
-* Reject ``<!ENTITY`` declarations (case-insensitive, including UTF-16 BOM payloads)
-  before passing bytes to :func:`xml.etree.ElementTree.fromstring`.
+* Reject ``<!ENTITY`` declarations (case-insensitive, including BOM-less UTF-16
+  and UTF-32 payloads) before passing bytes to :func:`xml.etree.ElementTree.fromstring`.
 """
 
 from __future__ import annotations
@@ -101,9 +101,10 @@ TEXT_SYNTAX_EXTENSIONS: frozenset[str] = (
 #: CommonMark code-fence matcher for markdown checklist scanning.
 _MD_FENCE_RE = re.compile(r"^\s*(?P<fence>(?P<char>`|~)(?P=char){2,})(?P<info>.*)$")
 #: Explicit pass/fail audit checklist markers (`- [p]` / `- [f]`, case-insensitive).
-_MD_AUDIT_MARKER_RE = re.compile(r"^\s*[-*+]\s+\[[pPfF]\]")
+#: Trailing whitespace/EOL prevents false positives on bulleted links like `- [P](url)`.
+_MD_AUDIT_MARKER_RE = re.compile(r"^\s*[-*+]\s+\[[pPfF]\](?:\s|$)")
 #: Unchecked markdown task list item (`- [ ]`).
-_MD_UNCHECKED_ITEM_RE = re.compile(r"^\s*[-*+]\s+\[\s\]\s*(.*)$")
+_MD_UNCHECKED_ITEM_RE = re.compile(r"^\s*[-*+]\s+\[\s\](?:\s+(.*)|$)")
 
 #: OOXML cell reference (`A1`, `AA42`).
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
@@ -284,14 +285,21 @@ def format_libreoffice_recalc_hint(path: str | Path) -> str:
     """Return a lock-safe isolated-profile LibreOffice recalculation one-liner.
 
     Using an isolated ``-env:UserInstallation`` avoids colliding with a desktop
-    LibreOffice session or leaving lock files in the workspace.
+    LibreOffice session or leaving lock files in the workspace. Preserves VBA
+    macros for ``.xlsm`` workbooks and matches LibreOffice's lowercase output
+    extension on case-sensitive filesystems (e.g. ``.XLSX`` -> ``.xlsx``).
     """
-    quoted = shlex.quote(str(path))
+    p = Path(path)
+    is_xlsm = p.suffix.lower() == ".xlsm"
+    out_ext = "xlsm" if is_xlsm else "xlsx"
+    convert_spec = shlex.quote("xlsm:Calc MS Excel 2007 VBA XML") if is_xlsm else "xlsx"
+    quoted_out = shlex.quote(f"{p.stem}.{out_ext}")
+    quoted_path = shlex.quote(str(path))
     return (
         "tmpdir=$(mktemp -d) && "
         'soffice --headless -env:UserInstallation=file://"$tmpdir/prof" '
-        f'--convert-to xlsx --outdir "$tmpdir" {quoted} && '
-        f'mv "$tmpdir/$(basename {quoted})" {quoted} && '
+        f'--convert-to {convert_spec} --outdir "$tmpdir" {quoted_path} && '
+        f'mv -- "$tmpdir"/{quoted_out} {quoted_path} && '
         'rm -rf "$tmpdir"'
     )
 
@@ -306,7 +314,10 @@ def xlsx_has_charts(path: Path, *, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES)
             infos = zf.infolist()
             if len(infos) > OOXML_MAX_ENTRIES:
                 return False
-            return any(_XLSX_CHART_RE.match(info.filename.lstrip("/")) for info in infos)
+            return any(
+                _XLSX_CHART_RE.match(posixpath.normpath(info.filename.lstrip("/")))
+                for info in infos
+            )
     except (OSError, zipfile.BadZipFile):
         return False
 
@@ -366,14 +377,22 @@ def _check_entity_bytes(raw: bytes) -> bool:
     """Return True if ``raw`` contains a forbidden ``<!ENTITY`` declaration."""
     if b"<!entity" in raw.lower():
         return True
-    # Guard UTF-16 BOM payloads whose ASCII characters are NUL-interleaved.
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            decoded = raw.decode("utf-16", errors="ignore")
-        except UnicodeError:
-            decoded = ""
-        if "<!entity" in decoded.lower():
-            return True
+    # Guard NUL-interleaved encodings: Expat auto-detects BOM-less UTF-16LE/BE
+    # per XML 1.0 Appendix F.1 (plus BOM-prefixed UTF-16 and UTF-32). Checking
+    # ``b"\\x00" in raw`` keeps zero overhead on normal UTF-8 XML.
+    if b"\x00" in raw:
+        encodings: tuple[str, ...] = (
+            ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+            if b"\x00\x00" in raw
+            else ("utf-16-le", "utf-16-be")
+        )
+        for enc in encodings:
+            try:
+                decoded = raw.decode(enc, errors="ignore")
+            except UnicodeError:
+                continue
+            if "<!entity" in decoded.lower():
+                return True
     return False
 
 
@@ -406,12 +425,12 @@ def _lookup_member(member_map: dict[str, zipfile.ZipInfo], target: str) -> zipfi
     norm = posixpath.normpath(target.lstrip("/"))
     if norm in member_map:
         return member_map[norm]
-    unquoted = urllib.parse.unquote(norm)
+    unquoted = posixpath.normpath(urllib.parse.unquote(norm).lstrip("/"))
     if unquoted in member_map:
         return member_map[unquoted]
-    lower_target = norm.lower()
+    lower_targets = {norm.lower(), unquoted.lower()}
     for name, info in member_map.items():
-        if name.lower() == lower_target:
+        if name.lower() in lower_targets:
             return info
     return None
 
@@ -522,7 +541,23 @@ def _parse_rels(
         target = child.attrib.get("Target", "")
         target_mode = child.attrib.get("TargetMode", "")
         external = target_mode.strip().lower() == "external"
-        resolved = target if external else resolve_ooxml_target(source_member, target)
+        if external:
+            resolved = target
+        else:
+            resolved = resolve_ooxml_target(source_member, target)
+            # Some real-world OOXML producers (Google Sheets, Apache POI, EPPlus)
+            # emit package-root-relative targets without a leading '/' (e.g.
+            # ``Target="xl/worksheets/sheet1.xml"`` inside ``xl/_rels/workbook.xml.rels``).
+            # Fall back to package-root resolution when the source-relative join
+            # misses and the cleaned target exists directly in the archive.
+            if _lookup_member(member_map, resolved) is None:
+                cleaned = target.split("#", 1)[0].strip()
+                if (
+                    cleaned
+                    and not cleaned.startswith(("/", "."))
+                    and _lookup_member(member_map, cleaned) is not None
+                ):
+                    resolved = posixpath.normpath(cleaned)
         rels.append(
             _OoxmlRel(
                 rel_id=rel_id,
@@ -1131,6 +1166,24 @@ def _extract_pptx_table(tbl: ET.Element) -> list[list[str]]:
     return rows
 
 
+def _xfrm_has_nonzero_off_or_ext(xfrm: ET.Element) -> bool:
+    """Return True if ``<a:xfrm>`` declares any non-zero or unparseable ``off``/``ext``."""
+    for tag_name, attrs in (("off", ("x", "y")), ("ext", ("cx", "cy"))):
+        el = next((c for c in xfrm if _local_name(c.tag) == tag_name), None)
+        if el is None:
+            continue
+        for attr in attrs:
+            raw_val = el.attrib.get(attr)
+            if raw_val is None:
+                continue
+            try:
+                if float(raw_val) != 0.0:
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
 def _walk_pptx_sp_tree(
     container: ET.Element,
     *,
@@ -1139,6 +1192,7 @@ def _walk_pptx_sp_tree(
     paragraphs: list[str],
     tables: list[list[list[str]]],
     boxes: list[_TextBoxGeometry],
+    collect_boxes: bool = True,
 ) -> None:
     """Collect text, tables, and transformed EMU text boxes from ``spTree``/``grpSp``."""
 
@@ -1177,7 +1231,7 @@ def _walk_pptx_sp_tree(
                     paragraphs.extend(sp_paras)
 
             # Extract axis-aligned EMU bounds for layout geometry checks.
-            if joined:
+            if collect_boxes and joined:
                 sp_pr = next((c for c in child if _local_name(c.tag) == "spPr"), None)
                 xfrm = (
                     next((c for c in sp_pr if _local_name(c.tag) == "xfrm"), None)
@@ -1234,11 +1288,25 @@ def _walk_pptx_sp_tree(
                 else None
             )
             child_transform = transform
+            child_collect_boxes = collect_boxes
             if xfrm is not None:
+                try:
+                    is_rotated = (int(xfrm.attrib.get("rot", "0")) % (360 * 60_000)) != 0
+                except ValueError:
+                    is_rotated = True
+                is_flipped = xfrm.attrib.get("flipH", "0").strip().lower() in (
+                    "1",
+                    "true",
+                ) or xfrm.attrib.get("flipV", "0").strip().lower() in ("1", "true")
                 geom = _parse_xfrm(xfrm)
                 ch_off = next((c for c in xfrm if _local_name(c.tag) == "chOff"), None)
                 ch_ext = next((c for c in xfrm if _local_name(c.tag) == "chExt"), None)
-                if geom is not None and ch_off is not None and ch_ext is not None:
+                if is_rotated or is_flipped:
+                    # Rotated/flipped group transforms remap children around the group
+                    # center/axes; keep text/table extraction but skip box collection
+                    # to avoid false-positive off-canvas clipping or overlap findings.
+                    child_collect_boxes = False
+                elif geom is not None and ch_off is not None and ch_ext is not None:
                     try:
                         gx, gy, gw, gh, _rot = geom
                         cox = float(ch_off.attrib["x"])
@@ -1248,8 +1316,14 @@ def _walk_pptx_sp_tree(
                         if cex > 0 and cey > 0:
                             mx, my, mw, mh = _map_rect(gx, gy, gw, gh)
                             child_transform = (mx, my, cox, coy, mw / cex, mh / cey)
+                        else:
+                            child_collect_boxes = False
                     except (KeyError, ValueError):
-                        pass
+                        child_collect_boxes = False
+                elif _xfrm_has_nonzero_off_or_ext(xfrm):
+                    # Non-zero group off/ext without valid chOff/chExt cannot be mapped
+                    # reliably into slide coordinates.
+                    child_collect_boxes = False
             _walk_pptx_sp_tree(
                 child,
                 transform=child_transform,
@@ -1257,6 +1331,7 @@ def _walk_pptx_sp_tree(
                 paragraphs=paragraphs,
                 tables=tables,
                 boxes=boxes,
+                collect_boxes=child_collect_boxes,
             )
 
 
@@ -1533,8 +1608,9 @@ def inspect_pptx(
                         sa = a.text.replace("\n", " ")[:28]
                         sb = b.text.replace("\n", " ")[:28]
                         # Strict blocking rule: >=40% of smaller box AND <85% of larger box,
-                        # both >=20 chars. Card containers with empty/short headers (<20 chars)
-                        # or tight card wrappers (>=85% of larger box) are excluded from blocking.
+                        # both >=20 chars. Tight wrappers, animation-swap stacks, and drop-shadow
+                        # duplicate layers (>=85% of larger box) intentionally downgrade to
+                        # non-blocking PPTX_OVERLAP_ADVISORY to preserve strict zero-FP.
                         if (
                             frac_small >= 0.40
                             and frac_large < 0.85
@@ -1990,14 +2066,19 @@ def _split_ics_content_line(line: str) -> tuple[str, dict[str, str], str] | None
     return prop_name, params, value
 
 
+_ICS_ESCAPE_RE = re.compile(r"\\([nN,;\\])")
+_ICS_ESCAPE_MAP: dict[str, str] = {
+    "n": "\n",
+    "N": "\n",
+    ",": ",",
+    ";": ";",
+    "\\": "\\",
+}
+
+
 def _unescape_ics_text(text: str) -> str:
-    return (
-        text.replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
-    )
+    """Unescape RFC 5545 TEXT escapes in one pass so ``\\\\n`` stays literal ``\\n``."""
+    return _ICS_ESCAPE_RE.sub(lambda m: _ICS_ESCAPE_MAP[m.group(1)], text)
 
 
 def _parse_ics_temporal(
@@ -2620,7 +2701,7 @@ def _check_markdown_audit_checklist(path_str: str, content: str) -> list[Integri
             continue
         unchecked_match = _MD_UNCHECKED_ITEM_RE.match(line)
         if unchecked_match is not None:
-            snippet = unchecked_match.group(1).strip()[:60]
+            snippet = (unchecked_match.group(1) or "").strip()[:60]
             unchecked.append(  # i18n: ignore model-facing prompt
                 f"line {line_no}: {snippet}" if snippet else f"line {line_no}"
             )

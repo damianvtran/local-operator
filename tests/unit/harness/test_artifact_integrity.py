@@ -10,6 +10,7 @@ from pypdf import PdfWriter
 
 from local_operator.harness.artifact_integrity import (
     OOXML_MAX_ENTRIES,
+    OoxmlSafetyError,
     check_artifact_integrity,
     check_artifacts_batch,
     check_text_syntax,
@@ -18,6 +19,7 @@ from local_operator.harness.artifact_integrity import (
     inspect_ics,
     inspect_pptx,
     inspect_xlsx,
+    safe_parse_xml_bytes,
     xlsx_has_charts,
 )
 
@@ -190,7 +192,29 @@ def test_format_libreoffice_recalc_hint_quotes_spaces_and_isolates_profile() -> 
     assert '-env:UserInstallation=file://"$tmpdir/prof"' in hint
     assert "'/tmp/Q4 Financial Model.xlsx'" in hint
     assert "--convert-to xlsx" in hint
+    assert "mv -- \"$tmpdir\"/'Q4 Financial Model.xlsx' '/tmp/Q4 Financial Model.xlsx'" in hint
     assert 'rm -rf "$tmpdir"' in hint
+
+
+def test_format_libreoffice_recalc_hint_uppercase_xlsx_xlsm_and_metachars() -> None:
+    upper = format_libreoffice_recalc_hint("/tmp/Report.XLSX")
+    assert "--convert-to xlsx" in upper
+    assert 'mv -- "$tmpdir"/Report.xlsx /tmp/Report.XLSX' in upper
+
+    xlsm = format_libreoffice_recalc_hint("/tmp/my macros.xlsm")
+    assert "--convert-to 'xlsm:Calc MS Excel 2007 VBA XML'" in xlsm
+    assert "mv -- \"$tmpdir\"/'my macros.xlsm' '/tmp/my macros.xlsm'" in xlsm
+
+    upper_xlsm = format_libreoffice_recalc_hint("/tmp/Budget.XLSM")
+    assert "--convert-to 'xlsm:Calc MS Excel 2007 VBA XML'" in upper_xlsm
+    assert 'mv -- "$tmpdir"/Budget.xlsm /tmp/Budget.XLSM' in upper_xlsm
+
+    tricky = format_libreoffice_recalc_hint("/tmp/-$HOME `id` O'Brien.xlsm")
+    assert "--convert-to 'xlsm:Calc MS Excel 2007 VBA XML'" in tricky
+    assert 'mv -- "$tmpdir"/' in tricky
+    # Must remain single-quoted so neither $HOME nor `id` can expand.
+    assert "$(basename" not in tricky
+    assert '"$HOME"' not in tricky
 
 
 def test_xlsx_clean_cached_formulas_and_populated_chart_have_zero_findings(tmp_path: Path) -> None:
@@ -675,6 +699,14 @@ def test_markdown_checklist_only_flags_explicit_pass_fail_audit_files(tmp_path: 
     )
     assert check_artifact_integrity(fenced_only) == []
 
+    # Bulleted markdown links `- [P](https://...)` must NOT activate audit-checklist mode.
+    md_links = tmp_path / "LINKS.md"
+    md_links.write_text(
+        "# Links\n- [P](https://example.com)\n- [f](https://example.org)\n- [ ] Normal TODO\n",
+        encoding="utf-8",
+    )
+    assert check_artifact_integrity(md_links) == []
+
 
 def test_ooxml_security_rejects_zip_bomb_entry_count_ratio_and_xxe(tmp_path: Path) -> None:
     # 1. XXE <!ENTITY (mixed-case) inside xl/workbook.xml
@@ -765,3 +797,191 @@ def test_pptx_grouped_shape_transform_detects_off_canvas_clipping(tmp_path: Path
     )
     codes = {f.code for f in check_artifact_integrity(deck) if f.blocking}
     assert "PPTX_OFF_CANVAS_CLIPPING" in codes
+
+
+def test_safe_parse_xml_bytes_rejects_bomless_utf16_and_utf32_entities(tmp_path: Path) -> None:
+    """Expat auto-detects BOM-less UTF-16LE/BE; entity guard must reject all of them."""
+    import pytest
+
+    payload = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        '<!DOCTYPE x [<!ENTITY a "EXPANDED_SECRET">]>'
+        "<root>&a;</root>"
+    )
+    for encoding in ("utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"):
+        raw = payload.encode(encoding)
+        with pytest.raises(OoxmlSafetyError):
+            safe_parse_xml_bytes(raw, context=f"test-{encoding}")
+
+    # Valid BOM-less UTF-16LE XML without <!ENTITY still parses normally.
+    clean_xml = '<?xml version="1.0" encoding="UTF-16"?><root>ok</root>'.encode("utf-16-le")
+    assert safe_parse_xml_bytes(clean_xml).text == "ok"
+
+    # End-to-end inside an OOXML archive.
+    xxe_xlsx = _write_zip(
+        tmp_path / "xxe_utf16le_bomless.xlsx",
+        {"xl/workbook.xml": payload.encode("utf-16-le")},
+    )
+    findings = check_artifact_integrity(xxe_xlsx)
+    assert findings and findings[0].code == "OOXML_UNSAFE"
+
+
+def test_ooxml_package_root_relative_rels_and_percent_encoded_casefold(tmp_path: Path) -> None:
+    """Accept package-root-relative targets without leading '/' and percent-encoded casefold."""
+    # 1. XLSX with Target="xl/worksheets/sheet1.xml" inside xl/_rels/workbook.xml.rels
+    xlsx_path = _write_zip(
+        tmp_path / "root_rel.xlsx",
+        {
+            "xl/workbook.xml": (
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+            "xl/_rels/workbook.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/'
+                'package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                'relationships/worksheet" '
+                'Target="xl/worksheets/sheet1.xml"/></Relationships>'
+            ),
+            "xl/worksheets/sheet1.xml": (
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>'
+            ),
+        },
+    )
+    xlsx_insp = inspect_xlsx(xlsx_path)
+    assert xlsx_insp.findings == []
+    assert len(xlsx_insp.sheets) == 1
+    assert xlsx_insp.sheets[0].name == "Summary"
+    assert xlsx_insp.sheets[0].preview_rows[0][1][1].value == "42"
+
+    # 2. PPTX with Target="ppt/slides/slide1.xml" and percent-encoded mixed-case media target
+    pptx_path = _write_zip(
+        tmp_path / "root_rel.pptx",
+        {
+            "ppt/presentation.xml": (
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/'
+                'presentationml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+                '<p:sldSz cx="12192000" cy="6858000"/></p:presentation>'
+            ),
+            "ppt/_rels/presentation.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/'
+                'package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                'Target="ppt/slides/slide1.xml"/></Relationships>'
+            ),
+            "ppt/slides/slide1.xml": (
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree>"
+                + _pptx_shape("Package Root Slide", ph_type="title")
+                + "</p:spTree></p:cSld></p:sld>"
+            ),
+            "ppt/slides/_rels/slide1.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/'
+                'package/2006/relationships">'
+                '<Relationship Id="rId1" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                'Target="../media/My%20Logo.PNG"/>'
+                '<Relationship Id="rId2" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                'Target="ppt/media/Hero%20Banner.PNG"/>'
+                "</Relationships>"
+            ),
+            "ppt/media/my logo.png": b"\x89PNG\r\n\x1a\n",
+            "ppt/media/hero banner.png": b"\x89PNG\r\n\x1a\n",
+        },
+    )
+    pptx_insp = inspect_pptx(pptx_path)
+    assert [f for f in pptx_insp.findings if f.blocking] == []
+    assert len(pptx_insp.slides) == 1
+    assert pptx_insp.slides[0].title == "Package Root Slide"
+    assert pptx_insp.slides[0].media_count == 2
+
+
+def test_pptx_rotated_and_flipped_group_skips_boxes_but_preserves_text(tmp_path: Path) -> None:
+    """90°-rotated <p:grpSp> inside slide emits 0 clipping/overlap findings while keeping text."""
+    rotated_grp_xml = (
+        "<p:grpSp>"
+        '<p:nvGrpSpPr><p:cNvPr id="10" name="RotGrp"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm rot="5400000">'
+        '<a:off x="9500000" y="2000000"/><a:ext cx="4000000" cy="1000000"/>'
+        '<a:chOff x="0" y="0"/><a:chExt cx="4000000" cy="1000000"/>'
+        "</a:xfrm></p:grpSpPr>"
+        + _pptx_shape(
+            "Rotated sidebar callout text sitting fully inside the canvas.",
+            x=0,
+            y=0,
+            cx=4000000,
+            cy=1000000,
+        )
+        + "</p:grpSp>"
+    )
+    flipped_grp_xml = (
+        "<p:grpSp>"
+        '<p:nvGrpSpPr><p:cNvPr id="11" name="FlipGrp"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm flipH="1">'
+        '<a:off x="11500000" y="1000000"/><a:ext cx="3000000" cy="1000000"/>'
+        '<a:chOff x="0" y="0"/><a:chExt cx="3000000" cy="1000000"/>'
+        "</a:xfrm></p:grpSpPr>"
+        + _pptx_shape(
+            "Flipped group annotation text extracted safely without false boxes.",
+            x=0,
+            y=0,
+            cx=3000000,
+            cy=1000000,
+        )
+        + "</p:grpSp>"
+    )
+    incomplete_grp_xml = (
+        "<p:grpSp>"
+        '<p:nvGrpSpPr><p:cNvPr id="12" name="NoChGrp"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        "<p:grpSpPr><a:xfrm>"
+        '<a:off x="1000000" y="1000000"/><a:ext cx="3000000" cy="1000000"/>'
+        "</a:xfrm></p:grpSpPr>"
+        + _pptx_shape(
+            "Incomplete group transform preserves text without bad boxes.",
+            x=12000000,
+            y=0,
+            cx=3000000,
+            cy=1000000,
+        )
+        + "</p:grpSp>"
+    )
+    deck = _make_pptx(
+        tmp_path / "rotated_groups.pptx",
+        slide_files={"slide1.xml": rotated_grp_xml + flipped_grp_xml + incomplete_grp_xml},
+        slide_order=["slide1.xml"],
+    )
+    insp = inspect_pptx(deck)
+    assert [f for f in insp.findings if f.blocking] == []
+    assert insp.findings == []
+    joined = "\n".join(insp.slides[0].paragraphs)
+    assert "Rotated sidebar callout text sitting fully inside the canvas." in joined
+    assert "Flipped group annotation text extracted safely without false boxes." in joined
+    assert "Incomplete group transform preserves text without bad boxes." in joined
+
+
+def test_ics_unescape_single_pass_preserves_escaped_backslash_before_n() -> None:
+    """RFC 5545 literal ``\\\\n`` (e.g. ``C:\\\\new``) unescapes to ``C:\\new``, not a newline."""
+    ics = (
+        "BEGIN:VCALENDAR\r\n"
+        "VERSION:2.0\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:esc-1@example.com\r\n"
+        "DTSTART:20260601T100000Z\r\n"
+        "DTEND:20260601T110000Z\r\n"
+        r"SUMMARY:Path C:\\new and D:\\Notes" + "\r\n"
+        r"DESCRIPTION:Line1\nLine2\, semi\; literal\\,slash\\\nEnd" + "\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    insp = inspect_ics(ics, path="escapes.ics")
+    assert insp.findings == []
+    assert insp.events[0].summary == r"Path C:\new and D:\Notes"
+    assert insp.events[0].description == "Line1\nLine2, semi; literal\\,slash\\\nEnd"

@@ -11496,19 +11496,9 @@ def _read_rich_document_locked(
     never block the event loop, and holds ``_file_transaction(path)`` so a
     concurrent in-process write cannot swap the file mid-read.
     """
-    from local_operator.tools.rich_documents import (
-        is_rich_document_candidate,
-        read_rich_document,
-    )
+    from local_operator.tools.rich_documents import read_rich_document
 
     with _file_transaction(path):
-        if not is_rich_document_candidate(
-            path,
-            visual=params.visual,
-            raw=params.raw,
-            range_spec=params.range,
-        ):
-            return None
         return read_rich_document(
             tool_call_id,
             path,

@@ -568,3 +568,80 @@ async def test_read_pdf_over_50mib_limit_reports_rich_doc_cap(
     assert res.is_error is True
     assert "Rich document too large" in res.text
     assert "head/tail" not in res.text
+
+
+@pytest.mark.asyncio
+async def test_read_xlsx_with_dot_slash_zip_entries_dispatches_cleanly(
+    tools: dict[str, AgentTool], context: ToolContext, tmp_path: Path
+) -> None:
+    wb_path = tmp_path / "dotslash.xlsx"
+    with zipfile.ZipFile(wb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "./xl/workbook.xml",
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="DotSlash" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "./xl/_rels/workbook.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            'Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "./xl/worksheets/sheet1.xml",
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1"><v>777</v></c></row></sheetData></worksheet>',
+        )
+
+    res = await _read(tools, context, path="dotslash.xlsx")
+    assert res.is_error is False, res.text
+    assert "DotSlash" in res.text
+    assert "777" in res.text
+    assert res.details == {
+        "path": str(wb_path),
+        "range": "rows:1-80",
+        "rich_document": ".xlsx",
+    }
+
+
+@pytest.mark.asyncio
+async def test_read_rich_document_redacts_secrets_on_error_and_size_limit_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.variables import VariableStore
+
+    secret = "SECRET-ERR-TOKEN-777"
+    store = VariableStore(cwd=str(tmp_path))
+    store.register_redaction(secret)
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        session_id="rich-redact-err",
+        variables=store,
+    )
+    tools_map = {tool.name: tool for tool in create_tools(ctx)}
+
+    # 1. Encrypted PDF error path must redact secret appearing in path/error text.
+    enc_name = f"locked-{secret}.pdf"
+    enc_path = tmp_path / enc_name
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.encrypt("hunter2")
+    with enc_path.open("wb") as f:
+        writer.write(f)
+
+    err_res = await _read(tools_map, ctx, path=enc_name)
+    assert err_res.is_error is True
+    assert secret not in err_res.text
+    assert "[redacted]" in err_res.text
+
+    # 2. Size-limit error path must also redact secret appearing in path.
+    big_name = f"giant-{secret}.pdf"
+    _make_pdf_with_text(tmp_path / big_name, ["Hello content " * 20])
+    monkeypatch.setattr(rich_documents, "MAX_RICH_DOC_BYTES", 100)
+    size_res = await _read(tools_map, ctx, path=big_name)
+    assert size_res.is_error is True
+    assert secret not in size_res.text
+    assert "[redacted]" in size_res.text
