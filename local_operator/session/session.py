@@ -37824,6 +37824,7 @@ class Session:
                 FinisherLimits,
                 resolve_finisher_effort,
             )
+            from local_operator.redaction_shapes import scrub_secrets
 
             self._turn_completion_recheck_eligible = False
             base_request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
@@ -37910,7 +37911,7 @@ class Session:
                 "trigger_reason": trigger_reason,
                 "needs_visual_audit": needs_visual_audit,
                 "has_local_visual_deliverables": has_local_visual_deliverables,
-                "mutated_files_sample": list(mutated_files[:5]),
+                "mutated_files_sample": [scrub_secrets(p, secrets) for p in mutated_files[:5]],
                 "ledger_mutation_count": ledger_mutation_count,
                 "todo_calls": self._turn_todo_calls,
                 "challenge_kind": None,

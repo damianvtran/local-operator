@@ -190,6 +190,7 @@ _FINISHER_EVAL_MUTATING_RE = re.compile(
     r"""(?:\btool\s*\("""
     r"""|\b__import__\s*\("""
     r"""|\b(?:exec|eval)\s*\("""
+    r"""|\b(?:mkdtemp|TemporaryDirectory)\s*\("""
     r"""|\.open\s*\(\s*(?:mode\s*=\s*)?[rRuU]?['"][rbtuU]*[wax+])"""
 )
 
@@ -218,13 +219,28 @@ _CHECKABLE_SKIPPED_RISK_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Standalone ``python3 <<'EOF' ... EOF`` shell heredoc pattern for Gate 4
+#: Sentence boundary splitter for Gate 5 ``unfixed_risks`` entries (keeps ``;``
+#: clauses together and avoids splitting common Latin abbreviations like
+#: ``e.g.`` / ``i.e.`` / ``vs.``).
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.!?]+(?:\s+|$)",
+    re.IGNORECASE,
+)
+
+#: Causal follow-up connectors that inherit a preceding sentence's
+#: ``_UNCHECKABLE_RISK_RE`` exemption (e.g. ``"Receipt masks digits. Therefore,
+#: I did not verify the card."``).
+_CAUSAL_FOLLOWUP_RE = re.compile(
+    r"^(?:therefore|as\s+a\s+result|consequently|accordingly|hence|thus|so)\b",
+    re.IGNORECASE,
+)
+
+#: Standalone ``python3 <<'EOF'`` shell heredoc header pattern for Gate 4
 #: deliverable-vs-scratch classification.
-_BASH_PYTHON_HEREDOC_RE = re.compile(
+_BASH_PYTHON_HEREDOC_HEADER_RE = re.compile(
     r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
-    r"(?:/\S*/)?python3?(?:\s+-[uBsE])*\s+(?:-\s+)?<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1"
-    r"(?:\s+2>&1|\s+2>/dev/null)?\s*\n(.*?)\n[ \t]*\2\s*$",
-    re.DOTALL,
+    r"(?:/\S*/)?python3?(?:\s+-[uBsE])*\s+(?:-\s+)?(<<-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2"
+    r"(?:\s+2>&1|\s+2>/dev/null)?\s*$"
 )
 
 _PDF_RENDER_VALUE_FLAGS: frozenset[str] = frozenset(
@@ -605,7 +621,17 @@ def is_finisher_mutating_tool_call(tool_name: str, arguments: dict[str, Any] | N
         if arguments is not None and not isinstance(arguments, dict):
             return True
         command = str((arguments or {}).get("command") or "")
-        return _is_mutating_shell_command(command)
+        if not command.strip():
+            return False
+        chunks = _split_shell_command_chunks(command)
+        if chunks is None:
+            return True
+        for chunk in chunks:
+            if chunk.kind == "python_heredoc":
+                return True
+            if _is_mutating_shell_command(chunk.text):
+                return True
+        return False
     if name == "eval":
         if arguments is not None and not isinstance(arguments, dict):
             return True
@@ -722,8 +748,9 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
         return not (bool(positionals) and all(_is_scratch_temp_path(p) for p in positionals))
 
     if cmd in {"cp", "install", "mv"}:
-        target_dir: str | None = None
+        target_dirs: list[str] = []
         positionals = []
+        install_dir_mode = False
         idx = 0
         after_dd = False
         while idx < len(rest):
@@ -735,11 +762,46 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
             if not after_dd and tok in {"-t", "--target-directory"}:
                 if idx + 1 >= len(rest):
                     return True
-                target_dir = rest[idx + 1]
+                target_dirs.append(rest[idx + 1])
                 idx += 2
                 continue
             if not after_dd and tok.startswith("--target-directory="):
-                target_dir = tok.split("=", 1)[1]
+                target_dirs.append(tok.split("=", 1)[1])
+                idx += 1
+                continue
+            if not after_dd and tok == "--directory":
+                install_dir_mode = True
+                idx += 1
+                continue
+            if not after_dd and tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                short_flags = tok[1:]
+                s_idx = 0
+                consumed = False
+                while s_idx < len(short_flags):
+                    ch = short_flags[s_idx]
+                    if ch == "d":
+                        install_dir_mode = True
+                    elif ch == "t":
+                        if s_idx + 1 < len(short_flags):
+                            target_dirs.append(short_flags[s_idx + 1 :])
+                            idx += 1
+                        else:
+                            if idx + 1 >= len(rest):
+                                return True
+                            target_dirs.append(rest[idx + 1])
+                            idx += 2
+                        consumed = True
+                        break
+                    elif ch in {"S", "g", "m", "o"}:
+                        if s_idx + 1 >= len(short_flags) and idx + 1 < len(rest):
+                            idx += 2
+                        else:
+                            idx += 1
+                        consumed = True
+                        break
+                    s_idx += 1
+                if consumed:
+                    continue
                 idx += 1
                 continue
             if not after_dd and tok.startswith("-"):
@@ -747,14 +809,16 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
                 continue
             positionals.append(tok)
             idx += 1
-        if target_dir is not None:
-            if not _is_scratch_temp_path(target_dir):
+        if target_dirs:
+            if not all(_is_scratch_temp_path(d) for d in target_dirs):
                 return True
             if cmd == "mv":
                 return not (
                     bool(positionals) and all(_is_scratch_temp_path(p) for p in positionals)
                 )
             return False
+        if cmd == "install" and install_dir_mode:
+            return not (bool(positionals) and all(_is_scratch_temp_path(p) for p in positionals))
         if len(positionals) < 2:
             return True
         if cmd == "mv":
@@ -763,7 +827,7 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
 
     if cmd in {"soffice", "libreoffice"}:
         has_convert = False
-        outdir: str | None = None
+        outdirs: list[str] = []
         idx = 0
         while idx < len(rest):
             tok = rest[idx]
@@ -773,13 +837,15 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
             if lower in {"--outdir", "-outdir"}:
                 if idx + 1 >= len(rest):
                     return True
-                outdir = rest[idx + 1]
+                outdirs.append(rest[idx + 1])
                 idx += 2
                 continue
             if lower.startswith("--outdir="):
-                outdir = tok.split("=", 1)[1]
+                outdirs.append(tok.split("=", 1)[1])
             idx += 1
-        return not (has_convert and outdir is not None and _is_scratch_temp_path(outdir))
+        return not (
+            has_convert and bool(outdirs) and all(_is_scratch_temp_path(d) for d in outdirs)
+        )
 
     if cmd in {"pdftoppm", "pdftocairo"}:
         positionals = []
@@ -792,48 +858,71 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
             if tok in _PDF_RENDER_VALUE_FLAGS:
                 idx += 2
                 continue
-            if tok.startswith("-"):
+            if tok.startswith("-") and tok != "-":
                 idx += 1
                 continue
             positionals.append(tok)
             idx += 1
         if len(positionals) == 1:
-            # Single positional outputs to stdout; redirects were already checked.
-            return False
+            # Only ``pdftoppm`` writes to stdout with 1 positional; ``pdftocairo``
+            # derives an output filename in CWD unless a 2nd positional (``-`` or
+            # a scratch path) is explicitly given.
+            return cmd != "pdftoppm"
         if len(positionals) == 2:
-            return not _is_scratch_temp_path(positionals[1])
+            out_prefix = positionals[1]
+            if out_prefix == "-":
+                # Explicit stdout output; shell redirects were already checked.
+                return False
+            return not _is_scratch_temp_path(out_prefix)
         return True
 
     if cmd in {"montage", "convert", "magick"}:
         if len(rest) < 2 or rest[0].lower() == "mogrify":
             return True
-        if any(tok == "-write" for tok in rest):
+        if any(tok.lower() in {"-write", "+write"} for tok in rest):
             return True
         return rest[-1].startswith("-") or not _is_scratch_temp_path(rest[-1])
 
     if cmd == "mutool":
         if not rest or rest[0].lower() != "draw":
             return True
+        outputs: list[str] = []
         idx = 1
         while idx < len(rest):
             tok = rest[idx]
-            if tok == "-o" and idx + 1 < len(rest):
-                return not _is_scratch_temp_path(rest[idx + 1])
+            if tok == "-o":
+                if idx + 1 >= len(rest):
+                    return True
+                outputs.append(rest[idx + 1])
+                idx += 2
+                continue
             if tok.startswith("-o") and len(tok) > 2:
-                return not _is_scratch_temp_path(tok[2:])
+                outputs.append(tok[2:])
             idx += 1
-        return True
+        return not (bool(outputs) and all(_is_scratch_temp_path(out) for out in outputs))
 
     if cmd == "gs":
+        outputs = []
         idx = 0
         while idx < len(rest):
             tok = rest[idx]
+            if tok == "-c":
+                # Arbitrary PostScript code may write files directly.
+                return True
             if tok.startswith("-sOutputFile="):
-                return not _is_scratch_temp_path(tok.split("=", 1)[1])
-            if tok == "-o" and idx + 1 < len(rest):
-                return not _is_scratch_temp_path(rest[idx + 1])
+                outputs.append(tok.split("=", 1)[1])
+                idx += 1
+                continue
+            if tok == "-o":
+                if idx + 1 >= len(rest):
+                    return True
+                outputs.append(rest[idx + 1])
+                idx += 2
+                continue
+            if tok.startswith("-o") and len(tok) > 2:
+                outputs.append(tok[2:])
             idx += 1
-        return True
+        return not (bool(outputs) and all(_is_scratch_temp_path(out) for out in outputs))
 
     if cmd in {"python", "python3"}:
         idx = 0
@@ -855,46 +944,211 @@ def _is_deliverable_shell_words(cmd: str, rest: Sequence[str]) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class _ShellChunk:
+    """One logical shell line or standalone Python heredoc block."""
+
+    kind: Literal["shell_line", "python_heredoc"]
+    text: str
+    quoted_heredoc: bool = False
+
+
+def _split_shell_command_chunks(command: str) -> list[_ShellChunk] | None:
+    """Split a shell command on unquoted newlines and parse Python heredocs.
+
+    Respects single/double quotes, ``\\`` + ``\\n`` line continuations, and
+    unquoted ``#`` comments. Returns ``None`` (fail closed) on unterminated
+    quotes, trailing escapes, unterminated heredocs, non-Python ``<<``
+    heredocs, or heredoc headers containing command substitution.
+    """
+    from local_operator.harness.artifact_ledger import _has_command_substitution
+
+    chunks: list[_ShellChunk] = []
+    idx = 0
+    length = len(command)
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    at_word_start = True
+    line_has_heredoc = False
+
+    while idx < length:
+        ch = command[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            idx += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                if idx + 1 >= length:
+                    return None
+                nxt = command[idx + 1]
+                if nxt == "\n":
+                    idx += 2
+                    continue
+                if nxt == "\r" and idx + 2 < length and command[idx + 2] == "\n":
+                    idx += 3
+                    continue
+                buf.append(command[idx : idx + 2])
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+            buf.append(ch)
+            idx += 1
+            continue
+
+        # Unquoted context.
+        if ch == "#" and at_word_start:
+            while idx < length and command[idx] != "\n":
+                idx += 1
+            continue
+        if ch == "\\":
+            if idx + 1 >= length:
+                return None
+            nxt = command[idx + 1]
+            if nxt == "\n":
+                idx += 2
+                continue
+            if nxt == "\r" and idx + 2 < length and command[idx + 2] == "\n":
+                idx += 3
+                continue
+            buf.append(command[idx : idx + 2])
+            idx += 2
+            at_word_start = False
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            idx += 1
+            at_word_start = False
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            idx += 1
+            at_word_start = False
+            continue
+        if ch == "\r" and idx + 1 < length and command[idx + 1] == "\n":
+            idx += 1
+            continue
+        if ch == "<" and idx + 1 < length and command[idx + 1] == "<":
+            if idx + 2 < length and command[idx + 2] == "<":
+                # Here-string ``<<<`` does not consume subsequent lines.
+                buf.append("<<<")
+                idx += 3
+            else:
+                line_has_heredoc = True
+                buf.append("<<")
+                idx += 2
+            at_word_start = True
+            continue
+        if ch == "\n":
+            idx += 1
+            line = "".join(buf)
+            buf = []
+            at_word_start = True
+            has_heredoc = line_has_heredoc
+            line_has_heredoc = False
+            if has_heredoc:
+                if _has_command_substitution(line):
+                    return None
+                hd_match = _BASH_PYTHON_HEREDOC_HEADER_RE.match(line)
+                if hd_match is None:
+                    return None
+                strip_tabs = hd_match.group(1) == "<<-"
+                is_quoted = bool(hd_match.group(2))
+                delimiter = hd_match.group(3)
+                body_lines: list[str] = []
+                closed = False
+                while idx < length:
+                    nl = command.find("\n", idx)
+                    if nl == -1:
+                        raw_line = command[idx:]
+                        idx = length
+                    else:
+                        raw_line = command[idx:nl]
+                        idx = nl + 1
+                    candidate = raw_line.rstrip("\r")
+                    if strip_tabs:
+                        candidate = candidate.lstrip("\t")
+                    if candidate == delimiter:
+                        closed = True
+                        break
+                    body_lines.append(raw_line.lstrip("\t") if strip_tabs else raw_line)
+                if not closed:
+                    return None
+                chunks.append(
+                    _ShellChunk(
+                        kind="python_heredoc",
+                        text="\n".join(body_lines),
+                        quoted_heredoc=is_quoted,
+                    )
+                )
+            elif line.strip():
+                chunks.append(_ShellChunk(kind="shell_line", text=line))
+            continue
+
+        buf.append(ch)
+        at_word_start = ch in " \t;|&<>()"
+        idx += 1
+
+    if in_single or in_double or line_has_heredoc:
+        return None
+    tail = "".join(buf)
+    if tail.strip():
+        chunks.append(_ShellChunk(kind="shell_line", text=tail))
+    return chunks
+
+
 def _is_deliverable_shell_command(command: str) -> bool:
     """Return True when a shell command may mutate non-temp deliverables."""
     from local_operator.harness.artifact_ledger import (
         _SHELL_ENV_ASSIGN_RE,
         _has_command_substitution,
-        _is_mutating_shell_command,
         _split_shell_segments,
         _tokenize_shell,
     )
 
-    stripped = (command or "").strip()
-    if not stripped or not _is_mutating_shell_command(stripped):
+    raw_command = command or ""
+    if not raw_command.strip():
         return False
-    heredoc_match = _BASH_PYTHON_HEREDOC_RE.match(stripped)
-    if heredoc_match is not None:
-        return _is_deliverable_eval_code(heredoc_match.group(3))
-    if _has_command_substitution(stripped):
+    chunks = _split_shell_command_chunks(raw_command)
+    if chunks is None:
         return True
-    try:
-        tokens = _tokenize_shell(stripped)
-    except ValueError:
-        return True
-    segments = _split_shell_segments(tokens)
-    if not segments:
-        return False
-    for segment in segments:
-        words, redirect_targets = _extract_segment_words_and_redirect_targets(segment)
-        if redirect_targets is None:
-            return True
-        if any(not _is_scratch_temp_path(target) for target in redirect_targets):
-            return True
-        idx = 0
-        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
-            idx += 1
-        if idx >= len(words):
+    for chunk in chunks:
+        if chunk.kind == "python_heredoc":
+            # In bash, unquoted heredocs (``<<EOF``) expand ``$(...)`` and
+            # backticks even inside Python single quotes.
+            if not chunk.quoted_heredoc and ("$(" in chunk.text or "`" in chunk.text):
+                return True
+            if _is_deliverable_eval_code(chunk.text):
+                return True
             continue
-        cmd = os.path.basename(words[idx]).lower()
-        rest = words[idx + 1 :]
-        if _is_deliverable_shell_words(cmd, rest):
+        if _has_command_substitution(chunk.text):
             return True
+        try:
+            tokens = _tokenize_shell(chunk.text)
+        except ValueError:
+            return True
+        segments = _split_shell_segments(tokens)
+        for segment in segments:
+            words, redirect_targets = _extract_segment_words_and_redirect_targets(segment)
+            if redirect_targets is None:
+                return True
+            if any(not _is_scratch_temp_path(target) for target in redirect_targets):
+                return True
+            idx = 0
+            while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+                idx += 1
+            if idx >= len(words):
+                continue
+            cmd = os.path.basename(words[idx]).lower()
+            rest = words[idx + 1 :]
+            if _is_deliverable_shell_words(cmd, rest):
+                return True
     return False
 
 
@@ -930,17 +1184,25 @@ def _is_deliverable_eval_code(code: str) -> bool:
     module_aliases, symbol_aliases = _collect_eval_imports(tree)
     http_clients = _collect_eval_http_clients(tree, module_aliases, symbol_aliases)
 
-    # Count assignments per variable name so rebound variables are never trusted.
+    # Count assignments and local bindings per variable name so rebound or
+    # shadowed names (function/lambda params, comprehensions, walrus targets,
+    # exception handlers, pattern captures) are never trusted as constant /tmp.
     assign_counts: dict[str, int] = {}
+
+    def _count_name(name: str | None) -> None:
+        if name:
+            assign_counts[name] = assign_counts.get(name, 0) + 1
 
     def _count_target(target: ast.AST | None) -> None:
         if target is None:
             return
         if isinstance(target, ast.Name):
-            assign_counts[target.id] = assign_counts.get(target.id, 0) + 1
+            _count_name(target.id)
         elif isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
                 _count_target(elt)
+        elif isinstance(target, ast.Starred):
+            _count_target(target.value)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -953,9 +1215,43 @@ def _is_deliverable_eval_code(code: str) -> bool:
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 _count_target(item.optional_vars)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                _count_name(arg.arg)
+            if node.args.vararg is not None:
+                _count_name(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                _count_name(node.args.kwarg.arg)
+        elif isinstance(node, ast.comprehension):
+            _count_target(node.target)
+        elif isinstance(node, ast.NamedExpr):
+            _count_target(node.target)
+        elif isinstance(node, ast.ExceptHandler):
+            _count_name(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            _count_name(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            _count_name(node.rest)
 
     path_bindings: dict[str, str] = {}
     temp_handles: set[str] = set()
+
+    def _resolve_tempdir_call(call: ast.Call) -> str | None:
+        """Resolve ``tempfile.mkdtemp`` / ``TemporaryDirectory`` only when ``dir``
+        is omitted, ``None``, or provably a scratch/temp path."""
+        if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+            kw.arg is None for kw in call.keywords
+        ):
+            return None
+        dir_node = _get_call_keyword(call, "dir")
+        if dir_node is None and len(call.args) >= 3:
+            dir_node = call.args[2]
+        if dir_node is None or (isinstance(dir_node, ast.Constant) and dir_node.value is None):
+            return "/tmp/__finisher_tempdir__"
+        resolved_dir = _resolve_path_expr(dir_node)
+        if resolved_dir is not None and _is_scratch_temp_path(resolved_dir):
+            return resolved_dir
+        return None
 
     def _resolve_path_expr(node: ast.AST | None) -> str | None:
         if node is None:
@@ -1007,12 +1303,10 @@ def _is_deliverable_eval_code(code: str) -> bool:
                 resolved_parts = [_resolve_path_expr(arg) for arg in node.args]
                 if all(p is not None for p in resolved_parts):
                     return posixpath.join(*[p for p in resolved_parts if p is not None])
-            if dotted in {
-                "tempfile.mkdtemp",
-                "tempfile.gettempdir",
-                "tempfile.TemporaryDirectory",
-            }:
+            if dotted == "tempfile.gettempdir":
                 return "/tmp/__finisher_tempdir__"
+            if dotted in {"tempfile.mkdtemp", "tempfile.TemporaryDirectory"}:
+                return _resolve_tempdir_call(node)
         return None
 
     def _is_temp_open_call(call: ast.Call) -> bool:
@@ -1058,7 +1352,9 @@ def _is_deliverable_eval_code(code: str) -> bool:
                             or ""
                         )
                         if ctx_dotted == "tempfile.TemporaryDirectory":
-                            path_bindings[var.id] = "/tmp/__finisher_tempdir__"
+                            resolved_tmp = _resolve_tempdir_call(item.context_expr)
+                            if resolved_tmp is not None:
+                                path_bindings[var.id] = resolved_tmp
                         elif _is_temp_open_call(item.context_expr):
                             temp_handles.add(var.id)
 
@@ -1173,6 +1469,10 @@ def _is_deliverable_eval_code(code: str) -> bool:
             "builtins.eval",
         }:
             return True
+        if dotted in {"tempfile.mkdtemp", "tempfile.TemporaryDirectory"}:
+            if _resolve_tempdir_call(node) is None:
+                return True
+            continue
         if _is_mutating_eval_call(node, module_aliases, symbol_aliases, http_clients):
             if not _is_temp_only_call(node):
                 return True
@@ -1219,16 +1519,29 @@ def _has_checkable_skipped_risk(risks: Sequence[str]) -> bool:
     """Return True when ``unfixed_risks`` admits skipping a checkable audit step.
 
     Genuine impossibilities, masked irreversible receipts, and unavailable
-    external surfaces are skipped so Gate 5 never rejects legitimate caveats.
+    external surfaces are exempted per sentence (keeping semicolon-joined
+    clauses and immediate causal follow-ups intact) so Gate 5 never rejects
+    legitimate caveats while catching unrelated skipped checks appended to a
+    cosmetic note in the same entry.
     """
     for raw in risks:
         text = (raw or "").strip()
         if not text:
             continue
-        if _UNCHECKABLE_RISK_RE.search(text):
-            continue
-        if _CHECKABLE_SKIPPED_RISK_RE.search(text):
-            return True
+        prev_uncheckable = False
+        for sentence in _SENTENCE_SPLIT_RE.split(text):
+            clause = sentence.strip()
+            if not clause:
+                continue
+            if _UNCHECKABLE_RISK_RE.search(clause):
+                prev_uncheckable = True
+                continue
+            if prev_uncheckable and _CAUSAL_FOLLOWUP_RE.match(clause):
+                prev_uncheckable = False
+                continue
+            prev_uncheckable = False
+            if _CHECKABLE_SKIPPED_RISK_RE.search(clause):
+                return True
     return False
 
 

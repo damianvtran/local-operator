@@ -2207,6 +2207,7 @@ async def test_gen13_1_finisher_wiring_no_needs_fix_gate5_and_ambient_screenshot
     # --- Part C: Ambient screenshot.png & ~/snap filtering + mutated_files_sample telemetry ---
     ws_c = tmp_path / "ws_g13_1_c"
     ws_c.mkdir()
+    monkeypatch.setenv("HOME", str(ws_c))
     vision_model = ModelSpec(
         provider="anthropic",
         model_id="claude-sonnet-4-6",
@@ -2365,3 +2366,224 @@ async def test_gen13_1_finisher_wiring_no_needs_fix_gate5_and_ambient_screenshot
         )
         is True
     )
+
+
+# ---------------------------------------------------------------------------
+# 13. Wave 1 remediation end-to-end regressions (MAJOR-2, MAJOR-3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_wave1_major2_multiline_bash_gate4_enforced_end_to_end(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Wave 1 MAJOR-2 end-to-end: real ``Session`` + ``run_completion_finisher``
+    enforces Gate 4 on multi-line bash scripts that render to ``/tmp`` on line 1
+    and copy to a deliverable on line 2, while allowing pure multi-line ``/tmp``
+    scratch scripts without false Gate 4 rejections."""
+    import shutil
+    import uuid
+
+    del config_dir
+    ws = tmp_path / "ws_wave1_g4"
+    ws.mkdir()
+    deliverable = ws / "deliverable.txt"
+    deliverable.write_text("ORIGINAL\n", encoding="utf-8")
+
+    tag = uuid.uuid4().hex[:10]
+    tmp_preview = Path(f"/tmp/qa_g4_preview_{tag}.txt")
+    tmp_scratch_dir = Path(f"/tmp/qa_g4_scratch_{tag}")
+
+    async def _stub_bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="ok")],
+        )
+
+    bash_stub = AgentTool(
+        name="bash",
+        label="Bash",
+        description="Run shell command.",
+        parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+        approval_tier="exec",
+        execute=_stub_bash_exec,
+    )
+
+    try:
+        # Case A: Line 1 writes /tmp preview, line 2 copies to deliverable.txt ->
+        # Gate 4 MUST reject verified_clean until deliverable.txt is re-read!
+        step_a = 0
+        saw_gate4_reject = False
+
+        def reply_a(request: ChatRequest) -> list[Any]:
+            nonlocal step_a, saw_gate4_reject
+            if _is_finisher_request(request):
+                step_a += 1
+                if step_a == 1:
+                    return tool_turn(
+                        "bash",
+                        {
+                            "command": (
+                                f"echo MUTATED_CONTENT > {tmp_preview}\n"
+                                f"cp {tmp_preview} deliverable.txt"
+                            )
+                        },
+                    )
+                if step_a == 2:
+                    return tool_turn(
+                        FINISH_QA_TOOL_NAME,
+                        {"outcome": "verified_clean", "checks_run": ["Ran bash script"]},
+                    )
+                if step_a == 3:
+                    saw_gate4_reject = any(
+                        "State was mutated since your last verification read" in t
+                        for t in _tool_result_texts(request)
+                    )
+                    return tool_turn("read", {"path": str(deliverable)})
+                return tool_turn(
+                    FINISH_QA_TOOL_NAME,
+                    {
+                        "outcome": "fixed",
+                        "checks_run": ["Re-read deliverable.txt after multi-line bash edit"],
+                        "defects_fixed": ["Updated deliverable.txt"],
+                    },
+                )
+            return _usage_text_turn("Done.")
+
+        s_a = _make_finisher_session(
+            tmp_path / "sess_wave1_g4_a",
+            _ScopedTreeStream(reply_a),
+            tools=[*_make_workspace_tools(ws), bash_stub],
+            cwd=ws,
+            yolo=True,
+        )
+        try:
+            res_a = await s_a.run_completion_finisher(
+                request="Audit deliverable.txt.",
+                claim="Created deliverable.txt.",
+                limits=FinisherLimits(max_requests=6, mutating_cutoff_reserve=0, wall_s=30.0),
+            )
+        finally:
+            await s_a.dispose()
+
+        assert deliverable.read_text(encoding="utf-8") == "MUTATED_CONTENT\n"
+        assert saw_gate4_reject is True
+        assert step_a == 4
+        assert res_a.ended_by == "finish_qa"
+        assert res_a.outcome == "fixed"
+        assert res_a.unverified_post_mutation is False
+
+        # Case B: Pure multi-line /tmp scratch script -> zero Gate 4 false rejection!
+        step_b = 0
+
+        def reply_b(request: ChatRequest) -> list[Any]:
+            nonlocal step_b
+            if _is_finisher_request(request):
+                step_b += 1
+                if step_b == 1:
+                    return tool_turn(
+                        "bash",
+                        {
+                            "command": (
+                                f"rm -rf {tmp_scratch_dir}\n"
+                                f"mkdir -p {tmp_scratch_dir}\n"
+                                f"echo preview > {tmp_scratch_dir}/preview.txt"
+                            )
+                        },
+                    )
+                return tool_turn(
+                    FINISH_QA_TOOL_NAME,
+                    {"outcome": "verified_clean", "checks_run": ["Rendered /tmp scratch preview"]},
+                )
+            return _usage_text_turn("Done.")
+
+        s_b = _make_finisher_session(
+            tmp_path / "sess_wave1_g4_b",
+            _ScopedTreeStream(reply_b),
+            tools=[*_make_workspace_tools(ws), bash_stub],
+            cwd=ws,
+            yolo=True,
+        )
+        try:
+            res_b = await s_b.run_completion_finisher(
+                request="Audit deliverable.txt.",
+                claim="Created deliverable.txt.",
+                limits=FinisherLimits(max_requests=6, mutating_cutoff_reserve=0, wall_s=30.0),
+            )
+        finally:
+            await s_b.dispose()
+
+        assert step_b == 2
+        assert res_b.ended_by == "finish_qa"
+        assert res_b.outcome == "verified_clean"
+        assert res_b.unverified_post_mutation is False
+    finally:
+        tmp_preview.unlink(missing_ok=True)
+        shutil.rmtree(tmp_scratch_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_wave1_major3_mid_turn_secret_scrubbed_from_mutated_files_sample(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Wave 1 MAJOR-3: a secret registered mid-turn via
+    ``set_completion_verification_context(secrets=[...])`` AFTER the artifact
+    ledger was lazily allocated on step 1 MUST be scrubbed from
+    ``finisher_runs[0]["mutated_files_sample"]``."""
+    del config_dir
+    ws = tmp_path / "ws_wave1_secret"
+    ws.mkdir()
+    mid_turn_secret = "MIDTURN_CANARY_SECRET_774921"
+    secret_filename = f"dump_{mid_turn_secret}.txt"
+
+    parent_step = 0
+    finisher_step = 0
+    session_ref: list[Session] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal parent_step, finisher_step
+        if _is_finisher_request(request):
+            finisher_step += 1
+            if finisher_step == 1:
+                return tool_turn("read", {"path": str(ws / secret_filename)})
+            return tool_turn(
+                FINISH_QA_TOOL_NAME,
+                {"outcome": "verified_clean", "checks_run": ["Checked output file"]},
+            )
+        parent_step += 1
+        if parent_step == 1:
+            return _usage_tool_turn(
+                "write",
+                {"path": secret_filename, "content": "ok\n"},
+                call_id="sec-1",
+            )
+        # Register secret mid-turn AFTER step 1 already allocated the ledger and
+        # recorded secret_filename in ledger.mutated_files!
+        assert session_ref
+        session_ref[0].set_completion_verification_context(secrets=[mid_turn_secret])
+        return _usage_text_turn("Wrote dump file.")
+
+    session = _make_finisher_session(
+        tmp_path / "sess_wave1_secret",
+        _ScopedTreeStream(reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+        yolo=True,
+    )
+    session_ref.append(session)
+    session.set_completion_verification("on")
+    try:
+        await session.prompt("Write the dump file.")
+    finally:
+        await session.dispose()
+
+    tel = session.completion_verification_telemetry
+    assert len(tel["finisher_runs"]) == 1
+    sample = tel["finisher_runs"][0]["mutated_files_sample"]
+    assert sample, "mutated_files_sample must record the written file"
+    assert all(mid_turn_secret not in entry for entry in sample), sample
+    assert any("[redacted]" in entry for entry in sample), sample

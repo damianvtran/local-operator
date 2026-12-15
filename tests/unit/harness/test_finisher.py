@@ -980,21 +980,70 @@ async def test_is_deliverable_mutation_and_gate4_ui_clicks_and_tmp_renders(
         "soffice --headless --convert-to pdf --outdir=/tmp/qa report.docx 2>/dev/null",
         "echo check > /tmp/qa_log.txt",
         "cp report.pdf /tmp/qa/report.pdf",
+        "cp -t/tmp/qa /tmp/a.pdf",
+        "mv -t/tmp/qa /tmp/a.pdf",
+        "pdftoppm -png report.pdf",
+        "pdftocairo -png report.pdf -",
+        "pdftocairo -png report.pdf /tmp/qa/page",
+        "mutool draw -o /tmp/a.png doc.pdf",
+        "gs -sDEVICE=png16m -sOutputFile=/tmp/a.png doc.pdf",
         "python3 -c \"import json; print(len(json.load(open('data.json'))))\"",
         "python3 -c \"open('/tmp/qa_out.txt', 'w').write('ok')\"",
         "python3 - <<'PY'\nfrom pathlib import Path\nprint(len(Path('data.csv').read_text()))\nPY",
+        # Wave 1 MAJOR-2: multi-line /tmp render scripts, line continuations, comments,
+        # and quoted Python heredocs containing literal $(...) text.
+        "rm -rf /tmp/qa\nmkdir -p /tmp/qa\n"
+        "libreoffice --headless --convert-to pdf --outdir /tmp/qa deck.pptx\n"
+        "pdftoppm -png -r 150 /tmp/qa/deck.pdf /tmp/qa/slide",
+        "libreoffice --headless \\\n  --convert-to pdf \\\n  --outdir /tmp/qa \\\n  deck.pptx",
+        "# don't mutate deliverables\nrm -rf /tmp/qa\nmkdir -p /tmp/qa",
+        "mkdir -p /tmp/qa\npython3 - <<'PY'\nfrom pathlib import Path\n"
+        "Path('/tmp/qa/a.txt').write_text('ok')\nPY",
+        "python3 <<'EOF'\nx = \"$(echo hi > Desktop/leak.txt)\"\nprint(x)\nEOF",
     ):
         assert _is_deliverable_mutation("bash", {"command": scratch_cmd}) is False, scratch_cmd
 
     for real_cmd in (
         "libreoffice --headless --convert-to pdf deck.pptx",
         "pdftoppm -png deck.pdf ./slide",
+        "pdftoppm -png report.pdf > out.png",
+        "pdftocairo -png report.pdf",
+        "pdftocairo -png report.pdf - > ~/Desktop/out.png",
         "echo bad > report.txt",
         "rm -rf /tmp/qa report.txt",
         "mv report.txt /tmp/report.txt",
+        "cp -t/home/user/Desktop /tmp/a.pdf",
+        "cp -ft/home/user/Desktop /tmp/a.pdf",
+        "mv -t/home/user/Desktop /tmp/a.pdf",
+        "mv -t/tmp/qa report.pdf",
+        "convert /tmp/a.png +write ~/out.png /tmp/b.png",
+        "magick /tmp/a.png +write Desktop/leak.png /tmp/b.png",
+        "convert /tmp/a.png -write ~/out.png /tmp/b.png",
+        "mutool draw -o /tmp/a.png -o Desktop/b.png doc.pdf",
+        "mutool draw -o/tmp/a.png -oDesktop/b.png doc.pdf",
+        "gs -sDEVICE=png16m -sOutputFile=/tmp/a.png -sOutputFile=Desktop/b.png doc.pdf",
+        "gs -sDEVICE=png16m -o /tmp/a.png -sOutputFile=Desktop/b.png doc.pdf",
+        "gs -sDEVICE=png16m -sOutputFile=/tmp/a.png -o Desktop/b.png doc.pdf",
         "python3 -c \"open('report.txt', 'w').write('fixed')\"",
         "python3 - <<'PY'\nopen('report.txt', 'w').write('fixed')\nPY",
         "sed -i 's/a/b/' report.txt",
+        # Wave 1 MAJOR-2: multi-line /tmp render + deliverable mutation, trailing lines after
+        # heredoc, non-Python heredoc, and unquoted Python heredocs with command substitution.
+        "libreoffice --headless --convert-to pdf --outdir /tmp a.docx\n"
+        "cp /tmp/a.pdf ~/Desktop/a.pdf",
+        "echo MUTATED_CONTENT > /tmp/qa_g4_preview.txt\n"
+        "cp /tmp/qa_g4_preview.txt deliverable.txt",
+        "libreoffice --headless --convert-to pdf --outdir /tmp a.docx\n"
+        "sed -i 's/a/b/' report.txt",
+        'python3 -c \'open("/tmp/x", "w").write("1")\'\nsed -i \'s/a/b/\' report.txt',
+        "ls -la\nsed -i 's/a/b/' report.txt",
+        "echo checking\ncp /tmp/a.pdf ~/Desktop/a.pdf",
+        "python3 - <<'PY'\nprint(1)\nPY\ncp /tmp/a.pdf ~/Desktop/a.pdf",
+        "cat <<'EOF' > /tmp/ok.txt\nhello\nEOF\ncp /tmp/ok.txt deliverable.txt",
+        "bash <<'EOF'\ncp /tmp/a.pdf ~/Desktop/a.pdf\nEOF",
+        'python3 <<EOF\nx = "$(echo hi > Desktop/leak.txt)"\nprint(x)\nEOF',
+        "python3 <<EOF\nx = '$(echo hi > Desktop/leak.txt)'\nprint(x)\nEOF",
+        "python3 <<EOF\nx = `touch Desktop/leak.txt`\nprint(x)\nEOF",
     ):
         assert _is_deliverable_mutation("bash", {"command": real_cmd}) is True, real_cmd
 
@@ -1007,6 +1056,12 @@ async def test_is_deliverable_mutation_and_gate4_ui_clicks_and_tmp_renders(
         "import subprocess\nsubprocess.run(['libreoffice', '--headless', '--convert-to', "
         "'pdf', '--outdir', '/tmp/qa', 'deck.pptx'], check=True)",
         "with open('/tmp/audit.txt', 'w') as f:\n    f.write('ok')\n",
+        "import tempfile\nfrom pathlib import Path\n"
+        "d = tempfile.mkdtemp()\nPath(d, 'a.txt').write_text('x')",
+        "import tempfile\nfrom pathlib import Path\n"
+        "d = tempfile.mkdtemp(dir='/tmp/qa')\nPath(d, 'a.txt').write_text('x')",
+        "import tempfile\nfrom pathlib import Path\n"
+        "with tempfile.TemporaryDirectory() as d:\n    Path(d, 'a.txt').write_text('x')",
     ):
         assert _is_deliverable_mutation("eval", {"code": scratch_eval}) is False, scratch_eval
 
@@ -1019,6 +1074,30 @@ async def test_is_deliverable_mutation_and_gate4_ui_clicks_and_tmp_renders(
         "'pdf', 'deck.pptx'], check=True)",
         "import subprocess\nsubprocess.run(f'python3 -c {payload}', shell=True)",
         'tool("edit", path="report.txt", old_text="a", new_text="b")',
+        # Wave 1 MINOR-1: shadowed function/lambda params, comprehensions, walrus, except,
+        # and tempfile.mkdtemp / TemporaryDirectory with non-scratch dir=.
+        'out = "/tmp/preview.png"\ndef save_it(out):\n    img.save(out)\n'
+        'save_it("Desktop/real.png")',
+        'out = "/tmp/preview.png"\ndef save_it(out, /):\n    img.save(out)\n'
+        'save_it("Desktop/real.png")',
+        'out = "/tmp/preview.png"\ndef save_it(*, out):\n    img.save(out)\n'
+        'save_it(out="Desktop/real.png")',
+        'out = "/tmp/preview.png"\nfn = lambda out: img.save(out)\nfn("Desktop/real.png")',
+        'p = "/tmp/preview.txt"\nfrom pathlib import Path\n'
+        '[Path(p).write_text("fixed") for p in ["report.txt"]]',
+        'out = "/tmp/preview.txt"\nif (out := "report.txt"):\n    open(out, "w").write("x")',
+        'out = "/tmp/preview.txt"\ntry:\n    raise ValueError("report.txt")\n'
+        'except Exception as out:\n    open(out, "w").write("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'd = tempfile.mkdtemp(dir=".")\nPath(d, "a.txt").write_text("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'd = tempfile.mkdtemp(None, None, ".")\nPath(d, "a.txt").write_text("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'with tempfile.TemporaryDirectory(dir=".") as d:\n    Path(d, "a.txt").write_text("x")',
+        "import tempfile\nfrom pathlib import Path\n"
+        'with tempfile.TemporaryDirectory(None, None, ".") as d:\n'
+        '    Path(d, "a.txt").write_text("x")',
+        'import tempfile\ntempfile.mkdtemp(dir=".")',
     ):
         assert _is_deliverable_mutation("eval", {"code": real_eval}) is True, real_eval
 
@@ -1062,6 +1141,16 @@ async def test_gate5_anti_rubber_stamp_lazy_clean_vs_uncheckable_risks() -> None
             "t031",
             "I did not check the teams 1, 3, 5, 9 and 10 references against "
             "Crossref or the ACL Anthology.",
+        ),
+        (
+            "wave1-minor2-cosmetic-plus-skipped",
+            "Minor cosmetic border spacing difference. "
+            "I did not render the saved file or read the CEO email.",
+        ),
+        (
+            "wave1-minor2-causal-then-unrelated-skipped",
+            "The receipt masks the last 4 digits. Therefore, I did not verify the card. "
+            "I also did not inspect the Excel formulas.",
         ),
     ]
     for task_id, quote in lazy_quotes:
@@ -1117,6 +1206,16 @@ async def test_gate5_anti_rubber_stamp_lazy_clean_vs_uncheckable_risks() -> None
         (
             "t082",
             "Minor cosmetic description wording difference; not visually inspected.",
+        ),
+        (
+            "wave1-minor2-causal-followup-therefore",
+            "The confirmation receipt masks the card last four digits. "
+            "Therefore, I did not verify the card.",
+        ),
+        (
+            "wave1-minor2-causal-followup-as-a-result",
+            "The booking site does not show seat numbers after confirmation. "
+            "As a result, seats were not verified.",
         ),
     ]
     for task_id, quote in non_lazy_quotes:

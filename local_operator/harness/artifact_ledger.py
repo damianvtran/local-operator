@@ -356,11 +356,15 @@ _SKIP_RUNTIME_SUBPATHS: tuple[str, ...] = (
     ".dbus",
     ".pki",
     ".gnupg",
-    "snap",
 )
 _SKIP_RUNTIME_SUBPATH_PARTS: tuple[tuple[str, ...], ...] = tuple(
     tuple(sub.split("/")) for sub in _SKIP_RUNTIME_SUBPATHS
 )
+
+#: Non-dot runtime directories anchored strictly to ``$HOME/<name>`` (never
+#: matched as unanchored suffixes so legitimate project/test directories like
+#: ``projects/myapp/snap/`` or ``tests/snap/`` are always discovered).
+_SKIP_HOME_RUNTIME_DIRS: frozenset[str] = frozenset({"snap"})
 
 #: Sensitive basenames and suffixes excluded from manifest path listings so the
 #: ledger never directs a verifier toward local credential files.
@@ -1117,6 +1121,16 @@ def _is_skipped_runtime_dir(path: Path) -> bool:
         seq_len = len(seq)
         if len(parts) >= seq_len and parts[-seq_len:] == seq:
             return True
+    if any(part in _SKIP_HOME_RUNTIME_DIRS for part in parts):
+        try:
+            home_dir = Path.home().resolve()
+            resolved_path = path.resolve()
+        except (OSError, RuntimeError):
+            return False
+        for name in _SKIP_HOME_RUNTIME_DIRS:
+            anchored = home_dir / name
+            if resolved_path == anchored or anchored in resolved_path.parents:
+                return True
     return False
 
 
