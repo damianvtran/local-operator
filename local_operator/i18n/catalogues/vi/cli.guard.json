@@ -1,5 +1,5 @@
 {
-  "cli.guard.bucket_row": "  - {name}: {friction} câu hỏi gây gián đoạn / {total} tổng số câu hỏi (duyệt theo quán tính {rubber_stamp_pct}%, chờ {wait})",
+  "cli.guard.bucket_row": "  - {name}: {friction} câu hỏi gây gián đoạn / tổng {total} câu hỏi (duyệt theo quán tính {rubber_stamp_pct}%, chờ {wait})",
   "cli.guard.checklist_item_1": "  1. Xóa các dòng lỗi thời yêu cầu người duyệt, triển khai thủ công hoặc xác nhận thụ động khỏi các tệp xếp hạng cao nhất ở trên.",
   "cli.guard.checklist_item_2": "  2. Giữ lại các điểm chặn rõ ràng cho thay đổi phá hủy/không thể hoàn tác, bí mật, 2FA/CAPTCHA và các đợt ra mắt C3-C5/RFC chưa được phê duyệt.",
   "cli.guard.checklist_title": "Danh sách kiểm tra:",

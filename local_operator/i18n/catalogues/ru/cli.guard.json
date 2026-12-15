@@ -1,9 +1,9 @@
 {
-  "cli.guard.bucket_row": "  - {name}: {friction} избыточных / {total} всего запросов (формальное одобрение {rubber_stamp_pct}%, ожидание {wait})",
+  "cli.guard.bucket_row": "  - {name}: избыточных {friction} / всего запросов {total} (формальное одобрение {rubber_stamp_pct}%, ожидание {wait})",
   "cli.guard.checklist_item_1": "  1. Удалите устаревшие строки о проверке человеком, ручном развёртывании или пассивном подтверждении из наиболее приоритетных файлов выше.",
   "cli.guard.checklist_item_2": "  2. Сохраняйте явные блокировки для деструктивных/необратимых изменений, секретов, 2FA/CAPTCHA и неодобренных запусков C3-C5/RFC.",
   "cli.guard.checklist_title": "Чек-лист проверки:",
-  "cli.guard.finding_correlation": "     Сопоставление: {target} ({asks} избыточных запросов, {rubber_stamp_pct}% формального одобрения)",
+  "cli.guard.finding_correlation": "     Сопоставление: {target} (избыточных запросов: {asks}, {rubber_stamp_pct}% формального одобрения)",
   "cli.guard.finding_excerpt": "     Фрагмент: {excerpt}",
   "cli.guard.finding_fix": "     Рекомендуемое исправление: {fix}",
   "cli.guard.finding_header": "  #{rank} [{severity}] {location} ({surface}, {rule_id})",
@@ -17,9 +17,9 @@
   "cli.guard.section_findings": "Ранжированные находки в инструкциях (показано {shown} из {total}):",
   "cli.guard.section_repos": "Топ репозиториев / рабочих пространств по нагрузке запросов:",
   "cli.guard.section_teams": "Топ команд по нагрузке запросов:",
-  "cli.guard.summary_asks": "Запросы: всего {total} · исключено {legitimate} обоснованных проверок ({secret} секретных скрыто) · {friction} избыточных запросов",
+  "cli.guard.summary_asks": "Запросы: всего {total} · обоснованных проверок исключено: {legitimate} (секретных скрыто: {secret}) · избыточных запросов: {friction}",
   "cli.guard.summary_rates": "Формальные одобрения «Вариант 0 / Рекомендуемый»: {rubber_stamp_pct}% ({rubber_stamp}/{single_select}) · Пассивные подтверждения: {passive_pct}% ({passive}) · Возражения: {pushbacks} · Перекладывание CLI/QA: {offloads}",
   "cli.guard.summary_sessions": "Просканировано сессий: {scanned} ({with_asks} с запросами) · Просканировано файлов инструкций: {files}",
-  "cli.guard.summary_wait": "Ожидание оператора (отвеченные запросы вне обоснованных проверок): всего {total_wait} · медиана {median_wait}",
+  "cli.guard.summary_wait": "Ожидание оператора (запросы с ответом вне обоснованных проверок): всего {total_wait} · медиана {median_wait}",
   "cli.guard.usage": "Использование: lop guard diagnose-asks [--days N] [--repo PATH] [--team NAME] [--json] [--max-findings N]"
 }
