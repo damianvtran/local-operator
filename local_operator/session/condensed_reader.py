@@ -192,6 +192,17 @@ def _materialize_deferred(
         raise _DeferredSelectFailed(str(exc)) from exc
 
 
+def _materialize_raw_ranges(
+    witness: index_read_model.PublicationWitness, lo: int, hi: int
+) -> dict[int, tuple[str, int, int]]:
+    try:
+        return index_read_model.materialize_raw_ranges(witness, lo, hi)
+    except index_read_model.DeferredWitnessLost as exc:
+        raise _DeferredRedo(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — same path as an eager range query failure
+        raise _DeferredSelectFailed(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class CondensedPageResult:
     """Result of :func:`read_condensed_page` ready for Desktop API serialization."""
@@ -1256,6 +1267,7 @@ def _witness_adjacent_replay_hole(
     live_size: int,
     appended_entries: Mapping[int, TranscriptEntry],
     node_ranges: Mapping[int, tuple[str, int, int]],
+    witness: index_read_model.PublicationWitness | None = None,
 ) -> bool:
     """Prove ``hole_seq`` is an adjacent, ts-only re-append of the row at ``hole_seq + 1``.
 
@@ -1293,17 +1305,22 @@ def _witness_adjacent_replay_hole(
     h = hole_seq
     if h <= 0 or h + 1 >= covered_rows or h in appended_entries or (h + 1) in appended_entries:
         return False
-    neighbours = _fetch_seq_range_from_store(
-        root,
-        sid,
-        resident_index,
-        journal,
-        h - 1,
-        h + 1,
-        covered_end=covered_end,
-        live_inode=live_inode,
-        existing_ranges={s: node_ranges[s] for s in (h - 1, h + 1) if s in node_ranges},
-    )
+    if witness is not None:
+        # A neighbour may sit beyond this batch or the cursor. Never combine
+        # an observed hole with neighbours from a newer or resident index.
+        neighbours = _materialize_raw_ranges(witness, h - 1, h + 1)
+    else:
+        neighbours = _fetch_seq_range_from_store(
+            root,
+            sid,
+            resident_index,
+            journal,
+            h - 1,
+            h + 1,
+            covered_end=covered_end,
+            live_inode=live_inode,
+            existing_ranges={s: node_ranges[s] for s in (h - 1, h + 1) if s in node_ranges},
+        )
     below, above = neighbours.get(h - 1), neighbours.get(h + 1)
     if h in neighbours or below is None or above is None:
         return False
@@ -1597,6 +1614,7 @@ def _load_and_strip_span_bounded(
     journal_order: bool,
     strip_memo: StripMemo,
     allow_adjacent_replay_holes: bool = False,
+    raw_ranges: index_read_model.DeferredRawRanges | None = None,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int, bool, bool]:
     """Load, filter, strip, and clip rows in ``[span_lo..span_hi]`` in bounded batches.
 
@@ -1634,24 +1652,32 @@ def _load_and_strip_span_bounded(
     def _process_batch(
         b_lo: int, b_hi: int
     ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
-        missing = [
-            s
-            for s in range(b_lo, b_hi + 1)
-            if s < covered_rows and s not in appended_entries and s not in node_ranges
-        ]
-        if missing:
-            fetched = _fetch_seq_range_from_store(
-                root,
-                sid,
-                resident_index,
-                journal,
-                min(missing),
-                max(missing),
-                covered_end=covered_end,
-                live_inode=live_inode,
-                existing_ranges=node_ranges,
-            )
-            node_ranges.update(fetched)
+        if raw_ranges is not None:
+            # The selector already read the first (newest) batch. Each older
+            # batch is visited once, in descending order. After its query, an
+            # absent seq is a real hole, not an invitation to try another store.
+            hi = min(b_hi, raw_ranges.loaded_from - 1)
+            if b_lo <= hi:
+                node_ranges.update(_materialize_raw_ranges(raw_ranges.witness, b_lo, hi))
+        else:
+            missing = [
+                s
+                for s in range(b_lo, b_hi + 1)
+                if s < covered_rows and s not in appended_entries and s not in node_ranges
+            ]
+            if missing:
+                fetched = _fetch_seq_range_from_store(
+                    root,
+                    sid,
+                    resident_index,
+                    journal,
+                    min(missing),
+                    max(missing),
+                    covered_end=covered_end,
+                    live_inode=live_inode,
+                    existing_ranges=node_ranges,
+                )
+                node_ranges.update(fetched)
 
         batch_ranges: dict[int, tuple[str, int, int]] = {}
         for s in range(b_lo, b_hi + 1):
@@ -1671,6 +1697,7 @@ def _load_and_strip_span_bounded(
                     live_size=live_size,
                     appended_entries=appended_entries,
                     node_ranges=node_ranges,
+                    witness=raw_ranges.witness if raw_ranges is not None else None,
                 ):
                     # Witnessed ts-only twin of ``s + 1``: emit nothing here; the
                     # canonical row is read at its own (later) ordinal.
@@ -2125,6 +2152,7 @@ def _assemble_indexed_page(
                 # Only the tail raw-run loader tolerates witnessed replay holes;
                 # settled runs, around_id, pre-expanded segments keep failing closed.
                 allow_adjacent_replay_holes=True,
+                raw_ranges=selection.raw_ranges if idx == len(runs) - 1 else None,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
@@ -3396,6 +3424,7 @@ def read_condensed_page(
                 source=live_source,
                 prefix_ok=True,
                 defer_older_runs=defer_older_runs,
+                raw_batch_rows=_RAW_RUN_BATCH_ROWS if defer_older_runs else None,
             )
             if res.state == "ready" and isinstance(
                 res.value, index_read_model.CondensedWindowSelection
@@ -3438,8 +3467,8 @@ def read_condensed_page(
     try:
         page = _indexed_attempt(defer_older_runs=True)
     except _DeferredRedo:
-        # The deferred selection's publication moved before its older runs were
-        # needed. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
+        # The selection's publication moved before a later batch or older runs
+        # were needed. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
         # selection, i.e. exactly the pre-deferral path at a later instant.
         page = _indexed_attempt(defer_older_runs=False)
     if page is not None:

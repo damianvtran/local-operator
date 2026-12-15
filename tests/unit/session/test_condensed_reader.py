@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -5886,12 +5887,12 @@ def _page_json(res: condensed_reader.CondensedPageResult) -> str:
 
 
 def _force_eager(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin the selector to its eager path. Popping the kwarg also runs unchanged on
-    a base without ``defer_older_runs`` (where every read is eager)."""
+    """Disable both deferrals, retaining the same oracle on pre-optimization bases."""
     orig = index_read_model.condensed_window
 
     def _eager(*a: Any, **kw: Any) -> index_read_model.Result:
         kw.pop("defer_older_runs", None)
+        kw.pop("raw_batch_rows", None)
         return orig(*a, **kw)
 
     monkeypatch.setattr(index_read_model, "condensed_window", _eager)
@@ -6042,6 +6043,159 @@ class _DeferCounters:
     @property
     def node_selects(self) -> list[str]:
         return sorted(s for s in self.statements if "FROM nodes" in s)
+
+
+@pytest.mark.parametrize("before", [None, "gtr-280"])
+@pytest.mark.parametrize("shape,budget", [("main", 40_000), ("c0s", 40_000), ("c0s", None)])
+def test_raw_range_sql_tracks_consumed_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    shape: str,
+    budget: int | None,
+) -> None:
+    """The only contiguous node reads are the batches actually pread, not the turn."""
+    sdir, sid = _defer_fixture(tmp_path, shape)
+    direct = index_read_model.condensed_window(tmp_path, sid, before_id=before).value
+    run = direct.runs[-1]
+    hi = run.last_seq if before is None else direct.cursor_seq - 1
+    assert not run.settled and set(range(run.first_seq, hi + 1)) <= direct.node_ranges.keys()
+    assert hi - run.first_seq + 1 > 2 * condensed_reader._RAW_RUN_BATCH_ROWS
+    counters = _DeferCounters(monkeypatch)
+    preads: list[tuple[int, int]] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _pread(journal: Path, ranges: Any, **kw: Any) -> Any:
+        preads.append((min(ranges), max(ranges)))
+        return orig_pread(journal, ranges, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _pread)
+    monkeypatch.setattr(condensed_reader, "read_condensed_tail_streaming", _no_streaming)
+
+    def _read() -> condensed_reader.CondensedPageResult:
+        return condensed_reader.read_condensed_page(
+            sdir, before_id=before, session_id=sid, max_wire_bytes=budget, journal_order=True
+        )
+
+    got = _read()
+    assert got.condensed_state == "indexed"
+    batch = condensed_reader._RAW_RUN_BATCH_ROWS
+    if budget is None:
+        assert not got.has_more
+        assert preads == [
+            (max(run.first_seq, end - batch + 1), end)
+            for end in range(hi, run.first_seq - 1, -batch)
+        ]
+    else:
+        assert got.has_more and got.next_before_id
+        assert preads == [(hi - batch + 1, hi)]
+    assert counters.materialized == 0 and counters.in_selects == 0
+    selects = [s for s in counters.statements if "SELECT id, seq, byte_start, byte_end" in s]
+    assert len(selects) == len(preads)
+    for (lo, end), sql in zip(preads, selects, strict=True):
+        assert f"WHERE seq BETWEEN {lo} AND {end} " in sql
+    checks = [s for s in counters.node_selects if "SELECT 1 FROM nodes" in s]
+    assert len(checks) == 1
+    assert f"WHERE seq BETWEEN {run.first_seq} AND {preads[0][0] - 1} " in checks[0]
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        counters.reset()
+        assert _read() == got
+        assert any(
+            f"WHERE seq BETWEEN {run.first_seq} AND {hi} " in s for s in counters.node_selects
+        )
+
+
+@pytest.mark.parametrize("race", ["initial_open", "batch_open", "generation"])
+def test_raw_range_replacement_never_combines_publications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c0s")
+    path = index_read_model.header(tmp_path, sid).value.path
+    opens: list[sqlite3.Connection] = []
+    selections: list[Any] = []
+    connect = sqlite3.connect
+    window = index_read_model.condensed_window
+
+    def _connect(*a: Any, **kw: Any) -> sqlite3.Connection:
+        db = connect(*a, **kw)
+        if str(a[0]).startswith(path.as_uri()):
+            opens.append(db)
+            if len(opens) == {"initial_open": 1, "batch_open": 2}.get(race):
+                # Same token and bytes, different inode, AFTER SQLite opened it.
+                copy = path.with_suffix(".copy")
+                copy.write_bytes(path.read_bytes())
+                os.replace(copy, path)
+        return db
+
+    def _window(*a: Any, **kw: Any) -> index_read_model.Result:
+        result = window(*a, **kw)
+        selections.append(result.value.raw_ranges)
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", _connect)
+        m.setattr(index_read_model, "condensed_window", _window)
+        if race == "generation":
+            meta = index_read_model._witnessed_meta
+            m.setattr(index_read_model, "_witnessed_meta", lambda db: (meta(db)[0], "moved"))
+        got = condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+    assert got.condensed_state == "indexed" and selections[0] is not None
+    if race == "initial_open":
+        # Retry the initial select before delivering its witness: 3 batches + 1 retry.
+        assert len(opens) == 4 and len(selections) == 1
+    else:
+        assert selections[1:] == [None], "one fresh eager selection, not a partial retry"
+    for db in opens:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+    _force_eager(monkeypatch)
+    assert got == condensed_reader.read_condensed_page(sdir, session_id=sid, journal_order=True)
+
+
+def test_raw_range_cancellation_closes_batch_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, sid = _defer_fixture(tmp_path, "c0s")
+    batch = condensed_reader._RAW_RUN_BATCH_ROWS
+    selection = index_read_model.condensed_window(tmp_path, sid, raw_batch_rows=batch).value
+    raw = selection.raw_ranges
+    handles: list[sqlite3.Connection] = []
+
+    def cancel(db: sqlite3.Connection, *_: Any) -> None:
+        handles.append(db)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(index_read_model, "_fetch_seq_range", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        index_read_model.materialize_raw_ranges(
+            raw.witness, raw.loaded_from - batch, raw.loaded_from - 1
+        )
+    with pytest.raises(sqlite3.ProgrammingError):
+        handles[0].execute("SELECT 1")
+
+
+@pytest.mark.parametrize(
+    "mutation,budget",
+    [
+        ("DELETE FROM nodes WHERE seq=300", None),  # hole in the second batch
+        ("UPDATE nodes SET byte_start=-1 WHERE seq=0", 40_000),  # never consumed
+        ("UPDATE nodes SET byte_end=byte_start WHERE seq=600", 40_000),
+    ],
+)
+def test_raw_range_hole_or_bad_coordinates_keep_eager_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str, budget: int | None
+) -> None:
+    sdir, sid = _defer_fixture(tmp_path, "c0s")
+    path = index_read_model.header(tmp_path, sid).value.path
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(mutation).rowcount == 1
+        db.commit()
+    ti._reset_for_tests()
+    got = condensed_reader.read_condensed_page(sdir, session_id=sid, max_wire_bytes=budget)
+    assert got.condensed_state == "streaming"
+    _force_eager(monkeypatch)
+    assert got == condensed_reader.read_condensed_page(sdir, session_id=sid, max_wire_bytes=budget)
 
 
 def _second_page(sdir: Path, sid: str, budget: int) -> tuple[str, str]:
@@ -6285,7 +6439,8 @@ def test_defer_older_runs_unchanged_paths_never_defer(
         selections.clear()
         got = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid, **kw)
         assert selections and all(
-            getattr(s, "deferred_older", None) is None for s in selections
+            getattr(s, "deferred_older", None) is None and getattr(s, "raw_ranges", None) is None
+            for s in selections
         ), kw
         with monkeypatch.context() as m:
             _force_eager(m)
