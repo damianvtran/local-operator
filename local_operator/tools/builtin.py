@@ -2571,6 +2571,13 @@ async def _check_approval(context: ToolContext | None, tier: str, description: s
     self-gating tool's ask arrives without the provenance a tier-gated one
     carries and a host scoping its answer sees half the picture.
     """
+    # A sensitive read isn't a free continuation step, even if this host
+    # would automatically grant it or skip the approval callback entirely.
+    if context is not None and "local_operator.guard.approval_evidence" in sys.modules:
+        from local_operator.guard import approval_evidence
+
+        if observation := approval_evidence.current(getattr(context, "session_id", "")):
+            observation.step = None
     request_approval = getattr(context, "request_approval", None) if context else None
     if request_approval is None:
         return True
@@ -7445,6 +7452,21 @@ async def execute_bash(
     result_details["no_output"] = not (stdout_raw.strip() or stderr_raw.strip())
     if return_code != 0 and stderr_raw.strip():
         result_details["stderr_head"] = stderr_raw.strip()[:BASH_STDERR_HEAD_CHARS]
+    # Only this native foreground settlement has both the executed command
+    # and separate streams. A tool named bash or text echoing a receipt cannot
+    # supply them, and a background/job-start receipt never reaches this point.
+    if (
+        context is not None
+        and not timed_out
+        and not params.background
+        and not spill_details
+        and "local_operator.guard.approval_evidence" in sys.modules
+    ):
+        from local_operator.guard import approval_evidence
+
+        observation = approval_evidence.current(getattr(context, "session_id", ""))
+        if observation is not None:
+            observation.shell(params.command, return_code, stdout_raw, stderr_raw)
     return _text(tool_call_id, "bash", "\n".join(parts) + footer, details=result_details)
 
 
@@ -41345,8 +41367,21 @@ async def execute_ask(
     # function is: the runtime package is not on the tool module's path.
     from local_operator.session.runtime.serving import AskUnavailableError
 
+    # This arm alone can block. The surface must independently observe
+    # a parked card, not merely a callback returning an answer.
+    observation = None
+    if context is not None and "local_operator.guard.approval_evidence" in sys.modules:
+        from local_operator.guard import approval_evidence
+
+        observation = approval_evidence.current(getattr(context, "session_id", ""))
+        if observation is not None:
+            observation.asking(questions)
     try:
         answers = await ask_user(questions)
+        if observation is not None:
+            with contextlib.suppress(Exception):  # a measurement never decides an ask
+                observation.answered = bool(answers)
+                observation.affirmed = len(questions) == 1 and answers == {questions[0].id: ["Yes"]}
     except AskUnavailableError as exc:
         return _error(tool_call_id, "ask", str(exc))
     if not answers or not any(any(text.strip() for text in chosen) for chosen in answers.values()):
