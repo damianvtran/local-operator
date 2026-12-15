@@ -13322,11 +13322,7 @@ def _post_edit_syntax_advisory(path: Path, content: str) -> str | None:
     reads; skips payloads >1 MiB). Never raises, blocks, or refuses a write.
     """
     ext = path.suffix.lower()
-    if not ext:
-        return None
-    if len(content) > _SYNTAX_ADVISORY_MAX_BYTES:
-        return None
-    if len(content.encode("utf-8", errors="ignore")) > _SYNTAX_ADVISORY_MAX_BYTES:
+    if not ext or len(content) > _SYNTAX_ADVISORY_MAX_BYTES:
         return None
     try:
         from local_operator.harness.artifact_integrity import (
@@ -13334,7 +13330,11 @@ def _post_edit_syntax_advisory(path: Path, content: str) -> str | None:
             check_text_syntax,
         )
 
+        # Gate on supported extensions before UTF-8 encoding so writes/edits to
+        # non-checked types (.md, .txt, .ts, .rs, .csv, etc.) do zero allocation.
         if ext not in TEXT_SYNTAX_EXTENSIONS:
+            return None
+        if len(content.encode("utf-8", errors="ignore")) > _SYNTAX_ADVISORY_MAX_BYTES:
             return None
         findings = check_text_syntax(path, content, max_bytes=_SYNTAX_ADVISORY_MAX_BYTES)
     except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit

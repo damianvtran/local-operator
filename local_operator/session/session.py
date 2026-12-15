@@ -37107,9 +37107,13 @@ class Session:
         if self._turn_artifact_ledger is None:
             from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
 
+            # Anchor the ledger to the turn's actual start timestamp rather than
+            # lazy post-Step-1 allocation time so Step-1 eval/bash deliverables
+            # written via variable paths or positional args satisfy mtime >= turn_start_ns.
             self._turn_artifact_ledger = ExecutionArtifactLedger(
                 cwd=Path(self._cwd) if self._cwd else None,
                 secrets=self._verification_secrets(),
+                turn_start_ns=(self._turn_start_ns if self._turn_start_ns > 0 else None),
             )
             if self._turn_start_ns <= 0:
                 self._turn_start_ns = time.time_ns()

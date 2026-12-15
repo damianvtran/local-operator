@@ -1423,9 +1423,12 @@ async def test_guest_worker_default_deterministic_emits_gate_telemetry_in_outcom
         cwd=ws,
     )
 
+    seen_specs: list[SessionSpec] = []
+
     @asynccontextmanager
     async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
-        del spec, roots, mode
+        del roots, mode
+        seen_specs.append(spec)
         try:
             yield real_session
         finally:
@@ -1444,6 +1447,8 @@ async def test_guest_worker_default_deterministic_emits_gate_telemetry_in_outcom
     )
     assert cfg.completion_verification_strategy == "deterministic"
     outcome = await run_guest_worker(cfg, session_opener=opener)
+    assert len(seen_specs) == 1
+    assert seen_specs[0].completion_verification_strategy == "deterministic"
     persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
 
     for target in (outcome, persisted):
@@ -1674,3 +1679,706 @@ async def test_step225_and_step230_exclude_tmp_scratchpad_and_hidden_dotdirs(
     # Normal workspace file IS resolved
     resolved = _resolve_deterministic_gate_path("good_loc.py", cwd=ws, scratchpad_dir=pad_dir)
     assert resolved == ws / "good_loc.py"
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 1 remediation regressions (MAJOR-1, MAJOR-2, MAJOR-3, MINOR-1, MINOR-2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_step1_eval_variable_path_uses_turn_start_ns_and_triggers_step225(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MAJOR-1 regression: Step-1 ``eval`` writing via a variable path
+    (``out = "budget.xlsx"; zipfile.ZipFile(out, "w")``) with NO prior tool calls
+    must compare file ``mtime_ns`` against ``session._turn_start_ns`` rather than
+    the post-Step-1 lazy ledger allocation timestamp."""
+    import time
+    import zipfile
+
+    del config_dir
+    ws = tmp_path / "ws_step1_var_path"
+    ws.mkdir()
+    budget_path = ws / "budget.xlsx"
+    uncached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f></c></row>'
+
+    async def eval_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        # Small pause before write ensures mtime_ns >= session._turn_start_ns
+        # even on coarse-granularity filesystems; small pause AFTER write ensures
+        # a post-Step-1 lazy allocation timestamp would strictly exceed mtime_ns.
+        time.sleep(0.015)
+        with zipfile.ZipFile(budget_path, "w") as zf:
+            pkg_rels = "http://schemas.openxmlformats.org/package/2006/relationships"
+            doc_rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" '
+                'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType='
+                '"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+                '"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                f'<Relationships xmlns="{pkg_rels}">'
+                f'<Relationship Id="rId1" Type="{doc_rels}/officeDocument" '
+                'Target="xl/workbook.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                f'xmlns:r="{doc_rels}">'
+                '<sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                f'<Relationships xmlns="{pkg_rels}">'
+                f'<Relationship Id="rId1" Type="{doc_rels}/worksheet" '
+                'Target="worksheets/sheet1.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr("xl/worksheets/sheet1.xml", _sheet_xml(uncached_rows))
+        time.sleep(0.025)
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="eval", content=[TextContent(text="ok")]
+        )
+
+    step = 0
+
+    def reply(_r: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "eval",
+                {
+                    "code": (
+                        "import zipfile\n"
+                        'out = "budget.xlsx"\n'
+                        'with zipfile.ZipFile(out, "w") as zf:\n'
+                        '    zf.writestr("xl/worksheets/sheet1.xml", xml)\n'
+                    )
+                },
+                call_id="e1",
+            )
+        if step == 2:
+            return _usage_text_turn("Built budget.xlsx.")
+        return _usage_text_turn("Acknowledged.")
+
+    sess = _make_session(
+        tmp_path / "sess_step1_var",
+        _ScopedTreeStream(reply),
+        tools=[
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="eval",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Build budget.xlsx.")
+    finally:
+        await sess.dispose()
+
+    assert step == 3
+    ledger = sess._turn_artifact_ledger
+    assert ledger is not None
+    assert ledger._turn_start_ns == sess._turn_start_ns
+    assert "budget.xlsx" in ledger.explicit_mutated_files
+    tel = sess.completion_verification_telemetry
+    assert tel["integrity_gate_triggered_count"] == 1
+    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
+
+
+@pytest.mark.asyncio
+async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MAJOR-2 regression: ``.xlsm`` and ``.tex`` must be tracked from ``eval``/``bash``.
+
+    - Chart-bearing ``.xlsm`` with uncached formula triggers Step 2.25 then Step 2.30.
+    - Non-chart ``.xlsm`` with uncached formula triggers Step 2.25 only
+      (NOT false-positive Step 2.30).
+    - Broken ``.tex`` written via ``eval`` triggers Step 2.25 (NOT Step 2.30).
+    """
+    from local_operator.harness.artifact_ledger import (
+        PRIMARY_SOURCE_EXTENSIONS,
+        VISUAL_DELIVERABLE_EXTENSIONS,
+    )
+
+    del config_dir
+    assert ".xlsm" in PRIMARY_SOURCE_EXTENSIONS
+    assert ".xlsm" in VISUAL_DELIVERABLE_EXTENSIONS
+    assert ".tex" in PRIMARY_SOURCE_EXTENSIONS
+    assert ".tex" not in VISUAL_DELIVERABLE_EXTENSIONS
+
+    uncached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f></c></row>'
+    cached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f><v>10</v></c></row>'
+
+    # (a) Chart-bearing .xlsm -> Step 2.25 catches uncached formula, then Step 2.30 catches chart!
+    ws_chart = tmp_path / "ws_xlsm_chart"
+    ws_chart.mkdir()
+    chart_xlsm = ws_chart / "macro_budget.xlsm"
+
+    async def eval_chart_xlsm(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        code = str(args.get("code", ""))
+        rows = cached_rows if "recalc" in code else uncached_rows
+        _make_xlsx(
+            chart_xlsm,
+            sheets=[("Summary", _sheet_xml(rows))],
+            charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="eval", content=[TextContent(text="ok")]
+        )
+
+    async def read_visual(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text="Rendered preview"), _png_image_content()],
+        )
+
+    c_step = 0
+
+    def reply_chart(request: ChatRequest) -> list[Any]:
+        nonlocal c_step
+        c_step += 1
+        if c_step == 1:
+            return _usage_tool_turn(
+                "eval", {"code": "wb.save('macro_budget.xlsm')"}, call_id="xlsm-c1"
+            )
+        if c_step == 2:
+            return _usage_text_turn("Saved macro_budget.xlsm.")
+        if c_step == 3:
+            prompt_text = _last_user_text(request)
+            assert "macro_budget.xlsm" in prompt_text
+            assert "Artifact integrity check" in prompt_text
+            return _usage_tool_turn(
+                "eval", {"code": "# recalc\nwb.save('macro_budget.xlsm')"}, call_id="xlsm-c2"
+            )
+        if c_step == 4:
+            return _usage_text_turn("Recalculated macro_budget.xlsm.")
+        if c_step == 5:
+            prompt_text = _last_user_text(request)
+            assert "macro_budget.xlsm" in prompt_text
+            assert "visually inspect" in prompt_text.lower()
+            return _usage_tool_turn(
+                "read", {"path": "macro_budget.xlsm", "visual": True}, call_id="xlsm-c3"
+            )
+        return _usage_text_turn("Verified macro_budget.xlsm.")
+
+    s_chart = _make_session(
+        tmp_path / "sess_xlsm_chart",
+        _ScopedTreeStream(reply_chart),
+        tools=[
+            *_make_workspace_tools(ws_chart),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="eval",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_chart_xlsm,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="read",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_visual,
+            ),
+        ],
+        cwd=ws_chart,
+    )
+    s_chart.set_completion_verification("auto")
+    try:
+        # Deliberately omit visual/chart words from the user prompt so Step 2.30
+        # relies strictly on xlsx_has_charts() inspecting the .xlsm workbook.
+        await s_chart.prompt("Update formulas in macro_budget.xlsm.")
+    finally:
+        await s_chart.dispose()
+
+    assert c_step == 6
+    tel_chart = s_chart.completion_verification_telemetry
+    assert tel_chart["integrity_gate_triggered_count"] == 1
+    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel_chart["integrity_gate_defects"])
+    assert tel_chart["visual_gate_triggered_count"] == 1
+    assert tel_chart["visual_gate_paths"] == ["macro_budget.xlsm"]
+
+    # (b) Non-chart .xlsm -> triggers Step 2.25 only, NOT false-positive Step 2.30!
+    ws_plain = tmp_path / "ws_xlsm_plain"
+    ws_plain.mkdir()
+    plain_xlsm = ws_plain / "plain_macro.xlsm"
+
+    async def eval_plain_xlsm(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        code = str(args.get("code", ""))
+        rows = cached_rows if "recalc" in code else uncached_rows
+        _make_xlsx(plain_xlsm, sheets=[("Data", _sheet_xml(rows))])
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="eval", content=[TextContent(text="ok")]
+        )
+
+    p_step = 0
+
+    def reply_plain(_r: ChatRequest) -> list[Any]:
+        nonlocal p_step
+        p_step += 1
+        if p_step == 1:
+            return _usage_tool_turn(
+                "eval", {"code": "wb.save('plain_macro.xlsm')"}, call_id="xlsm-p1"
+            )
+        if p_step == 2:
+            return _usage_text_turn("Saved plain_macro.xlsm.")
+        if p_step == 3:
+            return _usage_tool_turn(
+                "eval", {"code": "# recalc\nwb.save('plain_macro.xlsm')"}, call_id="xlsm-p2"
+            )
+        return _usage_text_turn("Recalculated plain_macro.xlsm.")
+
+    s_plain = _make_session(
+        tmp_path / "sess_xlsm_plain",
+        _ScopedTreeStream(reply_plain),
+        tools=[
+            *_make_workspace_tools(ws_plain),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="eval",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_plain_xlsm,
+            ),
+        ],
+        cwd=ws_plain,
+    )
+    s_plain.set_completion_verification("auto")
+    try:
+        await s_plain.prompt("Update totals in plain_macro.xlsm.")
+    finally:
+        await s_plain.dispose()
+
+    assert p_step == 4
+    tel_plain = s_plain.completion_verification_telemetry
+    assert tel_plain["integrity_gate_triggered_count"] == 1
+    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel_plain["integrity_gate_defects"])
+    assert tel_plain["visual_gate_triggered_count"] == 0
+
+    # (c) Broken .tex generated via eval -> tracked and caught by Step 2.25 (not Step 2.30).
+    ws_tex = tmp_path / "ws_tex_eval"
+    ws_tex.mkdir()
+    tex_path = ws_tex / "paper.tex"
+
+    async def eval_tex(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        del args
+        tex_path.write_text(
+            "\\begin{document}\nHello {unclosed\n\\end{document}\n", encoding="utf-8"
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="eval", content=[TextContent(text="ok")]
+        )
+
+    t_step = 0
+
+    def reply_tex(_r: ChatRequest) -> list[Any]:
+        nonlocal t_step
+        t_step += 1
+        if t_step == 1:
+            return _usage_tool_turn(
+                "eval", {"code": "open('paper.tex', 'w').write(tex_src)"}, call_id="tex-1"
+            )
+        return _usage_text_turn("Wrote paper.tex.")
+
+    s_tex = _make_session(
+        tmp_path / "sess_tex_eval",
+        _ScopedTreeStream(reply_tex),
+        tools=[
+            *_make_workspace_tools(ws_tex),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="eval",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_tex,
+            ),
+        ],
+        cwd=ws_tex,
+    )
+    s_tex.set_completion_verification("auto")
+    try:
+        await s_tex.prompt("Generate paper.tex.")
+    finally:
+        await s_tex.dispose()
+
+    assert t_step == 3
+    tel_tex = s_tex.completion_verification_telemetry
+    assert tel_tex["integrity_gate_triggered_count"] == 1
+    assert any("TEX_" in d for d in tel_tex["integrity_gate_defects"])
+    assert tel_tex["visual_gate_triggered_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_step230_read_along_in_mutating_eval_does_not_invalidate_visual_inspection(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MAJOR-3 regression: reading an already-inspected deliverable inside a later
+    mutating ``eval``/``bash`` call must NOT advance its ``mutated_file_seqs`` entry
+    or falsely re-trigger Step 2.30, whereas an actual subsequent disk modification
+    advancing ``mtime_ns`` MUST advance ``mutated_file_seqs`` and trigger Step 2.30."""
+    import os
+
+    del config_dir
+
+    valid_slide = _pptx_shape("Executive Deck", ph_type="title")
+
+    # Case 1: Step 1 read('input.txt') -> Step 2 eval writes deck.pptx ->
+    # Step 3 read('deck.pptx', visual=True) -> Step 4 eval reads deck.pptx and writes notes.md.
+    # deck.pptx stays at seq=2 <= last_image_inspection_seq=3 -> NO Step 2.30!
+    ws_clean = tmp_path / "ws_read_along_clean"
+    ws_clean.mkdir()
+    (ws_clean / "input.txt").write_text("seed data\n", encoding="utf-8")
+    deck_clean = ws_clean / "deck.pptx"
+    notes_clean = ws_clean / "notes.md"
+
+    async def read_clean(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        path_arg = str(args.get("path", ""))
+        if args.get("visual"):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text=f"Rendered {path_arg}"), _png_image_content()],
+                details={"path": str(ws_clean / path_arg)},
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text="seed data\n")],
+            details={"path": str(ws_clean / path_arg)},
+        )
+
+    async def eval_clean(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        code = str(args.get("code", ""))
+        if "notes.md" in code:
+            _ = deck_clean.read_bytes()
+            notes_clean.write_text("# Summary\nReviewed deck.\n", encoding="utf-8")
+        else:
+            _make_pptx(
+                deck_clean, slide_files={"slide1.xml": valid_slide}, slide_order=["slide1.xml"]
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="eval", content=[TextContent(text="ok")]
+        )
+
+    step_c = 0
+
+    def reply_clean(_r: ChatRequest) -> list[Any]:
+        nonlocal step_c
+        step_c += 1
+        if step_c == 1:
+            return _usage_tool_turn("read", {"path": "input.txt"}, call_id="ra-1")
+        if step_c == 2:
+            return _usage_tool_turn(
+                "eval", {"code": "open('deck.pptx', 'wb').write(deck_bytes)"}, call_id="ra-2"
+            )
+        if step_c == 3:
+            return _usage_tool_turn("read", {"path": "deck.pptx", "visual": True}, call_id="ra-3")
+        if step_c == 4:
+            return _usage_tool_turn(
+                "eval",
+                {
+                    "code": (
+                        "raw = open('deck.pptx', 'rb').read()\n"
+                        "open('notes.md', 'w').write('# Summary\\nReviewed deck.\\n')\n"
+                    )
+                },
+                call_id="ra-4",
+            )
+        return _usage_text_turn("Completed deck.pptx and notes.md.")
+
+    s_clean = _make_session(
+        tmp_path / "sess_ra_clean",
+        _ScopedTreeStream(reply_clean),
+        tools=[
+            AgentTool(
+                name="write",
+                label="Write",
+                description="w",
+                parameters={"type": "object", "properties": {}},
+                approval_tier="write",
+                execute=eval_clean,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="r",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_clean,
+            ),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="e",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_clean,
+            ),
+        ],
+        cwd=ws_clean,
+    )
+    s_clean.set_completion_verification("auto")
+    try:
+        await s_clean.prompt("Create deck.pptx and summarize it in notes.md.")
+    finally:
+        await s_clean.dispose()
+
+    assert step_c == 5
+    ledger_c = s_clean._turn_artifact_ledger
+    assert ledger_c is not None
+    assert ledger_c.last_image_inspection_seq == 3
+    assert ledger_c.mutated_file_seqs["deck.pptx"] == 2
+    assert ledger_c.mutated_file_seqs["notes.md"] == 4
+    tel_c = s_clean.completion_verification_telemetry
+    assert tel_c["visual_gate_triggered_count"] == 0
+
+    # Case 2: If Step 5 actually modifies deck.pptx on disk (mtime_ns advances,
+    # even via variable path), mutated_file_seqs['deck.pptx'] becomes 5 > 3 and
+    # Step 2.30 DOES fire!
+    ws_mod = tmp_path / "ws_read_along_mod"
+    ws_mod.mkdir()
+    (ws_mod / "input.txt").write_text("seed data\n", encoding="utf-8")
+    deck_mod = ws_mod / "deck.pptx"
+    notes_mod = ws_mod / "notes.md"
+
+    async def read_mod(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        path_arg = str(args.get("path", ""))
+        if args.get("visual"):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text=f"Rendered {path_arg}"), _png_image_content()],
+                details={"path": str(ws_mod / path_arg)},
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text="seed data\n")],
+            details={"path": str(ws_mod / path_arg)},
+        )
+
+    async def eval_mod(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        code = str(args.get("code", ""))
+        if "notes.md" in code:
+            _ = deck_mod.read_bytes()
+            notes_mod.write_text("# Summary\nReviewed deck.\n", encoding="utf-8")
+        elif "updated_bytes" in code:
+            prev_mtime = deck_mod.stat().st_mtime_ns
+            _make_pptx(
+                deck_mod,
+                slide_files={"slide1.xml": _pptx_shape("Revised Deck", ph_type="title")},
+                slide_order=["slide1.xml"],
+            )
+            # Guarantee strictly newer mtime_ns on coarse-granularity filesystems.
+            new_mtime = max(deck_mod.stat().st_mtime_ns, prev_mtime + 1_000_000_000)
+            os.utime(deck_mod, ns=(new_mtime, new_mtime))
+        else:
+            _make_pptx(
+                deck_mod, slide_files={"slide1.xml": valid_slide}, slide_order=["slide1.xml"]
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="eval", content=[TextContent(text="ok")]
+        )
+
+    step_m = 0
+
+    def reply_mod(_r: ChatRequest) -> list[Any]:
+        nonlocal step_m
+        step_m += 1
+        if step_m == 1:
+            return _usage_tool_turn("read", {"path": "input.txt"}, call_id="rm-1")
+        if step_m == 2:
+            return _usage_tool_turn(
+                "eval", {"code": "open('deck.pptx', 'wb').write(deck_bytes)"}, call_id="rm-2"
+            )
+        if step_m == 3:
+            return _usage_tool_turn("read", {"path": "deck.pptx", "visual": True}, call_id="rm-3")
+        if step_m == 4:
+            return _usage_tool_turn(
+                "eval",
+                {
+                    "code": (
+                        "raw = open('deck.pptx', 'rb').read()\n"
+                        "open('notes.md', 'w').write('# Summary\\nReviewed deck.\\n')\n"
+                    )
+                },
+                call_id="rm-4",
+            )
+        if step_m == 5:
+            return _usage_tool_turn(
+                "eval",
+                {"code": "out = 'deck.pptx'\nopen(out, 'wb').write(updated_bytes)\n"},
+                call_id="rm-5",
+            )
+        return _usage_text_turn("Updated deck.pptx.")
+
+    s_mod = _make_session(
+        tmp_path / "sess_ra_mod",
+        _ScopedTreeStream(reply_mod),
+        tools=[
+            AgentTool(
+                name="write",
+                label="Write",
+                description="w",
+                parameters={"type": "object", "properties": {}},
+                approval_tier="write",
+                execute=eval_mod,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="r",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_mod,
+            ),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="e",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_mod,
+            ),
+        ],
+        cwd=ws_mod,
+    )
+    s_mod.set_completion_verification("auto")
+    try:
+        await s_mod.prompt("Create and revise deck.pptx.")
+    finally:
+        await s_mod.dispose()
+
+    assert step_m == 7
+    ledger_m = s_mod._turn_artifact_ledger
+    assert ledger_m is not None
+    assert ledger_m.last_image_inspection_seq == 3
+    assert ledger_m.mutated_file_seqs["deck.pptx"] == 5
+    tel_m = s_mod.completion_verification_telemetry
+    assert tel_m["visual_gate_triggered_count"] == 1
+    assert tel_m["visual_gate_paths"] == ["deck.pptx"]
+
+    # Case 3: Ledger-level bash read-along (cp deck.pptx backup.pptx) preserves deck.pptx seq.
+    ws_cp = tmp_path / "ws_bash_cp"
+    ws_cp.mkdir()
+    deck_cp = ws_cp / "deck.pptx"
+    backup_cp = ws_cp / "backup.pptx"
+    _make_pptx(deck_cp, slide_files={"slide1.xml": valid_slide}, slide_order=["slide1.xml"])
+    ledger_cp = ExecutionArtifactLedger(cwd=ws_cp, turn_start_ns=deck_cp.stat().st_mtime_ns - 1000)
+    ledger_cp.record_tool_execution(
+        "eval", {"code": "open('deck.pptx', 'wb').write(b)"}, is_error=False
+    )
+    ledger_cp.record_tool_execution(
+        "read", {"path": "deck.pptx", "visual": True}, is_error=False, has_image_content=True
+    )
+    backup_cp.write_bytes(deck_cp.read_bytes())
+    ledger_cp.record_tool_execution("bash", {"command": "cp deck.pptx backup.pptx"}, is_error=False)
+    assert ledger_cp.last_image_inspection_seq == 2
+    assert ledger_cp.mutated_file_seqs["deck.pptx"] == 1
+    assert ledger_cp.mutated_file_seqs["backup.pptx"] == 3
+
+
+def test_post_edit_syntax_advisory_skips_utf8_encode_for_non_checked_extensions() -> None:
+    """MINOR-1 regression: ``_post_edit_syntax_advisory`` must reject unsupported
+    extensions before calling ``content.encode('utf-8')``."""
+    from local_operator.tools.builtin import _post_edit_syntax_advisory
+
+    class _NoEncodeStr(str):
+        def encode(self, *args: Any, **kwargs: Any) -> bytes:
+            raise AssertionError("Non-checked extensions must not trigger UTF-8 encoding")
+
+    for filename in ("notes.md", "README.txt", "app.ts", "lib.rs", "data.csv"):
+        assert _post_edit_syntax_advisory(Path(filename), _NoEncodeStr("hello world")) is None
+
+
+@pytest.mark.asyncio
+async def test_guest_worker_passes_completion_verification_strategy_on_session_spec(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MINOR-2 regression: ``run_guest_worker`` passes ``completion_verification_strategy``
+    directly on ``SessionSpec`` so custom ``session_opener`` hooks see the active strategy."""
+    del config_dir
+    from local_operator.evaluation.guest_worker import (
+        GuestWorkerConfig,
+        run_guest_worker,
+    )
+
+    ws = tmp_path / "ws_gw_spec_strat"
+    ws.mkdir()
+    out_dir = tmp_path / "out_gw_spec_strat"
+    cfg_dir = tmp_path / "cfg_gw_spec_strat"
+
+    real_session = _make_session(
+        tmp_path / "sess_gw_spec_strat",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("All done.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    seen_specs: list[SessionSpec] = []
+
+    @asynccontextmanager
+    async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+        del roots, mode
+        seen_specs.append(spec)
+        try:
+            yield real_session
+        finally:
+            await real_session.dispose()
+
+    cfg = GuestWorkerConfig.model_validate(
+        {
+            "instruction": "Say hello.",
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "cwd": str(ws),
+            "output_dir": str(out_dir),
+            "config_dir": str(cfg_dir),
+            "wall_s": 600.0,
+            "completion_verification_strategy": "finisher",
+        }
+    )
+    await run_guest_worker(cfg, session_opener=opener)
+    assert len(seen_specs) == 1
+    assert seen_specs[0].completion_verification_strategy == "finisher"

@@ -85,6 +85,7 @@ PRIMARY_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
         ".csv",
         ".tsv",
         ".xlsx",
+        ".xlsm",
         ".xls",
         ".docx",
         ".doc",
@@ -94,6 +95,7 @@ PRIMARY_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
         ".yml",
         ".md",
         ".txt",
+        ".tex",
         ".ics",
         ".xml",
         ".sql",
@@ -131,6 +133,7 @@ VISUAL_DELIVERABLE_EXTENSIONS: frozenset[str] = frozenset(
         ".docx",
         ".doc",
         ".xlsx",
+        ".xlsm",
         ".xls",
         ".odp",
         ".odt",
@@ -3103,17 +3106,20 @@ class ExecutionArtifactLedger:
         ):
             scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
             # Only bump ``mutated_file_seqs`` on non-error steps that actually
-            # mutated the file (either the command/eval is mutating, or the
-            # file's mtime strictly advanced since last observation). This
-            # prevents read-only shell/eval checks like ``ls -l chart.png``
-            # from falsely invalidating a prior visual inspection.
+            # mutated this file: either this path is an explicit write target of
+            # a mutating call, or the file was modified this turn and either has
+            # not yet been recorded or its on-disk mtime strictly advanced since
+            # last observation. This prevents both read-only shell/eval checks
+            # (e.g. ``ls -l chart.png``) and mutating calls that merely read an
+            # already-inspected deliverable (e.g. summarizing ``deck.pptx`` into
+            # ``notes.md``) from falsely invalidating a prior visual inspection.
             record_seq: int | None = None
             if not is_error:
                 prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
                 mtime_advanced = mtime_ns is not None and (
                     prev_mtime is None or mtime_ns > prev_mtime
                 )
-                if is_mutating_call or (
+                if (is_write_target and is_mutating_call) or (
                     modified_this_turn
                     and (scrubbed_norm not in self._mutated_file_seqs or mtime_advanced)
                 ):

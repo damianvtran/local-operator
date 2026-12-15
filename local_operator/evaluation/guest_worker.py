@@ -1808,6 +1808,7 @@ async def run_guest_worker(
             include_resources_catalog=False,
             completion_verification=config.completion_verification,
             completion_verification_effort=config.verifier_reasoning_effort,
+            completion_verification_strategy=config.completion_verification_strategy,
             completion_screenshot_provider=_provide_completion_screenshot,
         )
         roots = SessionRoots(
