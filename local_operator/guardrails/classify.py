@@ -1834,16 +1834,16 @@ def _git_env() -> dict[str, str]:
 #: the operator's data; here there is none left to protect.
 REMNANT_REASON = "a dropped worktree's leftovers, every byte already in Git"
 
-#: Reason for a LOW that skipped some TOP-LEVEL entries unread because they are
-#: ignored, never tracked at any ref tip and safe to walk
+#: Reason for a LOW that sheds some TOP-LEVEL entries as regenerable because
+#: they are ignored, tracked at no ref tip or worktree HEAD, and safe to shed
 #: (:func:`_remnant_shed_entries`). It deliberately does NOT start with
 #: :data:`REMNANT_REASON`: that prefix is ``check``'s "lossless, so silence
 #: protects nothing" exemption, and this route is not lossless (ignored bytes
 #: are gone). A timed-out, withdrawn, declined or unverified ask about the path
 #: therefore keeps refusing it, exactly as for an ordinary LOW (#4669 S1).
 REMNANT_SHED_REASON = (
-    "a dropped worktree's ignored build output, shed unread "
-    "(pointer file, ignored, tracked at no ref tip)"
+    "a dropped worktree's ignored regenerable build output "
+    "(pointer file, tracked at no ref tip or worktree HEAD)"
 )
 
 #: What :func:`_remnant_proof` proved.
@@ -1851,7 +1851,7 @@ PROOF_LOSSLESS = "lossless"
 PROOF_SHED = "shed"
 
 
-def _former_worktree_repo(real: str) -> str | None:
+def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | None:
     """The repository a folder was a linked worktree of, if Git has DROPPED it.
 
     Two shapes, both what a failed ``git worktree remove`` leaves (#4536):
@@ -1865,10 +1865,13 @@ def _former_worktree_repo(real: str) -> str | None:
       worktree layout), and ``git worktree list`` of ``<repo>`` does not list
       it.
 
+    ``require_pointer`` excludes the second shape for the declaration witness.
     ``None`` for anything else, or on any read or git failure.
     """
     marker = os.path.join(real, ".git")
     if not os.path.lexists(marker):
+        if require_pointer:
+            return None
         parent = os.path.dirname(real)
         repo = os.path.dirname(parent)
         common = os.path.join(repo, ".git")
@@ -2050,7 +2053,7 @@ def _ordinary_boundaries_clear(real: str, dirs: list[str], names: list[str]) -> 
     NOT mount or device boundaries: it hashes whatever a nested mount exposes,
     and those bytes can equal committed blobs. On the plain remnant (no shed
     entry) that is the long-standing #4599 behaviour and stays untouched. But
-    once a sibling is shed unread, the whole remnant is claimed LOW with no
+    once a sibling is shed as regenerable, the whole remnant is claimed LOW with no
     judge call, so a mount hidden in an ordinary subtree (``build/``, a deeper
     directory) must hold it exactly as one hidden in a shed entry does.
 
@@ -2241,9 +2244,84 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
     return keys
 
 
-def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[str] | None:
-    """Which TOP-LEVEL ``candidates`` of a remnant with its ``.git`` POINTER
-    may be deleted without being hash-checked; ``None`` is a HARD HOLD of the
+_REMNANT_NEXT_ENV = "next-env.d.ts"
+# Only the default .next/types import layout with image types and root params.
+# Next.js v16.3.0-canary.0 writeAppTypeDeclarations joins with LF or CRLF and
+# appends one final newline. A generated notice alone says nothing about edits.
+_NEXT_ENV_LF = (
+    b'/// <reference types="next" />\n'
+    b'/// <reference types="next/image-types/global" />\n'
+    b'import "./.next/types/routes.d.ts";\n'
+    b'import "./.next/types/root-params.d.ts";\n'
+    b"\n"
+    b"// NOTE: This file should not be edited\n"
+    b"// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.\n"
+)
+_NEXT_ENV_TEMPLATES = (_NEXT_ENV_LF, _NEXT_ENV_LF.replace(b"\n", b"\r\n"))
+_NEXT_ENV_SIZES = frozenset(map(len, _NEXT_ENV_TEMPLATES))
+_RemnantStamp = tuple[int, int, int, int, int, int]
+_NextEnvWitness = tuple[_RemnantStamp, _RemnantStamp]
+
+
+def _remnant_stamp(st: os.stat_result) -> _RemnantStamp:
+    # Exclude atime (our own reads can change it); a rewrite can restore mtime
+    # but not ctime. Use the nanosecond fields rather than stat_result equality.
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _next_env_witness(real: str) -> _NextEnvWitness | None:
+    """Read exactly a supported template, anchored to the real directory.
+
+    A stable non-match belongs to the ordinary blob proof. A failed or racy
+    read raises instead: it cannot vouch for the bytes being removed.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not directory:
+        return None
+    root_fd = os.open(real, os.O_RDONLY | directory | nofollow)
+    try:
+        root = os.fstat(root_fd)
+        root_stamp = _remnant_stamp(root)
+        before = os.stat(_REMNANT_NEXT_ENV, dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_size not in _NEXT_ENV_SIZES:
+            return None
+        full = os.path.join(real, _REMNANT_NEXT_ENV)
+        mounts = _linux_mount_points()
+        if (
+            before.st_dev != root.st_dev
+            or mounts is None
+            or full in mounts
+            or os.path.ismount(full)
+        ):
+            raise OSError("unsafe Next.js declaration boundary")
+        stamp = _remnant_stamp(before)
+        # NOFOLLOW rejects a swapped link; NONBLOCK and fstat keep a swapped
+        # FIFO from hanging the guard or being read as a regular file.
+        fd = os.open(_REMNANT_NEXT_ENV, os.O_RDONLY | os.O_NONBLOCK | nofollow, dir_fd=root_fd)
+        try:
+            if _remnant_stamp(os.fstat(fd)) != stamp:
+                raise OSError("Next.js declaration changed before read")
+            data = os.read(fd, before.st_size + 1)  # full template plus an EOF check
+            if len(data) != before.st_size or _remnant_stamp(os.fstat(fd)) != stamp:
+                raise OSError("Next.js declaration changed during read")
+        finally:
+            os.close(fd)
+        after = os.stat(_REMNANT_NEXT_ENV, dir_fd=root_fd, follow_symlinks=False)
+        if _remnant_stamp(after) != stamp or _remnant_stamp(os.lstat(real)) != root_stamp:
+            raise OSError("Next.js declaration was replaced during read")
+        return (root_stamp, stamp) if data in _NEXT_ENV_TEMPLATES else None
+    finally:
+        os.close(root_fd)
+
+
+def _remnant_shed_entries(
+    repo: str, real: str, candidates: list[str]
+) -> tuple[set[str], _NextEnvWitness | None] | None:
+    """Which TOP-LEVEL ``candidates`` may be shed without a matching Git blob.
+
+    Return the declaration witness too, if there was a canonical stub to
+    recheck after gathering the other evidence. ``None`` is a HARD HOLD of the
     WHOLE remnant (the caller returns at once, never to the blob proof).
 
     Field case 2026-11-28 (guard 0.113.23, the operator's own leftovers): a
@@ -2260,10 +2338,12 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
     only when ALL of this holds, each checked now, each failing closed:
 
     - its name is on :data:`_REMNANT_SHED_NAMES` (compared case/normalization
-      folded) and is not ``.git``/OS metadata; names real repositories track
-      (``build``, ``dist``, ``out``) are not on it and use the blob proof;
-    - it is a symlink (``rm`` unlinks the entry and never follows it), or a real
-      directory on the remnant's device that :func:`_shed_tree_safe` clears;
+      folded), or exactly ``next-env.d.ts``. Names real repositories track
+      (``build``, ``dist``, ``out``) are not on the list and use the blob proof;
+    - a listed cache is a symlink (``rm`` unlinks the entry and never follows
+      it), or a real directory on the remnant's device that
+      :func:`_shed_tree_safe` clears. The declaration instead must be a regular
+      file matching the exact bounded template via :func:`_next_env_witness`;
     - Git ignores it by the remnant's OWN rules (``check-ignore --no-index``
       against the shared repository and this work tree): ignored content is
       what plain ``git worktree remove`` itself deletes without a ``--force``;
@@ -2276,10 +2356,11 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
     entries, a failure to read the mount table) is different (security review
     S2'): the blob proof would hash the files a nested mount exposes and let
     another directory carry the removal to LOW, so it holds the whole remnant.
-    A regular file of a listed name is never shed (ordinary blob proof).
+    A regular file of a listed cache name is never shed (ordinary blob proof).
     """
     try:
         device = os.lstat(real).st_dev
+        next_env = _next_env_witness(real) if _REMNANT_NEXT_ENV in candidates else None
     except OSError:
         return None
     mounts: frozenset[str] | None = None
@@ -2288,17 +2369,21 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
     for name in candidates:
         if name == ".git" or name in _REMNANT_OS_METADATA:
             continue
-        if _shed_name_key(name) not in _REMNANT_SHED_KEYS:
-            continue
         full = os.path.join(real, name)
         try:
-            mode = os.lstat(full).st_mode
-            if stat.S_ISDIR(mode):
-                if mounts is None:
-                    mounts = _linux_mount_points()
-                if mounts is None or not _shed_tree_safe(full, device, mounts):
-                    return None
-            elif not stat.S_ISLNK(mode):
+            if name == _REMNANT_NEXT_ENV:
+                if next_env is None:
+                    continue
+            elif _shed_name_key(name) in _REMNANT_SHED_KEYS:
+                mode = os.lstat(full).st_mode
+                if stat.S_ISDIR(mode):
+                    if mounts is None:
+                        mounts = _linux_mount_points()
+                    if mounts is None or not _shed_tree_safe(full, device, mounts):
+                        return None
+                elif not stat.S_ISLNK(mode):
+                    continue
+            else:
                 continue
             ignored = subprocess.run(
                 [
@@ -2322,11 +2407,11 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
         if ignored.returncode == 0:  # 1 = not ignored, 128 = error: both hold
             survivors.append(name)
     if not survivors:
-        return set()
+        return set(), next_env
     tracked = _tracked_top_level_keys(repo)
     if tracked is None:
-        return set()
-    return {n for n in survivors if _shed_name_key(n) not in tracked}
+        return set(), next_env
+    return {n for n in survivors if _shed_name_key(n) not in tracked}, next_env
 
 
 def _removed_worktree_remnant(path: str) -> bool:
@@ -2392,6 +2477,8 @@ def _remnant_proof_uncached(path: str) -> str | None:
       rules, tracked at no ref tip, a safe full-depth walk on one device). A
       name alone proves nothing (#4669 S1); a pointerless folder never takes
       this route; an unsafe walk inside such an entry holds the whole folder;
+      The exact top-level ``next-env.d.ts`` can also be shed, with the same
+      ignore/ref/boundary checks plus a stable match for the generated bytes;
     - EVERY remaining regular file is either a Finder/Explorer metadata file
       or byte-identical to a blob already in ``<repo>``'s object store
       (``git hash-object --stdin-paths`` then ``git cat-file
@@ -2414,7 +2501,25 @@ def _remnant_proof_uncached(path: str) -> str | None:
     repo = _former_worktree_repo(real)
     if repo is None:
         return None
-    shed = False
+    shed: set[str] = set()
+    next_env: _NextEnvWitness | None = None
+
+    def complete() -> str | None:
+        # Git lookups and the ordinary blob walk can take time. Recheck the
+        # full, bounded witness on every success path, including a memo hit.
+        if next_env is not None:
+            try:
+                # Repair can restore only the repo's admin directory. Neither
+                # the remnant's directory nor its declaration need change.
+                if _REMNANT_NEXT_ENV in shed:
+                    if _former_worktree_repo(real, require_pointer=True) != repo:
+                        return None
+                if _next_env_witness(real) != next_env:
+                    return None
+            except Exception:  # noqa: BLE001 - any failure of the proof is a hold
+                return None
+        return PROOF_SHED if shed else PROOF_LOSSLESS
+
     # A process can enter after a cached idle scan. This judge-free exception
     # requires a fresh cwd inventory with no unknown entries. macOS scans cwd
     # only, not open files; Linux also checks readable fd/maps evidence for
@@ -2462,19 +2567,19 @@ def _remnant_proof_uncached(path: str) -> str | None:
                     candidates = [
                         n
                         for n in (*dirs, *names)
-                        if n != ".git" and _shed_name_key(n) in _REMNANT_SHED_KEYS
+                        if n == _REMNANT_NEXT_ENV or _shed_name_key(n) in _REMNANT_SHED_KEYS
                     ]
                     try:
-                        shed_now = _remnant_shed_entries(repo, real, candidates)
+                        evidence = _remnant_shed_entries(repo, real, candidates)
                     except Exception:  # noqa: BLE001 - any failure of the proof is a hold
                         return None
-                    if shed_now is None:
+                    if evidence is None:
                         # Hard hold (S2'): never fall through to the blob proof.
                         return None
-                    if shed_now:
-                        shed = True
-                        dirs[:] = [d for d in dirs if d not in shed_now]
-                        names[:] = [n for n in names if n not in shed_now]
+                    shed, next_env = evidence
+                    if shed:
+                        dirs[:] = [d for d in dirs if d not in shed]
+                        names[:] = [n for n in names if n not in shed]
                         # S2' (round 3): a shed sibling must not carry an
                         # ordinary subtree past the boundary veto.
                         if not _ordinary_boundaries_clear(real, dirs, names):
@@ -2506,7 +2611,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
     except (OSError, ValueError, RecursionError, MemoryError):
         return None
     if not files:
-        return PROOF_SHED if shed else PROOF_LOSSLESS
+        return complete()
     try:
         stamps = []
         for f in files:
@@ -2522,7 +2627,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         and memo[0] == fingerprint
         and time.monotonic() - memo[1] < _REMNANT_MEMO_TTL_S
     ):
-        return PROOF_SHED if shed else PROOF_LOSSLESS
+        return complete()
     _REMNANT_MEMO.pop(real, None)
     env = _git_env()
     # Field case 2026-11-24 (UI leftovers, load 33-54 during disk recovery):
@@ -2559,7 +2664,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         _REMNANT_MEMO[real] = (fingerprint, time.monotonic())
     if not lossless:
         return None
-    return PROOF_SHED if shed else PROOF_LOSSLESS
+    return complete()
 
 
 #: Programs that remove a symlink operand's ENTRY without following it. Not

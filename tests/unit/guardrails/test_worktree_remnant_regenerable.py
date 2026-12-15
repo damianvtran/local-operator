@@ -103,6 +103,17 @@ def repo(tmp_path: Path) -> Path:
 #: purpose: it matches a symlinked ``node_modules`` too (a trailing ``/`` does
 #: not match a link).
 IGNORES = "node_modules\n.pnpm-store\n.cache\nbuild\n"
+NEXT_ENV_NAME = "next-env.d.ts"
+NEXT_IGNORES = "/.next/\nnext-env.d.ts\n"
+NEXT_ENV = (
+    b'/// <reference types="next" />\n'
+    b'/// <reference types="next/image-types/global" />\n'
+    b'import "./.next/types/routes.d.ts";\n'
+    b'import "./.next/types/root-params.d.ts";\n'
+    b"\n"
+    b"// NOTE: This file should not be edited\n"
+    b"// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.\n"
+)
 
 
 def _remnant(
@@ -144,6 +155,17 @@ def _add_build_output(wt: Path) -> None:
     (wt / ".cache" / "typecheck").mkdir(parents=True)
     (wt / ".cache" / "typecheck" / "out.json").write_text("{}\n")
     (wt / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+
+
+def _next_remnant(repo: Path, name: str, *, prep=None, ignores: str = NEXT_IGNORES) -> Path:
+    def populate(wt: Path) -> None:
+        (wt / NEXT_ENV_NAME).write_bytes(NEXT_ENV)
+        if prep is not None:
+            prep(wt)
+
+    wt = _remnant(repo, name, ignores=ignores, prep=populate, prune=True)
+    assert (wt / ".git").is_file() and not (repo / ".git" / "worktrees" / name).exists()
+    return wt
 
 
 def _ctx(repo: Path, **env: str) -> CallContext:
@@ -193,6 +215,224 @@ def test_remnant_with_build_output_ranks_low_and_runs_with_zero_judge_calls(repo
     )
     assert out is None or not out.blocked, out
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["lf-with-cache", "crlf-alone"])
+async def test_a_pruned_remnant_sheds_only_the_exact_next_declaration_without_judge(
+    repo: Path, shape: str
+) -> None:
+    def prep(wt: Path) -> None:
+        if shape == "lf-with-cache":
+            (wt / ".next").mkdir()
+            (wt / ".next" / "build-manifest.json").write_text("{}\n")
+            (wt / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+        else:
+            (wt / NEXT_ENV_NAME).write_bytes(NEXT_ENV.replace(b"\n", b"\r\n"))
+
+    wt = _next_remnant(repo, shape, prep=prep)
+    _git(
+        "--git-dir",
+        str(repo / ".git"),
+        "--work-tree",
+        str(wt),
+        "check-ignore",
+        "--no-index",
+        "-q",
+        "--",
+        NEXT_ENV_NAME,
+        cwd=wt,
+    )
+    assert (wt / "kept.txt").read_text().strip() == _rev(repo, "show", f"fix/{shape}:kept.txt")
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_SHED
+    target = _rank(repo, wt)
+    assert target.risk is Risk.LOW and target.reason == REMNANT_SHED_REASON
+    assert "unread" not in target.reason and not target.reason.startswith(REMNANT_REASON)
+    out, calls = await _delete(repo, wt)
+    assert out is None or not out.blocked, out
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_ignored_next_declaration_with_user_edits_stays_held(repo: Path) -> None:
+    # Keep all the generator's comments and the original byte count.
+    edited = NEXT_ENV.replace(b"routes.d.ts", b"custom.d.ts")
+    wt = _next_remnant(
+        repo, "edited-template", prep=lambda w: (w / NEXT_ENV_NAME).write_bytes(edited)
+    )
+    assert _rank(repo, wt).risk is Risk.HIGH
+    out, calls = await _delete(repo, wt)
+    assert out is not None and out.blocked and len(calls) == 1
+    assert (wt / NEXT_ENV_NAME).read_bytes() == edited
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["unignored", "missing-eol", "extra-eol", "suffix", "nested", "alias", "symlink", "notes"],
+)
+def test_next_declaration_lookalikes_and_unique_user_bytes_are_not_shed(
+    repo: Path, shape: str
+) -> None:
+    def prep(wt: Path) -> None:
+        stub = wt / NEXT_ENV_NAME
+        if shape == "missing-eol":
+            stub.write_bytes(NEXT_ENV[:-1])
+        elif shape == "extra-eol":
+            stub.write_bytes(NEXT_ENV + b"\n")
+        elif shape == "suffix":
+            stub.write_bytes(NEXT_ENV + b"// user data\n" * 64)
+        elif shape == "nested":
+            (wt / "src").mkdir()
+            stub.rename(wt / "src" / NEXT_ENV_NAME)
+        elif shape == "alias":
+            parked = stub.rename(wt / "parked")
+            parked.rename(wt / "NEXT-ENV.d.ts")
+        elif shape == "symlink":
+            decoy = stub.rename(repo.parent / "decoy.d.ts")
+            stub.symlink_to(decoy)
+        elif shape == "notes":
+            (wt / "notes.txt").write_text("never committed\n")
+
+    ignores = "/.next/\n" if shape == "unignored" else NEXT_IGNORES + "NEXT-ENV.d.ts\n"
+    wt = _next_remnant(repo, f"next-{shape}", prep=prep, ignores=ignores)
+    assert cl._remnant_proof(str(wt)) is None
+    assert _rank(repo, wt).risk is Risk.HIGH
+
+
+@pytest.mark.parametrize("source", ["ref", "alias-ref", "alias-linked-head"])
+def test_a_tracked_tip_name_or_alias_vetoes_the_next_declaration_witness(
+    repo: Path, source: str
+) -> None:
+    spelling = NEXT_ENV_NAME if source == "ref" else "NEXT-ENV.d.ts"
+    committed = "export type UserDefined = true;\n"
+    if source == "alias-linked-head":
+        linked = repo / ".worktrees" / "detached"
+        _git("worktree", "add", "-q", "--detach", str(linked), cwd=repo)
+        _commit_tracked(linked, spelling, committed)
+        assert not _tips_track(repo, spelling)
+        assert _rev(linked, "show", f"HEAD:{spelling}") == committed.strip()
+    else:
+        _remnant(
+            repo, "tip-owner", prep=lambda w: _commit_tracked(w, spelling, committed), prune=True
+        )
+        assert _tips_track(repo, spelling)
+    wt = _next_remnant(repo, "next-tracked")
+    assert cl._remnant_proof(str(wt)) is None
+    assert _rank(repo, wt).risk is Risk.HIGH
+    # Tracking a name is not a blanket refusal: existing Git bytes are safe
+    # only by the ordinary losslessness proof, never by the template witness.
+    (wt / NEXT_ENV_NAME).write_text(committed)
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_LOSSLESS
+
+
+@pytest.mark.parametrize("change", ["rewrite", "vanish", "canonical-replacement"])
+def test_a_next_declaration_must_stay_the_same_through_the_tip_check(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    wt = _next_remnant(repo, f"next-changed-{change}")
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_SHED  # also warms the ordinary blob memo
+    stub = wt / NEXT_ENV_NAME
+    tracked = cl._tracked_top_level_keys
+
+    def change_stub(real_repo: str) -> set[str] | None:
+        keys = tracked(real_repo)
+        if change == "rewrite":
+            st = stub.stat()
+            stub.write_bytes(NEXT_ENV.replace(b"routes.d.ts", b"custom.d.ts"))
+            os.utime(stub, ns=(st.st_atime_ns, st.st_mtime_ns))
+        else:
+            stub.unlink()
+            if change == "canonical-replacement":
+                stub.write_bytes(NEXT_ENV.replace(b"\n", b"\r\n"))
+        return keys
+
+    monkeypatch.setattr(cl, "_tracked_top_level_keys", change_stub)
+    assert cl._remnant_proof(str(wt)) is None
+
+
+def test_worktree_registration_restored_during_blob_proof_vetoes_the_declaration(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = repo / ".git" / "worktrees" / "next-repair"
+    backup = repo.parent / "saved-admin"
+    wt = _next_remnant(repo, "next-repair", prep=lambda _: shutil.copytree(admin, backup))
+    stamp = wt.stat().st_ctime_ns
+    run = subprocess.run
+
+    def restore_registration(argv, *args, **kwargs):
+        result = run(argv, *args, **kwargs)
+        if "--batch-check=%(objecttype)" in argv:
+            shutil.copytree(backup, admin)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", restore_registration)
+    assert cl._remnant_proof(str(wt)) is None
+    assert admin.is_dir() and wt.stat().st_ctime_ns == stamp
+    assert os.path.realpath(_rev(wt, "rev-parse", "--show-toplevel")) == os.path.realpath(wt)
+    assert (wt / NEXT_ENV_NAME).read_bytes() == NEXT_ENV
+
+
+@pytest.mark.parametrize("shape", ["symlink", "fifo"])
+def test_a_next_declaration_swapped_before_open_is_not_read(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    wt = _next_remnant(repo, f"next-racy-{shape}")
+    stub = wt / NEXT_ENV_NAME
+    decoy = repo.parent / "decoy.d.ts"
+    decoy.write_bytes(NEXT_ENV)
+    real_open, real_read = os.open, os.read
+    flags_seen: list[int] = []
+    stub_fds: list[int] = []
+    stub_reads: list[int] = []
+
+    def swap_at_open(path, flags, *args, **kwargs):
+        if path != NEXT_ENV_NAME:
+            return real_open(path, flags, *args, **kwargs)
+        flags_seen.append(flags)
+        stub.unlink()
+        if shape == "symlink":
+            stub.symlink_to(decoy)
+        else:
+            os.mkfifo(stub)
+            if not flags & os.O_NONBLOCK:
+                raise OSError("fixture refused to risk blocking on its FIFO")
+        fd = real_open(path, flags, *args, **kwargs)
+        stub_fds.append(fd)
+        return fd
+
+    def track_read(fd: int, count: int) -> bytes:
+        if fd in stub_fds:
+            stub_reads.append(count)
+        return real_read(fd, count)
+
+    monkeypatch.setattr(os, "open", swap_at_open)
+    monkeypatch.setattr(os, "read", track_read)
+    assert cl._remnant_proof(str(wt)) is None
+    assert len(flags_seen) == 1 and flags_seen[0] & os.O_NOFOLLOW
+    assert not stub_reads
+
+
+def test_a_file_mount_is_a_hard_hold_even_for_an_exact_declaration_in_git(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _next_remnant(
+        repo, "next-mounted", prep=lambda w: _git("hash-object", "-w", NEXT_ENV_NAME, cwd=w)
+    )
+    assert cl._remnant_proof(str(wt)) == cl.PROOF_SHED
+    stub = os.path.join(os.path.realpath(wt), NEXT_ENV_NAME)
+    # A same-device Linux file bind mount does not change the lstat device.
+    monkeypatch.setattr(cl, "_linux_mount_points", lambda: frozenset({stub}))
+    assert cl._remnant_proof(str(wt)) is None
+
+
+def test_a_next_declaration_cannot_make_a_registered_or_primary_repo_a_remnant(repo: Path) -> None:
+    linked = repo / ".worktrees" / "registered"
+    _git("worktree", "add", "-q", "--detach", str(linked), cwd=repo)
+    for root in (linked, repo):
+        (root / ".gitignore").write_text(NEXT_IGNORES)
+        (root / NEXT_ENV_NAME).write_bytes(NEXT_ENV)
+        assert cl._remnant_proof(str(root)) is None
+    assert _rank(repo, repo).risk is Risk.HIGH
 
 
 @pytest.mark.parametrize("hold", ["env-file", "notes", "unlisted-dir", "nested-listed-name"])
@@ -808,6 +1048,18 @@ async def test_a_lapsed_ask_still_refuses_the_shed_remnant(
 
 
 @pytest.mark.asyncio
+async def test_a_lapsed_ask_is_not_overridden_by_an_exact_next_declaration(
+    repo: Path, asks_env: None
+) -> None:
+    wt = _next_remnant(repo, "next-asked")
+    assert _rank(repo, wt).reason == REMNANT_SHED_REASON
+    _ask_about(repo, wt, "timed_out")
+    out, calls = await _delete(repo, wt)
+    assert out is not None and out.blocked and calls == []
+    assert (wt / NEXT_ENV_NAME).read_bytes() == NEXT_ENV
+
+
+@pytest.mark.asyncio
 async def test_an_open_ask_refuses_and_a_trusted_exact_approval_allows(
     repo: Path, asks_env: None
 ) -> None:
@@ -1162,10 +1414,10 @@ def test_every_unsafe_walk_finding_is_a_hard_hold(
     real = os.path.realpath(wt)
     repo_s = str(repo)
     # None is the hard hold; a set (possibly empty) lets the blob proof continue.
-    assert cl._remnant_shed_entries(repo_s, real, ["node_modules", ".cache"]) == {
-        "node_modules",
-        ".cache",
-    }
+    assert cl._remnant_shed_entries(repo_s, real, ["node_modules", ".cache"]) == (
+        {"node_modules", ".cache"},
+        None,  # no declaration witness to recheck
+    )
     monkeypatch.setattr(cl, "_shed_tree_safe", lambda *a, **k: False)
     assert cl._remnant_shed_entries(repo_s, real, ["node_modules"]) is None
     monkeypatch.undo()
@@ -1190,10 +1442,13 @@ def test_an_unknown_or_live_process_inventory_holds(
 
     wt = _remnant(repo, f"inventory-{inventory}")
     _add_build_output(wt)
-    assert cl._remnant_proof(str(wt)) == cl.PROOF_SHED
+    next_wt = _next_remnant(repo, f"next-inventory-{inventory}")
+    for remnant in (wt, next_wt):
+        assert cl._remnant_proof(str(remnant)) == cl.PROOF_SHED
     monkeypatch.setattr(prov, "_live_cwd_inside", lambda *_a, **_k: inventory)
-    assert cl._remnant_proof(str(wt)) is None
-    assert _rank(repo, wt).risk is Risk.HIGH
+    for remnant in (wt, next_wt):
+        assert cl._remnant_proof(str(remnant)) is None
+        assert _rank(repo, remnant).risk is Risk.HIGH
 
 
 def test_the_remnant_proof_runs_once_per_classification(
