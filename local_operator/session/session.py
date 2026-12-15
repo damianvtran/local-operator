@@ -41707,15 +41707,28 @@ class Session:
         has_read_text_elisions = bool(getattr(self, "_duplicate_read_text_wire_elisions", None))
         has_wire_elisions = has_frame_wire_elisions or has_read_text_elisions
 
+        canonical_by_id: dict[str, Message] = (
+            {m.id: m for m in self._context.messages if isinstance(m, Message) and m.id}
+            if has_frame_wire_elisions
+            else {}
+        )
+
         def _collect_wire_anchors() -> set[tuple[str, str, str]]:
             anchors: set[tuple[str, str, str]] = set()
             for msg in swept:
                 if not msg.id:
                     continue
+                # Compute stream keys against the canonical message so a partially
+                # elided multi-image ``read`` without ``details["rich_document"]``
+                # retains its canonical image count (e.g. ``#full#pos1`` instead
+                # of drifting to the bare path when only 1 wire image survives),
+                # while iterating ``msg.content`` on ``swept`` to inspect which
+                # positions currently carry live wire pixels.
+                src_msg = canonical_by_id.get(msg.id, msg)
                 for pos, block in enumerate(msg.content):
                     if not isinstance(block, ImageContent):
                         continue
-                    stream_info = self._wire_image_stream(msg, block, pos=pos)
+                    stream_info = self._wire_image_stream(src_msg, block, pos=pos)
                     if stream_info is not None:
                         anchors.add((msg.id, stream_info[0], stream_info[1]))
             return anchors
@@ -41810,8 +41823,10 @@ class Session:
                 rematerialized_in_swept = self._reconcile_output_pruned_anchors(
                     swept, output_pruned_anchors, compaction_api
                 )
+                # Refresh baseline anchors after reconciliation so ``prune_frames``
+                # diffs only anchors removed by the frame sweep itself.
+                anchors_after_outputs = _collect_wire_anchors()
                 if rematerialized_in_swept:
-                    anchors_after_outputs = _collect_wire_anchors()
                     # Recompute ``stale`` so ``_excess_tool_read_image_positions``
                     # evaluates any newly restored ``read`` image without falling
                     # into legacy every-image mode when ``frames`` is False.
@@ -41930,6 +41945,16 @@ class Session:
         canonical_by_id = {
             m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
         }
+        superseded_msg_ids: set[str] = set()
+        try:
+            from local_operator.compaction.pruning import _superseded_indices
+
+            superseded_msg_ids = {
+                swept[idx].id for idx in _superseded_indices(swept) if swept[idx].id
+            }
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            superseded_msg_ids = set()
+
         newest_unpruned_read_by_path: dict[str, str] = {}
         newest_unpruned_read_by_stream: dict[str, str] = {}
         for msg in swept:
@@ -41961,20 +41986,26 @@ class Session:
                 continue
             if msg_id not in swept_by_id:
                 continue
-            if scope == "builtin:read" and (
-                newest_unpruned_read_by_stream.get(stream_id) == msg_id
-                or newest_unpruned_read_by_path.get(stream_id) == msg_id
+            # Never rematerialize a ranged ``rich_document`` duplicate that is
+            # already superseded by a later covering wider-range or full read.
+            if (
+                scope == "builtin:read"
+                and msg_id not in superseded_msg_ids
+                and (
+                    newest_unpruned_read_by_stream.get(stream_id) == msg_id
+                    or newest_unpruned_read_by_path.get(stream_id) == msg_id
+                )
             ):
                 preserve_keys.append((msg_id, pos))
 
         if preserve_keys:
             from local_operator.compaction.tokens import invalidate_message_cache
 
-            restored_msg_ids: set[str] = set()
+            restored_positions_by_msg: dict[str, set[int]] = {}
             for msg_id, pos in preserve_keys:
                 elisions.pop((msg_id, pos), None)
-                restored_msg_ids.add(msg_id)
-            for msg_id in restored_msg_ids:
+                restored_positions_by_msg.setdefault(msg_id, set()).add(pos)
+            for msg_id, restored_positions in restored_positions_by_msg.items():
                 canonical = canonical_by_id.get(msg_id)
                 swept_msg = swept_by_id.get(msg_id)
                 if (
@@ -41983,9 +42014,24 @@ class Session:
                     and canonical is not swept_msg
                     and not (canonical.provider_payload or {}).get("pruned")
                 ):
-                    swept_msg.content = list(canonical.content)
-                    invalidate_message_cache(swept_msg)
-                    rematerialized = True
+                    if len(swept_msg.content) == len(canonical.content):
+                        # Restore only the preserved positions so sibling
+                        # positions still frozen-elided to unpruned anchors stay
+                        # aligned with ``elisions`` during ``prune_frames``.
+                        new_content = list(swept_msg.content)
+                        changed = False
+                        for pos in restored_positions:
+                            if 0 <= pos < len(canonical.content):
+                                new_content[pos] = canonical.content[pos]
+                                changed = True
+                        if changed:
+                            swept_msg.content = new_content
+                            invalidate_message_cache(swept_msg)
+                            rematerialized = True
+                    else:
+                        swept_msg.content = list(canonical.content)
+                        invalidate_message_cache(swept_msg)
+                        rematerialized = True
 
         # Every remaining duplicate anchored to ``output_pruned_anchors`` is
         # itself superseded: prune it in both canonical history and ``swept``.

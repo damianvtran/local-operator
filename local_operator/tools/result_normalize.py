@@ -1497,9 +1497,7 @@ def snapshot_exact_hash(text: str) -> str:
 # snapshot carries coordinates so live clickable ``(x, y)`` positions are never
 # dropped when part of the UI tree mutates (consecutive exact duplicates still
 # collapse via Case 1).
-_SNAPSHOT_COORDINATE_RE: Final = re.compile(
-    r"(?i)\bcoords\s*=|@\s*\(\s*-?\d+\s*,\s*-?\d+\s*\)|\(\s*-?\d+\s*,\s*-?\d+\s*\)"
-)
+_SNAPSHOT_COORDINATE_RE: Final = re.compile(r"(?i)\bcoords\s*=|\(\s*-?\d+\s*,\s*-?\d+\s*\)")
 
 
 def elide_unchanged_snapshot_lines(
