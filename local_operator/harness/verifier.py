@@ -76,10 +76,11 @@ VerdictStatus = Literal["PASS", "FAIL", "INCONCLUSIVE"]
 CompletionVerificationMode = Literal["off", "auto", "on"]
 
 #: Trigger-gate thresholds for :func:`should_verify_completion`.
-MIN_COMPLETION_VERIFY_WALL_S = 120.0
-MIN_COMPLETION_VERIFY_USD = 0.35
+MIN_COMPLETION_VERIFY_WALL_S = 90.0
+MIN_COMPLETION_VERIFY_USD = 0.25
 AUTO_VERIFY_MIN_MUTATIONS = 2
 AUTO_VERIFY_MIN_TOOL_CALLS = 3
+AUTO_VERIFY_SUBSTANTIVE_TOOL_CALLS = 10
 #: Request cap for the warm parent repair turn after a Round-1 FAIL verdict.
 COMPLETION_REPAIR_MAX_REQUESTS = 10
 #: Request cap for the final warm parent repair turn after a Round-2 FAIL verdict.
@@ -1741,6 +1742,7 @@ def should_verify_completion(
     min_usd: float = MIN_COMPLETION_VERIFY_USD,
     min_auto_mutations: int = AUTO_VERIFY_MIN_MUTATIONS,
     min_auto_tool_calls: int = AUTO_VERIFY_MIN_TOOL_CALLS,
+    min_auto_substantive_tool_calls: int = AUTO_VERIFY_SUBSTANTIVE_TOOL_CALLS,
     mutated_file_count: int | None = None,
     needs_visual_audit: bool = False,
     guardrail_blocks: int = 0,
@@ -1755,8 +1757,8 @@ def should_verify_completion(
     * Always skip when ``mode == "off"``, already attempted this turn, or the
       turn did not end cleanly (abort, error, truncation, guard refusal, or
       budget/tool limit hit).
-    * Always respect remaining wall-clock (``>= 120 s`` when capped) and USD
-      (``>= $0.35`` when capped) budgets; ``None`` means uncapped.
+    * Always respect remaining wall-clock (``>= 90 s`` when capped) and USD
+      (``>= $0.25`` when capped) budgets; ``None`` means uncapped.
     * ``"on"`` runs whenever the turn ended cleanly and budget permits.
     * ``"auto"`` requires ``has_workspace`` and applies Gen 12 simple-task skip
       gates (verified trivial single-file edit with ``<= 1`` mutation/file,
@@ -1764,7 +1766,8 @@ def should_verify_completion(
       guardrails/visuals; or pure Q&A with ``0`` mutations, ``< 6`` tool calls,
       zero caveats/guardrails/visuals) before checking guardrail blocks, visual
       deliverables, ``(effective_mutations >= min_auto_mutations and
-      turn_tool_calls >= min_auto_tool_calls)``, or self-reported caveats.
+      turn_tool_calls >= min_auto_tool_calls)``, self-reported caveats, or
+      substantive multi-step turns (``turn_tool_calls >= 10``).
     """
     from local_operator.harness.completion_gate import detect_self_reported_caveats
 
@@ -1825,6 +1828,8 @@ def should_verify_completion(
         return True, "auto-mutations"
     if has_caveats:
         return True, "auto-caveat"
+    if safe_tool_calls >= min_auto_substantive_tool_calls:
+        return True, "auto-substantive"
     return False, "auto-below-threshold"
 
 

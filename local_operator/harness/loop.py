@@ -5452,6 +5452,21 @@ class AgentLoop:
                     pending = [m for _, m in late]
                     has_more_tool_calls = True
                     continue
+                if config.get_terminal_assistant_message is not None:
+                    # Polled once late follow-ups/continuations have settled and
+                    # BEFORE ``final_response_gate`` so a harness-emitted
+                    # terminal update (e.g. from the Independent Finisher) enters
+                    # context history, emits paired message lifecycle events, and
+                    # is validated against any active output contract.
+                    terminal_producer = config.get_terminal_assistant_message
+                    terminal_message = terminal_producer()
+                    if inspect.isawaitable(terminal_message):
+                        terminal_message = await terminal_message
+                    if terminal_message is not None:
+                        context.messages.append(terminal_message)
+                        new_messages.append(terminal_message)
+                        yield MessageStartEvent(message=terminal_message)
+                        yield MessageEndEvent(message=terminal_message)
                 # The OUTPUT CONTRACT gate: the one seam where a turn ends
                 # CLEANLY, so it is the only place a final response exists to
                 # check. Every other exit (abort, stream error, continuation

@@ -119,6 +119,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import math
 import os
@@ -1321,6 +1322,12 @@ def _with_network_floor(
 READ_ONLY_SHELL_ROLES = frozenset({"scout"})
 
 
+#: Supported ``ChildSurface.tool_gate`` call shapes: legacy 0-arg request-cap
+#: gates (``() -> str | None``) and call-aware gates that inspect the pending
+#: tool name and arguments (``(tool_name, args) -> str | None``).
+ChildToolGate = Callable[[], "str | None"] | Callable[[str, dict[str, Any]], "str | None"]
+
+
 @dataclass(frozen=True)
 class ChildSurface:
     """A HARNESS-chosen bound on one child's tools, beyond its role allowlist.
@@ -1371,7 +1378,12 @@ class ChildSurface:
     host_tools: tuple["AgentTool", ...] = ()
     readonly_shell: bool = False
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None
-    tool_gate: Callable[[], str | None] | None = None
+    #: Optional synchronous tool-result observer called from the child's relay
+    #: on every ``ToolExecutionEndEvent`` with ``(tool_name, args, content, is_error)``.
+    #: Used by the Gen 13 Independent Finisher to track reads, image blocks, and
+    #: mutations in real time without parsing transcripts.
+    on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None
+    tool_gate: ChildToolGate | None = None
     #: Host tool names explicitly exempted from BOTH :attr:`tool_gate` and the
     #: child loop's scoped ``LoopConfig.tool_gate`` (e.g. Critic v5's terminal
     #: ``submit_verdict`` tool, which must always be callable on the final answer
@@ -1521,16 +1533,40 @@ def readonly_shell_floor_names(
     return floored
 
 
-def _gated_tool(tool: "AgentTool", gate: Callable[[], str | None]) -> "AgentTool":
-    """``tool`` refusing (``is_error``, the gate's text) whenever ``gate()``
+def _tool_gate_accepts_call_info(gate: ChildToolGate) -> bool:
+    """Return True iff ``gate`` accepts ``(tool_name, args)`` positionally."""
+    try:
+        params = list(inspect.signature(gate).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in params:
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 2
+
+
+def _gated_tool(tool: "AgentTool", gate: ChildToolGate) -> "AgentTool":
+    """``tool`` refusing (``is_error``, the gate's text) whenever ``gate``
     returns a string; see :attr:`ChildSurface.tool_gate`."""
 
     inner = tool.execute
+    accepts_call_info = _tool_gate_accepts_call_info(gate)
 
     async def execute(  # type: ignore[no-untyped-def]
         tool_call_id, args, signal=None, on_update=None, context: Any = None
     ):
-        refusal = gate()
+        if accepts_call_info:
+            call_gate = cast(Callable[[str, dict[str, Any]], str | None], gate)
+            refusal = call_gate(tool.name, args if isinstance(args, dict) else {})
+        else:
+            simple_gate = cast(Callable[[], str | None], gate)
+            refusal = simple_gate()
         if refusal is not None:
             return ToolResult(
                 tool_call_id=tool_call_id,
@@ -3377,6 +3413,7 @@ def _make_runner(
                     on_assistant_message=(
                         surface.on_assistant_message if surface is not None else None
                     ),
+                    on_tool_result=(surface.on_tool_result if surface is not None else None),
                 )
             )
             bridge = asyncio.create_task(_abort_bridge(signal, child))
@@ -4234,6 +4271,7 @@ def _make_relay(
     comms: Any = None,
     on_tool_end: Callable[[str, str, bool], Awaitable[None]] | None = None,
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None,
+    on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None,
 ) -> Callable[[AgentEvent], Awaitable[None]]:
     """The child-stream handler: trajectory + throttled parent relay.
 
@@ -4351,6 +4389,7 @@ def _make_relay(
                 notify()
 
     completed_intents: dict[str, str] = {}
+    started_args: dict[str, dict[str, Any]] = {}
 
     async def relay(event: AgentEvent) -> None:
         nonlocal streaming
@@ -4388,9 +4427,21 @@ def _make_relay(
         if isinstance(event, ToolExecutionStartEvent):
             streaming = False
             completed_intents[event.tool_call_id] = event.intent or ""
+            started_args[event.tool_call_id] = dict(event.args or {})
             running[event.tool_call_id] = tool_activity(event.tool_name, event.intent)
             progress = batch_activity(list(running.values()))
         elif isinstance(event, ToolExecutionEndEvent):
+            tool_args = started_args.pop(event.tool_call_id, {})
+            if on_tool_result is not None:
+                # A launcher's observer (``ChildSurface``) must not break the
+                # relay that settles the job it is observing.
+                with contextlib.suppress(Exception):
+                    on_tool_result(
+                        event.tool_name,
+                        tool_args,
+                        list(event.result.content),
+                        bool(event.is_error or event.result.is_error),
+                    )
             if on_tool_end is not None:
                 await on_tool_end(
                     event.tool_name, completed_intents.pop(event.tool_call_id, ""), event.is_error
@@ -5632,9 +5683,23 @@ async def _construct_child_session(
     elif inherited_names is not None:
         # Rebuilding default tools is not inheritance when the parent actually
         # has a different inventory. Carry only the reach it currently holds.
+        enabled_names = (
+            [n for n in DEFAULT_TOOL_NAMES if n in inherited_names and n in surface.ceiling]
+            if surface is not None and surface.ceiling is not None
+            else [n for n in DEFAULT_TOOL_NAMES if n in inherited_names]
+        )
         tools = create_tools(
             tool_context,
-            enabled=[n for n in DEFAULT_TOOL_NAMES if n in inherited_names],
+            enabled=enabled_names,
+            **intent_kwargs,
+        )
+    elif surface is not None and surface.ceiling is not None:
+        # Harness-bounded child (e.g. Independent Finisher): build only the
+        # builtin tools permitted by ``surface.ceiling`` up front so excluded
+        # tool schemas and ``createIf`` builders never run needlessly.
+        tools = create_tools(
+            tool_context,
+            enabled=[n for n in DEFAULT_TOOL_NAMES if n in surface.ceiling],
             **intent_kwargs,
         )
     else:

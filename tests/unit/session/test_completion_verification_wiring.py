@@ -342,7 +342,7 @@ def test_should_verify_completion_covers_all_modes_thresholds_and_budgets() -> N
         mutation_count=0,
         turn_tool_calls=0,
         final_text="Done.",
-        remaining_wall_s=119.9,
+        remaining_wall_s=89.9,
         remaining_usd=1.0,
     ) == (False, "insufficient-wall-time")
     assert should_verify_completion(
@@ -353,8 +353,8 @@ def test_should_verify_completion_covers_all_modes_thresholds_and_budgets() -> N
         mutation_count=0,
         turn_tool_calls=0,
         final_text="Done.",
-        remaining_wall_s=120.0,
-        remaining_usd=0.34,
+        remaining_wall_s=90.0,
+        remaining_usd=0.24,
     ) == (False, "insufficient-usd-budget")
     assert should_verify_completion(
         mode="on",
@@ -364,8 +364,8 @@ def test_should_verify_completion_covers_all_modes_thresholds_and_budgets() -> N
         mutation_count=0,
         turn_tool_calls=0,
         final_text="Done.",
-        remaining_wall_s=120.0,
-        remaining_usd=0.35,
+        remaining_wall_s=90.0,
+        remaining_usd=0.25,
     ) == (True, "mode-on")
     # Uncapped budgets (None) permit verification.
     assert should_verify_completion(

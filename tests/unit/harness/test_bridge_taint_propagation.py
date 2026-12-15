@@ -970,6 +970,7 @@ def test_r2_type_first_dispatch_is_equivalent() -> None:
 #: ``bridge_egress._classify``; the durable writers by op. A new entry here is a
 #: decision to make in that module, not a line to append.
 STATIC_READ_TIER = {
+    "FINISH_QA_TOOL_NAME": "local in-memory QA finisher verdict (zero egress)",
     "SUBMIT_VERDICT_TOOL_NAME": "local in-memory verifier assessment (zero egress)",
     "TOOL_NAME": "read_public_copy: allowlisted local i18n files",
     "_TOOL": "skill / code_requests (confirmed forge hosts only; S-63 lead)",

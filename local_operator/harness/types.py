@@ -4711,6 +4711,14 @@ class LoopConfig(BaseModel):
     #: today's behaviour: no check, no event, no retry.
     final_response_gate: Any = Field(default=None, exclude=True)
     on_before_yield: Callable[[], Awaitable[None] | None] | None = Field(default=None, exclude=True)
+    #: Optional terminal assistant-message producer polled at the yield boundary
+    #: right after late follow-ups/continuations settle and BEFORE
+    #: ``final_response_gate`` / ``AgentEndEvent``. Used by the Independent
+    #: Finisher to emit one factual synthetic update (``usage=None``, zero
+    #: extra warm-parent LLM turns) when post-turn QA fixed or flagged work.
+    get_terminal_assistant_message: (
+        Callable[[], Awaitable[AgentMessage | None] | AgentMessage | None] | None
+    ) = Field(default=None, exclude=True)
 
     # Fallback routing for unknown tool names (e.g. deferred MCP tools).
     resolve_fallback_tool: Callable[[str], AgentTool | None] | None = Field(

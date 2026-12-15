@@ -413,6 +413,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "identifier for the Critic v5 completion verifier, not a file or "
         "session-directory entry.",
     ),
+    "local_operator/harness/finisher.py": (
+        1,
+        "``FINISH_QA_TOOL_NAME`` ('finish_qa') is a registered host tool "
+        "identifier for the Gen 13 Independent Finisher, not a file or "
+        "session-directory entry.",
+    ),
     "local_operator/vault_agent/eligibility.py": (
         7,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
