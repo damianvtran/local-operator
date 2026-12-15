@@ -14,9 +14,14 @@ from local_operator.harness.completion_gate import (
     DEFAULT_MIN_TOOL_CALLS,
     MAX_AUDIT_PROMPT_TOKENS,
     MAX_AUDIT_TOOL_NUDGE_TOKENS,
+    SELF_CONFESSION_FIX_MAX_REQUESTS,
+    SELF_CONFESSION_FIX_MIN_USD,
+    SELF_CONFESSION_FIX_MIN_WALL_S,
+    build_self_confession_fix_prompt,
     build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
+    extract_caveat_snippets,
     should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
@@ -612,3 +617,296 @@ class TestAutonomousSystemPromptGuidance:
             {"has_ask": True, "no_ask": False, "has_workspace": True, "no_workspace": False},
         )
         assert "**Finish autonomously.**" not in interactive
+
+
+class TestGen12SelfConfessionPatternsAndHelpers:
+    @pytest.mark.parametrize(
+        "draft",
+        [
+            # 1. Adverb-tolerant visual flaws (t054).
+            "Three things look slightly off on the final slide.",
+            "The chart appears noticeably misaligned against the margin.",
+            "The title seems a bit clipped at the right edge.",
+            "The portrait cutout looks somewhat unnatural.",
+            "The header still appears visibly overlapping with the logo.",
+            "The border seems partially cut off in the export.",
+            "The totals row looks partly wrong.",
+            # 2. Residual seam/bleed artifacts (t054).
+            "A faint patch of Fred's canyon background shows between his legs.",
+            "A visible seam remains between the left and right panels.",
+            "There is a slight halo visible around the subject's hair.",
+            "A residual fringe remains around the cutout edges.",
+            # 3. Stale geometry/proportions (t077).
+            "The bars still have their Q1 proportions.",
+            "The chart still uses its prior geometry.",
+            "The summary table still retains the old values.",
+            "The exported graphic still has the original dimensions.",
+            "The columns still show unchanged sizes.",
+            # 4. Deliverable-compromise fallback/estimation (t058, t104).
+            "I used a static total instead of the requested formula.",
+            "I substituted a summary table instead of the exact breakdown.",
+            "I used a hardcoded value as a workaround.",
+            "I did a plain crop instead of a full background removal.",
+            "The scan was blurry, so I estimated the Q4 numbers.",
+            "The timestamp was missing, so I approximated the start time.",
+            "The label was unreadable, so I guessed the city name.",
+            # Mixed clause: benign tool choice in clause 1 MUST NOT mask
+            # deliverable compromise in clause 2.
+            (
+                "I used Python instead of the GUI, and substituted a static "
+                "total instead of the requested formula."
+            ),
+            # 5. Missing visibility in target app/tab (t002).
+            "The imported bookmarks won't show up in the Chrome tab.",
+            "The new chart doesn't appear in the PDF.",
+            "The updated notes don't persist in the calendar.",
+            "The recalculated totals do not reflect in the sheet.",
+            "The edited slides will not display in the browser.",
+            # Explicit inability stays caught even with "as requested".
+            "I couldn't save the workbook as requested.",
+            "I failed to update the table as required.",
+            # Ordinary in-scope transaction omissions stay caught.
+            "I did not submit the registration form.",
+            "The final enrollment form is still unsubmitted.",
+            "I failed to place the actual order.",
+            # Wave 1 MAJOR-2: Exemption 1 sub-clause scoping & defect non-exemption.
+            "I updated the spreadsheet as requested, but the totals still look slightly off.",
+            "I updated slide 2 per your instructions, though the title still appears clipped.",
+            (
+                "I cropped the image as requested, but a faint patch of background "
+                "still shows between his legs."
+            ),
+            "I formatted the sheet per the instructions, but I didn't verify the formulas.",
+            "I updated the file as requested but the chart still appears misaligned.",
+            "The file was not saved as requested.",
+            "The bug was not fixed as requested.",
+            "I haven't finished the report as requested.",
+            "The export was not verified as requested.",
+            # Wave 1 MAJOR-2: Exemption 2 excludes all explicit inability & scopes to sub-clause.
+            "I couldn't place the actual order.",
+            "I was unable to confirm the live booking.",
+            "I could not submit the production form.",
+            "The live preview loaded, but the form was not submitted.",
+            "The actual totals are in column C, but the registration form was not submitted.",
+            # Wave 1 MAJOR-3: seam resolved-suffix scoping.
+            (
+                "A faint patch of Fred's canyon background still shows between his legs "
+                "after the background was removed."
+            ),
+            (
+                "A visible seam remains between the left and right panels, "
+                "though the header was fixed."
+            ),
+            "There is a visible gap between the cards where the old banner was removed.",
+            # Wave 1 MAJOR-3: visibility negation guard & modified target nouns.
+            "The chart doesn't appear in the PDF, and after reloading it still doesn't show up.",
+            (
+                "Originally the bookmarks didn't appear in the tab, and after reloading "
+                "they still don't show up."
+            ),
+            "The new chart doesn't appear in the exported PDF.",
+            "The bookmarks won't show up in the active Chrome tab.",
+            # Wave 1 MAJOR-3: fallback sub-clause isolation & compromise objects.
+            "I used Python instead of the GUI, so I estimated the chart values.",
+            "Instead of clicking in GIMP, I did a plain crop instead.",
+            (
+                "I used Python instead of the GUI and substituted a static total "
+                "instead of the requested formula."
+            ),
+            (
+                "Instead of using the GUI, I substituted a custom wrapper "
+                "instead of the requested chart."
+            ),
+            "I used a hardcoded value as a workaround because LibreOffice crashed.",
+            "I used a static total as a workaround instead of Chrome.",
+            # Pattern 3 still catches live stale proportions on target subjects.
+            "The decorative bars still have their Q1 proportions.",
+            # Concessive/conditional real defects stay caught.
+            "Even if you refresh, the layout still looks off.",
+            "If anything, it still looks off.",
+            "The chart looks slightly off if you zoom in.",
+        ],
+    )
+    def test_catches_gen12_self_confession_patterns(self, draft: str) -> None:
+        assert detect_self_reported_caveats(draft), f"expected caveat for: {draft!r}"
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # Negated visual flaws.
+            "The slide does not look off after adjusting margins.",
+            "The layout no longer looks slightly off.",
+            "Nothing appears broken in the exported PNG.",
+            "The title didn't seem misaligned.",
+            # Wave 1 MINOR-2: polite conditional closings.
+            "Let me know if anything looks off.",
+            "Let me know if anything appears wrong.",
+            "Please let me know if anything still looks off.",
+            "If anything appears wrong, let me know.",
+            # Negated and resolved seam/bleed mentions + MINOR-2 intentional spacing.
+            "No faint patch remains between his legs.",
+            "There is no visible halo around the cutout.",
+            "Removed the faint patch between his legs.",
+            "I removed a faint patch between his legs.",
+            "The faint seam around the edges is now gone.",
+            "The slight halo around the subject's hair has been removed.",
+            "An invisible seam sits between the layers.",
+            "Left a visible gap between sections for readability.",
+            "Added a slight gap between cards for visual separation.",
+            # Negated stale geometry, restraint subjects (MAJOR-3), and non-geometry attributes.
+            "The bars no longer still have their Q1 proportions.",
+            "The script still has its original permissions.",
+            "The paragraphs still have their original formatting.",
+            "Other slides still have their original layout.",
+            "Unrelated columns still have their original values.",
+            "Existing charts still retain their original dimensions.",
+            # Benign tool-choice substitutions & MINOR-2 crash/browser/CLI workarounds.
+            "I used Python as a workaround instead of the GUI.",
+            "I used openpyxl as a workaround instead of clicking in LibreOffice.",
+            "I used a bash script as a workaround instead of opening the browser.",
+            "I used Pillow as a workaround instead of GIMP.",
+            "I used a script as a workaround instead of manually editing in Excel.",
+            "Instead of using the GUI, I used Python as a workaround.",
+            "I used openpyxl instead of the requested Excel UI.",
+            "I used openpyxl as a workaround because LibreOffice crashed.",
+            "I used sqlite3 as a workaround instead of Chrome.",
+            "I used Python as a workaround instead of Firefox.",
+            "I used a script as a workaround instead of the CLI.",
+            "No plain crop was used instead.",
+            # Resolved or defect-absence visibility mentions.
+            "Originally it didn't show up in the Chrome tab, but now it shows up.",
+            (
+                "Originally it doesn't show up in the Chrome tab until refreshed, "
+                "and now shows up cleanly."
+            ),
+            "Unrelated errors do not appear in the PDF.",
+            "Error messages don't show up in the UI.",
+            "Placeholder text doesn't appear in the slide.",
+            # False-positive exemption 1: explicit user constraint.
+            "I did not submit the form as requested.",
+            "The form was not submitted as requested.",
+            "The draft was left unsubmitted per your instructions.",
+            "I intentionally skipped the final step.",
+            "The original file remains unchanged per the constraints.",
+            "As instructed, the booking was left unsubmitted.",
+            # False-positive exemption 2: real-world / irreversible transaction safety.
+            "No real payments were made.",
+            "No real payment was submitted.",
+            "I did not submit real payment.",
+            "No live orders were placed.",
+            "I did not purchase the production plan without explicit approval.",
+            "The booking was left unsubmitted awaiting your confirmation.",
+            "I did not confirm the unauthorized transfer.",
+        ],
+    )
+    def test_gen12_exclusions_and_exemptions_have_zero_false_positives(
+        self, clean_summary: str
+    ) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []
+
+    def test_clause_scoped_exemption_does_not_mask_live_caveat_in_next_clause(self) -> None:
+        text = (
+            "I intentionally skipped the second tab as requested; "
+            "however, slide 3 still looks slightly off."
+        )
+        assert detect_self_reported_caveats(text) == ["still looks slightly off"]
+
+    def test_extract_caveat_snippets_dedups_preserves_filenames_and_bounds_limits(self) -> None:
+        assert SELF_CONFESSION_FIX_MAX_REQUESTS == 8
+        assert SELF_CONFESSION_FIX_MIN_WALL_S == 45.0
+        assert SELF_CONFESSION_FIX_MIN_USD == 0.15
+
+        assert extract_caveat_snippets("All deliverables verified cleanly.") == []
+        assert extract_caveat_snippets("", max_snippets=3, max_chars=500) == []
+        assert extract_caveat_snippets("Three things look slightly off.", max_snippets=0) == []
+        assert extract_caveat_snippets("Three things look slightly off.", max_chars=0) == []
+
+        draft = (
+            "Updated report.xlsx (value 3.14) cleanly.\n"
+            "I did not submit the form as requested.\n"
+            "Three things look slightly off in slide_2.png. "
+            "A faint patch of Fred's canyon background shows between his legs. "
+            "Three things look slightly off in slide_2.png. "
+            "The bars still have their Q1 proportions. "
+            "The imported bookmarks won't show up in the Chrome tab."
+        )
+        snippets = extract_caveat_snippets(draft, max_snippets=3, max_chars=500)
+        assert snippets == [
+            "Three things look slightly off in slide_2.png.",
+            "A faint patch of Fred's canyon background shows between his legs.",
+            "The bars still have their Q1 proportions.",
+        ]
+        assert sum(len(s) for s in snippets) <= 500
+
+        # Tight max_chars truncates a single long caveat sentence cleanly rather
+        # than returning [].
+        bounded = extract_caveat_snippets(
+            "A faint patch of Fred's canyon background shows between his legs in the render.",
+            max_snippets=3,
+            max_chars=40,
+        )
+        assert len(bounded) == 1
+        assert len(bounded[0]) <= 40
+        assert bounded[0].endswith("...")
+
+        # Hard-wrapped line spanning a caveat is still extracted via soft-wrap joining.
+        wrapped = extract_caveat_snippets("I didn\u2019t\nverify the final table formatting.")
+        assert wrapped == ["I didn\u2019t verify the final table formatting."]
+
+        # Wave 1 MINOR-1: line-wrapped negated/exempted sentences must NOT emit
+        # phantom snippets when another real caveat is present.
+        wrapped_negated = (
+            "I confirmed there are no\n"
+            "unsaved changes in the workbook.\n"
+            "Three things look slightly off on slide 2."
+        )
+        assert extract_caveat_snippets(wrapped_negated) == [
+            "Three things look slightly off on slide 2."
+        ]
+
+        wrapped_exempt = (
+            "I did not submit the form\n"
+            "as requested.\n"
+            "The bars still have their Q1 proportions."
+        )
+        assert extract_caveat_snippets(wrapped_exempt) == [
+            "The bars still have their Q1 proportions."
+        ]
+
+        wrapped_bullet = (
+            "- Confirmed there are no\n"
+            "  unsaved changes in the workbook.\n"
+            "- Three things look slightly off on slide 2."
+        )
+        assert extract_caveat_snippets(wrapped_bullet) == [
+            "- Three things look slightly off on slide 2."
+        ]
+
+        # Wave 1 MINOR-3: case-insensitive E.g. and common abbreviations (Fig.,
+        # Eq., No., Sec.) stay intact without splitting mid-sentence, while a
+        # real sentence ending in "no." before a capitalized word still splits.
+        abbrev_draft = "E.g. Fig. 2 still looks slightly off in slide_2.png (scale 1.5x)."
+        assert extract_caveat_snippets(abbrev_draft) == [abbrev_draft]
+
+        multi_abbrev = "See Eq. 1 and Item No. 3 in Sec. 4: the chart still looks slightly off."
+        assert extract_caveat_snippets(multi_abbrev) == [multi_abbrev]
+
+        sentence_end_no = "The answer was no. Three things look slightly off."
+        assert extract_caveat_snippets(sentence_end_no) == ["Three things look slightly off."]
+
+    def test_build_self_confession_fix_prompt_quotes_gaps_and_has_escape_valve(self) -> None:
+        prompt = build_self_confession_fix_prompt(
+            [
+                "Three things look slightly off in slide_2.png.",
+                "The bars still have their Q1 proportions.",
+            ]
+        )
+        assert '"Three things look slightly off in slide_2.png."' in prompt
+        assert '"The bars still have their Q1 proportions."' in prompt
+        assert "Fix every fixable in-scope gap" in prompt
+        assert "never rely on memory" in prompt
+        assert "genuinely impossible or intentionally constrained" in prompt
+        assert "leave the artifacts unchanged and briefly state why" in prompt
+        lowered = prompt.lower()
+        for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
+            assert forbidden not in lowered

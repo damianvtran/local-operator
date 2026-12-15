@@ -162,11 +162,12 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
-    # Verify results candidate-comparison, raw-source diff, and visual checks stay workspace-gated.
+    # Verify results visual check stays workspace-gated and lean.
     assert (
-        "On selection/optimization, compare all viable candidates before committing; "
-        "fully diff saved deliverables against raw sources; inspect rendered visuals."
+        "Claim success only when observable; otherwise state the uncertainty. "
+        "Inspect rendered visuals."
     ) in flat
+    assert "On selection/optimization, compare all viable candidates" not in flat
     assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
     assert "keep sequential or single-target work in warm context" in flat
     for marker in _CLASS_GATED_MARKERS:
@@ -859,9 +860,9 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
         'initialize `todo` (`op="init"',
         "for requests with 3+ distinct requirements",
         "6+ items or long multi-stage work",
+        "Inspect rendered visuals.",
         "compare all viable candidates before committing",
         "fully diff saved deliverables against raw sources",
-        "inspect rendered visuals",
         "Before irreversible actions (terminate/delete/submit/pay)",
         "`stop` vs `terminate`",
     ):
@@ -885,10 +886,8 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
         in ws_head
     )
     assert "for requests with 3+ distinct requirements" not in ws_head
-    assert (
-        "On selection/optimization, compare all viable candidates before committing; "
-        "fully diff saved deliverables against raw sources; inspect rendered visuals."
-    ) in ws_head
+    assert "Inspect rendered visuals." in ws_head
+    assert "On selection/optimization, compare all viable candidates" not in ws_head
     assert (
         "Before irreversible actions (terminate/delete/submit/pay), verify exact user "
         "constraints and verb (`stop` vs `terminate`) against the request."
