@@ -371,6 +371,9 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=0, ge=0, le=2)
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
+    completion_verification_strategy: Literal["finisher", "critic"] = "finisher"
+    finisher_max_requests: int = Field(default=10, ge=1)
+    finisher_wall_s: float = Field(default=150.0, gt=0.0)
     warm_audit_only_on_caveats: bool = False
     warm_audit_require_tool_check: bool = True
     warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
@@ -422,6 +425,7 @@ class GuestWorkerConfig(BaseModel):
     @field_validator(
         "wall_s",
         "verifier_wall_s",
+        "finisher_wall_s",
         "settle_s",
         "mcp_ready_timeout_s",
         "recoverable_retry_backoff_s",
@@ -506,6 +510,7 @@ class GuestWorkerConfig(BaseModel):
         "warm_audit_rounds",
         "warm_audit_max_requests",
         "warm_audit_clean_max_requests",
+        "finisher_max_requests",
         mode="before",
     )
     @classmethod
@@ -1835,6 +1840,23 @@ async def run_guest_worker(
                 session.set_economic_compaction_enabled(False)
             if hasattr(session, "set_ephemeral_sandbox_deletes"):
                 session.set_ephemeral_sandbox_deletes(True)
+            if hasattr(session, "set_completion_verification"):
+                try:
+                    session.set_completion_verification(
+                        config.completion_verification,
+                        effort=config.verifier_reasoning_effort,
+                        screenshot_provider=_provide_completion_screenshot,
+                        strategy=config.completion_verification_strategy,
+                        finisher_max_requests=config.finisher_max_requests,
+                        finisher_wall_s=config.finisher_wall_s,
+                    )
+                except TypeError:
+                    # Reduced test doubles may only accept the legacy signature.
+                    session.set_completion_verification(
+                        config.completion_verification,
+                        effort=config.verifier_reasoning_effort,
+                        screenshot_provider=_provide_completion_screenshot,
+                    )
             if hasattr(session, "set_completion_verification_context"):
                 session.set_completion_verification_context(
                     remaining_wall_s_provider=lambda: max(0.0, deadline - time.monotonic()),
@@ -2545,7 +2567,10 @@ async def run_guest_worker(
                 raw_cv_telemetry = getattr(session, "completion_verification_telemetry", None)
                 if isinstance(raw_cv_telemetry, Mapping):
                     core_cv_telemetry = dict(raw_cv_telemetry)
-                    for row in core_cv_telemetry.get("verdicts") or ():
+                    for row in (
+                        *(core_cv_telemetry.get("verdicts") or ()),
+                        *(core_cv_telemetry.get("finisher_runs") or ()),
+                    ):
                         if isinstance(row, Mapping):
                             jid = row.get("job_id")
                             tdir = row.get("transcript_dir")
@@ -2689,7 +2714,116 @@ async def run_guest_worker(
                 and not isinstance(core_verdicts_raw, (str, bytes))
                 else []
             )
-            core_triggered = bool(core_cv_telemetry.get("triggered", bool(core_verdicts)))
+            core_finisher_runs_raw = core_cv_telemetry.get("finisher_runs")
+            core_finisher_runs = (
+                [dict(row) for row in core_finisher_runs_raw if isinstance(row, Mapping)]
+                if isinstance(core_finisher_runs_raw, Sequence)
+                and not isinstance(core_finisher_runs_raw, (str, bytes))
+                else []
+            )
+            latest_finisher = core_finisher_runs[-1] if core_finisher_runs else None
+            raw_strategy = core_cv_telemetry.get("strategy")
+            core_strategy = (
+                str(raw_strategy)
+                if raw_strategy in ("finisher", "critic")
+                else config.completion_verification_strategy
+            )
+            core_finisher_outcome = core_cv_telemetry.get("finisher_outcome")
+            if core_finisher_outcome is None and latest_finisher is not None:
+                core_finisher_outcome = latest_finisher.get("outcome")
+            core_finisher_mode = core_cv_telemetry.get("finisher_mode")
+            if core_finisher_mode is None and latest_finisher is not None:
+                core_finisher_mode = latest_finisher.get("mode")
+            core_finisher_mutated = bool(
+                core_cv_telemetry.get(
+                    "finisher_mutated",
+                    any(bool(row.get("mutated")) for row in core_finisher_runs),
+                )
+            )
+            raw_defects_fixed = core_cv_telemetry.get("finisher_defects_fixed")
+            if isinstance(raw_defects_fixed, Sequence) and not isinstance(
+                raw_defects_fixed, (str, bytes)
+            ):
+                core_finisher_defects_fixed = [str(item) for item in raw_defects_fixed if item]
+            else:
+                core_finisher_defects_fixed = [
+                    str(item)
+                    for row in core_finisher_runs
+                    for item in (row.get("defects_fixed") or ())
+                    if item
+                ]
+            raw_unfixed_risks = core_cv_telemetry.get("finisher_unfixed_risks")
+            if isinstance(raw_unfixed_risks, Sequence) and not isinstance(
+                raw_unfixed_risks, (str, bytes)
+            ):
+                core_finisher_unfixed_risks = [str(item) for item in raw_unfixed_risks if item]
+            else:
+                core_finisher_unfixed_risks = [
+                    str(item)
+                    for row in core_finisher_runs
+                    for item in (row.get("unfixed_risks") or ())
+                    if item
+                ]
+            core_finisher_effort = core_cv_telemetry.get("finisher_effort")
+            if core_finisher_effort is None and latest_finisher is not None:
+                core_finisher_effort = latest_finisher.get("effort")
+            raw_finisher_reqs = core_cv_telemetry.get("finisher_requests")
+            core_finisher_requests = (
+                int(raw_finisher_reqs)
+                if isinstance(raw_finisher_reqs, int) and not isinstance(raw_finisher_reqs, bool)
+                else sum(
+                    int(row.get("requests") or 0)
+                    for row in core_finisher_runs
+                    if isinstance(row.get("requests"), int)
+                    and not isinstance(row.get("requests"), bool)
+                )
+            )
+            raw_finisher_tools = core_cv_telemetry.get("finisher_tool_calls")
+            core_finisher_tool_calls = (
+                int(raw_finisher_tools)
+                if isinstance(raw_finisher_tools, int) and not isinstance(raw_finisher_tools, bool)
+                else sum(
+                    int(row.get("tool_calls") or 0)
+                    for row in core_finisher_runs
+                    if isinstance(row.get("tool_calls"), int)
+                    and not isinstance(row.get("tool_calls"), bool)
+                )
+            )
+            raw_finisher_mutating_tools = core_cv_telemetry.get("finisher_mutating_tool_calls")
+            core_finisher_mutating_tool_calls = (
+                int(raw_finisher_mutating_tools)
+                if isinstance(raw_finisher_mutating_tools, int)
+                and not isinstance(raw_finisher_mutating_tools, bool)
+                else sum(
+                    int(row.get("mutating_tool_calls") or 0)
+                    for row in core_finisher_runs
+                    if isinstance(row.get("mutating_tool_calls"), int)
+                    and not isinstance(row.get("mutating_tool_calls"), bool)
+                )
+            )
+            raw_finisher_cost = core_cv_telemetry.get("finisher_cost_usd")
+            if (
+                isinstance(raw_finisher_cost, (int, float))
+                and not isinstance(raw_finisher_cost, bool)
+                and math.isfinite(raw_finisher_cost)
+            ):
+                core_finisher_cost_usd = float(raw_finisher_cost)
+            else:
+                core_finisher_cost_usd = 0.0
+                for row in core_finisher_runs:
+                    row_cost = row.get("cost_usd")
+                    if (
+                        isinstance(row_cost, (int, float))
+                        and not isinstance(row_cost, bool)
+                        and math.isfinite(row_cost)
+                    ):
+                        core_finisher_cost_usd += float(row_cost)
+            core_finisher_ended_by = core_cv_telemetry.get("finisher_ended_by")
+            if core_finisher_ended_by is None and latest_finisher is not None:
+                core_finisher_ended_by = latest_finisher.get("ended_by")
+            core_triggered = bool(
+                core_cv_telemetry.get("triggered", bool(core_verdicts or core_finisher_runs))
+            )
             core_repair_attempted = bool(core_cv_telemetry.get("repair_attempted", False))
             raw_share = core_cv_telemetry.get("repair_cache_read_share")
             core_repair_cache_read_share = (
@@ -2734,7 +2868,9 @@ async def run_guest_worker(
                 core_challenge_kinds = [str(item) for item in raw_challenge_kinds if item]
             else:
                 core_challenge_kinds = [
-                    str(row["challenge_kind"]) for row in core_verdicts if row.get("challenge_kind")
+                    str(row["challenge_kind"])
+                    for row in (*core_verdicts, *core_finisher_runs)
+                    if row.get("challenge_kind")
                 ]
             raw_critic_efforts = core_cv_telemetry.get("critic_efforts")
             if isinstance(raw_critic_efforts, Sequence) and not isinstance(
@@ -2746,13 +2882,14 @@ async def run_guest_worker(
                     str(row["critic_effort_resolved"])
                     for row in core_verdicts
                     if row.get("critic_effort_resolved")
-                ]
+                ] + [str(row["effort"]) for row in core_finisher_runs if row.get("effort")]
             raw_needs_visual_audit = core_cv_telemetry.get("needs_visual_audit")
             if isinstance(raw_needs_visual_audit, bool):
                 core_needs_visual_audit = raw_needs_visual_audit
             else:
                 core_needs_visual_audit = any(
-                    bool(row.get("needs_visual_audit")) for row in core_verdicts
+                    bool(row.get("needs_visual_audit"))
+                    for row in (*core_verdicts, *core_finisher_runs)
                 )
             raw_attached_unmet_images = core_cv_telemetry.get("repair_attached_unmet_images")
             if isinstance(raw_attached_unmet_images, int) and not isinstance(
@@ -2801,8 +2938,23 @@ async def run_guest_worker(
                 "verifier_verdicts": verifier_verdicts,
                 "verifier_transcripts": copied_transcripts,
                 "completion_verification_mode": config.completion_verification,
+                "completion_verification_strategy": core_strategy,
                 "completion_verification_triggered": core_triggered,
                 "completion_verification_verdicts": core_verdicts,
+                "completion_verification_finisher_runs": core_finisher_runs,
+                "completion_verification_finisher_outcome": core_finisher_outcome,
+                "completion_verification_finisher_mode": core_finisher_mode,
+                "completion_verification_finisher_mutated": core_finisher_mutated,
+                "completion_verification_finisher_defects_fixed": core_finisher_defects_fixed,
+                "completion_verification_finisher_unfixed_risks": core_finisher_unfixed_risks,
+                "completion_verification_finisher_effort": core_finisher_effort,
+                "completion_verification_finisher_requests": core_finisher_requests,
+                "completion_verification_finisher_tool_calls": core_finisher_tool_calls,
+                "completion_verification_finisher_mutating_tool_calls": (
+                    core_finisher_mutating_tool_calls
+                ),
+                "completion_verification_finisher_cost_usd": core_finisher_cost_usd,
+                "completion_verification_finisher_ended_by": core_finisher_ended_by,
                 "completion_verification_repair_attempted": core_repair_attempted,
                 "completion_verification_repair_cache_read_share": core_repair_cache_read_share,
                 "completion_verification_unverified_check_attempted": (
@@ -2912,6 +3064,27 @@ def build_parser() -> argparse.ArgumentParser:
             "Override config.completion_verification ('off', 'auto', or 'on'; "
             "default 'auto' in GuestWorkerConfig)."
         ),
+    )
+    parser.add_argument(
+        "--completion-verification-strategy",
+        choices=("finisher", "critic"),
+        default=None,
+        help=(
+            "Override config.completion_verification_strategy ('finisher' or 'critic'; "
+            "default 'finisher' in GuestWorkerConfig)."
+        ),
+    )
+    parser.add_argument(
+        "--finisher-max-requests",
+        type=int,
+        default=None,
+        help=("Override config.finisher_max_requests (default 10 in GuestWorkerConfig)."),
+    )
+    parser.add_argument(
+        "--finisher-wall-s",
+        type=float,
+        default=None,
+        help=("Override config.finisher_wall_s (default 150.0 in GuestWorkerConfig)."),
     )
     parser.add_argument(
         "--verifier-reasoning-effort",
@@ -3093,6 +3266,12 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         # --completion-verification on/auto: turn core completion verification
         # off to avoid double/triple verification.
         updates["completion_verification"] = "off"
+    if args.completion_verification_strategy is not None:
+        updates["completion_verification_strategy"] = str(args.completion_verification_strategy)
+    if args.finisher_max_requests is not None:
+        updates["finisher_max_requests"] = int(args.finisher_max_requests)
+    if args.finisher_wall_s is not None:
+        updates["finisher_wall_s"] = float(args.finisher_wall_s)
     if args.verifier_reasoning_effort is not None:
         updates["verifier_reasoning_effort"] = str(args.verifier_reasoning_effort)
     if args.warm_audit_clean_max_requests is not None:

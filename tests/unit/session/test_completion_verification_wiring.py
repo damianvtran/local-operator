@@ -81,11 +81,12 @@ def _make_session(
     tools: list[AgentTool],
     cwd: Path,
     completion_challenge_on_inconclusive: bool | None = None,
+    strategy: str = "critic",
 ) -> Session:
     extra_kwargs: dict[str, Any] = {}
     if completion_challenge_on_inconclusive is not None:
         extra_kwargs["completion_challenge_on_inconclusive"] = completion_challenge_on_inconclusive
-    return Session(
+    session = Session(
         model=MODEL,
         stream_fn=stream,
         tools=tools,
@@ -94,6 +95,11 @@ def _make_session(
         system_blocks_provider=lambda: ["stable"],
         **extra_kwargs,
     )
+    # Pin Critic v5 strategy for this legacy Critic regression suite (Gen 13
+    # defaults ``Session`` to ``strategy="finisher"``, tested in
+    # ``test_completion_finisher_wiring.py``).
+    session.set_completion_verification("off", strategy=strategy)  # type: ignore[arg-type]
+    return session
 
 
 def _png_bytes(
@@ -1553,6 +1559,7 @@ async def test_guest_worker_real_session_core_verification_end_to_end(
             "output_dir": str(out_dir),
             "config_dir": str(cfg_dir),
             "wall_s": 600.0,
+            "completion_verification_strategy": "critic",
         }
     )
     outcome = await run_guest_worker(
@@ -1624,7 +1631,7 @@ async def test_session_completion_verification_effort_none_and_inherit_forward_n
         cwd=str(workspace),
         system_blocks_provider=lambda: ["stable"],
     )
-    session.set_completion_verification("on", effort=configured_effort)
+    session.set_completion_verification("on", effort=configured_effort, strategy="critic")
     assert session.completion_verification_telemetry["effort"] == expected_effort
 
     observed_efforts: list[Any] = []
@@ -1746,7 +1753,7 @@ async def test_repair_cache_read_share_handles_anthropic_and_openai_openrouter_w
         cwd=str(workspace),
         system_blocks_provider=lambda: ["stable"],
     )
-    session.set_completion_verification("on", effort="medium")
+    session.set_completion_verification("on", effort="medium", strategy="critic")
     try:
         await session.prompt("Produce output.")
     finally:
@@ -1941,7 +1948,7 @@ async def test_mid_repair_telemetry_does_not_leak_prior_turn_cache_share(
         system_blocks_provider=lambda: ["stable"],
     )
     session_holder.append(session)
-    session.set_completion_verification("on", effort="medium")
+    session.set_completion_verification("on", effort="medium", strategy="critic")
     try:
         await session.prompt("Turn 1 work.")
         assert session.completion_verification_telemetry[
@@ -2871,7 +2878,7 @@ async def test_gen10_recoverable_guardrail_recovery_triggers_critic_while_preser
         cwd=str(ws1),
         system_blocks_provider=lambda: ["stable"],
     )
-    s1.set_completion_verification("auto", effort="adaptive")
+    s1.set_completion_verification("auto", effort="adaptive", strategy="critic")
     s1.set_completion_verification_context(secrets=[secret_val])
     try:
         await s1.prompt("Sanitize and commit run.py.")
@@ -3732,7 +3739,7 @@ async def test_gen10_adaptive_critic_effort_and_explicit_pins(
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable"],
         )
-        sess.set_completion_verification("on", effort=configured_effort)
+        sess.set_completion_verification("on", effort=configured_effort, strategy="critic")
 
         async def fake_verify(**kwargs: Any) -> VerifierVerdict:
             observed_effort.append(kwargs.get("reasoning_effort"))
@@ -4284,7 +4291,7 @@ async def test_gen10_wave1_major2_no_workspace_mode_on_never_probes_cdp_or_adver
         cwd="",
         system_blocks_provider=lambda: ["stable"],
     )
-    sess.set_completion_verification("on", effort="medium")
+    sess.set_completion_verification("on", effort="medium", strategy="critic")
     try:
         assert sess.has_workspace_tools() is False
         await sess.prompt("Check http://127.0.0.1:8080/health.")
@@ -4628,7 +4635,7 @@ async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable"],
         )
-        sess.set_completion_verification("on", effort="adaptive")
+        sess.set_completion_verification("on", effort="adaptive", strategy="critic")
 
         orig_ensure = sess._ensure_turn_artifact_ledger
 
@@ -4779,7 +4786,7 @@ async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable"],
         )
-        sess.set_completion_verification("on", effort="adaptive")
+        sess.set_completion_verification("on", effort="adaptive", strategy="critic")
 
         async def spy_verify(**kwargs: Any) -> VerifierVerdict:
             efforts.append(kwargs.get("reasoning_effort"))
