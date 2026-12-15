@@ -21,6 +21,7 @@ from local_operator.mcp.config import (
     owned_scope_for_source,
     remove_server,
 )
+from local_operator.mcp.connection_failure import failure_fields, failure_for
 from local_operator.mcp.grants import login_allowed, resolve_server, run_grant
 
 
@@ -264,6 +265,8 @@ class McpOperations:
                     await work(op)
             except asyncio.CancelledError:
                 op["status"] = "cancelled"
+                # Test may have finished its dial and still be tearing down.
+                op.pop("connection_failure", None)
                 raise
             except TimeoutError:
                 op["status"] = "failed"
@@ -388,6 +391,7 @@ class MCPDesktop:
         them.
         """
         from local_operator.mcp.catalog import public_reason, public_server_config
+        from local_operator.mcp.tool_cache import config_digest
 
         configs, sources = load_all_mcp_configs(self.cwd)
         manager = self.session.mcp_manager
@@ -396,6 +400,7 @@ class MCPDesktop:
         # ``getattr`` (a test double or a reduced host may not have it), and an
         # unannotated ``getattr`` narrows to ``object``, which pyright then refuses
         # to call or subscript.
+        config_of: Any = getattr(manager, "get_server_config", None)
         failures_of: Any = getattr(manager, "startup_failures", None)
         # ``isinstance(..., Callable)`` rather than ``callable(...)``: pyright
         # narrows ``callable()`` on an ``Any`` to ``object`` and then refuses both
@@ -409,7 +414,13 @@ class MCPDesktop:
         for name, cfg in configs.items():
             source = sources.get(name)
             scope = owned_scope_for_source(source, self.cwd)
-            status = manager.get_connection_status(name)
+            # Sessionless edits can replace a server while this manager still
+            # knows its predecessor. Compare pristine configs locally; never
+            # send an identity derived from headers or env across HTTP.
+            current = name in loaded
+            if current and isinstance(config_of, Callable):
+                current = config_digest(config_of(name)) == config_digest(cfg)
+            status = manager.get_connection_status(name) if current else "disconnected"
             rows.append(
                 {
                     "name": name,
@@ -425,15 +436,25 @@ class MCPDesktop:
                         ),
                     },
                     "status": status,
-                    "tool_count": len(manager.get_server_tools(name)),
+                    # A retry timer already reads "connecting" even though the
+                    # last attempt failed. Don't hide that evidence from Reconnect.
+                    **failure_fields(
+                        failure_for(manager, name)
+                        if current
+                        and isinstance(config_of, Callable)
+                        and getattr(cfg, "url", None)
+                        and status != "connected"
+                        else None
+                    ),
+                    "tool_count": len(manager.get_server_tools(name)) if current else 0,
                     # Additive, for the catalog's live overlay: whether THIS
                     # runtime loaded the server at all (one added after the
                     # conversation started is config-only until a reload), and
                     # why it failed, sanitized. Older readers ignore both.
-                    "loaded": name in loaded,
+                    "loaded": current,
                     "startup_failure": (
                         public_reason(failures.get(name))
-                        if status not in ("connected", "connecting")
+                        if current and status not in ("connected", "connecting")
                         else None
                     ),
                 }
