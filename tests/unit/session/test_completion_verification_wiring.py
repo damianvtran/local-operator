@@ -7150,3 +7150,457 @@ async def test_gen12_simple_task_skip_gates_and_ambient_final_screen_non_visual_
     assert tel_g["needs_visual_audit"] is False
     assert tel_g["verdicts"][0]["needs_visual_audit"] is False
     assert tel_g["verdicts"][0]["verifier_attached_final_screen"] is True
+
+
+@pytest.mark.asyncio
+async def test_gen12_submit_verdict_validation_retry_allowed_at_zero_rem_commands(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MAJOR-1 regression: ``can_retry_validation`` allows a 1-shot
+    ``submit_verdict`` citation / existing-image retry even when
+    ``rem_commands == 0`` as long as request headroom remains and every
+    effective required modality is already present in ``typed_evidence.registry``,
+    while skipping hopeless retries when a required modality (or any evidence)
+    was never captured."""
+    del config_dir
+    import base64
+
+    from local_operator.harness.verifier import (
+        CRITIC_V4_RECHECK_LIMITS,
+        CRITIC_V5_LIMITS,
+        NOT_DISPATCHED_DETAIL,
+        PREVIEW_UNAVAILABLE_DETAIL,
+        VerifierLimits,
+    )
+    from local_operator.harness.verifier_evidence import (
+        SUBMIT_VERDICT_TOOL_NAME,
+        VerifierEvidence,
+        VerifierEvidenceItem,
+    )
+
+    ws = tmp_path / "ws_zero_cmd_retry"
+    ws.mkdir()
+    img = ImageContent(data=base64.b64encode(_png_bytes(16, 12)).decode("ascii"))
+
+    async def inspect_exec(
+        tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command") or "")
+        if args.get("render_preview") == "missing.pptx":
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="LibreOffice unavailable")],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True, PREVIEW_UNAVAILABLE_DETAIL: True},
+            )
+        if cmd == "fail_cmd":
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="command failed")],
+                is_error=True,
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="inspect_target",
+            content=[TextContent(text=f"OK:{cmd}")],
+        )
+
+    inspect_host = AgentTool(
+        name="inspect_target",
+        label="Inspect",
+        description="Inspect target.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "render_preview": {"type": "string"},
+            },
+        },
+        approval_tier="read",
+        execute=inspect_exec,
+    )
+
+    # 1) Both CRITIC_V5_LIMITS (5/5 cmds, req 6/8 -> 7/8) and
+    #    CRITIC_V4_RECHECK_LIMITS (2/2 cmds, req 3/4 -> 4/4): spend all commands,
+    #    hit citation typo "inspection-1 (text)" on submit_verdict, get 1 retry,
+    #    and succeed on the next turn without burning any commands.
+    for case_name, lim in (
+        ("critic_v5", CRITIC_V5_LIMITS),
+        ("recheck_v4", CRITIC_V4_RECHECK_LIMITS),
+    ):
+        reqs: list[ChatRequest] = []
+
+        def reply_typo(
+            request: ChatRequest,
+            _lim: VerifierLimits = lim,
+            _reqs: list[ChatRequest] = reqs,
+        ) -> list[Any]:
+            _reqs.append(request)
+            n = len(_reqs)
+            if n <= _lim.max_commands:
+                return tool_turn("inspect_target", {"command": f"check_{n}"})
+            if n == _lim.max_commands + 1:
+                return tool_turn(
+                    SUBMIT_VERDICT_TOOL_NAME,
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Checks pass",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1 (text)"],
+                                "findings": "Observed OK:check_1.",
+                            }
+                        ]
+                    },
+                )
+            if n == _lim.max_commands + 2:
+                tool_texts = [
+                    m.text or "" for m in request.messages if m.role in ("tool", "toolResult")
+                ]
+                assert any('"inspection-1" (text)' in t for t in tool_texts), tool_texts
+                return tool_turn(
+                    SUBMIT_VERDICT_TOOL_NAME,
+                    {
+                        "requirements": [
+                            {
+                                "requirement": "Checks pass",
+                                "status": "MET",
+                                "modality": "text",
+                                "evidence_ids": ["inspection-1"],
+                                "findings": "Observed OK:check_1.",
+                            }
+                        ]
+                    },
+                )
+            pytest.fail(f"Unexpected extra request #{n} for {case_name}")
+
+        sess = _make_session(
+            tmp_path / f"sess_retry_{case_name}",
+            _ScopedTreeStream(reply_typo),
+            tools=_make_workspace_tools(ws),
+            cwd=ws,
+        )
+        try:
+            verdict = await sess.verify_completion(
+                request="Verify output.",
+                claim="Done.",
+                host_tools=[inspect_host],
+                typed_evidence=VerifierEvidence(allow_minor_unverified=True),
+                limits=lim,
+            )
+        finally:
+            await sess.dispose()
+
+        assert verdict.status == "PASS", (case_name, verdict)
+        assert verdict.ended_by == "verdict", case_name
+        assert verdict.submit_verdict_used is True, case_name
+        assert verdict.commands == lim.max_commands, case_name
+        assert len(reqs) == lim.max_commands + 2, case_name
+        assert verdict.requests == lim.max_commands + 2, case_name
+
+    # 2) Already-captured image in registry at rem_commands == 0: omitting the
+    #    required image row on req 3/4 triggers 1 retry so Critic cites the
+    #    already-captured image on req 4/4 with 0 extra commands -> PASS.
+    img_reqs: list[ChatRequest] = []
+
+    def reply_existing_img(request: ChatRequest) -> list[Any]:
+        img_reqs.append(request)
+        n = len(img_reqs)
+        if n <= 2:
+            return tool_turn("inspect_target", {"command": f"img_check_{n}"})
+        if n == 3:
+            return tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Text check",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Observed OK:img_check_1.",
+                        }
+                    ]
+                },
+            )
+        if n == 4:
+            tool_texts = [
+                m.text or "" for m in request.messages if m.role in ("tool", "toolResult")
+            ]
+            assert any("Missing required modality: image" in t for t in tool_texts)
+            assert any('"frame:final_screen" (image)' in t for t in tool_texts)
+            return tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Text check",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Observed OK:img_check_1.",
+                        },
+                        {
+                            "requirement": "Visual screen clean",
+                            "status": "MET",
+                            "modality": "image",
+                            "evidence_ids": ["frame:final_screen"],
+                            "findings": "Observed clean frame.",
+                        },
+                    ]
+                },
+            )
+        pytest.fail("stop_when must exit after existing-image retry succeeds")
+
+    sess_img = _make_session(
+        tmp_path / "sess_retry_existing_img",
+        _ScopedTreeStream(reply_existing_img),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        v_img = await sess_img.verify_completion(
+            request="Verify text and visual screen.",
+            claim="Done.",
+            host_tools=[inspect_host],
+            typed_evidence=VerifierEvidence(
+                items=(VerifierEvidenceItem("frame:final_screen", img),),
+                required_modalities=frozenset({"image"}),
+                allow_minor_unverified=True,
+            ),
+            limits=CRITIC_V4_RECHECK_LIMITS,
+        )
+    finally:
+        await sess_img.dispose()
+
+    assert v_img.status == "PASS", v_img
+    assert v_img.commands == 2
+    assert v_img.requests == 4
+    assert v_img.submit_verdict_used is True
+
+    # 3) preview_unavailable=True relaxes required "image" at rem_commands == 0,
+    #    so a citation typo still gets 1 retry and PASSes.
+    unavail_reqs: list[ChatRequest] = []
+
+    def reply_preview_unavail(request: ChatRequest) -> list[Any]:
+        unavail_reqs.append(request)
+        n = len(unavail_reqs)
+        if n == 1:
+            return tool_turn("inspect_target", {"render_preview": "missing.pptx"})
+        if n in (2, 3):
+            return tool_turn("inspect_target", {"command": f"xml_{n}"})
+        if n == 4:
+            return tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Slide XML valid",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1 (text)"],
+                            "findings": "Observed OK:xml_2.",
+                        }
+                    ]
+                },
+            )
+        if n == 5:
+            return tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Slide XML valid",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Observed OK:xml_2.",
+                        }
+                    ]
+                },
+            )
+        pytest.fail("stop_when must exit after preview_unavailable retry succeeds")
+
+    sess_unavail = _make_session(
+        tmp_path / "sess_retry_preview_unavail",
+        _ScopedTreeStream(reply_preview_unavail),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        v_unavail = await sess_unavail.verify_completion(
+            request="Verify slide deck.",
+            claim="Done.",
+            host_tools=[inspect_host],
+            typed_evidence=VerifierEvidence(
+                required_modalities=frozenset({"image"}),
+                allow_minor_unverified=True,
+            ),
+            limits=VerifierLimits(
+                max_commands=2, local_tool_allowance=0, max_requests=6, wall_s=30
+            ),
+        )
+    finally:
+        await sess_unavail.dispose()
+
+    assert v_unavail.status == "PASS", v_unavail
+    assert v_unavail.commands == 2
+    assert v_unavail.requests == 5
+    assert v_unavail.submit_verdict_used is True
+
+    # 4) Negative control: required_modalities={"image"} with NO image captured
+    #    and rem_commands == 0 MUST NOT waste request 4/4 (accepts immediately).
+    no_img_reqs: list[ChatRequest] = []
+
+    def reply_no_img(request: ChatRequest) -> list[Any]:
+        no_img_reqs.append(request)
+        n = len(no_img_reqs)
+        if n <= 2:
+            return tool_turn("inspect_target", {"command": f"text_only_{n}"})
+        if n == 3:
+            return tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Text check",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Observed OK:text_only_1.",
+                        }
+                    ]
+                },
+            )
+        pytest.fail("Must not waste request 4 when required image is absent at rem_commands == 0")
+
+    sess_no_img = _make_session(
+        tmp_path / "sess_no_hopeless_img_retry",
+        _ScopedTreeStream(reply_no_img),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        v_no_img = await sess_no_img.verify_completion(
+            request="Verify visual output.",
+            claim="Done.",
+            host_tools=[inspect_host],
+            typed_evidence=VerifierEvidence(
+                required_modalities=frozenset({"image"}),
+                allow_minor_unverified=True,
+            ),
+            limits=CRITIC_V4_RECHECK_LIMITS,
+        )
+    finally:
+        await sess_no_img.dispose()
+
+    assert v_no_img.status == "INCONCLUSIVE", v_no_img
+    assert v_no_img.ended_by == "verdict"
+    assert v_no_img.submit_verdict_used is True
+    assert v_no_img.commands == 2
+    assert len(no_img_reqs) == 3
+
+    # 5) Negative control: empty registry (every command errored) at
+    #    rem_commands == 0 MUST NOT waste request 4/4.
+    empty_reg_reqs: list[ChatRequest] = []
+
+    def reply_empty_reg(request: ChatRequest) -> list[Any]:
+        empty_reg_reqs.append(request)
+        n = len(empty_reg_reqs)
+        if n <= 2:
+            return tool_turn("inspect_target", {"command": "fail_cmd"})
+        if n == 3:
+            return tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "requirements": [
+                        {
+                            "requirement": "Check",
+                            "status": "MET",
+                            "modality": "text",
+                            "evidence_ids": ["inspection-1"],
+                            "findings": "Claimed without valid receipt.",
+                        }
+                    ]
+                },
+            )
+        pytest.fail("Must not waste request 4 when registry is empty at rem_commands == 0")
+
+    sess_empty = _make_session(
+        tmp_path / "sess_empty_reg_no_retry",
+        _ScopedTreeStream(reply_empty_reg),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        v_empty = await sess_empty.verify_completion(
+            request="Verify output.",
+            claim="Done.",
+            host_tools=[inspect_host],
+            typed_evidence=VerifierEvidence(allow_minor_unverified=True),
+            limits=CRITIC_V4_RECHECK_LIMITS,
+        )
+    finally:
+        await sess_empty.dispose()
+
+    assert v_empty.status == "INCONCLUSIVE", v_empty
+    assert v_empty.ended_by == "verdict"
+    assert v_empty.submit_verdict_used is True
+    assert v_empty.commands == 2
+    assert len(empty_reg_reqs) == 3
+
+
+@pytest.mark.asyncio
+async def test_gen12_completion_verification_skip_reason_resets_across_turns(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """MINOR-2 regression: ``_reset_completion_verification_turn_state()``
+    clears ``_completion_verification_skip_reason`` at turn start so Turn 1's
+    ``'auto-simple-qa'`` never leaks into Turn 2 when Turn 2 switches to
+    ``mode='off'`` or aborts/errors."""
+    del config_dir
+    ws = tmp_path / "ws_skip_reset"
+    ws.mkdir()
+    turn_idx = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal turn_idx
+        del request
+        turn_idx += 1
+        if turn_idx == 4:
+            raise RuntimeError("simulated provider stream failure")
+        return _usage_text_turn(f"Answer #{turn_idx}.")
+
+    sess = _make_session(
+        tmp_path / "sess_skip_reset",
+        _ScopedTreeStream(reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        # Turn 1: auto mode pure Q&A -> sets skip_reason="auto-simple-qa".
+        sess.set_completion_verification("auto", effort="adaptive")
+        await sess.prompt("What is 2 + 2?")
+        assert sess.completion_verification_telemetry["skip_reason"] == "auto-simple-qa"
+
+        # Turn 2: switch to mode="off" -> skip_reason MUST reset to None.
+        sess.set_completion_verification("off")
+        await sess.prompt("Now mode is off.")
+        assert sess.completion_verification_telemetry["skip_reason"] is None
+
+        # Turn 3: back to auto mode pure Q&A -> sets skip_reason="auto-simple-qa".
+        sess.set_completion_verification("auto", effort="adaptive")
+        await sess.prompt("What is 3 + 3?")
+        assert sess.completion_verification_telemetry["skip_reason"] == "auto-simple-qa"
+
+        # Turn 4: errors mid-turn -> skip_reason MUST already have reset to None.
+        try:
+            await sess.prompt("Trigger stream error.")
+        except RuntimeError:
+            pass
+        assert sess.completion_verification_telemetry["skip_reason"] is None
+    finally:
+        await sess.dispose()

@@ -31608,7 +31608,6 @@ class Session:
             # the terminal host tool validates and accepts a CompletionAssessment.
             "submitted_assessment": None,
             "batch_has_inspect_target": False,
-            "verdict_accepted": False,
         }
         # Set only when a request PAST the cap asks for more tools: the child
         # did not take its last request to answer, so it is cancelled now. A
@@ -31714,14 +31713,37 @@ class Session:
         # (0 commands charged) and exempted via ``ungated_host_tools`` so the
         # verifier can ALWAYS submit its final verdict even at ``cap_requests``.
         if typed_evidence is not None:
+
+            def _can_retry_validation() -> bool:
+                # 1-shot validation retry spends one model request, so require
+                # remaining headroom inside ``cap_requests``.
+                if max(state["requests"], state["assistant_messages"]) >= cap_requests:
+                    return False
+                # With command budget remaining, Critic can either fix citations
+                # or run an inspection to capture a missing modality.
+                if (limits.max_commands - command_count()) > 0:
+                    return True
+                # At ``rem_commands == 0``, fixing a citation typo or citing an
+                # already-captured image takes 0 commands — allow the 1-shot
+                # retry whenever the registry already holds citable evidence
+                # covering every effective required modality (accounting for
+                # ``preview_unavailable`` relaxing ``"image"``). Skip hopeless
+                # retries when a required modality was never captured or the
+                # registry has no valid Evidence IDs left to cite.
+                available_modalities = {item.modality for item in typed_evidence.registry.values()}
+                if not available_modalities:
+                    return False
+                effective_required = (
+                    typed_evidence.required_modalities - {"image"}
+                    if typed_evidence.preview_unavailable
+                    else typed_evidence.required_modalities
+                )
+                return effective_required <= available_modalities
+
             submit_verdict_tool = build_submit_verdict_tool(
                 typed_evidence,
                 state=state,
-                on_accepted=lambda: state.__setitem__("verdict_accepted", True),
-                can_retry_validation=lambda: (
-                    (limits.max_commands - command_count()) > 0
-                    and max(state["requests"], state["assistant_messages"]) < cap_requests
-                ),
+                can_retry_validation=_can_retry_validation,
                 is_parallel_with_inspect=lambda: bool(state.get("batch_has_inspect_target")),
             )
             surface_host_tools: tuple[AgentTool, ...] = (*wrapped, submit_verdict_tool)
@@ -35802,6 +35824,7 @@ class Session:
         self._turn_completion_r1_unmet = ()
         self._turn_completion_r1_is_visual = False
         self._turn_completion_recheck_eligible = False
+        self._completion_verification_skip_reason = None
         self._turn_in_completion_repair = False
         self._turn_completion_followup_kind = None
         self._turn_completion_repair_budget = None
