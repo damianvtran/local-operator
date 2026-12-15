@@ -117,8 +117,9 @@ def _make_finisher_session(
     request_approval: Any = None,
     model: ModelSpec | None = None,
     confinement_root: str | None = None,
+    strategy: str = "finisher",
 ) -> Session:
-    return Session(
+    session = Session(
         model=model or MODEL,
         stream_fn=stream,
         tools=tools,
@@ -129,6 +130,11 @@ def _make_finisher_session(
         confinement_root=confinement_root,
         system_blocks_provider=lambda: ["stable"],
     )
+    # Pin Finisher strategy for this Gen 13 Finisher regression suite (Gen 14
+    # defaults ``Session`` to ``strategy="deterministic"``, tested in
+    # ``test_deterministic_completion_gates.py``).
+    session.set_completion_verification("off", strategy=strategy)  # type: ignore[arg-type]
+    return session
 
 
 # ---------------------------------------------------------------------------
@@ -1421,12 +1427,14 @@ async def test_automation_pipeline_hard_invariance_with_finisher_default(
         tools=mcp_tools,
         cwd=workspace,
         yolo=True,
+        strategy="deterministic",
     )
-    assert session.completion_verification_strategy == "finisher"
+    assert session.completion_verification_strategy == "deterministic"
     session.set_completion_verification(
         spec.completion_verification,
         effort=spec.completion_verification_effort,
         screenshot_provider=spec.completion_screenshot_provider,
+        strategy=spec.completion_verification_strategy,
     )
     assert session.completion_verification_mode == "off"
     assert session.has_workspace_tools() is False
@@ -1458,10 +1466,12 @@ async def test_automation_pipeline_hard_invariance_with_finisher_default(
     assert aux == []
     assert session._turn_artifact_ledger is None
     tel = session.completion_verification_telemetry
-    assert tel["strategy"] == "finisher"
+    assert tel["strategy"] == "deterministic"
     assert tel["triggered"] is False
     assert tel["finisher_runs"] == []
     assert tel["skip_reason"] is None
+    assert tel["integrity_gate_triggered_count"] == 0
+    assert tel["visual_gate_triggered_count"] == 0
 
 
 @pytest.mark.asyncio
@@ -1559,6 +1569,7 @@ async def test_guest_worker_real_session_finisher_default_captures_final_text_an
             "output_dir": str(out_dir),
             "config_dir": str(cfg_dir),
             "wall_s": 600.0,
+            "completion_verification_strategy": "finisher",
         }
     )
     assert cfg.completion_verification_strategy == "finisher"

@@ -300,10 +300,11 @@ def test_spec_field_surface_is_pinned() -> None:
         # automatic interactive catalogs and guide:// / skill:// prose while
         # keeping spill://, scratchpad://, tool://, and deferred <mcps>).
         "include_resources_catalog",
-        # Core fresh-context completion verification policy, effort, and
+        # Core completion verification policy, strategy, effort, and
         # optional visual-FAIL screenshot provider (default "off" keeps SDK
         # and no-workspace workers byte-identical with zero auxiliary calls).
         "completion_verification",
+        "completion_verification_strategy",
         "completion_verification_effort",
         "completion_screenshot_provider",
     }
@@ -488,8 +489,18 @@ def test_include_resources_catalog_defaults_true_and_stays_off_exec_namespace() 
 def test_completion_verification_fields_default_off_and_stay_off_exec_namespace() -> None:
     default = SessionSpec()
     assert default.completion_verification == "off"
+    assert default.completion_verification_strategy == "deterministic"
     assert default.completion_verification_effort == "adaptive"
     assert default.completion_screenshot_provider is None
+
+    for ok_strategy in ("deterministic", "finisher", "critic"):
+        spec_strat = SessionSpec(completion_verification_strategy=ok_strategy)
+        assert spec_strat.completion_verification_strategy == ok_strategy
+
+    for bad_strategy in ("bogus", "", True, False, 1, None):
+        bad_s: Any = bad_strategy
+        with pytest.raises(SessionSpecError, match="completion_verification_strategy"):
+            SessionSpec(completion_verification_strategy=bad_s)
 
     for ok_effort in ("adaptive", "ADAPTIVE", "low", "medium", "high", "inherit", "", None):
         spec_ok = SessionSpec(completion_verification_effort=ok_effort)
@@ -505,15 +516,18 @@ def test_completion_verification_fields_default_off_and_stay_off_exec_namespace(
 
     active = SessionSpec(
         completion_verification="auto",
+        completion_verification_strategy="finisher",
         completion_verification_effort="high",
         completion_screenshot_provider=provider,
     )
     resumed = active.with_resume("abc123def456")
     assert resumed.completion_verification == "auto"
+    assert resumed.completion_verification_strategy == "finisher"
     assert resumed.completion_verification_effort == "high"
     assert resumed.completion_screenshot_provider is provider
     for key in (
         "completion_verification",
+        "completion_verification_strategy",
         "completion_verification_effort",
         "completion_screenshot_provider",
     ):

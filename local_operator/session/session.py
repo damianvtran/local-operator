@@ -717,6 +717,234 @@ def _needs_visual_audit(
     return False
 
 
+#: Step 2.25 deterministic artifact integrity gate bounds & request cap.
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 6
+ARTIFACT_INTEGRITY_GATE_MAX_FILES = 16
+ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES = 50 * 1024 * 1024
+ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
+ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS = 100.0
+ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED = 8
+
+#: Step 2.30 post-mutation visual inspection gate bounds & request cap.
+VISUAL_INSPECTION_GATE_MAX_REQUESTS = 6
+VISUAL_INSPECTION_GATE_MIN_WALL_S = 30.0
+VISUAL_INSPECTION_GATE_MIN_USD = 0.08
+VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED = 5
+
+
+def _has_runtime_subpath(dir_parts: tuple[str, ...]) -> bool:
+    """Return True if ``dir_parts`` contains any noisy runtime subpath tuple."""
+    from local_operator.harness.artifact_ledger import _SKIP_RUNTIME_SUBPATH_PARTS
+
+    total = len(dir_parts)
+    for seq in _SKIP_RUNTIME_SUBPATH_PARTS:
+        seq_len = len(seq)
+        if seq_len <= total:
+            for idx in range(total - seq_len + 1):
+                if dir_parts[idx : idx + seq_len] == seq:
+                    return True
+    return False
+
+
+def _resolve_deterministic_gate_path(
+    raw_path: str,
+    *,
+    cwd: str | Path | None = None,
+    scratchpad_dir: str | Path | None = None,
+) -> Path | None:
+    """Resolve ``raw_path`` to an existing regular deliverable file, or ``None`` if excluded.
+
+    Excludes ``scratchpad://`` and resolved session scratchpad files, hidden
+    dot-directories (relative to ``cwd`` so workspaces nested under hidden roots
+    like ``.worktrees/...`` still validate their own deliverables), ambient
+    runtime subpaths (``_SKIP_RUNTIME_SUBPATHS`` / ``~/snap``), and ``/tmp`` /
+    ``tempfile.gettempdir()`` scratch outputs outside the workspace.
+    """
+    from local_operator.harness.artifact_ledger import _is_skipped_runtime_dir
+
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        return None
+    posix_raw = raw_str.replace("\\", "/")
+    if posix_raw.lower().startswith("scratchpad://"):
+        return None
+
+    path_obj = Path(posix_raw)
+    expanded = path_obj.expanduser()
+    base_dir = Path(cwd).expanduser() if cwd else None
+    resolved_base_dir: Path | None = None
+    if base_dir is not None:
+        try:
+            resolved_base_dir = Path(os.path.realpath(str(base_dir)))
+        except OSError:
+            resolved_base_dir = base_dir
+
+    resolved = (
+        expanded
+        if expanded.is_absolute()
+        else ((base_dir / expanded) if base_dir is not None else expanded)
+    )
+
+    if scratchpad_dir:
+        try:
+            real_pad = Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
+            real_cand = Path(os.path.realpath(str(resolved)))
+            real_cand.relative_to(real_pad)
+            return None
+        except (OSError, ValueError):
+            pass
+
+    temp_roots: set[str] = set()
+    for raw_tmp in ("/tmp", "/private/tmp", tempfile.gettempdir()):
+        if not raw_tmp:
+            continue
+        norm_tmp = Path(raw_tmp).as_posix().rstrip("/")
+        if norm_tmp:
+            temp_roots.add(norm_tmp)
+        try:
+            real_tmp = Path(os.path.realpath(raw_tmp)).as_posix().rstrip("/")
+            if real_tmp:
+                temp_roots.add(real_tmp)
+        except OSError:
+            pass
+
+    def _is_under_temp_root(candidate_posix: str) -> bool:
+        for root in temp_roots:
+            if candidate_posix == root or candidate_posix.startswith(root + "/"):
+                return True
+        return False
+
+    base_is_temp_root = (
+        resolved_base_dir is not None and resolved_base_dir.as_posix().rstrip("/") in temp_roots
+    )
+
+    in_workspace = False
+    dir_parts: tuple[str, ...] = path_obj.parts[:-1]
+    if resolved_base_dir is not None:
+        if not expanded.is_absolute():
+            in_workspace = True
+            dir_parts = path_obj.parts[:-1]
+        else:
+            try:
+                real_parent = Path(os.path.realpath(str(expanded.parent)))
+                real_candidate = real_parent / expanded.name
+                rel = real_candidate.relative_to(resolved_base_dir)
+                in_workspace = True
+                dir_parts = rel.parts[:-1]
+            except (OSError, ValueError):
+                in_workspace = False
+                dir_parts = expanded.parts[:-1]
+
+    if _has_runtime_subpath(dir_parts) or _has_runtime_subpath(resolved.parts[:-1]):
+        return None
+    if _is_skipped_runtime_dir(resolved.parent):
+        return None
+    if any(part.startswith(".") and part not in {".", ".."} for part in dir_parts):
+        return None
+
+    if expanded.is_absolute() and (not in_workspace or base_is_temp_root):
+        if _is_under_temp_root(expanded.as_posix()):
+            return None
+        try:
+            real_check = Path(os.path.realpath(str(expanded))).as_posix()
+            if _is_under_temp_root(real_check):
+                return None
+        except OSError:
+            pass
+
+    try:
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _relative_gate_display_path(path: str | Path, *, cwd: str | Path | None = None) -> str:
+    """Format a deliverable path cleanly relative to ``cwd`` when inside the workspace."""
+    raw = str(path or "").strip()
+    if not raw or not cwd:
+        return raw
+    try:
+        real_base = Path(os.path.realpath(str(Path(cwd).expanduser())))
+        real_path = Path(os.path.realpath(str(Path(raw).expanduser())))
+        return real_path.relative_to(real_base).as_posix()
+    except (OSError, ValueError):
+        return raw
+
+
+def _format_integrity_defect_summary(
+    finding: Any,
+    *,
+    secrets: Sequence[str] = (),
+    cwd: str | Path | None = None,
+) -> str:
+    """Render one concise, secret-scrubbed integrity defect summary for telemetry."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    code = scrub_secrets(str(getattr(finding, "code", "") or "INTEGRITY_ERROR").strip(), secrets)
+    raw_path = str(getattr(finding, "path", "") or "").strip()
+    clean_path = scrub_secrets(_relative_gate_display_path(raw_path, cwd=cwd), secrets)
+    clean_loc = scrub_secrets(str(getattr(finding, "location", "") or "").strip(), secrets)
+    clean_msg = scrub_secrets(str(getattr(finding, "message", "") or "").strip(), secrets)
+    loc_part = f" ({clean_loc})" if clean_loc else ""
+    return scrub_secrets(f"{code} [{clean_path}{loc_part}]: {clean_msg}", secrets)
+
+
+def _build_artifact_integrity_gate_prompt(
+    findings: Sequence[Any],
+    *,
+    secrets: Sequence[str] = (),
+    cwd: str | Path | None = None,
+) -> str:
+    """Build ONE concise warm injection listing up to 8 blocking integrity findings."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    lines: list[str] = [
+        (  # i18n: ignore model-facing prompt
+            "Artifact integrity check found blocking structural defect(s) in your mutated "
+            "deliverable(s). Fix each issue below and re-verify before answering:"
+        )
+    ]
+    shown = list(findings)[:ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED]
+    for finding in shown:
+        raw_path = str(getattr(finding, "path", "") or "").strip()
+        clean_path = scrub_secrets(_relative_gate_display_path(raw_path, cwd=cwd), secrets)
+        clean_loc = scrub_secrets(str(getattr(finding, "location", "") or "").strip(), secrets)
+        clean_msg = scrub_secrets(str(getattr(finding, "message", "") or "").strip(), secrets)
+        clean_hint = scrub_secrets(
+            str(getattr(finding, "remediation_hint", "") or "").strip(), secrets
+        )
+        loc_part = f" ({clean_loc})" if clean_loc else ""
+        bullet = f"- {clean_path}{loc_part}: {clean_msg}"  # i18n: ignore model-facing prompt
+        if clean_hint:
+            bullet = f"{bullet} Fix: {clean_hint}"  # i18n: ignore model-facing prompt
+        lines.append(bullet)
+    if len(findings) > len(shown):
+        extra = len(findings) - len(shown)
+        lines.append(  # i18n: ignore model-facing prompt
+            f"- (+{extra} additional blocking finding(s) omitted; re-check after fixing above.)"
+        )
+    return scrub_secrets("\n".join(lines), secrets)
+
+
+def _build_visual_inspection_gate_prompt(
+    paths: Sequence[str],
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build ONE concise 2-line warm nudge asking the agent to visually inspect deliverables."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    joined = ", ".join(paths[:VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED])
+    prompt = (  # i18n: ignore model-facing prompt
+        f"Before concluding, visually inspect your updated deliverable(s): {joined}.\n"
+        "Use read(path=..., visual=True) or eval show_image(...) to check layout, "
+        "charts, and readability, then fix any visual defect before answering."
+    )
+    return scrub_secrets(prompt, secrets)
+
+
 def _host_tools_can_render_images(host_tools: Sequence[AgentTool]) -> bool:
     """Return True when any verifier host tool exposes visual preview/browser capture."""
     for tool in host_tools:
@@ -5563,14 +5791,19 @@ class Session:
         # ``set_economic_compaction_enabled(False)`` while keeping hard safety
         # compaction (threshold_tokens, wire_bytes, stale frames) active.
         self._economic_compaction_enabled: bool = True
-        # Core fresh-context completion verification policy & telemetry.
-        # Interactive surfaces default to ``"off"`` (zero ledger scans, zero
-        # auxiliary calls); ``lop exec`` and autonomous workspace SDK workers
-        # enable ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
-        # Default strategy is ``"finisher"`` (Gen 13 Fresh-Context Independent
-        # Finisher); ``"critic"`` remains available for instant 1-flag rollback.
+        # Core completion verification policy & telemetry.
+        # Bare ``Session(...)`` defaults to ``"off"`` (zero ledger scans, zero
+        # auxiliary calls); workspace interactive sessions (via
+        # ``session_factory``), ``lop exec``, and ``guest_worker`` enable
+        # ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
+        # Default strategy is ``"deterministic"`` (Gen 14 zero-cost Step 2.25
+        # integrity gate + Step 2.30 visual inspection gate + Step 2.5
+        # self-confession fix, skipping Step 3 cold LLM subagent); ``"finisher"``
+        # and ``"critic"`` remain opt-in for instant rollback.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
-        self._completion_verification_strategy: Literal["finisher", "critic"] = "finisher"
+        self._completion_verification_strategy: Literal["deterministic", "finisher", "critic"] = (
+            "deterministic"
+        )
         self._completion_verification_effort: str | None = "adaptive"
         self._completion_finisher_max_requests: int = 12
         self._completion_finisher_wall_s: float = 180.0
@@ -5590,6 +5823,12 @@ class Session:
         self._self_confession_fix_triggered: bool = False
         self._self_confession_fix_snippets: list[str] = []
         self._self_confession_fix_completed_requests: int = 0
+        self._integrity_gate_triggered_count: int = 0
+        self._integrity_gate_defects: list[str] = []
+        self._integrity_gate_completed_requests: int = 0
+        self._visual_gate_triggered_count: int = 0
+        self._visual_gate_paths: list[str] = []
+        self._visual_gate_completed_requests: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -7129,6 +7368,16 @@ class Session:
         self._turn_self_confession_fix_budget: Any = None
         self._turn_self_confession_fix_uninstall: Callable[[], None] | None = None
         self._turn_self_confession_fix_requests: int = 0
+        self._turn_integrity_gate_attempted: bool = False
+        self._turn_in_integrity_gate: bool = False
+        self._turn_integrity_gate_budget: Any = None
+        self._turn_integrity_gate_uninstall: Callable[[], None] | None = None
+        self._turn_integrity_gate_requests: int = 0
+        self._turn_visual_gate_attempted: bool = False
+        self._turn_in_visual_gate: bool = False
+        self._turn_visual_gate_budget: Any = None
+        self._turn_visual_gate_uninstall: Callable[[], None] | None = None
+        self._turn_visual_gate_requests: int = 0
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -20978,20 +21227,23 @@ class Session:
         *,
         effort: str | None | _UnsetType = _UNSET,
         screenshot_provider: Callable[[], Any] | None | _UnsetType = _UNSET,
-        strategy: Literal["finisher", "critic"] | None | _UnsetType = _UNSET,
+        strategy: Literal["deterministic", "finisher", "critic"] | None | _UnsetType = _UNSET,
         finisher_max_requests: int | None | _UnsetType = _UNSET,
         finisher_wall_s: float | None | _UnsetType = _UNSET,
     ) -> None:
-        """Configure core fresh-context completion verification at turn yield.
+        """Configure core completion verification at turn yield.
 
-        ``"off"`` (default) incurs zero filesystem scans and zero auxiliary LLM
-        calls. ``"auto"`` verifies clean workspace turns with substantive
-        mutations or self-reported caveats. ``"on"`` verifies every clean turn
-        whose remaining budget permits.
+        ``"off"`` (default on bare ``Session``) incurs zero filesystem scans and
+        zero auxiliary LLM calls. ``"auto"`` activates deterministic local gates
+        (Steps 2.25/2.30/2.5) and, when ``strategy`` is ``"finisher"`` or
+        ``"critic"``, fresh-context verification on substantive workspace
+        mutations or self-reported caveats. ``"on"`` runs active gates on every
+        clean turn whose remaining budget permits.
 
-        ``strategy`` selects between the default Gen 13 Independent Finisher
-        (``"finisher"``) and the legacy read-only Critic v5 (``"critic"``) for
-        instant rollback. Omitting ``effort``, ``screenshot_provider``,
+        ``strategy`` selects between the default Gen 14 deterministic gates
+        (``"deterministic"`` — skips Step 3 cold LLM subagent), the opt-in Gen 13
+        Independent Finisher (``"finisher"``), and the opt-in read-only Critic v5
+        (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
         ``strategy``, ``finisher_max_requests``, or ``finisher_wall_s`` (or
         passing ``None`` for strategy/finisher limits) preserves existing
         configuration. Passing ``effort=None`` or ``effort="inherit"``
@@ -21015,10 +21267,10 @@ class Session:
                 raise ValueError("completion_screenshot_provider must be callable or None")
             self._completion_screenshot_provider = screenshot_provider
         if not isinstance(strategy, _UnsetType) and strategy is not None:
-            if strategy not in ("finisher", "critic"):
+            if strategy not in ("deterministic", "finisher", "critic"):
                 raise ValueError(
-                    f"completion_verification strategy must be 'finisher' or 'critic' "
-                    f"(got {strategy!r})"
+                    "completion_verification strategy must be 'deterministic', 'finisher', "
+                    f"or 'critic' (got {strategy!r})"
                 )
             self._completion_verification_strategy = strategy
         if not isinstance(finisher_max_requests, _UnsetType) and finisher_max_requests is not None:
@@ -21086,7 +21338,7 @@ class Session:
         return self._completion_verification_mode
 
     @property
-    def completion_verification_strategy(self) -> Literal["finisher", "critic"]:
+    def completion_verification_strategy(self) -> Literal["deterministic", "finisher", "critic"]:
         return self._completion_verification_strategy
 
     @property
@@ -21162,6 +21414,26 @@ class Session:
             )
             active_self_confession_requests = max(
                 active_sc_budget_used, self._turn_self_confession_fix_requests
+            )
+        active_integrity_gate_requests = 0
+        if self._turn_in_integrity_gate:
+            active_ig_budget_used = (
+                int(getattr(self._turn_integrity_gate_budget, "used", 0) or 0)
+                if self._turn_integrity_gate_budget is not None
+                else 0
+            )
+            active_integrity_gate_requests = max(
+                active_ig_budget_used, self._turn_integrity_gate_requests
+            )
+        active_visual_gate_requests = 0
+        if self._turn_in_visual_gate:
+            active_vg_budget_used = (
+                int(getattr(self._turn_visual_gate_budget, "used", 0) or 0)
+                if self._turn_visual_gate_budget is not None
+                else 0
+            )
+            active_visual_gate_requests = max(
+                active_vg_budget_used, self._turn_visual_gate_requests
             )
         return {
             "mode": self._completion_verification_mode,
@@ -21242,6 +21514,16 @@ class Session:
             "self_confession_fix_snippets": list(self._self_confession_fix_snippets),
             "self_confession_fix_requests": (
                 self._self_confession_fix_completed_requests + active_self_confession_requests
+            ),
+            "integrity_gate_triggered_count": self._integrity_gate_triggered_count,
+            "integrity_gate_defects": list(self._integrity_gate_defects),
+            "integrity_gate_requests": (
+                self._integrity_gate_completed_requests + active_integrity_gate_requests
+            ),
+            "visual_gate_triggered_count": self._visual_gate_triggered_count,
+            "visual_gate_paths": list(self._visual_gate_paths),
+            "visual_gate_requests": (
+                self._visual_gate_completed_requests + active_visual_gate_requests
             ),
             "submit_verdict_used": sum(
                 1 for row in verdicts if bool(row.get("submit_verdict_used"))
@@ -29943,6 +30225,9 @@ class Session:
                         result_text=event.result.text,
                         is_error=event.is_error,
                         details=details,
+                        has_image_content=any(
+                            isinstance(b, ImageContent) for b in (event.result.content or ())
+                        ),
                     )
                     if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
                         # Pre-execution guardrail blocks and user approval denials emit
@@ -30020,6 +30305,18 @@ class Session:
                         # budget.used already tracks any admitted request that
                         # errored before usage arrived.
                         self._turn_self_confession_fix_requests += 1
+                    if (
+                        self._turn_in_integrity_gate
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_integrity_gate_requests += 1
+                    if (
+                        self._turn_in_visual_gate
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_visual_gate_requests += 1
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -36773,6 +37070,16 @@ class Session:
         self._turn_self_confession_fix_budget = None
         self._turn_self_confession_fix_uninstall = None
         self._turn_self_confession_fix_requests = 0
+        self._turn_integrity_gate_attempted = False
+        self._turn_in_integrity_gate = False
+        self._turn_integrity_gate_budget = None
+        self._turn_integrity_gate_uninstall = None
+        self._turn_integrity_gate_requests = 0
+        self._turn_visual_gate_attempted = False
+        self._turn_in_visual_gate = False
+        self._turn_visual_gate_budget = None
+        self._turn_visual_gate_uninstall = None
+        self._turn_visual_gate_requests = 0
         self._turn_hard_human_denial = False
         self._turn_unrecovered_denial = False
 
@@ -36816,6 +37123,7 @@ class Session:
         result_text: str,
         is_error: bool,
         details: Mapping[str, Any],
+        has_image_content: bool = False,
     ) -> None:
         """Record one completed tool execution into the turn ledger when active."""
         if self._completion_verification_mode == "off":
@@ -36832,6 +37140,7 @@ class Session:
                 result_text=result_text,
                 is_error=is_error,
                 details=details,
+                has_image_content=has_image_content,
             )
         except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
             logger.debug("artifact ledger tool tracking failed", exc_info=True)
@@ -36981,8 +37290,62 @@ class Session:
         self._turn_self_confession_fix_requests = 0
         return exhausted
 
+    def _finalize_active_integrity_gate(self) -> bool:
+        """Uninstall any active Step 2.25 integrity gate budget and fold its request count once."""
+        budget = self._turn_integrity_gate_budget
+        uninstall = self._turn_integrity_gate_uninstall
+        self._turn_integrity_gate_budget = None
+        self._turn_integrity_gate_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("integrity gate budget uninstall failed", exc_info=True)
+
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_integrity_gate
+            or budget is not None
+            or self._turn_integrity_gate_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._integrity_gate_completed_requests += max(
+                budget_used, self._turn_integrity_gate_requests
+            )
+        self._turn_in_integrity_gate = False
+        self._turn_integrity_gate_requests = 0
+        return exhausted
+
+    def _finalize_active_visual_gate(self) -> bool:
+        """Uninstall any active Step 2.30 visual gate budget and fold its request count once."""
+        budget = self._turn_visual_gate_budget
+        uninstall = self._turn_visual_gate_uninstall
+        self._turn_visual_gate_budget = None
+        self._turn_visual_gate_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("visual gate budget uninstall failed", exc_info=True)
+
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_visual_gate or budget is not None or self._turn_visual_gate_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._visual_gate_completed_requests += max(
+                budget_used, self._turn_visual_gate_requests
+            )
+        self._turn_in_visual_gate = False
+        self._turn_visual_gate_requests = 0
+        return exhausted
+
     def _finalize_completion_verification_turn(self) -> None:
-        """Unconditionally clean up any repair/self-fix budgets and fold turn telemetry."""
+        """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
+        self._finalize_active_integrity_gate()
+        self._finalize_active_visual_gate()
         self._finalize_active_self_confession_fix()
         self._finalize_active_completion_repair()
         if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
@@ -37545,6 +37908,276 @@ class Session:
             logger.debug("completion screenshot provider failed", exc_info=True)
         return None
 
+    async def _artifact_integrity_continuation(self) -> list[AgentMessage]:
+        """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate.
+
+        Validates mutated workspace deliverables off-loop via
+        :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
+        (strictly filtering to ``blocking=True`` findings for zero false
+        positives) and, only when blocking structural defects exist, issues ONE
+        bounded warm continuation (``ScopedRequestBudget(6,
+        scope="artifact-integrity-gate")``, hard 1/turn latch).
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_integrity_gate_attempted:
+            self._finalize_active_integrity_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+
+        secrets = self._verification_secrets()
+        raw_candidates: list[str] = list(getattr(ledger, "explicit_mutated_files", ()) or ())
+        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
+        if gui_mutations > 0 and self._cwd:
+            try:
+                delta = await asyncio.to_thread(
+                    ledger.snapshot_workspace_delta,
+                    self._cwd,
+                    turn_start_ns=self._turn_start_ns or time.time_ns(),
+                    git_start_head=self._turn_git_start_head,
+                    secrets=secrets,
+                    scan_budget_ms=ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS,
+                    git_timeout_s=0.1,
+                )
+                raw_candidates.extend(getattr(delta, "discovered_files", ()) or ())
+            except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
+                logger.debug("integrity gate workspace delta scan failed", exc_info=True)
+            if self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            ):
+                return []
+
+        if not raw_candidates:
+            return []
+
+        scratchpad_dir = self._scratchpad_dir()
+        candidate_paths: list[Path] = []
+        seen_real: set[str] = set()
+        for raw_path in raw_candidates:
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+            )
+            if resolved is None:
+                continue
+            try:
+                key = os.path.realpath(str(resolved))
+            except OSError:
+                key = str(resolved)
+            if key in seen_real:
+                continue
+            seen_real.add(key)
+            candidate_paths.append(resolved)
+
+        if not candidate_paths:
+            return []
+
+        from local_operator.harness.artifact_integrity import check_artifacts_batch
+
+        try:
+            all_findings = await asyncio.to_thread(
+                check_artifacts_batch,
+                candidate_paths,
+                max_files=ARTIFACT_INTEGRITY_GATE_MAX_FILES,
+                max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
+            )
+        except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
+            logger.debug("artifact integrity check failed; failing open", exc_info=True)
+            return []
+
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            return []
+
+        blocking_findings = [f for f in all_findings if getattr(f, "blocking", False)]
+        if not blocking_findings:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.25 in this turn.
+        self._turn_integrity_gate_attempted = True
+        self._integrity_gate_triggered_count += 1
+        defect_summaries = [
+            _format_integrity_defect_summary(f, secrets=secrets, cwd=self._cwd or None)
+            for f in blocking_findings[:ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED]
+        ]
+        self._integrity_gate_defects.extend(defect_summaries)
+
+        gate_budget = ScopedRequestBudget(
+            ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+            scope="artifact-integrity-gate",
+        )
+        uninstall = self.install_scoped_request_budget(gate_budget)
+        self._turn_integrity_gate_budget = gate_budget
+        self._turn_integrity_gate_uninstall = uninstall
+        self._turn_in_integrity_gate = True
+        self._turn_integrity_gate_requests = 0
+
+        prompt_text = _build_artifact_integrity_gate_prompt(
+            blocking_findings,
+            secrets=secrets,
+            cwd=self._cwd or None,
+        )
+        return [
+            Message.user(
+                prompt_text,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
+    async def _visual_inspection_continuation(self) -> list[AgentMessage]:
+        """Step 2.30 of ``_guardrail_continuations``: post-mutation visual inspection gate.
+
+        Nudges vision-capable models at most once per turn (``ScopedRequestBudget(6,
+        scope="visual-inspection-gate")``) when an explicitly mutated visual
+        deliverable (or chart-bearing ``.xlsx``/``.xlsm``) was modified AFTER the
+        most recent successful image-returning tool call.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_visual_gate_attempted:
+            self._finalize_active_visual_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        if not self._can_send_verifier_images():
+            return []
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < VISUAL_INSPECTION_GATE_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < VISUAL_INSPECTION_GATE_MIN_USD
+        ):
+            return []
+
+        raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
+        explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
+        if not explicit_files:
+            return []
+        raw_seqs = getattr(ledger, "mutated_file_seqs", None)
+        mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
+        last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+
+        from local_operator.harness.artifact_integrity import xlsx_has_charts
+        from local_operator.harness.verifier import MAX_REQUEST_CHARS
+        from local_operator.redaction_shapes import scrub_secrets
+
+        request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+        scratchpad_dir = self._scratchpad_dir()
+        uninspected_paths: list[str] = []
+        seen_real: set[str] = set()
+
+        for raw_path in explicit_files:
+            mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
+            if mutation_seq <= last_img_seq:
+                continue
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+            )
+            if resolved is None:
+                continue
+            try:
+                if resolved.stat().st_size <= 0:
+                    continue
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                continue
+            if real_key in seen_real:
+                continue
+
+            is_visual = _needs_visual_audit(
+                (raw_path,),
+                request_text=request_text,
+                has_final_screen=False,
+                cwd=self._cwd or None,
+                explicit_mutated_files=explicit_files,
+            )
+            if not is_visual and resolved.suffix.lower() in {".xlsx", ".xlsm"}:
+                try:
+                    is_visual = await asyncio.to_thread(xlsx_has_charts, resolved)
+                except Exception:  # noqa: BLE001 — fail open on unreadable workbook
+                    is_visual = False
+                if self._completion_verify_forbidden() or (
+                    self._signal is not None and self._signal.aborted
+                ):
+                    return []
+            if is_visual:
+                seen_real.add(real_key)
+                uninspected_paths.append(
+                    _relative_gate_display_path(resolved, cwd=self._cwd or None)
+                )
+
+        if not uninspected_paths:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        secrets = self._verification_secrets()
+        shown_paths = [
+            scrub_secrets(path_str, secrets)
+            for path_str in uninspected_paths[:VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED]
+        ]
+
+        # Hard 1/turn latch BEFORE installing the scoped budget.
+        self._turn_visual_gate_attempted = True
+        self._visual_gate_triggered_count += 1
+        self._visual_gate_paths.extend(shown_paths)
+
+        visual_budget = ScopedRequestBudget(
+            VISUAL_INSPECTION_GATE_MAX_REQUESTS,
+            scope="visual-inspection-gate",
+        )
+        uninstall = self.install_scoped_request_budget(visual_budget)
+        self._turn_visual_gate_budget = visual_budget
+        self._turn_visual_gate_uninstall = uninstall
+        self._turn_in_visual_gate = True
+        self._turn_visual_gate_requests = 0
+
+        prompt_text = _build_visual_inspection_gate_prompt(shown_paths, secrets=secrets)
+        return [
+            Message.user(
+                prompt_text,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _self_confession_continuation(self) -> list[AgentMessage]:
         """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix.
 
@@ -37673,6 +38306,8 @@ class Session:
           latching so the turn still emits a single ``AgentEndEvent``.
         """
         if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy == "deterministic":
             return []
         from local_operator.harness.completion_gate import detect_self_reported_caveats
         from local_operator.harness.verifier import (
@@ -38335,11 +38970,17 @@ class Session:
         follow-up re-enters ONCE and charges the follow-up budget — see
         ``_collect_yield_injections`` / the outer-loop tail), so all producers
         compose here instead of registering through a second seam the charging
-        rule does not know about. Order is stable — todos first, then projects,
-        then Step 2.5 warm self-confession auto-fix (0-cost local regex scan,
-        hard 1/turn latch), then Step 3 fresh-context completion verification
-        on the final draft (single ``AgentEndEvent``).
+        rule does not know about. Order is stable — finalize active warm gate
+        budgets, then todos (Step 1), projects (Step 2), deterministic artifact
+        integrity gate (Step 2.25), post-mutation visual inspection gate
+        (Step 2.30), warm self-confession auto-fix (Step 2.5), then Step 3
+        fresh-context completion verification (skipped when
+        ``strategy == "deterministic"``).
         """
+        if self._turn_in_integrity_gate:
+            self._finalize_active_integrity_gate()
+        if self._turn_in_visual_gate:
+            self._finalize_active_visual_gate()
         if self._turn_in_self_confession_fix:
             # Uninstall the Step 2.5 scoped budget and fold its request count
             # before evaluating open todos, projects, or Step 3 Critic.
@@ -38348,6 +38989,12 @@ class Session:
         projects = await self._project_continuation(allow_sync_fork=not todos)
         if todos or projects:
             return [*todos, *projects]
+        integrity_fix = await self._artifact_integrity_continuation()
+        if integrity_fix:
+            return integrity_fix
+        visual_check = await self._visual_inspection_continuation()
+        if visual_check:
+            return visual_check
         confession_fix = await self._self_confession_continuation()
         if confession_fix:
             return confession_fix

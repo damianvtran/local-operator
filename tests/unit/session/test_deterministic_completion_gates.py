@@ -1,0 +1,1676 @@
+"""Real-path tests for Gen 14 PR 4 deterministic completion gates, visual gate,
+post-edit syntax advisory, and ``strategy="deterministic"`` default wiring.
+
+Covers:
+1. ``ExecutionArtifactLedger`` monotonic ``step_seq``, ``last_image_inspection_seq``,
+   and per-path ``mutated_file_seqs`` (including non-error guards, read-only shell
+   non-invalidation, and turn reset).
+2. Step 2.25 ``_artifact_integrity_continuation()``:
+   - ``.xlsx`` uncached ``<f>`` formulas + lock-safe LibreOffice recalc hint,
+   - ``.xlsx`` ``#REF!`` formula errors,
+   - corrupt ``.py``, ``.json``, ``.ics``,
+   - ``.pptx`` broken media link and severe clipping (and ignoring non-blocking findings),
+   - ``.md`` explicit ``[p]``/``[f]`` audit checklist vs ordinary ``[x]``/``[ ]`` roadmap non-FP,
+   - hard 1/turn latch and ``ScopedRequestBudget(6, scope="artifact-integrity-gate")``,
+   - GUI workspace delta scan when ``gui_mutation_count > 0`` (excluding hidden/tmp/scratchpad),
+   - secret scrubbing in warm prompt and telemetry.
+3. Step 2.30 ``_visual_inspection_continuation()``:
+   - uninspected visual deliverables (``.png``, ``.pptx``) & chart-bearing ``.xlsx``,
+   - plain data ``.xlsx`` without charts does NOT trigger,
+   - suppressed after ``read``, ``eval`` (``show_image``), or ``mcp__desktop_actions`` images,
+   - re-triggers when deliverable is mutated again after an earlier image inspection,
+   - guards: ``_images_rejected``, non-vision model, wall ``<30s``, USD ``<0.08``, 1/turn latch.
+4. Unified ``_guardrail_continuations`` exact order:
+   Step 0 budget finalization -> Step 1 todos -> Step 2 projects -> Step 2.25 integrity ->
+   Step 2.30 visual -> Step 2.5 self-confession -> Step 3 verification.
+5. Strategy defaults & hard invariants:
+   - ``strategy="deterministic"`` default skips Step 3 (0 cold subagent calls, ``aux == []``),
+   - ``strategy="finisher"`` and ``strategy="critic"`` remain opt-in,
+   - ``session_factory`` workspace default (``auto``/``deterministic``) vs explicit overrides,
+   - ``automation_pipeline`` & bare ``Session(...)`` / ``SessionSpec()`` hard invariance.
+6. Immediate non-blocking post-edit syntax advisory in ``write`` and ``edit`` (``builtin.py``).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+
+from local_operator import sdk
+from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+from local_operator.harness.artifact_integrity import IntegrityFinding
+from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+from local_operator.harness.types import (
+    AgentEndEvent,
+    AgentTool,
+    ChatRequest,
+    ImageContent,
+    ModelSpec,
+    TextContent,
+    ToolResult,
+    TurnEndEvent,
+)
+from local_operator.harness.verifier import VerifierVerdict
+from local_operator.session.session import Session
+from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
+from local_operator.session.transcript import Transcript
+from local_operator.tools.builtin import (
+    _SYNTAX_ADVISORY_KEY,
+    TODO_STORE,
+    ToolContext,
+    execute_edit,
+    execute_write,
+)
+from tests.unit.harness.test_artifact_integrity import (
+    _make_pptx,
+    _make_xlsx,
+    _pptx_shape,
+)
+from tests.unit.session.test_completion_verification_wiring import (
+    _make_workspace_tools,
+    _ScopedTreeStream,
+    _usage_text_turn,
+    _usage_tool_turn,
+)
+from tests.unit.session.test_launch_subagent import MODEL
+from tests.unit.session.test_verify_completion import config_dir as _config_dir
+
+config_dir = _config_dir
+
+
+@pytest.fixture(autouse=True)
+def _clean_todo_store() -> Any:
+    TODO_STORE.clear()
+    yield
+    TODO_STORE.clear()
+
+
+def _png_bytes(
+    width: int = 40, height: int = 30, color: tuple[int, int, int] = (30, 110, 210)
+) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _png_image_content() -> ImageContent:
+    return ImageContent(
+        mime_type="image/png",
+        data=base64.b64encode(_png_bytes()).decode("ascii"),
+    )
+
+
+def _sheet_xml(rows_xml: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{rows_xml}</sheetData></worksheet>"
+    )
+
+
+def _valid_chart_xml() -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        "<c:chart><c:plotArea><c:barChart><c:ser>"
+        "<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f>"
+        '<c:numCache><c:ptCount val="2"/>'
+        '<c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>'
+        "</c:numCache></c:numRef></c:val>"
+        "</c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+
+
+def _make_session(
+    sess_dir: Path,
+    stream: _ScopedTreeStream,
+    *,
+    tools: list[AgentTool],
+    cwd: Path,
+    model: ModelSpec | None = None,
+) -> Session:
+    return Session(
+        model=model or MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(sess_dir),
+        cwd=str(cwd),
+        yolo=True,
+        system_blocks_provider=lambda: ["stable"],
+    )
+
+
+def _last_user_text(request: ChatRequest) -> str:
+    for msg in reversed(request.messages):
+        if msg.role == "user":
+            return msg.text or ""
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 1. ExecutionArtifactLedger monotonic step/image/mutation sequence tracking
+# ---------------------------------------------------------------------------
+
+
+def test_artifact_ledger_step_seq_image_inspection_and_mutation_seqs(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_ledger"
+    ws.mkdir()
+    chart = ws / "chart.png"
+    chart.write_bytes(_png_bytes())
+
+    ledger = ExecutionArtifactLedger(cwd=ws)
+    assert ledger.step_seq == 0
+    assert ledger.last_image_inspection_seq == 0
+    assert ledger.mutated_file_seqs == {}
+
+    # Step 1: explicit write records step_seq=1.
+    ledger.record_tool_execution("write", {"path": "chart.png"}, is_error=False)
+    assert ledger.step_seq == 1
+    assert ledger.mutated_file_seqs["chart.png"] == 1
+    assert ledger.last_image_inspection_seq == 0
+
+    # Returned mapping must be a defensive read-only copy.
+    copy_map = ledger.mutated_file_seqs
+    copy_map["chart.png"] = 999
+    assert ledger.mutated_file_seqs["chart.png"] == 1
+
+    # Step 2: error tool with image content MUST NOT advance last_image_inspection_seq.
+    ledger.record_tool_execution(
+        "read", {"path": "chart.png"}, is_error=True, has_image_content=True
+    )
+    assert ledger.step_seq == 2
+    assert ledger.last_image_inspection_seq == 0
+
+    # Step 3: successful read returning ImageContent advances last_image_inspection_seq=3.
+    ledger.record_tool_execution(
+        "read", {"path": "chart.png"}, is_error=False, has_image_content=True
+    )
+    assert ledger.step_seq == 3
+    assert ledger.last_image_inspection_seq == 3
+
+    # Step 4: read-only bash referencing chart.png MUST NOT bump mutated_file_seqs
+    # (prevents ``ls -l chart.png`` from invalidating step 3's image inspection).
+    ledger.record_tool_execution("bash", {"command": "ls -la chart.png"}, is_error=False)
+    assert ledger.step_seq == 4
+    assert ledger.mutated_file_seqs["chart.png"] == 1
+    assert ledger.mutated_file_seqs["chart.png"] <= ledger.last_image_inspection_seq
+
+    # Step 5: error write MUST NOT bump mutated_file_seqs.
+    ledger.record_tool_execution("write", {"path": "chart.png"}, is_error=True)
+    assert ledger.step_seq == 5
+    assert ledger.mutated_file_seqs["chart.png"] == 1
+
+    # Step 6: new non-error edit bumps mutated_file_seqs["chart.png"] = 6 (> 3).
+    ledger.record_tool_execution("edit", {"path": "chart.png"}, is_error=False)
+    assert ledger.step_seq == 6
+    assert ledger.mutated_file_seqs["chart.png"] == 6
+    assert ledger.mutated_file_seqs["chart.png"] > ledger.last_image_inspection_seq
+
+
+# ---------------------------------------------------------------------------
+# 2. Step 2.25 _artifact_integrity_continuation() real-path tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cleanly(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+    ws = tmp_path / "ws_xlsx_uncached"
+    ws.mkdir()
+    xlsx_path = ws / "model.xlsx"
+
+    secret_token = "sk-live-secret-integrity-99999"
+    uncached_rows = (
+        '<row r="1">' '<c r="A1"><v>10</v></c>' '<c r="B1"><f>SUM(A1:A1)</f></c>' "</row>"
+    )
+    cached_rows = (
+        '<row r="1">' '<c r="A1"><v>10</v></c>' '<c r="B1"><f>SUM(A1:A1)</f><v>10</v></c>' "</row>"
+    )
+
+    async def bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        if "build" in cmd:
+            _make_xlsx(xlsx_path, sheets=[("Summary", _sheet_xml(uncached_rows))])
+        elif "soffice" in cmd or "recalc" in cmd:
+            _make_xlsx(xlsx_path, sheets=[("Summary", _sheet_xml(cached_rows))])
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="exit 0")],
+        )
+
+    tools = [
+        *_make_workspace_tools(ws),
+        AgentTool(
+            name="bash",
+            label="Bash",
+            description="bash",
+            parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+            approval_tier="write",
+            execute=bash_exec,
+        ),
+    ]
+
+    step = 0
+    seen_requests: list[ChatRequest] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        seen_requests.append(request)
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 build.py -o {xlsx_path}"}, call_id="b-1"
+            )
+        if step == 2:
+            return _usage_text_turn("Built model.xlsx.")
+        if step == 3:
+            # Warm Step 2.25 integrity gate continuation must carry LibreOffice recalc hint.
+            prompt_text = _last_user_text(request)
+            assert "model.xlsx" in prompt_text
+            assert "-env:UserInstallation=" in prompt_text
+            assert secret_token not in prompt_text
+            return _usage_tool_turn(
+                "bash", {"command": f"soffice --recalc -o {xlsx_path}"}, call_id="b-2"
+            )
+        return _usage_text_turn("Recalculated and verified model.xlsx.")
+
+    session = _make_session(tmp_path / "sess_xlsx", _ScopedTreeStream(reply), tools=tools, cwd=ws)
+    assert session.completion_verification_strategy == "deterministic"
+    session.set_completion_verification("auto")
+    session.set_completion_verification_context(secrets=[secret_token])
+
+    events: list[Any] = []
+    session.subscribe(events.append)
+    try:
+        await session.prompt("Generate model.xlsx with totals.")
+    finally:
+        await session.dispose()
+
+    assert step == 4
+    assert len([e for e in events if isinstance(e, AgentEndEvent)]) == 1
+    # Verify RENDERED_INJECTION_KEY stamped on the warm gate injection message.
+    injected_msgs = [
+        m
+        for m in seen_requests[2].messages
+        if m.role == "user"
+        and isinstance(m.provider_payload, dict)
+        and m.provider_payload.get(RENDERED_INJECTION_KEY) is True
+    ]
+    assert len(injected_msgs) == 1
+
+    tel = session.completion_verification_telemetry
+    assert tel["strategy"] == "deterministic"
+    assert tel["triggered"] is False
+    assert tel["integrity_gate_triggered_count"] == 1
+    assert tel["integrity_gate_requests"] == 2
+    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
+    assert tel["visual_gate_triggered_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_step225_catches_ref_error_corrupt_py_json_ics_pptx_and_md_audit_vs_roadmap(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+
+    # Sub-case A: #REF! formula error in .xlsx
+    ws_ref = tmp_path / "ws_ref"
+    ws_ref.mkdir()
+    ref_xlsx = ws_ref / "bad_ref.xlsx"
+    ref_rows = '<row r="1"><c r="A1" t="e"><f>A99+#REF!</f><v>#REF!</v></c></row>'
+
+    async def bash_ref(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        del args
+        _make_xlsx(ref_xlsx, sheets=[("Data", _sheet_xml(ref_rows))])
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    step_ref = 0
+
+    def reply_ref(_r: ChatRequest) -> list[Any]:
+        nonlocal step_ref
+        step_ref += 1
+        if step_ref == 1:
+            return _usage_tool_turn("bash", {"command": f"cp src.xlsx {ref_xlsx}"}, call_id="r1")
+        if step_ref == 2:
+            return _usage_text_turn("Done.")
+        return _usage_text_turn("Still done after 1/turn latch.")
+
+    s_ref = _make_session(
+        tmp_path / "s_ref",
+        _ScopedTreeStream(reply_ref),
+        tools=[
+            *_make_workspace_tools(ws_ref),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_ref,
+            ),
+        ],
+        cwd=ws_ref,
+    )
+    s_ref.set_completion_verification("auto")
+    try:
+        await s_ref.prompt("Create bad_ref.xlsx.")
+    finally:
+        await s_ref.dispose()
+    # Hard 1/turn latch: step 2 triggered Step 2.25 -> step 3 returned without fixing -> stops!
+    assert step_ref == 3
+    tel_ref = s_ref.completion_verification_telemetry
+    assert tel_ref["integrity_gate_triggered_count"] == 1
+    assert any("XLSX_FORMULA_ERRORS" in d for d in tel_ref["integrity_gate_defects"])
+
+    # Sub-case B: Corrupt .py, .json, .ics each trigger Step 2.25
+    for fname, bad_content, expected_code in (
+        ("broken.py", "def oops(:\n    pass\n", "PY_SYNTAX_ERROR"),
+        ("broken.json", '{"a": 1, }\n', "JSON_SYNTAX_ERROR"),
+        (
+            "broken.ics",
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Unclosed\nEND:VCALENDAR\n",
+            "ICS_UNBALANCED_COMPONENT",
+        ),
+    ):
+        ws = tmp_path / f"ws_{fname}"
+        ws.mkdir()
+        s_step = 0
+
+        def make_reply(fn: str, body: str) -> Any:
+            def _reply(_r: ChatRequest) -> list[Any]:
+                nonlocal s_step
+                s_step += 1
+                if s_step == 1:
+                    return _usage_tool_turn(
+                        "write", {"path": fn, "content": body}, call_id=f"w-{fn}"
+                    )
+                return _usage_text_turn(f"Wrote {fn}.")
+
+            return _reply
+
+        sess = _make_session(
+            tmp_path / f"sess_{fname}",
+            _ScopedTreeStream(make_reply(fname, bad_content)),
+            tools=_make_workspace_tools(ws),
+            cwd=ws,
+        )
+        sess.set_completion_verification("auto")
+        try:
+            await sess.prompt(f"Write {fname}.")
+        finally:
+            await sess.dispose()
+        assert s_step == 3, f"{fname} should trigger Step 2.25 exactly once"
+        tel = sess.completion_verification_telemetry
+        assert tel["integrity_gate_triggered_count"] == 1
+        assert any(expected_code in d for d in tel["integrity_gate_defects"])
+
+    # Sub-case C: .pptx with broken media link triggers Step 2.25
+    ws_ppt = tmp_path / "ws_ppt"
+    ws_ppt.mkdir()
+    deck = ws_ppt / "deck.pptx"
+    broken_slide = _pptx_shape("Q4 Deck", ph_type="title") + (
+        "<p:pic><p:blipFill>"
+        '<a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'r:embed="rId9"/>'
+        "</p:blipFill></p:pic>"
+    )
+    slide_rels = {
+        "slide1.xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId9" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="../media/missing.png"/>'
+            "</Relationships>"
+        )
+    }
+
+    async def bash_ppt(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        del args
+        _make_pptx(
+            deck,
+            slide_files={"slide1.xml": broken_slide},
+            slide_order=["slide1.xml"],
+            slide_rels=slide_rels,
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    ppt_step = 0
+
+    def reply_ppt(_r: ChatRequest) -> list[Any]:
+        nonlocal ppt_step
+        ppt_step += 1
+        if ppt_step == 1:
+            return _usage_tool_turn("bash", {"command": f"cp a.pptx {deck}"}, call_id="p1")
+        if ppt_step == 2:
+            return _usage_text_turn("Created deck.pptx.")
+        # Also mark image inspected on step 3 so Step 2.30 does not add an extra turn.
+        if ppt_step == 3:
+            return _usage_tool_turn("read_img", {"path": str(deck)}, call_id="p2")
+        return _usage_text_turn("Ack.")
+
+    async def read_img_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read_img",
+            content=[TextContent(text="preview"), _png_image_content()],
+        )
+
+    s_ppt = _make_session(
+        tmp_path / "sess_ppt",
+        _ScopedTreeStream(reply_ppt),
+        tools=[
+            *_make_workspace_tools(ws_ppt),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_ppt,
+            ),
+            AgentTool(
+                name="read_img",
+                label="ReadImg",
+                description="img",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_img_exec,
+            ),
+        ],
+        cwd=ws_ppt,
+    )
+    s_ppt.set_completion_verification("auto")
+    try:
+        await s_ppt.prompt("Create deck.pptx.")
+    finally:
+        await s_ppt.dispose()
+    tel_ppt = s_ppt.completion_verification_telemetry
+    assert tel_ppt["integrity_gate_triggered_count"] == 1
+    assert any("PPTX_MISSING_MEDIA" in d for d in tel_ppt["integrity_gate_defects"])
+
+    # Sub-case C2: .pptx with severe off-canvas clipping triggers Step 2.25
+    ws_clip = tmp_path / "ws_ppt_clip"
+    ws_clip.mkdir()
+    clip_deck = ws_clip / "clipped.pptx"
+    # Place text box far outside 12,192,000 x 6,858,000 EMU slide bounds.
+    clipped_slide = _pptx_shape(
+        "Off-canvas Executive Summary Heading",
+        x=11_500_000,
+        y=6_500_000,
+        cx=4_000_000,
+        cy=2_000_000,
+    )
+
+    async def bash_clip(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        _make_pptx(
+            clip_deck,
+            slide_files={"slide1.xml": clipped_slide},
+            slide_order=["slide1.xml"],
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    clip_step = 0
+
+    def reply_clip(_r: ChatRequest) -> list[Any]:
+        nonlocal clip_step
+        clip_step += 1
+        if clip_step == 1:
+            return _usage_tool_turn("bash", {"command": f"cp b.pptx {clip_deck}"}, call_id="c1")
+        if clip_step == 2:
+            return _usage_text_turn("Created clipped.pptx.")
+        if clip_step == 3:
+            return _usage_tool_turn("read_img", {"path": str(clip_deck)}, call_id="c2")
+        return _usage_text_turn("Done.")
+
+    s_clip = _make_session(
+        tmp_path / "sess_clip",
+        _ScopedTreeStream(reply_clip),
+        tools=[
+            *_make_workspace_tools(ws_clip),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_clip,
+            ),
+            AgentTool(
+                name="read_img",
+                label="ReadImg",
+                description="img",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_img_exec,
+            ),
+        ],
+        cwd=ws_clip,
+    )
+    s_clip.set_completion_verification("auto")
+    try:
+        await s_clip.prompt("Create clipped.pptx.")
+    finally:
+        await s_clip.dispose()
+    tel_clip = s_clip.completion_verification_telemetry
+    assert tel_clip["integrity_gate_triggered_count"] == 1
+    assert any("PPTX_OFF_CANVAS_CLIPPING" in d for d in tel_clip["integrity_gate_defects"])
+
+    # Sub-case D: .md [p]/[f] audit checklist triggers, ordinary [x]/[ ] roadmap does NOT!
+    ws_md = tmp_path / "ws_md"
+    ws_md.mkdir()
+    audit_step = 0
+
+    def reply_audit(_r: ChatRequest) -> list[Any]:
+        nonlocal audit_step
+        audit_step += 1
+        if audit_step == 1:
+            return _usage_tool_turn(
+                "write",
+                {
+                    "path": "audit.md",
+                    "content": "# QA Audit\n- [p] Schema valid\n- [ ] Check totals\n",
+                },
+                call_id="md1",
+            )
+        return _usage_text_turn("Wrote audit.md.")
+
+    s_audit = _make_session(
+        tmp_path / "s_audit",
+        _ScopedTreeStream(reply_audit),
+        tools=_make_workspace_tools(ws_md),
+        cwd=ws_md,
+    )
+    s_audit.set_completion_verification("auto")
+    try:
+        await s_audit.prompt("Write audit.md.")
+    finally:
+        await s_audit.dispose()
+    assert audit_step == 3
+    assert s_audit.completion_verification_telemetry["integrity_gate_triggered_count"] == 1
+
+    road_step = 0
+
+    def reply_roadmap(_r: ChatRequest) -> list[Any]:
+        nonlocal road_step
+        road_step += 1
+        if road_step == 1:
+            return _usage_tool_turn(
+                "write",
+                {
+                    "path": "roadmap.md",
+                    "content": "# Roadmap\n- [x] Phase 1\n- [ ] Phase 2\n",
+                },
+                call_id="md2",
+            )
+        return _usage_text_turn("Wrote roadmap.md.")
+
+    s_road = _make_session(
+        tmp_path / "s_road",
+        _ScopedTreeStream(reply_roadmap),
+        tools=_make_workspace_tools(ws_md),
+        cwd=ws_md,
+    )
+    s_road.set_completion_verification("auto")
+    try:
+        await s_road.prompt("Write roadmap.md.")
+    finally:
+        await s_road.dispose()
+    assert road_step == 2
+    assert s_road.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_step225_gui_workspace_delta_and_nonblocking_filter(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del config_dir
+    ws = tmp_path / "ws_gui_delta"
+    ws.mkdir()
+
+    # Non-blocking findings must NEVER trigger Step 2.25.
+    ws_nb = tmp_path / "ws_nb"
+    ws_nb.mkdir()
+    nb_step = 0
+
+    def reply_nb(_r: ChatRequest) -> list[Any]:
+        nonlocal nb_step
+        nb_step += 1
+        if nb_step == 1:
+            return _usage_tool_turn("write", {"path": "ok.py", "content": "x = 1\n"}, call_id="nb1")
+        return _usage_text_turn("Done.")
+
+    monkeypatch.setattr(
+        "local_operator.harness.artifact_integrity.check_artifacts_batch",
+        lambda *_a, **_kw: [
+            IntegrityFinding(
+                code="PPTX_MINOR_HINT",
+                severity="warning",
+                path=str(ws_nb / "ok.py"),
+                message="Advisory only",
+                blocking=False,
+            )
+        ],
+    )
+    s_nb = _make_session(
+        tmp_path / "s_nb",
+        _ScopedTreeStream(reply_nb),
+        tools=_make_workspace_tools(ws_nb),
+        cwd=ws_nb,
+    )
+    s_nb.set_completion_verification("auto")
+    try:
+        await s_nb.prompt("Write ok.py.")
+    finally:
+        await s_nb.dispose()
+    assert nb_step == 2
+    assert s_nb.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+    monkeypatch.undo()
+
+    # GUI mutation triggers bounded <= 100ms workspace delta scan and catches GUI-saved broken JSON,
+    # while ignoring broken JSON inside hidden dot-dirs (.config/...)!
+    async def desktop_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        hidden = ws / ".config" / "libreoffice"
+        hidden.mkdir(parents=True, exist_ok=True)
+        (hidden / "ignored.json").write_text("{broken hidden", encoding="utf-8")
+        (ws / "gui_saved.json").write_text("{broken gui", encoding="utf-8")
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_actions",
+            content=[TextContent(text="clicked save")],
+        )
+
+    gui_step = 0
+
+    def reply_gui(_r: ChatRequest) -> list[Any]:
+        nonlocal gui_step
+        gui_step += 1
+        if gui_step == 1:
+            return _usage_tool_turn(
+                "mcp__desktop_actions",
+                {"actions": [{"type": "click", "x": 10, "y": 10}]},
+                call_id="g1",
+            )
+        return _usage_text_turn("Saved via GUI.")
+
+    s_gui = _make_session(
+        tmp_path / "s_gui",
+        _ScopedTreeStream(reply_gui),
+        tools=[
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="mcp__desktop_actions",
+                label="Desktop",
+                description="desktop",
+                parameters={"type": "object", "properties": {"actions": {"type": "array"}}},
+                approval_tier="write",
+                execute=desktop_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    s_gui.set_completion_verification("auto")
+    try:
+        await s_gui.prompt("Save settings in app.")
+    finally:
+        await s_gui.dispose()
+    assert gui_step == 3
+    tel_gui = s_gui.completion_verification_telemetry
+    assert tel_gui["integrity_gate_triggered_count"] == 1
+    assert any("gui_saved.json" in d for d in tel_gui["integrity_gate_defects"])
+    assert not any("ignored.json" in d for d in tel_gui["integrity_gate_defects"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Step 2.30 _visual_inspection_continuation() real-path tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_step230_visual_gate_deliverable_chart_xlsx_and_suppression_modes(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+
+    # (a) Uninspected .png triggers Step 2.30 -> read returning ImageContent satisfies -> settles
+    ws_png = tmp_path / "ws_png"
+    ws_png.mkdir()
+    chart_path = ws_png / "chart.png"
+
+    async def write_png_bash(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        chart_path.write_bytes(_png_bytes())
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    async def read_visual(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text="Rendered chart.png"), _png_image_content()],
+            details={"path": str(chart_path)},
+        )
+
+    png_step = 0
+    seen_png_reqs: list[ChatRequest] = []
+
+    def reply_png(request: ChatRequest) -> list[Any]:
+        nonlocal png_step
+        seen_png_reqs.append(request)
+        png_step += 1
+        if png_step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 plot.py -o {chart_path}"}, call_id="vp1"
+            )
+        if png_step == 2:
+            return _usage_text_turn("Generated chart.png.")
+        if png_step == 3:
+            nudge = _last_user_text(request)
+            assert "chart.png" in nudge
+            assert "visual=True" in nudge
+            assert "show_image" in nudge
+            assert len(nudge.splitlines()) == 2
+            return _usage_tool_turn("read", {"path": "chart.png", "visual": True}, call_id="vp2")
+        return _usage_text_turn("Visually verified chart.png.")
+
+    s_png = _make_session(
+        tmp_path / "s_png",
+        _ScopedTreeStream(reply_png),
+        tools=[
+            AgentTool(
+                name="write",
+                label="Write",
+                description="w",
+                parameters={"type": "object", "properties": {}},
+                approval_tier="write",
+                execute=write_png_bash,
+            ),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="b",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=write_png_bash,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="r",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_visual,
+            ),
+        ],
+        cwd=ws_png,
+    )
+    s_png.set_completion_verification("auto")
+    try:
+        await s_png.prompt("Build chart.png.")
+    finally:
+        await s_png.dispose()
+
+    assert png_step == 4
+    tel_png = s_png.completion_verification_telemetry
+    assert tel_png["visual_gate_triggered_count"] == 1
+    assert tel_png["visual_gate_paths"] == ["chart.png"]
+    assert tel_png["visual_gate_requests"] == 2
+
+    # (b) Chart-bearing .xlsx triggers Step 2.30 EVEN WITHOUT visual cues in request,
+    #     while plain data-only .xlsx does NOT trigger!
+    ws_xl = tmp_path / "ws_xl_charts"
+    ws_xl.mkdir()
+    chart_xl = ws_xl / "kpi.xlsx"
+    plain_xl = ws_xl / "plain.xlsx"
+    ok_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>A1*2</f><v>20</v></c></row>'
+
+    async def make_xl_bash(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        if "kpi.xlsx" in cmd:
+            _make_xlsx(
+                chart_xl,
+                sheets=[("KPI", _sheet_xml(ok_rows))],
+                charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+            )
+        else:
+            _make_xlsx(plain_xl, sheets=[("Data", _sheet_xml(ok_rows))])
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    xl_step = 0
+
+    def reply_xl(_r: ChatRequest) -> list[Any]:
+        nonlocal xl_step
+        xl_step += 1
+        if xl_step == 1:
+            return _usage_tool_turn("bash", {"command": f"cp t.xlsx {chart_xl}"}, call_id="xl1")
+        return _usage_text_turn("Updated kpi.xlsx.")
+
+    s_xl = _make_session(
+        tmp_path / "s_xl",
+        _ScopedTreeStream(reply_xl),
+        tools=[
+            *_make_workspace_tools(ws_xl),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="b",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=make_xl_bash,
+            ),
+        ],
+        cwd=ws_xl,
+    )
+    s_xl.set_completion_verification("auto")
+    try:
+        # Deliberately NO visual/chart cue words in user request!
+        await s_xl.prompt("Update totals in kpi.xlsx.")
+    finally:
+        await s_xl.dispose()
+    assert xl_step == 3
+    assert s_xl.completion_verification_telemetry["visual_gate_triggered_count"] == 1
+    assert s_xl.completion_verification_telemetry["visual_gate_paths"] == ["kpi.xlsx"]
+
+    plain_step = 0
+
+    def reply_plain(_r: ChatRequest) -> list[Any]:
+        nonlocal plain_step
+        plain_step += 1
+        if plain_step == 1:
+            return _usage_tool_turn("bash", {"command": f"cp t.xlsx {plain_xl}"}, call_id="xl2")
+        return _usage_text_turn("Updated plain.xlsx.")
+
+    s_plain = _make_session(
+        tmp_path / "s_plain",
+        _ScopedTreeStream(reply_plain),
+        tools=[
+            *_make_workspace_tools(ws_xl),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="b",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=make_xl_bash,
+            ),
+        ],
+        cwd=ws_xl,
+    )
+    s_plain.set_completion_verification("auto")
+    try:
+        await s_plain.prompt("Update totals in plain.xlsx.")
+    finally:
+        await s_plain.dispose()
+    assert plain_step == 2
+    assert s_plain.completion_verification_telemetry["visual_gate_triggered_count"] == 0
+
+    # (c) Suppressed after eval show_image(...) OR mcp__desktop_actions returning ImageContent!
+    for inspector_tool, inspector_args in (
+        ("eval", {"code": "show_image('hero.png')"}),
+        ("mcp__desktop_actions", {"actions": [{"type": "screenshot"}]}),
+    ):
+        ws_sup = tmp_path / f"ws_sup_{inspector_tool}"
+        ws_sup.mkdir()
+        hero = ws_sup / "hero.png"
+
+        async def bash_hero(
+            tool_call_id: str, args: dict[str, Any], *_a: Any, _h: Path = hero, **_kw: Any
+        ) -> ToolResult:
+            del args
+            _h.write_bytes(_png_bytes())
+            return ToolResult(
+                tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+            )
+
+        async def img_exec(
+            tool_call_id: str,
+            args: dict[str, Any],
+            *_a: Any,
+            _name: str = inspector_tool,
+            **_kw: Any,
+        ) -> ToolResult:
+            del args
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=_name,
+                content=[TextContent(text="image"), _png_image_content()],
+            )
+
+        sup_step = 0
+
+        def make_sup_reply(
+            _h: Path = hero, _t: str = inspector_tool, _a: dict[str, Any] = inspector_args
+        ) -> Any:
+            def _r(_req: ChatRequest) -> list[Any]:
+                nonlocal sup_step
+                sup_step += 1
+                if sup_step == 1:
+                    return _usage_tool_turn("bash", {"command": f"cp a.png {_h}"}, call_id="s1")
+                if sup_step == 2:
+                    return _usage_tool_turn(_t, _a, call_id="s2")
+                return _usage_text_turn("Done and visually inspected.")
+
+            return _r
+
+        s_sup = _make_session(
+            tmp_path / f"sess_sup_{inspector_tool}",
+            _ScopedTreeStream(make_sup_reply()),
+            tools=[
+                *_make_workspace_tools(ws_sup),
+                AgentTool(
+                    name="bash",
+                    label="Bash",
+                    description="b",
+                    parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                    approval_tier="write",
+                    execute=bash_hero,
+                ),
+                AgentTool(
+                    name=inspector_tool,
+                    label=inspector_tool,
+                    description="inspect",
+                    parameters={"type": "object", "properties": {}},
+                    approval_tier="read",
+                    execute=img_exec,
+                ),
+            ],
+            cwd=ws_sup,
+        )
+        s_sup.set_completion_verification("auto")
+        try:
+            await s_sup.prompt("Create and inspect hero.png.")
+        finally:
+            await s_sup.dispose()
+        assert sup_step == 3
+        assert s_sup.completion_verification_telemetry["visual_gate_triggered_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_step230_guards_vision_wall_usd_and_exclusions(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+    ws = tmp_path / "ws_vis_guards"
+    ws.mkdir()
+    img = ws / "figure.png"
+
+    async def write_fig(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        img.write_bytes(_png_bytes())
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    def _tools() -> list[AgentTool]:
+        return [
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="b",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=write_fig,
+            ),
+        ]
+
+    # Guard 1: wall < 30.0s suppresses Step 2.30
+    # Guard 2: USD < 0.08 suppresses Step 2.30
+    # Guard 3: _images_rejected = True suppresses Step 2.30
+    # Guard 4: non-vision model (supports_images=False) suppresses Step 2.30
+    cases = [
+        ("low_wall", MODEL, False, 29.0, 1.0),
+        ("low_usd", MODEL, False, 120.0, 0.07),
+        ("images_rejected", MODEL, True, 120.0, 1.0),
+        (
+            "non_vision_model",
+            ModelSpec(
+                provider="test", model_id="text-only", context_window=100_000, supports_images=False
+            ),
+            False,
+            120.0,
+            1.0,
+        ),
+    ]
+    for label, spec_model, reject_imgs, wall_s, usd in cases:
+        step = 0
+
+        def _reply(_r: ChatRequest) -> list[Any]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return _usage_tool_turn(
+                    "bash", {"command": f"cp x.png {img}"}, call_id=f"g-{label}"
+                )
+            return _usage_text_turn("Created figure.png.")
+
+        sess = _make_session(
+            tmp_path / f"sess_{label}",
+            _ScopedTreeStream(_reply),
+            tools=_tools(),
+            cwd=ws,
+            model=spec_model,
+        )
+        sess.set_completion_verification("auto")
+        sess.set_completion_verification_context(
+            remaining_wall_s_provider=lambda _w=wall_s: _w,
+            remaining_usd_provider=lambda _u=usd: _u,
+        )
+        if reject_imgs:
+            sess._images_rejected = True
+        try:
+            await sess.prompt("Create figure.png.")
+        finally:
+            await sess.dispose()
+        assert step == 2, f"Guard {label} should suppress Step 2.30"
+        assert sess.completion_verification_telemetry["visual_gate_triggered_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact _guardrail_continuations ordering & strategy opt-in / defaults
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_guardrail_continuations_exact_order_and_strategy_dispatch(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del config_dir
+    ws = tmp_path / "ws_order"
+    ws.mkdir()
+
+    # Create a session that fires Step 2.25 -> Step 2.30 -> Step 2.5 in exact order
+    # inside a single turn, with Step 3 skipped under default strategy="deterministic".
+    chart_xl = ws / "report.xlsx"
+    uncached = '<row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>A1+1</f></c></row>'
+    cached = '<row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>A1+1</f><v>6</v></c></row>'
+
+    async def bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        rows = cached if "fix" in cmd else uncached
+        _make_xlsx(
+            chart_xl,
+            sheets=[("S1", _sheet_xml(rows))],
+            charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    async def read_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text="preview"), _png_image_content()],
+        )
+
+    observed_injections: list[str] = []
+    step = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 gen.py -o {chart_xl}"}, call_id="o1"
+            )
+        if step == 2:
+            # Draft triggers Step 2.25 first even with uninspected chart + caveat.
+            return _usage_text_turn("Done, though I did not verify the remaining footer yet.")
+        if step == 3:
+            text = _last_user_text(request)
+            assert "Artifact integrity check" in text
+            observed_injections.append("step225_integrity")
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 fix.py -o {chart_xl}"}, call_id="o2"
+            )
+        if step == 4:
+            # Fixed formulas, uninspected chart + caveat -> Step 2.30 runs BEFORE Step 2.5!
+            return _usage_text_turn(
+                "Fixed formulas, though I did not verify the remaining footer yet."
+            )
+        if step == 5:
+            text = _last_user_text(request)
+            assert "visually inspect" in text.lower()
+            observed_injections.append("step230_visual")
+            return _usage_tool_turn("read", {"path": "report.xlsx", "visual": True}, call_id="o3")
+        if step == 6:
+            # Inspected visually, still confesses caveat -> Step 2.5 runs next!
+            return _usage_text_turn(
+                "Checked chart, though I did not verify the remaining footer yet."
+            )
+        if step == 7:
+            text = _last_user_text(request)
+            observed_injections.append("step25_self_confession")
+            assert "footer" in text.lower()
+            return _usage_text_turn("Verified footer; all requirements complete.")
+        raise AssertionError(f"Unexpected step {step}")
+
+    session = _make_session(
+        tmp_path / "sess_order",
+        _ScopedTreeStream(reply),
+        tools=[
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="b",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_exec,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="r",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    session.set_completion_verification("auto")
+    monkeypatch.setattr(
+        session,
+        "verify_completion",
+        lambda **_kw: pytest.fail("strategy='deterministic' must skip Step 3 Critic"),
+    )
+    monkeypatch.setattr(
+        session,
+        "run_completion_finisher",
+        lambda **_kw: pytest.fail("strategy='deterministic' must skip Step 3 Finisher"),
+    )
+    try:
+        await session.prompt("Build report.xlsx.")
+        aux = await sdk.auxiliary_usage(session)
+    finally:
+        await session.dispose()
+
+    assert observed_injections == [
+        "step225_integrity",
+        "step230_visual",
+        "step25_self_confession",
+    ]
+    assert aux == []
+    tel = session.completion_verification_telemetry
+    assert tel["integrity_gate_triggered_count"] == 1
+    assert tel["integrity_gate_requests"] == 2
+    assert tel["visual_gate_triggered_count"] == 1
+    assert tel["visual_gate_requests"] == 2
+    assert tel["self_confession_fix_triggered"] is True
+    assert tel["self_confession_fix_requests"] == 1
+    assert tel["triggered"] is False
+
+    # Verify opt-in strategy="critic" STILL invokes Step 3 when explicitly selected.
+    critic_calls = 0
+
+    async def spy_critic(**_kw: Any) -> VerifierVerdict:
+        nonlocal critic_calls
+        critic_calls += 1
+        return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict", commands=1)
+
+    s_critic = _make_session(
+        tmp_path / "s_opt_critic",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("Done.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    s_critic.set_completion_verification("on", strategy="critic")
+    monkeypatch.setattr(s_critic, "verify_completion", spy_critic)
+    try:
+        await s_critic.prompt("Check opt-in critic.")
+    finally:
+        await s_critic.dispose()
+    assert critic_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_session_factory_workspace_defaults_and_automation_pipeline_invariance(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+    from local_operator.session_factory import (
+        _config_completion_verification,
+        _config_completion_verification_strategy,
+    )
+
+    # Config normalization helpers support deterministic/finisher/critic.
+    assert _config_completion_verification_strategy({}) is None
+    assert (
+        _config_completion_verification_strategy(
+            {"completion_verification_strategy": "deterministic"}
+        )
+        == "deterministic"
+    )
+    assert (
+        _config_completion_verification_strategy({"completion_verification_strategy": "FINISHER"})
+        == "finisher"
+    )
+    assert (
+        _config_completion_verification_strategy({"completion_verification_strategy": "critic"})
+        == "critic"
+    )
+    assert (
+        _config_completion_verification_strategy({"completion_verification_strategy": "bogus"})
+        is None
+    )
+    assert _config_completion_verification({"completion_verification": False}) == (
+        "off",
+        "adaptive",
+    )
+
+    # Bare Session(...) and SessionSpec() keep mode="off" + strategy="deterministic".
+    ws = tmp_path / "ws_bare"
+    ws.mkdir()
+    bare = _make_session(
+        tmp_path / "s_bare",
+        _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    assert bare.completion_verification_mode == "off"
+    assert bare.completion_verification_strategy == "deterministic"
+    assert SessionSpec().completion_verification == "off"
+    assert SessionSpec().completion_verification_strategy == "deterministic"
+    await bare.dispose()
+
+    # automation_pipeline hard invariance: no_workspace=True, mode="off" -> 0 scans, aux==[], 1:1.
+    ap_tools = ("mcp__catalog_search",)
+    spec = SessionSpec(
+        hosting="openrouter",
+        model="anthropic/claude-sonnet-4-6",
+        tools=ap_tools,
+        approvals=ApprovalPolicy.declared(ap_tools),
+    )
+
+    async def _cat_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__catalog_search",
+            content=[TextContent(text='{"ok": true}')],
+        )
+
+    ap_step = 0
+
+    def ap_reply(_r: ChatRequest) -> list[Any]:
+        nonlocal ap_step
+        ap_step += 1
+        if ap_step == 1:
+            return _usage_tool_turn("mcp__catalog_search", {}, call_id="ap1")
+        return _usage_text_turn('{"ok": true}')
+
+    ap_sess = _make_session(
+        tmp_path / "s_ap",
+        _ScopedTreeStream(ap_reply),
+        tools=[
+            AgentTool(
+                name="mcp__catalog_search",
+                label="Search",
+                description="search",
+                parameters={"type": "object", "properties": {}},
+                approval_tier="read",
+                execute=_cat_exec,
+            )
+        ],
+        cwd=ws,
+    )
+    ap_sess.set_completion_verification(
+        spec.completion_verification,
+        effort=spec.completion_verification_effort,
+        strategy=spec.completion_verification_strategy,
+    )
+    turn_ends: list[TurnEndEvent] = []
+    wire_receipts: list[Any] = []
+    ap_sess.subscribe(lambda ev: turn_ends.append(ev) if isinstance(ev, TurnEndEvent) else None)
+    unsub = ap_sess.subscribe_requests(wire_receipts.append)
+    try:
+        await ap_sess.prompt("Search catalog.")
+        aux = await sdk.auxiliary_usage(ap_sess)
+    finally:
+        unsub()
+        await ap_sess.dispose()
+
+    assert len(turn_ends) == len(wire_receipts) == 2
+    assert aux == []
+    assert ap_sess._turn_artifact_ledger is None
+    assert ap_sess.completion_verification_mode == "off"
+
+
+@pytest.mark.asyncio
+async def test_guest_worker_default_deterministic_emits_gate_telemetry_in_outcome_json(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    del config_dir
+    from local_operator.evaluation.guest_worker import (
+        GuestWorkerConfig,
+        run_guest_worker,
+    )
+
+    ws = tmp_path / "ws_gw_det"
+    ws.mkdir()
+    out_dir = tmp_path / "out_gw_det"
+    cfg_dir = tmp_path / "cfg_gw_det"
+
+    step = 0
+
+    def reply(_r: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "bad.py", "content": "def broken(:\n    pass\n"}, call_id="gw1"
+            )
+        if step == 2:
+            return _usage_text_turn("Wrote bad.py.")
+        if step == 3:
+            return _usage_tool_turn(
+                "write", {"path": "bad.py", "content": "def ok():\n    return 1\n"}, call_id="gw2"
+            )
+        return _usage_text_turn("Fixed bad.py.")
+
+    real_session = _make_session(
+        tmp_path / "sess_gw_det",
+        _ScopedTreeStream(reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+
+    @asynccontextmanager
+    async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+        del spec, roots, mode
+        try:
+            yield real_session
+        finally:
+            await real_session.dispose()
+
+    cfg = GuestWorkerConfig.model_validate(
+        {
+            "instruction": "Write valid Python in bad.py.",
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-5",
+            "cwd": str(ws),
+            "output_dir": str(out_dir),
+            "config_dir": str(cfg_dir),
+            "wall_s": 600.0,
+        }
+    )
+    assert cfg.completion_verification_strategy == "deterministic"
+    outcome = await run_guest_worker(cfg, session_opener=opener)
+    persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
+
+    for target in (outcome, persisted):
+        assert target["completion_verification_strategy"] == "deterministic"
+        assert target["completion_verification_triggered"] is False
+        assert target["integrity_gate_triggered_count"] == 1
+        assert target["integrity_gate_requests"] == 2
+        assert any("PY_SYNTAX_ERROR" in d for d in target["integrity_gate_defects"])
+        assert target["visual_gate_triggered_count"] == 0
+        assert target["visual_gate_paths"] == []
+        assert target["visual_gate_requests"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Immediate non-blocking post-edit syntax advisory in write / edit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_write_and_edit_non_blocking_post_edit_syntax_advisory(tmp_path: Path) -> None:
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # Invalid .py via write -> succeeds (is_error=False), file written, advisory line present!
+    res_py = await execute_write(
+        "tc-py", {"path": "broken.py", "content": "def bad(:\n    pass\n"}, None, None, ctx
+    )
+    assert res_py.is_error is False
+    assert (tmp_path / "broken.py").read_text(encoding="utf-8") == "def bad(:\n    pass\n"
+    assert "⚠ Syntax check (.py):" in res_py.text
+    assert _SYNTAX_ADVISORY_KEY not in (res_py.details or {})
+
+    # Invalid .json via write -> non-blocking advisory
+    res_json = await execute_write(
+        "tc-json", {"path": "bad.json", "content": '{"k": [1, 2,]}\n'}, None, None, ctx
+    )
+    assert res_json.is_error is False
+    assert "⚠ Syntax check (.json):" in res_json.text
+
+    # Invalid .svg/.xml, .ics, .tex via write -> non-blocking advisory
+    res_svg = await execute_write(
+        "tc-svg", {"path": "bad.svg", "content": "<svg><rect></svg>"}, None, None, ctx
+    )
+    assert res_svg.is_error is False
+    assert "⚠ Syntax check (.svg):" in res_svg.text
+
+    res_ics = await execute_write(
+        "tc-ics",
+        {"path": "bad.ics", "content": "BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VCALENDAR\n"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_ics.is_error is False
+    assert "⚠ Syntax check (.ics):" in res_ics.text
+
+    res_tex = await execute_write(
+        "tc-tex",
+        {"path": "bad.tex", "content": "\\begin{document}\nHello {world\n\\end{document}\n"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_tex.is_error is False
+    assert "⚠ Syntax check (.tex):" in res_tex.text
+
+    # Valid .py -> NO syntax advisory
+    res_ok = await execute_write(
+        "tc-ok",
+        {"path": "good.py", "content": "def ok() -> int:\n    return 42\n"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_ok.is_error is False
+    assert "⚠ Syntax check" not in res_ok.text
+
+    # Edit introduces a syntax error -> succeeds non-blockingly AND emits advisory
+    res_edit_bad = await execute_edit(
+        "tc-edit-bad",
+        {"path": "good.py", "old_text": "def ok() -> int:", "new_text": "def ok( -> int:"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_edit_bad.is_error is False
+    assert "⚠ Syntax check (.py):" in res_edit_bad.text
+    assert _SYNTAX_ADVISORY_KEY not in (res_edit_bad.details or {})
+
+    # Edit fixes the syntax error -> NO advisory
+    res_edit_fix = await execute_edit(
+        "tc-edit-fix",
+        {"path": "good.py", "old_text": "def ok( -> int:", "new_text": "def ok() -> int:"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_edit_fix.is_error is False
+    assert "⚠ Syntax check" not in res_edit_fix.text
+
+    # Oversized (> 1 MiB) invalid .py skips syntax check cleanly
+    huge_bad = "def bad(:\n" + ("# pad\n" * 200_000)
+    assert len(huge_bad.encode("utf-8")) > 1024 * 1024
+    res_huge = await execute_write(
+        "tc-huge", {"path": "huge_bad.py", "content": huge_bad}, None, None, ctx
+    )
+    assert res_huge.is_error is False
+    assert "⚠ Syntax check" not in res_huge.text
+
+
+@pytest.mark.asyncio
+async def test_create_session_real_workspace_defaults_and_config_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ``session_factory.create_session`` defaults workspace sessions to
+    ``mode='auto'``, ``strategy='deterministic'`` while honoring explicit
+    ``config.yml`` opt-out (``off``) and strategy overrides."""
+    import argparse
+
+    from local_operator.agents import AgentRegistry
+    from local_operator.config import ConfigManager
+    from local_operator.session_factory import create_session
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ws = tmp_path / "ws_factory"
+    ws.mkdir()
+
+    def _ns() -> argparse.Namespace:
+        return argparse.Namespace(
+            hosting="test",
+            model="test",
+            agent_name=None,
+            agent_id=None,
+            yolo=True,
+            train=False,
+        )
+
+    # 1. Default config -> workspace session gets mode="auto", strategy="deterministic".
+    cfg1 = tmp_path / "cfg_default"
+    cfg1.mkdir()
+    s1 = await create_session(_ns(), ConfigManager(cfg1), AgentRegistry(cfg1), cwd=str(ws))
+    try:
+        assert isinstance(s1, Session)
+        assert s1.has_workspace_tools() is True
+        assert s1.completion_verification_mode == "auto"
+        assert s1.completion_verification_strategy == "deterministic"
+    finally:
+        await s1.dispose()
+
+    # 2. Explicit config.yml completion_verification: off -> stays "off".
+    cfg2 = tmp_path / "cfg_off"
+    cfg2.mkdir()
+    (cfg2 / "config.yml").write_text(
+        "version: 1.0\nvalues:\n  hosting: test\n  model_name: test\n"
+        "  completion_verification: off\n",
+        encoding="utf-8",
+    )
+    s2 = await create_session(_ns(), ConfigManager(cfg2), AgentRegistry(cfg2), cwd=str(ws))
+    try:
+        assert isinstance(s2, Session)
+        assert s2.completion_verification_mode == "off"
+        assert s2.completion_verification_strategy == "deterministic"
+    finally:
+        await s2.dispose()
+
+    # 3. Explicit config.yml completion_verification_strategy: finisher -> "auto" + "finisher".
+    cfg3 = tmp_path / "cfg_fin"
+    cfg3.mkdir()
+    (cfg3 / "config.yml").write_text(
+        "version: 1.0\nvalues:\n  hosting: test\n  model_name: test\n"
+        "  completion_verification_strategy: finisher\n",
+        encoding="utf-8",
+    )
+    s3 = await create_session(_ns(), ConfigManager(cfg3), AgentRegistry(cfg3), cwd=str(ws))
+    try:
+        assert isinstance(s3, Session)
+        assert s3.completion_verification_mode == "auto"
+        assert s3.completion_verification_strategy == "finisher"
+    finally:
+        await s3.dispose()
+
+
+@pytest.mark.asyncio
+async def test_step225_and_step230_exclude_tmp_scratchpad_and_hidden_dotdirs(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Both Step 2.25 and Step 2.30 must exclude hidden dot-dirs, ``/tmp`` scratch
+    files outside workspace, and ``scratchpad://`` previews."""
+    del config_dir
+    from local_operator.session.session import _resolve_deterministic_gate_path
+
+    ws = tmp_path / "ws_excl"
+    ws.mkdir()
+    pad_dir = tmp_path / "session_pad"
+    pad_dir.mkdir()
+    (pad_dir / "draft.py").write_text("def bad(:\n", encoding="utf-8")
+    hidden = ws / ".hidden_cache"
+    hidden.mkdir()
+    (hidden / "bad.py").write_text("def bad(:\n", encoding="utf-8")
+    (ws / "good_loc.py").write_text("def bad(:\n", encoding="utf-8")
+
+    # scratchpad:// URL and files inside resolved scratchpad_dir excluded
+    assert (
+        _resolve_deterministic_gate_path("scratchpad://draft.py", cwd=ws, scratchpad_dir=pad_dir)
+        is None
+    )
+    assert (
+        _resolve_deterministic_gate_path(str(pad_dir / "draft.py"), cwd=ws, scratchpad_dir=pad_dir)
+        is None
+    )
+    # hidden dot-dir inside workspace excluded
+    assert (
+        _resolve_deterministic_gate_path(".hidden_cache/bad.py", cwd=ws, scratchpad_dir=pad_dir)
+        is None
+    )
+    assert (
+        _resolve_deterministic_gate_path(str(hidden / "bad.py"), cwd=ws, scratchpad_dir=pad_dir)
+        is None
+    )
+    # /tmp file outside workspace excluded
+    tmp_file = Path("/tmp") / f"gen14_excl_test_{tmp_path.name}.png"
+    try:
+        tmp_file.write_bytes(_png_bytes())
+        assert (
+            _resolve_deterministic_gate_path(str(tmp_file), cwd=ws, scratchpad_dir=pad_dir) is None
+        )
+    finally:
+        tmp_file.unlink(missing_ok=True)
+    # Normal workspace file IS resolved
+    resolved = _resolve_deterministic_gate_path("good_loc.py", cwd=ws, scratchpad_dir=pad_dir)
+    assert resolved == ws / "good_loc.py"

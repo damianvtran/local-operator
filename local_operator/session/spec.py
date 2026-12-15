@@ -152,6 +152,11 @@ class SessionIsolationError(SessionSpecError):
 #: duplication cannot drift.
 _OUTPUT_FORMATS: tuple[str, ...] = ("markdown", "json", "yaml", "toml")
 _COMPLETION_VERIFICATION_MODES: tuple[str, ...] = ("off", "auto", "on")
+_COMPLETION_VERIFICATION_STRATEGIES: tuple[str, ...] = (
+    "deterministic",
+    "finisher",
+    "critic",
+)
 _COMPLETION_VERIFICATION_EFFORTS: tuple[str, ...] = (
     "adaptive",
     "inherit",
@@ -194,6 +199,16 @@ def _validate_completion_verification_effort(effort: object) -> None:
             f"completion_verification_effort must be one of {allowed} or None " f"(got {effort!r})"
         )
         raise SessionSpecError(msg)  # i18n: ignore sdk effort validation
+
+
+def _validate_completion_verification_strategy(strategy: object) -> None:
+    """Fail-fast stdlib-only validation for ``SessionSpec.completion_verification_strategy``."""
+    if strategy not in _COMPLETION_VERIFICATION_STRATEGIES:
+        allowed = ", ".join(_COMPLETION_VERIFICATION_STRATEGIES)
+        msg = (  # i18n: ignore
+            f"completion_verification_strategy must be one of {allowed} (got {strategy!r})"
+        )
+        raise SessionSpecError(msg)  # i18n: ignore sdk strategy validation
 
 
 # ---------------------------------------------------------------------------
@@ -620,12 +635,20 @@ class SessionSpec:
     #: ``read('scratchpad://...')``, ``read('tool://...')``, and deferred
     #: ``<mcps>`` discovery functional.
     include_resources_catalog: bool = True
-    #: Fresh-context completion verification policy at turn yield: ``"off"``
+    #: Completion verification policy at turn yield: ``"off"``
     #: (default — zero ledger scans and zero auxiliary calls, preserving 100%
     #: backwards compatibility for SDK and no-workspace workers), ``"auto"``
-    #: (verify substantive workspace mutations or self-reported caveats), or
-    #: ``"on"`` (verify every clean turn end whose remaining budget permits).
+    #: (run zero-cost deterministic gates and, for ``finisher``/``critic``
+    #: strategies, fresh-context verification on substantive mutations), or
+    #: ``"on"`` (always run active verification gates when budget permits).
     completion_verification: Literal["off", "auto", "on"] = "off"
+    #: Completion verification strategy: ``"deterministic"`` (default — zero-cost
+    #: Step 2.25 integrity gate + Step 2.30 visual inspection gate + Step 2.5
+    #: self-confession fix, skipping Step 3 cold LLM subagent), ``"finisher"``
+    #: (opt-in Independent Finisher), or ``"critic"`` (opt-in Critic v5).
+    completion_verification_strategy: Literal["deterministic", "finisher", "critic"] = (
+        "deterministic"
+    )
     #: Reasoning effort passed to the fresh-context completion verifier child
     #: (defaults to ``"adaptive"``: ``"medium"`` on simple turns, escalating to
     #: inherit the parent model's effort on complex/recovered turns; explicit
@@ -735,6 +758,7 @@ class SessionSpec:
                 spec_refusal_text(wire_errors_sdk_spec.mcp_ready_timeout_invalid())
             )
         _validate_completion_verification(self.completion_verification)
+        _validate_completion_verification_strategy(self.completion_verification_strategy)
         _validate_completion_verification_effort(self.completion_verification_effort)
 
     def to_namespace(self) -> argparse.Namespace:

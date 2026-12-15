@@ -12961,8 +12961,11 @@ async def execute_edit(
     where = f"{url} -> {path}" if is_scratchpad else str(path)
     text = f"Edited {where}: {len(hunks)} hunk(s), {total_replacements} replacement(s) applied."
     pad_advisory = details.pop(_SCRATCHPAD_ADVISORY_KEY, None)
+    syntax_advisory = details.pop(_SYNTAX_ADVISORY_KEY, None)
     if pad_advisory:
         text = f"{text}\n{pad_advisory}"
+    if syntax_advisory:
+        text = f"{text}\n{syntax_advisory}"
     hint = _temp_scratch_hint(path, context, is_scratchpad=is_scratchpad)
     return _diff_text_result(
         tool_call_id,
@@ -13187,6 +13190,9 @@ def _edit_file_result_locked(
         # The worker thread already returns ``details``; this private, popped key
         # carries the receipt line without changing that transaction's shape.
         details[_SCRATCHPAD_ADVISORY_KEY] = pad_advisory
+    syntax_advisory = _post_edit_syntax_advisory(path, current)
+    if syntax_advisory:
+        details[_SYNTAX_ADVISORY_KEY] = syntax_advisory
     return total_replacements, details
 
 
@@ -13301,6 +13307,47 @@ _DIFF_CONTEXT_LINES = 2
 #: The same one-way worker-to-receipt channel for a pad's soft crossing line.
 #: It is popped before rendering, so the structured diff remains unchanged.
 _SCRATCHPAD_ADVISORY_KEY = "_scratchpad_advisory"
+
+#: Private worker-to-receipt channel for immediate non-blocking post-edit syntax
+#: advisories. Popped before rendering so persisted diff details stay unchanged.
+_SYNTAX_ADVISORY_KEY = "_syntax_advisory"
+_SYNTAX_ADVISORY_MAX_BYTES = 1024 * 1024
+
+
+def _post_edit_syntax_advisory(path: Path, content: str) -> str | None:
+    """Fast (<2 ms), non-blocking syntax advisory for in-memory structured writes/edits.
+
+    Runs directly on ``content`` already held in memory inside
+    ``_write_file_result_locked`` / ``_edit_file_result_locked`` (zero extra disk
+    reads; skips payloads >1 MiB). Never raises, blocks, or refuses a write.
+    """
+    ext = path.suffix.lower()
+    if not ext:
+        return None
+    if len(content) > _SYNTAX_ADVISORY_MAX_BYTES:
+        return None
+    if len(content.encode("utf-8", errors="ignore")) > _SYNTAX_ADVISORY_MAX_BYTES:
+        return None
+    try:
+        from local_operator.harness.artifact_integrity import (
+            TEXT_SYNTAX_EXTENSIONS,
+            check_text_syntax,
+        )
+
+        if ext not in TEXT_SYNTAX_EXTENSIONS:
+            return None
+        findings = check_text_syntax(path, content, max_bytes=_SYNTAX_ADVISORY_MAX_BYTES)
+    except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit
+        return None
+    if not findings:
+        return None
+    first = findings[0]
+    loc = (first.location or "").strip()
+    msg = (first.message or "").strip()
+    if loc:
+        return f"⚠ Syntax check ({ext}): {loc}: {msg}"  # i18n: ignore model-facing prompt
+    return f"⚠ Syntax check ({ext}): {msg}"  # i18n: ignore model-facing prompt
+
 
 #: The same one-way worker-to-result channel for the complete raw file sides.
 #: Popped by ``_diff_text_result`` onto a private ``ToolResult`` attribute, so
@@ -14196,8 +14243,11 @@ async def execute_write(
         " — kept for this session (survives restarts)" if is_scratchpad and not existed else ""
     )
     text = f"{verb} {where} ({len(params.content)} chars){lifetime}."
+    syntax_advisory = details.pop(_SYNTAX_ADVISORY_KEY, None)
     if pad_advisory:
         text = f"{text}\n{pad_advisory}"
+    if syntax_advisory:
+        text = f"{text}\n{syntax_advisory}"
     # Appended, never substituted: the nudge rides the receipt the caller already
     # reads, and the file itself is written either way (see ``_temp_scratch_hint``).
     hint = _temp_scratch_hint(path, context, is_scratchpad=is_scratchpad)
@@ -14243,6 +14293,9 @@ def _write_file_result_locked(path: Path, content: str) -> tuple[bool, dict[str,
     path.write_text(content, encoding="utf-8")
     details, full = _diff_details_and_full(str(path), previous, content)
     details = _with_diff_source(details, previous, content, full)
+    syntax_advisory = _post_edit_syntax_advisory(path, content)
+    if syntax_advisory:
+        details[_SYNTAX_ADVISORY_KEY] = syntax_advisory
     return existed, details
 
 

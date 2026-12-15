@@ -2807,6 +2807,12 @@ class ExecutionArtifactLedger:
         self._has_gui_app_launch: bool = False
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
+        # Monotonic tool-execution sequence and per-path explicit mutation
+        # sequence for Step 2.30 post-mutation visual inspection gating.
+        self._step_seq: int = 0
+        self._last_image_inspection_seq: int = 0
+        self._mutated_file_seqs: dict[str, int] = {}
+        self._mutated_file_mtimes: dict[str, int] = {}
 
     @property
     def file_mutation_count(self) -> int:
@@ -2841,6 +2847,21 @@ class ExecutionArtifactLedger:
     def post_mutation_read_checks(self) -> int:
         """Successful read/inspection checks executed after at least one mutation."""
         return self._post_mutation_read_checks
+
+    @property
+    def step_seq(self) -> int:
+        """Monotonic count of recorded tool executions in this turn."""
+        return self._step_seq
+
+    @property
+    def last_image_inspection_seq(self) -> int:
+        """Step sequence of the most recent non-error tool execution with image content."""
+        return self._last_image_inspection_seq
+
+    @property
+    def mutated_file_seqs(self) -> dict[str, int]:
+        """Read-only copy of per-path step sequences for explicitly mutated files."""
+        return dict(self._mutated_file_seqs)
 
     @property
     def referenced_urls(self) -> tuple[str, ...]:
@@ -2975,6 +2996,8 @@ class ExecutionArtifactLedger:
         *,
         secrets: Sequence[str] = (),
         explicit: bool = False,
+        step_seq: int | None = None,
+        mtime_ns: int | None = None,
     ) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return
@@ -2996,6 +3019,25 @@ class ExecutionArtifactLedger:
         if explicit:
             self._explicit_mutated_files.pop(cleaned, None)
             self._explicit_mutated_files[cleaned] = None
+            if mtime_ns is None and step_seq is not None and step_seq > 0:
+                try:
+                    expanded = Path(raw_path).expanduser()
+                    disk_path = (
+                        expanded
+                        if expanded.is_absolute()
+                        else ((self._cwd / expanded) if self._cwd is not None else expanded)
+                    )
+                    st = disk_path.stat()
+                    if stat.S_ISREG(st.st_mode):
+                        mtime_ns = st.st_mtime_ns
+                except OSError:
+                    pass
+            if step_seq is not None and step_seq > 0:
+                self._mutated_file_seqs[cleaned] = step_seq
+            if mtime_ns is not None:
+                prev_mtime = self._mutated_file_mtimes.get(cleaned, -1)
+                if mtime_ns > prev_mtime:
+                    self._mutated_file_mtimes[cleaned] = mtime_ns
 
     def _add_url(self, raw_url: Any) -> None:
         if not isinstance(raw_url, str) or not raw_url.strip():
@@ -3021,6 +3063,7 @@ class ExecutionArtifactLedger:
         is_write_target: bool,
         is_error: bool,
         from_eval: bool = False,
+        is_mutating_call: bool = True,
     ) -> None:
         """Filter and classify one bash/eval path candidate as mutated or read."""
         cleaned = _clean_path_candidate(raw_path)
@@ -3058,7 +3101,29 @@ class ExecutionArtifactLedger:
         if modified_this_turn or (
             is_write_target and not is_error and (not from_eval or exists_regular)
         ):
-            self._add_mutated_file(cleaned, explicit=True)
+            scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
+            # Only bump ``mutated_file_seqs`` on non-error steps that actually
+            # mutated the file (either the command/eval is mutating, or the
+            # file's mtime strictly advanced since last observation). This
+            # prevents read-only shell/eval checks like ``ls -l chart.png``
+            # from falsely invalidating a prior visual inspection.
+            record_seq: int | None = None
+            if not is_error:
+                prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
+                mtime_advanced = mtime_ns is not None and (
+                    prev_mtime is None or mtime_ns > prev_mtime
+                )
+                if is_mutating_call or (
+                    modified_this_turn
+                    and (scrubbed_norm not in self._mutated_file_seqs or mtime_advanced)
+                ):
+                    record_seq = self._step_seq
+            self._add_mutated_file(
+                cleaned,
+                explicit=True,
+                step_seq=record_seq,
+                mtime_ns=mtime_ns,
+            )
             return
 
         if is_error:
@@ -3088,6 +3153,7 @@ class ExecutionArtifactLedger:
         is_error: bool = False,
         *,
         details: Mapping[str, Any] | None = None,
+        has_image_content: bool = False,
     ) -> None:
         """Record one completed tool execution into the ledger."""
         name = (tool_name or "").strip().lower()
@@ -3096,6 +3162,10 @@ class ExecutionArtifactLedger:
 
         if not name:
             return
+
+        self._step_seq += 1
+        if not is_error and has_image_content:
+            self._last_image_inspection_seq = self._step_seq
 
         # 1) Read / grep source tracking (successful calls only).
         if name in _READ_SOURCE_TOOLS:
@@ -3122,12 +3192,12 @@ class ExecutionArtifactLedger:
                 self._file_mutation_count += 1
                 canonical = detail_map.get("path")
                 if isinstance(canonical, str) and canonical.strip():
-                    self._add_mutated_file(canonical, explicit=True)
+                    self._add_mutated_file(canonical, explicit=True, step_seq=self._step_seq)
                 else:
                     for key in ("path", "file_path", "output_path", "target_path", "destination"):
                         val = arguments.get(key)
                         if isinstance(val, str) and val.strip():
-                            self._add_mutated_file(val, explicit=True)
+                            self._add_mutated_file(val, explicit=True, step_seq=self._step_seq)
             return
 
         # 3) Shell execution (``bash`` / ``shell``).
@@ -3150,6 +3220,7 @@ class ExecutionArtifactLedger:
                     is_write_target=(is_write_target and is_mutating_cmd),
                     is_error=is_error,
                     from_eval=False,
+                    is_mutating_call=is_mutating_cmd,
                 )
             if is_mutating_cmd:
                 self._file_mutation_count += 1
@@ -3175,14 +3246,16 @@ class ExecutionArtifactLedger:
             if not is_error:
                 for url in _extract_urls_from_text(code):
                     self._add_url(url)
+            is_mutating_eval = _is_mutating_eval_code(code)
             for candidate, looks_write in _extract_quoted_paths_from_code(code):
                 self._record_extracted_path(
                     candidate,
                     is_write_target=looks_write,
                     is_error=is_error,
                     from_eval=True,
+                    is_mutating_call=is_mutating_eval,
                 )
-            if _is_mutating_eval_code(code):
+            if is_mutating_eval:
                 self._file_mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(code), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS

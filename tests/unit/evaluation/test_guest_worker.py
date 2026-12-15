@@ -6634,9 +6634,10 @@ class TestMatchedEvaluationHooks:
     async def test_gen13_finisher_config_cli_flags_and_outcome_telemetry(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Gen 13 PR 3: ``GuestWorkerConfig`` defaults to ``strategy='finisher'``,
-        CLI flags override strategy/limits, ``set_completion_verification`` receives
-        them, and Finisher telemetry + transcript dirs persist to ``outcome.json``."""
+        """Gen 13/14: ``GuestWorkerConfig`` defaults to ``strategy='deterministic'``,
+        CLI flags override strategy/limits (``deterministic``/``finisher``/``critic``),
+        ``set_completion_verification`` receives them, and Finisher + deterministic
+        gate telemetry + transcript dirs persist to ``outcome.json``."""
         cfg_default = GuestWorkerConfig.model_validate(
             {
                 "instruction": "Verify spreadsheet totals.",
@@ -6648,9 +6649,22 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg_default.completion_verification == "auto"
-        assert cfg_default.completion_verification_strategy == "finisher"
+        assert cfg_default.completion_verification_strategy == "deterministic"
         assert cfg_default.finisher_max_requests == 12
         assert cfg_default.finisher_wall_s == 180.0
+
+        cfg_finisher = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify spreadsheet totals.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g13_def"),
+                "config_dir": str(tmp_path / "cfg_g13_def"),
+                "completion_verification_strategy": "finisher",
+            }
+        )
+        assert cfg_finisher.completion_verification_strategy == "finisher"
 
         # CLI flag parsing + override validation.
         parser = build_parser()
@@ -6658,6 +6672,16 @@ class TestMatchedEvaluationHooks:
         assert bare.completion_verification_strategy is None
         assert bare.finisher_max_requests is None
         assert bare.finisher_wall_s is None
+
+        parsed_det = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "deterministic",
+            ]
+        )
+        assert parsed_det.completion_verification_strategy == "deterministic"
 
         parsed = parser.parse_args(
             [
@@ -6780,6 +6804,12 @@ class TestMatchedEvaluationHooks:
             "finisher_ended_by": "finish_qa",
             "critic_efforts": ["medium"],
             "needs_visual_audit": False,
+            "integrity_gate_triggered_count": 1,
+            "integrity_gate_defects": ["XLSX_UNCACHED_FORMULAS [sheet.xlsx (B12)]: uncached"],
+            "integrity_gate_requests": 2,
+            "visual_gate_triggered_count": 1,
+            "visual_gate_paths": ["chart.png"],
+            "visual_gate_requests": 1,
         }
 
         @asynccontextmanager
@@ -6787,7 +6817,7 @@ class TestMatchedEvaluationHooks:
             del spec, roots, mode
             yield fake
 
-        outcome = await run_guest_worker(cfg_default, session_opener=opener)
+        outcome = await run_guest_worker(cfg_finisher, session_opener=opener)
         persisted = json.loads(
             (tmp_path / "out_g13_def" / "outcome.json").read_text(encoding="utf-8")
         )
@@ -6813,6 +6843,14 @@ class TestMatchedEvaluationHooks:
             assert target["completion_verification_finisher_mutating_tool_calls"] == 1
             assert target["completion_verification_finisher_cost_usd"] == pytest.approx(0.042)
             assert target["completion_verification_finisher_ended_by"] == "finish_qa"
+            assert target["integrity_gate_triggered_count"] == 1
+            assert target["integrity_gate_defects"] == [
+                "XLSX_UNCACHED_FORMULAS [sheet.xlsx (B12)]: uncached"
+            ]
+            assert target["integrity_gate_requests"] == 2
+            assert target["visual_gate_triggered_count"] == 1
+            assert target["visual_gate_paths"] == ["chart.png"]
+            assert target["visual_gate_requests"] == 1
             assert "fin-job-1" in target["verifier_transcripts"]
             assert (
                 tmp_path / "out_g13_def" / target["verifier_transcripts"]["fin-job-1"]
