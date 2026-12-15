@@ -902,7 +902,33 @@ class HarnessImportService:
             outcome,
             latest,
             mapped,
+            team=self._local_team_name(snapshot.team_keys),
         )
+
+    def _local_team_name(self, keys: frozenset[str]) -> str | None:
+        if not keys or "" in keys:
+            return None
+        from local_operator.teams import TeamRegistry
+        from local_operator.types import TeamRegistryRecoveryError
+
+        try:
+            # Metadata only, with the registry's non-blocking read path. Don't
+            # load instructions or wait for a writer to recover the registry.
+            teams = TeamRegistry(self.config).list_teams()
+        except (OSError, ValueError, TeamRegistryRecoveryError):
+            return None
+        # Hand-edited rows may collide even though registry writers refuse
+        # this. Neither a requested alias nor the persisted name may be ambiguous.
+        names: dict[str, str | None] = {}
+        for team in teams:
+            for key in (team.name, *team.aliases):
+                folded = key.casefold()
+                names[folded] = None if folded in names else team.name
+        matches = {names.get(key) for key in keys}
+        if len(matches) != 1:
+            return None
+        name = matches.pop()
+        return name if name and names.get(name.casefold()) == name else None
 
     def _check_read_cancelled(self) -> None:
         if self._cancel.is_set():
@@ -926,6 +952,8 @@ class HarnessImportService:
         outcome: SessionResult,
         predecessor: dict[str, Any] | None,
         mapped: MappedSession | None = None,
+        *,
+        team: str | None = None,
     ) -> SessionResult:
         target_id = directory.name
         outcome.target_session_id = target_id
@@ -939,6 +967,12 @@ class HarnessImportService:
         created_here = not directory.exists()
         try:
             self._materialise_target(directory, session, mapped)
+            if created_here and team:
+                # Seed only before publishing any rows. A resume (including a
+                # partial retry) must preserve even a deliberate detach.
+                from local_operator.resume import write_session_attachment
+
+                write_session_attachment(directory, team=team, agent="", goal="")
             manifest_store.write_manifest(
                 directory,
                 self._manifest(

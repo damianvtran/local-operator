@@ -63,6 +63,13 @@ _RECORD_SOURCE = {
 }
 _LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _META_BOUNDARY = re.compile(r"</USER_REQUEST>\r?\n<ADDITIONAL_METADATA>")
+_SETTINGS_BOUNDARY = re.compile(r"</ADDITIONAL_METADATA>\r?\n<USER_SETTINGS_CHANGE>")
+_SLASH_COMMAND = re.compile(r"/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=[ \t\r\n]|\Z)")
+_SKILL_TAG = re.compile(r"</?SKILL\b", re.IGNORECASE)
+_SKILL = re.compile(
+    r'<SKILL>\s*The user requested you read and use the "([^"]+)" skill\. '
+    r"The path to the skill file is:\r?\n(/[^\r\n<>]+)(?:\r?\n)?</SKILL>"
+)
 _COMMAND_EXIT = re.compile(r"Command exited with code (-?[0-9]+)\.")
 _TERMINAL_RESULTS = frozenset({"DONE", "ERROR"})
 
@@ -78,6 +85,8 @@ class _Step:
     thinking: str
     calls: list[dict[str, Any]]
     has_media: bool
+    update: int = 0
+    team_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +94,7 @@ class JournalSnapshot:
     fingerprint: dict[str, int | str]
     previous_prefix_sha256: str | None
     events: Iterator[SourceEvent]
+    team_keys: frozenset[str]
 
 
 def _invalid_json_constant(_value: str) -> NoReturn:
@@ -113,37 +123,12 @@ def _validate_json_strings(value: object) -> None:
             _validate_json_strings(item)
 
 
-class _AmbiguousEnvelope(UnsupportedBody):
-    def __init__(self, line: int, content: str) -> None:
-        super().__init__(f"antigravity_ambiguous_user_envelope: line {line}")
-        self.heading = _settings_request_heading(content)
+# A running tool can publish several progress records at the same step. Keep
+# only a digest and an ordinal per such index, never a second copy of the log.
+_Seen = dict[int, tuple[bytes, int] | None]
 
 
-def _settings_request_heading(content: str) -> str:
-    # Some journals append a settings change to a complete metadata envelope.
-    # It is NOT a supported replay dialect. Only an exact, singular framing
-    # can supply a display hint; never recover partial text from malformed input.
-    wrapper = content.strip()
-    tags = ("USER_REQUEST", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE")
-    if any(wrapper.count(f"<{slash}{tag}>") != 1 for tag in tags for slash in ("", "/")):
-        return ""
-    if not wrapper.startswith("<USER_REQUEST>") or not wrapper.endswith("</USER_SETTINGS_CHANGE>"):
-        return ""
-    boundary = re.search(r"</ADDITIONAL_METADATA>\r?\n<USER_SETTINGS_CHANGE>", wrapper)
-    if not boundary:
-        return ""
-    # Reuse the strict request/metadata split; the suffix is never a candidate.
-    request = _user_text(wrapper[: boundary.start()] + "</ADDITIONAL_METADATA>")
-    return topic_title(request, "")
-
-
-def _unavailable_title(exc: UnsupportedBody, sid: str, mtime: float) -> str:
-    if isinstance(exc, _AmbiguousEnvelope) and exc.heading:
-        return exc.heading
-    return fallback_title(_SOURCE, sid, mtime)
-
-
-def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
+def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
     if len(raw) > store.MAX_LINE_BYTES:
         raise UnsupportedBody(f"antigravity_transcript_exceeds_import_cap: line {line}")
     if not raw.strip():
@@ -171,9 +156,6 @@ def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
         or record.get("source") != _RECORD_SOURCE[kind]
     ):
         raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
-    if index in seen:
-        raise UnsupportedBody(f"antigravity_duplicate_step_index: line {line}")
-    seen.add(index)
     created, content, status, error, thinking = (
         record.get(field, "") for field in ("created_at", "content", "status", "error", "thinking")
     )
@@ -187,7 +169,7 @@ def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
             not isinstance(call, dict)
             or not isinstance(call.get("name"), str)
             or not call["name"].strip()
-            or not isinstance(call.get("args"), dict)
+            or ("args" in call and not isinstance(call["args"], dict))
             for call in calls
         )
     ):
@@ -195,19 +177,35 @@ def _parse_step_line(raw: bytes, line: int, seen: set[int]) -> _Step | None:
     ts = parse_ts(created)
     if created and (not ts or not math.isfinite(ts)):
         raise UnsupportedBody(f"antigravity_invalid_created_at: line {line}")
+    step = _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
+    identity = None
+    if kind == "GENERIC" and status == "RUNNING" and created and not (error or media):
+        # Only content may evolve. Compare the exact created_at spelling and
+        # any extra identity fields too, not a lossy timestamp or just the ID.
+        record.pop("content", None)
+        try:
+            identity = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).digest()
+        except RecursionError as exc:
+            raise UnsupportedBody(f"antigravity_malformed_json: line {line}") from exc
+    if index in seen:
+        prior = seen[index]
+        if prior is None or prior[0] != identity:
+            raise UnsupportedBody(f"antigravity_duplicate_step_index: line {line}")
+        step.update = prior[1] + 1
+    seen[index] = (identity, step.update) if identity is not None else None
     if kind == "USER_INPUT":
-        request = _user_text(content)
+        request = _parse_request(content)
         if request is None:
-            raise _AmbiguousEnvelope(line, content)
-        content = request
-    return _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
+            raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
+        step.content, step.team_key = request
+    return step
 
 
 def _steps(handle: BinaryIO, *, observe: Callable[[bytes], None] | None = None) -> Iterator[_Step]:
     """Validate and decode only the journal, with the shared source byte bounds."""
     if os.fstat(handle.fileno()).st_size > store.MAX_SOURCE_BYTES:
         raise UnsupportedBody("antigravity_transcript_exceeds_import_cap")
-    seen: set[int] = set()
+    seen: _Seen = {}
     consumed = 0
     for line, raw in enumerate(iter(lambda: handle.readline(store.MAX_LINE_BYTES + 1), b""), 1):
         consumed += len(raw)
@@ -222,29 +220,66 @@ def _steps(handle: BinaryIO, *, observe: Callable[[bytes], None] | None = None) 
         raise UnsupportedBody("antigravity_empty_transcript")
 
 
-def _user_text(content: str) -> str | None:
+def _team_key(request: str, metadata: str) -> str | None:
+    # Only a leading user command can nominate a team. A native SKILL block
+    # may corroborate it or veto attachment (empty key), never nominate one.
+    prompt = request.lstrip()
+    command = _SLASH_COMMAND.match(prompt)
+    if not command:
+        return None
+    if _SLASH_COMMAND.match(prompt[command.end() :].lstrip()):
+        return ""  # Multiple leading commands are not a single nomination.
+    key = command[1].casefold()
+    tags = sum(1 for _ in _SKILL_TAG.finditer(metadata))
+    if not tags:
+        return key
+    skill = _SKILL.search(metadata)
+    if tags != 2 or not skill or not skill[1].isascii() or skill[1].casefold() != key:
+        return ""
+    # This is corroborating text, NOT a path to open, resolve or persist.
+    path = skill[2]
+    if any(segment in path for segment in ("/../", "/./", "//", "\\", "\0")):
+        return ""
+    return key if path.endswith(f"/skills/{skill[1]}/SKILL.md") else ""
+
+
+def _parse_request(content: str) -> tuple[str, str | None] | None:
     prefix, end = "<USER_REQUEST>", "</USER_REQUEST>"
     meta_start, meta_end = "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"
+    settings_start, settings_end = "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"
     wrapper = content.lstrip()
     if not wrapper.startswith(prefix):
-        return content
+        return content, None
     body = wrapper[len(prefix) :].rstrip()
     boundaries = _META_BOUNDARY.finditer(body)
     boundary = next(boundaries, None)
-    if boundary is not None:
-        # The pinned fixture separates the tags with a newline, not inline.
-        # Two such separators are indistinguishable; choosing the last can
-        # replay ambient metadata as user text.
-        if next(boundaries, None) is not None or not body.endswith(meta_end):
-            return None
-        metadata_end = len(body) - len(meta_end)
-        if any(body.find(tag, boundary.end(), metadata_end) >= 0 for tag in (meta_start, meta_end)):
-            return None
-        return body[: boundary.start()]
-    if body.endswith(end):
+    if boundary is None:
         # In a complete request-only wrapper a bare metadata tag is literal.
-        return body[: -len(end)]
-    return None
+        if not body.endswith(end):
+            return None
+        request = body[: -len(end)]
+        return request, _team_key(request, "")
+    # The native journal separates the tags with a newline, not inline. Two
+    # such separators are indistinguishable; never guess which ends the prompt.
+    if next(boundaries, None) is not None:
+        return None
+    request = body[: boundary.start()]
+    tail = body[boundary.end() :]
+    if tail.endswith(settings_end):
+        # Only accept one complete metadata/settings pair, in that order. The
+        # suffix cannot supply text, a title or even a skill corroboration.
+        suffix = _SETTINGS_BOUNDARY.search(tail)
+        tags = (prefix, end, meta_start, meta_end, settings_start, settings_end)
+        if suffix is None or any(wrapper.count(tag) != 1 for tag in tags):
+            return None
+        metadata = tail[: suffix.start()]
+    elif tail.endswith(meta_end):
+        metadata = tail[: -len(meta_end)]
+        if any(tag in metadata for tag in (meta_start, meta_end, settings_start, settings_end)):
+            return None
+    else:
+        return None
+    return request, _team_key(request, metadata)
 
 
 def _is_message(step: _Step) -> bool:
@@ -318,7 +353,7 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
     except UnsupportedBody as exc:
         session.availability = "unsupported"
         session.created_ts = 0.0
-        session.title = _unavailable_title(exc, session.source_id, mtime)
+        session.title = fallback_title(_SOURCE, session.source_id, mtime)
         session.warnings.append(str(exc))
     except OSError:
         # In particular, neither a linked directory nor a linked/special file
@@ -392,7 +427,7 @@ def _browse_session_from_file(
             head_lines, tail_lines, covered = store.read_head_tail_lines(
                 handle, file_size=info.st_size, head_bytes=head_bytes, tail_bytes=tail_bytes
             )
-            seen: set[int] = set()
+            seen: _Seen = {}
             title = _JournalTitle(session.source_id)
             messages = 0
             newest = 0.0
@@ -467,7 +502,7 @@ def _browse_session_from_file(
         session.availability = "unsupported"
         session.created_ts = 0.0
         session.updated_ts = 0.0
-        session.title = _unavailable_title(exc, session.source_id, mtime)
+        session.title = fallback_title(_SOURCE, session.source_id, mtime)
         session.message_count = None
         session.warnings = [str(exc)]
         if str(exc) == "antigravity_transcript_changed_during_read":
@@ -921,6 +956,7 @@ class AntigravityAdapter:
             {"size": size, "mtime_ns": info.st_mtime_ns, "sha256_full": digest.hexdigest()},
             previous.hexdigest() if previous is not None else None,
             self._events(steps),
+            frozenset(step.team_key for step in steps if step.team_key is not None),
         )
 
     def _events(self, steps: Sequence[_Step]) -> Iterator[SourceEvent]:
@@ -943,7 +979,7 @@ class AntigravityAdapter:
                     {
                         "id": f"call_ag_{step.index}_{slot}",
                         "name": call["name"],
-                        "arguments": call["args"],
+                        **({"arguments": call["args"]} if "args" in call else {}),
                     }
                     for slot, call in enumerate(step.calls)
                 ]
@@ -951,7 +987,11 @@ class AntigravityAdapter:
                 # The observed journal assigns one contiguous step slot per
                 # call, but can flush those results out of order. Only promote
                 # complete, terminal batches to provider-visible tool history.
-                if all(row is not None and row.status in _TERMINAL_RESULTS for row in batch):
+                # A name-only call still owns its slot. Never invent arguments
+                # or shift a sibling into that slot; keep the whole batch inert.
+                if all("arguments" in call for call in calls) and all(
+                    row is not None and row.status in _TERMINAL_RESULTS for row in batch
+                ):
                     paired.update((step.index + 1 + slot, call) for slot, call in enumerate(calls))
                 else:
                     yield SourceEvent(
@@ -993,6 +1033,8 @@ class AntigravityAdapter:
                 if step.kind == "GENERIC":
                     warnings.append("antigravity_unpaired_tool_result")
                     event_id += ":unpaired-result"
+                    if step.update:
+                        event_id += f":update:{step.update}"
                 yield SourceEvent(
                     event_id,
                     "source_provenance",

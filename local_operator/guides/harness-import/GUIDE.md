@@ -176,8 +176,17 @@ Use `source="antigravity"` for the local step journals at the
 `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<conversation-uuid>/.system_generated/logs/transcript.jsonl`.
 Conversation IDs have distinct `app:`, `cli:`, or `ide:` prefixes even when their
 UUIDs match. Supported journals import chat and verified historical tool call/result
-pairs without running those tools. Checkpoints and recognized system steps are
-redacted provenance only, not context-compaction boundaries or live instructions.
+pairs without running those tools. A native request keeps its text, not the
+surrounding metadata or settings change. Repeated progress updates, tool batches
+with missing arguments or results, checkpoints and recognized system steps stay
+in redacted history only, not replay or live instructions.
+
+A leading `/name` in a wrapped user request can select an existing Local Operator
+team by name or alias, ignoring case. A native skill marker must agree if present;
+its path is never opened. Only the local team's canonical name is saved on a new
+session. Missing, conflicting or unreadable team information leaves an ordinary
+conversation. Re-importing into the same session preserves later team changes.
+
 The adapter does not read arbitrary exports or stream formats, follow attachment
 URIs, import unverified media payloads, or migrate Antigravity memory or settings.
 A missing or unsupported journal is reported per conversation without hiding
