@@ -1027,6 +1027,7 @@ def _persist_receipt(
     prompt_sender_kind: str = "",
 ) -> None:
     with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        Store._ensure_receipt_rendered_template_column(conn)
         conn.execute(
             "INSERT OR REPLACE INTO screening_receipts "
             "(owner_key, message_id, body_sha256, template_sha256, prompt_version, model, "
@@ -1680,6 +1681,7 @@ def _seed_established_history(
     """Insert 22 allows across 8 UTC days (6 direct) so sender computes as ``established``."""
 
     with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        Store._ensure_receipt_rendered_template_column(conn)
         for idx in range(22):
             day_offset = (idx % 8) * 86400.0 + 3600.0
             addressed = "direct" if idx < 6 else "ambient"

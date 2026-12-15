@@ -96,6 +96,7 @@ def _insert_receipt_row(
     key = _owner_key(owner)
     conn = sqlite3.connect(state_db_path(store.config_dir))
     try:
+        Store._ensure_receipt_rendered_template_column(conn)
         conn.execute(
             "INSERT INTO screening_receipts ("
             "owner_key, message_id, body_sha256, template_sha256, prompt_version, "

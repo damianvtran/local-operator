@@ -3059,7 +3059,6 @@ class Store:
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()[0]
         if version == str(SCHEMA_VERSION):
-            self._ensure_trust_ledger_ready(conn)
             return
         try:
             # Serialise the rekey and stamp. Existing legacy upgrades may
@@ -3077,7 +3076,6 @@ class Store:
                 "SELECT value FROM schema_meta WHERE key = 'schema_version'"
             ).fetchone()[0]
             if version == str(SCHEMA_VERSION):
-                self._ensure_trust_ledger_ready(conn)
                 return  # another opener completed it before we got the lock
             if version != str(_LAYOUT_VERSION):
                 raise StoreRefused("schema_unsupported", "unexpected ref migration source")
@@ -3087,7 +3085,6 @@ class Store:
                 "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
                 (str(SCHEMA_VERSION),),
             )
-            self._ensure_trust_ledger_ready(conn)
         except sqlite3.Error as error:
             raise StoreRefused("state_unreadable", "conversation ref migration failed") from error
 
@@ -12911,6 +12908,7 @@ class Store:
         try:
             with self._connect() as conn:
                 self._init(conn)
+                self._ensure_trust_ledger_ready(conn)
                 receipt_cols = {
                     str(r[1])
                     for r in conn.execute("PRAGMA table_info(screening_receipts)").fetchall()
