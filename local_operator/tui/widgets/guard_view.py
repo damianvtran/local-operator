@@ -64,25 +64,108 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
 from local_operator.guard import surface
-from local_operator.i18n.keys import tui_guard as _keys
-from local_operator.tui.i18n_status import display_tr
-
-_t = display_tr(
-    "tui.guard",
-    technical_params=("org", "device", "date", "time", "backup_days", "trial_days"),
-    technical_literals=(
-        "/guard work",
-        "/guard",
-        "Radient Guard",
-        "Radient Team",
-        "Radient",
-        "Guard",
-        "Console",
-        "OS",
-        "14",
-        "lop",
-    ),
+from local_operator.i18n.display import (
+    TechnicalSpan,
+    _validate_token_pairs,
+    isolated_status_text,
 )
+from local_operator.i18n.keys import tui_guard as _keys
+from local_operator.i18n.messages import Msg
+from local_operator.i18n.text import tr_record
+from local_operator.tui.i18n_status import (
+    strip_display_controls,
+    technical_literal_spans,
+    technical_parameter_spans,
+)
+
+_GUARD_TECHNICAL_PARAMS: tuple[str, ...] = (
+    "org",
+    "device",
+    "date",
+    "time",
+    "backup_days",
+    "trial_days",
+)
+_GUARD_TECHNICAL_LITERALS: tuple[str, ...] = (
+    "/guard work",
+    "/guard",
+    "Radient Guard",
+    "Radient Team",
+    "Radient",
+    "Guard",
+    "Console",
+    "OS",
+    "lop",
+)
+_GUARD_RECORD = tr_record("tui.guard")
+_TRAILING_PROSE_PUNCT = frozenset(".,;:!?۔؟،")
+
+
+def _admissible_technical_span(text: str, span: TechnicalSpan) -> bool:
+    """True iff ``span`` satisfies every ``isolated_status_text`` boundary rule."""
+
+    expected = span.expected
+    if (
+        not 0 <= span.start < span.end <= len(text)
+        or not expected
+        or expected != expected.strip()
+        or not all(0x20 <= ord(ch) <= 0x7E for ch in expected)
+        or text[span.start : span.end] != expected
+    ):
+        return False
+    try:
+        _validate_token_pairs(expected)
+    except ValueError:
+        return False
+    if span.start and not text[span.start - 1].isspace():
+        return False
+    suffix = span.end
+    while suffix < len(text) and text[suffix] in _TRAILING_PROSE_PUNCT:
+        suffix += 1
+    if suffix < len(text) and not text[suffix].isspace():
+        return False
+    return True
+
+
+def _t(message: Msg) -> str:
+    """Resolve ``tui.guard`` copy with safe, overlap-free Urdu BiDi isolation."""
+
+    record = _GUARD_RECORD(message)
+    if record.source_locale != "ur":
+        return record.text
+    # Only promote dynamic params that are non-empty ASCII strings and safely
+    # bounded in the rendered copy (never crashing on non-ASCII or brand-name orgs).
+    safe_param_names = [
+        name
+        for name in _GUARD_TECHNICAL_PARAMS
+        if name in message.params
+        and isinstance(message.params[name], str)
+        and message.params[name].strip()
+        and message.params[name] == message.params[name].strip()
+        and all(0x20 <= ord(ch) <= 0x7E for ch in message.params[name])
+        and message.params[name] in record.text
+    ]
+    candidates: list[TechnicalSpan] = []
+    if safe_param_names:
+        try:
+            candidates.extend(technical_parameter_spans(record, message.params, safe_param_names))
+        except ValueError:
+            pass
+    candidates.extend(technical_literal_spans(record, _GUARD_TECHNICAL_LITERALS))
+    valid = [span for span in candidates if _admissible_technical_span(record.text, span)]
+    # Keep longest non-overlapping span at each offset (e.g. "Radient Labs" over "Radient").
+    selected: list[TechnicalSpan] = []
+    for span in sorted(valid, key=lambda s: (s.start, -(s.end - s.start))):
+        if selected and span.start < selected[-1].end:
+            continue
+        selected.append(span)
+    try:
+        return isolated_status_text(record, tuple(selected))
+    except ValueError:
+        # Never crash GuardScreen.compose() on unexpected control characters in org/device names.
+        clean = strip_display_controls(record.text)
+        return "\n".join(f"\u2067{line}\u2069" for line in clean.split("\n"))
+
 
 #: §5.2.3: input within 500 ms of a card rendering is ignored.
 DEBOUNCE_S = 0.5

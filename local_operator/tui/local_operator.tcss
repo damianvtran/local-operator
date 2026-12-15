@@ -3934,7 +3934,7 @@ GuardScreen .guard-card, GuardWorkScreen .guard-card {
 #guard-hints {
     width: 100%;
     height: 1;
-    color: $lo-dim;
+    color: $lo-muted;
     margin-top: 1;
 }
 

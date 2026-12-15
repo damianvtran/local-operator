@@ -2013,32 +2013,62 @@ async def test_tui_wave1_compact_layout_60x20_keyboard_esc_stepback_pending_and_
     from local_operator.i18n.keys import tui_guard as _gkeys
     from local_operator.tui.widgets import guard_view
 
-    # T-3: Urdu (ur) renders every Guard safety key with balanced RLI/LRI/PDI isolates!
+    # T-3 / T-3R: Urdu (ur) renders EVERY tui.guard key (including scope_trace_detail,
+    # card_cta_trial, screen_share_again, non-ASCII orgs, and brand-overlapping orgs)
+    # cleanly with balanced RLI/LRI/PDI isolates and zero ValueError crashes!
     prev_locale = i18n_text.active_locale()
     try:
+        from local_operator.i18n.messages import Msg
+
         i18n_text.set_active_locale("ur")
-        sample_msgs = [
-            _gkeys.safety_offer_title(),
-            _gkeys.safety_offer_context(org="Acme", device="laptop-1"),
-            _gkeys.safety_offer_summary(),
-            _gkeys.safety_offer_details_body(),
-            _gkeys.safety_offer_how_to_stop_body(),
-            _gkeys.safety_withdraw_title(org="Acme"),
-            _gkeys.safety_withdraw_body(device="laptop-1"),
-            _gkeys.safety_withdraw_pending(device="laptop-1"),
-            _gkeys.safety_indicator_active(org="Acme", device="laptop-1"),
-            _gkeys.safety_indicator_waiting(org="Acme"),
-            _gkeys.receipt_grant(org="Acme", device="laptop-1", time="06:41"),
-        ]
+        ur_cat_path = (
+            Path(__file__).resolve().parents[3]
+            / "local_operator"
+            / "i18n"
+            / "catalogues"
+            / "ur"
+            / "tui.guard.json"
+        )
+        ur_keys = sorted(json.loads(ur_cat_path.read_text(encoding="utf-8")).keys())
+        default_params = {
+            "org": "Acme",
+            "device": "laptop-1",
+            "date": "2026-12-15",
+            "time": "06:41",
+            "backup_days": "31",
+            "trial_days": "14",
+            "reason": "Team",
+            "scopes": "decisions",
+            "surface": "desktop",
+            "kind": "other",
+        }
         saw_isolate = False
-        for msg in sample_msgs:
+        for key in ur_keys:
+            rendered = guard_view._t(Msg(key, default_params))
+            opens = rendered.count("\u2066") + rendered.count("\u2067")
+            closes = rendered.count("\u2069")
+            assert opens == closes, f"unbalanced isolates in {key}: {rendered!r}"
+            if opens > 0:
+                saw_isolate = True
+        assert saw_isolate
+
+        # Adversarial org/device names + trial_days="14" + scope_trace_detail:
+        adversarial_msgs = [
+            _gkeys.scope_trace_detail(),
+            _gkeys.card_cta_trial(trial_days="14"),
+            _gkeys.screen_share_again(org="Acme"),
+            _gkeys.safety_offer_context(org="Acme — Montréal", device="laptop-1"),
+            _gkeys.safety_offer_context(org="شركة أكمي", device="جهاز-1"),
+            _gkeys.safety_offer_context(org="Radient Labs", device="Guard Inc"),
+            _gkeys.safety_offer_context(org="Guard Inc", device=""),
+            _gkeys.prompt_title(org="Radient Labs"),
+            _gkeys.scope_admin_share(org="Acme — Montréal"),
+        ]
+        for msg in adversarial_msgs:
             rendered = guard_view._t(msg)
             opens = rendered.count("\u2066") + rendered.count("\u2067")
             closes = rendered.count("\u2069")
             assert opens == closes, f"unbalanced isolates in {msg.code}: {rendered!r}"
-            if opens > 0:
-                saw_isolate = True
-        assert saw_isolate
     finally:
         i18n_text.set_active_locale(prev_locale)
 
