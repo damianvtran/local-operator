@@ -687,3 +687,33 @@ async def test_gen12_submit_verdict_tool_schema_guards_and_one_shot_retry() -> N
         assert res.is_error is False, (case_name, res.text)
         assert hits == 1
         assert isinstance(st["submitted_assessment"], CompletionAssessment)
+
+
+def test_typed_prompt_and_budget_refusals_prioritize_submit_verdict_with_json_fallback() -> None:
+    """MINOR-3 regression: ``VerifierEvidence.prompt()`` and typed budget cues
+    steer Critic to call ``submit_verdict`` first (with raw JSON only as
+    fallback), avoiding recency bias toward raw text on capped turns while
+    keeping uppercase legacy ``VERDICT`` out of budget cues."""
+    from local_operator.harness.verifier_evidence import (
+        TYPED_COMMAND_BUDGET_REFUSAL,
+        TYPED_REQUEST_BUDGET_REFUSAL,
+    )
+
+    ev = _evidence(require_image=True)
+    prompt = ev.prompt()
+    assert "calling `submit_verdict` alone" in prompt
+    assert "only if `submit_verdict` is unavailable" in prompt
+    assert prompt.rstrip().endswith(
+        "When ready, call `submit_verdict` alone in a separate final turn."
+    )
+
+    cmd_cue = TYPED_COMMAND_BUDGET_REFUSAL.format(limit=5)
+    assert "Command budget used (5 of 5):" in cmd_cue
+    assert "`submit_verdict`" in cmd_cue
+    assert "JSON" in cmd_cue
+    assert "VERDICT" not in cmd_cue
+
+    assert "Request budget used:" in TYPED_REQUEST_BUDGET_REFUSAL
+    assert "`submit_verdict`" in TYPED_REQUEST_BUDGET_REFUSAL
+    assert "JSON" in TYPED_REQUEST_BUDGET_REFUSAL
+    assert "VERDICT" not in TYPED_REQUEST_BUDGET_REFUSAL

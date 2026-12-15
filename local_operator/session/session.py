@@ -548,7 +548,7 @@ def _needs_visual_audit(
     has_final_screen: bool = False,
     cwd: str | Path | None = None,
 ) -> bool:
-    """Return True when mutated deliverables or desktop state warrant visual image verification.
+    """Return True when mutated deliverables warrant mandatory visual image verification.
 
     Strictly excludes ``.html``/``.htm`` and any extension unsupported by
     ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, gates Office docs/sheets
@@ -556,9 +556,14 @@ def _needs_visual_audit(
     visual/layout/chart cues in ``request_text``, and when ``cwd`` is provided
     skips deleted, non-regular, or empty (0-byte) files so ``git rm`` or
     transient visual files never deadlock ``render_preview`` into ``INCONCLUSIVE``.
+
+    ``has_final_screen`` is retained as a backwards-compatible keyword argument
+    only: an ambient desktop screenshot stays attached as ``initial_images``
+    (``frame:final_screen``) on GUI turns without unconditionally forcing
+    ``needs_visual_audit=True`` / ``required_modalities={"image"}`` on
+    non-visual deliverables.
     """
-    if has_final_screen:
-        return True
+    del has_final_screen
     base_dir = Path(cwd) if cwd else None
     has_office_deliverable = False
     for raw_path in mutated_files:
@@ -5362,6 +5367,10 @@ class Session:
         # Local mirror of active scoped budgets for reduced test doubles whose
         # stream_fn does not expose ``_scoped_request_budgets``.
         self._scoped_request_budgets: list[Any] = []
+        # Optional harness-injected loop controls propagated from ChildSurface
+        # (Critic v5 ``stop_when`` early exit and ``ungated_host_tools``).
+        self._loop_stop_when: Callable[[], bool] | None = None
+        self._loop_ungated_tools: frozenset[str] = frozenset()
         # Discretionary turn-end EOQ economic compaction assumes an unbounded
         # multi-turn chat horizon; single-run autonomous sessions opt out via
         # ``set_economic_compaction_enabled(False)`` while keeping hard safety
@@ -5382,6 +5391,7 @@ class Session:
         self._completion_excluded_env_names: frozenset[str] = frozenset()
         self._completion_secrets: tuple[str, ...] = ()
         self._completion_verification_verdicts: list[dict[str, Any]] = []
+        self._completion_verification_skip_reason: str | None = None
         self._completed_turns_mutation_count: int = 0
         self._session_todo_calls: int = 0
         self._self_confession_fix_triggered: bool = False
@@ -20908,6 +20918,16 @@ class Session:
             "self_confession_fix_requests": (
                 self._self_confession_fix_completed_requests + active_self_confession_requests
             ),
+            "submit_verdict_used": sum(
+                1 for row in verdicts if bool(row.get("submit_verdict_used"))
+            ),
+            "dossier_chars": sum(
+                int(row.get("dossier_chars") or 0)
+                for row in verdicts
+                if isinstance(row.get("dossier_chars"), int)
+                and not isinstance(row.get("dossier_chars"), bool)
+            ),
+            "skip_reason": self._completion_verification_skip_reason,
         }
 
     def _has_active_scoped_request_budget(self) -> bool:
@@ -29246,6 +29266,8 @@ class Session:
                 has_pending_fork=self.has_pending_fork,
                 get_aside_messages=self._drain_asides,
                 tool_gate=self._active_scoped_tool_gate,
+                ungated_tools=self._loop_ungated_tools,
+                stop_when=self._loop_stop_when,
                 # ONE follow-up hook for BOTH continuation guardrails (todos and
                 # projects). LoopConfig carries a single follow-up slot and the
                 # loop's charging rule is written against it: a batch holding
@@ -31429,6 +31451,7 @@ class Session:
         artifact_manifest: str | None = None,
         typed_evidence: "VerifierEvidence | None" = None,
         reasoning_effort: str | None = None,
+        local_source_paths: "Collection[str]" = (),
     ) -> "VerifierVerdict":
         """Run the harness completion verifier against a claimed-finished task.
 
@@ -31486,6 +31509,7 @@ class Session:
             VerdictStatus,
             VerifierLimits,
             VerifierVerdict,
+            build_source_evidence_dossier,
             build_verifier_prompt,
             counted_host_tools,
             find_verdict,
@@ -31495,11 +31519,16 @@ class Session:
             verifier_profile,
         )
         from local_operator.harness.verifier_evidence import (
+            MALFORMED_ASSESSMENT,
+            SUBMIT_VERDICT_TOOL_NAME,
             TYPED_COMMAND_BUDGET_REFUSAL,
             TYPED_REQUEST_BUDGET_REFUSAL,
             VerifierEvidence,
             assess_completion,
+            assess_completion_model,
+            build_submit_verdict_tool,
             cited_unmet_images,
+            cited_unmet_images_from_assessment,
         )
 
         # Receipts belong to this invocation: reusing an SDK evidence envelope
@@ -31575,6 +31604,10 @@ class Session:
             # summed into ``VerifierVerdict.cost_usd`` so OpenRouter/aggregator
             # verdicts always retain exact dollar spend.
             "request_usages": [],
+            # Critic v5 ``submit_verdict`` state: populated synchronously when
+            # the terminal host tool validates and accepts a CompletionAssessment.
+            "submitted_assessment": None,
+            "batch_has_inspect_target": False,
         }
         # Set only when a request PAST the cap asks for more tools: the child
         # did not take its last request to answer, so it is cancelled now. A
@@ -31635,8 +31668,23 @@ class Session:
             # per-requirement ``Verdict: PASS`` written on the way to the real
             # one (review round 3, M1: a failed job read as a PASS).
             state["answer"] = None if tool_names or stop_reason != "stop" else text
-            state["local_tools"] += sum(1 for name in tool_names if name not in host_names)
-            if tool_names and max(state["assistant_messages"], state["requests"]) > cap_requests:
+            non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
+            # ``on_assistant_message`` fires synchronously on ``MessageEndEvent``
+            # BEFORE ``AgentLoop._execute_tool_calls`` runs this batch, so
+            # ``submit_verdict`` knows accurately whether the assistant batched
+            # any inspection/other tool alongside it. Duplicate standalone
+            # ``submit_verdict`` calls leave ``non_verdict_tools`` empty so the
+            # first call succeeds and the duplicate hits the benign no-op arm.
+            state["batch_has_inspect_target"] = bool(
+                non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names
+            )
+            state["local_tools"] += sum(1 for name in non_verdict_tools if name not in host_names)
+            # Calling ``submit_verdict`` alone on ``cap_requests + 1`` is the
+            # child delivering its final verdict and must NEVER trip ``overshoot``.
+            if (
+                non_verdict_tools
+                and max(state["assistant_messages"], state["requests"]) > cap_requests
+            ):
                 overshoot.set()
 
         def request_budget_spent() -> str | None:
@@ -31661,12 +31709,60 @@ class Session:
             on_result=typed_evidence.record_result if typed_evidence is not None else None,
             command_refusal=command_cue,
         )
+        # Critic v5 terminal verdict tool: attached OUTSIDE ``counted_host_tools``
+        # (0 commands charged) and exempted via ``ungated_host_tools`` so the
+        # verifier can ALWAYS submit its final verdict even at ``cap_requests``.
+        if typed_evidence is not None:
+
+            def _can_retry_validation() -> bool:
+                # 1-shot validation retry spends one model request, so require
+                # remaining headroom inside ``cap_requests``.
+                if max(state["requests"], state["assistant_messages"]) >= cap_requests:
+                    return False
+                # With command budget remaining, Critic can either fix citations
+                # or run an inspection to capture a missing modality.
+                if (limits.max_commands - command_count()) > 0:
+                    return True
+                # At ``rem_commands == 0``, fixing a citation typo or citing an
+                # already-captured image takes 0 commands — allow the 1-shot
+                # retry whenever the registry already holds citable evidence
+                # covering every effective required modality (accounting for
+                # ``preview_unavailable`` relaxing ``"image"``). Skip hopeless
+                # retries when a required modality was never captured or the
+                # registry has no valid Evidence IDs left to cite.
+                available_modalities = {item.modality for item in typed_evidence.registry.values()}
+                if not available_modalities:
+                    return False
+                effective_required = (
+                    typed_evidence.required_modalities - {"image"}
+                    if typed_evidence.preview_unavailable
+                    else typed_evidence.required_modalities
+                )
+                return effective_required <= available_modalities
+
+            submit_verdict_tool = build_submit_verdict_tool(
+                typed_evidence,
+                state=state,
+                can_retry_validation=_can_retry_validation,
+                is_parallel_with_inspect=lambda: bool(state.get("batch_has_inspect_target")),
+            )
+            surface_host_tools: tuple[AgentTool, ...] = (*wrapped, submit_verdict_tool)
+            surface_ungated_tools = frozenset({SUBMIT_VERDICT_TOOL_NAME})
+            surface_stop_when: Callable[[], bool] | None = (
+                lambda: state.get("submitted_assessment") is not None
+            )
+        else:
+            surface_host_tools = wrapped
+            surface_ungated_tools = frozenset()
+            surface_stop_when = None
         continuation_used = False
 
         def maybe_follow_up(answer_text: str) -> str | None:
             """1-shot warm continuation inside the same verifier child on INCONCLUSIVE."""
             nonlocal continuation_used
             if continuation_used or typed_evidence is None:
+                return None
+            if state.get("submitted_assessment") is not None:
                 return None
             status_now, findings_now = decode(answer_text)
             if status_now != "INCONCLUSIVE":
@@ -31675,12 +31771,27 @@ class Session:
             rem_commands = limits.max_commands - used_commands
             used_requests = max(state["requests"], state["assistant_messages"])
             rem_wall = (started + float(limits.wall_s)) - time.monotonic()
-            if (
-                rem_commands <= 0
-                or used_requests > cap_requests - 2
-                or rem_wall < 25.0
-                or overshoot.is_set()
-            ):
+            if overshoot.is_set():
+                return None
+            is_malformed = MALFORMED_ASSESSMENT in findings_now
+            if is_malformed:
+                # Format-only retry needs ZERO host commands (just calling
+                # ``submit_verdict`` or returning one valid JSON object), so
+                # decouple it from ``rem_commands <= 0`` whenever at least one
+                # request remains inside ``cap_requests``.
+                if used_requests >= cap_requests or rem_wall < 15.0:
+                    return None
+                continuation_used = True
+                reason_line = (
+                    findings_now.splitlines()[0].strip() if findings_now else "malformed assessment"
+                )
+                return (
+                    f"Verification format error ({reason_line}). "
+                    "Do NOT run any new inspection commands; call `submit_verdict` now "
+                    "(or return ONLY one valid JSON assessment object) from what you "
+                    "have already observed."
+                )
+            if rem_commands <= 0 or used_requests > cap_requests - 2 or rem_wall < 25.0:
                 return None
             continuation_used = True
             reason_line = (
@@ -31691,7 +31802,8 @@ class Session:
                 f"{rem_commands} command(s) remain "
                 f"({used_commands} of {limits.max_commands} used). "
                 "Directly verify each UNVERIFIED requirement (or fix any JSON/citation gap) now, "
-                "then return ONLY the complete single JSON assessment object."
+                "then call `submit_verdict` (or return ONLY the complete single JSON assessment "
+                "object)."
             )
 
         # ``readonly_shell`` confines this launch's ``bash`` by the launch
@@ -31700,7 +31812,7 @@ class Session:
         surface = ChildSurface(
             # Grounding: a remote target channel withdraws the local tools.
             ceiling=verifier_ceiling(host_names),
-            host_tools=wrapped,
+            host_tools=surface_host_tools,
             initial_images=typed_evidence.images if typed_evidence is not None else (),
             require_images=typed_evidence is not None,
             readonly_shell=True,
@@ -31710,7 +31822,9 @@ class Session:
             # cap's request as the host tools, so a child is never cancelled
             # for a request past the cap it was not told to spend answering.
             tool_gate=request_budget_spent,
+            ungated_host_tools=surface_ungated_tools,
             follow_up_prompt=maybe_follow_up if typed else None,
+            stop_when=surface_stop_when,
         )
         job_id: str | None = None
         settled: asyncio.Event | None = None
@@ -31722,23 +31836,24 @@ class Session:
         if evidence is None:
             # Read before launch, from this session's own context: the worker
             # is parked (the caller awaits the verdict), so the list is stable.
-            # When a deterministic Artifact Manifest is provided, preserve a
-            # compact tail of recent tool calls alongside it (up to 5 calls /
-            # 600 chars each / 2,400 chars total) so late command outputs and
-            # check results remain visible without duplicating full history.
+            # When a deterministic Artifact Manifest is provided (Critic v5),
+            # build the 3-tier Worker Source-Evidence Dossier (Tier 1 user
+            # clarifications, Tier 2 external/interactive reads excluding local
+            # source parses, Tier 3 high-signal tail calls; secret-scrubbed).
+            # Fall back to ``recent_tool_evidence`` only when no manifest exists.
             if has_manifest:
-                evidence = recent_tool_evidence(
-                    list(self._context.messages),
-                    max_calls=5,
-                    per_call_chars=600,
-                    total_chars=2_400,
+                evidence = build_source_evidence_dossier(
+                    [m for m in self._context.messages if isinstance(m, Message)],
+                    local_source_paths=local_source_paths,
+                    secrets=self._verification_secrets(),
                 )
             else:
                 evidence = recent_tool_evidence(list(self._context.messages))
-            if evidence:
-                from local_operator.redaction_shapes import scrub_secrets
+                if evidence:
+                    from local_operator.redaction_shapes import scrub_secrets
 
-                evidence = scrub_secrets(evidence, self._verification_secrets())
+                    evidence = scrub_secrets(evidence, self._verification_secrets())
+        dossier_chars = len(evidence or "")
         prompt = build_verifier_prompt(
             request=request,
             claim=claim,
@@ -31857,7 +31972,28 @@ class Session:
                 "cost_usd": verdict_cost_usd,
                 "caps_hit": tuple(state["caps"]),
                 "local_tools": state["local_tools"],
+                "dossier_chars": dossier_chars,
             }
+            # Critic v5 structured tool verdict wins first: ``submit_verdict``
+            # already validated and stored ``CompletionAssessment`` before
+            # ``stop_when`` exited the loop cleanly (so ``job.result_text`` is
+            # empty on that path).
+            submitted = state.get("submitted_assessment")
+            if submitted is not None and typed_evidence is not None:
+                verdict_status, findings = assess_completion_model(submitted, typed_evidence)
+                extracted_unmet_images = (
+                    cited_unmet_images_from_assessment(submitted, typed_evidence, max_images=2)
+                    if verdict_status == "FAIL"
+                    else ()
+                )
+                return VerifierVerdict(
+                    status=verdict_status,
+                    findings=findings,
+                    ended_by="verdict",
+                    unmet_images=extracted_unmet_images,
+                    submit_verdict_used=True,
+                    **common,
+                )
             # A child that answered wins over any cap: the verdict exists, so
             # use it. Settled ``completed`` is the ordinary case; otherwise the
             # job was cancelled (or failed) AFTER its final assistant message,
@@ -35688,6 +35824,7 @@ class Session:
         self._turn_completion_r1_unmet = ()
         self._turn_completion_r1_is_visual = False
         self._turn_completion_recheck_eligible = False
+        self._completion_verification_skip_reason = None
         self._turn_in_completion_repair = False
         self._turn_completion_followup_kind = None
         self._turn_completion_repair_budget = None
@@ -36562,41 +36699,41 @@ class Session:
         ]
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
-        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v4 check.
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check.
 
-        Runs ONLY after ``_todo_continuation`` and ``_project_continuation``
-        return ``[]``, with at most TWO rounds per turn (hard-latched):
+        Runs ONLY after ``_todo_continuation``, ``_project_continuation``, and
+        Step 2.5 ``_self_confession_continuation`` return ``[]``, with at most
+        TWO rounds per turn (hard-latched):
 
-        * **Round 1:** Runs when :func:`should_verify_completion` approves,
-          using :data:`CRITIC_V4_LIMITS` (4 cmds / 0 local / 6 reqs / 150 s),
-          strict ``allow_minor_unverified=False``, mandatory
+        * **Round 1:** Runs when :func:`should_verify_completion` approves
+          (activating Gen 12 simple-task skip gates ``auto-simple-verified`` and
+          ``auto-simple-qa`` before any disk delta scan), using
+          :data:`CRITIC_V5_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
+          ``allow_minor_unverified=True``, mandatory
           ``required_modalities={"image"}`` whenever ``needs_visual_audit`` holds
-          (strict visual deliverables excluding ``.html``/``.htm``, visual-cued
-          Office deliverables, or an attached desktop screen, with automatic
-          graceful relaxation when host preview renderers are unavailable),
-          risk-stratified adaptive effort (``medium`` on routine single-file
-          checks, inheriting parent effort on caveats, guardrail blocks, visual
-          audits, multi-source cross-checks, zero post-mutation read checks, or
-          complex GUI/browser work), source-grounded manifest with pre-listed
-          loopback CDP tabs on GUI/localhost turns, and ``frame:final_screen``
-          ONLY on GUI/app-launch turns. Challenges on ``FAIL`` verdicts with
-          concrete ``UNMET`` items using ``strict_evidence_repair=True``,
-          forwarding up to 2 Critic-cited ``verdict.unmet_images`` directly into
-          the repair prompt (``ScopedRequestBudget(10, scope="verifier-repair")``)
-          and, only when ``completion_challenge_on_inconclusive=True`` is
-          explicitly opted in, on evidenced Round-1 ``INCONCLUSIVE`` verdicts
-          with concrete ``UNVERIFIED`` items
-          (``ScopedRequestBudget(4, scope="verifier-unverified")``, hard-latched
-          with NO Round-2 cold Critic recheck).
-        * **Universal Round 2:** Fires after EVERY Round-1 ``FAIL`` repair
-          whenever the repair did not exhaust its budget, the turn ended cleanly,
+          (genuine non-empty strict visual deliverables or visual-cued Office
+          deliverables, with automatic graceful relaxation when host preview
+          renderers are unavailable), surgical adaptive effort, 3-tier Worker
+          Source-Evidence Dossier (with ``local_source_paths`` excluded from
+          Tier 2/3), ``submit_verdict`` + ``stop_when`` zero-waste termination,
+          and ``frame:final_screen`` ONLY on GUI/app-launch turns. Challenges on
+          ``FAIL`` verdicts with concrete ``UNMET`` items using
+          ``strict_evidence_repair=True``, forwarding up to 2 Critic-cited
+          ``verdict.unmet_images`` directly into the repair prompt
+          (``ScopedRequestBudget(10, scope="verifier-repair")``) and, only when
+          ``completion_challenge_on_inconclusive=True`` is explicitly opted in,
+          on evidenced Round-1 ``INCONCLUSIVE`` verdicts with concrete
+          ``UNVERIFIED`` items.
+        * **Selective Round 2:** Fires after a Round-1 ``FAIL`` repair ONLY when
+          ``r1_is_visual`` OR ``len(r1_unmet) >= 2`` OR the worker's post-repair
+          final draft still confesses a caveat (``detect_self_reported_caveats``),
+          provided the repair did not exhaust its budget, the turn ended cleanly,
           and remaining budgets satisfy ``remaining_wall_s >= 75.0`` and
           ``remaining_usd >= 0.30`` (when caps are set). Uses
-          :data:`CRITIC_V4_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), resolves
-          adaptive effort to ``low`` (single non-visual ``UNMET``) or ``medium``
-          (visual or multi-item ``UNMET``), scopes the prompt strictly to Round
-          1's ``UNMET`` items, and if still ``FAIL`` triggers at most ONE final
-          bounded strategy-change repair (``is_round_two=True``,
+          :data:`CRITIC_V4_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), scopes the
+          prompt strictly to Round 1's ``UNMET`` items, and if still ``FAIL``
+          triggers at most ONE final bounded strategy-change repair
+          (``is_round_two=True``,
           ``ScopedRequestBudget(6, scope="verifier-repair-r2")``) before hard
           latching so the turn still emits a single ``AgentEndEvent``.
         """
@@ -36610,8 +36747,8 @@ class Session:
             COMPLETION_REPAIR_R2_MAX_REQUESTS,
             COMPLETION_UNVERIFIED_MAX_REQUESTS,
             COMPLETION_VERIFY_MAX_ROUNDS,
-            CRITIC_V4_LIMITS,
             CRITIC_V4_RECHECK_LIMITS,
+            CRITIC_V5_LIMITS,
             MAX_REQUEST_CHARS,
             VerifierLimits,
             build_unverified_verification_challenge,
@@ -36631,9 +36768,9 @@ class Session:
         is_round_2 = self._turn_completion_rounds == 1
         has_workspace = self.has_workspace_tools()
         final_text = self._last_turn_assistant_text()
-        caveats = detect_self_reported_caveats(final_text or "")
         remaining_wall_s = self._remaining_wall_s()
         remaining_usd = self._remaining_usd()
+        caveats: list[str] = []
 
         if is_round_2:
             if not self._turn_completion_recheck_eligible:
@@ -36652,6 +36789,11 @@ class Session:
                 return []
             if not r1_unmet:
                 return []
+            # Gen 12 Selective Round-2 Recheck: fire Round 2 ONLY on visual UNMET,
+            # >=2 UNMET defects in Round 1, or a post-repair self-reported caveat.
+            caveats = detect_self_reported_caveats(final_text or "")
+            if not (r1_is_visual or len(r1_unmet) >= 2 or bool(caveats)):
+                return []
             if remaining_wall_s is not None and (
                 not math.isfinite(remaining_wall_s)
                 or remaining_wall_s < COMPLETION_RECHECK_MIN_WALL_S
@@ -36666,10 +36808,39 @@ class Session:
             base_limits = CRITIC_V4_RECHECK_LIMITS
         else:
             clean_end = self._completion_turn_ended_cleanly()
+            pre_ledger = self._turn_artifact_ledger
             mutation_count = (
-                int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
-                if self._turn_artifact_ledger is not None
+                int(getattr(pre_ledger, "mutation_count", 0)) if pre_ledger is not None else 0
+            )
+            pre_mutated_files = (
+                tuple(getattr(pre_ledger, "mutated_files", ()) or ())
+                if pre_ledger is not None
+                else ()
+            )
+            pre_guardrail_blocks = (
+                len(getattr(pre_ledger, "guardrail_blocks", ()) or ())
+                if pre_ledger is not None
                 else 0
+            )
+            pre_post_mutation_reads = (
+                int(getattr(pre_ledger, "post_mutation_read_checks", 0) or 0)
+                if pre_ledger is not None
+                else 0
+            )
+            pre_request_text = (
+                self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+                if pre_mutated_files
+                else ""
+            )
+            pre_needs_visual_audit = (
+                _needs_visual_audit(
+                    pre_mutated_files,
+                    request_text=pre_request_text,
+                    has_final_screen=False,
+                    cwd=self._cwd or None,
+                )
+                if pre_mutated_files
+                else False
             )
             should_run, trigger_reason = should_verify_completion(
                 mode=self._completion_verification_mode,
@@ -36681,9 +36852,16 @@ class Session:
                 final_text=final_text,
                 remaining_wall_s=remaining_wall_s,
                 remaining_usd=remaining_usd,
+                mutated_file_count=len(pre_mutated_files),
+                needs_visual_audit=pre_needs_visual_audit,
+                guardrail_blocks=pre_guardrail_blocks,
+                post_mutation_read_checks=pre_post_mutation_reads,
             )
             if not should_run:
+                self._completion_verification_skip_reason = trigger_reason
                 return []
+            self._completion_verification_skip_reason = None
+            caveats = detect_self_reported_caveats(final_text or "")
             # Latch Round 1 BEFORE any await so errors, cancellations, or non-R2
             # repair yields can never re-enter Round 1 in this turn.
             self._turn_completion_verified = True
@@ -36691,7 +36869,7 @@ class Session:
             round_num = 1
             r1_unmet = ()
             r1_is_visual = False
-            base_limits = CRITIC_V4_LIMITS
+            base_limits = CRITIC_V5_LIMITS
 
         from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
         from local_operator.harness.request_admission import ScopedRequestBudget
@@ -36836,7 +37014,7 @@ class Session:
         typed_evidence = VerifierEvidence(
             items=tuple(evidence_items),
             required_modalities=required_modalities,
-            allow_minor_unverified=False,
+            allow_minor_unverified=True,
         )
 
         # Resolve Critic effort with strict same-model parity:
@@ -36890,6 +37068,7 @@ class Session:
                 limits=effective_limits,
                 reasoning_effort=resolved_effort,
                 label=verify_label,
+                local_source_paths=raw_sources,
             )
         except asyncio.CancelledError:
             raise
@@ -37001,6 +37180,8 @@ class Session:
             "verifier_attached_final_screen": captured_final_screen is not None,
             "ledger_mutation_count": ledger_mutation_count,
             "todo_calls": self._turn_todo_calls,
+            "submit_verdict_used": bool(getattr(verdict, "submit_verdict_used", False)),
+            "dossier_chars": int(getattr(verdict, "dossier_chars", 0) or 0),
         }
         self._completion_verification_verdicts.append(verdict_record)
         self._turn_completion_verdict_record = verdict_record

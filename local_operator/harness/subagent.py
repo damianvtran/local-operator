@@ -1372,6 +1372,11 @@ class ChildSurface:
     readonly_shell: bool = False
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None
     tool_gate: Callable[[], str | None] | None = None
+    #: Host tool names explicitly exempted from BOTH :attr:`tool_gate` and the
+    #: child loop's scoped ``LoopConfig.tool_gate`` (e.g. Critic v5's terminal
+    #: ``submit_verdict`` tool, which must always be callable on the final answer
+    #: turn even when request budget caps are reached).
+    ungated_host_tools: frozenset[str] = frozenset()
     # Harness evidence is real multimodal content, not base64 embedded in prose.
     # Empty by default so ordinary delegated turns retain their existing path.
     initial_images: tuple[ImageContent, ...] = ()
@@ -3413,9 +3418,14 @@ def _make_runner(
                         effective_resume + effective_prompt,
                         message_id=f"subagent-launch:{job_id}",
                     )
+                surface_stopped = False
+                if surface is not None and surface.stop_when is not None:
+                    with contextlib.suppress(Exception):
+                        surface_stopped = bool(surface.stop_when())
                 if (
                     surface is not None
                     and surface.follow_up_prompt is not None
+                    and not surface_stopped
                     and not final["error"]
                     and not getattr(signal, "aborted", False)
                     and _first_exhausted_scoped_budget(child) is None
@@ -5683,6 +5693,7 @@ async def _construct_child_session(
     # resolver refuses to activate anything new.
     if mcp is not None:
         tools = tools + mcp.tools
+    attached_host_tool_names: frozenset[str] = frozenset()
     if surface is not None and surface.host_tools:
         # Last, after every allowlist and spare above: these are the embedder's
         # own tools for this one child (see ``ChildSurface``), and the declaration
@@ -5693,13 +5704,24 @@ async def _construct_child_session(
             for t in surface.host_tools
             if t.name not in present_names
         ]
+        attached_host_tool_names = frozenset(t.name for t in host_tools)
         tools = list(tools) + host_tools
+    # Structurally restrict ``ungated_host_tools`` to actually-attached host
+    # tools (subset of ``surface.host_tool_names``) so no caller can accidentally
+    # ungate a child's non-host local tools (e.g. ``bash`` or ``read``).
+    ungated_host_tools = (
+        frozenset(surface.ungated_host_tools) & surface.host_tool_names & attached_host_tool_names
+        if surface is not None and surface.ungated_host_tools
+        else frozenset()
+    )
     if surface is not None and surface.tool_gate is not None:
-        # After every addition above, so no own tool escapes the gate; the
-        # host tools are skipped because their wrapper already asks it.
-        host_names = surface.host_tool_names
+        # After every addition above, so no own tool escapes the gate; host
+        # tools gate themselves (via ``counted_host_tools``) and any explicitly
+        # ungated host tools (such as Critic v5's terminal ``submit_verdict``)
+        # must never be refused on the final answer turn.
+        exempt_names = attached_host_tool_names | ungated_host_tools
         tools = [
-            tool if tool.name in host_names else _gated_tool(tool, surface.tool_gate)
+            tool if tool.name in exempt_names else _gated_tool(tool, surface.tool_gate)
             for tool in tools
         ]
 
@@ -6388,6 +6410,10 @@ async def _construct_child_session(
     except Exception:  # noqa: BLE001 — a child must build without the watcher
         logger.warning("config watcher could not be attached to the child", exc_info=True)
     child._saver_agent_pin_value = agent_pin
+    if surface is not None and surface.stop_when is not None:
+        child._loop_stop_when = surface.stop_when
+    if ungated_host_tools:
+        child._loop_ungated_tools = ungated_host_tools
     if subagent_budget is not None:
         child._subagent_request_budget = subagent_budget
     if uninstall_subagent_budget is not None:

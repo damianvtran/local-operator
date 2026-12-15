@@ -198,8 +198,9 @@ class VerifierEvidence:
             rows.append("Required modalities: " + ", ".join(sorted(self.required_modalities)))
         rows.extend(
             [
-                "Return ONE JSON object only (no markdown fence, no VERDICT line, "
-                "no surrounding prose).",
+                "Submit your final assessment by calling `submit_verdict` alone (only if "
+                "`submit_verdict` is unavailable, return ONE JSON object with no markdown fence, "
+                "no VERDICT line, and no surrounding prose).",
                 'Schema: the object has exactly one key, "requirements": a non-empty array of '
                 'rows, each with five keys: "requirement" (string), "status" ("MET", "UNMET", or '
                 '"UNVERIFIED"), "modality" ("text" or "image"), "evidence_ids" (array of cited '
@@ -215,7 +216,8 @@ class VerifierEvidence:
                 "source is UNVERIFIED. MET requires observed content, not a filename, size or "
                 "summary statistic. Each MET row must cite an Evidence ID of its own modality "
                 "(do not infer unseen pixels from text); successful inspections return new "
-                "Evidence IDs you may cite.",
+                "Evidence IDs you may cite. When ready, call `submit_verdict` alone in a "
+                "separate final turn.",
             ]
         )
         return "\n".join(rows)
@@ -225,14 +227,18 @@ class VerifierEvidence:
 #: line", which is right for the legacy format and contradicts this one: all
 #: twelve recorded typed checks spent their command budget, so that sentence
 #: was the last thing each read before answering, and eight answered with a
-#: verdict key bolted onto the JSON.
+#: verdict key bolted onto the JSON. Critic v5 attaches the ungated
+#: ``submit_verdict`` host tool, so capped turns instruct calling
+#: ``submit_verdict`` first (with the raw JSON assessment object only as
+#: fallback if ``submit_verdict`` is unavailable).
 TYPED_COMMAND_BUDGET_REFUSAL = (
-    "Command budget used ({limit} of {limit}): answer now from what you have already "
-    "seen, with the JSON assessment object only."
+    "Command budget used ({limit} of {limit}): call `submit_verdict` now from what you "
+    "have already seen (or, if `submit_verdict` is unavailable, return only the raw JSON "
+    "assessment object)."
 )
 TYPED_REQUEST_BUDGET_REFUSAL = (
-    "Request budget used: answer now from what you have already seen, with the JSON "
-    "assessment object only."
+    "Request budget used: call `submit_verdict` now from what you have already seen "
+    "(or, if `submit_verdict` is unavailable, return only the raw JSON assessment object)."
 )
 
 MALFORMED_ASSESSMENT = "Missing or malformed typed completion assessment"
