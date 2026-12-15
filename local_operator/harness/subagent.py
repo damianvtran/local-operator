@@ -1387,6 +1387,10 @@ class ChildSurface:
     #: non-empty follow-up message or ``None``). Used by Critic v2.1 to nudge an
     #: ``INCONCLUSIVE`` verifier child once while budgets remain.
     follow_up_prompt: Callable[[str], str | None] | None = None
+    #: Optional loop-termination predicate polled after tool execution so a
+    #: terminal host tool (such as Critic v5's ``submit_verdict``) can end the
+    #: child turn cleanly without spending an extra follow-up model request.
+    stop_when: Callable[[], bool] | None = None
 
     @property
     def host_tool_names(self) -> frozenset[str]:

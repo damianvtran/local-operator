@@ -4433,10 +4433,12 @@ async def test_gen11_required_modalities_strict_visual_office_cues_html_and_prev
 async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort(
     tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Gen 11 risk-stratified adaptive effort:
-    - Routine single-file edit with post-mutation read check -> R1 ``'medium'``.
-    - Visual audit, multi-source cross-check, zero post-mutation read checks,
-      complex GUI (>=6 calls), open CDP browser tab, or guardrail block -> R1
+    """Gen 12 surgical risk-stratified adaptive effort:
+    - Routine single-file edits, single visual deliverables, <=2-source edits,
+      single unchecked writes, GUI interactions, and open browser tabs stay at
+      R1 ``'medium'``.
+    - Multi-source multi-deliverable (>=3 sources + >=2 mutated), >=2 mutations
+      with zero post-mutation read checks, or guardrail blocks escalate to R1
       ``None`` (``'inherit'``).
     - Round-2 adaptive effort -> ``'low'`` on 1 non-visual UNMET vs ``'medium'``
       on visual or multi-item UNMETs.
@@ -4467,6 +4469,7 @@ async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort
         ws.mkdir()
         (ws / "src1.csv").write_text("a,1\n", encoding="utf-8")
         (ws / "src2.csv").write_text("b,2\n", encoding="utf-8")
+        (ws / "src3.csv").write_text("c,3\n", encoding="utf-8")
 
         if open_tabs is not None:
             monkeypatch.setattr(vb_mod, "fetch_loopback_cdp_tabs", lambda **_kw: list(open_tabs))
@@ -4574,33 +4577,52 @@ async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort
         ],
     ) == ("medium", "medium")
 
-    # 2) Visual deliverable -> "inherit".
+    # 2) Visual deliverable alone does NOT unconditionally escalate -> "medium".
     assert await _run_r1_case(
         "visual",
         actions=[
             ("write", {"path": "chart.png", "content": "png"}),
             ("read", {"path": "chart.png"}),
         ],
-    ) == (None, "inherit")
+    ) == ("medium", "medium")
 
-    # 3) Multi-source cross-check (2 sources + 1 mutated + post-mutation read) -> "inherit".
+    # 3) Multi-source cross-check: 2 sources + 1 mutated stays "medium";
+    #    >=3 sources + >=2 mutated escalates -> "inherit".
     assert await _run_r1_case(
-        "multi_source",
+        "two_sources_one_mut",
         actions=[
             ("read", {"path": "src1.csv"}),
             ("read", {"path": "src2.csv"}),
             ("write", {"path": "out.txt", "content": "merged"}),
             ("read", {"path": "out.txt"}),
         ],
+    ) == ("medium", "medium")
+    assert await _run_r1_case(
+        "multi_source",
+        actions=[
+            ("read", {"path": "src1.csv"}),
+            ("read", {"path": "src2.csv"}),
+            ("read", {"path": "src3.csv"}),
+            ("write", {"path": "out1.txt", "content": "merged1"}),
+            ("write", {"path": "out2.txt", "content": "merged2"}),
+            ("read", {"path": "out1.txt"}),
+        ],
     ) == (None, "inherit")
 
-    # 4) Zero post-mutation read checks -> "inherit".
+    # 4) Zero post-mutation read checks: 1 write stays "medium"; >=2 writes -> "inherit".
+    assert await _run_r1_case(
+        "zero_post_read_single",
+        actions=[("write", {"path": "out.txt", "content": "unchecked"})],
+    ) == ("medium", "medium")
     assert await _run_r1_case(
         "zero_post_read",
-        actions=[("write", {"path": "out.txt", "content": "unchecked"})],
+        actions=[
+            ("write", {"path": "out1.txt", "content": "unchecked1"}),
+            ("write", {"path": "out2.txt", "content": "unchecked2"}),
+        ],
     ) == (None, "inherit")
 
-    # 5) Complex GUI (>= 6 gui_tool_calls) -> "inherit".
+    # 5) Complex GUI (>= 6 gui_tool_calls) alone stays "medium".
     assert await _run_r1_case(
         "complex_gui",
         actions=[
@@ -4608,9 +4630,9 @@ async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort
             ("read", {"path": "out.txt"}),
             *[("browser", {"action": "click"}) for _ in range(6)],
         ],
-    ) == (None, "inherit")
+    ) == ("medium", "medium")
 
-    # 6) Open browser tab (open_tab_count > 0 via localhost curl) -> "inherit".
+    # 6) Open browser tab (open_tab_count > 0 via localhost curl) alone stays "medium".
     assert await _run_r1_case(
         "open_tab",
         actions=[
@@ -4619,7 +4641,7 @@ async def test_gen11_risk_stratified_critic_effort_all_signals_and_round2_effort
             ("bash", {"command": "curl -s http://localhost:3000/status"}),
         ],
         open_tabs=[{"index": "0", "title": "App", "url": "http://localhost:3000"}],
-    ) == (None, "inherit")
+    ) == ("medium", "medium")
 
     # 7) Guardrail block -> "inherit".
     assert await _run_r1_case(
