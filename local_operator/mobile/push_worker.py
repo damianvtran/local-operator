@@ -883,9 +883,12 @@ class PushWorker:
         covered_notifications = {
             seq for item in self._pending.values() for seq in item.notifications
         }
-        for row in self._notification_store().high_priority_since(
-            self._cursors.notification_cursor
-        ):
+        notif_limit = 64
+        notif_store = self._notification_store()
+        notif_rows, notif_high_water = notif_store.high_priority_since_with_high_water(
+            self._cursors.notification_cursor, limit=notif_limit
+        )
+        for row in notif_rows:
             seq = int(row["seq"])
             self._seen_notification = max(self._seen_notification, seq)
             if seq in self._resolved_notifications:
@@ -902,6 +905,13 @@ class PushWorker:
             if seq in covered_notifications:
                 continue
             self._add_notification(row, notif_kind=notif_kind, seq=seq, now=now, gate=gate)
+        # When fewer than ``notif_limit`` matching rows were returned, every seq
+        # up to ``notif_high_water`` in the same WAL snapshot was either handled
+        # above or is non-high / already read / dismissed. Advancing
+        # ``_seen_notification`` lets ``_advance`` move ``notification_cursor``
+        # past quiet tails instead of rescanning them every tick.
+        if len(notif_rows) < notif_limit:
+            self._seen_notification = max(self._seen_notification, notif_high_water)
 
         # 3. The acknowledgement map, diffed against the last tick. An ack is a
         #    durable change to the same watermark ``unseen`` is computed from, and
@@ -1229,9 +1239,20 @@ class PushWorker:
             if last_sent is not None and now - last_sent < NOTIFICATION_PUSH_COOLDOWN_S:
                 self._discard_positions(notifications=(seq,))
                 return
-        # If the user is actively staring at this session on an active desk, a
-        # parked gate card is already in band right in front of them.
-        if is_gate and gate.active and self._attending(session_id):
+        attention = self._attention_mode()
+        # Legacy presence (no desk idle/lock fields): if the user is focused on
+        # this session, a parked gate card is already in band right in front of
+        # them. Under ADR 0008 desk presence (``gate.legacy == False``), never
+        # discard on arrival — defer so ``_settle_deferred`` enforces
+        # ``surfaced_at + SEEN_GRACE_S`` and still emits if the user walked away
+        # with the window open.
+        if (
+            is_gate
+            and gate.legacy
+            and gate.active
+            and attention != "always"
+            and self._attending(session_id)
+        ):
             self._discard_positions(notifications=(seq,))
             return
         key = notification_emit_key(item_id, revision)
@@ -1264,15 +1285,23 @@ class PushWorker:
                 s for s in other.notifications if s not in existing.notifications
             )
             del self._pending[other_key]
-        if (
-            gate.holds(
-                None,
-                origin="",
-                needs_user=True,
-                attention=self._attention_mode(),
-            )
-            and existing.deferred_since is None
-        ):
+        # Under ADR 0008, defer attending gates even if ``not presence.delivers(None)``
+        # because the gate card renders in-band inside the focused window;
+        # ``_settle_deferred`` resolves on post-surface input or gate resolution,
+        # and releases to the phone once the desk goes away unanswered.
+        holds = gate.holds(
+            None,
+            origin="",
+            needs_user=True,
+            attention=attention,
+        ) or (
+            is_gate
+            and not gate.legacy
+            and gate.active
+            and attention != "always"
+            and self._attending(session_id)
+        )
+        if holds and existing.deferred_since is None:
             existing.deferred_since = now
 
     def _absorb_superseded(self, conversation: str, keep: _PendingEmit) -> None:

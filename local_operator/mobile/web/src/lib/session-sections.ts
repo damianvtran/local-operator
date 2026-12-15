@@ -9,6 +9,7 @@ export function unreadReply(row: SessionSummary): boolean {
 /** True when a session is parked on a blocking approval or legacy ask gate. */
 export function isSessionBlockingGate(row: SessionSummary): boolean {
 	if (row.locality === "remote" && row.reachable === false) return false;
+	if (isSessionWedged(row)) return false;
 	// A modern queued ask mirrors the old pending card without blocking work.
 	return Boolean(row.needs_attention && !(row.pending_kind === "ask" && row.asks_open !== undefined));
 }

@@ -16,6 +16,7 @@ transport seam: the design is exercised with no cloud in existence.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import time
@@ -1979,7 +1980,9 @@ def test_a_degraded_listing_count_drops_the_count_term(tmp_path: Path) -> None:
 # the stored switches exactly as the daemon would.
 
 
-def _register_device(harness: Harness, install_id: str, preferences: dict[str, bool] | None) -> str:
+def _register_device(
+    harness: Harness, install_id: str, preferences: Mapping[str, Any] | None
+) -> str:
     body: dict[str, Any] = {
         "platform": "ios",
         "token": "ab" * 32,
@@ -1988,11 +1991,11 @@ def _register_device(harness: Harness, install_id: str, preferences: dict[str, b
         "install_id": install_id,
     }
     if preferences is not None:
-        body["preferences"] = preferences
+        body["preferences"] = dict(preferences)
     return str(push_devices.register(harness.root, body)["device_id"])
 
 
-def _devices_with(harness: Harness, *preferences: dict[str, bool] | None) -> list[str]:
+def _devices_with(harness: Harness, *preferences: Mapping[str, Any] | None) -> list[str]:
     ids = [
         _register_device(harness, str(uuid.UUID(int=index + 1)), chosen)
         for index, chosen in enumerate(preferences)
@@ -2651,3 +2654,107 @@ def test_urgent_items_are_never_folded_into_baseline_digest_and_route_under_atte
     )
     harness.worker.tick()
     assert len(harness.plane.calls) == h2_calls_before + 1
+
+
+def test_secret_gate_ask_notification_never_leaks_transcript_prose_with_previews_on(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redacted secret ``gate:ask`` row (``title=BODIES['ask']``) with
+    ``previews=True`` and a populated ``transcript.jsonl`` emits the clean
+    empty-detail copy and NEVER leaks prior assistant transcript prose."""
+    from local_operator.notifications.store import NotificationStore
+
+    monkeypatch.setattr("local_operator.tui.notify.settings_get", lambda _key, _default=None: True)
+    _devices_with(harness, {"previews": True, "attention": "away"})
+    sid = "555566667777"
+    session_dir = harness.root / "sessions" / sid
+    session_dir.mkdir(parents=True, exist_ok=True)
+    secret_prose = "TOP-SECRET-TRANSCRIPT-DO-NOT-LEAK"
+    (session_dir / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "a-1",
+                "ts": 1.0,
+                "type": "message",
+                "payload": {
+                    "kind": "message",
+                    "role": "assistant",
+                    "content": [{"text": secret_prose}],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (session_dir / "title.json").write_text(
+        json.dumps({"text": "Secret deploy", "user_set": True, "names": ["Secret deploy"]}),
+        encoding="utf-8",
+    )
+
+    notif = NotificationStore(harness.root)
+    harness.worker.tick()
+    notif.notify(
+        session_id=sid,
+        title=BODIES["ask"],
+        body_md="Input required",
+        priority="high",
+        key="gate:ask:secret-prompt",
+        agent_budget=False,
+    )
+    harness.worker.tick()
+
+    assert len(harness.plane.calls) == 1
+    body = harness.plane.calls[0][1]
+    assert body["kind"] == "ask"
+    assert body[ALERT_FIELD] == {
+        ALERT_TITLE_FIELD: "Secret deploy",
+        ALERT_BODY_FIELD: "Question waiting. Open to answer.",
+    }
+    assert secret_prose not in json.dumps(body)
+
+
+def test_notification_cursor_advances_across_non_high_and_already_read_tails(
+    harness: Harness,
+) -> None:
+    """When ``high_priority_since_with_high_water`` drains empty over trailing
+    normal or already-read rows, ``notification_cursor`` advances to
+    ``high_water`` instead of rescanning the quiet tail every tick."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(harness.root)
+    sid = "666677778888"
+    harness.worker.tick()
+    assert harness.cursor()["notification_cursor"] == 0
+
+    for idx in range(4):
+        notif.notify(
+            session_id=sid,
+            title=f"Quiet normal {idx}",
+            body_md="FYI",
+            priority="normal",
+        )
+    already_read = notif.notify(
+        session_id=sid,
+        title="High already read",
+        body_md="Handled",
+        priority="high",
+    )
+    notif.apply("read", ids=[(already_read.item_id, already_read.revision)])
+    hw = notif.high_water()
+    assert hw >= 6
+
+    harness.worker.tick()
+    assert harness.plane.calls == []
+    assert harness.cursor()["notification_cursor"] == hw
+
+    # A subsequent high-priority row still emits cleanly and advances past it.
+    urgent = notif.notify(
+        session_id=sid,
+        title="Real urgent",
+        body_md="Needs action",
+        priority="high",
+    )
+    harness.worker.tick()
+    assert len(harness.plane.calls) == 1
+    assert harness.plane.calls[0][1]["completion_token"] == f"notif:{urgent.item_id}:r1"
+    assert harness.cursor()["notification_cursor"] == notif.high_water()

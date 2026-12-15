@@ -961,10 +961,9 @@ class SessionSidebar(Widget, can_focus=True):
         # all — so the predicate here is exactly its own (`_pinned_overflow`).
         # The old rank-0 guard charged only windows that DID carry a pinned row,
         # so a page past the pinned block painted one line more than
-        # `page_size` reserved: the frame overran its height, and the line the
+        # `page_size` reserved: the frame overruns its height, and the line the
         # compositor cropped off the bottom was the footer.
-        if self._pinned_overflow(window):
-            chrome += 1
+        chrome += self._pinned_overflow_chrome(window)
         return chrome
 
     def _header_lines(self, offset: int | None = None) -> int:
@@ -1010,9 +1009,23 @@ class SessionSidebar(Widget, can_focus=True):
         base = max(1, self.size.height - 1 - chrome)
         where = self._offset if offset is None else offset
         window = self.entries[where : where + base]
-        if self._pinned_overflow(window):
-            chrome += 1
+        chrome += self._pinned_overflow_chrome(window)
         return chrome
+
+    def _pinned_overflow_chrome(self, window: Sequence[CatalogEntry]) -> int:
+        """Lines consumed by the ``+N more pinned`` note (plus its separator blank).
+
+        When ``Needs you`` / ``Temporary`` push every ``★ Pinned`` entry off-page,
+        :meth:`_display_rows` inserts a blank separator above ``note:pinned-overflow``
+        so the note does not collide visually against the preceding section's last
+        row. Pricing both lines here keeps :meth:`page_size` exact so the footer
+        is never clipped.
+        """
+        if not self._pinned_overflow(window):
+            return 0
+        has_pinned = any(self._section_of(entry) == _RANK_PINNED for entry in window)
+        has_before_pinned = any(self._section_of(entry) < _RANK_PINNED for entry in window)
+        return 2 if (not has_pinned and has_before_pinned) else 1
 
     def _pinned_overflow(self, window: Sequence[CatalogEntry]) -> int:
         """How many rows in the ``Pinned`` section exist that ``window`` does not contain.
@@ -1096,6 +1109,10 @@ class SessionSidebar(Widget, can_focus=True):
         queued asks land in Lane 1 while real blocking gates own Lane 0.
         """
         sidebar_entry = entry.for_sidebar()
+        # Unreachable remote rows cannot be acted on from this surface; keep
+        # them out of `Needs you` (matching Mobile Web `session-sections.ts`).
+        if sidebar_entry.row.is_remote and not sidebar_entry.row.reachable:
+            return None
         if sidebar_entry.status_code in ("approval", "answer"):
             return 0
         if self._has_open_ask(sidebar_entry):
@@ -1304,6 +1321,9 @@ class SessionSidebar(Widget, can_focus=True):
                 if last_pinned >= 0
                 else (last_before_pinned + 1 if last_before_pinned >= 0 else 0)
             )
+            if last_pinned == -1 and last_before_pinned >= 0:
+                rows.insert(insert_at, ("blank", None))
+                insert_at += 1
             rows.insert(insert_at, ("note:pinned-overflow", None))
         return tuple(rows)
 

@@ -1936,6 +1936,37 @@ class NotificationStore:
 
         return self._read(body, 0, "high_water")
 
+    def high_priority_since_with_high_water(
+        self, after_seq: int, *, limit: int = 64
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Unread, undismissed ``priority='high'`` items past ``after_seq`` plus ``high_water``.
+
+        Read-only (never creates ``notifications.db``), bounded by ``limit`` and
+        executed inside one explicit read transaction so ``items`` and
+        ``meta.next_seq`` observe the same WAL snapshot. When ``len(rows) < limit``
+        the push worker can safely advance its cursor across trailing non-high
+        or already-read rows up to ``high_water`` without missing concurrent writes.
+        """
+        cap = max(1, int(limit))
+
+        def body(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], int]:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(
+                    f"SELECT {_ITEM_COLUMNS} FROM items "
+                    "WHERE seq > ? AND priority = 'high' "
+                    "AND dismissed_at IS NULL AND read_rev < revision "
+                    "ORDER BY seq ASC LIMIT ?",
+                    (int(after_seq), cap),
+                ).fetchall()
+                hw_row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+                high_water = max(0, int(hw_row[0]) - 1) if hw_row is not None else 0
+                return [_row_dict(row) for row in rows], high_water
+            finally:
+                conn.rollback()
+
+        return self._read(body, ([], 0), "high_priority_since_with_high_water")
+
     def high_priority_since(self, after_seq: int, *, limit: int = 64) -> list[dict[str, Any]]:
         """Unread, undismissed ``priority='high'`` items with ``seq > after_seq``, oldest first.
 
@@ -1943,19 +1974,8 @@ class NotificationStore:
         backed by ``items.seq``'s unique index so the mobile push worker can
         drain urgent rows incrementally without scanning the whole inbox.
         """
-        cap = max(1, int(limit))
-
-        def body(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                f"SELECT {_ITEM_COLUMNS} FROM items "
-                "WHERE seq > ? AND priority = 'high' "
-                "AND dismissed_at IS NULL AND read_rev < revision "
-                "ORDER BY seq ASC LIMIT ?",
-                (int(after_seq), cap),
-            ).fetchall()
-            return [_row_dict(row) for row in rows]
-
-        return self._read(body, [], "high_priority_since")
+        rows, _high_water = self.high_priority_since_with_high_water(after_seq, limit=limit)
+        return rows
 
     def get_by_key(self, session_id: str, key: str) -> dict[str, Any] | None:
         """The item a session holds under ``key``, or ``None``.

@@ -441,6 +441,15 @@ def test_session_attention_facts_separates_low_normal_and_high_priorities(tmp_pa
     assert remote_high.item_id in ids
     assert all(r["priority"] == "high" for r in rows)
     assert store.high_priority_since(hw) == []
+    # Single-snapshot high_priority_since_with_high_water pairs rows + high_water
+    # so callers can advance past trailing non-high / read rows safely.
+    snap_rows, snap_hw = store.high_priority_since_with_high_water(0)
+    assert snap_hw == hw
+    assert [r["id"] for r in snap_rows] == [r["id"] for r in rows]
+    store.notify(SID, title="Quiet trailing normal", priority="normal")
+    empty_rows, after_normal_hw = store.high_priority_since_with_high_water(hw)
+    assert empty_rows == []
+    assert after_normal_hw == store.high_water() > hw
     fetched = store.get_item(urgent.item_id)
     assert fetched is not None and fetched["id"] == urgent.item_id and fetched["read_rev"] == 1
     assert store.get_item("nonexistent-id") is None

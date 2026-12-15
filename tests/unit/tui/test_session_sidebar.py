@@ -6475,3 +6475,123 @@ async def test_needs_you_header_narrow_truncation_and_age_shedding_and_pinned_ov
         assert HIGH_NOTIFY_MARKER in row
         assert "2?" in row
         assert "2m" not in row, repr(row)
+
+
+@pytest.mark.asyncio
+async def test_unreachable_remote_rows_stay_out_of_needs_you_while_reachable_elevate():
+    """Unreachable remote rows cannot be acted on and stay out of `Needs you`
+    (matching Mobile Web `session-sections.ts`), while reachable remote rows
+    with blocking gates, queued asks, or wedged state still elevate."""
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        dead_gate = CatalogEntry(
+            SessionRow(
+                "r-dead-gate",
+                now - 100,
+                "Dead remote gate",
+                pending="approval",
+                locality="remote",
+                owner_device="dev-a",
+                owner_device_name="mac-a",
+                reachable=False,
+            )
+        )
+        dead_ask = CatalogEntry(
+            SessionRow(
+                "r-dead-ask",
+                now - 90,
+                "Dead remote ask",
+                pending_queued=True,
+                locality="remote",
+                owner_device="dev-a",
+                owner_device_name="mac-a",
+                reachable=False,
+            )
+        )
+        dead_wedged = CatalogEntry(
+            SessionRow(
+                "r-dead-wedged",
+                now - 80,
+                "Dead remote wedged",
+                live_state="wedged",
+                locality="remote",
+                owner_device="dev-a",
+                owner_device_name="mac-a",
+                reachable=False,
+            )
+        )
+        live_gate = CatalogEntry(
+            SessionRow(
+                "r-live-gate",
+                now - 70,
+                "Live remote gate",
+                pending="approval",
+                locality="remote",
+                owner_device="dev-b",
+                owner_device_name="mac-b",
+                reachable=True,
+            )
+        )
+        live_ask = CatalogEntry(
+            SessionRow(
+                "r-live-ask",
+                now - 60,
+                "Live remote ask",
+                pending_queued=True,
+                locality="remote",
+                owner_device="dev-b",
+                owner_device_name="mac-b",
+                reachable=True,
+            )
+        )
+        sidebar = await _sidebar_with(
+            pilot,
+            app,
+            [dead_gate, dead_ask, dead_wedged, live_gate, live_ask],
+        )
+        await pilot.pause()
+
+        lines = sidebar.render().plain.splitlines()
+        assert lines[0].strip() == "Needs you · 2"
+        assert _section_of_line(lines, "Live remote gate") == "Needs you"
+        assert _section_of_line(lines, "Live remote ask") == "Needs you"
+        assert _section_of_line(lines, "Dead remote gate") != "Needs you"
+        assert _section_of_line(lines, "Dead remote ask") != "Needs you"
+        assert _section_of_line(lines, "Dead remote wedged") != "Needs you"
+
+
+@pytest.mark.asyncio
+async def test_needs_you_pushing_all_pinned_off_page_inserts_blank_above_pinned_overflow():
+    """When `Needs you` fills the page and pushes all `★ Pinned` rows off-page,
+    a blank separator sits between the last `Needs you` row and
+    `note:pinned-overflow`, and height accounting never clips the footer."""
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 16)) as pilot:
+        await pilot.pause()
+        now = time.time()
+        entries = [
+            *(
+                CatalogEntry(SessionRow(f"g{i}", now - 100 - i, f"Gate {i}", pending="approval"))
+                for i in range(8)
+            ),
+            *(CatalogEntry(SessionRow(f"p{i}", now - 300 - i, f"Pinned {i}")) for i in range(3)),
+        ]
+        sidebar = await _sidebar_with(pilot, app, entries, pins=["p0", "p1", "p2"])
+        await pilot.pause()
+
+        display = sidebar._display_rows()
+        assert not any(kind == "header:pinned" for kind, _e in display)
+        overflow_idx = next(
+            i for i, (kind, _e) in enumerate(display) if kind == "note:pinned-overflow"
+        )
+        assert overflow_idx >= 2
+        assert display[overflow_idx - 1][0] == "blank"
+        assert display[overflow_idx - 2][0] == "entry"
+
+        rendered_lines = sidebar.render().plain.splitlines()
+        assert len(rendered_lines) <= sidebar.size.height
+        assert "+3 more pinned" in rendered_lines[-2] or any(
+            "+3 more pinned" in line for line in rendered_lines
+        )

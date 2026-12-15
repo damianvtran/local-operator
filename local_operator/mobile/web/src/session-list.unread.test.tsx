@@ -4,6 +4,7 @@
 // concurrent stream. The outcome and the state slot are separate signals.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isSessionBlockingGate, needsYouLane } from "./lib/session-sections";
 import { SessionListScreen } from "./screens/session-list";
 import type { SessionSummary } from "./types";
 
@@ -415,5 +416,28 @@ describe("SessionCard attention ladder", () => {
 		/* A row with content is untouched: no phantom blank after it. */
 		const betaLine = cardByName("Beta").children[1] as HTMLElement;
 		expect(betaLine.textContent).toBe("~");
+	});
+
+	it("ranks wedged above a stale pending gate (matching TUI catalog)", () => {
+		const wedgedWithStaleGate = summary({
+			session_id: "wedged-gate",
+			conversation_name: "Wedged gate",
+			live_state: "wedged",
+			needs_attention: true,
+			pending_kind: "approval",
+			last_user_at: 500,
+		});
+		expect(isSessionBlockingGate(wedgedWithStaleGate)).toBe(false);
+		expect(needsYouLane(wedgedWithStaleGate)).toBe(3);
+
+		sessionList = [
+			wedgedWithStaleGate,
+			summary({ session_id: "ask", conversation_name: "Open ask", asks_open: 1, ask_opened_at_ms: 200 }),
+			summary({ session_id: "urgent", conversation_name: "Urgent ping", agent_unread_at_ms: 300, agent_urgent_at_ms: 300 }),
+		];
+		render(<SessionListScreen />);
+		expect(sectionNames("needs_you")).toEqual(["Open ask", "Urgent ping", "Wedged gate"]);
+		expect(cardByName("Wedged gate").textContent).toContain("Not answering");
+		expect(cardByName("Wedged gate").textContent).not.toContain("Approval");
 	});
 });

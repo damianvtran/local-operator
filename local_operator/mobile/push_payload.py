@@ -465,13 +465,10 @@ def _needs_you_body(kind: str, detail: str) -> str:
     if prefix and lowered.startswith(prefix.lower()):
         return cleaned
     stem = prefix.rstrip(":：").strip().lower()
-    if (
-        stem
-        and lowered.startswith(stem)
-        and len(cleaned) > len(stem)
-        and cleaned[len(stem)] in (":", "：", "-", "—", "–")
-    ):
-        return cleaned
+    if stem and lowered.startswith(stem):
+        tail = cleaned[len(stem) :].lstrip()
+        if tail and tail[0] in (":", "：", "-", "—", "–"):
+            return cleaned
     return _t(detail_fn(detail=cleaned))
 
 
@@ -482,6 +479,7 @@ def completion_alert(
     previews: bool = False,
     detail: str = "",
     session_name: str = "",
+    allow_transcript_snippet: bool = True,
 ) -> dict[str, str]:
     """The alert for one single-conversation push: session name over preview or urgent detail.
 
@@ -526,9 +524,18 @@ def completion_alert(
             detail_text = detail
             if not detail_text and kind == "error" and composed.body_is_failure:
                 detail_text = composed.body
-            elif not detail_text and kind == "ask" and session_dir is not None:
+            elif (
+                allow_transcript_snippet
+                and not detail_text
+                and kind == "ask"
+                and session_dir is not None
+            ):
                 # A turn ending on a non-blocking ask (needs_user=True) can
                 # carry its assistant question snippet when previews are on.
+                # Parked ``notifications.db`` gates pass
+                # ``allow_transcript_snippet=False`` so an intentionally
+                # redacted secret prompt (``detail=""``) never leaks unrelated
+                # assistant prose from ``transcript.jsonl``.
                 snippet_composed = notifications.compose(
                     "complete", session_dir=session_dir, session_name=session_name
                 )
@@ -662,6 +669,7 @@ def completion_payload(
     urgency: str | None = None,
     detail: str = "",
     session_name: str = "",
+    allow_transcript_snippet: bool = True,
 ) -> dict[str, Any]:
     """One completion emit's payload — the ``data`` object of ADR §3.2 #2.
 
@@ -709,6 +717,7 @@ def completion_payload(
             previews=previews,
             detail=detail,
             session_name=session_name,
+            allow_transcript_snippet=allow_transcript_snippet,
         ),
         SOUND_FIELD: sound,
     }
@@ -758,6 +767,9 @@ def notification_payload(
         detail=detail,
         previews=previews,
         urgency=URGENCY_HIGH,
+        # Parked gates clear ``detail`` intentionally for secret prompts; never
+        # fall back to assistant prose from ``transcript.jsonl`` on this path.
+        allow_transcript_snippet=False,
     )
 
 

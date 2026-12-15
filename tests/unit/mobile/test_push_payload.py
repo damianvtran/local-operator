@@ -1656,6 +1656,31 @@ def test_needs_you_alert_copy_previews_on_and_off_with_prefix_dedupe(
         ]
         == "Error: HTTP 500"
     )
+    # Spaced dashes/colons after the prefix stem never double-prefix either.
+    assert (
+        completion_alert("urgent", session_dir=named, previews=True, detail="Urgent — disk full")[
+            ALERT_BODY_FIELD
+        ]
+        == "Urgent — disk full"
+    )
+    assert (
+        completion_alert("error", session_dir=named, previews=True, detail="Error — HTTP 500")[
+            ALERT_BODY_FIELD
+        ]
+        == "Error — HTTP 500"
+    )
+    assert (
+        completion_alert(
+            "approval", session_dir=named, previews=True, detail="Approval needed - rm -rf dist"
+        )[ALERT_BODY_FIELD]
+        == "Approval needed - rm -rf dist"
+    )
+    assert (
+        completion_alert(
+            "urgent", session_dir=named, previews=True, detail="Urgent deployment failed"
+        )[ALERT_BODY_FIELD]
+        == "Urgent: Urgent deployment failed"
+    )
 
     # Empty detail fallbacks + untitled title fallback ("Local Operator")
     assert completion_alert("approval", session_dir=untitled, previews=True) == {
@@ -1730,3 +1755,54 @@ def test_notification_payload_sets_urgency_high_and_validates_kind_and_urgency()
         )
     with pytest.raises(ValueError, match="unknown push urgency"):
         completion_payload(**COMPLETION_INPUT, urgency="critical")
+
+
+def test_notification_payload_ask_empty_detail_never_reads_transcript_snippet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``notification_payload`` with ``kind='ask'`` and empty ``detail`` (e.g.
+    a redacted secret gate) must emit the clean empty-detail copy and NEVER
+    pull assistant prose out of ``transcript.jsonl`` even with previews on."""
+    _names_on(monkeypatch)
+    named = _session(
+        tmp_path / "secret",
+        assistant="Private assistant prose from an earlier turn",
+        title="Deploy DB",
+    )
+
+    payload = push_payload.notification_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        item_id="n_0123456789abcdef",
+        revision=1,
+        kind="ask",
+        emit_id="e" * 32,
+        count=1,
+        sound="soft-pulse",
+        session_dir=named,
+        detail="",
+        previews=True,
+    )
+    assert payload[ALERT_FIELD] == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Question waiting. Open to answer.",
+    }
+    assert "Private assistant prose" not in payload[ALERT_FIELD][ALERT_BODY_FIELD]
+
+    # Contrast: turn-end completion with needs_user=True keeps snippet fallback.
+    turn_end = completion_payload(
+        computer="c" * 22,
+        conversation="h" * 22,
+        completion_token="tok-1",
+        kind="ask",
+        emit_id="f" * 32,
+        count=1,
+        sound="soft-pulse",
+        session_dir=named,
+        previews=True,
+        urgency=push_payload.URGENCY_HIGH,
+    )
+    assert turn_end[ALERT_FIELD] == {
+        ALERT_TITLE_FIELD: "Deploy DB",
+        ALERT_BODY_FIELD: "Question waiting: Private assistant prose from an earlier turn",
+    }
