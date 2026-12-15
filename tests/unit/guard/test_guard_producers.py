@@ -919,9 +919,12 @@ def test_status_read_carries_the_install_id_once_one_exists(root: Path, fx: _Fix
     client.guard_status(TENANT, install_id=host.install_id())
     with fx.lock:
         paths = [r["path"] for r in fx.requests if r["path"].startswith("/v1/guard/status")]
+    # Capabilities are install-specific, not grants. Pin the raw query as
+    # well as the parsed offers checked by the independent choice tests.
     assert paths == [
         f"/v1/guard/status?tenant={TENANT}",
-        f"/v1/guard/status?tenant={TENANT}&install_id={host.install_id()}",
+        f"/v1/guard/status?tenant={TENANT}&install_id={host.install_id()}"
+        "&offers=guard_work_safety_v1%2Cadvisory_processor%2Cguard_ai_review_v1",
     ]
 
 
