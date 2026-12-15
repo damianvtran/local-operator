@@ -13,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 PATH = "local_operator/session/session.py"
-PRAGMAS = 20  # the 20th: _scoped_cleanup_errors structured eval-harness error (#5282)
+PRAGMAS = 27  # +7 model-facing artifact/visual gate prompts (#5323)
 
 
 def test_session_is_pragma_clean_and_activated(i18n_check) -> None:
