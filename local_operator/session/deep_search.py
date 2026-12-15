@@ -22,29 +22,49 @@ from pathlib import Path
 from typing import BinaryIO
 
 from local_operator.session import compression
+from local_operator.session.search_relevance import (
+    literal_s,
+    query_terms,
+    topic_words,
+    word_forms,
+)
 
-_Source = tuple[Path, str | None, int, int]
-_Sources = dict[str, _Source]
-_Stamp = tuple[str, str | None, int, int]
+_Source = tuple[Path, str | None, compression.JournalFileStamp]
+SearchSources = dict[str, _Source]
+_Stamp = tuple[str, str | None, int, int, str]
 
 
 def _index_path(config_dir: Path) -> Path:
-    return config_dir / "cache" / "chat-search" / "topics-v1.sqlite3"
+    # v1 indexed raw Unicode with different word boundaries. A current file
+    # stamp in that cache says nothing about the normalized postings below.
+    return config_dir / "cache" / "chat-search" / "topics-v2.sqlite3"
+
+
+def _fts_word(word: str) -> str:
+    # Porter alone stems iOS to IO and news to new, even in quotes. Reserve
+    # '_' (never emitted by topic_words) as an in-token suffix for literal S
+    # on both sides, without sacrificing stemming or phrase offsets elsewhere.
+    return word + "_" if literal_s(word) else word
+
+
+def _fts_text(text: str) -> str:
+    # A message populates only the prompt or the response, never both.
+    return " ".join(map(_fts_word, topic_words(text))) if text else ""
 
 
 def _stamp(source: _Source) -> _Stamp:
-    path, codec, size, mtime = source
+    path, codec, (dev, ino, size, mtime) = source
     # The database already belongs to one store and the key includes the sid.
     # Never pay to resolve every journal or invalidate it for a /var ->
     # /private/var alias when clients spell the same config root differently.
-    return path.name, codec, size, mtime
+    return path.name, codec, size, mtime, f"{dev}:{ino}"
 
 
 def _manifest(db: sqlite3.Connection) -> dict[str, _Stamp]:
     return {
-        sid: (os.path.basename(path), codec, size, mtime)
-        for sid, path, codec, size, mtime in db.execute(
-            "SELECT sid, path, codec, size, mtime FROM sources"
+        sid: (os.path.basename(path), codec, size, mtime, identity)
+        for sid, path, codec, size, mtime, identity in db.execute(
+            "SELECT sid, path, codec, size, mtime, identity FROM sources"
         )
     }
 
@@ -156,7 +176,7 @@ def _create(db: sqlite3.Connection) -> None:
     options = ",content='',contentless_delete=1" if sqlite3.sqlite_version_info >= (3, 43) else ""
     db.executescript(f"""
         CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(
-            prompt, response, tokenize='porter unicode61'{options});
+            prompt, response, tokenize='porter unicode61 tokenchars ''_'''{options});
         CREATE TABLE IF NOT EXISTS docs(rowid INTEGER PRIMARY KEY, sid TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS docs_by_session ON docs(sid);
         CREATE TABLE IF NOT EXISTS sources(
@@ -182,28 +202,39 @@ def _boundary(raw: BinaryIO, size: int) -> bytes | None:
 
 
 def _index(db: sqlite3.Connection, sid: str, source: _Source) -> None:
-    path, codec, _, _ = source
+    from local_operator.resume import is_user_session
+    from local_operator.session.side_conversations import is_side
+    from local_operator.session.temporary import is_marked_path
+
+    path, codec, approved = source
     with path.open("rb") as raw, db:
-        info = os.fstat(raw.fileno())
-        size = info.st_size
-        stamp = (path.name, codec, size, info.st_mtime_ns)
-        identity = f"{info.st_dev}:{info.st_ino}"
+        # A second writer may have published a newer stamp while we waited.
         db.execute("BEGIN IMMEDIATE")
-        # A later request may have overtaken this one. Index the generation
-        # actually opened, never roll a newer publication back to an old stamp.
+        # Only this generation passed the caller's visibility checks. The path
+        # may now contain a later, temporary conversation or a private suffix.
+        # Wait for a fresh eligible scan rather than adopting the new bytes.
+        info = os.fstat(raw.fileno())
+        if compression.journal_file_stamp(info) != approved:
+            return
+        # Marks can also race the listing's file probe. Recheck only the
+        # journal about to be ingested, never the whole store on the UI path.
+        if is_marked_path(path.parent) or is_side(path.parent) or not is_user_session(path.parent):
+            return
+        size = info.st_size
+        stamp = _stamp(source)
         previous = db.execute(
             "SELECT path,codec,size,mtime,identity,boundary FROM sources WHERE sid=?", (sid,)
         ).fetchone()
         if previous:
             previous = (os.path.basename(previous[0]), *previous[1:])
-        if previous and previous[:4] == stamp:
+        if previous and previous[:5] == stamp:
             return
         offset = 0
         if (
             previous
             and codec is None
             and previous[:2] == stamp[:2]
-            and previous[4] == identity
+            and previous[4] == stamp[4]
             and previous[2] < size
             and previous[5] is not None
             and previous[5] == _boundary(raw, previous[2])
@@ -223,7 +254,7 @@ def _index(db: sqlite3.Connection, sid: str, source: _Source) -> None:
                 db.execute("INSERT INTO docs(sid) VALUES (?)", (sid,))
                 db.execute(
                     "INSERT INTO terms(rowid,prompt,response) VALUES (last_insert_rowid(),?,?)",
-                    message,
+                    (_fts_text(message[0]), _fts_text(message[1])),
                 )
         # Keep a completed *prefix* at the original stamp even when a hot
         # writer has moved past us. The next query can extend it cheaply but
@@ -232,13 +263,13 @@ def _index(db: sqlite3.Connection, sid: str, source: _Source) -> None:
         if not observed or observed[0] != path.name or not os.path.samestat(observed[1], info):
             db.rollback()
             return
-        if compression.journal_file_stamp(observed[1]) != compression.journal_file_stamp(info):
+        if compression.journal_file_stamp(observed[1]) != approved:
             if not (observed[1].st_size > size and boundary and boundary == _boundary(raw, size)):
                 db.rollback()
                 return
         db.execute(
             "INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?,?,?)",
-            (sid, *stamp, identity, boundary),
+            (sid, *stamp, boundary),
         )
 
 
@@ -251,7 +282,7 @@ def _deleted(path: Path, missing: set[str]) -> set[str]:
         return set()  # a failed listing is not evidence of deletion
 
 
-def _refresh(path: Path, sources: _Sources) -> None:
+def _refresh(path: Path, sources: SearchSources) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
@@ -280,7 +311,7 @@ def _refresh(path: Path, sources: _Sources) -> None:
 
 
 _lock = threading.Lock()
-_pending: dict[Path, _Sources] = {}
+_pending: dict[Path, SearchSources] = {}
 _worker: threading.Thread | None = None
 _searches = 0
 _gate: threading.Event | None = None
@@ -332,7 +363,7 @@ def _run() -> None:
             continue
 
 
-def _schedule(path: Path, sources: _Sources) -> None:
+def _schedule(path: Path, sources: SearchSources) -> None:
     global _worker
     with _lock:
         # One pending generation per journal, not one corpus per keystroke.
@@ -359,8 +390,6 @@ def drain() -> None:
 
 
 def _scores(db: sqlite3.Connection, ready: set[str], query: str) -> dict[str, float]:
-    from local_operator.session.search_relevance import query_terms, word_forms
-
     # Same bound as the desktop search route. Decline oversized input instead
     # of clipping a required term and silently broadening a query.
     if len(query) > 256:
@@ -373,11 +402,12 @@ def _scores(db: sqlite3.Connection, ready: set[str], query: str) -> dict[str, fl
     # Porter handles icons/icon but stems status/statuses and irregular
     # plurals differently. Expand only within that word's required group.
     groups = [
-        "(" + " OR ".join(f'"{word}"' for word in sorted(word_forms(term))) + ")" for term in terms
+        "(" + " OR ".join(f'"{_fts_word(word)}"' for word in sorted(word_forms(term))) + ")"
+        for term in terms
     ]
     expressions = [" AND ".join(groups)]
     if len(terms) > 1:
-        expressions.append('"' + " ".join(terms) + '"')
+        expressions.append('"' + " ".join(map(_fts_word, terms)) + '"')
     scores = {}
     for tier, expression in enumerate(expressions):
         hits = db.execute(
@@ -393,7 +423,7 @@ def _scores(db: sqlite3.Connection, ready: set[str], query: str) -> dict[str, fl
     return scores
 
 
-def deep_matches(config_dir: Path, sources: _Sources, query: str) -> dict[str, float]:
+def deep_matches(config_dir: Path, sources: SearchSources, query: str) -> dict[str, float]:
     """Best user-weighted message in (0, 1); adjacent multi-word phrase in (1, 2)."""
 
     path = _index_path(config_dir).absolute()

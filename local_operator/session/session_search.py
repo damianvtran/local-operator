@@ -402,7 +402,11 @@ def search_store(
     leaves the same body search available over that population.
     """
     from local_operator.resume import SearchScan
-    from local_operator.session.deep_search import deep_matches, foreground
+    from local_operator.session.deep_search import (
+        SearchSources,
+        deep_matches,
+        foreground,
+    )
 
     # Give interactive work priority over background indexing, including
     # during the initial directory walk, not just during the SQLite lookup.
@@ -422,7 +426,7 @@ def search_store(
 
         # Carry the physical generations through the same scan: late-turn matches
         # must neither re-stat the store nor admit an unreadable or stale source.
-        sources: dict[str, tuple[Path, str | None, int, int]] = {}
+        sources: SearchSources = {}
         digests = build_index(config_dir, [row.id for row in rows], scan=scan, sources=sources)
         deep = deep_matches(config_dir, sources, query)
         return search_rows(rows, query, digests=digests, soft=soft, limit=limit, deep=deep)

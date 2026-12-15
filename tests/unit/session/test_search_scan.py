@@ -16,6 +16,7 @@ import pytest
 from local_operator import resume
 from local_operator.harness.types import Message, TextContent
 from local_operator.session import archived, search_index, side_conversations, temporary
+from local_operator.session.deep_search import SearchSources
 from local_operator.session.errors import SessionStoreUnavailable
 from local_operator.session.transcript import Transcript
 
@@ -33,7 +34,7 @@ def _query(root: Path, *, include_archived: bool = False):
     rows = resume.recent_session_rows(
         root, include_opened_by=False, include_archived=include_archived, scan=scan, strict=True
     )
-    sources: dict[str, tuple[Path, str | None, int, int]] = {}
+    sources: SearchSources = {}
     digests = search_index.build_index(root, [row.id for row in rows], scan=scan, sources=sources)
     assert not scan, "observations must be consumed, not retained for another query"
     return {row.id: row for row in rows}, digests, sources
@@ -52,14 +53,29 @@ def test_restart_and_warm_search_reuse_names_and_probe_each_source_once(tmp_path
     archive.write_bytes(gzip.compress(other.read_bytes()))
     other.unlink()
 
-    cold = _query(tmp_path)
+    # On a virgin cache, absent sidecars must not cost another open for aliases.
+    read_names = search_index.read_title_names
+    name_reads = []
+
+    def track_names(directory):
+        name_reads.append(directory)
+        return read_names(directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(search_index, "read_title_names", track_names)
+        cold = _query(tmp_path)
+    assert name_reads == [first]
     rows, digests, sources = cold
     assert rows[A].opened_by is None and rows[A].name == "Workstream"
     assert rows[B].name == "compressed opener" and "Old topic" in digests[A]
     assert {row.id: row for row in resume.recent_session_rows(tmp_path)}[A].opened_by == opened_by
     for sid, source, codec in ((A, plain, None), (B, archive, "gzip")):
         info = source.stat()
-        assert sources[sid] == (source, codec, info.st_size, info.st_mtime_ns)
+        assert sources[sid] == (
+            source,
+            codec,
+            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns),
+        )
 
     # A new process has only the on-disk projections. Neither the workstream
     # attribution nor the opener-only archive should need opening even then.
@@ -211,7 +227,7 @@ def test_supplied_rows_never_use_observations_from_a_different_store(tmp_path):
     scan: resume.SearchScan = {}
     resume.recent_session_rows(first, scan=scan)
     assert scan
-    sources: dict[str, tuple[Path, str | None, int, int]] = {}
+    sources: SearchSources = {}
     assert search_index.build_index(second, [A], scan=scan, sources=sources)[A] == "two"
     assert sources[A][0].is_relative_to(second)
     assert search_index.build_index(second, [], sources=sources) == {}

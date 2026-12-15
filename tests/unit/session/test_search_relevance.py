@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from local_operator.resume import SessionRow
+from local_operator.session.search_relevance import query_terms, word_forms
 from local_operator.session.session_search import (
     RANK_BODY,
     RANK_NAME,
@@ -92,6 +93,27 @@ def test_meaningful_terms_cross_fields_without_becoming_an_or_query():
         result = search_rows(rows, query, digests=digests)
         assert [hit.row for hit in result] == [rows[3], rows[1]]
         assert result[1].body_match
+
+
+def test_request_auxiliaries_after_the_noun_are_not_part_of_the_topic():
+    rows = _rows("File attachment", "Chat search", "Search")
+    for query in (
+        "which conversation was about file attachments",
+        "which chat was about file attachments",
+        "what chat did we discuss file attachments in?",
+    ):
+        assert [hit.row for hit in search_rows(rows, query)] == [rows[0]]
+    assert query_terms("chat search") == ("chat", "search")
+    assert [hit.row for hit in search_rows(rows, "chat search")] == [rows[1]]
+
+
+def test_short_acronyms_are_not_treated_as_plurals():
+    rows = _rows("Async IO", "Mobile", "New", "HTTP")
+    for query in ("iOS", "news", "HTTPS"):
+        assert word_forms(query.lower()) == {query.lower()}
+        assert not search_rows(rows, query)
+        result = search_rows(rows, query, digests={rows[1].id: "iOS news HTTPS"})
+        assert [hit.row for hit in result] == [rows[1]]
 
 
 def test_canonical_unicode_and_casefolding_work_in_titles_and_body():

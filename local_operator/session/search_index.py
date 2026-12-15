@@ -82,11 +82,14 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from local_operator.atomic_files import atomic_write_text
 from local_operator.resume import TITLE_SIDECAR_NAME, SearchScan, read_title_names
 from local_operator.stat_cache import StatFileCache
+
+if TYPE_CHECKING:
+    from local_operator.session.deep_search import SearchSources
 
 #: Characters of prose kept per session. Enough to hold the subject matter of a
 #: long conversation's opening stretch — the part that says what the session was
@@ -367,7 +370,7 @@ def build_index(
     config_dir: Path,
     session_ids: list[str],
     *,
-    sources: dict[str, tuple[Path, str | None, int, int]] | None = None,
+    sources: SearchSources | None = None,
     scan: SearchScan | None = None,
 ) -> dict[str, str]:
     """``{session_id: digest}`` for ``session_ids``, reusing what is still valid.
@@ -375,7 +378,7 @@ def build_index(
     Only sessions whose transcript has changed since the cached entry was
     written are re-digested. An unchanged store needs only metadata probes
     after the parsed index is warm. If requested, ``sources`` receives this
-    call's readable physical sources (path, codec, size, mtime_ns) for deep
+    call's readable sources (path, codec, device/inode/size/mtime_ns) for deep
     search, never the other sessions retained in the on-disk digest cache.
     ``scan`` consumes the file stats collected by this query's row listing;
     never retain those observations or pass them across queries.
@@ -399,6 +402,8 @@ def build_index(
     prune-to-requested behaviour because the docstring sounds prudent
     reintroduces the daemon thrash.
     """
+    from local_operator.session.compression import journal_file_stamp
+
     if sources is not None:
         sources.clear()
     cached = _load(index_path(config_dir))
@@ -463,7 +468,9 @@ def build_index(
             # window (deep search runs separately). Sliced with headroom so the folded
             # names always survive the DIGEST_CHARS cap the opening stretch would
             # otherwise fill.
-            names = read_title_names(session_dir)
+            # A cold store can have no sidecars at all. Don't try to open
+            # every absent file again after the scan already established that.
+            names = read_title_names(session_dir) if title is not None else []
             if codec is None:
                 body, readable = digest_transcript_read(transcript)
             else:
@@ -487,7 +494,7 @@ def build_index(
                 "digest": digest,
             }
         if sources is not None:
-            sources[session_id] = (transcript, codec, stat.st_size, stat.st_mtime_ns)
+            sources[session_id] = (transcript, codec, journal_file_stamp(stat))
         digests[session_id] = digest
     if entries != cached:
         _save(index_path(config_dir), entries)

@@ -13,9 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from local_operator import resume
 from local_operator.session import compression
 from local_operator.session import deep_search as deep
+from local_operator.session import temporary
 from local_operator.session.search_index import SCAN_BYTES, digest_transcript
+from local_operator.session.session_search import search_store
 
 
 def _message(text: str, role: str = "user", **extras: object) -> bytes:
@@ -37,16 +40,16 @@ def _write(root: Path, sid: str, data: bytes, codec: str | None = None) -> Path:
     return path
 
 
-def _sources(root: Path, *sids: str) -> deep._Sources:
+def _sources(root: Path, *sids: str) -> deep.SearchSources:
     result = {}
     for sid in sids:
         path, codec = compression.transcript_source(root / "sessions" / sid)
         info = path.stat()
-        result[sid] = (path, codec, info.st_size, info.st_mtime_ns)
+        result[sid] = (path, codec, compression.journal_file_stamp(info))
     return result
 
 
-def _warm(root: Path, sources: deep._Sources, query: str) -> dict[str, float]:
+def _warm(root: Path, sources: deep.SearchSources, query: str) -> dict[str, float]:
     deep.deep_matches(root, sources, query)
     deep.drain()
     return deep.deep_matches(root, sources, query)
@@ -65,6 +68,39 @@ def test_unbounded_middle_recall_without_materializing_archives(tmp_path: Path, 
     # Porter stems icon, icons and iconic together, but not an arbitrary prefix.
     assert _warm(tmp_path, sources, "ico") == {}
     assert _warm(tmp_path, sources, "where was the chat about desktop icons?")["middle"] > 1
+
+
+def test_late_words_use_the_same_unicode_and_topic_boundaries_as_the_query(tmp_path: Path):
+    sid = "a" * 12
+    pad = _message("x" * (SCAN_BYTES + 1), "tool")
+    path = _write(
+        tmp_path,
+        sid,
+        _message("opener") + pad + _message("Straße Ｆｉｌｅｓ İstanbul menu_bar"),
+    )
+    assert digest_transcript(path) == "opener"
+    search_store(tmp_path, "Straße")
+    deep.drain()
+    for query in (
+        "Straße",
+        "STRASSE",
+        "Ｆｉｌｅｓ",
+        "files",
+        "İstanbul",
+        "istanbul",
+        "which conversation was about menu bar",
+        "what chat did we discuss menu bar in",
+    ):
+        assert [hit.row.id for hit in search_store(tmp_path, query)] == [sid], query
+
+
+def test_late_acronyms_and_news_do_not_match_their_stems(tmp_path: Path):
+    _write(tmp_path, "wrong", _message("Async IO new HTTP"))
+    _write(tmp_path, "right", _message("iOS news HTTPS"))
+    sources = _sources(tmp_path, "wrong", "right")
+    for query in ("ios", "news", "https", "iOS news"):
+        assert set(_warm(tmp_path, sources, query)) == {"right"}, query
+    assert deep.deep_matches(tmp_path, sources, "ios news")["right"] > 1
 
 
 def test_evidence_is_local_to_one_message_phrase_then_weighted_bm25(tmp_path: Path):
@@ -153,6 +189,78 @@ def test_append_reads_only_suffix_and_rotation_replaces_prior_terms(
     assert deep.deep_matches(tmp_path, updated, "current")
     assert not deep.deep_matches(tmp_path, updated, "earlier")
     assert not deep.deep_matches(tmp_path, updated, "newtopic")
+
+
+def test_same_size_and_mtime_replacement_retires_deleted_terms(tmp_path: Path):
+    sid = "a" * 12
+    head = _message("opener") + _message("x" * (SCAN_BYTES + 1), "tool")
+    path = _write(tmp_path, sid, head + _message("nebula nectarine"))
+    before = path.stat()
+    search_store(tmp_path, "nectarine")
+    deep.drain()
+    assert [hit.row.id for hit in search_store(tmp_path, "nectarine")] == [sid]
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(head + _message("nebula raspberry"))
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    replacement.replace(path)
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert not os.path.samestat(before, after)
+    assert not search_store(tmp_path, "nectarine")
+    deep.drain()
+    assert not search_store(tmp_path, "nectarine")
+    assert [hit.row.id for hit in search_store(tmp_path, "raspberry")] == [sid]
+
+
+@pytest.mark.parametrize("change", ["temporary", "hidden", "append"])
+def test_queued_source_needs_both_the_approved_stamp_and_visibility(tmp_path: Path, change: str):
+    sid = "b" * 12
+    path = _write(tmp_path, sid, _message("privateword"))
+    queued = _sources(tmp_path, sid)
+    if change == "temporary":
+        assert temporary.write_mark(tmp_path, sid, True, by="tui").ok
+    elif change == "hidden":
+        resume.mark_session_origin(path.parent, resume.ORIGIN_SUBAGENT)
+    else:
+        # No marker to catch this case: an approved path isn't approval to
+        # read a different generation even if the chat is still visible.
+        with path.open("ab") as out:
+            out.write(_message("later"))
+    deep.deep_matches(tmp_path, queued, "privateword")
+    deep.drain()
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        assert not deep._manifest(db)
+
+
+@pytest.mark.parametrize("when", ["queued", "open"])
+def test_a_queued_generation_never_persists_later_temporary_prose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+):
+    sid = "b" * 12
+    path = _write(tmp_path, sid, _message("public"))
+    paused, release = threading.Event(), threading.Event()
+    target = "_index" if when == "queued" else "_message"
+    original = getattr(deep, target)
+
+    def pause(*args):
+        paused.set()
+        release.wait(timeout=10)
+        return original(*args)
+
+    monkeypatch.setattr(deep, target, pause)
+    try:
+        assert search_store(tmp_path, "public")
+        assert paused.wait(timeout=10)
+        assert temporary.write_mark(tmp_path, sid, True, by="tui").ok
+        with path.open("ab") as out:
+            out.write(_message("postmarklychee"))
+    finally:
+        release.set()
+        deep.drain()
+    assert not search_store(tmp_path, "postmarklychee")
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        hits = db.execute("SELECT rowid FROM terms WHERE terms MATCH 'postmarklychee'")
+        assert not hits.fetchall()
 
 
 def test_append_during_scan_commits_a_bounded_prefix_for_next_refresh(

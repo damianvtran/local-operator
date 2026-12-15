@@ -34,18 +34,27 @@ _FILLER = frozenset(
 _REQUEST = re.compile(
     r"^(?:(?:can|could|would) you )?(?:please )?(?:(?:find|show|locate|remember) (?:me )?)?"
     r"(?:(?:where|which|what|when) (?:was |is |did we )?)?(?:the |our |my |that )?"
-    r"(?:chat|conversation|session|thread)s? (?:about|on|where|in which|regarding|with) "
+    r"(?:chat|conversation|session|thread)s? "
+    r"(?:(?:(?:was|were|is|are) )?(?:about|on|where|in which|regarding|with)"
+    r"|(?:did|do|have) (?:we|i|you)) "
     r"|^(?:find|show|tell) (?:me )?(?:what|where|when|how) "
 )
 
 
 def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
+    # Casefolding dotted capital I produces i + a combining dot. It must not
+    # split İstanbul into the filler 'i' and a new word 'stanbul'.
+    return unicodedata.normalize("NFKC", text).casefold().replace("i\u0307", "i")
+
+
+def topic_words(text: str) -> list[str]:
+    """One vocabulary for raw messages and queries, before request filtering."""
+    return _WORD.findall(_fold(text))
 
 
 def query_terms(query: str) -> tuple[str, ...]:
     """Distinct required subject words, never an empty AND for an all-filler query."""
-    words = _WORD.findall(_fold(query))
+    words = topic_words(query)
     topic = _REQUEST.sub("", " ".join(words)).split()
     content = [word for word in topic if word not in _FILLER]
     return tuple(dict.fromkeys(content or words))
@@ -74,9 +83,21 @@ def _plural(word: str) -> str:
     return word + "s"
 
 
+# Don't infer a plural from iOS, news or HTTPS. For short stems, admit known
+# everyday software nouns rather than guessing whether an acronym ends in S.
+_SHORT_PLURALS = frozenset("apps bugs docs jobs keys logs tabs tags".split())
+_VOWEL = re.compile("[aeiou]")
+
+
+def literal_s(word: str) -> bool:
+    return word.endswith("s") and (
+        (len(word) <= 4 and word not in _SHORT_PLURALS) or not _VOWEL.search(word)
+    )
+
+
 def word_forms(term: str) -> set[str]:
     """Expand whole English words, not arbitrary suffix stems or identifiers."""
-    if not (term.isascii() and term.isalpha()) or len(term) < 2:
+    if not (term.isascii() and term.isalpha()) or len(term) < 3 or literal_s(term):
         return {term}
     if term in _SINGULAR:
         singular = _SINGULAR[term]
@@ -88,7 +109,10 @@ def word_forms(term: str) -> set[str]:
         singular = term[:-1]
     else:
         singular = term
-    forms = {term, singular, _plural(singular), _IRREGULAR.get(singular, singular)}
+    forms = {term, singular, _IRREGULAR.get(singular, singular)}
+    plural = _plural(singular)
+    if not literal_s(plural):
+        forms.add(plural)
     # The reverse of -ies isn't unique: policy/policies but movie/movies.
     if term.endswith("ies"):
         forms.add(term[:-1])
@@ -187,8 +211,10 @@ class _Index:
             if not self.postings[word]:
                 del self.postings[word]
                 for buckets, key in ((self.starts, word[:2]), (self.ends, word[-2:])):
-                    buckets[key].remove(word)
-                    if not buckets[key]:
+                    bucket = buckets[key]
+                    assert word in bucket  # each posting owns both prefix and suffix entries
+                    bucket.discard(word)
+                    if not bucket:
                         del buckets[key]
 
     def sync(self, rows: Sequence[SessionRow], digests: dict[str, str]) -> None:
@@ -222,7 +248,7 @@ class _Index:
                 self.postings[word][sid] = field
 
     def _corrections(self, term: str, *, confident_only: bool) -> set[str]:
-        if len(term) < 4 or not term.isalpha():
+        if len(term) < 4 or not term.isalpha() or literal_s(term):
             return set()
         # A single edit preserves the first OR last two letters. The sole
         # exception is swapping the middle pair of a four-letter word.
