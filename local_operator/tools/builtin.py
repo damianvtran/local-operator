@@ -42295,3 +42295,10 @@ async def execute_notify(
         logger.exception("notify: the inbox write failed")
         return _error(tool_call_id, "notify", "the inbox could not be written; nothing was posted.")
     return _text(tool_call_id, "notify", sentence)
+
+
+def build_computer_tool(context: ToolContext | None) -> AgentTool | None:
+    """Advertise the ``computer`` tool when the native Computer host is advertisable."""
+    from local_operator.computer_use.tool import build_computer_tool as _build
+
+    return _build(context)

@@ -8340,6 +8340,8 @@ class Session:
         # the first prompt remains a transition. Inventory replacement is not an
         # authority change: unchanged authority must preserve refresh_tools exactly.
         self._notify_authority_available = self._notify_tool_callable() is not None
+        self._computer_worker: Any = None
+        self._computer_host_advertisable = self._computer_tool_advertisable()
         self._merge_capability_tools()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
@@ -26152,6 +26154,63 @@ class Session:
                 [tool for tool in self._tools if tool.name != "notify"], republish=False
             )
 
+    def _computer_tool_advertisable(self) -> bool:
+        """Cheap file-only predicate: whether Local Operator Computer host.json is live."""
+        try:
+            from local_operator.computer_use import state as computer_state
+
+            return computer_state.advertisable(self._config_dir)
+        except Exception:  # noqa: BLE001 - discovery never breaks session turns
+            return False
+
+    def _ensure_computer_worker(self) -> Any:
+        """Return the session-owned ComputerUseWorkerController (created lazily)."""
+        if self._computer_worker is None:
+            from local_operator.computer_use.worker import ComputerUseWorkerController
+
+            self._computer_worker = ComputerUseWorkerController(
+                session_id=self._session_id,
+                config_dir=self._config_dir,
+                parent_session=self,
+            )
+        return self._computer_worker
+
+    def _reconcile_computer_tool(self) -> None:
+        """Apply external Local Operator Computer discovery changes at turn boundaries.
+
+        Mirrors :meth:`_reconcile_notify_tool`: only an observed transition in
+        ``host.json`` liveness modifies the session's tool inventory, so a
+        caller's explicit ``refresh_tools`` replacement is preserved while a
+        companion started (or stopped) mid-session takes effect on the next turn.
+        """
+        available = self._computer_tool_advertisable()
+        if available == self._computer_host_advertisable:
+            return
+        self._computer_host_advertisable = available
+        present = any(tool.name == "computer" for tool in self._tools)
+        if available:
+            if not present:
+                self._merge_capability_tools(("computer",))
+        elif present:
+            self.refresh_tools(
+                [tool for tool in self._tools if tool.name != "computer"], republish=False
+            )
+
+    async def _cleanup_computer_use_turn(
+        self,
+        *,
+        turn_id: str | None = None,
+        cancel_workers: bool = False,
+    ) -> None:
+        """Release any direct computer lease at turn end/cancel; never raises."""
+        controller = getattr(self, "_computer_worker", None)
+        if controller is None:
+            return
+        try:
+            await controller.cleanup_turn(turn_id=turn_id, cancel_workers=cancel_workers)
+        except Exception:  # noqa: BLE001 - turn teardown must never mask primary error
+            logger.debug("computer-use turn cleanup failed", exc_info=True)
+
     def _notify_tool_callable(self) -> Callable[..., Awaitable[str]] | None:
         """The deliberate-notify door: inbox reachability plus reporting authority.
 
@@ -29904,6 +29963,7 @@ class Session:
             # Local CLI grants/revocations are external to this live owner;
             # apply them before either prompt inventory or wire tools freeze.
             self._reconcile_notify_tool()
+            self._reconcile_computer_tool()
             # This turn has published nothing yet, so the first provider call
             # below captures the inventory as it stands NOW — with the web-tool
             # reconcile above already applied — and every later call in the turn
@@ -31026,6 +31086,15 @@ class Session:
             # the claim that all three cases are one).
             self._discard_queued_notices()
             self._finalize_completion_verification_turn()
+            # Release any direct desktop input/stream lease acquired during this
+            # attention turn (and cancel workers if the turn was aborted/cancelled).
+            _turn_aborted = bool(
+                getattr(self, "_signal", None) is not None and self._signal.aborted
+            )
+            await self._cleanup_computer_use_turn(
+                turn_id=getattr(self._context.tool_context, "send_turn_id", None),
+                cancel_workers=_turn_aborted,
+            )
             self._signal = None
             self._is_streaming = False
             # WAKE-DEFERRAL end stamp: only a turn that admitted an operator
@@ -32311,6 +32380,13 @@ class Session:
             # cannot see different answers. ``None`` keeps the tool absent.
             bridge_runtime=self.bridge_runtime,
             bridge_session_agent_display=getattr(self, "_bridge_session_agent_display", None),
+            computer_worker=(
+                self._ensure_computer_worker()
+                if self._computer_worker is not None
+                or self._computer_host_advertisable
+                or any(tool.name == "computer" for tool in self._tools)
+                else None
+            ),
             delegated_tools={
                 tool.name: tool for tool in self._tools if tool.name.startswith("mcp__")
             },
@@ -53601,6 +53677,20 @@ class Session:
                 from local_operator.ui_console.backend import cleanup_owner_completed
 
                 await cleanup_owner_completed(self._session_id, self._config_dir)
+                # Cancel any running computer-use workers and release leases held
+                # by this session (best-effort; never masks primary teardown).
+                if getattr(self, "_computer_worker", None) is not None:
+                    try:
+                        await self._computer_worker.dispose()
+                    except Exception:  # noqa: BLE001
+                        logger.debug("computer-use controller disposal failed", exc_info=True)
+                    self._computer_worker = None
+                else:
+                    from local_operator.computer_use.backend import (
+                        release_session_lease_best_effort,
+                    )
+
+                    await release_session_lease_best_effort(self._session_id, root=self._config_dir)
             finally:
                 # Own finally: a fault in the notice flush or console cleanup must
                 # not leak this session's servers (the reap never raises itself).

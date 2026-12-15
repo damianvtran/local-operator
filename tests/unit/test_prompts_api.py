@@ -896,6 +896,11 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
     from local_operator.tools import music_tool
 
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
+    # `computer` is createIf-gated on a live companion host.json discovery
+    # record a bare CI host does not hold — presence-only stub.
+    from local_operator.computer_use import state as computer_use_state
+
+    monkeypatch.setattr(computer_use_state, "advertisable", lambda *a, **k: True)
 
     tools = create_tools(
         ToolContext(

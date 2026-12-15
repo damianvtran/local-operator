@@ -5687,6 +5687,8 @@ async def _construct_child_session(
                 builtin_names.append(name)
         if "hub" not in builtin_names:
             builtin_names.append("hub")
+        if surface is not None and surface.ceiling is not None:
+            builtin_names = [name for name in builtin_names if name in surface.ceiling]
         tools = create_tools(tool_context, enabled=builtin_names, **intent_kwargs)
     elif inherited_names is not None:
         # Rebuilding default tools is not inheritance when the parent actually

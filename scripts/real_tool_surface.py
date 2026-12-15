@@ -403,6 +403,19 @@ def _forced_music_backend() -> Iterator[None]:
         music_tool.radient_available = saved
 
 
+@contextmanager
+def _forced_computer_backend() -> Iterator[None]:
+    """Measure ``computer`` deterministically without requiring a running companion."""
+    from local_operator.computer_use import state as computer_state
+
+    saved = computer_state.advertisable
+    computer_state.advertisable = lambda *args, **kwargs: True
+    try:
+        yield
+    finally:
+        computer_state.advertisable = saved
+
+
 def build_real_tools(cwd: str, *, child: bool = False) -> list[AgentTool]:
     """The default tool set as a fully-capable session would advertise it.
 
@@ -425,6 +438,7 @@ def build_real_tools(cwd: str, *, child: bool = False) -> list[AgentTool]:
         _forced_music_backend(),
         _forced_integrations_backend(),
         _forced_guard_backend(),
+        _forced_computer_backend(),
     ):
         context = build_real_tool_context(cwd)
         if child:

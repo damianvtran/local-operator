@@ -3868,7 +3868,7 @@ _HTTP_CLIENTS = re.compile(
 )
 _NETWORK_TOOLS = frozenset({"web_fetch", "browser", "web_search"})
 #: Tools whose arguments are code or a command that RUNS: scanned whole.
-_EXECUTING_TOOLS = frozenset({"bash", "eval", "console"})
+_EXECUTING_TOOLS = frozenset({"bash", "eval", "console", "computer"})
 #: For every other tool only these argument keys are scanned (the file or URL
 #: it touches), so writing, editing or grepping source that merely MENTIONS a
 #: Guard name -- lop's own Guard modules do -- is not refused.

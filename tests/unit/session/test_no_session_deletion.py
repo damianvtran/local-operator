@@ -5489,6 +5489,41 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() "
         "checks; never deletes directories or touches sessions/.",
     ),
+    # -- Local Operator Computer companion state, policy store, and trajectory artifacts --
+    (
+        "local_operator/computer_use/cli.py::_cmd_stop",
+        "<path>.remove",
+        "Calls state_store.remove(), unlinking only the machine-local "
+        "<config_dir>/run/computer-use/host.json FILE; never touches sessions/.",
+        2,
+    ),
+    (
+        "local_operator/computer_use/state.py::remove",
+        "<path>.remove",
+        "Delegates to browser_bridge.state.remove(..., dirname='run/computer-use', "
+        "filename='host.json'), unlinking only that machine-local discovery FILE; "
+        "never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/policy.py::_atomic_write_0600",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .*.tmp FILE onto "
+        "<config_dir>/computer-use-policy.json or <config_dir>/run/computer-use/policy.key; "
+        "never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/policy.py::_atomic_write_0600",
+        "<path>.unlink",
+        "Removes only this call's own failed mkstemp .*.tmp FILE under <config_dir>; "
+        "unlink refuses directories and never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/trajectory.py::TrajectoryStore.save_screenshot_artifact",
+        "<path>.unlink",
+        "Removes only this call's own failed screenshot FILE under "
+        "<session_dir>/computer-use/artifacts/<worker_id>/; unlink refuses directories "
+        "and never removes a session directory.",
+    ),
 )
 
 

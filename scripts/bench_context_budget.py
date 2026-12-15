@@ -1975,7 +1975,13 @@ CHARS_PER_BILLED_TOKEN = 2.78
 #     = +158 chars = ~+57 billed; the ceiling moves by exactly that, keeping
 #     main's 16 of headroom. The child arm does not carry `ask`: unchanged at
 #     76,638 chars on both.
-BUDGET_BILLED_TOKENS = 32_217
+# RAISED 32,217 -> 32,322 (+105 billed) for the deferred ``computer`` tool's
+# inventory phrase and ``guide://computer`` entry (createIf-gated on host.json,
+# schema held off-wire via DEFERRED_TOOLS). Measured on this branch with both
+# prose lines trimmed:
+#   top head    89,812 chars = ~32,306 billed (keeps 16 tokens of headroom)
+#   child head  77,204 chars = ~27,771 billed (PASS under 27,815, 44 headroom)
+BUDGET_BILLED_TOKENS = 32_322
 
 #: The SUBAGENT ceiling (``--kind child``), in billed tokens. Same ratchet rules
 #: as ``BUDGET_BILLED_TOKENS`` above. It is a separate number because a child's
