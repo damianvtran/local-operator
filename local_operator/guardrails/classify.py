@@ -2507,7 +2507,7 @@ def _remnant_shed_entries(
         or tracked.declaration_names is None
         or not _next_env_untracked_on_disk(real, next_env, tracked.declaration_names)
     ):
-        shed.remove(_REMNANT_NEXT_ENV)
+        return shed - {_REMNANT_NEXT_ENV}, next_env
     return shed, next_env
 
 
