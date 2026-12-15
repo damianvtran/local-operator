@@ -42,7 +42,8 @@ import {
 } from "../lib/quiet-groups";
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
-import type { TranscriptEntry } from "../types";
+import type { TodoPhase, TranscriptEntry } from "../types";
+import { useInlineTodos } from "./inline-todos";
 import {
 	bridgeReceiptSenderOf,
 	certifiedPeerCycleMemberIds,
@@ -633,8 +634,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 }
 
 function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
+	progress, items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
 }: {
+	progress?: ReadonlyMap<string, ReactNode>;
 	items: readonly CondenseEntry[];
 	liveTextIds: ReadonlySet<string>;
 	pid: string;
@@ -657,6 +659,7 @@ function CondensedRows({
 					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
 				</div>
 				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
+				{progress?.get(rowKey(item.entry))}
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
@@ -670,6 +673,7 @@ function CondensedRows({
 				open={openRuns.has(item.segment.key)}
 				activeFallbackElapsedS={seeded ? Math.max(activeFallbackElapsedS ?? 0, pendingSeed.elapsedS) : activeFallbackElapsedS}
 				inheritsPendingClock={seeded}
+				progress={progress?.size ? item.segment.segmentIds.map(id => progress.get(id)).find(Boolean) : null}
 				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
 			>
 				{children}
@@ -964,6 +968,7 @@ function SeamLine() {
 export function Transcript({
 	pid,
 	entries,
+	todos,
 	jobId,
 	scrollKey = `${pid}:${jobId ?? "root"}`,
 	pending = [],
@@ -987,6 +992,7 @@ export function Transcript({
 }: {
 	pid: string;
 	entries: TranscriptEntry[];
+	todos?: TodoPhase[];
 	inlineUi?: InlineUiMessages;
 	jobId?: string;
 	scrollKey?: string;
@@ -1488,6 +1494,28 @@ export function Transcript({
 		renderItems.push(item);
 	}
 	const pagedItems = renderItems.slice(-windowSize);
+	const inline = useInlineTodos({
+		entries: merged, todos, scope: scrollKey,
+		complete: !cappedProjection || (!hasMore && !detachedOpener),
+		live: effectiveActiveTurn && !pending.length, blocked: activeBlocked,
+		onPress: button => {
+			const el = scrollRef.current;
+			if (!el) return;
+			pressedHeaderRef.current = {
+				id: button.id, sel: `#${CSS.escape(button.id)}`,
+				top: button.getBoundingClientRect().top - el.getBoundingClientRect().top,
+			};
+			pinnedRef.current = false;
+			// A step owns only its open state; the scroller must still get a
+			// layout pass to hold that pressed row, just like a trace disclosure.
+			setContentResized(n => n + 1);
+		},
+	});
+	// Only a compact working bar follows the live plan. An open rail can
+	// itself contain the newest visible update (including a peer message).
+	const last = pagedItems.at(-1);
+	const beforeBar = last?.kind === "turn" && !openRuns.has(last.segment.key) && !last.segment.focusHeld && (last.segment.active ||
+		(last.segment.turnActive && last.segment.facts.activeTool !== null));
 	/* THE SLOT AND THE SEAM. Rows the reader cannot see sit between the pinned
 	   opener and the oldest MOUNTED row in two shapes: held but outside the window
 	   (`windowHidden`) and not fetched yet (`hasMore`). Both are directly under the
@@ -1791,8 +1819,10 @@ export function Transcript({
 		userPagedRef.current = true;
 		const el = scrollRef.current;
 		if (!el) return;
-		pinnedRef.current =
-			el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+		// One row back in a plan is already deliberate reading. Use the same
+		// subpixel tail tolerance as followScrollTop, not the normal 48px band.
+		const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+		pinnedRef.current = el.querySelector("[data-inline-todos], [data-todo-progress]") ? gap <= 1 : gap < 48;
 		/* Back at the tail by ANY means — a flick, a drag, the chip's own jump,
 		   the keyboard re-pinning — so the way back is no longer needed, and the
 		   content key to measure new arrivals against is the one they are seeing. */
@@ -1850,7 +1880,8 @@ export function Transcript({
 	   reader moved by the rung's height). When the row the reader was nearest
 	   is gone (it was the one the window dropped), the next-nearest surviving
 	   row answers instead; when nothing survives, nothing is written. */
-	type AnchorRow = { id: string; top: number; bottom: number };
+	type AnchorRow = { id: string; top: number; bottom: number; step: boolean };
+	const previousScrollMax = useRef(0);
 	const anchorRows = useRef<AnchorRow[] | null>(null);
 	const prevFollowScrollTop = useRef(0);
 	const prevReserve = useRef(0);
@@ -1882,9 +1913,12 @@ export function Transcript({
 		const shiftRows = (shift: number) => {
 			for (const row of rows) { row.top -= shift; row.bottom -= shift; }
 		};
-		for (const candidate of el.querySelectorAll("[data-completion-anchor]")) {
+		// A reader inside a long plan is anchored to their step, not the
+		// nearest prose outside it when an external update inserts text above.
+		for (const candidate of el.querySelectorAll("[data-completion-anchor], [data-todo-anchor]")) {
 			const rect = candidate.getBoundingClientRect();
-			rows.push({ id: candidate.getAttribute("data-completion-anchor") ?? "", top: rect.top - box.top, bottom: rect.bottom - box.top });
+			const id = candidate.getAttribute("data-completion-anchor") ?? `todo:${candidate.id}`;
+			rows.push({ id, top: rect.top - box.top, bottom: rect.bottom - box.top, step: candidate.hasAttribute("data-todo-anchor") });
 		}
 		const pressed = pressedHeaderRef.current;
 		if (pressed) {
@@ -1922,18 +1956,31 @@ export function Transcript({
 					reserveEdge,
 				});
 				if (next !== null) {
-					el.scrollTop = next;
+					// The working bar can vanish below the plan at the same time
+					// prose lands above it. If holding the step would hit the end,
+					// keep the reader's prior gap instead of re-enabling tail follow.
+					const gap = previousScrollMax.current - scrollTop;
+					el.scrollTop = row.step && !pinnedRef.current && gap > 1 && max - next <= 1
+						? Math.max(0, max - gap) : next;
 					/* The recorded offsets describe the frame the writer just
 					   left: a scroll write moves every row by the same amount. */
-					const shift = next - scrollTop;
-					shiftRows(shift);
+					shiftRows(el.scrollTop - scrollTop);
 				}
 			}
 		}
+		// Holding a disclosure temporarily unpins the tail. A short plan can
+		// expand or settle without a scroll event, leaving a stale jump button
+		// over the answer. Reconcile only at the actual tail, not a line above.
+		if (!pinnedRef.current && (inline.current || inline.receipts.size) && max - el.scrollTop <= 1) {
+			pinnedRef.current = true;
+			pinnedGrowthRef.current = growthSignal;
+			setJumpChip(false);
+		}
 		anchorRows.current = rows;
+		previousScrollMax.current = max;
 		prevFollowScrollTop.current = el.scrollTop;
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, contentResized]);
+	}, [topInset, older, windowSize, entries, pending, hasMore, loadingOlder, visibleItems, openRuns, inline.expanded, contentResized]);
 
 	/* The chip's jump: back to the tail, re-engaging the follow exactly as a
 	   flick to the bottom would — the scroller's own `onScroll` then keeps the
@@ -2042,19 +2089,25 @@ export function Transcript({
 				{slotState !== null ? <HistorySlot state={slotState} onActivate={onSlot} /> : null}
 				{detachedOpener ? <div data-detached-opener="true"><Entry entry={detachedOpener} pid={pid} overlay={overlayFor(detachedOpener)} /></div> : null}
 				{seamOpen ? <SeamLine /> : null}
-				{pagedItems.map((item) => {
+				{/* One flat keyed list keeps the plan and existing work bars mounted
+				    when a new paragraph or a working bar changes their order. */}
+				{pagedItems.flatMap<ReactNode>((item) => {
 					if (item.kind === "quiet") {
-						return <RowBoundary key={item.key}>
+						const quiet = <RowBoundary key={item.key}>
 							<QuietGroupRow group={item.group} partial={headCut && item.group.rowIds[0] === (merged[0] ? rowKey(merged[0]) : undefined)}>
 								{item.group.rowIds.map((id) => {
 									const member = merged.find((entry) => rowKey(entry) === id);
 									return member ? transcriptRow(member, true) : null;
 								})}
 							</QuietGroupRow>
+							{item.group.rowIds.map(id => inline.receipts.get(id))}
 						</RowBoundary>;
+						return item === last && inline.current ? [quiet, inline.current] : quiet;
 					}
-					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
+					const row = <CondensedRows progress={inline.receipts} liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
 						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} />;
+					if (item !== last || !inline.current) return row;
+					return beforeBar ? [inline.current, row] : [row, inline.current];
 				})}
 				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} stilled={activeBlocked} /> : null}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}

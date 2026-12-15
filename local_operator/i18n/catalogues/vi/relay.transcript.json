@@ -55,5 +55,12 @@
   "relay.transcript.tool_group.past_web": "{count, plural, =1 {Đã tìm trên web} other {Đã tìm trên web # lần}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, other {Đã tìm kiếm # lần}}",
   "relay.transcript.tool_group.past_tasks": "{count, plural, other {Đã chạy # tác vụ}}",
-  "relay.transcript.checklist_failed": "Không thể cập nhật danh sách kiểm tra này. Hãy thử lại."
+  "relay.transcript.checklist_failed": "Không thể cập nhật danh sách kiểm tra này. Hãy thử lại.",
+  "relay.transcript.todos.progress": "{closed, number}/{total, plural, other {# việc}}",
+  "relay.transcript.todos.active": "Đang thực hiện",
+  "relay.transcript.todos.paused": "Đã tạm dừng",
+  "relay.transcript.todos.pending": "Đang chờ",
+  "relay.transcript.todos.done": "Đã hoàn tất",
+  "relay.transcript.todos.blocked": "Bị chặn",
+  "relay.transcript.todos.dropped": "Đã bỏ"
 }

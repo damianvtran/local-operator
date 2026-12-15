@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "relay.transcript",
-  "history_sha256": "b5d805d02c3864f8c1ed6ce299d92cbf7d17558436a9fd1b8e5408e7a824668a",
+  "history_sha256": "312dd3191f997401a0a6ca21c21c38dff9ecd167a667be380f06ec332f4f9fa8",
   "entries": [
     {
       "locale": "hi",
@@ -284,6 +284,42 @@
       "status": "passed",
       "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
       "note": "One addition vs 6607277d0268. चेकलिस्ट and अपडेट are familiar loans. नहीं हो सकी agrees in the feminine, and फिर कोशिश करें। is a polite retry with a danda. Exact render_record; 33 Rich cells, no cap. No app layout claim."
+    },
+    {
+      "locale": "hi",
+      "namespace": "relay.transcript",
+      "source_sha256": "2fa2f42a4b0aff87d8630fffc796bb047b5f1028eed7913c271490efd16c9d27",
+      "target_sha256": "7e820a27664e54d294c4ae79f0d1a3a61d0366a50e107441c394bc61fa126181",
+      "context_sha256": "7efb3e005f38758d9d3212482039e2786d016df03ffbb31fa38216c8c6dc1c2e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "1c709a16978f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "provenance": "Identity and actual model from manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "795366f6850e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.transcript.todos.progress",
+        "relay.transcript.todos.active",
+        "relay.transcript.todos.paused",
+        "relay.transcript.todos.pending",
+        "relay.transcript.todos.done",
+        "relay.transcript.todos.blocked",
+        "relay.transcript.todos.dropped"
+      ],
+      "note": "R1: 7 new keys. Direct-count कार्य stays invariant. रुका हुआ is paused, अटका blocked, छोड़ा गया dropped rather than पूरा हुआ. Latin digits with Indian grouping. Evidence: i18n/audits/evidence/hi/relay.transcript/inline-relay-todos-795366f6850e/record.json"
     }
   ]
 }

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "relay.transcript",
-  "history_sha256": "f1366db1a1279c8e678dd003a67b1cfddc7257dd098a037acb0b20e2591efc61",
+  "history_sha256": "28761ac9f541aa734532468d600dc0b89343e87f794610d339c70d5e7dd3c45d",
   "entries": [
     {
       "locale": "zh-CN",
@@ -284,6 +284,42 @@
       "status": "passed",
       "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
       "note": "One addition vs 6607277d0268. 任务列表 identifies the task list. 无法更新 states the failure; 请重试 gives the next step with one 请 and full-width stops. Exact render_record; 28 Rich cells, no cap. No app layout claim."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.transcript",
+      "source_sha256": "2fa2f42a4b0aff87d8630fffc796bb047b5f1028eed7913c271490efd16c9d27",
+      "target_sha256": "d43b928a36d5785b6ea1939d836a4f7573466354ef31c72f710f453870cad146",
+      "context_sha256": "7efb3e005f38758d9d3212482039e2786d016df03ffbb31fa38216c8c6dc1c2e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "1c709a16978f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "provenance": "Identity and actual model from manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "795366f6850e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.transcript.todos.progress",
+        "relay.transcript.todos.active",
+        "relay.transcript.todos.paused",
+        "relay.transcript.todos.pending",
+        "relay.transcript.todos.done",
+        "relay.transcript.todos.blocked",
+        "relay.transcript.todos.dropped"
+      ],
+      "note": "R1: 7 new keys. 项待办 uses the item classifier without digit padding. 已暂停, 待处理 and 受阻 distinguish open states; 已取消 is not 已完成. No directive or sentence stop. Evidence: i18n/audits/evidence/zh-CN/relay.transcript/inline-relay-todos-795366f6850e/record.json"
     }
   ]
 }

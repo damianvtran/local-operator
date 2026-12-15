@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "relay.transcript",
-  "history_sha256": "8bf4bb9ae8de4c843a490f3504c07d7dc605f81bb8c113139c73bb82bc56cd74",
+  "history_sha256": "b66f1a587c47273da06b19dbd4c796336e57752deab121eb69504e01119f88ff",
   "entries": [
     {
       "locale": "vi",
@@ -284,6 +284,42 @@
       "status": "passed",
       "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
       "note": "One addition vs 6607277d0268. Danh sách kiểm tra denotes a checklist. Không thể cập nhật reports failure, and Hãy thử lại prompts a retry without a formal salutation. Exact render_record; 55 Rich cells, no cap. No app layout claim."
+    },
+    {
+      "locale": "vi",
+      "namespace": "relay.transcript",
+      "source_sha256": "2fa2f42a4b0aff87d8630fffc796bb047b5f1028eed7913c271490efd16c9d27",
+      "target_sha256": "05d80fa123309ba40f75417eda46b9ad161b9cff7bd2af4595d9251f2b6c89fb",
+      "context_sha256": "7efb3e005f38758d9d3212482039e2786d016df03ffbb31fa38216c8c6dc1c2e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "1c709a16978f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "provenance": "Identity and actual model from manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "795366f6850e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.transcript.todos.progress",
+        "relay.transcript.todos.active",
+        "relay.transcript.todos.paused",
+        "relay.transcript.todos.pending",
+        "relay.transcript.todos.done",
+        "relay.transcript.todos.blocked",
+        "relay.transcript.todos.dropped"
+      ],
+      "note": "R1: 7 new keys. Invariant việc; Đang chờ is waiting, Đã tạm dừng paused, Bị chặn blocked. Đã bỏ does not claim Đã hoàn tất. Natural NFC status fragments. Evidence: i18n/audits/evidence/vi/relay.transcript/inline-relay-todos-795366f6850e/record.json"
     }
   ]
 }

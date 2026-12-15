@@ -1178,6 +1178,30 @@ def _tool_row_details(
     details: dict[str, Any] = {}
     if args:
         details["args"] = {k: _compact(str(v), TOOL_ARGS_CHARS) for k, v in args.items()}
+        if tool_name == "todo":
+            # Phase selectors are exact, including surrounding whitespace. A
+            # clipped selector might itself name another group, so explicitly
+            # distinguish the audit preview from a replayable phase name.
+            phase = args.get("phase")
+            if isinstance(phase, str):
+                if len(phase) > TOOL_ARGS_CHARS:
+                    phase = phase[: TOOL_ARGS_CHARS - 1] + "…"
+                    details["todo_phase_truncated"] = True
+                details["args"]["phase"] = phase
+            # Keep the args map string-valued for older readers, but use JSON
+            # rather than Python repr for replayable lists. Exact title matching
+            # needs internal whitespace; a cut JSON value is deliberately invalid.
+            for key in ("items", "phases"):
+                value = args.get(key)
+                if isinstance(value, list):
+                    encoded = json.dumps(
+                        value, ensure_ascii=False, separators=(",", ":"), default=str
+                    )
+                    details["args"][key] = (
+                        encoded
+                        if len(encoded) <= TOOL_ARGS_CHARS
+                        else encoded[: TOOL_ARGS_CHARS - 1] + "…"
+                    )
         if tool_name == "bridge":
             # The phone renders a bridge message's body as MARKDOWN, and
             # ``_compact`` flattens every newline - a list or a paragraph break
@@ -2385,6 +2409,18 @@ def cap_projection_frame(
             if legacy_custom_kind:
                 preserved["custom_kind"] = legacy_custom_kind
             entry["details"] = preserved
+        elif entry.get("kind") == "tool" and entry.get("tool_name") == "todo":
+            # Even when the audit payload cannot fit, distinguish the last
+            # successful writer of the session list from a later read. Keep
+            # only the operation, never item titles or arbitrary arguments.
+            args = raw_details.get("args")
+            op = args.get("op") if isinstance(args, dict) else None
+            entry["details"] = (
+                {"args": {"op": op}}
+                if entry.get("tool_state") == "done"
+                and op in ("init", "add", "start", "done", "block", "drop")
+                else {}
+            )
         elif entry.get("kind") == "tool" and entry.get("tool_name") in _TIER3_MEDIA_TOOLS:
             entry["details"] = {
                 key: value
@@ -5591,6 +5627,8 @@ class ProjectionFold:
                         text=item.get("text", ""),
                         status=item.get("status", "pending"),  # type: ignore[arg-type]
                         reason=item.get("reason", ""),
+                        active=item.get("active") is True
+                        and item.get("status", "pending") == "pending",
                     )
                     for item in phase.get("items", [])
                 ],

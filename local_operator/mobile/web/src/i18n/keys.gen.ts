@@ -632,6 +632,13 @@ export type MessageParams = {
   "relay.transcript.older.loading": undefined;
   "relay.transcript.older.start": undefined;
   "relay.transcript.session.unread_refused": undefined;
+  "relay.transcript.todos.active": undefined;
+  "relay.transcript.todos.blocked": undefined;
+  "relay.transcript.todos.done": undefined;
+  "relay.transcript.todos.dropped": undefined;
+  "relay.transcript.todos.paused": undefined;
+  "relay.transcript.todos.pending": undefined;
+  "relay.transcript.todos.progress": { "closed": number; "total": number };
   "relay.transcript.tool_group.message_from": { "name": string };
   "relay.transcript.tool_group.past_commands": { "count": number };
   "relay.transcript.tool_group.past_edits": { "count": number };

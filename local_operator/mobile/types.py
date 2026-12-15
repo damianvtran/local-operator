@@ -1063,9 +1063,15 @@ class TodoItem:
     text: str
     status: TodoStatus = "pending"
     reason: str = ""
+    active: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {"text": self.text, "status": self.status, "reason": self.reason}
+        data: dict[str, Any] = {"text": self.text, "status": self.status, "reason": self.reason}
+        # Old frames and unselected items keep their exact shape. Never turn a
+        # stale flag on a resolved item into a running step on another device.
+        if self.status == "pending" and self.active is True:
+            data["active"] = True
+        return data
 
 
 #: The name the tool store gives a flat/implicit list — one phase called
