@@ -676,6 +676,110 @@ def test_gen12_should_verify_completion_simple_skip_gates_and_child_surface_stop
     assert surface.stop_when is not None and surface.stop_when() is True
 
 
+def test_gen13_should_verify_completion_budget_defaults_and_substantive_trigger() -> None:
+    from local_operator.harness.verifier import (
+        AUTO_VERIFY_SUBSTANTIVE_TOOL_CALLS,
+        MIN_COMPLETION_VERIFY_USD,
+        MIN_COMPLETION_VERIFY_WALL_S,
+    )
+
+    assert MIN_COMPLETION_VERIFY_WALL_S == 90.0
+    assert MIN_COMPLETION_VERIFY_USD == 0.25
+    assert AUTO_VERIFY_SUBSTANTIVE_TOOL_CALLS == 10
+
+    # Budget boundary enforcement at 90s / $0.25.
+    assert should_verify_completion(
+        mode="on",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        turn_tool_calls=1,
+        final_text="Done.",
+        remaining_wall_s=89.9,
+        remaining_usd=0.50,
+    ) == (False, "insufficient-wall-time")
+    assert should_verify_completion(
+        mode="on",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        turn_tool_calls=1,
+        final_text="Done.",
+        remaining_wall_s=90.0,
+        remaining_usd=0.249,
+    ) == (False, "insufficient-usd-budget")
+    assert should_verify_completion(
+        mode="on",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        turn_tool_calls=1,
+        final_text="Done.",
+        remaining_wall_s=90.0,
+        remaining_usd=0.25,
+    ) == (True, "mode-on")
+
+    # Simple read-only Q&A (< 6 tool calls) and simple verified edits (<= 8 tool calls)
+    # still skip cleanly.
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        mutated_file_count=0,
+        turn_tool_calls=5,
+        final_text="Answer is 42.",
+    ) == (False, "auto-simple-qa")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        turn_tool_calls=8,
+        post_mutation_read_checks=1,
+        final_text="Updated config.",
+    ) == (False, "auto-simple-verified")
+
+    # 9 tool calls with 0 mutations stays below the substantive threshold; 10 triggers.
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        mutated_file_count=0,
+        turn_tool_calls=9,
+        final_text="Checked browser tabs.",
+    ) == (False, "auto-below-threshold")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        mutated_file_count=0,
+        turn_tool_calls=10,
+        final_text="Completed multi-step workflow in live app.",
+    ) == (True, "auto-substantive")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        turn_tool_calls=10,
+        post_mutation_read_checks=1,
+        final_text="Updated one file after 10 steps.",
+    ) == (True, "auto-substantive")
+
+
 def test_gen12_build_source_evidence_dossier_three_tiers_local_exclusion_and_scrubbing() -> None:
     def _pair(
         call_id: str,
