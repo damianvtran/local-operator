@@ -158,6 +158,7 @@ from local_operator.harness.types import (
     TurnEndEvent,
     TurnStartEvent,
     Usage,
+    invoke_tool_gate,
     is_agent_forwarding_call,
     one_turn_container_has_secret,
     one_turn_public_text,
@@ -5452,19 +5453,38 @@ class AgentLoop:
                     pending = [m for _, m in late]
                     has_more_tool_calls = True
                     continue
-                if config.get_terminal_assistant_message is not None:
-                    # Polled once late follow-ups/continuations have settled and
-                    # BEFORE ``final_response_gate`` so a harness-emitted
-                    # terminal update (e.g. from the Independent Finisher) enters
-                    # context history, emits paired message lifecycle events, and
-                    # is validated against any active output contract.
+                if (
+                    config.get_terminal_assistant_message is not None
+                    and not (length_silent_cut_off or length_answer_cut_off)
+                    and not (signal is not None and signal.aborted)
+                ):
+                    # Polled once late follow-ups/continuations have settled on a
+                    # clean (non-aborted, non-output-limit) turn and BEFORE
+                    # ``final_response_gate`` so a harness-emitted terminal update
+                    # (e.g. from the Independent Finisher) enters context history,
+                    # emits paired message lifecycle events, and is validated
+                    # against any active output contract.
                     terminal_producer = config.get_terminal_assistant_message
-                    terminal_message = terminal_producer()
-                    if inspect.isawaitable(terminal_message):
-                        terminal_message = await terminal_message
+                    terminal_message: AgentMessage | None = None
+                    try:
+                        produced = terminal_producer()
+                        if inspect.isawaitable(produced):
+                            produced = await produced
+                        terminal_message = produced
+                    except (
+                        Exception
+                    ):  # noqa: BLE001 — fail open so a broken producer never breaks the loop
+                        logger.warning(
+                            "get_terminal_assistant_message raised; ending turn normally",
+                            exc_info=True,
+                        )
                     if terminal_message is not None:
                         context.messages.append(terminal_message)
                         new_messages.append(terminal_message)
+                        # A visible terminal assistant message supersedes any prior
+                        # ``no_reply`` quiet marker so ``AgentEndEvent.quiet_requested``
+                        # stays truthful.
+                        context.quiet_candidate = False
                         yield MessageStartEvent(message=terminal_message)
                         yield MessageEndEvent(message=terminal_message)
                 # The OUTPUT CONTRACT gate: the one seam where a turn ends
@@ -7612,7 +7632,7 @@ class AgentLoop:
         if forwarding_refusal is not None:
             return forwarding_refusal
         if config.tool_gate is not None and tool.name not in config.ungated_tools:
-            gate_refusal = config.tool_gate()
+            gate_refusal = invoke_tool_gate(config.tool_gate, tool.name, call.arguments)
             if gate_refusal is not None:
                 # Refuse BEFORE approvals, guardrails, file_provenance, and
                 # post-tool hooks so a budget-gated call never prompts the user

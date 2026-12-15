@@ -32,6 +32,7 @@ Design notes carried over from the reference engine:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import unicodedata
 import urllib.parse
@@ -4407,6 +4408,48 @@ class FinalResponseGate(Protocol):
     def exhausted_error(self, *, attempts: int, error: str) -> str: ...
 
 
+#: Supported pre-execution ``tool_gate`` call shapes: legacy 0-arg request-cap
+#: gates (``() -> str | None``) and call-aware gates that inspect the pending
+#: tool name and arguments (``(tool_name, args) -> str | None``).
+ToolGate = Callable[[], str | None] | Callable[[str, dict[str, Any]], str | None]
+
+
+def tool_gate_accepts_call_info(gate: ToolGate) -> bool:
+    """Return True iff ``gate`` accepts ``(tool_name, args)`` positionally."""
+    try:
+        params = list(inspect.signature(gate).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in params:
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 2
+
+
+def invoke_tool_gate(
+    gate: ToolGate,
+    tool_name: str,
+    arguments: Any,
+    *,
+    accepts_call_info: bool | None = None,
+) -> str | None:
+    """Invoke a legacy 0-arg or call-aware 2-arg ``ToolGate`` cleanly."""
+    call_aware = (
+        tool_gate_accepts_call_info(gate) if accepts_call_info is None else accepts_call_info
+    )
+    if call_aware:
+        call_gate = cast(Callable[[str, dict[str, Any]], str | None], gate)
+        return call_gate(tool_name, arguments if isinstance(arguments, dict) else {})
+    simple_gate = cast(Callable[[], str | None], gate)
+    return simple_gate()
+
+
 class LoopConfig(BaseModel):
     """Everything the loop needs from its host, injected as callbacks.
 
@@ -4815,9 +4858,11 @@ class LoopConfig(BaseModel):
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
     # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
-    # reserving the final request for a concise handoff). Returning a string
-    # refuses the call with that cue instead of executing the tool.
-    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
+    # reserving the final request for a concise handoff, or a call-aware Finisher
+    # late-mutation gate). Accepts either 0-arg ``() -> str | None`` or 2-arg
+    # ``(tool_name, args) -> str | None``; returning a string refuses the call
+    # before approvals, guardrails, provenance, and tool execution.
+    tool_gate: ToolGate | None = Field(default=None, exclude=True)
     #: Tool names exempted from :attr:`tool_gate` (e.g. Critic v5's terminal
     #: ``submit_verdict`` host tool, which must never be refused on the final
     #: answer turn even when request budget caps are reached).

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal
@@ -74,7 +75,8 @@ FINISHER_ROLE = "qa_finisher"
 MAX_FINISHER_CLAIM_CHARS = 1_500
 
 #: Tools always stripped from the Finisher's tool surface: coordination,
-#: delegation, scheduling, persistent profile/memory writes, and user prompts.
+#: delegation, scheduling, persistent profile/memory/config/secret writes,
+#: destructive admin deletes, and user prompts.
 FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     {
         "task",
@@ -87,6 +89,7 @@ FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
         "send",
         "sessions",
         "team",
+        "team_delete",
         "agent",
         "bridge",
         "network",
@@ -100,6 +103,14 @@ FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
         "library",
         "tags",
         "project",
+        "project_delete",
+        "setting",
+        "skill",
+        "plugins",
+        "harness_import",
+        "integrations",
+        "guard",
+        "secret",
         "mcp__desktop_ask_user",
         "desktop_ask_user",
     }
@@ -163,6 +174,18 @@ _READ_ONLY_DESKTOP_ACTION_TYPES: frozenset[str] = frozenset(
 
 #: Effort values that stay below or equal to Finisher's default ``medium``.
 _LOW_EFFORT_LEVELS: frozenset[str] = frozenset({"minimal", "low"})
+
+#: Extra conservative ``eval`` mutation patterns beyond
+#: ``artifact_ledger._is_mutating_eval_code``: nested ``tool(...)`` dispatch
+#: (which can invoke ``edit``/``write``/``bash``/MCP tools), single-arg
+#: ``Path(...).open("w"|"a"|"x"|"+")``, dynamic ``__import__(...)``, and
+#: dynamic ``exec(...)``/``eval(...)`` execution.
+_FINISHER_EVAL_MUTATING_RE = re.compile(
+    r"""(?:\btool\s*\("""
+    r"""|\b__import__\s*\("""
+    r"""|\b(?:exec|eval)\s*\("""
+    r"""|\.open\s*\(\s*(?:mode\s*=\s*)?[rRuU]?['"][rbtuU]*[wax+])"""
+)
 
 #: System instructions for full-capability ``verify_and_fix`` Independent Finisher.
 FINISHER_INSTRUCTIONS = """\
@@ -410,6 +433,10 @@ class FinisherState:
     validation_retries: dict[str, int] = field(default_factory=dict)
     requests_used: int = 0
     batch_has_other_tools: bool = False
+    #: Snapshot of ``mutating_tool_calls`` captured at the start of each
+    #: assistant turn so an outer ``eval`` completion can never clear
+    #: ``mutated_since_last_read`` if a nested mutation ran inside that turn.
+    turn_start_mutating_calls: int | None = None
 
 
 def is_finisher_mutating_tool_call(tool_name: str, arguments: dict[str, Any] | None) -> bool:
@@ -450,7 +477,7 @@ def is_finisher_mutating_tool_call(tool_name: str, arguments: dict[str, Any] | N
         if arguments is not None and not isinstance(arguments, dict):
             return True
         code = str((arguments or {}).get("code") or "")
-        return _is_mutating_eval_code(code)
+        return _is_mutating_eval_code(code) or bool(_FINISHER_EVAL_MUTATING_RE.search(code))
     # Conservative do-no-harm default for any other/unknown tool.
     return True
 
@@ -512,16 +539,17 @@ def build_finisher_on_tool_result(
     Rules:
     * Ignores ``finish_qa`` itself (the terminal verdict call never counts as an
       inspection read or mutation).
-    * Counts every non-``finish_qa`` tool call in ``state.tool_calls``.
-    * Ignores ``is_error=True`` results for ``saw_image``,
+    * Ignores ``is_error=True`` results for ``tool_calls``, ``saw_image``,
       ``mutating_tool_calls``, and clearing ``mutated_since_last_read`` so a
-      refused or failed call can neither fake a post-mutation verification read
-      nor poison the late-mutation cutoff.
+      refused or failed call can neither satisfy Gate 2 (``zero_tools``), fake
+      a post-mutation verification read, nor poison the late-mutation cutoff.
+    * Counts every successful non-``finish_qa`` tool call in ``state.tool_calls``.
     * Sets ``state.saw_image = True`` ONLY when a non-error result carries an
       image content block.
     * Non-error mutating calls increment ``mutating_tool_calls`` and set
       ``mutated_since_last_read = True``; non-error read/inspect calls clear
-      ``mutated_since_last_read = False``.
+      ``mutated_since_last_read = False`` (except an outer ``eval`` result
+      whose assistant turn saw a nested mutating call).
     """
 
     def on_tool_result(
@@ -532,16 +560,22 @@ def build_finisher_on_tool_result(
     ) -> None:
         if tool_name == FINISH_QA_TOOL_NAME:
             return
-        state.tool_calls += 1
         if is_error:
             return
+        state.tool_calls += 1
         if _content_has_image(content):
             state.saw_image = True
         if is_finisher_mutating_tool_call(tool_name, arguments):
             state.mutating_tool_calls += 1
             state.mutated_since_last_read = True
         else:
-            state.mutated_since_last_read = False
+            nested_mutation_this_turn = (
+                tool_name == "eval"
+                and state.turn_start_mutating_calls is not None
+                and state.mutating_tool_calls > state.turn_start_mutating_calls
+            )
+            if not nested_mutation_this_turn:
+                state.mutated_since_last_read = False
 
     return on_tool_result
 
@@ -550,15 +584,20 @@ def build_finisher_on_assistant_message(
     state: FinisherState,
 ) -> Callable[[str, tuple[str, ...], str | None], None]:
     """Return a helper for :attr:`ChildSurface.on_assistant_message` tracking
-    whether ``finish_qa`` was batched alongside another tool call."""
+    whether the assistant turn emitted any non-``finish_qa`` tool call.
+
+    Checking ``any(name != FINISH_QA_TOOL_NAME ...)`` rejects both sibling
+    batches (``("read", "finish_qa")``) and nested ``eval`` invocations
+    (``("eval",)`` calling ``tool("finish_qa", ...)``).
+    """
 
     def on_assistant_message(
         _text: str,
         tool_names: tuple[str, ...],
         _stop_reason: str | None,
     ) -> None:
-        non_finish = tuple(name for name in tool_names if name != FINISH_QA_TOOL_NAME)
-        state.batch_has_other_tools = bool(non_finish and FINISH_QA_TOOL_NAME in tool_names)
+        state.batch_has_other_tools = any(name != FINISH_QA_TOOL_NAME for name in tool_names)
+        state.turn_start_mutating_calls = state.mutating_tool_calls
 
     return on_assistant_message
 

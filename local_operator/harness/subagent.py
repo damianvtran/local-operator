@@ -119,7 +119,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import logging
 import math
 import os
@@ -175,8 +174,11 @@ from local_operator.harness.types import (
     TextContent,
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
+    ToolGate,
     ToolResult,
     Usage,
+    invoke_tool_gate,
+    tool_gate_accepts_call_info,
 )
 from local_operator.harness.wip_checkpoint import WipCheckpointer, restore_hint
 from local_operator.mcp.config import server_own_turn_only
@@ -1325,7 +1327,7 @@ READ_ONLY_SHELL_ROLES = frozenset({"scout"})
 #: Supported ``ChildSurface.tool_gate`` call shapes: legacy 0-arg request-cap
 #: gates (``() -> str | None``) and call-aware gates that inspect the pending
 #: tool name and arguments (``(tool_name, args) -> str | None``).
-ChildToolGate = Callable[[], "str | None"] | Callable[[str, dict[str, Any]], "str | None"]
+ChildToolGate = ToolGate
 
 
 @dataclass(frozen=True)
@@ -1533,27 +1535,24 @@ def readonly_shell_floor_names(
     return floored
 
 
-def _tool_gate_accepts_call_info(gate: ChildToolGate) -> bool:
-    """Return True iff ``gate`` accepts ``(tool_name, args)`` positionally."""
-    try:
-        params = list(inspect.signature(gate).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    positional = 0
-    for param in params:
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            return True
-        if param.kind in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        ):
-            positional += 1
-    return positional >= 2
+#: Attribute stamped on ``_gated_tool`` wrapper callables holding the bound gate
+#: identity so MCP tools wrapped inside :func:`_child_mcp_wiring` are never
+#: double-wrapped during child construction.
+_SURFACE_TOOL_GATE_ATTR = "_lop_surface_tool_gate"
+
+_tool_gate_accepts_call_info = tool_gate_accepts_call_info
 
 
 def _gated_tool(tool: "AgentTool", gate: ChildToolGate) -> "AgentTool":
     """``tool`` refusing (``is_error``, the gate's text) whenever ``gate``
-    returns a string; see :attr:`ChildSurface.tool_gate`."""
+    returns a string; see :attr:`ChildSurface.tool_gate`.
+
+    Idempotent for the same ``gate`` callable so MCP tools wrapped inside
+    :func:`_child_mcp_wiring` (initial selection, deferred fallback resolution,
+    and over-cap activation) are never double-wrapped during child setup.
+    """
+    if getattr(tool.execute, _SURFACE_TOOL_GATE_ATTR, None) is gate:
+        return tool
 
     inner = tool.execute
     accepts_call_info = _tool_gate_accepts_call_info(gate)
@@ -1561,12 +1560,12 @@ def _gated_tool(tool: "AgentTool", gate: ChildToolGate) -> "AgentTool":
     async def execute(  # type: ignore[no-untyped-def]
         tool_call_id, args, signal=None, on_update=None, context: Any = None
     ):
-        if accepts_call_info:
-            call_gate = cast(Callable[[str, dict[str, Any]], str | None], gate)
-            refusal = call_gate(tool.name, args if isinstance(args, dict) else {})
-        else:
-            simple_gate = cast(Callable[[], str | None], gate)
-            refusal = simple_gate()
+        refusal = invoke_tool_gate(
+            gate,
+            tool.name,
+            args,
+            accepts_call_info=accepts_call_info,
+        )
         if refusal is not None:
             return ToolResult(
                 tool_call_id=tool_call_id,
@@ -1576,6 +1575,7 @@ def _gated_tool(tool: "AgentTool", gate: ChildToolGate) -> "AgentTool":
             )
         return await inner(tool_call_id, args, signal, on_update, context)
 
+    setattr(execute, _SURFACE_TOOL_GATE_ATTR, gate)
     return tool.model_copy(update={"execute": execute})
 
 
@@ -4878,6 +4878,7 @@ def _child_mcp_wiring(
     *,
     restricted: bool = False,
     include_tool_intent: bool = True,
+    tool_gate: ChildToolGate | None = None,
 ) -> _ChildMcp | None:
     """Give the child the PARENT's MCP surface, on the parent's live manager.
 
@@ -4975,6 +4976,16 @@ def _child_mcp_wiring(
     deferred: set[tuple[str, str]] = set(getattr(parent_session, "_mcp_deferred_origins", ()))
     child: Session | None = None
 
+    def _prepare_tool(tool: AgentTool) -> AgentTool:
+        prepared = _with_intent_mode(tool, include_intent=include_tool_intent)
+        if tool_gate is not None:
+            # Wrap here — not only at construction time — so deferred fallback
+            # resolutions and over-cap dynamic activations (which rebuild the
+            # child's MCP list from fresh ``manager.get_tools()`` objects) stay
+            # bound by ``ChildSurface.tool_gate``.
+            prepared = _gated_tool(prepared, tool_gate)
+        return prepared
+
     def selected(source: list[AgentTool]) -> list[AgentTool]:
         def included(tool: AgentTool) -> bool:
             found = origin(tool)
@@ -4984,11 +4995,7 @@ def _child_mcp_wiring(
             # neither inherits their tools nor can activate them back in.
             return not server_own_turn_only(manager.get_server_config(found[0]))
 
-        return [
-            _with_intent_mode(tool, include_intent=include_tool_intent)
-            for tool in source
-            if included(tool)
-        ]
+        return [_prepare_tool(tool) for tool in source if included(tool)]
 
     def base() -> list[AgentTool]:
         # Derived from the LIVE inventory on every activation rather than
@@ -5044,7 +5051,7 @@ def _child_mcp_wiring(
                 # activates on this side).
                 if server_own_turn_only(manager.get_server_config(found[0])):
                     continue
-                return _with_intent_mode(tool, include_intent=include_tool_intent)
+                return _prepare_tool(tool)
             return prior(name) if prior is not None else None
 
         setattr(session, "_mcp_deferred_origins", deferred)
@@ -5544,6 +5551,7 @@ async def _construct_child_session(
         parent_session,
         restricted=restricted,
         include_tool_intent=effective_include_intent,
+        tool_gate=surface.tool_gate if surface is not None else None,
     )
     parent_resolver = parent_session._skill_resolver
 
@@ -6477,6 +6485,12 @@ async def _construct_child_session(
     child._saver_agent_pin_value = agent_pin
     if surface is not None and surface.stop_when is not None:
         child._loop_stop_when = surface.stop_when
+    if surface is not None and surface.tool_gate is not None:
+        # Stashed alongside ``_loop_stop_when`` / ``_loop_ungated_tools`` so
+        # ``Session`` can compose ``ChildSurface.tool_gate`` into pre-execution
+        # ``LoopConfig.tool_gate`` (running BEFORE approvals/guardrails/hooks),
+        # while ``_gated_tool`` remains defense-in-depth on every tool wrapper.
+        setattr(child, "_loop_surface_tool_gate", surface.tool_gate)
     if ungated_host_tools:
         child._loop_ungated_tools = ungated_host_tools
     if subagent_budget is not None:

@@ -42,8 +42,10 @@ from local_operator.harness.subagent import (
     run_subagent,
 )
 from local_operator.harness.types import (
+    AbortSignal,
     AgentEndEvent,
     AgentEvent,
+    AgentTool,
     AttachmentContent,
     ChatRequest,
     FinalResponseCheck,
@@ -60,6 +62,7 @@ from local_operator.harness.types import (
     TextContent,
     ToolCall,
     ToolContext,
+    ToolResult,
 )
 from local_operator.harness.verifier import (
     DOSSIER_TIER1_HEADING,
@@ -67,8 +70,11 @@ from local_operator.harness.verifier import (
     EVIDENCE_END,
     MANIFEST_END,
 )
+from local_operator.mcp.resources import MAX_INLINE_TOOL_SCHEMA_CHARS
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
+from local_operator.tools.builtin import build_no_reply_tool
+from local_operator.tools.registry import DEFAULT_TOOL_NAMES
 
 # ---------------------------------------------------------------------------
 # 1. Tool mutation classifier
@@ -137,11 +143,33 @@ def test_is_finisher_mutating_tool_call_covers_native_desktop_shell_eval_and_unk
     assert is_finisher_mutating_tool_call("bash", {"command": "rm -f tmp.txt"}) is True
     assert is_finisher_mutating_tool_call("bash", "not-a-dict") is True  # type: ignore[arg-type]
 
-    # Eval delegation to artifact_ledger._is_mutating_eval_code.
+    # Eval delegation + conservative finisher eval mutation patterns.
     assert is_finisher_mutating_tool_call("eval", {"code": "len([1, 2, 3])"}) is False
     assert (
-        is_finisher_mutating_tool_call("eval", {"code": "open('out.txt', 'w').write('x')"}) is True
+        is_finisher_mutating_tool_call("eval", {"code": "Path('out.txt').open('r').read()"})
+        is False
     )
+    assert (
+        is_finisher_mutating_tool_call("eval", {"code": "Path('out.txt').open('rb').read()"})
+        is False
+    )
+    assert (
+        is_finisher_mutating_tool_call("eval", {"code": "print(open('out.txt').read())"}) is False
+    )
+    for mut_eval in (
+        "open('out.txt', 'w').write('x')",
+        "Path('out.txt').open('w').write('x')",
+        "Path('out.txt').open('a').write('x')",
+        "Path('out.txt').open('r+').write('x')",
+        "Path('out.txt').open(mode='wb').write(b'x')",
+        'tool("edit", {"path": "x", "old_text": "1", "new_text": "2"})',
+        'tool("write", {"path": "x", "content": "y"})',
+        'tool("bash", {"command": "rm x"})',
+        '__import__("os").remove("x")',
+        "exec(\"open('x', 'w')\")",
+        'eval("1 + 1")',
+    ):
+        assert is_finisher_mutating_tool_call("eval", {"code": mut_eval}) is True, mut_eval
     assert is_finisher_mutating_tool_call("eval", "not-a-dict") is True  # type: ignore[arg-type]
 
     # Conservative fail-closed default for any unknown or third-party MCP tool.
@@ -224,6 +252,51 @@ def test_finisher_limits_profile_ceiling_and_instructions() -> None:
     }
     assert not (finisher_ceiling(parent_tools, audit_only=False) & FINISHER_EXCLUDED_TOOLS)
     assert finisher_ceiling(parent_tools, audit_only=True) == {"read", "bash"}
+
+    # MAJOR-2 pin: all destructive/persistent/admin builtins are stripped from DEFAULT_TOOL_NAMES.
+    destructive_and_persistent = {
+        "setting",
+        "team_delete",
+        "project_delete",
+        "skill",
+        "plugins",
+        "harness_import",
+        "integrations",
+        "guard",
+        "secret",
+    }
+    assert destructive_and_persistent <= FINISHER_EXCLUDED_TOOLS
+    assert not (finisher_ceiling(DEFAULT_TOOL_NAMES, audit_only=False) & destructive_and_persistent)
+    expected_safe_builtins = {
+        "bash",
+        "read",
+        "read_public_copy",
+        "write",
+        "edit",
+        "glob",
+        "grep",
+        "eval",
+        "lsp",
+        "web_search",
+        "web_read",
+        "web_fetch",
+        "list_variables",
+        "read_variable",
+        "browser",
+        "console",
+        "generate_image",
+        "code_requests",
+        "generate_video",
+        "video_status",
+        "generate_voiceover",
+        "generate_sound_effect",
+        "artifact_data",
+        "generate_music",
+        "modify_music",
+        "music_status",
+        "upload_music_reference",
+    }
+    assert set(DEFAULT_TOOL_NAMES) - FINISHER_EXCLUDED_TOOLS == expected_safe_builtins
 
     res = FinisherResult(
         outcome="fixed",
@@ -351,8 +424,30 @@ async def test_finish_qa_tool_enforces_all_gates_and_one_retry_cap() -> None:
     assert state1.accepted_params.outcome == "verified_clean"
     assert accepted_hits == 1
 
+    # Gate 1 also rejects nested ``tool("finish_qa", ...)`` inside an ``eval`` turn.
+    state1_eval = FinisherState(tool_calls=1)
+    on_msg_eval = build_finisher_on_assistant_message(state1_eval)
+    tool1_eval = build_finish_qa_tool(state1_eval)
+    on_msg_eval("", ("eval",), "toolUse")
+    assert state1_eval.batch_has_other_tools is True
+    nested_res = await tool1_eval.execute(
+        "c-eval",
+        {"outcome": "verified_clean", "checks_run": ["inside eval"]},
+        None,
+        None,
+        ctx,
+    )
+    assert nested_res.is_error is True
+    assert "alone" in nested_res.text.lower()
+    assert state1_eval.accepted_params is None
+
     # Gate 2: rejects ONCE when tool_calls == 0; accepts on second call (no infinite loop).
+    # MINOR-2: failed or tool_gate-refused calls MUST NOT increment tool_calls or satisfy Gate 2.
     state2 = FinisherState(tool_calls=0)
+    on_result2 = build_finisher_on_tool_result(state2)
+    on_result2("read", {"path": "missing.txt"}, [TextContent(text="ENOENT")], True)
+    on_result2("edit", {"path": "a.txt"}, [TextContent(text="Refused")], True)
+    assert state2.tool_calls == 0
     tool2 = build_finish_qa_tool(state2)
     r2_first = await tool2.execute(
         "c1", {"outcome": "verified_clean", "checks_run": ["none"]}, None, None, ctx
@@ -378,14 +473,14 @@ async def test_finish_qa_tool_enforces_all_gates_and_one_retry_cap() -> None:
     )
     # Non-error text read counts as tool_call but does NOT set saw_image.
     on_result3("read", {"path": "notes.txt"}, [TextContent(text="ok")], False)
-    # Error result with ImageContent MUST NOT set saw_image.
+    # Error result with ImageContent MUST NOT increment tool_calls or set saw_image.
     on_result3(
         "read",
         {"path": "bad.png"},
         [ImageContent(data="AAAA", mime_type="image/png")],
         True,
     )
-    assert state3.tool_calls == 2
+    assert state3.tool_calls == 1
     assert state3.saw_image is False
 
     r3_first = await tool3.execute(
@@ -809,6 +904,16 @@ def test_render_merges_qa_finisher_update_into_toolless_assistant_only() -> None
     assert len(not_merged_user) == 2
     assert not_merged_user[1] is finisher_update
 
+    # MINOR-3: blank/whitespace finisher update preserves prev and its provider_payload untouched.
+    blank_update = Message.assistant(
+        "   \n\t ",
+        provider_payload={QA_FINISHER_UPDATE_PAYLOAD_KEY: True},
+    )
+    merged_blank = _default_convert_to_llm([user_msg, orig_assistant, blank_update])
+    assert len(merged_blank) == 2
+    assert merged_blank[1] is orig_assistant
+    assert merged_blank[1].provider_payload == orig_assistant.provider_payload
+
 
 # ---------------------------------------------------------------------------
 # 8. LoopConfig.get_terminal_assistant_message & ChildSurface real-path hooks
@@ -1024,6 +1129,8 @@ async def test_subagent_finisher_surface_on_tool_result_two_stage_gate_and_ceili
         )
         built_names = {tool.name for tool in built_child._tools}
         assert built_names == {"read", "edit", FINISH_QA_TOOL_NAME}
+        # MAJOR-1: ChildSurface.tool_gate is stashed on child for pre-execution LoopConfig wiring.
+        assert getattr(built_child, "_loop_surface_tool_gate", None) is surface.tool_gate
 
         # 2) Run full subagent end-to-end.
         job_id = run_subagent(
@@ -1051,9 +1158,693 @@ async def test_subagent_finisher_surface_on_tool_result_two_stage_gate_and_ceili
         assert observed_results[0][1]["path"] == str(sample_file)
         assert observed_results[0][3] is False
         assert observed_results[1][3] is True
-        assert state.tool_calls == 2
+        # MINOR-2: failed/refused edit did NOT increment state.tool_calls.
+        assert state.tool_calls == 1
         assert any("Refused late mutating tool call 'edit'" in t for t in seen_tool_texts[2])
     finally:
         if built_child is not None:
             await built_child.dispose()
         await parent.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 1 remediation regressions (BLOCKER-1, BLOCKER-2, MAJOR-1, MINOR-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_subagent_mcp_deferred_and_activated_tools_obey_tool_gate_without_double_wrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-1 regression:
+    1. Deferred MCP tools resolved via ``resolve_deferred`` obey ``surface.tool_gate``
+       at both the late-mutation cutoff and hard request cap;
+    2. Dynamically activating an over-cap MCP tool via ``activate`` /
+       ``child.refresh_tools(...)`` keeps ``_gated_tool`` intact on ALL MCP tools
+       (both newly activated AND previously gated ones);
+    3. MCP tools wrapped inside ``_child_mcp_wiring`` are never double-wrapped."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    executed: list[str] = []
+    gate_checks: list[str] = []
+
+    def _make_mcp_tool(name: str, *, oversized: bool = False) -> AgentTool:
+        async def _exec(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            executed.append(name)
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=name,
+                content=[TextContent(text=f"EXECUTED {name}")],
+                is_error=False,
+            )
+
+        params: dict[str, Any] = {"type": "object", "properties": {}}
+        if oversized:
+            params["properties"] = {
+                "blob": {"type": "string", "description": "x" * (MAX_INLINE_TOOL_SCHEMA_CHARS + 50)}
+            }
+        return AgentTool(
+            name=name,
+            label=name,
+            description=f"Mock MCP tool {name}",
+            parameters=params,
+            approval_tier="exec",
+            execute=_exec,
+        )
+
+    class _MockMcpManager:
+        def __init__(self) -> None:
+            self._meta: dict[str, dict[str, str]] = {
+                "mcp__srv_edit": {"server_name": "srv", "mcp_tool_name": "edit"},
+                "mcp__srv_delete": {"server_name": "srv", "mcp_tool_name": "delete"},
+                "mcp__srv_extra": {"server_name": "srv", "mcp_tool_name": "extra"},
+            }
+
+        def get_tools(self) -> list[AgentTool]:
+            # Return fresh unwrapped AgentTool instances every call, matching live McpManager.
+            return [
+                _make_mcp_tool("mcp__srv_edit"),
+                _make_mcp_tool("mcp__srv_delete"),
+                _make_mcp_tool("mcp__srv_extra", oversized=True),
+            ]
+
+        def get_all_server_names(self) -> list[str]:
+            return ["srv"]
+
+        def get_connection_status(self, name: str) -> str:
+            return "connected" if name == "srv" else "disconnected"
+
+        def get_server_config(self, name: str) -> object | None:
+            del name
+            return None
+
+        def get_server_tools(self, name: str) -> list[AgentTool]:
+            return self.get_tools() if name == "srv" else []
+
+        def get_tool_meta(self, tool_name: str) -> dict[str, str] | None:
+            return self._meta.get(tool_name)
+
+    class _NoopStream:
+        def fork(self, _name: str) -> "_NoopStream":
+            return self
+
+        async def close(self) -> None:
+            return None
+
+        def __call__(self, request: ChatRequest, signal: Any):
+            del request, signal
+
+            async def _gen():
+                for ev in _text_turn("ok"):
+                    yield ev
+
+            return _gen()
+
+    manager = _MockMcpManager()
+    state = FinisherState(requests_used=8, mutating_tool_calls=0)
+    limits = FinisherLimits(max_requests=10, mutating_cutoff_reserve=2, wall_s=60.0)
+    base_gate = build_finisher_tool_gate(state, limits, audit_only=False)
+
+    def _counting_gate(tool_name: str, arguments: dict[str, Any] | None = None) -> str | None:
+        gate_checks.append(tool_name)
+        return base_gate(tool_name, arguments)
+
+    parent = Session(
+        model=_model(),
+        stream_fn=_NoopStream(),
+        tools=[_make_mcp_tool("mcp__srv_edit")],
+        transcript=Transcript(tmp_path / "parent"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    parent.mcp_manager = manager  # type: ignore[assignment]
+    setattr(parent, "_mcp_deferred_origins", {("srv", "delete")})
+
+    finish_qa = build_finish_qa_tool(state)
+    surface = ChildSurface(
+        ceiling=finisher_ceiling({"read", "mcp__srv_edit", "mcp__srv_delete", "mcp__srv_extra"}),
+        host_tools=(finish_qa,),
+        minimal_system_prompt=True,
+        tool_gate=_counting_gate,
+        ungated_host_tools=frozenset({FINISH_QA_TOOL_NAME}),
+    )
+    ctx = ToolContext(cwd=str(tmp_path))
+    built_child = None
+    try:
+        built_child = await _build_child_session(
+            label="finisher-mcp-gate",
+            prompt="Check MCP gating",
+            parent_session=parent,
+            profile=finisher_profile(audit_only=False),
+            model_spec=None,
+            job_id="finisher-mcp-gate",
+            surface=surface,
+        )
+        assert getattr(built_child, "_loop_surface_tool_gate", None) is _counting_gate
+
+        # 1) Late-mutation cutoff (requests_used=8/10): published AND deferred MCP tools refused.
+        edit_tool = next(t for t in built_child._tools if t.name == "mcp__srv_edit")
+        gate_checks.clear()
+        edit_res = await edit_tool.execute("c1", {}, None, None, ctx)
+        assert edit_res.is_error is True
+        assert "Refused late mutating tool call" in edit_res.text
+        assert gate_checks == ["mcp__srv_edit"]  # Exactly once -> never double-wrapped!
+        assert executed == []
+
+        deferred_delete = built_child._resolve_tool_outside_inventory("mcp__srv_delete")
+        assert deferred_delete is not None
+        gate_checks.clear()
+        del_res = await deferred_delete.execute("c2", {}, None, None, ctx)
+        assert del_res.is_error is True
+        assert "Refused late mutating tool call" in del_res.text
+        assert gate_checks == ["mcp__srv_delete"]
+        assert executed == []
+
+        # 2) Hard request cap (requests_used=10/10): deferred MCP tool still refused.
+        state.requests_used = 10
+        deferred_delete_cap = built_child._resolve_tool_outside_inventory("mcp__srv_delete")
+        assert deferred_delete_cap is not None
+        del_cap_res = await deferred_delete_cap.execute("c3", {}, None, None, ctx)
+        assert del_cap_res.is_error is True
+        assert "budget reached" in del_cap_res.text.lower()
+        assert executed == []
+
+        # 3) Over-cap dynamic activation via mcp://srv/extra triggers child.refresh_tools(...):
+        # BOTH newly activated mcp__srv_extra AND previously-gated mcp__srv_edit stay gated!
+        assert built_child._skill_resolver is not None
+        activation_reply = built_child._skill_resolver("mcp://srv/extra")
+        assert activation_reply is not None
+        assert "mcp__srv_extra" in {t.name for t in built_child._tools}
+
+        extra_tool = next(t for t in built_child._tools if t.name == "mcp__srv_extra")
+        refreshed_edit = next(t for t in built_child._tools if t.name == "mcp__srv_edit")
+
+        gate_checks.clear()
+        extra_res = await extra_tool.execute("c4", {}, None, None, ctx)
+        assert extra_res.is_error is True
+        assert "budget reached" in extra_res.text.lower()
+        assert gate_checks == ["mcp__srv_extra"]
+
+        gate_checks.clear()
+        refreshed_edit_res = await refreshed_edit.execute("c5", {}, None, None, ctx)
+        assert refreshed_edit_res.is_error is True
+        assert "budget reached" in refreshed_edit_res.text.lower()
+        assert gate_checks == ["mcp__srv_edit"]
+        assert executed == []
+
+        # 4) Below cutoff (requests_used=1/10): all three execute cleanly and gate fires once each.
+        state.requests_used = 1
+        gate_checks.clear()
+        ok_edit = await refreshed_edit.execute("c6", {}, None, None, ctx)
+        ok_extra = await extra_tool.execute("c7", {}, None, None, ctx)
+        deferred_ok_tool = built_child._resolve_tool_outside_inventory("mcp__srv_delete")
+        assert deferred_ok_tool is not None
+        ok_del = await deferred_ok_tool.execute("c8", {}, None, None, ctx)
+        assert not ok_edit.is_error and not ok_extra.is_error and not ok_del.is_error
+        assert executed == ["mcp__srv_edit", "mcp__srv_extra", "mcp__srv_delete"]
+        assert gate_checks == ["mcp__srv_edit", "mcp__srv_extra", "mcp__srv_delete"]
+    finally:
+        if built_child is not None:
+            await built_child.dispose()
+        await parent.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "eval_code_template",
+    [
+        'tool("edit", path={path!r}, old_text="val=42", new_text="val=99")',
+        'fn = tool\nfn("edit", path={path!r}, old_text="val=42", new_text="val=99")',
+    ],
+    ids=["direct-tool-call", "aliased-tool-call"],
+)
+async def test_finisher_eval_nested_edit_cannot_defeat_gate4_post_mutation_reverify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eval_code_template: str
+) -> None:
+    """BLOCKER-2 (Probe 3a) regression: nested ``tool("edit", ...)`` inside
+    ``eval`` (direct or aliased) must NEVER clear ``mutated_since_last_read``;
+    Gate 4 rejects ``finish_qa(outcome="fixed")`` until a genuine post-mutation
+    verification read runs."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    target = tmp_path / "doc.txt"
+    target.write_text("val=42\n", encoding="utf-8")
+
+    state = FinisherState()
+    finish_qa = build_finish_qa_tool(state)
+    requests_seen = 0
+    tool_result_texts: list[list[str]] = []
+
+    class _Probe3aStream:
+        def fork(self, _name: str) -> "_Probe3aStream":
+            return self
+
+        async def close(self) -> None:
+            return None
+
+        def __call__(self, request: ChatRequest, signal: Any):
+            del signal
+            tool_result_texts.append(
+                [m.text or "" for m in request.messages if m.role in ("tool", "toolResult")]
+            )
+
+            async def _gen():
+                nonlocal requests_seen
+                requests_seen += 1
+                if requests_seen == 1:
+                    code = eval_code_template.format(path=str(target))
+                    for ev in _tool_turn("eval", {"code": code}, call_id="ev-1"):
+                        yield ev
+                    return
+                if requests_seen == 2:
+                    # Immediately try finish_qa with zero post-mutation read -> MUST FAIL Gate 4!
+                    for ev in _tool_turn(
+                        FINISH_QA_TOOL_NAME,
+                        {
+                            "outcome": "fixed",
+                            "checks_run": ["edited via eval"],
+                            "defects_fixed": ["changed val=42 to val=99"],
+                        },
+                        call_id="fq-1",
+                    ):
+                        yield ev
+                    return
+                if requests_seen == 3:
+                    # Pure read-only eval re-verification clears mutated_since_last_read.
+                    for ev in _tool_turn(
+                        "eval",
+                        {"code": f"print(open({str(target)!r}).read())"},
+                        call_id="ev-read",
+                    ):
+                        yield ev
+                    return
+                if requests_seen == 4:
+                    for ev in _tool_turn(
+                        FINISH_QA_TOOL_NAME,
+                        {
+                            "outcome": "fixed",
+                            "checks_run": ["re-read doc.txt via read-only eval"],
+                            "defects_fixed": ["changed val=42 to val=99"],
+                        },
+                        call_id="fq-2",
+                    ):
+                        yield ev
+                    return
+                pytest.fail("stop_when must end loop after accepted finish_qa")
+
+            return _gen()
+
+    parent = Session(
+        model=_model(),
+        stream_fn=_Probe3aStream(),
+        tools=[],
+        transcript=Transcript(tmp_path / "parent"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    surface = ChildSurface(
+        ceiling=frozenset({"read", "edit", "eval"}),
+        host_tools=(finish_qa,),
+        minimal_system_prompt=True,
+        on_assistant_message=build_finisher_on_assistant_message(state),
+        on_tool_result=build_finisher_on_tool_result(state),
+        ungated_host_tools=frozenset({FINISH_QA_TOOL_NAME}),
+        stop_when=lambda: state.accepted_params is not None,
+    )
+    try:
+        job_id = run_subagent(
+            "Probe 3a",
+            "Audit doc.txt.",
+            parent_session=parent,
+            jobs_manager=parent.jobs,
+            profile_override=finisher_profile(audit_only=False),
+            surface=surface,
+            announce=False,
+        )
+        await asyncio.wait_for(parent.jobs.settled_event(job_id).wait(), timeout=15.0)
+        job = parent.jobs.get(job_id)
+        assert job is not None and job.status == "completed"
+        assert target.read_text(encoding="utf-8") == "val=99\n"
+        # Request 2's finish_qa MUST have been rejected by Gate 4 before request 3 ran.
+        assert requests_seen == 4
+        assert state.validation_retries == {"post_mutation_reverify": 1}
+        assert any("re-verify" in t.lower() for t in tool_result_texts[2])
+        assert state.mutated_since_last_read is False
+        assert state.accepted_params is not None
+        assert state.accepted_params.outcome == "fixed"
+    finally:
+        await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_finisher_eval_nested_finish_qa_rejected_by_gate1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-2 (Probe 3b) regression: calling ``tool("finish_qa", ...)`` from
+    inside ``eval`` followed by ``tool("edit", ...)`` MUST be rejected by Gate 1
+    (standalone check) so the Finisher never accepts ``verified_clean`` while
+    subsequent statements in the same ``eval`` mutate files."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg"))
+    target = tmp_path / "doc.txt"
+    target.write_text("val=10\n", encoding="utf-8")
+
+    state = FinisherState()
+    finish_qa = build_finish_qa_tool(state)
+    requests_seen = 0
+    nested_fq_outputs: list[str] = []
+
+    class _Probe3bStream:
+        def fork(self, _name: str) -> "_Probe3bStream":
+            return self
+
+        async def close(self) -> None:
+            return None
+
+        def __call__(self, request: ChatRequest, signal: Any):
+            del signal
+            for msg in request.messages:
+                if msg.role in ("tool", "toolResult") and msg.text:
+                    nested_fq_outputs.append(msg.text)
+
+            async def _gen():
+                nonlocal requests_seen
+                requests_seen += 1
+                if requests_seen == 1:
+                    code = (
+                        f'tool("read", path={str(target)!r})\n'
+                        'r = tool("finish_qa", outcome="verified_clean", checks_run=["read"])\n'
+                        'print("NESTED_FQ:", r)\n'
+                        f'tool("edit", path={str(target)!r}, '
+                        'old_text="val=10", new_text="val=999")\n'
+                    )
+                    for ev in _tool_turn("eval", {"code": code}, call_id="ev-1"):
+                        yield ev
+                    return
+                if requests_seen == 2:
+                    # Must still be running because nested finish_qa was rejected by Gate 1!
+                    for ev in _tool_turn("read", {"path": str(target)}, call_id="r-2"):
+                        yield ev
+                    return
+                if requests_seen == 3:
+                    for ev in _tool_turn(
+                        FINISH_QA_TOOL_NAME,
+                        {
+                            "outcome": "fixed",
+                            "checks_run": ["re-read doc.txt"],
+                            "defects_fixed": ["updated val=999"],
+                        },
+                        call_id="fq-2",
+                    ):
+                        yield ev
+                    return
+                pytest.fail("stop_when must end loop after standalone finish_qa")
+
+            return _gen()
+
+    parent = Session(
+        model=_model(),
+        stream_fn=_Probe3bStream(),
+        tools=[],
+        transcript=Transcript(tmp_path / "parent"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    surface = ChildSurface(
+        ceiling=frozenset({"read", "edit", "eval"}),
+        host_tools=(finish_qa,),
+        minimal_system_prompt=True,
+        on_assistant_message=build_finisher_on_assistant_message(state),
+        on_tool_result=build_finisher_on_tool_result(state),
+        ungated_host_tools=frozenset({FINISH_QA_TOOL_NAME}),
+        stop_when=lambda: state.accepted_params is not None,
+    )
+    try:
+        job_id = run_subagent(
+            "Probe 3b",
+            "Audit doc.txt.",
+            parent_session=parent,
+            jobs_manager=parent.jobs,
+            profile_override=finisher_profile(audit_only=False),
+            surface=surface,
+            announce=False,
+        )
+        await asyncio.wait_for(parent.jobs.settled_event(job_id).wait(), timeout=15.0)
+        job = parent.jobs.get(job_id)
+        assert job is not None and job.status == "completed"
+        # Nested finish_qa on request 1 was rejected; child proceeded to requests 2 & 3.
+        assert requests_seen == 3
+        assert any("alone" in text.lower() for text in nested_fq_outputs)
+        assert state.accepted_params is not None
+        assert state.accepted_params.outcome == "fixed"
+    finally:
+        await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_loop_config_two_arg_tool_gate_refuses_before_approval_and_hooks() -> None:
+    """MAJOR-1 regression: ``LoopConfig.tool_gate`` accepts 2-arg
+    ``(tool_name, args) -> str | None`` gates and refuses gated calls BEFORE
+    ``ask_approval``, ``post_tool_hooks``, and ``tool.execute`` while honoring
+    ``ungated_tools`` and backward-compatible 0-arg gates."""
+    state = FinisherState(requests_used=8, mutating_tool_calls=0)
+    limits = FinisherLimits(max_requests=10, mutating_cutoff_reserve=2, wall_s=60.0)
+    approval_prompts: list[tuple[str, str]] = []
+    hook_calls: list[str] = []
+    executed: list[str] = []
+
+    async def _spy_approval(tool_name: str, summary: str, *_extra: Any) -> bool:
+        approval_prompts.append((tool_name, summary))
+        return True
+
+    async def _spy_post_hook(
+        tool_name: str, args: Any, call_id: str, result: ToolResult
+    ) -> list[str]:
+        del args, call_id, result
+        hook_calls.append(tool_name)
+        return []
+
+    def _stub_tool(name: str, tier: str) -> AgentTool:
+        async def _exec(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            executed.append(name)
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=name,
+                content=[TextContent(text=f"ran {name}")],
+            )
+
+        return AgentTool(
+            name=name,
+            label=name,
+            description=name,
+            parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+            approval_tier=tier,  # type: ignore[arg-type]
+            execute=_exec,
+        )
+
+    requests_seen = 0
+    seen_tool_results: list[list[str]] = []
+
+    async def _stream_fn(request: ChatRequest, signal: Any):
+        nonlocal requests_seen
+        del signal
+        seen_tool_results.append(
+            [m.text or "" for m in request.messages if m.role in ("tool", "toolResult")]
+        )
+        requests_seen += 1
+        if requests_seen == 1:
+            # At requests_used=8: write-tier edit MUST be refused BEFORE approval/hooks!
+            for ev in _tool_turn("edit", {"path": "doc.txt"}, call_id="c-edit"):
+                yield ev
+            return
+        if requests_seen == 2:
+            # At requests_used=8: read-tier read is permitted by 2-arg gate!
+            for ev in _tool_turn("read", {"path": "doc.txt"}, call_id="c-read"):
+                yield ev
+            return
+        if requests_seen == 3:
+            # At hard cap requests_used=10: finish_qa bypasses via ungated_tools!
+            state.requests_used = 10
+            for ev in _tool_turn(FINISH_QA_TOOL_NAME, {}, call_id="c-fq"):
+                yield ev
+            return
+        for ev in _text_turn("done"):
+            yield ev
+
+    context = LoopContext(
+        system_blocks=["test"],
+        messages=[],
+        tools=[
+            _stub_tool("edit", "write"),
+            _stub_tool("read", "read"),
+            _stub_tool(FINISH_QA_TOOL_NAME, "read"),
+        ],
+        tool_context=ToolContext(cwd=".", request_approval=_spy_approval),
+    )
+    config = LoopConfig(
+        model=_model(),
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        stream_fn=_stream_fn,
+        tool_gate=build_finisher_tool_gate(state, limits, audit_only=False),
+        ungated_tools=frozenset({FINISH_QA_TOOL_NAME}),
+        post_tool_hooks=_spy_post_hook,
+    )
+    async for _ev in AgentLoop().run([Message.user("Check")], context, config):
+        pass
+
+    assert approval_prompts == []
+    assert executed == ["read", FINISH_QA_TOOL_NAME]
+    assert hook_calls == ["read", FINISH_QA_TOOL_NAME]
+    assert any("Refused late mutating tool call 'edit'" in t for t in seen_tool_results[1])
+
+
+@pytest.mark.asyncio
+async def test_loop_get_terminal_assistant_message_guards_cutoffs_quiet_and_exceptions() -> None:
+    """MINOR-1 regressions:
+    1. Does NOT run on involuntary ``output-limit`` cut-offs or aborted runs;
+    2. Resets ``AgentEndEvent.quiet_requested = False`` when emitting a visible
+       terminal message after ``no_reply``;
+    3. Fails open (logs warning and emits normal ``AgentEndEvent``) if the
+       producer raises."""
+
+    # Case 1: involuntary output-limit silent cut-off skips terminal producer.
+    cutoff_producer_calls = 0
+
+    def _cutoff_producer() -> Message | None:
+        nonlocal cutoff_producer_calls
+        cutoff_producer_calls += 1
+        return Message.assistant("Should never emit on output-limit cut-off.")
+
+    async def _length_cutoff_stream(request: ChatRequest, signal: Any):
+        del request, signal
+        yield StreamEndEvent(stop_reason="length")
+
+    ctx1 = LoopContext(
+        system_blocks=["test"],
+        messages=[],
+        tools=[],
+        tool_context=ToolContext(cwd="."),
+    )
+    cfg1 = LoopConfig(
+        model=_model(),
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        stream_fn=_length_cutoff_stream,
+        get_terminal_assistant_message=_cutoff_producer,
+    )
+    events1 = [ev async for ev in AgentLoop().run([Message.user("Hi")], ctx1, cfg1)]
+    end1 = next(ev for ev in events1 if isinstance(ev, AgentEndEvent))
+    assert end1.aborted is True
+    assert end1.cut_off_cause == "output-limit"
+    assert cutoff_producer_calls == 0
+
+    # Case 2: aborted signal before yield boundary skips terminal producer.
+    aborted_producer_calls = 0
+    abort_signal = AbortSignal()
+
+    def _abort_in_before_yield() -> None:
+        abort_signal.abort()
+
+    def _aborted_producer() -> Message | None:
+        nonlocal aborted_producer_calls
+        aborted_producer_calls += 1
+        return Message.assistant("Should never emit when aborted.")
+
+    async def _simple_text_stream(request: ChatRequest, signal: Any):
+        del request, signal
+        for ev in _text_turn("hello"):
+            yield ev
+
+    ctx2 = LoopContext(
+        system_blocks=["test"],
+        messages=[],
+        tools=[],
+        tool_context=ToolContext(cwd="."),
+    )
+    cfg2 = LoopConfig(
+        model=_model(),
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        stream_fn=_simple_text_stream,
+        on_before_yield=_abort_in_before_yield,
+        get_terminal_assistant_message=_aborted_producer,
+    )
+    _ = [ev async for ev in AgentLoop().run([Message.user("Hi")], ctx2, cfg2, signal=abort_signal)]
+    assert aborted_producer_calls == 0
+
+    # Case 3: ``no_reply`` quiet turn + visible terminal message resets quiet_requested=False,
+    # whereas returning None preserves quiet_requested=True.
+    async def _allow_quiet() -> str | None:
+        return None
+
+    quiet_tool_ctx = ToolContext(cwd=".", quiet_end=_allow_quiet)
+    no_reply_tool = build_no_reply_tool(quiet_tool_ctx)
+    assert no_reply_tool is not None
+
+    async def _run_quiet_turn(terminal_msg: Message | None) -> list[AgentEvent]:
+        step = 0
+
+        async def _quiet_stream(request: ChatRequest, signal: Any):
+            nonlocal step
+            del request, signal
+            step += 1
+            if step == 1:
+                for ev in _tool_turn("no_reply", {}, call_id="nr-1"):
+                    yield ev
+                return
+            pytest.fail("no_reply should end the quiet turn on step 1")
+
+        ctx = LoopContext(
+            system_blocks=["test"],
+            messages=[],
+            tools=[no_reply_tool],
+            tool_context=quiet_tool_ctx,
+        )
+        cfg = LoopConfig(
+            model=_model(),
+            convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+            stream_fn=_quiet_stream,
+            get_terminal_assistant_message=lambda: terminal_msg,
+        )
+        events = [ev async for ev in AgentLoop().run([Message.user("Silent ok")], ctx, cfg)]
+        assert step == 1
+        return events
+
+    events3_quiet = await _run_quiet_turn(None)
+    end3_quiet = next(ev for ev in events3_quiet if isinstance(ev, AgentEndEvent))
+    assert end3_quiet.aborted is False
+    assert end3_quiet.quiet_requested is True
+
+    events3_visible = await _run_quiet_turn(
+        Message.assistant(
+            "QA update!",
+            provider_payload={QA_FINISHER_UPDATE_PAYLOAD_KEY: True},
+        )
+    )
+    end3_visible = next(ev for ev in events3_visible if isinstance(ev, AgentEndEvent))
+    assert end3_visible.aborted is False
+    assert end3_visible.quiet_requested is False
+    assert any(
+        isinstance(ev, MessageEndEvent)
+        and isinstance(ev.message, Message)
+        and ev.message.text == "QA update!"
+        for ev in events3_visible
+    )
+
+    # Case 4: failing producer fails open and still finishes cleanly with AgentEndEvent.
+    def _exploding_producer() -> Message | None:
+        raise RuntimeError("finisher producer exploded")
+
+    ctx4 = LoopContext(
+        system_blocks=["test"],
+        messages=[],
+        tools=[],
+        tool_context=ToolContext(cwd="."),
+    )
+    cfg4 = LoopConfig(
+        model=_model(),
+        convert_to_llm=lambda msgs: [m for m in msgs if isinstance(m, Message)],
+        stream_fn=_simple_text_stream,
+        get_terminal_assistant_message=_exploding_producer,
+    )
+    events4 = [ev async for ev in AgentLoop().run([Message.user("Hi")], ctx4, cfg4)]
+    end4 = next(ev for ev in events4 if isinstance(ev, AgentEndEvent))
+    assert end4.aborted is False
+    assert end4.error is None

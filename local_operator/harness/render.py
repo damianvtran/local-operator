@@ -113,10 +113,13 @@ def _merge_assistant_finisher_update(prev: Message, update: Message) -> Message:
     Never mutates ``prev`` in place (the transcript keeps both rows intact for
     UI display and auditability). Clears ``provider_payload`` on the merged
     copy so stale provider-native replay payloads bound to ``prev``'s original
-    text can never shadow the merged update on Turn 2+.
+    text can never shadow the merged update on Turn 2+. A blank update leaves
+    ``prev`` (including its ``provider_payload``) completely untouched.
     """
-    prev_text = prev.text
     update_text = update.text
+    if not update_text.strip():
+        return prev
+    prev_text = prev.text
     merged_text = (
         f"{prev_text}\n\n{update_text}" if prev_text and update_text else (prev_text or update_text)
     )
