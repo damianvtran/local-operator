@@ -104,6 +104,10 @@ class GuardOrg(BaseModel):
     #: offered AND this backend would accept it (a host that cannot answer refuses it).
     can_revoke: bool
     can_share_again: bool
+    #: Standalone optional work-safety signals status (C4 RFC 433f0efb §2/§9).
+    work_safety_offered: bool = False
+    work_safety_active: bool = False
+    can_withdraw_work_safety: bool = False
 
 
 class GuardReportDraft(BaseModel):
@@ -185,6 +189,15 @@ class GuardRevokeResult(BaseModel):
     status: Literal["revoked", "revoke_pending"]
     #: The engine's code when ``revoke_pending`` (``guard_signed_out``,
     #: ``guard_revoke_failed``, ...).
+    code: str = ""
+    org: GuardOrg | None = None
+
+
+class GuardSafetyWithdrawResult(BaseModel):
+    """``POST .../withdraw-safety``. Standalone remove-only withdrawal for safety signals."""
+
+    tenant: str
+    status: Literal["revoked", "withdraw_pending"]
     code: str = ""
     org: GuardOrg | None = None
 

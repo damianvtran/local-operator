@@ -1,0 +1,640 @@
+"""Two single-purpose Guard decisions, never a widening of the base consent.
+
+The old prompt key is (tenant, collection_rev), which can be identical for
+all three cards. Keep an additive side table instead: old writers cannot even
+see an optional prompt and base consent/revision stays intact. A saved card
+is display state, not permission: compare the authenticated descriptor again
+before signing, then let the server fence concurrent changes to that binding.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import secrets
+import sqlite3
+import unicodedata
+from collections.abc import Mapping
+from contextlib import closing
+from dataclasses import dataclass
+from typing import Any
+
+from . import consent as c
+from . import consent_op, install_key
+from .work_scope import account_id_for_config
+
+logger = logging.getLogger(__name__)
+SAFETY = c.SCOPE_WORK_SAFETY
+AI = c.SCOPE_ADVISORY_PROCESSOR
+KEYS = {SAFETY: c.OFFER_WORK_SAFETY_V1, AI: AI}
+PROCESSOR = {
+    "processor_id": "openrouter_inferencenet_deepseek_v41_flash_1214_fp8",
+    "route_region": "global_gateway_us_inference",
+    "processor_terms_version": "guard-openrouter-1214-v1",
+}
+_FIELDS = {
+    "tenant",
+    "item",
+    "collection_rev",
+    "revocation_gen",
+    "scopes",
+    "era",
+    "rendered_terms_digest",
+}
+_TABLE = """CREATE TABLE IF NOT EXISTS guard_optional (
+    tenant TEXT PRIMARY KEY, binding TEXT NOT NULL, snapshot TEXT NOT NULL,
+    skipped TEXT NOT NULL, state TEXT NOT NULL, approval_id TEXT NOT NULL,
+    stamp TEXT NOT NULL, changed REAL NOT NULL)"""
+
+
+def positive(n: Any) -> bool:
+    return type(n) is int and 0 < n <= c._SQLITE_MAX_INTEGER
+
+
+def display_name(name: str) -> str:
+    # Neither terminal escapes nor directional overrides belong in an identity label.
+    return " ".join(
+        "".join(
+            ch if ch.isprintable() and unicodedata.category(ch) != "Cf" else " " for ch in name
+        ).split()
+    )
+
+
+@dataclass(frozen=True)
+class Choice(c.PromptRow):
+    item: str = ""
+    processing_gen: int | None = None
+    removing: bool = False
+
+    def extra(self) -> dict[str, Any]:
+        fields: dict[str, Any] = {"item": self.item}
+        if self.processing_gen is not None:
+            fields.update(PROCESSOR, processing_consent_gen=self.processing_gen)
+        return fields
+
+    def immutable(self) -> dict[str, Any]:
+        return {**super().immutable(), **self.extra(), "removing": self.removing}
+
+
+@dataclass(frozen=True)
+class Witness:
+    epoch: int
+    safety: str
+    processor: str | None
+
+    def matches(self, record: Mapping[str, Any]) -> bool:
+        # An old safety-only record is still valid after an AI opt-in. The reverse
+        # is NOT true: never strip a withdrawn processor from a signed retry.
+        return record.get("grant_gen") == self.safety and (
+            "processor_grant_gen" not in record or record["processor_grant_gen"] == self.processor
+        )
+
+
+def witness(status: Mapping[str, Any], epoch: int | None) -> Witness | None:
+    grants = status.get("active_grants")
+    if (
+        status.get("status") != "sharing"
+        or not positive(epoch)
+        or type(status.get("namespace_epoch")) is not int
+        or status["namespace_epoch"] != epoch
+        or not isinstance(grants, dict)
+    ):
+        return None
+    gens = []
+    for key in KEYS.values():
+        if key not in grants:
+            continue
+        entry = grants[key]
+        if not isinstance(entry, dict) or set(entry) != {"grant_gen"}:
+            return None
+        gen = entry["grant_gen"]
+        if not isinstance(gen, str) or not re.fullmatch("[0-9a-f]{32}", gen):
+            return None
+        gens.append(gen)
+    if KEYS[SAFETY] not in grants or epoch is None:
+        return None
+    return Witness(epoch, gens[0], gens[1] if len(gens) == 2 else None)
+
+
+def _descriptor(
+    raw: Any, item: str, *, tenant: str, scopes: set[str], stop: bool
+) -> dict[str, Any] | None:
+    fields = _FIELDS if stop else _FIELDS | {"base_gen"}
+    if not stop and item == AI:
+        fields = fields | set(PROCESSOR) | {"processing_consent_gen"}
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != fields
+        or raw["item"] != item
+        or raw["tenant"] != tenant
+    ):
+        return None
+    rev, gen, era, terms = (
+        raw[k] for k in ("collection_rev", "revocation_gen", "era", "rendered_terms_digest")
+    )
+    if (
+        not positive(rev)
+        or type(gen) is not int
+        or not 0 <= gen <= c._SQLITE_MAX_INTEGER
+        or not isinstance(era, str)
+        or not re.fullmatch("[0-9a-f]{64}", era)
+        or not isinstance(terms, str)
+        or not c._TERMS_DIGEST.fullmatch(terms)
+        or raw["scopes"] != sorted(scopes)
+    ):
+        return None
+    if stop:
+        # Retired withdrawal digests include a server-private consent ID. Only
+        # the server can validate these; require the exact subtract-one scopes.
+        return raw
+    if not positive(raw["base_gen"]):
+        return None
+    digest = {k: raw[k] for k in ("tenant", "collection_rev", "era", "base_gen", "scopes")}
+    if item == AI:
+        n = raw["processing_consent_gen"]
+        if not positive(n) or any(raw[k] != v for k, v in PROCESSOR.items()):
+            return None
+        digest.update(
+            PROCESSOR, v="radient-guard-terms-advisory-processor-v1", processing_consent_gen=n
+        )
+    else:
+        digest.update(v="radient-guard-terms-work-safety-v1", added=SAFETY)
+    return raw if terms == c._digest(digest) else None
+
+
+def _snapshot(status: Mapping[str, Any], base: dict[str, Any], org: str) -> dict[str, Any]:
+    tenant = base["tenant"]
+    epoch = base["namespace_epoch"]
+    empty: dict[str, Any] = {"offers": {}, "stops": {}, "org": org}
+    if (
+        not positive(epoch)
+        or not positive(status.get("namespace_epoch"))
+        or status["namespace_epoch"] != epoch
+        or not org
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tenant)
+    ):
+        return empty
+    offers, stops = status.get("offers", {}), status.get("withdrawals", {})
+    if not isinstance(offers, dict) or not isinstance(stops, dict):
+        return empty
+    base_scopes = set(base["scopes"])
+    if not base_scopes <= c.SCOPES or "trace_detail" not in base_scopes:
+        return empty
+    result = {**empty, "offers": {}, "stops": {}}
+    held = {item for item, key in KEYS.items() if key in stops}
+    for item in held:
+        card = _descriptor(
+            stops[KEYS[item]], item, tenant=tenant, scopes=base_scopes | (held - {item}), stop=True
+        )
+        if not card:
+            return empty
+        # Retired stops contain an opaque server-side consent id. They still
+        # cannot reuse base/offer terms, and a live safety stop is fully
+        # checkable just as on the safety-only client.
+        rev, era, digest = card["collection_rev"], card["era"], card["rendered_terms_digest"]
+        if digest == c.base_terms_digest_v1(tenant, rev, card["scopes"]):
+            return empty
+        if item == SAFETY:
+            active = status.get("active_grants")
+            if isinstance(active, dict) and KEYS[item] in active:
+                if digest != c.optional_withdraw_digest_work_safety(tenant, rev, era):
+                    return empty
+            elif digest == c.optional_terms_digest_work_safety(
+                tenant, rev, sorted(set(card["scopes"]) | {item}), 1, era
+            ):
+                return empty
+        result["stops"][item] = card
+    if status.get("status") == "sharing":
+        for item, key in KEYS.items():
+            card = _descriptor(
+                offers.get(key), item, tenant=tenant, scopes=base_scopes | held | {item}, stop=False
+            )
+            if (
+                card
+                and card["revocation_gen"] == base["revocation_gen"]
+                and card["collection_rev"] >= base["collection_rev"]
+            ):
+                result["offers"][item] = card
+        authority = witness(status, epoch)
+        if authority and SAFETY in held and not result["offers"].get(SAFETY):
+            result["safety"] = authority.safety
+            # A generation reported to an old/untyped client alone is not
+            # enough. Both purposes must have their own removal capability.
+            if authority.processor and AI in held and KEYS[AI] not in offers:
+                result["processor"] = authority.processor
+    return result
+
+
+@dataclass(frozen=True)
+class Settings:
+    prompt: Choice | None = None
+    stops: tuple[Choice, ...] = ()
+    reviewable: bool = False
+    authority: Witness | None = None
+
+
+class OptionalConsent:
+    def __init__(self, host: c.GuardConsentHost) -> None:
+        self.host = host
+        self.root = host._config_dir
+
+    def _binding(self, tenant: str) -> tuple[dict[str, Any], str, str] | None:
+        base = next((b for b in self.host.live_consents() if b["tenant"] == tenant), None)
+        install = self.host.enrolled_install_id()
+        if (
+            not base
+            or not install
+            or not positive(base["namespace_epoch"])
+            or "trace_detail" not in base["scopes"]
+        ):
+            return None
+        account = account_id_for_config(self.root)
+        if not account or self.host.sticky(tenant):
+            return None
+        return base, install, c._digest([account, install, base])
+
+    def _read(self, tenant: str) -> sqlite3.Row | None:
+        if not self.host.store.exists():
+            return None
+        with closing(self.host.store.connect()) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='guard_optional'"
+            ).fetchone():
+                return None
+            return conn.execute("SELECT * FROM guard_optional WHERE tenant=?", (tenant,)).fetchone()
+
+    @staticmethod
+    def _view(saved: sqlite3.Row, base: dict[str, Any]) -> Settings:
+        data = json.loads(saved["snapshot"])
+        skipped = json.loads(saved["skipped"])
+        epoch = base["namespace_epoch"]
+
+        def row(card: dict[str, Any], stop: bool = False) -> Choice:
+            return Choice(
+                tenant=base["tenant"],
+                collection_rev=card["collection_rev"],
+                revocation_gen=card["revocation_gen"],
+                org_display_name=data["org"],
+                scopes=tuple(card["scopes"]),
+                asked_scopes=(card["item"],),
+                grant_scopes=tuple(card["scopes"]),
+                terms_digest=card["rendered_terms_digest"],
+                reason="optional",
+                created_at=0,
+                state=saved["state"],
+                approval_id="" if stop else saved["approval_id"],
+                mirror_seq=int(saved["stamp"], 16),
+                namespace_epoch=epoch,
+                item=card["item"],
+                processing_gen=card.get("processing_consent_gen"),
+                removing=stop,
+            )
+
+        prompt = next(
+            (row(data["offers"][i]) for i in KEYS if i in data["offers"] and i not in skipped), None
+        )
+        stops = tuple(row(data["stops"][i], True) for i in KEYS if i in data["stops"])
+        auth = Witness(epoch, data["safety"], data.get("processor")) if data.get("safety") else None
+        return Settings(prompt, stops, bool(data["offers"]), auth)
+
+    def managed(self, tenant: str) -> bool:
+        """A typed row owns both purposes, even when expired, stopped or mid-decision."""
+        return self._read(tenant) is not None
+
+    def settings(self, tenant: str) -> Settings:
+        saved = self._read(tenant)
+        if not saved or saved["state"] != c.PROMPT_PENDING:
+            return Settings()
+        binding = self._binding(tenant)
+        return (
+            self._view(saved, binding[0])
+            if binding and saved["binding"] == binding[2]
+            else Settings()
+        )
+
+    def collection_witness(self, account: str, tenant: str, install: str) -> Witness | None:
+        """The existing Team status lease bounds local collection, not transmission."""
+        from local_operator.hub_org.eligibility import REFRESH_TTL_SECONDS
+
+        saved = self._read(tenant)
+        if (
+            not saved
+            or saved["state"] != c.PROMPT_PENDING
+            or not 0 <= self.host._clock() - saved["changed"] < REFRESH_TTL_SECONDS
+            or account_id_for_config(self.root) != account
+        ):
+            return None
+        binding = self._binding(tenant)
+        if not binding or binding[1] != install or binding[2] != saved["binding"]:
+            return None
+        return self._view(saved, binding[0]).authority
+
+    def lease_stamp(self, account: str, tenant: str, install: str) -> str | None:
+        """Pin a pending collection lease before the authenticated status read."""
+        saved = self._read(tenant)
+        if not saved or saved["state"] != c.PROMPT_PENDING:
+            return None
+        binding = self._binding(tenant)
+        if not binding or binding[1] != install or account_id_for_config(self.root) != account:
+            return None
+        return str(saved["stamp"]) if saved["binding"] == binding[2] else None
+
+    def narrow_collection(self, tenant: str, stamp: str, status: Mapping[str, Any]) -> None:
+        """An upload read can subtract authority, never grant it or renew its TTL."""
+        saved = self._read(tenant)
+        if not saved or saved["stamp"] != stamp or saved["state"] != c.PROMPT_PENDING:
+            return
+        binding = self._binding(tenant)
+        if not binding or saved["binding"] != binding[2]:
+            return
+        base = binding[0]
+        epoch = status.get("namespace_epoch")
+        if not positive(epoch) or epoch != base["namespace_epoch"]:
+            return
+        data = json.loads(saved["snapshot"])
+        if not data.get("safety"):
+            return
+        remote = witness(status, epoch)
+        if not remote or remote.safety != data["safety"]:
+            data.pop("safety", None)
+            data.pop("processor", None)
+        elif data.get("processor") and data["processor"] != remote.processor:
+            data.pop("processor")
+        else:
+            return
+        # Remove obsolete stops and refresh only already-held, remove-only
+        # descriptors. A stop can change the scopes remaining on another card.
+        fresh = _snapshot(status, base, data["org"])
+        data["stops"] = {k: v for k, v in fresh["stops"].items() if k in data["stops"]}
+        # CAS the original snapshot as well as the member decision: concurrent
+        # flushes must never restore a generation another read just removed.
+        self.host._exec(
+            "UPDATE guard_optional SET snapshot=? WHERE tenant=? AND binding=? "
+            "AND state='pending' AND stamp=? AND snapshot=?",
+            (json.dumps(data, sort_keys=True), tenant, binding[2], stamp, saved["snapshot"]),
+        )
+
+    def observe(
+        self,
+        tenant: str,
+        org: str,
+        status: Mapping[str, Any],
+        *,
+        review: bool = False,
+        skipped: str = "",
+        expected_stamp: str | None = None,
+    ) -> None:
+        binding = self._binding(tenant)
+        if not binding:
+            return
+        base, _, identity = binding
+        data = _snapshot(status, base, display_name(org))
+        old = self._read(tenant)
+        if old is None and not (data["offers"] or data["stops"] or data.get("safety")):
+            return
+        prev = old if old and old["binding"] == identity else None
+        if (
+            prev
+            and prev["state"] == c.PROMPT_COMMITTING
+            and not expected_stamp
+            and self.host._clock() - prev["changed"] < c.CLAIM_LEASE_S
+        ):
+            return
+        card_id = old["approval_id"] if old else ""
+        state = consent_op.mirror_state(self.root, card_id)
+        skip = set(json.loads(prev["skipped"])) if prev and not review else set()
+        if prev and not review and state == "denied":
+            prompt = self._view(prev, base).prompt
+            if prompt:
+                skip.add(prompt.item)
+        if skipped:
+            skip.add(skipped)
+        snapshot = json.dumps(data, sort_keys=True)
+        skips = json.dumps(sorted(skip))
+        if (
+            prev
+            and prev["state"] == c.PROMPT_PENDING
+            and prev["snapshot"] == snapshot
+            and prev["skipped"] == skips
+            and (
+                state in {"requested", "approved", "connecting"}
+                or not self.host._mirror_enabled
+                or not data["offers"]
+            )
+        ):
+            self.host._exec(
+                "UPDATE guard_optional SET changed=? WHERE tenant=? AND stamp=?",
+                (self.host._clock(), tenant, prev["stamp"]),
+            )
+            return
+        stamp = secrets.token_hex(16)
+        with closing(self.host.store.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(_TABLE)
+            if not self.host._typed_binding(conn, tenant):
+                # Hand over once. Do not cancel a legacy offline stop or silently
+                # turn a declined safety card into a fresh prompt on upgrade.
+                decision = conn.execute(
+                    "SELECT state FROM guard_optional_declined WHERE tenant=? "
+                    "AND namespace_epoch=? AND card_key=?",
+                    (tenant, base["namespace_epoch"], KEYS[SAFETY]),
+                ).fetchone()
+                if decision:
+                    if decision[0] == "withdraw_pending":
+                        return
+                    if not review:
+                        skip.add(SAFETY)
+                        skips = json.dumps(sorted(skip))
+                conn.execute(
+                    "DELETE FROM guard_optional_cards WHERE tenant=? AND card_key=?",
+                    (tenant, KEYS[SAFETY]),
+                )
+                conn.execute(
+                    "DELETE FROM guard_active_grants WHERE tenant=? AND grant_key IN (?, ?)",
+                    (tenant, KEYS[SAFETY], KEYS[AI]),
+                )
+            current = conn.execute(
+                "SELECT stamp FROM guard_optional WHERE tenant=?", (tenant,)
+            ).fetchone()
+            if (current[0] if current else None) != (
+                expected_stamp or (old["stamp"] if old else None)
+            ):
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO guard_optional VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    tenant,
+                    identity,
+                    snapshot,
+                    skips,
+                    c.PROMPT_PENDING,
+                    "",
+                    stamp,
+                    self.host._clock(),
+                ),
+            )
+            conn.commit()
+        if card_id and state == "requested":
+            self.host._withdraw_card(card_id)
+        prompt = self.settings(tenant).prompt
+        if self.host._mirror_enabled and prompt and prompt.mirror_seq == int(stamp, 16):
+            try:
+                new_id = consent_op.file_mirror(self.root, prompt, now=self.host._clock())
+                if new_id:
+                    with closing(self.host.store.connect()) as conn:
+                        count = conn.execute(
+                            "UPDATE guard_optional SET approval_id=? WHERE tenant=? "
+                            "AND stamp=? AND state='pending'",
+                            (new_id, tenant, stamp),
+                        ).rowcount
+                    if not count:
+                        self.host._withdraw_card(new_id)
+            except Exception:  # noqa: BLE001 -- TUI remains usable without a desktop anchor
+                logger.debug("Guard optional mirror unavailable", exc_info=True)
+
+    def refresh(
+        self,
+        tenant: str,
+        org: str,
+        *,
+        review: bool = False,
+        skipped: str = "",
+        stamp: str | None = None,
+    ) -> None:
+        try:
+            transport = self.host._resolve_transport()
+            install = self.host.enrolled_install_id()
+            if transport and install:
+                status = c._call_guard_status(
+                    transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS
+                )
+                self.observe(
+                    tenant, org, status, review=review, skipped=skipped, expected_stamp=stamp
+                )
+        except (
+            Exception
+        ):  # noqa: BLE001 -- a failed refresh must never retry an already submitted grant
+            logger.debug("Guard optional refresh unavailable", exc_info=True)
+
+    def desktop_skipped(self, tenant: str, approval_id: str) -> None:
+        """A desktop no skips just this item. Never grant the next by implication."""
+        shown = self.settings(tenant).prompt
+        if shown and shown.approval_id == approval_id:
+            self.refresh(tenant, shown.org_display_name, skipped=shown.item)
+
+    def locked(self, tenant: str, approval_id: str) -> bool:
+        row = self._read(tenant)
+        return bool(
+            row
+            and row["approval_id"] == approval_id
+            and row["state"] in (c.PROMPT_COMMITTING, c.PROMPT_ACCEPTED)
+        )
+
+    def answer(
+        self,
+        shown: Choice,
+        *,
+        yes: bool,
+        capability: bool,
+        signature: bool | None = None,
+        source: str = "tui",
+    ) -> c.AcceptOutcome:
+        from local_operator.harness.approval import admit_increasing
+
+        tenant = shown.tenant
+        if (
+            source not in ("desktop", "tui")
+            or not admit_increasing(capability=capability, signature=signature)
+            or (
+                source == "desktop"
+                and (signature is not True or shown.removing or not shown.approval_id)
+            )
+        ):
+            self.host._record_refusal(
+                tenant, shown.collection_rev, source, "guard_answer_not_admitted"
+            )
+            return c.AcceptOutcome("refused", "guard_answer_not_admitted")
+        binding = self._binding(tenant)
+        saved = self._read(tenant)
+        changed = c.AcceptOutcome("refused", "guard_prompt_changed")
+        if (
+            not binding
+            or not saved
+            or saved["binding"] != binding[2]
+            or saved["state"] != c.PROMPT_PENDING
+        ):
+            return changed
+        base, install, _ = binding
+        view = self._view(saved, base)
+        if shown not in (view.stops if shown.removing else (view.prompt,)):
+            return changed
+        stamp = secrets.token_hex(16)
+        with closing(self.host.store.connect()) as conn:
+            if not conn.execute(
+                "UPDATE guard_optional SET state=?, stamp=?, changed=? WHERE tenant=? "
+                "AND stamp=? AND state='pending'",
+                (c.PROMPT_COMMITTING, stamp, self.host._clock(), tenant, saved["stamp"]),
+            ).rowcount:
+                return changed
+        result = c.AcceptOutcome("failed", "guard_grant_failed")
+        try:
+            if not yes:
+                result = c.AcceptOutcome("skipped")
+            else:
+                if shown.approval_id:
+                    self.host._require_card_not_denied(shown.approval_id)
+                transport = self.host._resolve_transport()
+                if not transport:
+                    return c.AcceptOutcome("failed", "guard_signed_out")
+                status = c._call_guard_status(
+                    transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS
+                )
+                fresh = _snapshot(status, base, shown.org_display_name)
+                card = fresh["stops" if shown.removing else "offers"].get(shown.item)
+                if (
+                    not card
+                    or card
+                    != json.loads(saved["snapshot"])["stops" if shown.removing else "offers"][
+                        shown.item
+                    ]
+                ):
+                    return changed
+                key = install_key.load(
+                    self.host._key_store or install_key.default_store(self.root), install
+                )
+                if key is None:
+                    return c.AcceptOutcome("failed", "guard_key_store_unavailable")
+                current = self._read(tenant)
+                if not current or current["stamp"] != stamp or self._binding(tenant) != binding:
+                    return changed
+                response = transport.guard_grant(
+                    c.signed_grant(key, shown, install, self.host._clock(), optional=True)
+                )
+                if (
+                    response.get("tenant") != tenant
+                    or response.get("collection_rev") != shown.collection_rev
+                    or response.get("scopes") != list(shown.grant_scopes)
+                    or response.get("kind")
+                    not in (("narrowed", "unchanged") if shown.removing else ("widened",))
+                ):
+                    return result
+                if self._binding(tenant) != binding:
+                    return changed
+                result = c.AcceptOutcome("revoked" if shown.removing else "granted")
+            return result
+        except Exception as exc:  # noqa: BLE001 -- no key recreation or automatic grant retry
+            if getattr(exc, "code", None) == "guard_device_revoked":
+                self.host.observe_device_revoked(namespace_epoch=shown.namespace_epoch)
+            return result
+        finally:
+            skip = shown.item if result.status in ("skipped", "revoked") else ""
+            self.host._exec(
+                "UPDATE guard_optional SET state=? WHERE tenant=? AND stamp=?",
+                (
+                    c.PROMPT_ACCEPTED if result.status == "granted" else c.PROMPT_SUPERSEDED,
+                    tenant,
+                    stamp,
+                ),
+            )
+            self.refresh(tenant, shown.org_display_name, skipped=skip, stamp=stamp)

@@ -45,6 +45,10 @@ def button_keep_current() -> Msg:
     return Msg("tui.guard.button_keep_current", {})
 
 
+def button_keep_current_settings() -> Msg:
+    return Msg("tui.guard.button_keep_current_settings", {})
+
+
 def button_keep_sharing() -> Msg:
     return Msg("tui.guard.button_keep_sharing", {})
 
@@ -63,6 +67,14 @@ def button_share_again() -> Msg:
 
 def button_share_new() -> Msg:
     return Msg("tui.guard.button_share_new", {})
+
+
+def button_share_safety_signals() -> Msg:
+    return Msg("tui.guard.button_share_safety_signals", {})
+
+
+def button_stop_safety_signals() -> Msg:
+    return Msg("tui.guard.button_stop_safety_signals", {})
 
 
 def button_stop_sharing() -> Msg:
@@ -123,6 +135,94 @@ def indicator_will_ask(*, org: str) -> Msg:
 
 def notice_org_on(*, org: str) -> Msg:
     return Msg("tui.guard.notice_org_on", {"org": org})
+
+
+def optional_ai_allow() -> Msg:
+    return Msg("tui.guard.optional_ai_allow", {})
+
+
+def optional_ai_details() -> Msg:
+    return Msg("tui.guard.optional_ai_details", {})
+
+
+def optional_ai_off(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_ai_off", {"org": org, "device": device})
+
+
+def optional_ai_on(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_ai_on", {"org": org, "device": device})
+
+
+def optional_ai_skip() -> Msg:
+    return Msg("tui.guard.optional_ai_skip", {})
+
+
+def optional_ai_stop() -> Msg:
+    return Msg("tui.guard.optional_ai_stop", {})
+
+
+def optional_ai_summary() -> Msg:
+    return Msg("tui.guard.optional_ai_summary", {})
+
+
+def optional_ai_title() -> Msg:
+    return Msg("tui.guard.optional_ai_title", {})
+
+
+def optional_details() -> Msg:
+    return Msg("tui.guard.optional_details", {})
+
+
+def optional_device(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_device", {"org": org, "device": device})
+
+
+def optional_failed() -> Msg:
+    return Msg("tui.guard.optional_failed", {})
+
+
+def optional_less() -> Msg:
+    return Msg("tui.guard.optional_less", {})
+
+
+def optional_review() -> Msg:
+    return Msg("tui.guard.optional_review", {})
+
+
+def optional_safety_allow() -> Msg:
+    return Msg("tui.guard.optional_safety_allow", {})
+
+
+def optional_safety_details() -> Msg:
+    return Msg("tui.guard.optional_safety_details", {})
+
+
+def optional_safety_off(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_safety_off", {"org": org, "device": device})
+
+
+def optional_safety_on(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.optional_safety_on", {"org": org, "device": device})
+
+
+def optional_safety_skip() -> Msg:
+    return Msg("tui.guard.optional_safety_skip", {})
+
+
+def optional_safety_stop() -> Msg:
+    return Msg("tui.guard.optional_safety_stop", {})
+
+
+def optional_safety_summary() -> Msg:
+    return Msg("tui.guard.optional_safety_summary", {})
+
+
+def optional_safety_title() -> Msg:
+    return Msg("tui.guard.optional_safety_title", {})
+
+
+def optional_stop_help() -> Msg:
+    return Msg("tui.guard.optional_stop_help", {})
 
 
 def prompt_background() -> Msg:
@@ -263,6 +363,74 @@ def revoke_title(*, org: str) -> Msg:
 
 def revoke_totals() -> Msg:
     return Msg("tui.guard.revoke_totals", {})
+
+
+def safety_accepted(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_accepted", {"org": org, "device": device})
+
+
+def safety_declined(*, org: str) -> Msg:
+    return Msg("tui.guard.safety_declined", {"org": org})
+
+
+def safety_indicator_active(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_indicator_active", {"org": org, "device": device})
+
+
+def safety_indicator_waiting(*, org: str) -> Msg:
+    return Msg("tui.guard.safety_indicator_waiting", {"org": org})
+
+
+def safety_offer_context(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_offer_context", {"org": org, "device": device})
+
+
+def safety_offer_details_body() -> Msg:
+    return Msg("tui.guard.safety_offer_details_body", {})
+
+
+def safety_offer_details_collapsed() -> Msg:
+    return Msg("tui.guard.safety_offer_details_collapsed", {})
+
+
+def safety_offer_details_expanded() -> Msg:
+    return Msg("tui.guard.safety_offer_details_expanded", {})
+
+
+def safety_offer_how_to_stop_body() -> Msg:
+    return Msg("tui.guard.safety_offer_how_to_stop_body", {})
+
+
+def safety_offer_how_to_stop_collapsed() -> Msg:
+    return Msg("tui.guard.safety_offer_how_to_stop_collapsed", {})
+
+
+def safety_offer_how_to_stop_expanded() -> Msg:
+    return Msg("tui.guard.safety_offer_how_to_stop_expanded", {})
+
+
+def safety_offer_summary() -> Msg:
+    return Msg("tui.guard.safety_offer_summary", {})
+
+
+def safety_offer_title() -> Msg:
+    return Msg("tui.guard.safety_offer_title", {})
+
+
+def safety_withdraw_body(*, device: str) -> Msg:
+    return Msg("tui.guard.safety_withdraw_body", {"device": device})
+
+
+def safety_withdraw_pending(*, device: str) -> Msg:
+    return Msg("tui.guard.safety_withdraw_pending", {"device": device})
+
+
+def safety_withdraw_title(*, org: str) -> Msg:
+    return Msg("tui.guard.safety_withdraw_title", {"org": org})
+
+
+def safety_withdrawn(*, org: str, device: str) -> Msg:
+    return Msg("tui.guard.safety_withdrawn", {"org": org, "device": device})
 
 
 def scope_admin_share(*, org: str) -> Msg:

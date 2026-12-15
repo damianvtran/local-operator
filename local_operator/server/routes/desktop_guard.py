@@ -49,6 +49,7 @@ from local_operator.server.models.desktop_guard import (
     GuardReportSendRequest,
     GuardReportSendResult,
     GuardRevokeResult,
+    GuardSafetyWithdrawResult,
     GuardSessionBindRequest,
     GuardSessionScope,
     GuardShareAgainResult,
@@ -145,6 +146,22 @@ async def guard_revoke(request: Request, tenant: str = _TENANT):
     return reply(
         await _local(
             request, lambda: guard.revoke(_root(request), tenant, can_answer=_can_answer(request))
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/guard/orgs/{tenant}/withdraw-safety",
+    response_model=CRUDResponse[GuardSafetyWithdrawResult],
+)
+async def guard_withdraw_safety(request: Request, tenant: str = _TENANT):
+    """Standalone remove-only stop for work-safety signals, preserving other Guard settings."""
+    return reply(
+        await _local(
+            request,
+            lambda: guard.withdraw_work_safety(
+                _root(request), tenant, can_answer=_can_answer(request)
+            ),
         )
     )
 

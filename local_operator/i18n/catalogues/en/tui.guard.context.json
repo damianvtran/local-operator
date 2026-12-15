@@ -468,5 +468,215 @@
     "role": "TUI /guard prompt card line when the org replaced the request between showing it and the answer (review R2-3)",
     "tone": "plain, calm, factual; privacy copy, never alarming",
     "note": "{org} is the organization's display name. The new request is rendered directly below this line."
+  },
+  "tui.guard.safety_offer_title": {
+    "role": "Standalone /guard safety-signals consent card title (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Standalone choice separate from base Guard sharing and AI summaries. Never bundle with any other choice."
+  },
+  "tui.guard.safety_offer_context": {
+    "role": "Workspace and computer scope line on the /guard safety-signals consent card (C4 RFC 433f0efb §9)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{org} is the workspace display name, verbatim; {device} is this computer's name, verbatim. In RTL locales (ur), preserve LTR isolation for {org} and {device}."
+  },
+  "tui.guard.safety_offer_summary": {
+    "role": "One-line summary on the /guard safety-signals consent card (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Safety-critical consent disclosure. Match C4 RFC 433f0efb §9 canonical native-language catalogue rows across es, fr, hi, ru, ur, vi, zh-CN; keep all four counted categories (approval pauses, repeated blocks, risky actions that ran, credentials seen in plain text)."
+  },
+  "tui.guard.safety_offer_details_collapsed": {
+    "role": "Expandable Details toggle button label (collapsed state) on the /guard safety-signals card (C4 RFC 433f0efb §9)",
+    "tone": "terse, neutral",
+    "note": "Keep the disclosure indicator glyph concise; announces collapsed state."
+  },
+  "tui.guard.safety_offer_details_expanded": {
+    "role": "Expandable Details toggle button label (expanded state) on the /guard safety-signals card (C4 RFC 433f0efb §9)",
+    "tone": "terse, neutral",
+    "note": "Keep the disclosure indicator glyph concise; announces expanded state."
+  },
+  "tui.guard.safety_offer_details_body": {
+    "role": "Expandable Details text on the /guard safety-signals card (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Safety-critical disclosure. Keep every fact: private/temporary exclusion, manual Finish-only counting, zero code/commands/paths/credentials/transcript upload, self-only unless admin sharing is also enabled, and honest limitation that Guard can miss activity and is not OS sandboxing. Never use legal acronyms or 'processor'."
+  },
+  "tui.guard.safety_offer_how_to_stop_collapsed": {
+    "role": "Expandable How to stop toggle button label (collapsed state) on the /guard safety-signals card (C4 RFC 433f0efb §9)",
+    "tone": "terse, neutral",
+    "note": "Keep the disclosure indicator glyph concise; announces collapsed state."
+  },
+  "tui.guard.safety_offer_how_to_stop_expanded": {
+    "role": "Expandable How to stop toggle button label (expanded state) on the /guard safety-signals card (C4 RFC 433f0efb §9)",
+    "tone": "terse, neutral",
+    "note": "Keep the disclosure indicator glyph concise; announces expanded state."
+  },
+  "tui.guard.safety_offer_how_to_stop_body": {
+    "role": "Expandable How to stop text on the /guard safety-signals card and receipt (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "Safety-critical disclosure. Preserve the distinction between stopping future uploads, unselecting a team, revoking sharing, 14-day expiry, and erasing Guard data (which does not delete local transcripts). Keep 14 as digits."
+  },
+  "tui.guard.button_share_safety_signals": {
+    "role": "Accept button on the /guard safety-signals consent card (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, neutral",
+    "note": "Match C4 RFC 433f0efb §9 canonical native-language accept button copy across all 8 locales."
+  },
+  "tui.guard.button_keep_current_settings": {
+    "role": "Default-focused decline/cancel button on the /guard safety-signals consent card and withdrawal confirmation (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, neutral",
+    "note": "Match C4 RFC 433f0efb §9 canonical native-language decline button copy across all 8 locales."
+  },
+  "tui.guard.button_stop_safety_signals": {
+    "role": "Standalone remove-only withdrawal button in /guard overview and withdrawal confirmation (C4 RFC 433f0efb §9, verbatim English)",
+    "tone": "plain, calm, factual",
+    "note": "Preserve the distinction between stopping safety signals alone vs stopping all of Guard or erasing data."
+  },
+  "tui.guard.safety_withdraw_title": {
+    "role": "Confirmation card title when stopping safety signals alone in /guard (C4 RFC 433f0efb §9)",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace display name, verbatim."
+  },
+  "tui.guard.safety_withdraw_body": {
+    "role": "Confirmation card body when stopping safety signals alone in /guard (C4 RFC 433f0efb §9)",
+    "tone": "plain, calm, factual; privacy copy, never alarming",
+    "note": "{device} is this computer's name, verbatim. States clearly that stopping safety signals removes uploaded safety counters for this computer while preserving all other Guard settings."
+  },
+  "tui.guard.safety_accepted": {
+    "role": "Receipt banner on /guard after accepting safety signals (C4 RFC 433f0efb §9)",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace display name and {device} this computer's name, both verbatim."
+  },
+  "tui.guard.safety_declined": {
+    "role": "Result banner on /guard after choosing Keep current settings on the safety-signals card (C4 RFC 433f0efb §9)",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace display name, verbatim."
+  },
+  "tui.guard.safety_withdrawn": {
+    "role": "Receipt banner on /guard after stopping safety signals alone (C4 RFC 433f0efb §9)",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace display name and {device} this computer's name, both verbatim."
+  },
+  "tui.guard.safety_withdraw_pending": {
+    "role": "Status banner when local safety-signals stop succeeded while offline (C4 RFC 433f0efb §2/#5 & §9)",
+    "tone": "plain, calm, factual",
+    "note": "{device} is this computer's name, verbatim. Honest about offline local stop without promising remote deletion has already completed."
+  },
+  "tui.guard.safety_indicator_active": {
+    "role": "Overview status line when safety signals are actively shared for a workspace",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace display name and {device} this computer's name, both verbatim."
+  },
+  "tui.guard.safety_indicator_waiting": {
+    "role": "Overview status line when a safety-signals offer is pending in /guard",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace display name, verbatim. Keep /guard verbatim."
+  },
+  "tui.guard.optional_device": {
+    "role": "TUI /guard optional member consent · device",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_title": {
+    "role": "TUI /guard optional member consent · safety title",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_summary": {
+    "role": "TUI /guard optional member consent · safety summary",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_details": {
+    "role": "TUI /guard optional member consent · safety details",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_allow": {
+    "role": "TUI /guard optional member consent · safety allow",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_safety_skip": {
+    "role": "TUI /guard optional member consent · safety skip",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_ai_title": {
+    "role": "TUI /guard optional member consent · ai title",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_ai_summary": {
+    "role": "TUI /guard optional member consent · ai summary",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Before consent (scrollable 80-column card). Both choices are voluntary and separate. Only new activity after both opt-ins here qualifies, even in eligible sessions already open. Keep rounded counts and percentages, selected eligible work and private purpose. Global routing requires workspace permission for global processing. Inference is US-only. Keep OpenRouter, InferenceNet and DeepSeek V4.1 Flash 1214 (FP8) intact. Providers must not keep or train on request or response content. Radient pays, not the workspace, and keeps usage and cost records including token counts."
+  },
+  "tui.guard.optional_ai_details": {
+    "role": "TUI /guard optional member consent · ai details",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Expanded AI review details. Percentages are rounded independently, not derived from rounded counts. Keep every exclusion. AI may suggest priorities or abstain; no approvals, action or policy changes. Stopping blocks future requests only for this computer’s work and hides any current review for the workspace. Do not promise deletion. Sent requests cannot be recalled."
+  },
+  "tui.guard.optional_ai_allow": {
+    "role": "TUI /guard optional member consent · ai allow",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_ai_skip": {
+    "role": "TUI /guard optional member consent · ai skip",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_details": {
+    "role": "TUI /guard optional member consent · details",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_less": {
+    "role": "TUI /guard optional member consent · less",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_stop_help": {
+    "role": "TUI /guard optional member consent · stop help",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep /guard verbatim as a Local Operator terminal command. Guard settings are in Console. Deselecting one team stops future uploads for that team only, on this computer. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_stop": {
+    "role": "TUI /guard optional member consent · safety stop",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_ai_stop": {
+    "role": "TUI /guard optional member consent · ai stop",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_safety_on": {
+    "role": "TUI /guard optional member consent · safety on",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_ai_on": {
+    "role": "TUI /guard optional member consent · ai on",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_off": {
+    "role": "TUI /guard optional member consent · safety off",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_ai_off": {
+    "role": "TUI /guard optional member consent · ai off",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_failed": {
+    "role": "TUI /guard optional member consent · failed",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep /guard verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_review": {
+    "role": "TUI /guard optional member consent · review",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
   }
 }

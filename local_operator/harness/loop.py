@@ -1688,6 +1688,9 @@ class _PlannedCall:
     removal_paths: dict[str, bool] = field(default_factory=dict, repr=False)
     recursive_removals: set[str] = field(default_factory=set, repr=False)
     eval_removal_cwd: tuple[str, str, float] | None = field(default=None, repr=False)
+    # A skipped/failed-open checkpoint and an enabled check that allowed the
+    # call both return None. Only the latter belongs in the safety denominator.
+    guard_checked: bool = field(default=False, repr=False, compare=False)
 
 
 #: Appended to a bash TIMEOUT whose command the guardrail classified as
@@ -7581,6 +7584,34 @@ class AgentLoop:
         pending call while the user decides, and a denied call never executed.
         """
         call = item.call
+        # Pin absence as well as identity before *any* gate can suspend. A
+        # session id is reused across turns, including a later opt-in.
+        runtime = sys.modules.get("local_operator.guard.work_runtime")
+        origin = runtime.current_active_trace() if runtime is not None else None
+        counters = origin.safety if origin is not None else None
+
+        def owns_trace(*, safety_only: bool) -> bool:
+            return (
+                runtime is not None
+                and origin is not None
+                and counters is not None
+                and origin is runtime.current_active_trace()
+                and origin.safety is counters
+                and origin.safety_only == safety_only
+            )
+
+        # A refused call must not leave its pending milestone for a sibling.
+        _evidence = sys.modules.get("local_operator.guard.approval_evidence")
+        observation = (
+            _evidence.claim(
+                context.tool_context,
+                excluded=context.one_turn_secret_run_active
+                or bool(context.one_turn_secret_leases)
+                or not allow_one_turn_secret,
+            )
+            if _evidence is not None
+            else None
+        )
         if item.failure is not None or item.tool is None:
             return item.failure or self._synthetic_result(call, "Tool not found.")
         tool = item.tool
@@ -7664,7 +7695,14 @@ class AgentLoop:
                     from local_operator.guard import _trace_recorder as _guard_tr
                     from local_operator.guard import work_runtime as _guard_rt
 
-                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                    # An awaited callback can answer Auto. Only the actual
+                    # host can distinguish that from parking on a person.
+                    gate = (
+                        _evidence.scope(observation, gating=True)
+                        if _evidence is not None
+                        else contextlib.nullcontext()
+                    )
+                    with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT), gate:
                         approved = await ask_approval(
                             tool_context.request_approval,
                             sanitize_prompt_line(call.name, limit=120),
@@ -7673,6 +7711,8 @@ class AgentLoop:
                             taint_raised=egress.taint_raised,
                             bridge_latched=egress.bridge_latched,
                         )
+                    if owns_trace(safety_only=True):
+                        _guard_rt.observe_tool_tier_approval(approved=bool(approved))
                 else:
                     approved = await ask_approval(
                         tool_context.request_approval,
@@ -7781,6 +7821,23 @@ class AgentLoop:
         # mode still meets the CRITICAL hard stop here. Refusals come back as the
         # call's own result so the model reads them as the outcome of its call.
         guard = await self._guardrail_outcome(item, context, config)
+        if owns_trace(safety_only=False):
+            # Only the resolved checkpoint counts; previews and intermediate
+            # rule events are not final verdicts. Built-ins may run independently
+            # even when user rules are disabled.
+            try:
+                from local_operator.guard.work_runtime import note_final_verdict
+
+                note_final_verdict(
+                    guard,
+                    tool=tool.name,
+                    args=item.args,
+                    cwd=getattr(tool_context, "cwd", None),
+                    checked=item.guard_checked or guard is not None,
+                    expected=counters,
+                )
+            except Exception:  # diagnostics must never change enforcement
+                logger.debug("Guard final verdict not recorded")
         if guard is not None and guard.blocked:
             return self._synthetic_result(
                 call, guard.text, details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule}
@@ -8083,13 +8140,23 @@ class AgentLoop:
                     from local_operator.guard import decisions as _guard_dec
                     from local_operator.guard import work_runtime as _guard_rt
 
-                    with _guard_rt.trace_span(
-                        _guard_tr._SpanKind.TOOL_WORK,
-                        tool_class=_guard_dec.tool_class_of(tool.name),
+                    dispatch = (
+                        _evidence.scope(observation, execution_context)
+                        if _evidence is not None
+                        else contextlib.nullcontext()
+                    )
+                    with (
+                        _guard_rt.trace_span(
+                            _guard_tr._SpanKind.TOOL_WORK,
+                            tool_class=_guard_dec.tool_class_of(tool.name),
+                        ),
+                        dispatch,
                     ):
                         result = await tool.execute(
                             call.id, item.args, signal, on_update, execution_context
                         )
+                        if observation is not None:
+                            observation.returned(tool, result, execution_context)
                 else:
                     result = await tool.execute(
                         call.id, item.args, signal, on_update, execution_context
@@ -8161,6 +8228,13 @@ class AgentLoop:
                 secret_active=bool(context.one_turn_secret_leases),
             )
             self._observe_divergence(config, context, item, tool.name)
+            if runtime is not None and owns_trace(safety_only=True):
+                runtime.observe_tool_milestone(
+                    tool.name,
+                    item.args,
+                    result=result,
+                    is_error=bool(result.is_error),
+                )
             if (
                 real_quiet
                 and not result.is_error
@@ -8639,6 +8713,15 @@ class AgentLoop:
             runnable: list[tuple[int, _PlannedCall]] = []
             for slot, item in enumerate(batch):
                 if item.failure is not None or item.tool is None:
+                    # The ask tool runs exclusively. Its pending correlation
+                    # belongs to the first slot of the next batch, even when
+                    # that slot never reaches a runner. Later failed siblings
+                    # are parked up front too; they must not steal slot zero's
+                    # claim before that runner starts.
+                    if slot == 0 and (
+                        evidence := sys.modules.get("local_operator.guard.approval_evidence")
+                    ):
+                        evidence.claim(context.tool_context, excluded=True)
                     # Duplicate-id and resolution failures never execute: the
                     # synthetic result parks in the slot without a task, so
                     # two slots can never collide on one results entry.
@@ -9316,7 +9399,7 @@ class AgentLoop:
                 forge_auth=forge_auth,
                 ephemeral_sandbox_deletes=bool(config.guard_ephemeral_sandbox_deletes),
             )
-            return await guard_check.check_tool_call(
+            result = await guard_check.check_tool_call(
                 tool.name,
                 item.args,
                 ctx,
@@ -9324,6 +9407,8 @@ class AgentLoop:
                 settings=settings,
                 forked_judge=config.guard_judge_forked,
             )
+            item.guard_checked = settings.enabled
+            return result
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -71,6 +71,7 @@ from local_operator.guardrails.judge import (
     POLICY_WRITE_SYSTEM_PROMPT,
     JudgeBrief,
     JudgeCall,
+    UnavailableAnswer,
     run_judge,
 )
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
@@ -276,6 +277,9 @@ class GuardOutcome:
     warnings: list[str] = field(default_factory=list)
     #: The bash classification, kept so the tool can annotate a timeout.
     destructive: bool = False
+    # Local evidence only. A static block, error or missing verdict is never a
+    # discretionary policy denial, even if it has a user-defined rule name.
+    discretionary_denial: bool = field(default=False, repr=False, compare=False)
 
 
 #: The keys whose non-default value LOOSENS the guard (S5/R10). Each is
@@ -3447,7 +3451,9 @@ async def check_tool_call(
             try:
                 return _safe_text(await call(_safe_text(system), _safe_text(prompt)))
             except Exception:  # no raw exception/traceback may cross this boundary
-                return "BLOCK"
+                # Preserve the existing fail-closed answer, but never count a
+                # transport or redaction failure as a discretionary decision.
+                return UnavailableAnswer("BLOCK")
 
         return private_judge
 
@@ -3743,6 +3749,8 @@ async def _check_tool_call(
                 rule=rule.name,
                 risk="rule",
                 destructive=bool(outcome and outcome.destructive),
+                discretionary_denial=not result.no_verdict
+                and not (outcome and outcome.destructive),
             )
     if warnings or outcome is not None:
         base = outcome or GuardOutcome(blocked=False)
@@ -3808,8 +3816,9 @@ _DESKTOP_SIGN_ROUTES = re.compile(
 )
 #: The consent engine's in-process entry points (security S-2).
 _GUARD_ENGINE = re.compile(
-    r"(?i)\b(GuardConsentHost|accept_signed|guard\.(consent|consent_op|install_key)\b|"
-    r"guard\s+import\s+[\w\s,()]*\b(consent|consent_op|install_key)\b)"
+    r"(?i)\b(GuardConsentHost|OptionalConsent|accept_signed|signed_grant|"
+    r"guard\.(consent|optional_consent|consent_op|install_key)\b|"
+    r"guard\s+import\s+[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
 )
 #: A shell running an interpreter on inline code: ``python -c``, ``python -``,
 #: a heredoc, or a pipe into python. A bare ``grep``/``rg``/``pytest`` is not.

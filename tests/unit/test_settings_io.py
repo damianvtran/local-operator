@@ -778,6 +778,23 @@ def _consumer_defaults() -> dict[str, object]:
     from local_operator.voice import provider as voice_provider
 
     consumers["speech.provider"] = voice_provider.configured_provider(Path("/nonexistent"))
+    # Guard work-safety standing policy defaults (S-25.2 local-only): literals in
+    # settings_io pinned against the module-level defaults beside the reader.
+    from local_operator.guard.work_safety_approval import (
+        DEFAULT_STANDING_POLICY_CONTINUE_IN_SCOPE,
+        DEFAULT_STANDING_POLICY_DEPLOY_AUTONOMOUS,
+        DEFAULT_STANDING_POLICY_MERGE_AUTONOMOUS,
+    )
+
+    consumers["guard.work_safety.standing_policy_v1.merge_autonomous"] = (
+        DEFAULT_STANDING_POLICY_MERGE_AUTONOMOUS
+    )
+    consumers["guard.work_safety.standing_policy_v1.deploy_autonomous"] = (
+        DEFAULT_STANDING_POLICY_DEPLOY_AUTONOMOUS
+    )
+    consumers["guard.work_safety.standing_policy_v1.continue_in_scope"] = (
+        DEFAULT_STANDING_POLICY_CONTINUE_IN_SCOPE
+    )
     return consumers
 
 
