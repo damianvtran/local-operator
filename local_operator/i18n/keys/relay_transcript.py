@@ -169,6 +169,34 @@ def session_unread_refused() -> Msg:
     return Msg("relay.transcript.session.unread_refused", {})
 
 
+def todos_active() -> Msg:
+    return Msg("relay.transcript.todos.active", {})
+
+
+def todos_blocked() -> Msg:
+    return Msg("relay.transcript.todos.blocked", {})
+
+
+def todos_done() -> Msg:
+    return Msg("relay.transcript.todos.done", {})
+
+
+def todos_dropped() -> Msg:
+    return Msg("relay.transcript.todos.dropped", {})
+
+
+def todos_paused() -> Msg:
+    return Msg("relay.transcript.todos.paused", {})
+
+
+def todos_pending() -> Msg:
+    return Msg("relay.transcript.todos.pending", {})
+
+
+def todos_progress(*, closed: int | float, total: int | float) -> Msg:
+    return Msg("relay.transcript.todos.progress", {"closed": closed, "total": total})
+
+
 def tool_group_message_from(*, name: str) -> Msg:
     return Msg("relay.transcript.tool_group.message_from", {"name": name})
 
