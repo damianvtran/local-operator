@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.harness.types import ImageContent, Message, TextContent, ToolCall
+from local_operator.harness.subagent import ChildSurface
+from local_operator.harness.types import (
+    Content,
+    ImageContent,
+    Message,
+    TextContent,
+    ToolCall,
+)
 from local_operator.harness.verifier import (
     COMPLETION_RECHECK_MIN_USD,
     COMPLETION_RECHECK_MIN_WALL_S,
@@ -21,6 +28,10 @@ from local_operator.harness.verifier import (
     CRITIC_V3_LIMITS,
     CRITIC_V4_LIMITS,
     CRITIC_V4_RECHECK_LIMITS,
+    CRITIC_V5_LIMITS,
+    DOSSIER_TIER1_HEADING,
+    DOSSIER_TIER2_HEADING,
+    DOSSIER_TIER3_HEADING,
     EVIDENCE_BEGIN,
     EVIDENCE_END,
     MANIFEST_BEGIN,
@@ -32,12 +43,14 @@ from local_operator.harness.verifier import (
     VERIFIER_INSTRUCTIONS,
     VERIFIER_TOOL_ALLOWLIST,
     VerifierVerdict,
+    build_source_evidence_dossier,
     build_unverified_verification_challenge,
     build_verdict_challenge,
     build_verifier_prompt,
     critic_v2_limits,
     should_challenge_inconclusive_verdict,
     should_escalate_critic_effort,
+    should_verify_completion,
     summarize_verdict_findings,
     unverified_requirements,
     verifier_profile,
@@ -94,6 +107,17 @@ def test_typed_verifier_instructions_have_no_legacy_verdict_contradiction() -> N
     assert "python3 - <<'PY'" in flat
     assert "parallel" in flat
     assert "Audit ALL requirements" in flat
+    # Gen 12 Critic v5: defect-first adversarial framing, submit_verdict standalone,
+    # spreadsheet formula + cached-value checks, visual defect hunting, and dossier hygiene.
+    assert "adversarial defect hunter" in flat
+    assert "submit_verdict" in flat
+    assert "never in parallel with `inspect_target`" in flat
+    assert "data_only=False" in flat
+    assert "data_only=True" in flat
+    assert "#REF!" in flat
+    assert "stale chart/bar proportions" in flat
+    assert "Worker Source-Evidence Dossier" in flat
+    assert "FRESH on disk" in flat
 
     # Legacy profile stays untouched; typed profile uses TYPED_VERIFIER_INSTRUCTIONS.
     legacy = verifier_profile()
@@ -128,6 +152,11 @@ def test_critic_v2_limits_constants_and_factory() -> None:
     assert CRITIC_V4_RECHECK_LIMITS.local_tool_allowance == 0
     assert CRITIC_V4_RECHECK_LIMITS.max_requests == 4
     assert CRITIC_V4_RECHECK_LIMITS.wall_s == 45.0
+    assert CRITIC_V5_LIMITS.max_commands == 5
+    assert CRITIC_V5_LIMITS.local_tool_allowance == 0
+    assert CRITIC_V5_LIMITS.max_requests == 8
+    assert CRITIC_V5_LIMITS.wall_s == 135.0
+    assert CRITIC_V5_LIMITS.request_budget == 8
     assert COMPLETION_RECHECK_MIN_WALL_S == 75.0
     assert COMPLETION_RECHECK_MIN_USD == 0.30
 
@@ -464,21 +493,359 @@ def test_should_escalate_critic_effort_thresholds() -> None:
     assert should_escalate_critic_effort(guardrail_blocks=[("git-secrets", "run.py")]) is True
     assert should_escalate_critic_effort(guardrail_blocks=1) is True
     assert should_escalate_critic_effort(guardrail_blocks=True) is True
-    # Gen 11 risk-stratified escalation signals + exact boundaries.
-    assert should_escalate_critic_effort(needs_visual_audit=True) is True
+    # Gen 12 surgical escalation (~15% high): only >=3 sources + >=2 mutated,
+    # or zero post-mutation reads with >=2 mutations. Never unconditionally on
+    # visual deliverables, GUI tool count, or open browser tabs.
+    assert should_escalate_critic_effort(needs_visual_audit=True) is False
     assert should_escalate_critic_effort(needs_visual_audit=False) is False
-    assert should_escalate_critic_effort(source_count=2, mutated_count=1) is True
-    assert should_escalate_critic_effort(source_count=1, mutated_count=1) is False
-    assert should_escalate_critic_effort(source_count=2, mutated_count=0) is False
-    assert should_escalate_critic_effort(mutation_count=1, post_mutation_read_checks=0) is True
+    assert should_escalate_critic_effort(source_count=3, mutated_count=2) is True
+    assert should_escalate_critic_effort(source_count=2, mutated_count=2) is False
+    assert should_escalate_critic_effort(source_count=3, mutated_count=1) is False
+    assert should_escalate_critic_effort(source_count=2, mutated_count=1) is False
+    assert should_escalate_critic_effort(mutation_count=2, post_mutation_read_checks=0) is True
+    assert should_escalate_critic_effort(mutation_count=1, post_mutation_read_checks=0) is False
     assert should_escalate_critic_effort(mutation_count=0, post_mutation_read_checks=0) is False
     assert should_escalate_critic_effort(mutation_count=3, post_mutation_read_checks=1) is False
     assert should_escalate_critic_effort(mutation_count=3, post_mutation_read_checks=None) is False
-    assert should_escalate_critic_effort(gui_tool_calls=6) is True
-    assert should_escalate_critic_effort(gui_tool_calls=5, open_tab_count=0) is False
-    assert should_escalate_critic_effort(gui_tool_calls=0, open_tab_count=1) is True
+    assert should_escalate_critic_effort(gui_tool_calls=12) is False
+    assert should_escalate_critic_effort(gui_tool_calls=6, open_tab_count=3) is False
+    assert should_escalate_critic_effort(gui_tool_calls=0, open_tab_count=1) is False
     assert should_escalate_critic_effort(gui_tool_calls=True) is False  # type: ignore[arg-type]
     assert should_escalate_critic_effort(open_tab_count=True) is False  # type: ignore[arg-type]
+
+
+def test_gen12_should_verify_completion_simple_skip_gates_and_child_surface_stop_when() -> None:
+    # 1) Simple verified single-file edit skips even when min_auto_mutations=1.
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        needs_visual_audit=False,
+        guardrail_blocks=0,
+        turn_tool_calls=5,
+        post_mutation_read_checks=1,
+        final_text="Updated config cleanly.",
+        min_auto_mutations=1,
+        min_auto_tool_calls=1,
+    ) == (False, "auto-simple-verified")
+
+    # Boundary: 8 tool calls still skips; 9 tool calls does NOT hit simple-verified skip.
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        turn_tool_calls=8,
+        post_mutation_read_checks=1,
+        final_text="Done.",
+        min_auto_mutations=1,
+        min_auto_tool_calls=1,
+    ) == (False, "auto-simple-verified")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        turn_tool_calls=9,
+        post_mutation_read_checks=1,
+        final_text="Done.",
+        min_auto_mutations=1,
+        min_auto_tool_calls=1,
+    ) == (True, "auto-mutations")
+
+    # Risk signals override simple-verified skip: visual, guardrails, caveats, >=2 files.
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        needs_visual_audit=True,
+        turn_tool_calls=4,
+        post_mutation_read_checks=1,
+        final_text="Rendered deck.pptx.",
+    ) == (True, "auto-visual")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        guardrail_blocks=1,
+        turn_tool_calls=4,
+        post_mutation_read_checks=1,
+        final_text="Updated script cleanly.",
+    ) == (True, "auto-guardrail")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=2,
+        turn_tool_calls=4,
+        post_mutation_read_checks=1,
+        final_text="Generated two files.",
+    ) == (True, "auto-mutations")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=1,
+        mutated_file_count=1,
+        turn_tool_calls=4,
+        post_mutation_read_checks=1,
+        final_text="Done, though I could not verify the second sheet.",
+    ) == (True, "auto-caveat")
+
+    # 2) Pure Q&A skip (0 mutations, no caveats, < 6 tool calls).
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        turn_tool_calls=5,
+        final_text="The answer is 42.",
+    ) == (False, "auto-simple-qa")
+    assert should_verify_completion(
+        mode="auto",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        turn_tool_calls=2,
+        final_text="Done, though I was unable to verify the answer.",
+    ) == (True, "auto-caveat")
+
+    # mode="on" always runs when clean and within budget.
+    assert should_verify_completion(
+        mode="on",
+        already_attempted=False,
+        clean_turn_end=True,
+        has_workspace=True,
+        mutation_count=0,
+        turn_tool_calls=1,
+        post_mutation_read_checks=1,
+        final_text="42.",
+    ) == (True, "mode-on")
+
+    # 3) ChildSurface.stop_when defaults to None and stores a custom termination predicate.
+    assert ChildSurface().stop_when is None
+    flag = {"done": False}
+
+    def _pred() -> bool:
+        return flag["done"]
+
+    surface = ChildSurface(stop_when=_pred)
+    assert surface.stop_when is _pred
+    assert surface.stop_when is not None and surface.stop_when() is False
+    flag["done"] = True
+    assert surface.stop_when is not None and surface.stop_when() is True
+
+
+def test_gen12_build_source_evidence_dossier_three_tiers_local_exclusion_and_scrubbing() -> None:
+    def _pair(
+        call_id: str,
+        name: str,
+        arguments: dict[str, object],
+        output: str,
+        *,
+        is_error: bool = False,
+        image_only: bool = False,
+    ) -> list[Message]:
+        call = ToolCall(id=call_id, name=name, arguments=arguments)
+        content: list[Content] = (
+            [ImageContent(data="AAAA", mime_type="image/png")]
+            if image_only
+            else [TextContent(text=output)]
+        )
+        return [
+            Message(role="assistant", tool_calls=[call]),
+            Message(
+                role="tool",
+                tool_call_id=call_id,
+                tool_name=name,
+                content=content,
+                is_error=is_error,
+            ),
+        ]
+
+    secret_val = "sk-ant-api03-SECRETTOKENVALUE99999999999999999999999999999999"
+    messages: list[Message] = [
+        Message.user("Summarize exchange rates and meetings."),
+        # Tier 1: ask + MCP *_ask_user clarifications
+        *_pair(
+            "t1-a",
+            "ask_user",
+            {"question": "Which currency should totals use?"},
+            "Use CAD and include tax.",
+        ),
+        *_pair(
+            "t1-b",
+            "mcp__eval__host_ask_user",
+            {"prompt": "Include archived rows?"},
+            "No, active rows only.",
+        ),
+        # Tier 2: external/dynamic/interactive reads (including one exact duplicate + one error)
+        *_pair(
+            "t2-web",
+            "web_fetch",
+            {"url": "https://rates.example.test/api/cad"},
+            f"CAD_RATE=1.36 token={secret_val}",
+        ),
+        *_pair(
+            "t2-web-dup",
+            "web_fetch",
+            {"url": "https://rates.example.test/api/cad"},
+            f"CAD_RATE=1.36 token={secret_val}",
+        ),
+        *_pair(
+            "t2-web-err",
+            "web_fetch",
+            {"url": "https://broken.example.test/"},
+            "SHOULD_NOT_APPEAR_ERROR",
+            is_error=True,
+        ),
+        *_pair(
+            "t2-ui",
+            "mcp__host__desktop_ui_tree",
+            {"window": "TeamChat"},
+            "Channel #ops: deploy frozen until 18:00.",
+        ),
+        *_pair(
+            "t2-browser-ro",
+            "browser_snapshot",
+            {"tab": 0},
+            "Invoice portal shows status=PAID.",
+        ),
+        *_pair(
+            "t2-browser-mut",
+            "browser_click",
+            {"selector": "#submit"},
+            "Clicked submit button.",
+        ),
+        *_pair(
+            "t2-curl",
+            "bash",
+            {"command": "curl -s http://localhost:8080/api/status"},
+            '{"ok": true, "pending": 3}',
+        ),
+        *_pair(
+            "t2-http-with-local-name",
+            "bash",
+            {"command": "curl -s http://localhost:8080/api/upload-status?file=meetings.doc"},
+            "REMOTE_UPLOAD_CONFIRMED=yes",
+        ),
+        # Local source file reads that MUST BE EXCLUDED from Tier 2 AND Tier 3!
+        *_pair(
+            "local-read",
+            "read",
+            {"path": "/home/user/meetings.doc"},
+            "BUGGY_READ_PARSE_NEVER_SPOONFEED",
+        ),
+        *_pair(
+            "local-read-file",
+            "read_file",
+            {"path": "docs/requirement.pdf"},
+            "BUGGY_PDF_PARSE_NEVER_SPOONFEED",
+        ),
+        *_pair(
+            "local-bash",
+            "bash",
+            {"command": "python3 -c \"print(open('meetings.doc').read())\""},
+            "BUGGY_BASH_PARSE_NEVER_SPOONFEED",
+        ),
+        *_pair(
+            "local-sqlite",
+            "bash",
+            {"command": "sqlite3 /home/user/budget.db 'SELECT * FROM items'"},
+            "BUGGY_LOCAL_DB_NEVER_SPOONFEED",
+        ),
+        # Tier 3 noise (MUST be filtered out): todo, image-only screenshot, trivial ls/pwd/stat
+        *_pair("noise-todo", "todo", {"op": "done", "items": ["step 1"]}, "Marked done."),
+        *_pair("noise-img", "browser_screenshot", {}, "", image_only=True),
+        *_pair("noise-ls", "bash", {"command": "ls -la"}, "report.md\nmeetings.doc"),
+        *_pair("noise-pwd", "bash", {"command": "pwd"}, "/home/user"),
+        *_pair("noise-stat", "bash", {"command": "stat report.md"}, "Size: 120"),
+        # Tier 3 high-signal tail (5 calls -> last 4 kept)
+        *_pair("tail-1", "write", {"path": "draft1.md"}, "OLDEST_TAIL_DROPPED"),
+        *_pair("tail-2", "write", {"path": "report.md"}, "Wrote report.md v1"),
+        *_pair("tail-3", "bash", {"command": "pytest tests/test_calc.py"}, "3 passed"),
+        *_pair("tail-4", "edit", {"path": "report.md"}, "Updated tax total line"),
+        *_pair("tail-5", "read", {"path": "report.md"}, "FINAL_REPORT_CHECK=OK"),
+    ]
+
+    dossier = build_source_evidence_dossier(
+        messages,
+        local_source_paths=("/home/user/meetings.doc", "docs/requirement.pdf", "budget.db"),
+        max_chars=5_600,
+        secrets=(secret_val,),
+    )
+    assert len(dossier) <= 5_600
+    assert DOSSIER_TIER1_HEADING in dossier
+    assert DOSSIER_TIER2_HEADING in dossier
+    assert DOSSIER_TIER3_HEADING in dossier
+
+    # Tier 1 clarifications present.
+    assert "Use CAD and include tax." in dossier
+    assert "No, active rows only." in dossier
+
+    # Tier 2 external/interactive reads present, deduplicated, errors/mutators excluded.
+    assert dossier.count("CAD_RATE=1.36") == 1
+    assert secret_val not in dossier
+    assert "SHOULD_NOT_APPEAR_ERROR" not in dossier
+    assert "Channel #ops: deploy frozen until 18:00." in dossier
+    assert "Invoice portal shows status=PAID." in dossier
+    assert '{"ok": true, "pending": 3}' in dossier
+    assert "REMOTE_UPLOAD_CONFIRMED=yes" in dossier
+
+    # Local source files NEVER spoon-fed into Tier 2 or Tier 3!
+    assert "BUGGY_READ_PARSE_NEVER_SPOONFEED" not in dossier
+    assert "BUGGY_PDF_PARSE_NEVER_SPOONFEED" not in dossier
+    assert "BUGGY_BASH_PARSE_NEVER_SPOONFEED" not in dossier
+    assert "BUGGY_LOCAL_DB_NEVER_SPOONFEED" not in dossier
+
+    # Tier 3 filters noise and keeps only the last 4 high-signal calls.
+    tier3_part = dossier.split(DOSSIER_TIER3_HEADING, 1)[1]
+    assert "Marked done." not in tier3_part
+    assert "Size: 120" not in tier3_part
+    assert "OLDEST_TAIL_DROPPED" not in tier3_part
+    assert "Wrote report.md v1" in tier3_part
+    assert "3 passed" in tier3_part
+    assert "Updated tax total line" in tier3_part
+    assert "FINAL_REPORT_CHECK=OK" in tier3_part
+
+    # Tight max_chars NEVER drops Tier 1 clarifications and strictly respects max_chars.
+    tight = build_source_evidence_dossier(
+        messages,
+        local_source_paths=("/home/user/meetings.doc",),
+        max_chars=260,
+        secrets=(secret_val,),
+    )
+    assert len(tight) <= 260
+    assert DOSSIER_TIER1_HEADING in tight
+    assert "Use CAD and include tax." in tight
+
+    # Empty or pure-noise history returns "".
+    assert build_source_evidence_dossier([]) == ""
+    assert build_source_evidence_dossier([Message.user("hi")]) == ""
+    assert (
+        build_source_evidence_dossier(
+            _pair("only-todo", "todo", {"op": "init"}, "ok"),
+        )
+        == ""
+    )
 
 
 def test_build_verifier_prompt_injects_and_fences_artifact_manifest() -> None:

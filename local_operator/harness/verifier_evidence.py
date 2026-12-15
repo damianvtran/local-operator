@@ -12,11 +12,16 @@ import io
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from local_operator.harness.types import ImageContent, TextContent, ToolResult
+from local_operator.harness.types import (
+    AgentTool,
+    ImageContent,
+    TextContent,
+    ToolResult,
+)
 from local_operator.harness.verifier import (
     MAX_FINDINGS_CHARS,
     PREVIEW_UNAVAILABLE_DETAIL,
@@ -282,6 +287,21 @@ _CLOSING_FENCE_PREFIX_RE = re.compile(r"^```(?=[ \t]*(?:\r?\n|$))")
 _MAX_SURROUNDING_PROSE_CHARS = 300
 
 
+def _format_validation_error(error: ValidationError) -> str:
+    """Render concise, single-path field diagnostics for a Pydantic ``ValidationError``."""
+    problems = []
+    for item in error.errors(include_url=False):
+        where = ""
+        for part in item["loc"]:
+            where += f"[{part}]" if isinstance(part, int) else f".{part}" if where else part
+        got = item["input"]
+        # A scalar is worth echoing ("PARTIAL"); a container would repeat
+        # the answer, and a missing field's input is its whole parent.
+        echo = item["type"] != "missing" and not isinstance(got, (dict, list))
+        problems.append(f"- {where}: {item['msg']}" + (f" (got {_quoted(got)})" if echo else ""))
+    return "these fields are invalid:\n" + "\n".join(problems)
+
+
 def _decode_assessment(text: str | None) -> CompletionAssessment:
     """Parse one answer or raise ``ValueError`` saying what was wrong with it.
 
@@ -368,19 +388,214 @@ def _decode_assessment(text: str | None) -> CompletionAssessment:
     try:
         return CompletionAssessment.model_validate(decoded)
     except ValidationError as error:
-        problems = []
-        for item in error.errors(include_url=False):
-            where = ""
-            for part in item["loc"]:
-                where += f"[{part}]" if isinstance(part, int) else f".{part}" if where else part
-            got = item["input"]
-            # A scalar is worth echoing ("PARTIAL"); a container would repeat
-            # the answer, and a missing field's input is its whole parent.
-            echo = item["type"] != "missing" and not isinstance(got, (dict, list))
-            problems.append(
-                f"- {where}: {item['msg']}" + (f" (got {_quoted(got)})" if echo else "")
+        raise ValueError(_format_validation_error(error)) from error
+
+
+@dataclass(frozen=True)
+class _AssessmentEvaluation:
+    status: VerdictStatus
+    findings: str
+    has_unmet: bool
+    citation_gaps: tuple[str, ...]
+    missing_modalities: tuple[str, ...]
+    solely_citation_or_modality_gap: bool
+
+
+def _evaluate_assessment(
+    assessment: CompletionAssessment,
+    evidence: VerifierEvidence,
+    *,
+    allow_minor_unverified: bool | None = None,
+) -> _AssessmentEvaluation:
+    """Shared deterministic evaluation for decoded or tool-submitted assessments."""
+    minor_unverified_ok = (
+        evidence.allow_minor_unverified
+        if allow_minor_unverified is None
+        else allow_minor_unverified
+    )
+    # Repair cues first so a long MET explanation cannot crowd them out of the
+    # existing outward findings budget: an observed failure, then what could
+    # not be checked, then what held.
+    order = ("UNMET", "UNVERIFIED", "MET")
+    rows = "\n".join(
+        f"{row.status}: {row.requirement}\n{row.findings}"
+        for row in sorted(assessment.requirements, key=lambda row: order.index(row.status))
+    )
+    if any(row.status == "UNMET" for row in assessment.requirements):
+        return _AssessmentEvaluation(
+            status="FAIL",
+            findings=_bounded(rows, MAX_FINDINGS_CHARS),
+            has_unmet=True,
+            citation_gaps=(),
+            missing_modalities=(),
+            solely_citation_or_modality_gap=False,
+        )
+    registry = {ref: item.modality for ref, item in evidence.registry.items()}
+    used: set[str] = set()
+    # Why each row fell short, by its position in the answer. "Required
+    # evidence was not verified." alone gave a worker whose every row was MET
+    # nothing to act on, and hid that the shortfall was the checker's citation
+    # (an ID it mistyped, an image claim resting on text receipts).
+    gaps: list[str] = []
+    citation_gaps: list[str] = []
+    unverified_gaps: list[str] = []
+    unverified_named: list[str] = []
+    met_verified = 0
+    met_rows = 0
+    for number, row in enumerate(assessment.requirements, 1):
+        unknown = [ref for ref in row.evidence_ids if ref not in registry]
+        if row.status != "MET":
+            note = f"requirement {number} is {row.status}"
+            if minor_unverified_ok:
+                unverified_gaps.append(note)
+                req_short = " ".join(row.requirement.split())
+                if len(req_short) > 90:
+                    req_short = req_short[:87] + "..."
+                unverified_named.append(f"requirement {number} ({_quoted(req_short)})")
+            else:
+                gaps.append(note)
+                unverified_gaps.append(note)
+        elif not row.evidence_ids:
+            met_rows += 1
+            msg = f"requirement {number} cites no evidence"
+            gaps.append(msg)
+            citation_gaps.append(msg)
+        elif unknown:
+            met_rows += 1
+            msg = (
+                f"requirement {number} cites evidence that was never supplied or returned "
+                f"({', '.join(map(_quoted, unknown))})"
             )
-        raise ValueError("these fields are invalid:\n" + "\n".join(problems)) from error
+            gaps.append(msg)
+            citation_gaps.append(msg)
+        elif not (
+            any(registry[ref] == row.modality for ref in row.evidence_ids)
+            or (
+                row.modality == "image"
+                and any(
+                    registry.get(sibling) == "image"
+                    for ref in row.evidence_ids
+                    for sibling in evidence.sibling_ids(ref)
+                )
+            )
+        ):
+            met_rows += 1
+            msg = (
+                f"requirement {number} is assessed as {row.modality} but cites no "
+                f"{row.modality} evidence"
+            )
+            gaps.append(msg)
+            citation_gaps.append(msg)
+        else:
+            met_rows += 1
+            used.add(row.modality)
+            met_verified += 1
+
+    total_reqs = len(assessment.requirements)
+    unverified_count = len(unverified_gaps)
+    effective_required = (
+        evidence.required_modalities - {"image"}
+        if evidence.preview_unavailable
+        else evidence.required_modalities
+    )
+    missing = tuple(sorted(effective_required - used))
+
+    # Would UNVERIFIED rows still block PASS even if every citation/modality gap
+    # were repaired? Used by ``submit_verdict`` so 1-shot validation retries only
+    # fire when the downgrade to INCONCLUSIVE is SOLELY a citation/modality gap.
+    if unverified_count == 0:
+        unverified_blocks_pass = False
+    elif not minor_unverified_ok:
+        unverified_blocks_pass = True
+    else:
+        unverified_blocks_pass = (
+            met_rows == 0
+            or unverified_count > CRITIC_V2_MAX_UNVERIFIED
+            or met_rows * CRITIC_V2_MIN_COVERAGE_DEN < total_reqs * CRITIC_V2_MIN_COVERAGE_NUM
+        )
+    solely_gap = (not unverified_blocks_pass) and bool(citation_gaps or missing)
+
+    # The reason leads and shares the one budget with the rows, so truncation
+    # can never drop the sentence that says why this is not a PASS.
+    if gaps:
+        reason = "Required evidence was not verified: " + "; ".join(gaps) + "."
+        return _AssessmentEvaluation(
+            status="INCONCLUSIVE",
+            findings=_bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS),
+            has_unmet=False,
+            citation_gaps=tuple(citation_gaps),
+            missing_modalities=missing,
+            solely_citation_or_modality_gap=solely_gap,
+        )
+    if minor_unverified_ok and met_verified == 0:
+        reason = (
+            f"Required evidence was not verified (0/{total_reqs} MET = 0%): "
+            + "; ".join(unverified_gaps)
+            + "."
+        )
+        return _AssessmentEvaluation(
+            status="INCONCLUSIVE",
+            findings=_bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS),
+            has_unmet=False,
+            citation_gaps=(),
+            missing_modalities=missing,
+            solely_citation_or_modality_gap=False,
+        )
+    if missing:
+        reason = (
+            "Required media was not assessed: no MET requirement cites "
+            f"{' or '.join(missing)} evidence."
+        )
+        return _AssessmentEvaluation(
+            status="INCONCLUSIVE",
+            findings=_bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS),
+            has_unmet=False,
+            citation_gaps=(),
+            missing_modalities=missing,
+            solely_citation_or_modality_gap=solely_gap,
+        )
+    if minor_unverified_ok and (
+        unverified_count > CRITIC_V2_MAX_UNVERIFIED
+        or met_verified * CRITIC_V2_MIN_COVERAGE_DEN < total_reqs * CRITIC_V2_MIN_COVERAGE_NUM
+    ):
+        pct = round(100.0 * met_verified / total_reqs)
+        reason = (
+            f"Insufficient verification coverage ({met_verified}/{total_reqs} MET = {pct}%, "
+            f"{unverified_count} UNVERIFIED; require >=75% MET and <=1 UNVERIFIED): "
+            + "; ".join(unverified_named)
+            + "."
+        )
+        return _AssessmentEvaluation(
+            status="INCONCLUSIVE",
+            findings=_bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS),
+            has_unmet=False,
+            citation_gaps=(),
+            missing_modalities=(),
+            solely_citation_or_modality_gap=False,
+        )
+    return _AssessmentEvaluation(
+        status="PASS",
+        findings=_bounded(rows, MAX_FINDINGS_CHARS),
+        has_unmet=False,
+        citation_gaps=(),
+        missing_modalities=(),
+        solely_citation_or_modality_gap=False,
+    )
+
+
+def assess_completion_model(
+    assessment: CompletionAssessment,
+    evidence: VerifierEvidence,
+    *,
+    allow_minor_unverified: bool | None = None,
+) -> tuple[VerdictStatus, str]:
+    """Evaluate a validated :class:`CompletionAssessment` against ``evidence``."""
+    outcome = _evaluate_assessment(
+        assessment,
+        evidence,
+        allow_minor_unverified=allow_minor_unverified,
+    )
+    return outcome.status, outcome.findings
 
 
 def assess_completion(
@@ -405,114 +620,19 @@ def assess_completion(
     75% verified coverage (``met_verified / total_reqs >= 0.75``).
     """
 
-    minor_unverified_ok = (
-        evidence.allow_minor_unverified
-        if allow_minor_unverified is None
-        else allow_minor_unverified
-    )
     try:
         assessment = _decode_assessment(text)
     except ValueError as error:
         return "INCONCLUSIVE", _bounded(f"{MALFORMED_ASSESSMENT}: {error}", MAX_FINDINGS_CHARS)
-    # Repair cues first so a long MET explanation cannot crowd them out of the
-    # existing outward findings budget: an observed failure, then what could
-    # not be checked, then what held.
-    order = ("UNMET", "UNVERIFIED", "MET")
-    rows = "\n".join(
-        f"{row.status}: {row.requirement}\n{row.findings}"
-        for row in sorted(assessment.requirements, key=lambda row: order.index(row.status))
+    return assess_completion_model(
+        assessment,
+        evidence,
+        allow_minor_unverified=allow_minor_unverified,
     )
-    if any(row.status == "UNMET" for row in assessment.requirements):
-        return "FAIL", _bounded(rows, MAX_FINDINGS_CHARS)
-    registry = {ref: item.modality for ref, item in evidence.registry.items()}
-    used: set[str] = set()
-    # Why each row fell short, by its position in the answer. "Required
-    # evidence was not verified." alone gave a worker whose every row was MET
-    # nothing to act on, and hid that the shortfall was the checker's citation
-    # (an ID it mistyped, an image claim resting on text receipts).
-    gaps: list[str] = []
-    unverified_gaps: list[str] = []
-    unverified_named: list[str] = []
-    met_verified = 0
-    for number, row in enumerate(assessment.requirements, 1):
-        unknown = [ref for ref in row.evidence_ids if ref not in registry]
-        if row.status != "MET":
-            note = f"requirement {number} is {row.status}"
-            if minor_unverified_ok:
-                unverified_gaps.append(note)
-                req_short = " ".join(row.requirement.split())
-                if len(req_short) > 90:
-                    req_short = req_short[:87] + "..."
-                unverified_named.append(f"requirement {number} ({_quoted(req_short)})")
-            else:
-                gaps.append(note)
-        elif not row.evidence_ids:
-            gaps.append(f"requirement {number} cites no evidence")
-        elif unknown:
-            gaps.append(
-                f"requirement {number} cites evidence that was never supplied or returned "
-                f"({', '.join(map(_quoted, unknown))})"
-            )
-        elif not (
-            any(registry[ref] == row.modality for ref in row.evidence_ids)
-            or (
-                row.modality == "image"
-                and any(
-                    registry.get(sibling) == "image"
-                    for ref in row.evidence_ids
-                    for sibling in evidence.sibling_ids(ref)
-                )
-            )
-        ):
-            gaps.append(
-                f"requirement {number} is assessed as {row.modality} but cites no "
-                f"{row.modality} evidence"
-            )
-        else:
-            used.add(row.modality)
-            met_verified += 1
-    # The reason leads and shares the one budget with the rows, so truncation
-    # can never drop the sentence that says why this is not a PASS.
-    if gaps:
-        reason = "Required evidence was not verified: " + "; ".join(gaps) + "."
-        return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
-    total_reqs = len(assessment.requirements)
-    unverified_count = len(unverified_gaps)
-    if minor_unverified_ok and met_verified == 0:
-        reason = (
-            f"Required evidence was not verified (0/{total_reqs} MET = 0%): "
-            + "; ".join(unverified_gaps)
-            + "."
-        )
-        return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
-    effective_required = (
-        evidence.required_modalities - {"image"}
-        if evidence.preview_unavailable
-        else evidence.required_modalities
-    )
-    if missing := sorted(effective_required - used):
-        reason = (
-            "Required media was not assessed: no MET requirement cites "
-            f"{' or '.join(missing)} evidence."
-        )
-        return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
-    if minor_unverified_ok and (
-        unverified_count > CRITIC_V2_MAX_UNVERIFIED
-        or met_verified * CRITIC_V2_MIN_COVERAGE_DEN < total_reqs * CRITIC_V2_MIN_COVERAGE_NUM
-    ):
-        pct = round(100.0 * met_verified / total_reqs)
-        reason = (
-            f"Insufficient verification coverage ({met_verified}/{total_reqs} MET = {pct}%, "
-            f"{unverified_count} UNVERIFIED; require >=75% MET and <=1 UNVERIFIED): "
-            + "; ".join(unverified_named)
-            + "."
-        )
-        return "INCONCLUSIVE", _bounded(f"{reason}\n{rows}", MAX_FINDINGS_CHARS)
-    return "PASS", _bounded(rows, MAX_FINDINGS_CHARS)
 
 
-def cited_unmet_images(
-    text: str | None,
+def cited_unmet_images_from_assessment(
+    assessment: CompletionAssessment,
     evidence: VerifierEvidence,
     *,
     max_images: int = 2,
@@ -525,10 +645,6 @@ def cited_unmet_images(
     """
     cap = int(max_images)
     if cap <= 0:
-        return ()
-    try:
-        assessment = _decode_assessment(text)
-    except ValueError:
         return ()
 
     registry = evidence.registry
@@ -566,3 +682,175 @@ def cited_unmet_images(
                     return tuple(collected)
 
     return tuple(collected)
+
+
+def cited_unmet_images(
+    text: str | None,
+    evidence: VerifierEvidence,
+    *,
+    max_images: int = 2,
+) -> tuple[ImageContent, ...]:
+    """Decode raw assessment JSON ``text`` and return up to ``max_images`` UNMET images."""
+    cap = int(max_images)
+    if cap <= 0:
+        return ()
+    try:
+        assessment = _decode_assessment(text)
+    except ValueError:
+        return ()
+    return cited_unmet_images_from_assessment(assessment, evidence, max_images=cap)
+
+
+#: Name of the Gen 12 Critic v5 terminal structured-verdict host tool.
+SUBMIT_VERDICT_TOOL_NAME = "submit_verdict"
+
+_SUBMIT_VERDICT_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "requirements": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "requirement": {"type": "string", "minLength": 1},
+                    "status": {"type": "string", "enum": ["MET", "UNMET", "UNVERIFIED"]},
+                    "modality": {"type": "string", "enum": ["text", "image"]},
+                    "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                    "findings": {"type": "string", "minLength": 1},
+                },
+                "required": ["requirement", "status", "modality", "evidence_ids", "findings"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["requirements"],
+    "additionalProperties": False,
+}
+
+
+def build_submit_verdict_tool(
+    evidence: VerifierEvidence,
+    *,
+    state: dict[str, Any],
+    on_accepted: Callable[[], None] | None = None,
+    can_retry_validation: Callable[[], bool] | None = None,
+    is_parallel_with_inspect: Callable[[], bool] | None = None,
+) -> AgentTool:
+    """Build the Critic v5 ``submit_verdict`` terminal host tool.
+
+    Replaces fragile free-text JSON parsing with a constrained JSON Schema tool
+    call validated synchronously against :class:`CompletionAssessment` and
+    ``evidence``. On acceptance it records ``state["submitted_assessment"]`` and
+    invokes ``on_accepted`` (which can flip :attr:`ChildSurface.stop_when` so
+    the loop ends immediately with zero wasted follow-up request).
+
+    Guards:
+    * Refuses parallel calls issued alongside ``inspect_target`` so the Critic
+      cannot submit a verdict before seeing the inspection result.
+    * Offers at most ONE in-loop validation retry (when ``can_retry_validation``
+      permits and ``state.get("validation_retries", 0) < 1``) when the
+      submission would be downgraded to ``INCONCLUSIVE`` SOLELY because of
+      invalid/missing Evidence IDs or missing ``required_modalities``, naming
+      the exact valid IDs in ``evidence.registry``.
+    """
+
+    def _error_result(tool_call_id: str, message: str) -> ToolResult:
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name=SUBMIT_VERDICT_TOOL_NAME,
+            content=[TextContent(text=message)],
+            is_error=True,
+        )
+
+    async def execute(  # type: ignore[no-untyped-def]
+        tool_call_id, args, signal=None, on_update=None, context=None
+    ) -> ToolResult:
+        del signal, on_update, context
+        if is_parallel_with_inspect is not None and is_parallel_with_inspect():
+            return _error_result(
+                tool_call_id,
+                "Call submit_verdict alone in a separate turn after all inspect_target "
+                "calls finish.",
+            )
+        if not isinstance(args, dict):
+            return _error_result(
+                tool_call_id,
+                'Invalid verdict payload: expected a JSON object with "requirements".',
+            )
+        try:
+            assessment = CompletionAssessment.model_validate(args)
+        except ValidationError as error:
+            return _error_result(
+                tool_call_id,
+                f"Invalid submit_verdict arguments: {_format_validation_error(error)}",
+            )
+        empty_findings = [
+            f"- requirements[{idx}].findings: "
+            "String should have at least 1 non-whitespace character"
+            for idx, row in enumerate(assessment.requirements)
+            if not row.findings.strip()
+        ]
+        if empty_findings:
+            return _error_result(
+                tool_call_id,
+                "Invalid submit_verdict arguments: these fields are invalid:\n"
+                + "\n".join(empty_findings),
+            )
+
+        evaluation = _evaluate_assessment(assessment, evidence)
+        if (
+            evaluation.status == "INCONCLUSIVE"
+            and evaluation.solely_citation_or_modality_gap
+            and can_retry_validation is not None
+            and can_retry_validation()
+            and int(state.get("validation_retries", 0)) < 1
+        ):
+            state["validation_retries"] = int(state.get("validation_retries", 0)) + 1
+            parts: list[str] = ["Verdict needs citation/modality fix before recording:"]
+            if evaluation.citation_gaps:
+                parts.append("Citation gaps: " + "; ".join(evaluation.citation_gaps) + ".")
+            if evaluation.missing_modalities:
+                parts.append(
+                    "Missing required modality: "
+                    + ", ".join(evaluation.missing_modalities)
+                    + " (cite an Evidence ID of that modality, or inspect it first)."
+                )
+            valid_ids = [
+                f"{_quoted(ref)} ({item.modality})" for ref, item in evidence.registry.items()
+            ]
+            if valid_ids:
+                parts.append("Valid Evidence IDs in this check: " + ", ".join(valid_ids) + ".")
+            else:
+                parts.append(
+                    "Valid Evidence IDs in this check: (none yet — call inspect_target first)."
+                )
+            parts.append("Fix the cited Evidence IDs / required modality and call submit_verdict.")
+            return _error_result(tool_call_id, " ".join(parts))
+
+        state["submitted_assessment"] = assessment
+        if on_accepted is not None:
+            on_accepted()
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name=SUBMIT_VERDICT_TOOL_NAME,
+            content=[TextContent(text="Verdict recorded.")],
+            is_error=False,
+        )
+
+    return AgentTool(
+        name=SUBMIT_VERDICT_TOOL_NAME,
+        label="Submit verdict",
+        description=(
+            "Submit your final structured completion assessment. Call submit_verdict ALONE "
+            "in a separate final turn AFTER all inspect_target calls finish (never in parallel "
+            "with inspect_target). Provide one row per concrete requirement with status "
+            "('MET', 'UNMET', or 'UNVERIFIED'), modality ('text' or 'image'), observed "
+            "evidence_ids (exact IDs like 'inspection-1' or 'frame:final_screen'), and "
+            "concise findings."
+        ),
+        parameters=_SUBMIT_VERDICT_PARAMETERS,
+        approval_tier="read",
+        concurrency="exclusive",
+        execute=execute,
+    )

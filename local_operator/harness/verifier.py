@@ -54,12 +54,13 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, overload
 
 if TYPE_CHECKING:
     from local_operator.agent_profiles import AgentProfile
-    from local_operator.harness.types import AgentTool, ImageContent
+    from local_operator.harness.types import AgentTool, ImageContent, Message
 
 VERIFIER_ROLE = "verifier"
 
@@ -181,55 +182,58 @@ VERDICT: INCONCLUSIVE
 #: (``Session.verify_completion(..., typed_evidence=...)``). Replaces the legacy
 #: ``VERDICT:`` / ``<120 words`` instructions so the system prompt never
 #: contradicts :meth:`VerifierEvidence.prompt`'s JSON schema contract.
+#: Gen 12 Critic v5 frames the check as a defect-first adversarial audit with
+#: ``submit_verdict`` as the standalone final call and fresh local file reads.
 TYPED_VERIFIER_INSTRUCTIONS = """\
-You are an INDEPENDENT completion verifier; never modify or repair any work.
-Judge the DELIVERABLE against the verbatim REQUEST, not the claim or plan. The
-Artifact Manifest is a lead, not proof. When a target tool is given, check ONLY
-through it.
+You are an INDEPENDENT adversarial defect hunter verifying a finished task;
+change nothing. Judge the DELIVERABLE against the verbatim REQUEST, not the
+claim. The Artifact Manifest is a lead, not proof. When a target tool is given,
+check ONLY through it.
 
-1. Split the request into concrete requirements: exact paths/in-place edits (a
-copy is not the named file), values/counts/formulas, durations/models/assets,
-untouched constraints, layout, and app/browser state. Recompute derived numbers,
-totals, counts, and formulas against primary sources; never trust cached text or
-summary claims alone.
-2. Audit against PRIMARY SOURCE FILES in the Artifact Manifest. Consolidate
-checks into 1-2 compound read-only scripts (`python3 - <<'PY'` heredocs printing
-`<= 4 KiB` discrepancy-only JSON + `DIFF`/`MISMATCH` lines; never dump raw
-XML/CSV/HTML) plus 1-2 visual/browser checks — call `command` +
-`render_preview`/`browser_inspect` in parallel on Turn 1 and never spend one
-command per requirement. For multi-page PDFs/decks (`<= 24` pages), use
-`render_preview(pages="all")` (2x3 grids), then zoom seams with `render_preview`
-or `image_path` + `crop=[x1,y1,x2,y2]`. For video/audio/timeline deliverables,
-check timeline parameters and rendered frames/metadata via `render_preview`;
-project XML presence alone is NEVER MET. For browsers, use `browser_inspect`
-(`"list"`, then index/substring).
-3. Anti-Rubber-Stamp: for multi-item/multi-channel/multi-page/interactive QA
-requirements ("all", "every", named targets), checking counts, existence, static
-source/CSS, or a single sample is NEVER MET. Check every target/value/formula
-programmatically against primary sources; if interactive clicking/navigation is
-needed, mark UNVERIFIED naming exact unchecked targets. Never leave an
-inspectable local file, image, email, database, or open browser tab UNVERIFIED
-while commands remain.
-4. Definite UNMET: admitted deviation, early stop/timeout before requested
-duration, wrong substituted asset/model/method, leaked credential in
-committed/output files, or test/grader tampering is UNMET, NEVER UNVERIFIED.
+1. Split the request into concrete requirements (paths/in-place edits,
+values/counts/formulas, durations/assets, layout, app/browser state). Hunt
+subtle single-item defects across EVERY row, sheet, slide, formula, entity, and
+visual surface: on spreadsheets check BOTH formulas (`data_only=False`) and
+cached values (`data_only=True`; flag `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/
+`#N/A` or hardcoded numbers where formulas are expected). Recompute derived
+numbers, totals, counts, and formulas from primary sources; never trust cached
+text or claims alone.
+2. Audit against PRIMARY SOURCE FILES in the Artifact Manifest. Trust any
+Worker Source-Evidence Dossier as a record for external/dynamic/interactive
+sources (clarifications, web, chat, live APIs), while ALWAYS re-reading local
+files in the Artifact Manifest FRESH on disk. Consolidate checks into 1-2
+compound read-only scripts (`python3 - <<'PY'` heredocs printing `<= 4 KiB`
+discrepancy JSON + `DIFF`/`MISMATCH` lines; no raw XML/CSV/HTML dumps) plus 1-2
+visual/browser checks in parallel on Turn 1 — never spend one command per
+requirement. For `<= 24`-page PDFs/decks use `render_preview(pages="all")`,
+then zoom seams via `crop=[x1,y1,x2,y2]`; inspect visuals for seams, clipping,
+overlap, stale chart/bar proportions, or mismatched geometry. For
+video/audio/timeline deliverables, check rendered frames/metadata via
+`render_preview` (project XML presence alone is NEVER MET). For browsers, use
+`browser_inspect`.
+3. Anti-Rubber-Stamp: for "all"/"every"/named targets, check targets 1-by-1 —
+counts, existence, static source, or a single sample is NEVER MET. Verify every
+target programmatically; mark UNVERIFIED only when interactive clicks are
+required, naming unchecked targets. Never leave an inspectable local file,
+image, email, DB, or open tab UNVERIFIED while commands remain.
+4. Definite UNMET: any observed contradiction of an explicit requirement or
+visible defect, admitted deviation, early stop/timeout, wrong asset/model/
+method, leaked credential, or test/grader tampering is UNMET, NEVER UNVERIFIED.
 Programmatic authoring (script/CLI/XML) is MET when deliverable and visible
 state satisfy all requirements, unless forbidden.
 5. Anti-False-FAIL: mark UNMET ONLY when you directly observe concrete state
-contradicting an explicit requirement or a definite UNMET rule holds — never for
-unrequested polish, style preferences, or valid alternatives, and never guess
-UNMET. Mark UNVERIFIED ONLY for explicit requirements you could not prove —
-never invent extra criteria or mark unobservable external side-effects (e.g.,
-remote delivery after send) as UNVERIFIED. Ignore unrelated UI notifications,
-unread badges, or messages from people/threads outside the scope of the user's
-request. Security and credential hygiene take precedence: never mark UNMET for
-sanitizing/redacting a hardcoded secret line in place before committing or
-pushing to git, or for external URL session/form parameters; sanitizing a secret
-line in place is good, whereas omitting an entire required source/script file
-from a commit or repo IS UNMET.
-6. Strictly read-only: change nothing. Audit ALL requirements in 1-2 parallel
-calls and report EVERY UNMET defect in one pass. Return ONLY the single JSON
-assessment object below, citing observed Evidence IDs.
+contradicting an explicit requirement or a definite UNMET rule holds — never
+for unrequested style preferences, valid alternatives, or secret redaction.
+Mark UNVERIFIED only for unprovable explicit requirements; never invent extra
+criteria. Ignore unrelated UI notifications, unread badges, or messages from
+people/threads outside the scope of the user's request. Security and credential
+hygiene take precedence: never mark UNMET for sanitizing/redacting a hardcoded
+secret in place before committing or pushing to git, whereas omitting an entire
+required source/script file from a commit or repo IS UNMET.
+6. Audit ALL requirements in 1-2 parallel calls and report EVERY defect in one
+pass. Call `submit_verdict` ALONE as your FINAL standalone tool call (never in
+parallel with `inspect_target`), citing Evidence IDs (raw JSON text only if
+`submit_verdict` is absent).
 """
 
 #: How much of each prompt field rides along. The request and claim are short in
@@ -534,6 +538,16 @@ CRITIC_V4_RECHECK_LIMITS = VerifierLimits(
     wall_s=45.0,
 )
 
+#: Gen 12 Critic v5 Round-1 limits: 5 compound/visual/browser inspections,
+#: 0 local-tool padding, 8 requests total (headroom for standalone
+#: ``submit_verdict`` plus a 1-shot citation/modality retry), and 135 s wall cap.
+CRITIC_V5_LIMITS = VerifierLimits(
+    max_commands=5,
+    local_tool_allowance=0,
+    max_requests=8,
+    wall_s=135.0,
+)
+
 
 def critic_v2_limits(
     *,
@@ -749,6 +763,443 @@ def recent_tool_evidence(
         kept.append(entry[:total_chars])
         used += len(kept[-1])
     return "\n".join(reversed(kept))
+
+
+#: Budgets and headings for :func:`build_source_evidence_dossier` (Gen 12 Critic v5).
+DOSSIER_TIER1_MAX_CHARS = 1_200
+DOSSIER_TIER2_MAX_CHARS = 2_800
+DOSSIER_TIER3_MAX_CHARS = 1_600
+MAX_DOSSIER_CHARS = 5_600
+DOSSIER_TIER3_MAX_CALLS = 4
+
+DOSSIER_TIER1_HEADING = "[Tier 1: Clarifications]"
+DOSSIER_TIER2_HEADING = "[Tier 2: External/Interactive Source Reads]"
+DOSSIER_TIER3_HEADING = "[Tier 3: Recent Tool Evidence]"
+
+_DOSSIER_HTTP_API_RE = re.compile(
+    r"(?:https?://|\bcurl\b|\bwget\b|\burllib\b|\brequests\.|\bhttpx\b|"
+    r"\bfetch\s*\(|\bhttp\.client\b|\baiohttp\b|\blocalhost(?::\d+)?\b|"
+    r"\b127\.0\.0\.1(?::\d+)?\b|(?<![A-Za-z0-9_])api/)",
+    re.IGNORECASE,
+)
+_DOSSIER_OTHER_ENDPOINT_RE = re.compile(
+    r"\b(?:sqlite3|imap(?:lib|4)?|wandb|mattermost|rocketchat|zulip|slack|graphql)\b",
+    re.IGNORECASE,
+)
+_DOSSIER_TRIVIAL_BASH_RE = re.compile(
+    r"^\s*(?:cd\s+[^;&|]+\s*&&\s*)?(?:ls|pwd|stat)(?:\s+[^;&|]+)?\s*(?:2>/dev/null)?\s*$"
+)
+_DOSSIER_BROWSER_MUTATING_VERBS: frozenset[str] = frozenset(
+    {
+        "click",
+        "type",
+        "fill",
+        "press",
+        "key",
+        "navigate",
+        "goto",
+        "open",
+        "close",
+        "scroll",
+        "drag",
+        "hover",
+        "upload",
+        "submit",
+        "select",
+        "screenshot",
+        "wait",
+        "eval",
+        "evaluate",
+        "run",
+        "exec",
+        "back",
+        "forward",
+        "reload",
+        "dialog",
+        "resize",
+        "emulate",
+        "handle",
+        "new",
+        "delete",
+        "clear",
+    }
+)
+_DOSSIER_BROWSER_READ_VERBS: frozenset[str] = frozenset(
+    {
+        "snapshot",
+        "read",
+        "get",
+        "text",
+        "content",
+        "html",
+        "dom",
+        "tree",
+        "inspect",
+        "tabs",
+        "tab",
+        "list",
+        "url",
+        "title",
+        "console",
+        "network",
+        "cookies",
+        "cookie",
+        "state",
+        "query",
+        "extract",
+        "info",
+        "status",
+        "accessibility",
+        "ax",
+    }
+)
+
+
+def _normalize_local_source_matchers(
+    local_source_paths: Collection[str],
+) -> tuple[tuple[str, ...], tuple[re.Pattern[str], ...]]:
+    full_paths: list[str] = []
+    base_patterns: list[re.Pattern[str]] = []
+    seen_full: set[str] = set()
+    seen_base: set[str] = set()
+    for raw in local_source_paths:
+        if not isinstance(raw, str):
+            continue
+        norm = raw.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.rstrip("/")
+        if not norm or norm in {".", ".."}:
+            continue
+        if norm not in seen_full:
+            seen_full.add(norm)
+            full_paths.append(norm)
+        base = norm.rsplit("/", 1)[-1]
+        if base and base not in {".", ".."} and base not in seen_base:
+            seen_base.add(base)
+            # Word/path-segment boundary prevents ``a.csv`` matching ``extra.csv``.
+            base_patterns.append(
+                re.compile(rf"(?<![A-Za-z0-9_.\-]){re.escape(base)}(?![A-Za-z0-9_.\-])")
+            )
+    return tuple(full_paths), tuple(base_patterns)
+
+
+def _references_local_source(
+    text: str,
+    full_paths: tuple[str, ...],
+    base_patterns: tuple[re.Pattern[str], ...],
+) -> bool:
+    if not text or (not full_paths and not base_patterns):
+        return False
+    norm = text.replace("\\", "/")
+    if any(path in norm for path in full_paths):
+        return True
+    return any(pattern.search(norm) is not None for pattern in base_patterns)
+
+
+def _is_clarification_tool(name: str) -> bool:
+    low = name.lower()
+    return low in {"ask", "ask_user"} or low.endswith(("_ask_user", "__ask_user", "__ask"))
+
+
+def _is_local_file_read_tool(name: str) -> bool:
+    low = name.lower()
+    return low in {"read", "read_file", "glob", "grep"} or low.endswith(
+        ("__read", "__read_file", "__glob", "__grep")
+    )
+
+
+def _is_readonly_browser_tool(name: str, args: Any) -> bool:
+    base = name.lower().rsplit("__", 1)[-1]
+    if base.startswith("browser_"):
+        suffix_tokens = [tok for tok in base.removeprefix("browser_").split("_") if tok]
+        if not suffix_tokens:
+            return False
+        if any(tok in _DOSSIER_BROWSER_MUTATING_VERBS for tok in suffix_tokens):
+            return False
+        return any(tok in _DOSSIER_BROWSER_READ_VERBS for tok in suffix_tokens)
+    if base == "browser" and isinstance(args, dict):
+        action = str(args.get("action") or args.get("op") or "").strip().lower()
+        return action in {
+            "snapshot",
+            "read",
+            "get_text",
+            "text",
+            "content",
+            "dom",
+            "inspect",
+            "tabs",
+            "list_tabs",
+            "list",
+            "console",
+            "network",
+            "url",
+            "title",
+            "info",
+            "status",
+        }
+    return False
+
+
+def _extract_exec_code_text(args: Any, fallback: str) -> str:
+    if isinstance(args, dict):
+        for key in ("command", "code", "script", "cmd"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return fallback
+
+
+def _is_external_interactive_call(
+    name: str,
+    args: Any,
+    args_text: str,
+    full_paths: tuple[str, ...],
+    base_patterns: tuple[re.Pattern[str], ...],
+) -> bool:
+    if _is_local_file_read_tool(name):
+        return False
+    low = name.lower()
+    base = low.rsplit("__", 1)[-1]
+    if base in {"web_fetch", "web_read", "web_search"}:
+        return True
+    if low.startswith("mcp__") and "desktop_ui_tree" in low:
+        return True
+    if _is_readonly_browser_tool(name, args):
+        return True
+    if base in {"bash", "eval"}:
+        code_text = _extract_exec_code_text(args, args_text)
+        has_http_api = _DOSSIER_HTTP_API_RE.search(code_text) is not None
+        has_other_external = _DOSSIER_OTHER_ENDPOINT_RE.search(code_text) is not None
+        # Never spoon-feed local source file parses from bash/eval unless the call
+        # actually queries an HTTP/API endpoint — forces Critic to read local files
+        # fresh on disk.
+        if _references_local_source(code_text, full_paths, base_patterns) and not has_http_api:
+            return False
+        return has_http_api or has_other_external
+    return False
+
+
+def _is_trivial_tier3_noise(name: str, args: Any, output_text: str) -> bool:
+    low = name.lower()
+    base = low.rsplit("__", 1)[-1]
+    if base == "todo" or low.endswith("_todo"):
+        return True
+    stripped = output_text.strip()
+    if not stripped:
+        return True
+    if "screenshot" in base and len(stripped) <= 60:
+        return True
+    if base in {"bash", "shell"}:
+        cmd = _extract_exec_code_text(args, "")
+        if cmd and _DOSSIER_TRIVIAL_BASH_RE.match(cmd):
+            return True
+    return False
+
+
+def _fit_section_entries(
+    heading: str,
+    entries: Sequence[str],
+    *,
+    budget: int,
+    newest_first: bool = False,
+) -> str:
+    """Pack ``heading`` + entries strictly within ``budget`` characters."""
+    if not entries or budget <= len(heading) + 2:
+        return ""
+    body_budget = budget - len(heading) - 1  # heading + "\n"
+    ordered = list(reversed(entries)) if newest_first else list(entries)
+    kept: list[str] = []
+    used = 0
+    for entry in ordered:
+        sep = 1 if kept else 0
+        if used + sep + len(entry) <= body_budget:
+            kept.append(entry)
+            used += sep + len(entry)
+        elif not kept:
+            # Always keep at least one bounded entry when the budget permits.
+            clipped = _bounded(entry, max(1, body_budget - 42))
+            if len(clipped) > body_budget:
+                clipped = entry[:body_budget]
+            kept.append(clipped)
+            used = len(clipped)
+            break
+        else:
+            break
+    if not kept:
+        return ""
+    if newest_first:
+        kept.reverse()
+    return f"{heading}\n" + "\n".join(kept)
+
+
+def build_source_evidence_dossier(
+    messages: Sequence["Message"],
+    *,
+    local_source_paths: Collection[str] = (),
+    max_chars: int = MAX_DOSSIER_CHARS,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build a deterministic, secret-scrubbed 3-tier Worker Source-Evidence Dossier.
+
+    Extracts high-signal worker observations from the turn's message history
+    with ZERO LLM calls so Critic v5 does not waste commands rediscovering user
+    clarifications or external/live sources while ALWAYS re-reading local files
+    on disk fresh:
+
+    * **Tier 1 (<= 1,200 chars, never dropped):** All ``ask`` / ``ask_user``
+      (including MCP ``*_ask_user``) clarifications and user replies.
+    * **Tier 2 (<= 2,800 chars):** Chronological, deduplicated non-error reads
+      from external/dynamic/interactive sources (``web_fetch``, ``web_read``,
+      ``web_search``, ``mcp__*desktop_ui_tree*``, read-only ``browser_*``, and
+      ``bash``/``eval`` calls hitting HTTP/API/DB/IMAP/W&B/chat endpoints).
+      Explicitly EXCLUDES ``read``/``read_file``/``glob``/``grep`` and any
+      ``bash``/``eval`` referencing ``local_source_paths`` (unless it also hits
+      an HTTP/API endpoint) so potentially buggy local file parses are never
+      spoon-fed to the Critic.
+    * **Tier 3 (<= 1,600 chars):** Last 4 high-signal tail tool calls, filtering
+      out ``todo``, pure image-only/empty screenshots, trivial ``ls``/``pwd``/
+      ``stat`` noise, and local source file reads matching ``local_source_paths``.
+    """
+    import json
+
+    from local_operator.redaction_shapes import scrub_secrets
+
+    cap = int(max_chars)
+    if cap <= 0 or not messages:
+        return ""
+
+    full_paths, base_patterns = _normalize_local_source_matchers(local_source_paths)
+
+    results_by_id: dict[str, Any] = {}
+    for message in messages:
+        tool_call_id = getattr(message, "tool_call_id", None)
+        if (
+            getattr(message, "role", None) in ("tool", "toolResult")
+            and isinstance(tool_call_id, str)
+            and tool_call_id
+        ):
+            results_by_id[tool_call_id] = message
+
+    answered: list[tuple[Any, Any]] = []
+    for message in messages:
+        if getattr(message, "role", None) != "assistant":
+            continue
+        for call in getattr(message, "tool_calls", None) or []:
+            result = results_by_id.get(call.id)
+            if result is not None:
+                answered.append((call, result))
+
+    if not answered:
+        return ""
+
+    tier1_entries: list[str] = []
+    tier2_entries: list[str] = []
+    tier3_candidates: list[str] = []
+    seen_tier2_keys: set[tuple[str, str, str]] = set()
+    used_call_ids: set[str] = set()
+
+    for call, result in answered:
+        name = str(getattr(call, "name", "") or "")
+        args = getattr(call, "arguments", None)
+        is_error = bool(getattr(result, "is_error", False))
+        try:
+            raw_args = json.dumps(args, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            raw_args = str(args)
+        scrubbed_args = scrub_secrets(raw_args, secrets)
+        raw_output = str(getattr(result, "text", "") or "")
+        scrubbed_output = scrub_secrets(raw_output, secrets).strip()
+
+        # Tier 1: user clarifications (never dropped).
+        if _is_clarification_tool(name) and not is_error:
+            q_text = ""
+            if isinstance(args, dict):
+                for key in ("question", "prompt", "message", "text"):
+                    val = args.get(key)
+                    if isinstance(val, str) and val.strip():
+                        q_text = scrub_secrets(val.strip(), secrets)
+                        break
+            q_label = _bounded(q_text or scrubbed_args, 240)
+            a_label = _bounded(scrubbed_output or "(no reply text)", 400)
+            tier1_entries.append(f"- {name} Q: {q_label}\n  A: {a_label}")
+            used_call_ids.add(call.id)
+            continue
+
+        # Tier 2: chronological deduplicated non-error external/interactive reads.
+        if (
+            not is_error
+            and scrubbed_output
+            and _is_external_interactive_call(name, args, raw_args, full_paths, base_patterns)
+        ):
+            dedup_key = (name, scrubbed_args, scrubbed_output)
+            used_call_ids.add(call.id)
+            if dedup_key not in seen_tier2_keys:
+                seen_tier2_keys.add(dedup_key)
+                args_short = _bounded(scrubbed_args, 240)
+                out_short = _bounded(scrubbed_output, 750)
+                tier2_entries.append(f"- {name} {args_short}\n{out_short}")
+            continue
+
+        # Tier 3 candidates: high-signal tail calls (excluding local source reads & noise).
+        if call.id in used_call_ids:
+            continue
+        if _is_trivial_tier3_noise(name, args, scrubbed_output):
+            continue
+        if _is_local_file_read_tool(name) and _references_local_source(
+            raw_args, full_paths, base_patterns
+        ):
+            continue
+        base_name = name.lower().rsplit("__", 1)[-1]
+        if base_name in {"bash", "eval"}:
+            code_text = _extract_exec_code_text(args, raw_args)
+            has_http_api = _DOSSIER_HTTP_API_RE.search(code_text) is not None
+            if _references_local_source(code_text, full_paths, base_patterns) and not has_http_api:
+                continue
+        marker = " [error]" if is_error else ""
+        if scrubbed_output.startswith(VERDICT_CHALLENGE_HEAD):
+            marker += " [a previous check's claim, not evidence; re-derive each point]"
+        args_short = _bounded(scrubbed_args, 220)
+        out_short = _bounded(scrubbed_output, 350)
+        tier3_candidates.append(f"- {name} {args_short}{marker}\n{out_short}")
+
+    tier3_entries = tier3_candidates[-DOSSIER_TIER3_MAX_CALLS:]
+
+    sections: list[str] = []
+    remaining = cap
+
+    if tier1_entries and remaining > 0:
+        t1_budget = min(DOSSIER_TIER1_MAX_CHARS, remaining)
+        t1 = _fit_section_entries(DOSSIER_TIER1_HEADING, tier1_entries, budget=t1_budget)
+        if not t1:
+            # Tier 1 is never dropped even under tight caps.
+            raw_t1 = f"{DOSSIER_TIER1_HEADING}\n" + "\n".join(tier1_entries)
+            t1 = raw_t1[:t1_budget]
+        if t1:
+            sections.append(t1)
+            remaining -= len(t1)
+
+    if tier2_entries and remaining > 0:
+        sep_len = 2 if sections else 0
+        t2_budget = min(DOSSIER_TIER2_MAX_CHARS, max(0, remaining - sep_len))
+        t2 = _fit_section_entries(DOSSIER_TIER2_HEADING, tier2_entries, budget=t2_budget)
+        if t2:
+            sections.append(t2)
+            remaining -= sep_len + len(t2)
+
+    if tier3_entries and remaining > 0:
+        sep_len = 2 if sections else 0
+        t3_budget = min(DOSSIER_TIER3_MAX_CHARS, max(0, remaining - sep_len))
+        t3 = _fit_section_entries(
+            DOSSIER_TIER3_HEADING,
+            tier3_entries,
+            budget=t3_budget,
+            newest_first=True,
+        )
+        if t3:
+            sections.append(t3)
+
+    return "\n\n".join(sections)
 
 
 #: Row-status line matchers for parsing typed/legacy verifier findings into
@@ -997,24 +1448,27 @@ def should_escalate_critic_effort(
     min_mutations: int = CRITIC_ESCALATE_MIN_MUTATIONS,
     min_tool_calls: int = CRITIC_ESCALATE_MIN_TOOL_CALLS,
 ) -> bool:
-    """Return True when risk or anomaly signals warrant escalating Critic effort to parent parity.
+    """Return True when surgical anomaly/complexity signals warrant escalating Critic effort.
 
-    Gen 11 risk-stratified escalation promotes Round-1 Critic from ``medium`` to
-    inherit the parent's reasoning effort (strict same-model parity) when ANY
-    high-risk signal holds:
+    Gen 12 surgical escalation (~15% high-effort rate) promotes Round-1 Critic
+    from ``medium`` to inherit the parent's reasoning effort (strict same-model
+    parity) ONLY when a genuine high-risk anomaly or complex multi-file synthesis
+    signal holds:
 
     * self-reported ``caveats`` or recovered ``guardrail_blocks``;
-    * ``needs_visual_audit`` (strict visual deliverable or visual layout task);
-    * multi-source cross-check (``source_count >= 2 and mutated_count >= 1``);
-    * zero worker post-mutation read checks after at least one mutation
-      (``post_mutation_read_checks == 0 and mutation_count >= 1``);
-    * complex GUI or live browser work (``gui_tool_calls >= 6 or open_tab_count > 0``).
+    * zero worker post-mutation read checks after substantial edits
+      (``post_mutation_read_checks == 0 and mutation_count >= 2``);
+    * multi-source multi-deliverable cross-check
+      (``source_count >= 3 and mutated_count >= 2``).
 
-    Routine single-file edits without risk signals stay at ``medium`` effort
-    regardless of raw ``mutation_count`` / ``turn_tool_calls`` volume. All new
-    keyword parameters default safely so legacy callers stay 100% compatible.
+    Routine edits, single visual deliverables (``needs_visual_audit``), GUI
+    interactions (``gui_tool_calls``), and open browser tabs (``open_tab_count``)
+    do NOT unconditionally escalate on their own — keeping Critic v5 fast and
+    cost-effective at ``medium`` while preserving all legacy keyword arguments
+    for 100% caller compatibility.
     """
-    del turn_tool_calls, min_mutations, min_tool_calls
+    del turn_tool_calls, needs_visual_audit, gui_tool_calls, open_tab_count
+    del min_mutations, min_tool_calls
     if isinstance(guardrail_blocks, bool):
         has_guardrail_blocks = guardrail_blocks
     elif isinstance(guardrail_blocks, int):
@@ -1022,19 +1476,17 @@ def should_escalate_critic_effort(
     else:
         has_guardrail_blocks = bool(guardrail_blocks)
 
-    if bool(caveats) or has_guardrail_blocks or bool(needs_visual_audit):
-        return True
-    if _safe_nonneg_int(source_count) >= 2 and _safe_nonneg_int(mutated_count) >= 1:
+    if bool(caveats) or has_guardrail_blocks:
         return True
     if (
         post_mutation_read_checks is not None
         and not isinstance(post_mutation_read_checks, bool)
         and isinstance(post_mutation_read_checks, int)
         and post_mutation_read_checks == 0
-        and _safe_nonneg_int(mutation_count) >= 1
+        and _safe_nonneg_int(mutation_count) >= 2
     ):
         return True
-    if _safe_nonneg_int(gui_tool_calls) >= 6 or _safe_nonneg_int(open_tab_count) > 0:
+    if _safe_nonneg_int(source_count) >= 3 and _safe_nonneg_int(mutated_count) >= 2:
         return True
     return False
 
@@ -1272,7 +1724,7 @@ def should_verify_completion(
     clean_turn_end: bool,
     has_workspace: bool,
     mutation_count: int,
-    turn_tool_calls: int,
+    turn_tool_calls: int = 0,
     final_text: str,
     remaining_wall_s: float | None = None,
     remaining_usd: float | None = None,
@@ -1280,6 +1732,10 @@ def should_verify_completion(
     min_usd: float = MIN_COMPLETION_VERIFY_USD,
     min_auto_mutations: int = AUTO_VERIFY_MIN_MUTATIONS,
     min_auto_tool_calls: int = AUTO_VERIFY_MIN_TOOL_CALLS,
+    mutated_file_count: int | None = None,
+    needs_visual_audit: bool = False,
+    guardrail_blocks: int = 0,
+    post_mutation_read_checks: int = 0,
 ) -> tuple[bool, str]:
     """Decide whether core completion verification should run at turn yield.
 
@@ -1293,9 +1749,13 @@ def should_verify_completion(
     * Always respect remaining wall-clock (``>= 120 s`` when capped) and USD
       (``>= $0.35`` when capped) budgets; ``None`` means uncapped.
     * ``"on"`` runs whenever the turn ended cleanly and budget permits.
-    * ``"auto"`` requires ``has_workspace`` AND either
-      ``(mutation_count >= 2 and turn_tool_calls >= 3)`` OR
-      :func:`detect_self_reported_caveats` matching ``final_text``.
+    * ``"auto"`` requires ``has_workspace`` and applies Gen 12 simple-task skip
+      gates (verified trivial single-file edit with ``<= 1`` mutation/file,
+      ``<= 8`` tool calls, ``>= 1`` post-mutation read check, zero caveats/
+      guardrails/visuals; or pure Q&A with ``0`` mutations, ``< 6`` tool calls,
+      zero caveats/guardrails/visuals) before checking guardrail blocks, visual
+      deliverables, ``(effective_mutations >= min_auto_mutations and
+      turn_tool_calls >= min_auto_tool_calls)``, or self-reported caveats.
     """
     from local_operator.harness.completion_gate import detect_self_reported_caveats
 
@@ -1318,9 +1778,42 @@ def should_verify_completion(
     # mode == "auto"
     if not has_workspace:
         return False, "no-workspace"
-    if mutation_count >= min_auto_mutations and turn_tool_calls >= min_auto_tool_calls:
+    has_caveats = bool(detect_self_reported_caveats(final_text or ""))
+    safe_mutations = _safe_nonneg_int(mutation_count)
+    safe_tool_calls = _safe_nonneg_int(turn_tool_calls)
+    safe_guardrails = _safe_nonneg_int(guardrail_blocks)
+    safe_post_reads = _safe_nonneg_int(post_mutation_read_checks)
+    effective_mutated_files = (
+        safe_mutations if mutated_file_count is None else _safe_nonneg_int(mutated_file_count)
+    )
+    # Gen 12 simple-task skip gates: avoid spending Critic tokens on trivial
+    # self-verified single-file edits or pure Q&A turns without risk signals.
+    if (
+        safe_mutations <= 1
+        and effective_mutated_files <= 1
+        and not needs_visual_audit
+        and not has_caveats
+        and safe_guardrails == 0
+        and 0 < safe_tool_calls <= 8
+        and safe_post_reads >= 1
+    ):
+        return False, "auto-simple-verified"
+    if (
+        safe_mutations == 0
+        and not has_caveats
+        and safe_guardrails == 0
+        and not needs_visual_audit
+        and safe_tool_calls < 6
+    ):
+        return False, "auto-simple-qa"
+    if safe_guardrails > 0:
+        return True, "auto-guardrail"
+    if needs_visual_audit and (safe_mutations >= 1 or effective_mutated_files >= 1):
+        return True, "auto-visual"
+    effective_mutations = max(safe_mutations, effective_mutated_files)
+    if effective_mutations >= min_auto_mutations and safe_tool_calls >= min_auto_tool_calls:
         return True, "auto-mutations"
-    if detect_self_reported_caveats(final_text or ""):
+    if has_caveats:
         return True, "auto-caveat"
     return False, "auto-below-threshold"
 

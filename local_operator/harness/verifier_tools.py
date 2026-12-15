@@ -261,9 +261,14 @@ _AWK_WRITE_RE = re.compile(r"""(?:\bsystem\s*\(|\b(?:print|printf)\b[^;\n{}]*(?:
 # --- Python AST policy tables ----------------------------------------------
 
 #: Top-level modules always denied in read-only Python scripts.
+#: Note: ``subprocess`` is NOT blindly denied here because Gen 12 allows
+#: direct, strictly read-only ``subprocess.run`` / ``subprocess.check_output``
+#: calls against :data:`_PY_SAFE_SUBPROCESS_BINS`; wildcard imports, ``Popen``/
+#: ``call``/``check_call``/``getoutput``, and indirect module references remain
+#: denied via :data:`_PY_DENIED_STAR_IMPORT_MODULES`,
+#: :data:`_PY_RESTRICTED_DIRECT_ATTR_MODULES`, and :data:`_PY_SUBPROCESS_ALLOWED_IMPORTS`.
 _PY_DENIED_MODULES: frozenset[str] = frozenset(
     {
-        "subprocess",
         "_posixsubprocess",
         "ctypes",
         "_ctypes",
@@ -297,6 +302,7 @@ _PY_DENIED_MODULES: frozenset[str] = frozenset(
 #: Modules whose star-imports (``from X import *``) are denied to stay fail-closed.
 _PY_DENIED_STAR_IMPORT_MODULES: frozenset[str] = _PY_DENIED_MODULES | frozenset(
     {
+        "subprocess",
         "os",
         "posix",
         "nt",
@@ -319,9 +325,9 @@ _PY_DENIED_STAR_IMPORT_MODULES: frozenset[str] = _PY_DENIED_MODULES | frozenset(
     }
 )
 #: Modules that must never be passed as bare objects or re-exported via another module
-#: (e.g. ``pathlib.os``, ``[os][0].remove(...)``, ``[sys][0].modules``).
+#: (e.g. ``pathlib.os``, ``[os][0].remove(...)``, ``[sys][0].modules``, ``[subprocess][0]``).
 _PY_RESTRICTED_DIRECT_ATTR_MODULES: frozenset[str] = frozenset(
-    {"os", "posix", "nt", "shutil", "tempfile", "sys", "operator"}
+    {"os", "posix", "nt", "shutil", "tempfile", "sys", "operator", "subprocess"}
 )
 #: Module attributes that expose privileged/sandboxed modules on another module (``pathlib.os``).
 _PY_REEXPORT_DENIED_ATTRS: frozenset[str] = frozenset(
@@ -578,6 +584,133 @@ _PY_WRITE_STREAM_METHODS: frozenset[str] = frozenset({"write", "writelines"})
 _PY_HTTP_MUTATING_METHODS: frozenset[str] = frozenset({"post", "put", "delete", "patch"})
 _PY_SOCKET_MUTATING_METHODS: frozenset[str] = frozenset(
     {"send", "sendall", "sendto", "sendmsg", "sendfile"}
+)
+#: Combined deny list for safe constant-string public-attribute ``getattr(obj, attr)``.
+#: Blocks re-exported restricted modules, OS/shutil/tempfile/logging/stream/HTTP/DB
+#: mutators, reflection builtins, and subprocess executors so ``getattr`` can only
+#: inspect benign public data attributes (e.g. ``getattr(cell, "value", None)``).
+_PY_GETATTR_DENIED_ATTRS: frozenset[str] = (
+    _PY_REEXPORT_DENIED_ATTRS
+    | _PY_OS_MUTATORS
+    | _PY_SHUTIL_MUTATORS
+    | _PY_TEMPFILE_MUTATORS
+    | _PY_MUTATING_METHODS
+    | _PY_LOGGING_MUTATORS
+    | _PY_SYS_DENIED_ATTRS
+    | _PY_OPENER_ATTR_CLASSES
+    | _PY_DENIED_BUILTINS
+    | _PY_DENIED_DUNDER_ATTRS
+    | _PY_WRITE_STREAM_METHODS
+    | _PY_HTTP_MUTATING_METHODS
+    | _PY_SOCKET_MUTATING_METHODS
+    | frozenset(
+        {
+            "open",
+            "system",
+            "popen",
+            "run",
+            "Popen",
+            "call",
+            "check_call",
+            "check_output",
+            "getoutput",
+            "getstatusoutput",
+            "execute",
+            "executescript",
+            "executemany",
+            "commit",
+            "replace",
+            "rename",
+            "extract",
+            "extractall",
+            "write",
+            "writelines",
+            "truncate",
+            "post",
+            "put",
+            "patch",
+            "delete",
+            "request",
+            "urlopen",
+            "urlretrieve",
+            "connect",
+            "basicConfig",
+            "environ",
+        }
+    )
+)
+#: Strict allowlist of ``subprocess`` attributes/imports permitted in read-only scripts.
+#: Explicitly excludes ``Popen``, ``call``, ``check_call``, ``getoutput``,
+#: ``getstatusoutput``, and re-exported stdlib internals.
+_PY_SUBPROCESS_ALLOWED_CALLS: frozenset[str] = frozenset({"run", "check_output"})
+_PY_SUBPROCESS_ALLOWED_CONSTS: frozenset[str] = frozenset({"PIPE", "DEVNULL", "STDOUT"})
+_PY_SUBPROCESS_ALLOWED_IMPORTS: frozenset[str] = (
+    _PY_SUBPROCESS_ALLOWED_CALLS
+    | _PY_SUBPROCESS_ALLOWED_CONSTS
+    | frozenset({"CalledProcessError", "TimeoutExpired", "SubprocessError", "CompletedProcess"})
+)
+#: Keyword arguments allowed on validated ``subprocess.run`` / ``check_output`` calls.
+#: Excludes ``executable`` (binary swap), ``preexec_fn`` (arbitrary code), and
+#: ``env`` (``PATH``/``LD_PRELOAD`` hijack).
+_PY_SUBPROCESS_ALLOWED_KWARGS: frozenset[str] = frozenset(
+    {
+        "args",
+        "capture_output",
+        "text",
+        "universal_newlines",
+        "encoding",
+        "errors",
+        "timeout",
+        "check",
+        "cwd",
+        "stdin",
+        "stdout",
+        "stderr",
+        "shell",
+        "input",
+    }
+)
+#: Read-only inspection binaries allowlisted inside validated ``subprocess.run``
+#: / ``subprocess.check_output`` argument lists (each subject to per-binary
+#: stdout/flag lockdown in :func:`_check_safe_subprocess_bin_args`).
+_PY_SAFE_SUBPROCESS_BINS: frozenset[str] = frozenset(
+    {
+        "pdftotext",
+        "pdfinfo",
+        "pdffonts",
+        "antiword",
+        "catdoc",
+        "xls2csv",
+        "wvText",
+        "ffprobe",
+        "mediainfo",
+        "exiftool",
+        "file",
+        "strings",
+        "stat",
+        "wc",
+        "ls",
+        "find",
+        "git",
+        "unzip",
+        "tar",
+        "dpkg-query",
+        "fc-list",
+        "tesseract",
+    }
+)
+#: Standard system binary directories accepted when an absolute path is used for
+#: an allowlisted subprocess binary (blocks ``/tmp/evil/ls`` binary spoofing).
+_PY_SAFE_BIN_PREFIXES: tuple[str, ...] = (
+    "/usr/bin/",
+    "/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+    "/usr/sbin/",
+    "/sbin/",
+)
+_PY_LIST_MUTATING_METHODS: frozenset[str] = frozenset(
+    {"append", "extend", "insert", "pop", "clear", "remove", "reverse", "sort"}
 )
 _PY_PATH_CTORS: frozenset[str] = frozenset(
     {"Path", "PosixPath", "WindowsPath", "PurePath", "PurePosixPath", "PureWindowsPath"}
@@ -1208,6 +1341,277 @@ def _is_safe_readonly_open_mode(mode: str, *, is_tarfile: bool = False) -> bool:
     return "r" in mode and set(mode) <= {"r", "b", "t", "U"}
 
 
+def _check_safe_subprocess_bin_args(
+    bin_name: str,
+    resolved_args: list[str | None],
+    label: str,
+) -> str | None:
+    """Enforce per-binary read-only stdout/flag lockdown on allowlisted subprocess bins.
+
+    ``resolved_args`` holds each argument in ``args[1:]`` resolved to a constant
+    string or ``None`` when dynamic (e.g. a loop path variable ``str(p)``).
+    Every binary rule prevents writing files to disk or injecting arbitrary flags.
+    """
+    if bin_name == "pdftotext":
+        # ``pdftotext [opts] <in.pdf> -`` MUST end with constant ``"-"`` so text
+        # always streams to stdout (omitting ``"-"`` writes ``<in>.txt`` to disk).
+        if len(resolved_args) < 2 or resolved_args[-1] != "-":
+            return (
+                f"disallowed subprocess pdftotext without trailing '-' stdout target in {label}()"
+            )
+        numeric_val_flags = frozenset({"-f", "-l", "-r", "-x", "-y", "-W", "-H"})
+        for i, val in enumerate(resolved_args[:-1]):
+            if val is None:
+                is_input_path = i == len(resolved_args) - 2
+                is_numeric_opt = i > 0 and resolved_args[i - 1] in numeric_val_flags
+                if not (is_input_path or is_numeric_opt):
+                    return f"non-constant flag/argument in subprocess pdftotext in {label}()"
+            else:
+                low = val.lower()
+                if low in {"-o", "--out", "--output"} or low.startswith(
+                    ("-o=", "--out=", "--output=")
+                ):
+                    return f"disallowed output flag {val!r} in subprocess pdftotext in {label}()"
+        return None
+
+    if bin_name == "tesseract":
+        # ``tesseract <image> stdout [opts...]`` MUST lock outputbase (args[2],
+        # index 1 here) to constant ``"stdout"`` so no file is written.
+        if len(resolved_args) < 2 or resolved_args[1] != "stdout":
+            return f"disallowed subprocess tesseract without 'stdout' output base in {label}()"
+        val_flags = frozenset({"-l", "--psm", "--oem"})
+        for i, val in enumerate(resolved_args[2:], start=2):
+            if val is None:
+                if resolved_args[i - 1] not in val_flags:
+                    return f"non-constant flag/argument in subprocess tesseract in {label}()"
+            else:
+                low = val.lower()
+                if (
+                    low in {"-c", "-o", "--out", "--output"}
+                    or low.startswith(("-c=", "-o=", "--out=", "--output="))
+                    or "tessedit_write" in low
+                    or "=" in val
+                ):
+                    return f"disallowed flag {val!r} in subprocess tesseract in {label}()"
+        return None
+
+    if bin_name == "unzip":
+        # Require an explicit read-only mode flag (-l list, -p pipe to stdout,
+        # -Z zipinfo) BEFORE any non-constant archive path, forbid write/extract
+        # flags (-d/-o/-u/-f), and allow at most 1 non-constant archive path.
+        has_ro_mode = False
+        non_const_count = 0
+        for val in resolved_args:
+            if val is None:
+                if not has_ro_mode:
+                    return f"non-constant argument before -l/-p/-Z in subprocess unzip in {label}()"
+                non_const_count += 1
+                if non_const_count > 1:
+                    return f"multiple non-constant arguments in subprocess unzip in {label}()"
+                continue
+            if val in {"-d", "-o", "-u", "-f"} or val.startswith(("-d", "-o", "-u", "-f")):
+                return f"disallowed flag {val!r} in subprocess unzip in {label}()"
+            if val in {"-l", "-p", "-Z"}:
+                has_ro_mode = True
+                continue
+            if val.startswith("-") and not val.startswith("--") and len(val) >= 2:
+                flags = val[1:]
+                if any(ch in flags for ch in ("d", "o", "u", "f")):
+                    return f"disallowed flag {val!r} in subprocess unzip in {label}()"
+                if any(ch in flags for ch in ("l", "p", "Z")) and set(flags) <= {
+                    "l",
+                    "p",
+                    "Z",
+                    "q",
+                    "v",
+                    "1",
+                    "2",
+                }:
+                    has_ro_mode = True
+        if not has_ro_mode:
+            return f"disallowed subprocess unzip without -l, -p, or -Z in {label}()"
+        return None
+
+    if bin_name == "tar":
+        # Require -t/--list OR (-x/--extract AND -O/--to-stdout); deny archive
+        # creation/mutation and command-execution hooks.
+        denied_long = (
+            "--create",
+            "--append",
+            "--update",
+            "--delete",
+            "--checkpoint-action",
+            "--to-command",
+            "--rmt-command",
+            "--rsh-command",
+            "--concat",
+            "--catenate",
+            "--remove-files",
+        )
+        has_list = False
+        has_extract = False
+        has_stdout = False
+        after_sep = False
+        for i, val in enumerate(resolved_args):
+            if after_sep:
+                continue
+            if val is None:
+                prev = resolved_args[i - 1] if i > 0 else None
+                is_archive_after_f = prev is not None and (
+                    prev in {"-f", "--file"}
+                    or (prev.startswith("-") and not prev.startswith("--") and prev.endswith("f"))
+                )
+                if not is_archive_after_f:
+                    return f"non-constant flag/argument in subprocess tar in {label}()"
+                continue
+            if val == "--":
+                after_sep = True
+                continue
+            if i == 0 and not val.startswith("-"):
+                # Legacy flagless tar option cluster (e.g. ``tar xf a.tar``).
+                if any(ch in val for ch in ("c", "r", "u", "A")):
+                    return f"disallowed subprocess 'tar {val}' in {label}()"
+                if "t" in val:
+                    has_list = True
+                if "x" in val:
+                    has_extract = True
+                if "O" in val:
+                    has_stdout = True
+                continue
+            if val.startswith("--"):
+                if any(val == prefix or val.startswith(prefix + "=") for prefix in denied_long):
+                    return f"disallowed subprocess 'tar {val}' in {label}()"
+                if val == "--list":
+                    has_list = True
+                elif val in {"--extract", "--get"}:
+                    has_extract = True
+                elif val == "--to-stdout":
+                    has_stdout = True
+                continue
+            if val.startswith("-") and len(val) >= 2:
+                for ch in val[1:]:
+                    if ch in {"c", "r", "u", "A"}:
+                        return f"disallowed subprocess 'tar {val}' in {label}()"
+                    if ch == "t":
+                        has_list = True
+                    elif ch == "x":
+                        has_extract = True
+                    elif ch == "O":
+                        has_stdout = True
+                    elif ch == "f":
+                        break
+        if has_extract and not has_stdout:
+            return f"disallowed subprocess tar extraction without -O/--to-stdout in {label}()"
+        if not (has_list or (has_extract and has_stdout)):
+            return f"disallowed subprocess tar without -t/--list or -x -O in {label}()"
+        return None
+
+    if bin_name == "git":
+        # Every git flag/subcommand before ``--`` must be a constant string and
+        # pass :func:`_check_git_args`.
+        normalized: list[str] = []
+        seen_sep = False
+        for val in resolved_args:
+            if seen_sep:
+                normalized.append(val if val is not None else "PATH")
+                continue
+            if val is None:
+                return f"non-constant argument before '--' in subprocess git in {label}()"
+            normalized.append(val)
+            if val == "--":
+                seen_sep = True
+        git_err = _check_git_args(normalized)
+        if git_err is not None:
+            return f"disallowed subprocess {git_err} in {label}()"
+        return None
+
+    if bin_name == "find":
+        denied_find = frozenset(
+            {
+                "-delete",
+                "-exec",
+                "-execdir",
+                "-ok",
+                "-okdir",
+                "-fls",
+                "-fprint",
+                "-fprint0",
+                "-fprintf",
+            }
+        )
+        nonconst_val_flags = frozenset({"-name", "-iname", "-path", "-type", "-maxdepth"})
+        for i, val in enumerate(resolved_args):
+            if val is None:
+                is_root = i == 0
+                is_allowed_val = i > 0 and resolved_args[i - 1] in nonconst_val_flags
+                if not (is_root or is_allowed_val):
+                    return f"non-constant flag/argument in subprocess find in {label}()"
+            else:
+                if val in denied_find or any(val.startswith(f + "=") for f in denied_find):
+                    return f"disallowed subprocess 'find {val}' in {label}()"
+        return None
+
+    if bin_name == "exiftool":
+        # Block all tag-writing, output-file, and arg-file options; allow
+        # non-constant paths only as trailing argument(s) after constant flags.
+        denied_exif = frozenset(
+            {
+                "-w",
+                "-o",
+                "-overwrite_original",
+                "-overwrite_original_in_place",
+                "-tagsfromfile",
+                "-@",
+                "-delete_original",
+                "-delete_original!",
+                "-restore_original",
+                "-config",
+                "-stay_open",
+                "-execute",
+            }
+        )
+        seen_nonconst = False
+        for val in resolved_args:
+            if val is None:
+                seen_nonconst = True
+                continue
+            if seen_nonconst and val.startswith("-"):
+                return f"non-constant argument before flag in subprocess exiftool in {label}()"
+            low = val.lower()
+            if (
+                "=" in val
+                or low in denied_exif
+                or low.startswith(("-w", "-o", "-tagsfromfile", "-@"))
+            ):
+                return f"disallowed subprocess 'exiftool {val}' in {label}()"
+        return None
+
+    # Remaining allowlisted read-only bins: antiword, catdoc, xls2csv, wvText,
+    # pdfinfo, pdffonts, ffprobe, mediainfo, file, strings, stat, wc, ls,
+    # dpkg-query, fc-list.
+    if bin_name == "wvText" and len(resolved_args) >= 2:
+        if resolved_args[-1] not in {"-", "/dev/stdout"}:
+            return (
+                f"disallowed subprocess wvText file output target in {label}() "
+                "(use '-' for stdout)"
+            )
+    denied_exact = frozenset({"-o", "--output", "--out", "-i", "--in-place", "--log", "--logfile"})
+    denied_prefixes = ("-o=", "--output=", "--out=", "--in-place=", "--log=", "--logfile=")
+    seen_nonconst = False
+    for i, val in enumerate(resolved_args):
+        if val is None:
+            if bin_name in {"ffprobe", "mediainfo"} and i != len(resolved_args) - 1:
+                return f"non-constant flag/argument in subprocess {bin_name} in {label}()"
+            seen_nonconst = True
+            continue
+        if seen_nonconst and val.startswith("-") and not (bin_name == "wvText" and val == "-"):
+            return f"non-constant argument before flag in subprocess {bin_name} in {label}()"
+        low = val.lower()
+        if low in denied_exact or low.startswith(denied_prefixes):
+            return f"disallowed flag {val!r} in subprocess {bin_name} in {label}()"
+    return None
+
+
 def _inspect_python_code(code: str) -> str | None:
     """Fail-closed Python AST auditor for read-only verifier inspection scripts."""
     try:
@@ -1223,7 +1627,11 @@ def _inspect_python_code(code: str) -> str | None:
     zipfile_vars: set[str] = set()
     mem_io_vars: set[str] = set()
     string_vars: dict[str, str] = {}
+    seq_vars: dict[str, ast.List | ast.Tuple] = {}
     poisoned_string_vars: set[str] = set()
+    assigned_names: set[str] = set()
+    mutated_container_vars: set[str] = set()
+    name_load_counts: dict[str, int] = {}
     assign_counts: dict[str, int] = {}
     direct_call_func_ids: set[int] = set()
     direct_attr_value_ids: set[int] = set()
@@ -1237,54 +1645,88 @@ def _inspect_python_code(code: str) -> str | None:
         elif isinstance(target, ast.Starred):
             _collect_target_names(target.value, out)
 
-    # Pre-pass: record direct call/attribute positions and detect multi-assigned or
-    # dynamically bound variables so ``string_vars`` can never be bypassed by overwrite.
+    # Pre-pass: record direct call/attribute positions and detect multi-assigned,
+    # rebound, or mutated variables so constant-string / list tracking stays sound.
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            name_load_counts[node.id] = name_load_counts.get(node.id, 0) + 1
+        elif isinstance(node, ast.Call):
             direct_call_func_ids.add(id(node.func))
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _PY_LIST_MUTATING_METHODS
+                and isinstance(node.func.value, ast.Name)
+            ):
+                mutated_container_vars.add(node.func.value.id)
         elif isinstance(node, ast.Attribute):
             direct_attr_value_ids.add(id(node.value))
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     assign_counts[target.id] = assign_counts.get(target.id, 0) + 1
+                    assigned_names.add(target.id)
                 else:
+                    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                        mutated_container_vars.add(target.value.id)
                     names: list[str] = []
                     _collect_target_names(target, names)
                     poisoned_string_vars.update(names)
+                    assigned_names.update(names)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             if isinstance(node.target, ast.Name):
                 assign_counts[node.target.id] = assign_counts.get(node.target.id, 0) + 1
+                assigned_names.add(node.target.id)
             else:
+                if isinstance(node.target, ast.Subscript) and isinstance(
+                    node.target.value, ast.Name
+                ):
+                    mutated_container_vars.add(node.target.value.id)
                 names = []
                 _collect_target_names(node.target, names)
                 poisoned_string_vars.update(names)
+                assigned_names.update(names)
         elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                mutated_container_vars.add(node.target.id)
+            elif isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name):
+                mutated_container_vars.add(node.target.value.id)
             names = []
             _collect_target_names(node.target, names)
             poisoned_string_vars.update(names)
+            assigned_names.update(names)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                    mutated_container_vars.add(target.value.id)
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             names = []
             _collect_target_names(node.target, names)
             poisoned_string_vars.update(names)
+            assigned_names.update(names)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 if item.optional_vars is not None:
                     names = []
                     _collect_target_names(item.optional_vars, names)
                     poisoned_string_vars.update(names)
+                    assigned_names.update(names)
         elif isinstance(node, ast.NamedExpr):
             poisoned_string_vars.add(node.target.id)
+            assigned_names.add(node.target.id)
         elif isinstance(node, ast.arg):
             poisoned_string_vars.add(node.arg)
+            assigned_names.add(node.arg)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             poisoned_string_vars.add(node.name)
+            assigned_names.add(node.name)
         elif isinstance(node, ast.comprehension):
             names = []
             _collect_target_names(node.target, names)
             poisoned_string_vars.update(names)
+            assigned_names.update(names)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             poisoned_string_vars.add(node.name)
+            assigned_names.add(node.name)
 
     for var_name, count in assign_counts.items():
         if count != 1:
@@ -1366,6 +1808,8 @@ def _inspect_python_code(code: str) -> str | None:
             )
             symbol_aliases[name] = f"{mod}.{value.attr}"
         if name not in poisoned_string_vars:
+            if isinstance(value, (ast.List, ast.Tuple)):
+                seq_vars[name] = value
             resolved_str = _resolve_constant_string(value, string_vars)
             if resolved_str is not None:
                 string_vars[name] = resolved_str
@@ -1380,6 +1824,8 @@ def _inspect_python_code(code: str) -> str | None:
                 parts = alias.name.split(".")
                 if any(part in _PY_DENIED_MODULES for part in parts):
                     return f"disallowed Python import {alias.name!r}"
+                if parts[0] == "subprocess" and len(parts) > 1:
+                    return f"disallowed Python import {alias.name!r}"
                 if alias.asname is not None:
                     module_aliases[alias.asname] = alias.name
                 else:
@@ -1393,6 +1839,8 @@ def _inspect_python_code(code: str) -> str | None:
                 return f"disallowed Python import from {mod!r}"
             if mod == "logging.handlers":
                 return "disallowed Python import from 'logging.handlers'"
+            if root_mod == "subprocess" and mod != "subprocess":
+                return f"disallowed Python import from {mod!r}"
             for alias in node.names:
                 if alias.name == "*":
                     if root_mod in _PY_DENIED_STAR_IMPORT_MODULES:
@@ -1403,6 +1851,8 @@ def _inspect_python_code(code: str) -> str | None:
                 symbol_aliases[bound] = full
                 # Reject re-exported privileged modules (e.g. ``from pathlib import os``).
                 if alias.name in _PY_REEXPORT_DENIED_ATTRS and root_mod != alias.name:
+                    return f"disallowed Python import {full!r}"
+                if root_mod == "subprocess" and alias.name not in _PY_SUBPROCESS_ALLOWED_IMPORTS:
                     return f"disallowed Python import {full!r}"
                 if root_mod in {"os", "posix", "nt"} and (
                     alias.name in _PY_OS_MUTATORS or alias.name.startswith(_PY_OS_MUTATOR_PREFIXES)
@@ -1548,6 +1998,121 @@ def _inspect_python_code(code: str) -> str | None:
 
         return f"non-literal SQL query in .{method_name}()"
 
+    def _check_getattr_call(call: ast.Call) -> str | None:
+        # Only allow genuine unshadowed builtin ``getattr(obj, const_public_attr[, default])``.
+        if (
+            "getattr" in assigned_names
+            or "getattr" in symbol_aliases
+            or "getattr" in module_aliases
+        ):
+            return "disallowed shadowed builtin 'getattr'"
+        if call.keywords:
+            return "keyword arguments are not allowed in getattr()"
+        if any(isinstance(arg, ast.Starred) for arg in call.args):
+            return "starred arguments are not allowed in getattr()"
+        if len(call.args) not in (2, 3):
+            return "getattr() requires 2 or 3 positional arguments"
+        attr_name = _resolve_constant_string(call.args[1], string_vars)
+        if attr_name is None:
+            return "non-literal attribute name in getattr()"
+        if not attr_name or not attr_name.isidentifier() or attr_name.startswith("_"):
+            return f"disallowed private/dunder attribute {attr_name!r} in getattr()"
+        if attr_name in _PY_GETATTR_DENIED_ATTRS or attr_name.startswith(_PY_OS_MUTATOR_PREFIXES):
+            return f"disallowed attribute {attr_name!r} in getattr()"
+        obj_mod = _resolve_root_module(call.args[0])
+        restricted_targets = (
+            _PY_RESTRICTED_DIRECT_ATTR_MODULES | _PY_DENIED_MODULES | {"subprocess"}
+        )
+        if obj_mod is not None and any(part in restricted_targets for part in obj_mod.split(".")):
+            return f"disallowed getattr() target {obj_mod!r}"
+        return None
+
+    def _is_safe_subprocess_stream(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return True
+        if isinstance(expr, ast.Name):
+            if expr.id in assigned_names:
+                return False
+            sym = symbol_aliases.get(expr.id)
+            return sym in {"subprocess.PIPE", "subprocess.DEVNULL", "subprocess.STDOUT"}
+        if isinstance(expr, ast.Attribute):
+            mod = _resolve_root_module(expr.value)
+            return mod == "subprocess" and expr.attr in _PY_SUBPROCESS_ALLOWED_CONSTS
+        return False
+
+    def _check_subprocess_call(call: ast.Call, label: str) -> str | None:
+        if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+            kw.arg is None for kw in call.keywords
+        ):
+            return f"dynamic starred arguments to {label}()"
+        # Forbid extra positional args because CPython forwards ``*popenargs``
+        # directly to ``Popen.__init__(args, bufsize, executable, stdin, stdout, ...)``.
+        if len(call.args) > 1:
+            return f"extra positional Popen arguments to {label}()"
+
+        args_node: ast.AST | None = call.args[0] if call.args else None
+        for kw in call.keywords:
+            key = kw.arg
+            if key == "executable":
+                return f"disallowed 'executable' kwarg in {label}()"
+            if key == "shell":
+                if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    return f"disallowed shell=True or non-literal shell in {label}()"
+            elif key in {"stdout", "stderr", "stdin"}:
+                if not _is_safe_subprocess_stream(kw.value):
+                    return (
+                        f"disallowed {key}= target in {label}() "
+                        "(only None, subprocess.PIPE, DEVNULL, STDOUT allowed)"
+                    )
+            elif key == "args":
+                if args_node is not None:
+                    return f"duplicate args in {label}()"
+                args_node = kw.value
+            elif key not in _PY_SUBPROCESS_ALLOWED_KWARGS:
+                return f"disallowed keyword argument {key!r} in {label}()"
+
+        if args_node is None:
+            return f"missing command arguments in {label}()"
+
+        seq_node: ast.List | ast.Tuple | None = None
+        if isinstance(args_node, (ast.List, ast.Tuple)):
+            seq_node = args_node
+        elif isinstance(args_node, ast.Name) and args_node.id in seq_vars:
+            candidate = seq_vars[args_node.id]
+            # Tuples are immutable; lists are accepted only when unmutated and
+            # loaded solely by this call so no helper can mutate them beforehand.
+            if isinstance(candidate, ast.Tuple) or (
+                args_node.id not in mutated_container_vars
+                and name_load_counts.get(args_node.id, 0) == 1
+            ):
+                seq_node = candidate
+            else:
+                return f"potentially mutated command list variable {args_node.id!r} in {label}()"
+        if seq_node is None:
+            return f"non-literal command sequence in {label}() (pass a literal list/tuple)"
+        if not seq_node.elts:
+            return f"empty command list in {label}()"
+        if any(isinstance(elt, ast.Starred) for elt in seq_node.elts):
+            return f"starred element in command list in {label}()"
+
+        raw_bin = _resolve_constant_string(seq_node.elts[0], string_vars)
+        if not raw_bin:
+            return f"non-literal executable in {label}()"
+        if "\\" in raw_bin or ".." in raw_bin.split("/"):
+            return f"disallowed subprocess binary path {raw_bin!r} in {label}()"
+        if "/" in raw_bin:
+            bin_dir = os.path.dirname(raw_bin) + "/"
+            if bin_dir not in _PY_SAFE_BIN_PREFIXES:
+                return f"disallowed subprocess binary path {raw_bin!r} in {label}()"
+            bin_name = os.path.basename(raw_bin)
+        else:
+            bin_name = raw_bin
+        if bin_name not in _PY_SAFE_SUBPROCESS_BINS:
+            return f"disallowed subprocess binary {raw_bin!r} in {label}()"
+
+        resolved_args = [_resolve_constant_string(elt, string_vars) for elt in seq_node.elts[1:]]
+        return _check_safe_subprocess_bin_args(bin_name, resolved_args, label)
+
     # Pass 2: walk every node fail-closed.
     for node in ast.walk(tree):
         # Block subscript mutations on os.environ[...] (reads are still allowed).
@@ -1565,10 +2130,28 @@ def _inspect_python_code(code: str) -> str | None:
         # Block disallowed reflection / dynamic execution names and indirect opener/module refs.
         if isinstance(node, ast.Name):
             if node.id in _PY_DENIED_BUILTINS:
-                return f"disallowed Python builtin {node.id!r}"
+                # Permit ``getattr`` ONLY as the direct unshadowed ``ast.Call.func``;
+                # indirect refs (``f = getattr``, ``[getattr]``, args) remain denied.
+                is_direct_getattr = (
+                    node.id == "getattr"
+                    and id(node) in direct_call_func_ids
+                    and "getattr" not in assigned_names
+                    and "getattr" not in symbol_aliases
+                    and "getattr" not in module_aliases
+                )
+                if not is_direct_getattr:
+                    return f"disallowed Python builtin {node.id!r}"
             if node.id in _PY_DENIED_DUNDER_ATTRS:
                 return f"disallowed Python reflection identifier {node.id!r}"
             resolved_sym = symbol_aliases.get(node.id)
+            if (
+                resolved_sym in {"subprocess.run", "subprocess.check_output"}
+                and id(node) not in direct_call_func_ids
+            ):
+                return (
+                    f"indirect reference to subprocess call {node.id!r} "
+                    "(call directly with a read-only allowlisted command)"
+                )
             is_tarfile_cls_attr = (
                 resolved_sym == "tarfile.TarFile" and id(node) in direct_attr_value_ids
             )
@@ -1608,6 +2191,14 @@ def _inspect_python_code(code: str) -> str | None:
                 and mod_path.split(".", 1)[0] in module_aliases
             ):
                 return f"disallowed module re-export '{mod_path}.{attr}'"
+            if mod_tail == "subprocess":
+                if attr not in _PY_SUBPROCESS_ALLOWED_IMPORTS:
+                    return f"disallowed Python attribute 'subprocess.{attr}'"
+                if attr in _PY_SUBPROCESS_ALLOWED_CALLS and id(node) not in direct_call_func_ids:
+                    return (
+                        f"indirect reference to subprocess call 'subprocess.{attr}' "
+                        "(call directly with a read-only allowlisted command)"
+                    )
             if attr in _PY_MUTATING_METHODS:
                 return f"mutating Python method '.{attr}()'"
             if attr in {"extract", "extractall", "rename"} and id(node) not in direct_call_func_ids:
@@ -1649,8 +2240,20 @@ def _inspect_python_code(code: str) -> str | None:
         if isinstance(fn, ast.Name):
             raw_name = fn.id
             resolved_sym = symbol_aliases.get(raw_name, raw_name)
+            if raw_name == "getattr" and resolved_sym == "getattr":
+                err = _check_getattr_call(node)
+                if err is not None:
+                    return err
+                continue
             if raw_name in _PY_DENIED_BUILTINS or resolved_sym in _PY_DENIED_BUILTINS:
                 return f"disallowed Python call '{raw_name}()'"
+            if resolved_sym in {"subprocess.run", "subprocess.check_output"}:
+                if raw_name in assigned_names:
+                    return f"disallowed shadowed subprocess call '{raw_name}()'"
+                err = _check_subprocess_call(node, raw_name)
+                if err is not None:
+                    return err
+                continue
             if raw_name == "open" or resolved_sym in {
                 "builtins.open",
                 "io.open",
@@ -1724,6 +2327,12 @@ def _inspect_python_code(code: str) -> str | None:
             recv = fn.value
             mod_path = _resolve_root_module(recv)
             mod_tail = mod_path.split(".")[-1] if mod_path else None
+
+            if mod_tail == "subprocess" and attr in _PY_SUBPROCESS_ALLOWED_CALLS:
+                err = _check_subprocess_call(node, f"subprocess.{attr}")
+                if err is not None:
+                    return err
+                continue
 
             # ``.replace()``: allow ``str.replace(old, new)`` / ``dt.replace(hour=0)`` /
             # ``df.replace({...})`` while blocking ``os.replace`` and ``Path.replace``.
@@ -3349,7 +3958,10 @@ def build_local_verifier_inspector(
                     f"({write_reason}). "
                     "Only read the deliverable (or use 'render_preview' to visually render "
                     "documents, slides, spreadsheets, PDFs, SVGs, or videos without mutating "
-                    "files)."
+                    "files). "
+                    "Rewrite as a read-only check using standard Python file reads, safe "
+                    "getattr(obj, 'attr'), or read-only subprocess.check_output with allowlisted "
+                    "readers (pdftotext ... '-', antiword, ffprobe, unzip -l/-p, tar -t/-O)."
                 ),
             )
 

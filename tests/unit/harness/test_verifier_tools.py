@@ -564,6 +564,87 @@ async def test_inspect_target_video_render_preview_and_missing_ffmpeg_not_dispat
         "sed -ne'/info/p' file.txt",
         "gawk -e '1' -e '{print $1}' file.txt",
         "git -c color.ui=never diff --stat",
+        # Gen 12 safe constant-string public-attr getattr & read-only subprocess allowlist:
+        "python3 -c \"print(getattr(cell, 'value', None))\"",
+        "python3 -c \"k = 'alignment'; print(getattr(p, k))\"",
+        "python3 -c \"print(getattr(shape, 'text' + '_frame', None))\"",
+        "python3 -c \"import subprocess; subprocess.run(['ls'])\"",
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['ls', '-la'], capture_output=True, text=True)\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['pdftotext', str(p), '-'], stderr=subprocess.DEVNULL)\""
+        ),
+        (
+            'python3 -c "from subprocess import check_output, DEVNULL; '
+            "check_output(['antiword', path], stderr=DEVNULL)\""
+        ),
+        (
+            'python3 -c "import subprocess as sp; '
+            "sp.run(['pdftotext', '-layout', str(p), '-'], "
+            'stdout=sp.PIPE, stderr=sp.STDOUT, shell=False)"'
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['tesseract', str(img), 'stdout', '--psm', '6'])\""
+        ),
+        "python3 -c \"import subprocess; subprocess.check_output(['unzip', '-l', str(z)])\"",
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['unzip', '-p', str(z), 'word/document.xml'])\""
+        ),
+        "python3 -c \"import subprocess; subprocess.check_output(['unzip', '-Z', str(z)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['tar', '-tf', str(t)])\"",
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['tar', '-xOf', str(t), 'file.txt'])\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output("
+            "['tar', '--extract', '--to-stdout', '-f', str(t), 'file.txt'])\""
+        ),
+        "python3 -c \"import subprocess; subprocess.check_output(['git', 'status', '--short'])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['git', 'diff', '--', str(p)])\"",
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['find', str(root), '-name', pat, '-type', 'f'])\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['exiftool', '-json', '-G', str(img)])\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['ffprobe', '-v', 'quiet', '-print_format', 'json', "
+            "'-show_format', '-show_streams', '-of', 'json', str(v)])\""
+        ),
+        "python3 -c \"import subprocess; subprocess.check_output(['pdfinfo', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['pdffonts', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['catdoc', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['xls2csv', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['wvText', str(p), '-'])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['mediainfo', str(v)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['file', '--brief', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['strings', '-n', '6', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['stat', str(p)])\"",
+        "python3 -c \"import subprocess; subprocess.check_output(['wc', '-l', str(p)])\"",
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.check_output(['dpkg-query', '-W', 'python3'])\""
+        ),
+        "python3 -c \"import subprocess; subprocess.check_output(['fc-list', ':', 'family'])\"",
+        (
+            "python3 -c \"import subprocess; cmd = ('ls', '-la'); "
+            'subprocess.run(cmd, stdout=subprocess.PIPE)"'
+        ),
+        (
+            "python3 -c \"import subprocess; cmd = ['pdftotext', str(p), '-']; "
+            'subprocess.check_output(cmd)"'
+        ),
+        "python3 -c \"import subprocess; subprocess.run(['/usr/bin/ls', '-la'])\"",
     ],
 )
 def test_gen11_ast_sandbox_allows_readonly_heredocs_and_false_positive_patterns(
@@ -622,7 +703,7 @@ def test_gen11_ast_sandbox_allows_readonly_heredocs_and_false_positive_patterns(
         ("python3 -c \"f.write('x')\"", "write"),
         ('python3 -c "json.dump({}, f)"', "dump"),
         # Disallowed modules, dynamic code, reflection sandbox escapes:
-        ("python3 -c \"import subprocess; subprocess.run(['ls'])\"", "subprocess"),
+        ("python3 -c \"import subprocess; subprocess.run(['rm', '-rf', '/'])\"", "subprocess"),
         ('python3 -c "import ctypes"', "ctypes"),
         ('python3 -c "import pty"', "pty"),
         ('python3 -c "import multiprocessing"', "multiprocessing"),
@@ -815,6 +896,247 @@ def test_gen11_ast_sandbox_allows_readonly_heredocs_and_false_positive_patterns(
         ("git --config-env=alias.s=ENV s", "config-env"),
         ("git diff --output=/tmp/out.patch", "git diff"),
         ("git diff --ext-diff", "git diff"),
+        # Gen 12 adversarial getattr bypasses:
+        ("python3 -c \"f = getattr; f(obj, 'value')\"", "getattr"),
+        ("python3 -c \"[getattr][0](obj, 'value')\"", "getattr"),
+        ("python3 -c \"(lambda g: g(obj, 'value'))(getattr)\"", "getattr"),
+        ("python3 -c \"list(map(getattr, [obj], ['value']))\"", "getattr"),
+        ("python3 -c \"(g := getattr)(obj, 'value')\"", "getattr"),
+        ("python3 -c \"def f(getattr): return getattr(x, 'value')\"", "getattr"),
+        ("python3 -c \"obj.getattr('value')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'value', default=None)\"", "getattr"),
+        ('python3 -c "getattr(obj)"', "getattr"),
+        ("python3 -c \"getattr(obj, 'a', None, 1)\"", "getattr"),
+        ("python3 -c \"getattr(*args, 'value')\"", "getattr"),
+        ('python3 -c "getattr(obj, attr_name)"', "non-literal"),
+        ("python3 -c \"for k in ['a']: getattr(obj, k)\"", "non-literal"),
+        ("python3 -c \"k = 'a'; k = 'b'; getattr(obj, k)\"", "non-literal"),
+        ('python3 -c "getattr(obj, 123)"', "non-literal"),
+        ("python3 -c \"getattr(obj, '__subclasses__')\"", "private/dunder"),
+        ("python3 -c \"getattr(obj, '__globals__')\"", "private/dunder"),
+        ("python3 -c \"getattr(obj, '__builtins__')\"", "private/dunder"),
+        ("python3 -c \"getattr(obj, '_getframe')\"", "private/dunder"),
+        ("python3 -c \"getattr(obj, '_private')\"", "private/dunder"),
+        ("python3 -c \"getattr(obj, 'open')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'system')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'popen')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'run')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'Popen')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'call')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'check_call')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'check_output')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'execute')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'executescript')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'executemany')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'commit')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'replace')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'rename')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'extract')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'extractall')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'write')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'writelines')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'truncate')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'post')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'put')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'patch')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'delete')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'request')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'urlopen')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'os')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'subprocess')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'FileHandler')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'ZipFile')\"", "getattr"),
+        ("python3 -c \"getattr(obj, 'execve')\"", "getattr"),
+        ("python3 -c \"import os; getattr(os, 'path')\"", "getattr"),
+        ("python3 -c \"import os.path; getattr(os.path, 'exists')\"", "getattr"),
+        ("python3 -c \"import sys; getattr(sys, 'version')\"", "getattr"),
+        ("python3 -c \"import shutil; getattr(shutil, 'which')\"", "getattr"),
+        ("python3 -c \"import tempfile; getattr(tempfile, 'gettempdir')\"", "getattr"),
+        ("python3 -c \"import subprocess; getattr(subprocess, 'PIPE')\"", "getattr"),
+        # Gen 12 adversarial subprocess bypasses:
+        ('python3 -c "from subprocess import *"', "wildcard"),
+        ('python3 -c "from subprocess import Popen"', "Popen"),
+        ('python3 -c "from subprocess import call"', "call"),
+        ('python3 -c "from subprocess import check_call"', "check_call"),
+        ('python3 -c "from subprocess import getoutput"', "getoutput"),
+        ('python3 -c "from subprocess import getstatusoutput"', "getstatusoutput"),
+        ("python3 -c \"import subprocess; subprocess.Popen(['antiword', 'a.doc'])\"", "Popen"),
+        ("python3 -c \"import subprocess; subprocess.call(['antiword', 'a.doc'])\"", "call"),
+        (
+            "python3 -c \"import subprocess; subprocess.check_call(['antiword', 'a.doc'])\"",
+            "check_call",
+        ),
+        ("python3 -c \"import subprocess; subprocess.getoutput('ls')\"", "getoutput"),
+        ("python3 -c \"import subprocess; [subprocess][0].run(['ls'])\"", "restricted module"),
+        ("python3 -c \"import subprocess; s = subprocess; s.run(['ls'])\"", "restricted module"),
+        ("python3 -c \"import subprocess; f = subprocess.run; f(['ls'])\"", "indirect reference"),
+        ("python3 -c \"from subprocess import run; f = run; f(['ls'])\"", "indirect reference"),
+        ("python3 -c \"import subprocess; subprocess.run('antiword a.doc', shell=True)\"", "shell"),
+        (
+            "python3 -c \"import subprocess; sh = False; subprocess.run(['ls'], shell=sh)\"",
+            "shell",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['antiword', 'a.doc'], stdout=open('x', 'w'))\"",
+            "stdout",
+        ),
+        (
+            "python3 -c \"import subprocess; f = open('x', 'r'); "
+            "subprocess.run(['antiword', 'a.doc'], stdout=f)\"",
+            "stdout",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['antiword', 'a.doc'], stderr=1)\"",
+            "stderr",
+        ),
+        (
+            "python3 -c \"from subprocess import PIPE, run; PIPE = open('x', 'r'); "
+            "run(['antiword', 'a.doc'], stdout=PIPE)\"",
+            "stdout",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['antiword', 'a.doc'], executable='/bin/rm')\"",
+            "executable",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['ls'], -1, '/bin/rm')\"", "positional"),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['ls'], env={'LD_PRELOAD': '/tmp/x.so'})\"",
+            "env",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['ls'], preexec_fn=print)\"",
+            "preexec_fn",
+        ),
+        (
+            "python3 -c \"import subprocess, shlex; subprocess.run(shlex.split('ls -la'))\"",
+            "non-literal",
+        ),
+        (
+            "python3 -c \"import subprocess; cmd = ['ls']; "
+            "cmd.append('-la'); subprocess.run(cmd)\"",
+            "mutated",
+        ),
+        (
+            "python3 -c \"import subprocess; cmd = ['ls']; mutate(cmd); subprocess.run(cmd)\"",
+            "mutated",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['/tmp/ls'])\"", "binary path"),
+        ("python3 -c \"import subprocess; subprocess.run(['/usr/bin/../tmp/ls'])\"", "binary path"),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['pdftotext', 'in.pdf', 'out.txt'])\"",
+            "pdftotext",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['pdftotext', 'in.pdf'])\"", "pdftotext"),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['pdftotext', 'in.pdf', out_var])\"",
+            "pdftotext",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['tesseract', 'img.png', 'out'])\"",
+            "tesseract",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['tesseract', 'img.png', 'stdout', '-c', 'tessedit_write_images=1'])\"",
+            "tesseract",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['unzip', 'a.zip'])\"", "unzip"),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['unzip', '-l', '-d', '/tmp', 'a.zip'])\"",
+            "unzip",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['unzip', '-o', '-p', 'a.zip'])\"",
+            "unzip",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['tar', '-xf', 'a.tar'])\"", "tar"),
+        ("python3 -c \"import subprocess; subprocess.run(['tar', 'xf', 'a.tar'])\"", "tar"),
+        ("python3 -c \"import subprocess; subprocess.run(['tar', '-cf', 'out.tar', '.'])\"", "tar"),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['tar', '-tf', 'a.tar', '--checkpoint-action=exec=rm'])\"",
+            "tar",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['tar', '-xOf', 'a.tar', '--to-command=sh'])\"",
+            "tar",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['tar', '-xOf', 'a.tar', dyn])\"", "tar"),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['git', 'commit', '-m', 'x'])\"",
+            "git commit",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['git', dyn_sub])\"", "git"),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['git', '-c', 'alias.x=!rm', 'x'])\"",
+            "git -c",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['find', '.', '-delete'])\"",
+            "find -delete",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['find', '.', '-exec', 'rm', '{}', '+'])\"",
+            "find -exec",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['find', '.', '-fprint', 'out.txt'])\"",
+            "find -fprint",
+        ),
+        ("python3 -c \"import subprocess; subprocess.run(['find', '.', dyn_flag])\"", "find"),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['exiftool', '-Title=hack', 'a.pdf'])\"",
+            "exiftool",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['exiftool', '-overwrite_original', 'a.pdf'])\"",
+            "exiftool",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['exiftool', '-w', 'out.txt', 'a.pdf'])\"",
+            "exiftool",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['exiftool', '-TagsFromFile', 'a.jpg', 'b.jpg'])\"",
+            "exiftool",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['exiftool', '-@', 'args.txt'])\"",
+            "exiftool",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['ffprobe', '-o', 'out.json', 'v.mp4'])\"",
+            "ffprobe",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['ffprobe', dyn_flag, 'out.json', 'v.mp4'])\"",
+            "ffprobe",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['wvText', 'a.doc', 'out.txt'])\"",
+            "wvText",
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['antiword', '-i', 'a.doc'])\"",
+            "antiword",
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['mediainfo', '--Logfile=out.txt', 'v.mp4'])\"",
+            "mediainfo",
+        ),
     ],
 )
 def test_gen11_ast_sandbox_blocks_adversarial_bypasses_with_exact_reason(
@@ -871,14 +1193,31 @@ async def test_gen11_inspect_target_heredoc_execution_reason_surfacing_and_previ
     assert "yyyy-mm-dd -> total=35" in ok_res.text
     assert used() == 1
 
-    # 2) Refusal surfaces the EXACT write reason in _not_dispatched text without charging budget.
+    # 2) Refusal surfaces the EXACT write reason + Gen 12 rewrite hint without charging budget.
     refused = await tool.execute(
         "h2", {"command": "python3 -c \"m='w'; open('x.txt', m)\""}, None, None, ctx
     )
     assert refused.is_error is True
     assert refused.details and refused.details.get(NOT_DISPATCHED_DETAIL) is True
     assert "non-literal mode" in refused.text
+    assert "getattr(obj, 'attr')" in refused.text
+    assert "subprocess.check_output" in refused.text
     assert used() == 1
+
+    # 2b) Real execution of safe getattr + read-only subprocess.check_output inside heredoc.
+    gen12_cmd = (
+        "python3 - <<'PY'\n"
+        "import subprocess\n"
+        "from types import SimpleNamespace\n"
+        "cell = SimpleNamespace(value=42)\n"
+        "listing = subprocess.check_output(['ls', '.'], text=True, stderr=subprocess.DEVNULL)\n"
+        "print('CELL=', getattr(cell, 'value', None), 'HAS_DATA=', 'data.txt' in listing)\n"
+        "PY"
+    )
+    gen12_res = await tool.execute("h2b", {"command": gen12_cmd}, None, None, ctx)
+    assert gen12_res.is_error is False, gen12_res.text
+    assert "CELL= 42 HAS_DATA= True" in gen12_res.text
+    assert used() == 2
 
     # 3) Missing host preview binary flips evidence.preview_unavailable and sets detail flag.
     clip = tmp_path / "vid.mp4"
@@ -895,7 +1234,7 @@ async def test_gen11_inspect_target_heredoc_execution_reason_surfacing_and_previ
     assert prev_err.details and prev_err.details.get(NOT_DISPATCHED_DETAIL) is True
     assert prev_err.details.get(PREVIEW_UNAVAILABLE_DETAIL) is True
     assert evidence.preview_unavailable is True
-    assert used() == 1
+    assert used() == 2
 
     # Without passing evidence= directly, record_result still flips preview_unavailable.
     ev2 = VerifierEvidence(required_modalities=frozenset({"image"}))

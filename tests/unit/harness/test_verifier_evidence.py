@@ -9,12 +9,23 @@ import json
 import pytest
 from PIL import Image
 
-from local_operator.harness.types import ImageContent, TextContent, ToolResult
+from local_operator.harness.types import (
+    ImageContent,
+    TextContent,
+    ToolContext,
+    ToolResult,
+)
 from local_operator.harness.verifier_evidence import (
+    SUBMIT_VERDICT_TOOL_NAME,
+    CompletionAssessment,
+    RequirementAssessment,
     VerifierEvidence,
     VerifierEvidenceItem,
     assess_completion,
+    assess_completion_model,
+    build_submit_verdict_tool,
     cited_unmet_images,
+    cited_unmet_images_from_assessment,
 )
 
 
@@ -394,3 +405,265 @@ def test_gen11_modality_labels_sibling_resolution_preview_fallback_and_cited_unm
     assert cited_unmet_images(met_only_img, ev, max_images=2) == ()
     assert cited_unmet_images("not json", ev) == ()
     assert cited_unmet_images(unmet_verdict, ev, max_images=0) == ()
+
+
+def test_gen12_assess_completion_model_and_cited_unmet_images_from_assessment() -> None:
+    ev = _evidence(require_image=True)
+    ok_model = CompletionAssessment(
+        requirements=[
+            RequirementAssessment(
+                requirement="Cell B2 equals 42",
+                status="MET",
+                modality="text",
+                evidence_ids=["inspection-1"],
+                findings="Observed B2 = 42.",
+            ),
+            RequirementAssessment(
+                requirement="Visual layout matches spec",
+                status="MET",
+                modality="image",
+                evidence_ids=["frame:screen"],
+                findings="Observed clean screen layout.",
+            ),
+        ]
+    )
+    assert assess_completion_model(ok_model, ev) == assess_completion(
+        ok_model.model_dump_json(), ev
+    )
+    assert assess_completion_model(ok_model, ev)[0] == "PASS"
+
+    fail_model = CompletionAssessment(
+        requirements=[
+            RequirementAssessment(
+                requirement="Title centered",
+                status="UNMET",
+                modality="image",
+                evidence_ids=["frame:screen"],
+                findings="Title is clipped on the left.",
+            ),
+        ]
+    )
+    assert assess_completion_model(fail_model, ev)[0] == "FAIL"
+    imgs = cited_unmet_images_from_assessment(fail_model, ev, max_images=2)
+    assert len(imgs) == 1
+    assert imgs[0].data == ev.images[0].data
+    assert cited_unmet_images_from_assessment(fail_model, ev, max_images=0) == ()
+
+
+@pytest.mark.asyncio
+async def test_gen12_submit_verdict_tool_schema_guards_and_one_shot_retry() -> None:
+    ev = _evidence(require_image=True)
+    accepted_calls = 0
+    parallel = False
+    can_retry = True
+    state: dict[str, object] = {}
+
+    def _on_accepted() -> None:
+        nonlocal accepted_calls
+        accepted_calls += 1
+
+    tool = build_submit_verdict_tool(
+        ev,
+        state=state,
+        on_accepted=_on_accepted,
+        can_retry_validation=lambda: can_retry,
+        is_parallel_with_inspect=lambda: parallel,
+    )
+    assert tool.name == SUBMIT_VERDICT_TOOL_NAME == "submit_verdict"
+    assert tool.approval_tier == "read"
+    assert tool.parameters["additionalProperties"] is False
+    item_schema = tool.parameters["properties"]["requirements"]["items"]
+    assert item_schema["additionalProperties"] is False
+    assert set(item_schema["required"]) == {
+        "requirement",
+        "status",
+        "modality",
+        "evidence_ids",
+        "findings",
+    }
+
+    valid_pass_args = {
+        "requirements": [
+            {
+                "requirement": "B2 equals 42",
+                "status": "MET",
+                "modality": "text",
+                "evidence_ids": ["inspection-1"],
+                "findings": "Observed B2 = 42.",
+            },
+            {
+                "requirement": "Visual layout",
+                "status": "MET",
+                "modality": "image",
+                "evidence_ids": ["frame:screen"],
+                "findings": "Observed clean frame.",
+            },
+        ]
+    }
+
+    ctx = ToolContext(cwd=".")
+
+    # 1) Refuses parallel invocation with inspect_target without accepting or incrementing retries.
+    parallel = True
+    par_res = await tool.execute("sv-par", valid_pass_args, None, None, ctx)
+    assert par_res.is_error is True
+    assert "Call submit_verdict alone in a separate turn" in par_res.text
+    assert "submitted_assessment" not in state
+    assert accepted_calls == 0
+    parallel = False
+
+    # 2) Schema validation errors return concise is_error without accepting.
+    for bad_args in (
+        {},
+        {"requirements": []},
+        {
+            "requirements": [
+                {
+                    "requirement": "x",
+                    "status": "PARTIAL",
+                    "modality": "text",
+                    "evidence_ids": ["inspection-1"],
+                    "findings": "obs",
+                }
+            ]
+        },
+        {
+            "requirements": [
+                {
+                    "requirement": "x",
+                    "status": "MET",
+                    "modality": "text",
+                    "evidence_ids": ["inspection-1"],
+                    "findings": "   ",
+                }
+            ]
+        },
+    ):
+        err_res = await tool.execute("sv-bad", bad_args, None, None, ctx)
+        assert err_res.is_error is True, bad_args
+        assert "submitted_assessment" not in state
+        assert accepted_calls == 0
+
+    # 3) 1-shot validation retry on invalid Evidence ID names valid registry IDs.
+    bad_id_args = {
+        "requirements": [
+            {
+                "requirement": "B2 equals 42",
+                "status": "MET",
+                "modality": "text",
+                "evidence_ids": ["inspection-99"],
+                "findings": "Observed B2 = 42.",
+            },
+            {
+                "requirement": "Visual layout",
+                "status": "MET",
+                "modality": "image",
+                "evidence_ids": ["frame:screen"],
+                "findings": "Observed clean frame.",
+            },
+        ]
+    }
+    retry_res = await tool.execute("sv-r1", bad_id_args, None, None, ctx)
+    assert retry_res.is_error is True
+    assert state["validation_retries"] == 1
+    assert '"inspection-99"' in retry_res.text
+    assert '"inspection-1" (text)' in retry_res.text
+    assert '"frame:screen" (image)' in retry_res.text
+    assert "submitted_assessment" not in state
+    assert accepted_calls == 0
+
+    # Fixing the Evidence ID on the retry records the verdict and fires on_accepted().
+    ok_res = await tool.execute("sv-ok", valid_pass_args, None, None, ctx)
+    assert ok_res.is_error is False
+    assert ok_res.text == "Verdict recorded."
+    assert isinstance(state["submitted_assessment"], CompletionAssessment)
+    assert accepted_calls == 1
+
+    # 4) Missing required modality triggers at most 1 retry; a 2nd deficient submission records
+    #    cleanly so the Critic can never spin in an infinite validation loop.
+    state2: dict[str, object] = {}
+    acc2 = 0
+
+    def _on_acc2() -> None:
+        nonlocal acc2
+        acc2 += 1
+
+    tool2 = build_submit_verdict_tool(
+        ev,
+        state=state2,
+        on_accepted=_on_acc2,
+        can_retry_validation=lambda: True,
+    )
+    missing_mod_args = {
+        "requirements": [
+            {
+                "requirement": "B2 equals 42",
+                "status": "MET",
+                "modality": "text",
+                "evidence_ids": ["inspection-1"],
+                "findings": "Observed B2 = 42.",
+            }
+        ]
+    }
+    r1 = await tool2.execute("sv2-1", missing_mod_args, None, None, ctx)
+    assert r1.is_error is True
+    assert "Missing required modality: image" in r1.text
+    assert state2["validation_retries"] == 1
+    assert acc2 == 0
+    r2 = await tool2.execute("sv2-2", missing_mod_args, None, None, ctx)
+    assert r2.is_error is False
+    assert r2.text == "Verdict recorded."
+    assert acc2 == 1
+
+    # 5) UNMET rows (FAIL) and honest UNVERIFIED rows accept immediately without retrying;
+    #    likewise when can_retry_validation() returns False.
+    for case_name, rows, allow_retry in (
+        (
+            "fail_unmet",
+            [
+                {
+                    "requirement": "B2 equals 42",
+                    "status": "UNMET",
+                    "modality": "text",
+                    "evidence_ids": ["inspection-1"],
+                    "findings": "Observed 41 instead of 42.",
+                }
+            ],
+            True,
+        ),
+        (
+            "honest_unverified",
+            [
+                {
+                    "requirement": "Check interactive tab",
+                    "status": "UNVERIFIED",
+                    "modality": "text",
+                    "evidence_ids": [],
+                    "findings": "Could not click interactively.",
+                }
+            ],
+            True,
+        ),
+        (
+            "no_retry_budget",
+            missing_mod_args["requirements"],
+            False,
+        ),
+    ):
+        st: dict[str, object] = {}
+        hits = 0
+
+        def _hit() -> None:
+            nonlocal hits
+            hits += 1
+
+        t = build_submit_verdict_tool(
+            ev,
+            state=st,
+            on_accepted=_hit,
+            can_retry_validation=lambda _a=allow_retry: _a,
+        )
+        res = await t.execute(f"sv-{case_name}", {"requirements": rows}, None, None, ctx)
+        assert res.is_error is False, (case_name, res.text)
+        assert hits == 1
+        assert isinstance(st["submitted_assessment"], CompletionAssessment)
