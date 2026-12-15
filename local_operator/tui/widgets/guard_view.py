@@ -496,7 +496,12 @@ class GuardScreen(ModalScreen[str]):
                         yield row
             with Horizontal(id="guard-buttons", classes="gap-above"):
                 yield from self._buttons()
-            yield Static("Tab / Shift+Tab / ↑↓ / Enter / Esc", id="guard-hints", markup=False)
+            yield Static(
+                "Tab / Shift+Tab / ↑↓ / Enter / Esc",
+                id="guard-hints",
+                classes="gap-above",
+                markup=False,
+            )
 
     def _compose_safety_offer_body(self, state: surface.OrgState) -> ComposeResult:
         """Compose the standalone sequential Safety Signals card body (C4 RFC §9)."""
