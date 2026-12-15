@@ -751,7 +751,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # cap; no other entry moved).
     # Guard cost diagnostics: the two new personal codes in the canonical
     # member schema move the isolated renderer from 791 to 802 tokens.
-    "guard": 802,
+    # Guard ask diagnosis & approval-pause advisory parity (PR 2a): adds
+    # member-accessible offline ``diagnose_asks`` action, optional ``days``
+    # (1-90) and ``repo_path`` params, and ``excessive_human_approval_asks`` in
+    # the canonical member schema (802 -> 910; deferred tool, 0 upfront prompt
+    # tokens, well under the 8 KiB soft cap; no other entry moved).
+    "guard": 910,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1

@@ -1549,6 +1549,7 @@ def test_guard_tool_member_my_insights_and_admin_action_refusal(
         "my_insights",
         "update_advisory",
         "advisory_history",
+        "diagnose_asks",
     ]
     for hidden_field in (
         "model",
@@ -8633,3 +8634,102 @@ def test_guard_tool_advisory_history_prose_formatting_and_sanitization() -> None
     assert "+5 more persisted states" in capped_txt
     assert "Audit history (50 of 120 entries, server-supplied data):" in capped_txt
     assert "+5 more audit entries returned" in capped_txt
+
+
+def test_work_safety_approval_and_approval_advisory_formatting() -> None:
+    # 1. Complete coverage on my_insights with human durations (never raw ms) + new dimensions
+    me_payload = {
+        "from": "2026-12-08",
+        "to": "2026-12-14",
+        "summary": {"total_sessions": 12},
+        "work_safety_approval": {
+            "coverage": "complete",
+            "from": "2026-12-08",
+            "to": "2026-12-14",
+            "leading_kind": "merge",
+            "merge": {"opportunities": 12, "conflicts": 4, "conflict_wait_ms": 200_000},
+            "deploy": {"opportunities": 5, "conflicts": 0, "conflict_wait_ms": 0},
+            "continue_in_scope": {"opportunities": 10, "conflicts": 1, "conflict_wait_ms": 12_000},
+            "ask_breakdown": {
+                "pr_merge_approval": 6,
+                "destructive_or_hold_gate": 2,
+                "tool_tier_approval": 3,
+            },
+        },
+        "advisories": [
+            {
+                "code": "excessive_human_approval_asks",
+                "severity": "medium",
+                "category": "config",
+                "title": "Unnecessary approval pauses",
+                "analysis": {
+                    "dimensions": [
+                        {
+                            "kind": "approval_kinds",
+                            "title": "Approval pauses by milestone kind",
+                            "items": [
+                                {
+                                    "key": "merge",
+                                    "label": "PR / MR merges",
+                                    "count": 4,
+                                    "share_pct": 33.3,
+                                    "category": "firing",
+                                    "detail": (
+                                        "4 conflicts / 12 eligible opportunities · "
+                                        "3 min 20 s wait"
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "kind": "human_approval_asks",
+                            "title": "Human approval ask breakdown",
+                            "items": [
+                                {
+                                    "key": "pr_merge_approval",
+                                    "label": "PR / MR merge approvals",
+                                    "count": 6,
+                                    "category": "milestone_pause",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            }
+        ],
+    }
+    me_txt = guard_tool._format_my_insights("Acme", guard_tool._sanitize_data(me_payload))
+    assert "Work safety approval pauses: coverage=complete" in me_txt
+    assert "merge=4/12 conflicts (3 min 20 s wait)" in me_txt
+    assert "continue_in_scope=1/10 conflicts (12 s wait)" in me_txt
+    assert "200000ms" not in me_txt and "12000ms" not in me_txt
+    assert "pr_merge_approval=6" in me_txt
+    assert "[excessive_human_approval_asks]" in me_txt
+    assert "[approval_kinds]" in me_txt
+    assert "[human_approval_asks]" in me_txt
+
+    # 2. Partial coverage with zero conflicts MUST display "0 observed · partial coverage"
+    partial_diag = {
+        "from": "2026-12-08",
+        "to": "2026-12-14",
+        "total_members": 1,
+        "summary": {"members_assessed": 1},
+        "work_safety_approval": {
+            "coverage": "partial",
+            "eligible_members": 1,
+            "merge": {"opportunities": 4, "conflicts": 0, "conflict_wait_ms": 0},
+        },
+        "members": [
+            {
+                "display_name": "Alice",
+                "sessions": 4,
+                "work_safety_approval": {
+                    "coverage": "unknown",
+                },
+            }
+        ],
+    }
+    diag_txt = guard_tool._format_diagnostics("Acme", guard_tool._sanitize_data(partial_diag))
+    assert "0 observed · partial coverage" in diag_txt
+    assert "all clear" not in diag_txt.lower()
+    assert "not measured — not measured does not mean zero" in diag_txt
