@@ -163,7 +163,7 @@ async def test_local_attention_never_decorates_a_remote_namesake() -> None:
         sidebar.set_attention_times({"same": 200}, {"same": 100})
         sidebar.set_entries([local, remote])
         lines = sidebar.render().plain.splitlines()
-        assert _section_of_line(lines, "Local work") == "Unread"
+        assert _section_of_line(lines, "Local work") == "Needs you"
         assert _section_of_line(lines, "Remote work") == "Today"
         assert sidebar._attention_time(local) == 200 and sidebar._attention_time(remote) == 0
         local_line = _line_with(lines, "Local work")
@@ -173,20 +173,21 @@ async def test_local_attention_never_decorates_a_remote_namesake() -> None:
         queued = CatalogEntry(remote.row._replace(pending="ask", pending_queued=True))
         sidebar.set_entries([local, queued])
         lines = sidebar.render().plain.splitlines()
-        assert _section_of_line(lines, "Remote work") == "Unread"
+        assert _section_of_line(lines, "Remote work") == "Needs you"
         peer_line = _line_with(lines, "Remote work")
         assert ASK_MARKER in peer_line and f"{ASK_MARKER}3" not in peer_line
         assert "•" not in peer_line and sidebar._attention_time(queued) == 0
         busy = CatalogEntry(queued.row._replace(live_state="busy"))
         sidebar.set_entries([local, busy])
         lines = sidebar.render().plain.splitlines()
-        assert _section_of_line(lines, "Remote work") == "Unread"
+        assert _section_of_line(lines, "Remote work") == "Needs you"
         peer_line = _line_with(lines, "Remote work")
         assert ASK_MARKER in peer_line and f"3{ASK_MARKER}" not in peer_line
-        # A stale queue bit on an approval is not a second, answerable question.
+        # A stale queue bit on an approval is not a second, answerable question:
+        # the blocking approval owns Lane 0 (`Needs you`) without an ask marker.
         sidebar.set_entries([local, CatalogEntry(busy.row._replace(pending="approval"))])
         lines = sidebar.render().plain.splitlines()
-        assert _section_of_line(lines, "Remote work") == "Running"
+        assert _section_of_line(lines, "Remote work") == "Needs you"
         assert ASK_MARKER not in _line_with(lines, "Remote work")
 
 
@@ -515,8 +516,15 @@ async def test_a_device_with_no_peers_paints_exactly_as_before() -> None:
         ]
         assert "↗" not in "\n".join(lines)
         assert "↛" not in "\n".join(lines)
+        from local_operator.tui.widgets.session_sidebar import (
+            _RANK_PINNED,
+            _RANK_RUNNING,
+            _RANK_SUBAGENT,
+            _RANK_TODAY,
+        )
+
         ranks = {sidebar._section_of(entry) for entry in entries}
-        assert ranks == {0, 2, 3, 7}
+        assert ranks == {_RANK_PINNED, _RANK_RUNNING, _RANK_TODAY, _RANK_SUBAGENT}
 
 
 @pytest.mark.asyncio
