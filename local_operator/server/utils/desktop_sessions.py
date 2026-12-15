@@ -12294,6 +12294,25 @@ class DesktopSessions:
                     "tags_revision": str(state["revision"]),
                 }
 
+            # Older conversations needing the operator (open queued asks or
+            # unread high-priority notify items) ride the head page as extras
+            # beside pins and running rows so they never fall off page 1.
+            urgent_off_page: tuple[str, ...] = ()
+            if scope is None:
+                try:
+                    from local_operator.notifications import items as inbox
+
+                    open_ask_rows = inbox.open_asks(self.root)
+                    ask_counts, _opened, _notified, urgent_times = (
+                        inbox.session_attention_with_urgent(self.root, open_ask_rows)
+                    )
+                    urgent_off_page = tuple(set(ask_counts) | set(urgent_times))
+                except Exception:  # noqa: BLE001 — urgent extras are best-effort
+                    logger.debug(
+                        "desktop listing could not read urgent attention extras",
+                        exc_info=True,
+                    )
+
             # THE CATALOGUE, SCOPED AND PAGED — one call, and the same one the
             # head page makes: `catalogue_page` with no scope, no cursor and no
             # counts IS `load_catalog` plus the truncation verdict this method
@@ -12312,6 +12331,7 @@ class DesktopSessions:
                 # the request's own value to the one implementation.
                 sort=sort,
                 pinned_off_page=tuple(pins) if scope is None else (),
+                urgent_off_page=urgent_off_page,
                 # THE ARCHIVE FILTER, at the one choke point the two surfaces
                 # share. ``catalogue_page`` reaches the predicate through
                 # ``_scan_sessions``, so this route and the TUI sidebar cannot

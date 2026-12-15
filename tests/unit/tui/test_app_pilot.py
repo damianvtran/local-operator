@@ -15288,12 +15288,14 @@ async def test_a_desktop_pin_shows_in_the_tui_and_a_tui_pin_shows_on_the_desktop
                 if len(sidebar.entries) == 3 and sidebar._pins:
                     break
 
+            from local_operator.tui.widgets.session_sidebar import _RANK_PINNED
+
             sections = {entry.id: sidebar._section_of(entry) for entry in sidebar.entries}
             assert set(sections) == {api_id, chord_id, other_id}, sections
-            # 0 is `pinned`; the other two must be in ordinary sections, which is
-            # the half that catches a widget that decided everything was pinned.
-            assert sections[api_id] == 0
-            assert sections[chord_id] != 0 and sections[other_id] != 0
+            # `_RANK_PINNED` is `pinned`; the other two must be in ordinary sections,
+            # which is the half that catches a widget that decided everything was pinned.
+            assert sections[api_id] == _RANK_PINNED
+            assert sections[chord_id] != _RANK_PINNED and sections[other_id] != _RANK_PINNED
             painted = [kind for kind, _entry in sidebar._display_rows()]
             assert "header:pinned" in painted, painted
             assert sidebar._pins == (api_id,), "the section and the pin set disagree"

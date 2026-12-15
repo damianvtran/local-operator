@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "relay.chrome",
-  "history_sha256": "6213f6b844ab49d1047817a5ba2cfb7ac04267ec802d407f028d26dfc6deea5c",
+  "history_sha256": "96260fb779c702c804d3b6b2fc39b7aeff2a97e51fbeb354465cfe5a4c3bfcc7",
   "entries": [
     {
       "locale": "ru",
@@ -81,6 +81,40 @@
       "evidence": "i18n/audits/evidence/ru/relay.chrome/attention-sections-7ddc6c79066c/record.json",
       "target_sha256": "ff533f579f8a871111aeafb56eda7d7cae061ae2c987cf1efe2d265d4f059bed",
       "context_sha256": "9135f526ca677b392a2acfc1b2b2b34669e2457cfe8100b0bf4d404bab2288b7"
+    },
+    {
+      "locale": "ru",
+      "namespace": "relay.chrome",
+      "source_sha256": "5c3df8a5fee0fcc94b75da336e35cb7b6478b1d639d4e020827bc6010f2ad244",
+      "context_sha256": "8b12867b271a59d68e2f288a9178abcba35950c6f4ea2b3cda035c52e3959898",
+      "target_sha256": "2d7ef92ff3c29421406888c50c1c241082dc3aa2e452330683a18721a1ac3313",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "commit": "1d8823239e32ad34ff65408d78b8deab75e84988",
+        "provenance_note": "Commit 1d8823239e32 carried no embedded translator session/model; manager to fill actual translator agent/session/model before ledger.py append.",
+        "session": "5203925e-f520-440c-bfb5-8321721b6ca9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (Antigravity independent translation auditor subagent)",
+        "session": "b8639823-668f-452f-915a-cc61bd82146d",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "fallback": "none observed in this session",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R1 independent delta audit (2026-12-14, auditor b8639823-668f-452f-915a-cc61bd82146d): 4 new key(s), 107 at parity; 0 blocker/major/minor/nit. Head 1d8823239e32; max cell_len 9 <= maxCells; check.py & ICU render pass."
     }
   ]
 }

@@ -1,3 +1,12 @@
 {
-  "wire.push_alert.attention_count": "{total, plural, one {{count} беседа ждёт вас} few {{count} беседы ждут вас} many {{count} бесед ждут вас} other {{count} беседы ждут вас}}"
+  "wire.push_alert.attention_count": "{total, plural, one {{count} беседа ждёт вас} few {{count} беседы ждут вас} many {{count} бесед ждут вас} other {{count} беседы ждут вас}}",
+  "wire.push_alert.body_approval_detail": "Нужно одобрение: {detail}",
+  "wire.push_alert.body_approval_empty": "Нужно одобрение. Откройте, чтобы проверить и разрешить.",
+  "wire.push_alert.body_ask_detail": "Вас ждёт вопрос: {detail}",
+  "wire.push_alert.body_ask_empty": "Вас ждёт вопрос. Откройте, чтобы ответить.",
+  "wire.push_alert.body_error_detail": "Ошибка: {detail}",
+  "wire.push_alert.body_error_empty": "Остановлено из-за ошибки. Откройте для проверки или повтора.",
+  "wire.push_alert.body_urgent_detail": "Срочно: {detail}",
+  "wire.push_alert.body_urgent_empty": "Срочное обновление. Откройте, чтобы проверить.",
+  "wire.push_alert.body_urgent_private": "Срочное обновление от агента"
 }

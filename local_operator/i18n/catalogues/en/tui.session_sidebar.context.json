@@ -35,6 +35,12 @@
     "role": "fallback label",
     "tone": "plain, terse"
   },
+  "tui.session_sidebar.section.needs_you": {
+    "maxCells": 24,
+    "note": "Heading over conversations that actively require the operator right now (blocking approvals or questions, open queued asks, high-priority agent alerts, failed turns, or non-answering sessions). Rendered above Pinned as 'Needs you · {count}' with the count suffix painted by code outside this string. Keep short so the label survives beside ' · N' at the 24-cell narrow sidebar floor.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
   "tui.session_sidebar.section.unread": {
     "maxCells": 29,
     "note": "Conversations with an unread human reply, an explicit notification, or unanswered questions. Not the broad activity count.",

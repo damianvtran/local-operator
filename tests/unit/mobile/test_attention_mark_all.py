@@ -479,7 +479,7 @@ def test_retained_reply_requires_explicit_observed_target(tmp_path, monkeypatch,
             for n in range(2)
         ],
     )
-    NotificationStore(cfg).notify(sid, title="Please check", priority="low")
+    NotificationStore(cfg).notify(sid, title="Please check", priority="normal")
     before = store.state(identity)
     payload = client.get("/api/sessions").json()
     assert payload["capabilities"]["human_unread"] == 1

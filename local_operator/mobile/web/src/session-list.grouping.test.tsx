@@ -231,23 +231,33 @@ describe("grouped rendering", () => {
 		expect(sectionRows("Research")).toEqual(["a"]);
 	});
 
-	it("keeps non-streaming work, queued questions and the reply visible in pins and tags", async () => {
+	it("elevates queued questions above pins and tags while keeping non-streaming work and reply marks visible", async () => {
 		const busy: Partial<SessionSummary> = {
 			running: true, streaming: false, asks_open: 2, needs_attention: true, pending_kind: "ask",
 			unseen: true, human_unread: { sequence: 1, completion_token: "reply", anchor_id: "a", kind: "complete", at_ms: 40 },
 		};
-		sessionList = [row("pin", { ...busy, pinned: true }), row("tag", { ...busy, primary: "work" })];
+		sessionList = [
+			row("pin", { ...busy, pinned: true }),
+			row("pin-quiet", { pinned: true }),
+			row("tag", { ...busy, primary: "work" }),
+			row("tag-quiet", { primary: "work" }),
+		];
 		render(<SessionListScreen />);
 		await screen.findByRole("heading", { name: "Work", hidden: true });
-		expect(headings()).toEqual(["Pinned", "Work"]);
-		for (const group of headings()) {
-			const card = section(group).querySelector("button[aria-haspopup]")!;
+		expect(headings()).toEqual(["Needs you", "Pinned", "Work"]);
+		const elevatedCards = within(section("Needs you"))
+			.getAllByRole("button", { hidden: true })
+			.filter(button => button.hasAttribute("aria-haspopup"));
+		expect(elevatedCards).toHaveLength(2);
+		for (const card of elevatedCards) {
 			expect(card.querySelector('.lo-spinner[role="status"][aria-label="working"]')).toBeTruthy();
 			expect(card.textContent).toMatch(/working/i);
 			expect(card.textContent).toContain("2?");
 			expect(card.querySelectorAll("[data-unread-dot]")).toHaveLength(1);
 			expect(card.querySelector(".lo-pulse")).toBeNull();
 		}
+		expect(sectionRows("Pinned")).toEqual(["pin-quiet"]);
+		expect(sectionRows("Work")).toEqual(["tag-quiet"]);
 	});
 
 	it("pauses grouping while the search query is non-empty, then restores it", async () => {
