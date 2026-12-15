@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "tui.guard",
-  "history_sha256": "87c74894f3b2abe265ab65605eb36b30db0cd835f3347e3a01538b28b31f4053",
+  "history_sha256": "29ba42049a37feaaf898d76c6e83be04237749b9f06060449c7449d3aca4f180",
   "entries": [
     {
       "locale": "hi",
@@ -583,6 +583,102 @@
       },
       "details": [],
       "note": "Clearance R1: 2 changed keys only. Post-opt-in activity in already-open eligible sessions, team/device upload cutoff, /guard and Console verified. Catalogue, ICU and static fit passed. No findings."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.guard",
+      "date": "2026-12-15",
+      "reviewed_head": "a15ab2c245027d2779118f86f59bd54680078067",
+      "round": 1,
+      "scope": "#196 C1, primary independent language audit, round 1. HEAD..working: tui.guard.optional_ai_summary and tui.guard.optional_ai_details only. No native run by auditor.",
+      "core_reference_head": "a15ab2c245027d2779118f86f59bd54680078067",
+      "core_reference_repo": "damianvtran/local-operator",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "cabc0663729e",
+        "job": "5f6ea7bc8191",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null
+      },
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "77af0a6fffd8a6edb5fb976cbc293763111dfb69a3a9fcca9f390a9730509cb5",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "db9ccfbae805929cb6ac32e5000ae36f8934e821a811088aa88252ffa0e9be44",
+      "target_path": "local_operator/i18n/catalogues/hi/tui.guard.json",
+      "target_sha256": "aaddb077a3ef18edf891666fdf3fd9557d6a65cad051c54db4e7c0a50a29b9e4",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/hi.md",
+      "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5",
+      "status": "passed",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "4f259e973a0a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "#196 C1 R1: two-key language/ICU and static fit pass. Separate choices, routing, rounding, exclusions, content vs usage/cost, advice and stop scope checked. Summary wrap(69): 9/10 lines. No native run by auditor."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.guard",
+      "reviewed_head": "a15ab2c245027d2779118f86f59bd54680078067",
+      "round": 1,
+      "scope": "#196 C1 · HEAD..frozen working files · tui.guard.optional_ai_summary and tui.guard.optional_ai_details only · independent consent language audit; no native test by this auditor.",
+      "date": "2026-12-15",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "77af0a6fffd8a6edb5fb976cbc293763111dfb69a3a9fcca9f390a9730509cb5",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "db9ccfbae805929cb6ac32e5000ae36f8934e821a811088aa88252ffa0e9be44",
+      "target_path": "local_operator/i18n/catalogues/hi/tui.guard.json",
+      "target_sha256": "aaddb077a3ef18edf891666fdf3fd9557d6a65cad051c54db4e7c0a50a29b9e4",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/hi.md",
+      "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5",
+      "core_reference_head": "a15ab2c245027d2779118f86f59bd54680078067",
+      "glossary_repo": "local-operator",
+      "style_guide_repo": "local-operator",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "cabc0663729e",
+        "job": "5f6ea7bc8191",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null
+      },
+      "independent": true,
+      "source_review": {
+        "locale": "en",
+        "style_guide_path": "i18n/style-guides/en.md",
+        "style_guide_sha256": "c967c91037be79a7b184b3288b8c0326a261e4adae95b7db06d83e96f8ea6ec7",
+        "observation": {
+          "id": "C1-EN-APOSTROPHE",
+          "severity": "NIT",
+          "key": "tui.guard.optional_ai_details",
+          "current": "this computer’s work",
+          "replacement": "this computer's work",
+          "detail": "Shared English-only punctuation observation, not a translation finding: en.md:37 asks for a straight apostrophe. No effect on ICU or consent.",
+          "disposition": "Nonblocking; defer to the next English copy edit. Same source observation across target records."
+        }
+      },
+      "status": "passed",
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "d3f347bee81e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0
+      },
+      "details": [],
+      "note": "#196 C1 R1: both translations pass consent, terminology, ICU and fit review. My wrap(69): 9/10 lines; native UI not run by this auditor."
     }
   ]
 }

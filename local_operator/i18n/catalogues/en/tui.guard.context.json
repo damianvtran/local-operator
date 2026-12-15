@@ -507,12 +507,12 @@
   "tui.guard.optional_ai_summary": {
     "role": "TUI /guard optional member consent · ai summary",
     "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
-    "note": "Keep OpenRouter, InferenceNet and DeepSeek V4.1 Flash 1214 (FP8) intact. Global transit, US inference only. Zero retention applies to request and response content, not all metering. Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+    "note": "Before consent (scrollable 80-column card). Both choices are voluntary and separate. Only new activity after both opt-ins here qualifies, even in eligible sessions already open. Keep rounded counts and percentages, selected eligible work and private purpose. Global routing requires workspace permission for global processing. Inference is US-only. Keep OpenRouter, InferenceNet and DeepSeek V4.1 Flash 1214 (FP8) intact. Providers must not keep or train on request or response content. Radient pays, not the workspace, and keeps usage and cost records including token counts."
   },
   "tui.guard.optional_ai_details": {
     "role": "TUI /guard optional member consent · ai details",
     "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
-    "note": "Only new activity after opt-in qualifies, even in eligible selected work sessions already open. No backfill. This is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+    "note": "Expanded AI review details. Percentages are rounded independently, not derived from rounded counts. Keep every exclusion. AI may suggest priorities or abstain; no approvals, action or policy changes. Stopping blocks future requests only for this computer’s work and hides any current review for the workspace. Do not promise deletion. Sent requests cannot be recalled."
   },
   "tui.guard.optional_ai_allow": {
     "role": "TUI /guard optional member consent · ai allow",
