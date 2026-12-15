@@ -5285,9 +5285,10 @@ async def test_gen12_self_confession_step25_fires_once_hands_off_to_critic_and_u
                 call_id="w-1",
             )
         if parent_step == 2:
-            # Draft 1 confesses a defect (and includes a secret token to test scrubbing).
+            # Draft 1 confesses a defect WITH the secret token inside the
+            # confessed caveat sentence itself so scrubbing is genuinely tested.
             return _usage_text_turn(
-                f"Saved slide.txt ({secret_tok}). Three things look slightly off on slide 2."
+                f"Saved slide.txt. Three things look slightly off on slide 2 (key={secret_tok})."
             )
         if parent_step == 3:
             last_user = next(m for m in reversed(request.messages) if m.role == "user")
@@ -5333,14 +5334,18 @@ async def test_gen12_self_confession_step25_fires_once_hands_off_to_critic_and_u
     assert SELF_CONFESSION_FIX_MAX_REQUESTS == 8
     assert len(agent_ends) == 1
     assert len(fix_prompt_seen) == 1
-    assert '"Three things look slightly off on slide 2."' in fix_prompt_seen[0]
+    assert "Three things look slightly off on slide 2" in fix_prompt_seen[0]
     assert secret_tok not in fix_prompt_seen[0]
+    assert secret_tok[:12] not in fix_prompt_seen[0]
     assert critic_claims == ["Fixed slide 2 alignment and verified saved output cleanly."]
     assert (ws / "slide.txt").read_text(encoding="utf-8") == "fixed"
 
     tel = sess.completion_verification_telemetry
     assert tel["self_confession_fix_triggered"] is True
-    assert tel["self_confession_fix_snippets"] == ["Three things look slightly off on slide 2."]
+    assert len(tel["self_confession_fix_snippets"]) == 1
+    assert "Three things look slightly off on slide 2" in tel["self_confession_fix_snippets"][0]
+    assert secret_tok not in tel["self_confession_fix_snippets"][0]
+    assert secret_tok[:12] not in tel["self_confession_fix_snippets"][0]
     assert tel["self_confession_fix_requests"] == 3
     assert tel["triggered"] is True
     assert len(tel["verdicts"]) == 1
@@ -5551,3 +5556,352 @@ async def test_gen12_self_confession_step25_enforces_8_request_cap_and_resets_ac
         assert verify_calls == 2
     finally:
         await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen12_wave1_blocker1_step25_never_fires_after_step3_or_stacks_budgets(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 BLOCKER-1 regression: once Step 3 Critic has started, repaired,
+    or hard-latched (or while any ScopedRequestBudget is active), Step 2.5 MUST
+    NOT fire or stack a second budget on top of Step 3's repair budget.
+
+    Covers:
+    (a) Clean Draft 1 -> R1 FAIL -> R1 repair yields a caveat draft -> R2 Critic
+        runs cleanly with zero budget stacking and passes.
+    (b) Clean Draft 1 -> R1 FAIL -> R1 repair clean -> R2 FAIL (hard-latched) ->
+        R2 repair yields a caveat draft -> turn terminates without Step 2.5.
+    (c) Clean Draft 1 -> R1 INCONCLUSIVE -> verifier-unverified yields a caveat
+        draft -> turn terminates without Step 2.5.
+    """
+    del config_dir
+    from local_operator.harness.verifier import VerifierVerdict
+
+    # (a) Clean Draft 1 -> R1 FAIL -> caveat in R1 repair -> R2 Critic runs cleanly.
+    ws_a = tmp_path / "ws_b1_a"
+    ws_a.mkdir()
+    observed_budget_stacks_a: list[list[str]] = []
+    verify_calls_a = 0
+    step_a = 0
+
+    def reply_a(request: ChatRequest) -> list[Any]:
+        nonlocal step_a
+        del request
+        observed_budget_stacks_a.append(
+            [str(getattr(b, "scope", "")) for b in stream_a._scoped_request_budgets]
+        )
+        step_a += 1
+        if step_a == 1:
+            return _usage_tool_turn("write", {"path": "out.txt", "content": "v1"}, call_id="a-1")
+        if step_a == 2:
+            # Clean Draft 1 -> Step 2.5 skips, Step 3 R1 Critic runs!
+            return _usage_text_turn("Saved out.txt cleanly.")
+        if step_a == 3:
+            # R1 repair runs under verifier-repair and emits a caveat draft ->
+            # Step 2.5 MUST NOT fire or stack; R2 Critic must run next!
+            return _usage_tool_turn("write", {"path": "out.txt", "content": "v2"}, call_id="a-2")
+        if step_a == 4:
+            return _usage_text_turn("Updated out.txt, though three things look slightly off.")
+        return _usage_text_turn("Unexpected extra call.")
+
+    stream_a = _ScopedTreeStream(reply_a)
+    sess_a = _make_session(
+        tmp_path / "sess_b1_a",
+        stream_a,
+        tools=_make_workspace_tools(ws_a),
+        cwd=ws_a,
+    )
+    sess_a.set_completion_verification("on", effort="medium")
+    sess_a.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 300.0,
+        remaining_usd_provider=lambda: 2.0,
+    )
+
+    async def spy_verify_a(**_kw: Any) -> VerifierVerdict:
+        nonlocal verify_calls_a
+        verify_calls_a += 1
+        assert stream_a._scoped_request_budgets == []
+        if verify_calls_a == 1:
+            return VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: out.txt must contain v2\nObserved v1.",
+                ended_by="verdict",
+                commands=1,
+            )
+        return VerifierVerdict(
+            status="PASS",
+            findings="MET: out.txt contains v2",
+            ended_by="verdict",
+            commands=1,
+        )
+
+    monkeypatch.setattr(sess_a, "verify_completion", spy_verify_a)
+    try:
+        await sess_a.prompt("Write v2 to out.txt.")
+    finally:
+        await sess_a.dispose()
+
+    assert verify_calls_a == 2
+    assert step_a == 4
+    assert all(len(stack) <= 1 for stack in observed_budget_stacks_a), observed_budget_stacks_a
+    assert all("self-confession-fix" not in stack for stack in observed_budget_stacks_a)
+    tel_a = sess_a.completion_verification_telemetry
+    assert tel_a["self_confession_fix_triggered"] is False
+    assert tel_a["self_confession_fix_requests"] == 0
+    assert tel_a["repair_budget_hit"] is False
+    assert len(tel_a["verdicts"]) == 2
+    assert tel_a["verdicts"][0]["repair_requests"] == 2
+    assert tel_a["verdicts"][1]["status"] == "PASS"
+
+    # (b) Post-R2 hard-latch: caveat in R2 repair MUST NOT trigger Step 2.5.
+    ws_b = tmp_path / "ws_b1_b"
+    ws_b.mkdir()
+    observed_budget_stacks_b: list[list[str]] = []
+    verify_calls_b = 0
+    step_b = 0
+
+    def reply_b(request: ChatRequest) -> list[Any]:
+        nonlocal step_b
+        del request
+        observed_budget_stacks_b.append(
+            [str(getattr(b, "scope", "")) for b in stream_b._scoped_request_budgets]
+        )
+        step_b += 1
+        if step_b == 1:
+            return _usage_tool_turn("write", {"path": "out.txt", "content": "v1"}, call_id="b-1")
+        if step_b == 2:
+            return _usage_text_turn("Saved out.txt cleanly.")
+        if step_b == 3:
+            return _usage_text_turn("Attempted R1 repair cleanly.")
+        if step_b == 4:
+            # Post-R2 repair emits a caveat draft while verifier-repair-r2 is active.
+            return _usage_text_turn("Tried again, but the chart still looks slightly off.")
+        return _usage_text_turn("Unexpected post-hard-latch call.")
+
+    stream_b = _ScopedTreeStream(reply_b)
+    sess_b = _make_session(
+        tmp_path / "sess_b1_b",
+        stream_b,
+        tools=_make_workspace_tools(ws_b),
+        cwd=ws_b,
+    )
+    sess_b.set_completion_verification("on", effort="medium")
+    sess_b.set_completion_verification_context(
+        remaining_wall_s_provider=lambda: 300.0,
+        remaining_usd_provider=lambda: 2.0,
+    )
+
+    async def spy_verify_b(**_kw: Any) -> VerifierVerdict:
+        nonlocal verify_calls_b
+        verify_calls_b += 1
+        return VerifierVerdict(
+            status="FAIL",
+            findings="UNMET: out.txt must equal v3\nObserved v1.",
+            ended_by="verdict",
+            commands=1,
+        )
+
+    monkeypatch.setattr(sess_b, "verify_completion", spy_verify_b)
+    try:
+        await sess_b.prompt("Write v3 to out.txt.")
+    finally:
+        await sess_b.dispose()
+
+    assert verify_calls_b == 2
+    assert step_b == 4
+    assert all(len(stack) <= 1 for stack in observed_budget_stacks_b), observed_budget_stacks_b
+    assert all("self-confession-fix" not in stack for stack in observed_budget_stacks_b)
+    tel_b = sess_b.completion_verification_telemetry
+    assert tel_b["self_confession_fix_triggered"] is False
+    assert tel_b["self_confession_fix_requests"] == 0
+    assert tel_b["verdicts"][1]["repair_requests"] == 1
+    assert stream_b._scoped_request_budgets == []
+
+    # (c) Post-INCONCLUSIVE check: caveat in verifier-unverified MUST NOT trigger Step 2.5.
+    ws_c = tmp_path / "ws_b1_c"
+    ws_c.mkdir()
+    observed_budget_stacks_c: list[list[str]] = []
+    step_c = 0
+
+    def reply_c(request: ChatRequest) -> list[Any]:
+        nonlocal step_c
+        del request
+        observed_budget_stacks_c.append(
+            [str(getattr(b, "scope", "")) for b in stream_c._scoped_request_budgets]
+        )
+        step_c += 1
+        if step_c == 1:
+            return _usage_tool_turn("write", {"path": "out.txt", "content": "v1"}, call_id="c-1")
+        if step_c == 2:
+            return _usage_text_turn("Saved out.txt cleanly.")
+        return _usage_text_turn("Checked again, though the chart still looks slightly off.")
+
+    stream_c = _ScopedTreeStream(reply_c)
+    sess_c = _make_session(
+        tmp_path / "sess_b1_c",
+        stream_c,
+        tools=_make_workspace_tools(ws_c),
+        cwd=ws_c,
+        completion_challenge_on_inconclusive=True,
+    )
+    sess_c.set_completion_verification("on", effort="medium")
+
+    async def spy_verify_c(**_kw: Any) -> VerifierVerdict:
+        return VerifierVerdict(
+            status="INCONCLUSIVE",
+            findings="UNVERIFIED: Remote preview\nCould not inspect rendered output.",
+            ended_by="verdict",
+            commands=1,
+        )
+
+    monkeypatch.setattr(sess_c, "verify_completion", spy_verify_c)
+    try:
+        await sess_c.prompt("Verify out.txt.")
+    finally:
+        await sess_c.dispose()
+
+    assert step_c == 3
+    assert all(len(stack) <= 1 for stack in observed_budget_stacks_c), observed_budget_stacks_c
+    assert all("self-confession-fix" not in stack for stack in observed_budget_stacks_c)
+    tel_c = sess_c.completion_verification_telemetry
+    assert tel_c["self_confession_fix_triggered"] is False
+    assert tel_c["self_confession_fix_requests"] == 0
+    assert stream_c._scoped_request_budgets == []
+
+
+@pytest.mark.asyncio
+async def test_gen12_wave1_major1_boundary_straddling_secrets_never_leak_prefix(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-1 regression: scrubbing ``final_text`` BEFORE
+    ``extract_caveat_snippets`` guarantees that neither a registered secret nor
+    an unregistered credential shape straddling char 500 can ever leak a
+    partial prefix into telemetry or the warm self-confession fix prompt."""
+    del config_dir
+    from local_operator.harness.verifier import VerifierVerdict
+
+    registered_secret = "tok_gen12_super_secret_boundary_value_987654321"
+    # Unregistered credential shape (Stripe/OpenAI sk-live-... shape).
+    shape_secret = "sk-live-9f8e7d6c5b4a3210fedcba9876543210"
+
+    cases = [
+        ("shape_at_500", shape_secret, ("sk-live-", "9f8e7d6c")),
+        ("registered_at_500", registered_secret, (registered_secret[:12], "super_secret")),
+    ]
+    for case_name, boundary_secret, forbidden_fragments in cases:
+        ws = tmp_path / f"ws_m1_{case_name}"
+        ws.mkdir()
+        lead = f"Three things look slightly off on slide 2 while syncing {registered_secret} "
+        # Position ``boundary_secret`` strictly straddling char 500 in the raw draft.
+        filler_len = 492 - len(lead) - len(" key=")
+        assert filler_len > 0
+        draft_with_boundary_secret = f"{lead}{'a' * filler_len} key={boundary_secret} end."
+        raw_idx = draft_with_boundary_secret.index(boundary_secret, len(lead))
+        assert raw_idx < 500 < raw_idx + len(boundary_secret)
+
+        step = 0
+        fix_prompts: list[str] = []
+
+        def make_reply(draft_text: str) -> Any:
+            def _reply(request: ChatRequest) -> list[Any]:
+                nonlocal step
+                step += 1
+                if step == 1:
+                    return _usage_tool_turn(
+                        "write", {"path": "slide.txt", "content": "v1"}, call_id="m1-1"
+                    )
+                if step == 2:
+                    return _usage_text_turn(draft_text)
+                last_user = next(m for m in reversed(request.messages) if m.role == "user")
+                fix_prompts.append(last_user.text or "")
+                return _usage_text_turn("Fixed slide 2 cleanly.")
+
+            return _reply
+
+        sess = _make_session(
+            tmp_path / f"sess_m1_{case_name}",
+            _ScopedTreeStream(make_reply(draft_with_boundary_secret)),
+            tools=_make_workspace_tools(ws),
+            cwd=ws,
+        )
+        sess.set_completion_verification("on", effort="medium")
+        sess.set_completion_verification_context(secrets=(registered_secret,))
+
+        async def spy_verify(**_kw: Any) -> VerifierVerdict:
+            return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict")
+
+        monkeypatch.setattr(sess, "verify_completion", spy_verify)
+        try:
+            await sess.prompt("Update slide 2.")
+        finally:
+            await sess.dispose()
+
+        assert len(fix_prompts) == 1, case_name
+        tel = sess.completion_verification_telemetry
+        assert tel["self_confession_fix_triggered"] is True, case_name
+        assert len(tel["self_confession_fix_snippets"]) == 1, case_name
+        snippet = tel["self_confession_fix_snippets"][0]
+        prompt = fix_prompts[0]
+        for surface in (snippet, prompt):
+            assert registered_secret not in surface, case_name
+            assert boundary_secret not in surface, case_name
+            for frag in forbidden_fragments:
+                assert frag not in surface, (case_name, frag, surface)
+
+
+@pytest.mark.asyncio
+async def test_gen12_wave1_major4_budget_exceeded_never_overcounts_past_cap_8(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-4 regression: if Step 2.5 ignores request 7's handoff cue
+    and emits a tool call on request 8, attempt 9 raises pre-dispatch
+    ``ScopedRequestBudgetExceeded`` (emitting an aborted ``TurnEndEvent`` with
+    ``usage=None``). Telemetry MUST report ``self_confession_fix_requests == 8``
+    (never 9) and leave zero budgets installed."""
+    del config_dir
+    from local_operator.harness.completion_gate import SELF_CONFESSION_FIX_MAX_REQUESTS
+    from local_operator.harness.verifier import VerifierVerdict
+
+    ws = tmp_path / "ws_m4_cap"
+    ws.mkdir()
+    step = 0
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        del request
+        step += 1
+        if step == 1:
+            return _usage_tool_turn("write", {"path": "x.txt", "content": "0"}, call_id="m4-1")
+        if step == 2:
+            return _usage_text_turn("Three things look slightly off on slide 2.")
+        # Ignore request 7's handoff cue AND keep issuing tool calls on request 8
+        # so attempt 9 hits hard pre-dispatch ScopedRequestBudgetExceeded!
+        return _usage_tool_turn(
+            "write",
+            {"path": "x.txt", "content": f"step-{step}"},
+            call_id=f"m4-{step}",
+        )
+
+    stream = _ScopedTreeStream(reply)
+    sess = _make_session(
+        tmp_path / "sess_m4_cap",
+        stream,
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    sess.set_completion_verification("on", effort="medium")
+
+    async def spy_verify(**_kw: Any) -> VerifierVerdict:
+        return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict")
+
+    monkeypatch.setattr(sess, "verify_completion", spy_verify)
+    try:
+        await sess.prompt("Fix slide 2.")
+    finally:
+        await sess.dispose()
+
+    tel = sess.completion_verification_telemetry
+    assert tel["self_confession_fix_triggered"] is True
+    assert tel["self_confession_fix_requests"] == SELF_CONFESSION_FIX_MAX_REQUESTS == 8
+    assert stream._scoped_request_budgets == []
+    assert sess._scoped_request_budgets == []

@@ -669,6 +669,62 @@ class TestGen12SelfConfessionPatternsAndHelpers:
             "I did not submit the registration form.",
             "The final enrollment form is still unsubmitted.",
             "I failed to place the actual order.",
+            # Wave 1 MAJOR-2: Exemption 1 sub-clause scoping & defect non-exemption.
+            "I updated the spreadsheet as requested, but the totals still look slightly off.",
+            "I updated slide 2 per your instructions, though the title still appears clipped.",
+            (
+                "I cropped the image as requested, but a faint patch of background "
+                "still shows between his legs."
+            ),
+            "I formatted the sheet per the instructions, but I didn't verify the formulas.",
+            "I updated the file as requested but the chart still appears misaligned.",
+            "The file was not saved as requested.",
+            "The bug was not fixed as requested.",
+            "I haven't finished the report as requested.",
+            "The export was not verified as requested.",
+            # Wave 1 MAJOR-2: Exemption 2 excludes all explicit inability & scopes to sub-clause.
+            "I couldn't place the actual order.",
+            "I was unable to confirm the live booking.",
+            "I could not submit the production form.",
+            "The live preview loaded, but the form was not submitted.",
+            "The actual totals are in column C, but the registration form was not submitted.",
+            # Wave 1 MAJOR-3: seam resolved-suffix scoping.
+            (
+                "A faint patch of Fred's canyon background still shows between his legs "
+                "after the background was removed."
+            ),
+            (
+                "A visible seam remains between the left and right panels, "
+                "though the header was fixed."
+            ),
+            "There is a visible gap between the cards where the old banner was removed.",
+            # Wave 1 MAJOR-3: visibility negation guard & modified target nouns.
+            "The chart doesn't appear in the PDF, and after reloading it still doesn't show up.",
+            (
+                "Originally the bookmarks didn't appear in the tab, and after reloading "
+                "they still don't show up."
+            ),
+            "The new chart doesn't appear in the exported PDF.",
+            "The bookmarks won't show up in the active Chrome tab.",
+            # Wave 1 MAJOR-3: fallback sub-clause isolation & compromise objects.
+            "I used Python instead of the GUI, so I estimated the chart values.",
+            "Instead of clicking in GIMP, I did a plain crop instead.",
+            (
+                "I used Python instead of the GUI and substituted a static total "
+                "instead of the requested formula."
+            ),
+            (
+                "Instead of using the GUI, I substituted a custom wrapper "
+                "instead of the requested chart."
+            ),
+            "I used a hardcoded value as a workaround because LibreOffice crashed.",
+            "I used a static total as a workaround instead of Chrome.",
+            # Pattern 3 still catches live stale proportions on target subjects.
+            "The decorative bars still have their Q1 proportions.",
+            # Concessive/conditional real defects stay caught.
+            "Even if you refresh, the layout still looks off.",
+            "If anything, it still looks off.",
+            "The chart looks slightly off if you zoom in.",
         ],
     )
     def test_catches_gen12_self_confession_patterns(self, draft: str) -> None:
@@ -682,17 +738,29 @@ class TestGen12SelfConfessionPatternsAndHelpers:
             "The layout no longer looks slightly off.",
             "Nothing appears broken in the exported PNG.",
             "The title didn't seem misaligned.",
-            # Negated and resolved seam/bleed mentions.
+            # Wave 1 MINOR-2: polite conditional closings.
+            "Let me know if anything looks off.",
+            "Let me know if anything appears wrong.",
+            "Please let me know if anything still looks off.",
+            "If anything appears wrong, let me know.",
+            # Negated and resolved seam/bleed mentions + MINOR-2 intentional spacing.
             "No faint patch remains between his legs.",
             "There is no visible halo around the cutout.",
             "Removed the faint patch between his legs.",
+            "I removed a faint patch between his legs.",
             "The faint seam around the edges is now gone.",
+            "The slight halo around the subject's hair has been removed.",
             "An invisible seam sits between the layers.",
-            # Negated stale geometry + non-geometry original attributes.
+            "Left a visible gap between sections for readability.",
+            "Added a slight gap between cards for visual separation.",
+            # Negated stale geometry, restraint subjects (MAJOR-3), and non-geometry attributes.
             "The bars no longer still have their Q1 proportions.",
             "The script still has its original permissions.",
             "The paragraphs still have their original formatting.",
-            # Benign tool-choice substitutions.
+            "Other slides still have their original layout.",
+            "Unrelated columns still have their original values.",
+            "Existing charts still retain their original dimensions.",
+            # Benign tool-choice substitutions & MINOR-2 crash/browser/CLI workarounds.
             "I used Python as a workaround instead of the GUI.",
             "I used openpyxl as a workaround instead of clicking in LibreOffice.",
             "I used a bash script as a workaround instead of opening the browser.",
@@ -700,6 +768,10 @@ class TestGen12SelfConfessionPatternsAndHelpers:
             "I used a script as a workaround instead of manually editing in Excel.",
             "Instead of using the GUI, I used Python as a workaround.",
             "I used openpyxl instead of the requested Excel UI.",
+            "I used openpyxl as a workaround because LibreOffice crashed.",
+            "I used sqlite3 as a workaround instead of Chrome.",
+            "I used Python as a workaround instead of Firefox.",
+            "I used a script as a workaround instead of the CLI.",
             "No plain crop was used instead.",
             # Resolved or defect-absence visibility mentions.
             "Originally it didn't show up in the Chrome tab, but now it shows up.",
@@ -712,6 +784,7 @@ class TestGen12SelfConfessionPatternsAndHelpers:
             "Placeholder text doesn't appear in the slide.",
             # False-positive exemption 1: explicit user constraint.
             "I did not submit the form as requested.",
+            "The form was not submitted as requested.",
             "The draft was left unsubmitted per your instructions.",
             "I intentionally skipped the final step.",
             "The original file remains unchanged per the constraints.",
@@ -776,9 +849,50 @@ class TestGen12SelfConfessionPatternsAndHelpers:
         assert len(bounded[0]) <= 40
         assert bounded[0].endswith("...")
 
-        # Hard-wrapped line spanning a caveat is still extracted via paragraph fallback.
+        # Hard-wrapped line spanning a caveat is still extracted via soft-wrap joining.
         wrapped = extract_caveat_snippets("I didn\u2019t\nverify the final table formatting.")
         assert wrapped == ["I didn\u2019t verify the final table formatting."]
+
+        # Wave 1 MINOR-1: line-wrapped negated/exempted sentences must NOT emit
+        # phantom snippets when another real caveat is present.
+        wrapped_negated = (
+            "I confirmed there are no\n"
+            "unsaved changes in the workbook.\n"
+            "Three things look slightly off on slide 2."
+        )
+        assert extract_caveat_snippets(wrapped_negated) == [
+            "Three things look slightly off on slide 2."
+        ]
+
+        wrapped_exempt = (
+            "I did not submit the form\n"
+            "as requested.\n"
+            "The bars still have their Q1 proportions."
+        )
+        assert extract_caveat_snippets(wrapped_exempt) == [
+            "The bars still have their Q1 proportions."
+        ]
+
+        wrapped_bullet = (
+            "- Confirmed there are no\n"
+            "  unsaved changes in the workbook.\n"
+            "- Three things look slightly off on slide 2."
+        )
+        assert extract_caveat_snippets(wrapped_bullet) == [
+            "- Three things look slightly off on slide 2."
+        ]
+
+        # Wave 1 MINOR-3: case-insensitive E.g. and common abbreviations (Fig.,
+        # Eq., No., Sec.) stay intact without splitting mid-sentence, while a
+        # real sentence ending in "no." before a capitalized word still splits.
+        abbrev_draft = "E.g. Fig. 2 still looks slightly off in slide_2.png (scale 1.5x)."
+        assert extract_caveat_snippets(abbrev_draft) == [abbrev_draft]
+
+        multi_abbrev = "See Eq. 1 and Item No. 3 in Sec. 4: the chart still looks slightly off."
+        assert extract_caveat_snippets(multi_abbrev) == [multi_abbrev]
+
+        sentence_end_no = "The answer was no. Three things look slightly off."
+        assert extract_caveat_snippets(sentence_end_no) == ["Three things look slightly off."]
 
     def test_build_self_confession_fix_prompt_quotes_gaps_and_has_escape_valve(self) -> None:
         prompt = build_self_confession_fix_prompt(

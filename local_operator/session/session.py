@@ -29310,7 +29310,7 @@ class Session:
                 # session — enforces the same thing the host installed via
                 # ``set_output_contract``.
                 final_response_gate=self._output_contract,
-                # Strategic checkpoint nudges (steps 80, 140) only on autonomous
+                # Strategic checkpoint nudges (steps 65, 120) only on autonomous
                 # non-ask turns (``lop exec``, headless SDK workers, subagents),
                 # never on interactive human-in-the-loop sessions.
                 autonomous_checkpoints=(
@@ -29638,7 +29638,16 @@ class Session:
                     await self._stop_in_turn_keepalive(clear_tools=True)
                     if self._turn_in_completion_repair and isinstance(event.message, Message):
                         self._record_completion_repair_turn_usage(event.message.usage)
-                    if self._turn_in_self_confession_fix and isinstance(event.message, Message):
+                    if (
+                        self._turn_in_self_confession_fix
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        # Skip synthetic pre-dispatch refusal turns (e.g.
+                        # ScopedRequestBudgetExceeded with usage=None) so
+                        # telemetry never exceeds SELF_CONFESSION_FIX_MAX_REQUESTS;
+                        # budget.used already tracks any admitted request that
+                        # errored before usage arrived.
                         self._turn_self_confession_fix_requests += 1
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
@@ -36482,6 +36491,16 @@ class Session:
         if self._turn_self_confession_fix_attempted:
             self._finalize_active_self_confession_fix()
             return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            # Step 2.5 only runs BEFORE Step 3 Round 1 and must never fire
+            # after Step 3 Critic has started/repaired/hard-latched or stack
+            # a second ScopedRequestBudget on top of an active budget.
+            return []
         if not self._completion_turn_ended_cleanly():
             return []
 
@@ -36496,23 +36515,31 @@ class Session:
         ):
             return []
 
+        final_text = self._last_turn_assistant_text() or ""
+        if not final_text.strip():
+            return []
+
         from local_operator.harness.completion_gate import (
             build_self_confession_fix_prompt,
             extract_caveat_snippets,
         )
+        from local_operator.redaction_shapes import scrub_secrets
 
-        final_text = self._last_turn_assistant_text()
-        snippets = extract_caveat_snippets(final_text or "")
+        # Scrub secrets BEFORE extracting/truncating snippets so a secret value
+        # or credential shape straddling the 500-char boundary can never leak
+        # an unredacted prefix into telemetry or the warm fix prompt.
+        secrets = self._verification_secrets()
+        scrubbed_final_text = scrub_secrets(final_text, secrets)
+        snippets = extract_caveat_snippets(scrubbed_final_text)
         if not snippets:
             return []
 
         from local_operator.harness.request_admission import ScopedRequestBudget
-        from local_operator.redaction_shapes import scrub_secrets
 
         # Latch 1/turn BEFORE installing the scoped budget so any subsequent
         # error, abort, or yield never re-enters Step 2.5 in this turn.
         self._turn_self_confession_fix_attempted = True
-        secrets = self._verification_secrets()
+        # Defense-in-depth post-extract scrub pass.
         scrubbed_snippets = [scrub_secrets(snippet, secrets) for snippet in snippets]
         self._self_confession_fix_triggered = True
         self._self_confession_fix_snippets.extend(scrubbed_snippets)
