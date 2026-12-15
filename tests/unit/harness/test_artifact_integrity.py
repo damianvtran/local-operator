@@ -11,8 +11,13 @@ from pypdf import PdfWriter
 from local_operator.harness.artifact_integrity import (
     OOXML_MAX_ENTRIES,
     OoxmlSafetyError,
+    StructuralFingerprint,
+    capture_structural_fingerprint,
     check_artifact_integrity,
     check_artifacts_batch,
+    check_git_tracked_credentials,
+    check_structural_preservation,
+    check_text_for_credential_leaks,
     check_text_syntax,
     format_libreoffice_recalc_hint,
     inspect_docx,
@@ -985,3 +990,439 @@ def test_ics_unescape_single_pass_preserves_escaped_backslash_before_n() -> None
     assert insp.findings == []
     assert insp.events[0].summary == r"Path C:\new and D:\Notes"
     assert insp.events[0].description == "Line1\nLine2, semi; literal\\,slash\\\nEnd"
+
+
+# ---------------------------------------------------------------------------
+# Gen 15 PR 2: Pre-mutation structural preservation diff & git credential gate
+# ---------------------------------------------------------------------------
+
+
+def _pptx_pic_xml(pic_id: int = 20, rel_id: str = "rId1") -> str:
+    return (
+        "<p:pic>"
+        f'<p:nvPicPr><p:cNvPr id="{pic_id}" name="Pic{pic_id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
+        '<p:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/relationships" '
+        f'r:embed="{rel_id}"/></p:blipFill>'
+        '<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm></p:spPr>'
+        "</p:pic>"
+    )
+
+
+def _pptx_table_xml(rows: list[list[str]]) -> str:
+    tr_xml = ""
+    for row in rows:
+        tc_xml = "".join(
+            "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>"
+            f"<a:p><a:r><a:t>{cell}</a:t></a:r></a:p>"
+            "</a:txBody></a:tc>"
+            for cell in row
+        )
+        tr_xml += f'<a:tr h="370840">{tc_xml}</a:tr>'
+    return (
+        "<p:graphicFrame>"
+        '<p:nvGraphicFramePr><p:cNvPr id="30" name="Tbl"/><p:cNvGraphicFramePr/><p:nvPr/>'
+        "</p:nvGraphicFramePr>"
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        f"<a:tbl>{tr_xml}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+
+
+def _chart_xml(chart_tag: str = "barChart") -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        f"<c:chart><c:plotArea><c:{chart_tag}/></c:plotArea></c:chart></c:chartSpace>"
+    )
+
+
+def test_pptx_structural_preservation_catches_template_wipe_and_allows_inplace_edits(
+    tmp_path: Path,
+) -> None:
+    """Wiping template shapes/visuals on 8/12 slides triggers blocking ``PPTX_TEMPLATE_WIPED``;
+    clean in-place text edits across all 12 slides produce zero findings."""
+    deck = tmp_path / "board_deck.pptx"
+    img_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+        'Target="../media/logo.png"/></Relationships>'
+    )
+    rich_slide = "".join(_pptx_shape(f"Template slot {k}") for k in range(5)) + _pptx_pic_xml(
+        20, "rId1"
+    )
+    slide_names = [f"slide{i}.xml" for i in range(1, 13)]
+    _make_pptx(
+        deck,
+        slide_files={name: rich_slide for name in slide_names},
+        slide_order=slide_names,
+        slide_rels={name: img_rels for name in slide_names},
+        extra_members={"ppt/media/logo.png": b"\x89PNG\r\n\x1a\n"},
+    )
+    pre = capture_structural_fingerprint(deck)
+    assert isinstance(pre, StructuralFingerprint)
+    assert pre.kind == "pptx"
+    assert pre.slide_count == 12
+    assert pre.slide_metrics[0] == (6, 0, 1, 0)
+
+    # 1. Clean in-place text update preserving shapes + image -> 0 findings.
+    updated_slide = "".join(_pptx_shape(f"Updated Q2 slot {k}") for k in range(5)) + _pptx_pic_xml(
+        20, "rId1"
+    )
+    _make_pptx(
+        deck,
+        slide_files={name: updated_slide for name in slide_names},
+        slide_order=slide_names,
+        slide_rels={name: img_rels for name in slide_names},
+        extra_members={"ppt/media/logo.png": b"\x89PNG\r\n\x1a\n"},
+    )
+    assert check_structural_preservation(deck, pre) == []
+
+    # 2. Wipe 8/12 slides down to a single bare textbox (simulating `keep(i, [])`) -> blocking!
+    wiped_slides = {
+        name: (_pptx_shape("Rebuilt blank") if idx < 8 else updated_slide)
+        for idx, name in enumerate(slide_names)
+    }
+    wiped_rels = {name: img_rels for idx, name in enumerate(slide_names) if idx >= 8}
+    _make_pptx(
+        deck,
+        slide_files=wiped_slides,
+        slide_order=slide_names,
+        slide_rels=wiped_rels,
+        extra_members={"ppt/media/logo.png": b"\x89PNG\r\n\x1a\n"},
+    )
+    findings = check_structural_preservation(deck, pre)
+    assert any(f.code == "PPTX_TEMPLATE_WIPED" and f.blocking for f in findings)
+
+    # 3. Dropping half the slides (12 -> 6) also triggers blocking PPTX_TEMPLATE_WIPED.
+    short_names = slide_names[:6]
+    _make_pptx(
+        deck,
+        slide_files={name: updated_slide for name in short_names},
+        slide_order=short_names,
+        slide_rels={name: img_rels for name in short_names},
+        extra_members={"ppt/media/logo.png": b"\x89PNG\r\n\x1a\n"},
+    )
+    drop_findings = check_structural_preservation(deck, pre)
+    assert any(f.code == "PPTX_TEMPLATE_WIPED" and f.blocking for f in drop_findings)
+
+
+def test_tex_structural_preservation_catches_dropped_envs_and_differential_placeholders(
+    tmp_path: Path,
+) -> None:
+    """Dropping ``\\begin{itemize}`` triggers ``TEX_STRUCTURE_DROPPED``; differential
+    ``TEMPLATE_PLACEHOLDER_REMAINING`` fires ONLY on ``pre >= 2`` and ``0 < post < pre``
+    while ignoring prose em-dashes ``---``."""
+    tex_path = tmp_path / "paper.tex"
+    template_tex = (
+        r"\documentclass{article}" + "\n"
+        r"\begin{document}" + "\n"
+        r"This method---unlike prior baselines---achieves low variance." + "\n"
+        r"\begin{itemize}" + "\n"
+        r"  \item Finding one---with a prose em-dash inside." + "\n"
+        r"  \item Key metric: ---" + "\n"
+        r"\end{itemize}" + "\n"
+        r"\begin{table}" + "\n"
+        r"\begin{tabular}{lcc}" + "\n"
+        r"\toprule" + "\n"
+        r"Algo & Return & Entropy \\" + "\n"
+        r"\midrule" + "\n"
+        r"PPO & --- & TBD \\" + "\n"
+        r"SAC & --- & XX\% \\" + "\n"
+        r"\bottomrule" + "\n"
+        r"\end{tabular}" + "\n"
+        r"\end{table}" + "\n"
+        r"\end{document}" + "\n"
+    )
+    tex_path.write_text(template_tex, encoding="utf-8")
+    pre = capture_structural_fingerprint(tex_path)
+    assert pre is not None and pre.kind == "tex"
+    assert dict(pre.env_counts)["itemize"] == 1
+    assert dict(pre.env_counts)["tabular"] == 1
+    assert dict(pre.env_counts)["table"] == 1
+    # 5 placeholders: `Key metric: ---`, PPO `---`, PPO `TBD`, SAC `---`, SAC `XX\%`.
+    # Prose `method---unlike` and `one---with` MUST NOT be counted!
+    assert pre.placeholder_count == 5
+
+    # 1. Untouched file (pre=5 -> post=5): ZERO findings!
+    assert check_structural_preservation(tex_path, pre) == []
+
+    # 2. Partial fill (5 -> 1 leftover `---` in SAC entropy): triggers blocking finding!
+    partial_tex = (
+        r"\documentclass{article}" + "\n"
+        r"\begin{document}" + "\n"
+        r"This method---unlike prior baselines---achieves low variance." + "\n"
+        r"\begin{itemize}" + "\n"
+        r"  \item Finding one---with a prose em-dash inside." + "\n"
+        r"  \item Key metric: 0.9412" + "\n"
+        r"\end{itemize}" + "\n"
+        r"\begin{table}" + "\n"
+        r"\begin{tabular}{lcc}" + "\n"
+        r"Algo & Return & Entropy \\" + "\n"
+        r"PPO & 1245.6789 & 0.8123 \\" + "\n"
+        r"SAC & 1310.4421 & --- \\" + "\n"
+        r"\end{tabular}" + "\n"
+        r"\end{table}" + "\n"
+        r"\end{document}" + "\n"
+    )
+    tex_path.write_text(partial_tex, encoding="utf-8")
+    partial_findings = check_structural_preservation(tex_path, pre)
+    assert [f.code for f in partial_findings] == ["TEMPLATE_PLACEHOLDER_REMAINING"]
+    assert partial_findings[0].blocking is True
+
+    # 3. Complete fill (5 -> 0) and intact envs (even upgrading tabular -> tabularx): 0 findings!
+    clean_tex = (
+        partial_tex.replace(r"SAC & 1310.4421 & --- \\", r"SAC & 1310.4421 & 0.4218 \\")
+        .replace(r"\begin{tabular}", r"\begin{tabularx}")
+        .replace(r"\end{tabular}", r"\end{tabularx}")
+    )
+    tex_path.write_text(clean_tex, encoding="utf-8")
+    assert check_structural_preservation(tex_path, pre) == []
+
+    # 4. Flattening \begin{itemize} into plain prose -> blocking TEX_STRUCTURE_DROPPED!
+    dropped_env_tex = (
+        r"\documentclass{article}" + "\n"
+        r"\begin{document}" + "\n"
+        r"Finding one and key metric 0.9412 written as plain prose." + "\n"
+        r"\begin{table}" + "\n"
+        r"\begin{tabular}{lcc}" + "\n"
+        r"PPO & 1245.6789 & 0.8123 \\" + "\n"
+        r"SAC & 1310.4421 & 0.4218 \\" + "\n"
+        r"\end{tabular}" + "\n"
+        r"\end{table}" + "\n"
+        r"\end{document}" + "\n"
+    )
+    tex_path.write_text(dropped_env_tex, encoding="utf-8")
+    env_findings = check_structural_preservation(tex_path, pre)
+    assert [f.code for f in env_findings] == ["TEX_STRUCTURE_DROPPED"]
+    assert env_findings[0].blocking is True
+
+    # 5. Non-FP differential boundary: pre=1 -> post=1 and pre=0 -> post=0 NEVER fire!
+    one_ph = tmp_path / "one_ph.tex"
+    one_ph.write_text(
+        r"\begin{tabular}{cc} A & --- \\ \end{tabular}",
+        encoding="utf-8",
+    )
+    pre_one = capture_structural_fingerprint(one_ph)
+    assert pre_one is not None and pre_one.placeholder_count == 1
+    assert check_structural_preservation(one_ph, pre_one) == []
+
+    zero_ph = tmp_path / "zero_ph.tex"
+    zero_ph.write_text(
+        r"\begin{tabular}{cc} A & 1.0 \\ \end{tabular}",
+        encoding="utf-8",
+    )
+    pre_zero = capture_structural_fingerprint(zero_ph)
+    assert pre_zero is not None and pre_zero.placeholder_count == 0
+    assert check_structural_preservation(zero_ph, pre_zero) == []
+
+
+def test_pptx_and_docx_differential_placeholders_and_xlsx_chart_dropped(tmp_path: Path) -> None:
+    """Differential placeholder check on ``.pptx``/``.docx`` and ``XLSX_CHART_DROPPED``."""
+    # 1. PPTX table placeholders: 3 -> 1 fires; 3 -> 0 clean.
+    deck = tmp_path / "metrics.pptx"
+    _make_pptx(
+        deck,
+        slide_files={
+            "slide1.xml": _pptx_table_xml(
+                [["Metric", "Value"], ["ARR", "TBD"], ["NRR", "XX%"], ["Notes", "[INSERT NOTE]"]]
+            )
+        },
+        slide_order=["slide1.xml"],
+    )
+    pre_pptx = capture_structural_fingerprint(deck)
+    assert pre_pptx is not None and pre_pptx.placeholder_count == 3
+
+    _make_pptx(
+        deck,
+        slide_files={
+            "slide1.xml": _pptx_table_xml(
+                [["Metric", "Value"], ["ARR", "$12M"], ["NRR", "118%"], ["Notes", "[INSERT NOTE]"]]
+            )
+        },
+        slide_order=["slide1.xml"],
+    )
+    assert [f.code for f in check_structural_preservation(deck, pre_pptx)] == [
+        "TEMPLATE_PLACEHOLDER_REMAINING"
+    ]
+
+    # 2. DOCX table placeholders: 2 -> 1 fires; 2 -> 0 clean.
+    doc = tmp_path / "memo.docx"
+    _make_docx(
+        doc,
+        body_xml=(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Summary</w:t></w:r></w:p>'
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>---</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>[TODO]</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        ),
+    )
+    pre_docx = capture_structural_fingerprint(doc)
+    assert pre_docx is not None and pre_docx.heading_count == 1
+    assert pre_docx.table_count == 1 and pre_docx.placeholder_count == 2
+
+    _make_docx(
+        doc,
+        body_xml=(
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Summary</w:t></w:r></w:p>'
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Completed</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>[TODO]</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        ),
+    )
+    assert [f.code for f in check_structural_preservation(doc, pre_docx)] == [
+        "TEMPLATE_PLACEHOLDER_REMAINING"
+    ]
+
+    # 3. XLSX_CHART_DROPPED: 2 -> 1 advisory (blocking=False); 2 -> 0 blocking (blocking=True).
+    wb = tmp_path / "model.xlsx"
+    sheet_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1"><v>10</v></c></row></sheetData></worksheet>'
+    )
+    _make_xlsx(
+        wb,
+        sheets=[("Summary", sheet_xml)],
+        charts={
+            "xl/charts/chart1.xml": _chart_xml("barChart"),
+            "xl/charts/chart2.xml": _chart_xml("lineChart"),
+        },
+    )
+    pre_xlsx = capture_structural_fingerprint(wb)
+    assert pre_xlsx is not None and pre_xlsx.kind == "xlsx"
+    assert pre_xlsx.total_charts == 2
+    assert pre_xlsx.chart_types == ("barChart", "lineChart")
+    assert check_structural_preservation(wb, pre_xlsx) == []
+
+    _make_xlsx(
+        wb,
+        sheets=[("Summary", sheet_xml)],
+        charts={"xl/charts/chart1.xml": _chart_xml("barChart")},
+    )
+    partial_drop = check_structural_preservation(wb, pre_xlsx)
+    assert len(partial_drop) == 1
+    assert partial_drop[0].code == "XLSX_CHART_DROPPED"
+    assert partial_drop[0].blocking is False
+    assert partial_drop[0].severity == "warning"
+
+    _make_xlsx(wb, sheets=[("Summary", sheet_xml)])
+    full_drop = check_structural_preservation(wb, pre_xlsx)
+    assert len(full_drop) == 1
+    assert full_drop[0].code == "XLSX_CHART_DROPPED"
+    assert full_drop[0].blocking is True
+    assert full_drop[0].severity == "error"
+
+
+def test_git_credential_leak_scanner_catches_tracked_secrets_without_echoing_value(
+    tmp_path: Path,
+) -> None:
+    """Real ``git init`` repo: hardcoded tracked/committed/staged secrets and
+    force-tracked ``.env`` trigger blocking ``GIT_CREDENTIAL_LEAK`` without ever
+    echoing the secret value, while placeholders, test fixtures, and gitignored
+    untracked ``.env`` stay clean."""
+    import os
+    import subprocess
+
+    def _git(cwd: Path, *args: str) -> str:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/bin/false",
+        }
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    # Non-git dir -> [] immediately.
+    assert check_git_tracked_credentials(tmp_path / "not_a_repo") == []
+
+    repo = tmp_path / "ml_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / ".gitignore").write_text(".env\n.env.*\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Training Repo\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore", "README.md")
+    _git(repo, "commit", "-m", "initial")
+    start_head = _git(repo, "rev-parse", "HEAD")
+
+    # Clean files: placeholders, env lookups, test fixtures, and gitignored .env MUST NOT trigger.
+    (repo / "config.py").write_text(
+        "import os\n"
+        'WANDB_API_KEY = "your_api_key_here_12345678"\n'
+        'OPENAI_API_KEY = "example_placeholder_value_9999"\n'
+        'HF_TOKEN = "<YOUR_HF_TOKEN>"\n'
+        'STRIPE_SECRET = "${STRIPE_SECRET}"\n'
+        'LIVE_KEY = os.getenv("WANDB_API_KEY")\n'
+        'ALT_KEY = os.environ.get("OPENAI_API_KEY")\n',
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_auth.py").write_text(
+        'WANDB_API_KEY = "9f8e7d6c5b4a3210fedcba9876543210abcdef12"\n',
+        encoding="utf-8",
+    )
+    (repo / "fixtures").mkdir()
+    (repo / "fixtures" / "keys.py").write_text(
+        'OPENAI_API_KEY = "sk-proj-9f8e7d6c5b4a3210fedcba9876543210abcdef12"\n',
+        encoding="utf-8",
+    )
+    # Untracked gitignored .env MUST NOT trigger!
+    env_secret = "7a6b5c4d3e2f109876543210fedcba9876543210"
+    (repo / ".env").write_text(f"WANDB_API_KEY={env_secret}\n", encoding="utf-8")
+    # Direct check_text_for_credential_leaks skips .env by default too.
+    assert check_text_for_credential_leaks(repo / ".env", f"WANDB_API_KEY={env_secret}\n") == []
+
+    _git(repo, "add", "config.py", "tests/test_auth.py", "fixtures/keys.py")
+    _git(repo, "commit", "-m", "add safe config and tests")
+    assert check_git_tracked_credentials(repo, git_start_head=start_head) == []
+
+    # Now commit a real hardcoded WANDB_API_KEY in tracked train.py -> blocking GIT_CREDENTIAL_LEAK!
+    leaked_wandb = "a1b2c3d4e5f6789012345678901234567890abcd"
+    (repo / "train.py").write_text(
+        f'import wandb\nWANDB_API_KEY = "{leaked_wandb}"\nwandb.login(key=WANDB_API_KEY)\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "train.py")
+    _git(repo, "commit", "-m", "add training script")
+
+    findings = check_git_tracked_credentials(repo, git_start_head=start_head)
+    assert len(findings) == 1
+    f = findings[0]
+    assert f.code == "GIT_CREDENTIAL_LEAK"
+    assert f.blocking is True
+    assert f.path == "train.py"
+    assert "line 2" in f.location
+    assert "WANDB_API_KEY" in f.location
+    assert "git log -p" in f.remediation_hint
+    assert ".env" in f.remediation_hint
+    # NEVER leak the secret value (or even its prefix) in finding fields!
+    for field_text in (f.location, f.message, f.remediation_hint):
+        assert leaked_wandb not in field_text
+        assert leaked_wandb[:10] not in field_text
+
+    # Clean train.py, then force-stage `.env` (`git add -f .env`) -> MUST catch tracked `.env`!
+    (repo / "train.py").write_text(
+        'import os, wandb\nwandb.login(key=os.environ["WANDB_API_KEY"])\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "train.py")
+    _git(repo, "add", "-f", ".env")
+
+    env_findings = check_git_tracked_credentials(repo, git_start_head=start_head)
+    assert len(env_findings) == 1
+    ef = env_findings[0]
+    assert ef.code == "GIT_CREDENTIAL_LEAK"
+    assert ef.blocking is True
+    assert ef.path == ".env"
+    for field_text in (ef.location, ef.message, ef.remediation_hint):
+        assert env_secret not in field_text
+        assert env_secret[:10] not in field_text

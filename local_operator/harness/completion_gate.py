@@ -57,6 +57,25 @@ SELF_CONFESSION_FIX_MIN_WALL_S = 45.0
 #: self-confession auto-fix continuation when a spend cap is configured.
 SELF_CONFESSION_FIX_MIN_USD = 0.15
 
+#: Minimum executed tool calls in a turn before Step 2.75 warm adversarial
+#: verification is eligible to run (skips trivial/short edits and Q&A).
+WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS = 12
+
+#: Minimum elapsed turn wall-clock seconds before Step 2.75 warm adversarial
+#: verification is eligible to run.
+WARM_ADVERSARIAL_VERIFY_MIN_WALL_S = 60.0
+
+#: Minimum remaining wall-clock budget (seconds) required to start Step 2.75.
+WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S = 90.0
+
+#: Minimum remaining USD spend budget required to start Step 2.75 when a spend
+#: cap is configured.
+WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
+
+#: Scoped model-request ceiling allocated to Step 2.75 warm adversarial
+#: verification (clean passes exit in 2 cached turns; fixes have up to 8).
+WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
+
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
 # any remaining unsaved work", "no items were left in local storage",
@@ -144,7 +163,8 @@ _BORDERLINE_COMPLETE_COUNT = r"(?:two|three|four|five|six|seven|eight|nine|ten|\
 _RESOLVED_BORDERLINE_ACTIVE_VERBS = (
     r"(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
     r"completed|finished|verified|confirmed|checked|rechecked|re-checked|"
-    r"double[- ]checked|validated|handled|settled|clarified)"
+    r"double[- ]checked|validated|handled|settled|clarified|reconciled|finalized|"
+    r"documented|accounted\s+for)"
 )
 _RESOLVED_BORDERLINE_PREFIX_RE = re.compile(
     rf"\b{_RESOLVED_BORDERLINE_ACTIVE_VERBS}\s+"
@@ -163,7 +183,8 @@ _RESOLVED_BORDERLINE_PREFIX_RE = re.compile(
 _RESOLVED_BORDERLINE_PASSIVE_VERBS = (
     r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed|"
     r"completed|finished|complete|done|verified|confirmed|checked|rechecked|re-checked|"
-    r"double[- ]checked|validated|handled|settled|clarified)"
+    r"double[- ]checked|validated|handled|settled|clarified|reconciled|finalized|"
+    r"documented|accounted\s+for)"
 )
 _RESOLVED_BORDERLINE_SUFFIX_RE = re.compile(
     r"^[\"'`]?(?:\s+(?:notes?|rows?|comments?|entries?|labels?|markers?|flags?|"
@@ -182,6 +203,17 @@ _RESOLVED_BORDERLINE_CONTRADICTION_RE = re.compile(
     r"(?:not|never|didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
     r"unresolved|unverified|unconfirmed|unsettled|remain(?:s|ed|ing)?|open|unclear|uncertain)\b"
     r"|\band\s+(?:not|never|left\s+[\w\s'-]{0,20}\b(?:unresolved|unverified|open))\b",
+    re.IGNORECASE,
+)
+# Benign platform/site/template/best-effort limitation context for Rule 2
+# (``borderline``): suppresses summaries describing external platform behavior
+# or completed best-effort preferences (e.g. "The booking site treats seat
+# letters as a best-effort judgment call; checkout was completed") when no
+# unresolved contradiction is present in the clause.
+_BORDERLINE_PLATFORM_CONTEXT_RE = re.compile(
+    r"\b(?:best[- ]effort|platform\s+limitation|site\s+limitation|template\s+limitation|"
+    r"(?:the\s+)?(?:booking\s+)?(?:platform|site|website|portal|template)\s+"
+    r"(?:treats?|marks?|uses?|labels?|flags?|notes?|shows?))\b",
     re.IGNORECASE,
 )
 
@@ -418,16 +450,34 @@ _UNINSPECTED_DELIVERABLE_NOUNS = (
 )
 _UNINSPECTED_MULTI_ITEM_NOUNS = r"sheets?|slides?|pages?|tabs?|events?|items?|entries"
 _UNINSPECTED_EXCLUDED_MODIFIER_RE = re.compile(
-    r"\b(?:unrelated|optional|extra|temp|temporary|stale)\b",
+    r"\b(?:unrelated|optional|extra|temp|temporary|stale|untouched|unmodified|unchanged)\b",
     re.IGNORECASE,
 )
 _UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE = re.compile(
-    r"^\s+(?:(?:any|the|a|an)\s+)?(?:unrelated|optional|extra|temp|temporary|stale)\b",
+    r"^\s+(?:(?:any|the|a|an)\s+)?"
+    r"(?:unrelated|optional|extra|temp|temporary|stale|untouched|unmodified|unchanged)\b",
     re.IGNORECASE,
 )
 _UNINSPECTED_SOFT_PURPOSE_RE = re.compile(
     r"\bfor\s+(?:(?:any|the|a|an)\s+)?(?:optional|soft|best[- ]effort|"
     r"non[- ]mandatory|unrelated|extra)\b",
+    re.IGNORECASE,
+)
+# External platform/site/template subject immediately preceding ``did not/didn't``
+# (e.g. "The booking platform did not render a seat preview") describes a
+# third-party UI limitation rather than the assistant skipping verification.
+_UNINSPECTED_PLATFORM_SUBJECT_RE = re.compile(
+    r"\b(?:the\s+)?(?:[\w'-]+\s+){0,2}"
+    r"(?:platform|site|website|portal|server|viewer|browser|app|application|ui|"
+    r"template|provider|endpoint|service)\s+$",
+    re.IGNORECASE,
+)
+# Explicit completed alternative verification in the same sentence without
+# negation (e.g. "I didn't open the other slides in WPS because I visually
+# verified all rendered PNGs directly").
+_UNINSPECTED_ALT_VERIFIED_RE = re.compile(
+    r"\b(?:because|since|as)\s+(?!.*?\b(?:not|never|didn't|haven't|couldn't|unable|failed)\b)"
+    r"[^.!?\n]{0,96}\b(?:verified|inspected|checked|confirmed|validated)\b",
     re.IGNORECASE,
 )
 
@@ -669,8 +719,9 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
             r"unable\s+to|failed\s+to)\s+"
             r"(?:add|update|fix|change|modify|include|apply|save|persist|finish|"
             r"complete|remove|delete|rename|configure|set|enable|disable|install|"
-            r"create|format|adjust|align|render|export|write|submit|book|"
-            r"purchase|pay|enroll|place|recalculate|recompute|verify|validate|confirm)\b"
+            r"create|format|adjust|align|render|re-?render|rerender|export|write|"
+            r"submit|book|purchase|pay|enroll|place|recalculate|recompute|"
+            r"re-?run|rerun|recompile|verify|validate|confirm)\b"
             r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:unrelated|other|optional|extra|duplicate)\b)",
             re.IGNORECASE,
         ),
@@ -734,16 +785,26 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
         False,
         "",
     ),
-    # Deliberately abandoned broken/unfinished/unsaved items (excludes benign
-    # "left it alone" / "left it as is" restraint statements).
+    # Deliberately abandoned broken/unfinished/unsaved/unresolved items (excludes
+    # benign "left it alone" / "left it as is" restraint statements).
     (
         re.compile(
             r"\bleft\s+(?:it|them|that|this|the\s+\w+(?:\s+\w+)?)\s+"
-            r"(?:unfixed|incomplete|unfinished|broken|unverified|unsaved|unpersisted)\b",
+            r"(?:unfixed|incomplete|unfinished|broken|unverified|unsaved|"
+            r"unpersisted|unresolved)\b",
             re.IGNORECASE,
         ),
         False,
         False,
+        "",
+    ),
+    (
+        re.compile(
+            r"\b(?:was|were|is|are|remains?|remained)\s+left\s+unresolved\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
         "",
     ),
     # Unpersisted / unsaved / unverified / incomplete state (guarded against
@@ -1094,10 +1155,19 @@ def detect_self_reported_caveats(text: str) -> list[str]:
                     continue
                 if _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None:
                     continue
+                if _UNINSPECTED_PLATFORM_SUBJECT_RE.search(clause_prefix) is not None:
+                    continue
+                if _UNINSPECTED_ALT_VERIFIED_RE.search(clause_suffix) is not None:
+                    continue
             elif tag == "borderline":
                 has_contradiction = (
                     _RESOLVED_BORDERLINE_CONTRADICTION_RE.search(clause_suffix) is not None
                 )
+                if not has_contradiction and (
+                    _BORDERLINE_PLATFORM_CONTEXT_RE.search(exemption_clause) is not None
+                    or _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None
+                ):
+                    continue
                 resolved_borderline_prefix = _RESOLVED_BORDERLINE_PREFIX_RE.search(clause_prefix)
                 if (
                     not has_contradiction
@@ -1410,4 +1480,79 @@ def build_warm_audit_tool_nudge_prompt(*, has_visual_surface: bool = False) -> s
         f"run ONE direct check (command/file read{visual_clause}) verifying the final "
         "saved/live state against every requirement in the original request, fix any "
         "discrepancy found, and then conclude concisely."
+    )
+
+
+def should_run_warm_adversarial_verify(
+    *,
+    executed_tool_calls: int,
+    turn_elapsed_s: float,
+    mutation_count: int,
+    remaining_wall_s: float,
+    remaining_usd: float | None = None,
+    already_ran: bool = False,
+    aborted: bool = False,
+    min_tool_calls: int = WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS,
+    min_wall_s: float = WARM_ADVERSARIAL_VERIFY_MIN_WALL_S,
+    min_remaining_wall_s: float = WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+    min_remaining_usd: float = WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD,
+) -> bool:
+    """Return True iff Step 2.75 adaptive warm adversarial verification should fire.
+
+    Strictly gates on substantive, mutating turns with sufficient budget headroom
+    so trivial/short edits and read-only answers incur zero extra LLM calls:
+    * ``not aborted`` and ``not already_ran``
+    * ``executed_tool_calls >= 12``
+    * ``turn_elapsed_s >= 60.0``
+    * ``mutation_count >= 1``
+    * ``remaining_wall_s >= 90.0``
+    * ``remaining_usd is None or remaining_usd >= 0.25``
+    """
+    if aborted or already_ran:
+        return False
+    if executed_tool_calls < min_tool_calls:
+        return False
+    if math.isnan(turn_elapsed_s) or turn_elapsed_s < min_wall_s:
+        return False
+    if mutation_count < 1:
+        return False
+    if math.isnan(remaining_wall_s) or remaining_wall_s < min_remaining_wall_s:
+        return False
+    if remaining_usd is not None and (
+        math.isnan(remaining_usd) or remaining_usd < min_remaining_usd
+    ):
+        return False
+    return True
+
+
+def build_warm_adversarial_verify_prompt() -> str:
+    """Build the universal 5-point Step 2.75 warm adversarial verification prompt.
+
+    Appended to the warm cached session tail (0 start-context tokens) with an
+    explicit Do-No-Harm clause preventing speculative edits on verified passes.
+    """
+    return (  # i18n: ignore model-facing prompt
+        "Pre-completion adversarial check (assume at least one subtle defect exists until "
+        "disproven by fresh tool output — do NOT verify from memory):\n"
+        "Run ONE compound check (`eval`/`bash`/`read`/`read(visual=true)`/screenshot) "
+        "verifying all 5 universal defect classes:\n"
+        "1. Multi-source & precision coverage: re-check every constraint in the request AND "
+        "every read message/memo/footnote/non-English note; confirm zero omitted "
+        "columns/fields/edge cases, exact source precision (no unintended rounding), and "
+        "zero leftover placeholders (`---`, `TODO`, `TBD`, blanks).\n"
+        "2. Structure & in-place fidelity: confirm existing target files were updated in "
+        "place preserving original layouts, slide graphics/charts, structured lists/tables, "
+        "and formulas (not rebuilt blank or converted to prose).\n"
+        "3. Visual & spatial ground truth: verify rendered visuals/UI layout directly "
+        "(never trust raw schematic coordinates over actual layout; inspect cutouts, "
+        "overlaps, alignment, and recalculated charts/formulas).\n"
+        "4. Negative constraints & security: confirm constrained/source files stayed "
+        "untouched, destructive verbs matched the request (`stop` vs `terminate`), and "
+        "zero credentials/API keys are staged or committed in tracked files.\n"
+        "5. Complete requested actions: if any requested booking, purchase, import, or "
+        "submission remains pending, finish it now (selecting best-effort platform "
+        "preferences and noting caveats rather than abandoning).\n"
+        "Fix any concrete defect supported by fresh tool evidence; if fresh tool output "
+        "confirms every item passes, conclude immediately — do not make speculative "
+        "changes or undo completed actions."
     )

@@ -29,9 +29,14 @@ from local_operator.harness.artifact_ledger import (
     ExecutionArtifactLedger,
     _detect_gui_app_launch,
     _extract_git_push_refs,
+    _is_ephemeral_or_lock_filename,
     _is_mutating_eval_code,
     _is_mutating_shell_command,
     _is_skipped_runtime_dir,
+    _is_xdg_template_path,
+    capture_workspace_baseline,
+    is_ephemeral_or_lock_filename,
+    is_xdg_template_path,
 )
 
 
@@ -1503,3 +1508,182 @@ def test_gen13_1_snap_skipped_and_explicit_vs_passive_mutated_files(
     assert ledger.explicit_mutated_files == ("chart.png",)
     assert "screenshot.png" not in ledger.explicit_mutated_files
     assert "group_photo_2022_modified.jpg" not in ledger.explicit_mutated_files
+
+
+def test_gen15_ephemeral_lock_and_xdg_template_filters() -> None:
+    """Lockfiles, dot-filenames, temp/swap files, and XDG ``Templates/`` are excluded."""
+    for lock_name in (
+        ".~q1_board_deck.pptx",
+        ".~FY26_GTM_Planning_Model_Broken.xlsx",
+        ".~lock.report.docx#",
+        "~$budget.xlsx",
+        ".#notes.tex",
+        ".DS_Store",
+        "draft.tmp",
+        "download.part",
+        "video.crdownload",
+        "notes.swp",
+        "notes.swo",
+        "report.bak",
+        "file~",
+        "#autosave#",
+        "service.lock",
+    ):
+        assert _is_ephemeral_or_lock_filename(lock_name) is True, lock_name
+        assert is_ephemeral_or_lock_filename(lock_name) is True
+        assert ExecutionArtifactLedger.is_ephemeral_or_lock_filename(lock_name) is True
+
+    for normal_name in ("q1_board_deck.pptx", "budget.xlsx", "report.docx", "paper.tex", "app.py"):
+        assert _is_ephemeral_or_lock_filename(normal_name) is False, normal_name
+
+    for xdg_path in (
+        "Templates",
+        "Templates/PPTX Presentation.pptx",
+        "/Templates/Spreadsheet.xlsx",
+        "./Templates/Document.docx",
+    ):
+        assert _is_xdg_template_path(xdg_path) is True, xdg_path
+        assert is_xdg_template_path(xdg_path) is True
+        assert ExecutionArtifactLedger.is_xdg_template_path(xdg_path) is True
+
+    # Ordinary lowercase project `templates/` directories MUST NOT be excluded!
+    for normal_path in ("templates/index.html", "src/Templates/card.html", "Desktop/report.pptx"):
+        assert _is_xdg_template_path(normal_path) is False, normal_path
+
+
+def test_gen15_workspace_baseline_clock_skew_locks_templates_and_uid_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4-layer zero-FP delta scan: immune to VM clock skew, unchanged baseline files,
+    Office/WPS lockfiles, XDG ``Templates/``, and foreign-UID OS image files while
+    catching genuine newly written deliverables."""
+    home = tmp_path / "home"
+    home.mkdir()
+    desktop = home / "Desktop"
+    desktop.mkdir()
+    xdg_templates = home / "Templates"
+    xdg_templates.mkdir()
+    # Use a nested project `templates/` directory so the test runs identically on
+    # both case-sensitive (Linux ext4) and case-insensitive (macOS APFS) filesystems.
+    web_templates = home / "webapp" / "templates"
+    web_templates.mkdir(parents=True)
+
+    # Pre-existing files before turn start.
+    untouched = desktop / "existing_notes.txt"
+    untouched.write_text("unchanged\n", encoding="utf-8")
+    tex_template = desktop / "report.tex"
+    tex_template.write_text(
+        r"\begin{itemize}\item A\end{itemize}"
+        r"\begin{tabular}{cc} X & --- \\ Y & TBD \\ \end{tabular}",
+        encoding="utf-8",
+    )
+    os_template = xdg_templates / "PPTX Presentation.pptx"
+    os_template.write_bytes(b"PK\x03\x04stub")
+
+    # Capture turn-start baseline (includes tex_template fingerprint, skips Templates/).
+    baseline_stats, initial_fps = capture_workspace_baseline(home)
+    assert "Desktop/existing_notes.txt" in baseline_stats
+    assert "Desktop/report.tex" in baseline_stats
+    assert "Templates/PPTX Presentation.pptx" not in baseline_stats
+    assert "Desktop/report.tex" in initial_fps
+    assert initial_fps["Desktop/report.tex"].kind == "tex"
+    assert initial_fps["Desktop/report.tex"].placeholder_count == 2
+
+    # Simulate VM clock skew: turn_start_ns backdated to 2025-08-01, while a prebuilt
+    # image file carries a future mtime (now + 30 days).
+    turn_start_2025_ns = 1_754_006_400 * 1_000_000_000  # 2025-08-01T00:00:00Z
+    future_mtime_s = time.time() + 30 * 86400
+    future_image_file = desktop / "future_os_fixture.pptx"
+    future_image_file.write_bytes(b"PK\x03\x04future")
+    os.utime(future_image_file, (future_mtime_s, future_mtime_s))
+
+    # Create ephemeral/lock files during the turn (must all be skipped!).
+    (desktop / ".~q1_board_deck.pptx").write_bytes(b"corrupt lock")
+    (desktop / "~$report.docx").write_bytes(b"owner lock")
+    (desktop / ".DS_Store").write_bytes(b"finder")
+    (desktop / "scratch.tmp").write_text("temp\n", encoding="utf-8")
+
+    # Create genuine deliverables during the turn (must be discovered!).
+    new_deck = desktop / "q1_board_deck.pptx"
+    new_deck.write_bytes(b"PK\x03\x04real")
+    new_html = web_templates / "index.html"
+    new_html.write_text("<h1>OK</h1>\n", encoding="utf-8")
+
+    # Also test unchanged baseline file explicitly (its mtime is >= 2025 turn_start_ns!).
+    ledger = ExecutionArtifactLedger(
+        cwd=home,
+        turn_start_ns=turn_start_2025_ns,
+        baseline_stats=baseline_stats,
+        initial_fingerprints=initial_fps,
+    )
+    delta = ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_2025_ns)
+
+    assert "Desktop/q1_board_deck.pptx" in delta.discovered_files
+    assert "webapp/templates/index.html" in delta.discovered_files
+    # All 4 false-positive classes excluded!
+    assert "Desktop/existing_notes.txt" not in delta.discovered_files
+    assert "Desktop/report.tex" not in delta.discovered_files
+    assert "Desktop/future_os_fixture.pptx" not in delta.discovered_files
+    assert "Templates/PPTX Presentation.pptx" not in delta.discovered_files
+    assert "Desktop/.~q1_board_deck.pptx" not in delta.discovered_files
+    assert "Desktop/~$report.docx" not in delta.discovered_files
+    assert "Desktop/.DS_Store" not in delta.discovered_files
+    assert "Desktop/scratch.tmp" not in delta.discovered_files
+
+    # POSIX UID guard: when current euid != 0 and file st_uid != euid, skip passively!
+    if hasattr(os, "geteuid"):
+        fake_euid = os.geteuid() + 12345
+        monkeypatch.setattr(os, "geteuid", lambda: fake_euid)
+        uid_ledger = ExecutionArtifactLedger(cwd=home, turn_start_ns=turn_start_2025_ns)
+        uid_delta = uid_ledger.snapshot_workspace_delta(home, turn_start_ns=turn_start_2025_ns)
+        assert uid_delta.discovered_files == ()
+
+
+def test_gen15_lazy_pre_mutation_fingerprints_and_git_write_activity(tmp_path: Path) -> None:
+    """Ledger lazily fingerprints structured files on FIRST read (never clobbered by
+    later mutations) and tracks git write activity (add/commit/push) separately from
+    read-only git status/diff."""
+    tex = tmp_path / "draft.tex"
+    tex.write_text(
+        r"\begin{itemize}\item One\end{itemize}"
+        r"\begin{tabular}{cc} A & --- \\ B & TBD \\ \end{tabular}",
+        encoding="utf-8",
+    )
+
+    ledger = ExecutionArtifactLedger(cwd=tmp_path, git_start_head="abc1234")
+    assert ledger.git_start_head == "abc1234"
+    assert ledger.has_git_write_activity is False
+    assert ledger.pre_mutation_fingerprints == {}
+
+    # 1. Read captures lazy pre-mutation fingerprint.
+    ledger.record_tool_execution("read", {"path": "draft.tex"}, "content", False)
+    assert "draft.tex" in ledger.pre_mutation_fingerprints
+    assert ledger.pre_mutation_fingerprints["draft.tex"].placeholder_count == 2
+    assert dict(ledger.pre_mutation_fingerprints["draft.tex"].env_counts)["itemize"] == 1
+
+    # 2. Mutating and re-reading MUST NOT overwrite the pre-mutation fingerprint!
+    tex.write_text("Plain prose without itemize or placeholders.\n", encoding="utf-8")
+    ledger.record_tool_execution("write", {"path": "draft.tex"}, "ok", False)
+    ledger.record_tool_execution("read", {"path": "draft.tex"}, "Plain prose", False)
+    assert ledger.pre_mutation_fingerprints["draft.tex"].placeholder_count == 2
+    assert dict(ledger.pre_mutation_fingerprints["draft.tex"].env_counts)["itemize"] == 1
+
+    # 3. Read-only git commands do NOT set has_git_write_activity.
+    ledger.record_tool_execution("bash", {"command": "git status && git diff"}, "ok", False)
+    assert ledger.has_git_write_activity is False
+
+    # 4. git add / git commit / git push DO set has_git_write_activity.
+    ledger.record_tool_execution(
+        "bash", {"command": "git add draft.tex && git commit -m 'update'"}, "ok", False
+    )
+    assert ledger.has_git_write_activity is True
+    assert ledger.git_pushed_refs == ()
+
+    ledger.record_tool_execution("bash", {"command": "git push origin main"}, "ok", False)
+    assert ledger.git_pushed_refs == ("origin main",)
+
+    # 5. set_workspace_baseline preserves prior pre-mutation fingerprints while attaching baseline.
+    ledger.set_workspace_baseline({"other.txt": (123, 45)}, git_start_head="def5678")
+    assert ledger.baseline_stats == {"other.txt": (123, 45)}
+    assert ledger.git_start_head == "def5678"
+    assert ledger.pre_mutation_fingerprints["draft.tex"].placeholder_count == 2
