@@ -330,9 +330,8 @@ class TestConfigAndSurface:
             "grep",
             "bash",
             "eval",
-            "todo",
         )
-        assert "todo" in GUEST_WORKER_NATIVE_TOOLS
+        assert "todo" not in GUEST_WORKER_NATIVE_TOOLS
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
 
@@ -352,6 +351,7 @@ class TestConfigAndSurface:
             "agent",
             "hub",
             "team",
+            "todo",
             "web_search",
             "web_fetch",
             "browser",
@@ -424,7 +424,7 @@ class TestConfigAndSurface:
         assert "Current date: 2026-12-02" in prompt
         assert "Sort rows in data.csv" in prompt
         assert "task, jobs, wait" not in prompt
-        assert "todo" in prompt.lower()
+        assert "todo" not in prompt.lower()
 
 
 class TestGuestWorkerExecution:
@@ -4911,48 +4911,46 @@ class TestMatchedEvaluationHooks:
             "stop open-ended search or parameter-tuning loops now" not in _CONVERGENCE_STEER_PROMPT
         )
         assert "~6 min left" in _CONVERGENCE_STEER_PROMPT
-        assert len(GUEST_WORKER_NATIVE_TOOLS) == 8
-        for excluded in ("task", "wait", "jobs"):
+        assert len(GUEST_WORKER_NATIVE_TOOLS) == 7
+        for excluded in ("task", "wait", "jobs", "todo"):
             assert excluded not in GUEST_WORKER_NATIVE_TOOLS
 
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
         assert (
-            "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-            "`read`, `edit`) whenever faster or more reliable than GUI driving"
+            "Use native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
+            "for files, data, scripts, and headless rendering"
         ) in kickoff
         assert (
-            "while keeping interactive web-app submissions and session-cookie state "
-            "in the live browser"
+            "keep interactive web-app submissions and session cookies in the live browser "
+            "(respecting any task rule against programmatic/DOM bypasses)"
         ) in kickoff
-        assert "Combine independent checks into one call" in kickoff
-        assert "prefer `edit` over rewriting files with `write`" in kickoff
-        assert "inspect documents/slides/videos directly with `read`" in kickoff
+        assert "Batch work coarsely:" in kickoff
+        assert "edit(edits=[...])" in kickoff
         assert "`visual=true`" in kickoff
         assert "`eval` `show_image`" in kickoff
-        assert "contact sheet for overview" in kickoff
-        assert "full-resolution pages/slides for fine text, numbers, or layout" in kickoff
-        assert "contact-sheet grid + `read`" not in kickoff
-        assert "batch predictable GUI actions (avoid standalone screenshot-only turns)" in kickoff
-        assert (
-            "Before irreversible commits (purchases, bookings, submissions, sends), "
-            "visually inspect the live UI and compare viable candidates rather than "
-            "relying on raw coordinate math alone."
-        ) in kickoff
-        assert "Update existing target files in place unless a new name is requested" in kickoff
-        assert (
-            "verify final deliverables against raw primary sources and rendered visuals" in kickoff
+        assert "compact labeled grids first, full-res zoom only for dense text/numbers/defects" in (
+            kickoff
         )
+        assert "Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
+        assert "exact source precision" in kickoff
+        assert "complete checkout even if a site marks a selected preference as best-effort" in (
+            kickoff
+        )
+        assert (
+            "send routine chat/email replies directly after programmatic verification "
+            "without per-message draft screenshots"
+        ) in kickoff
+        assert "todo" not in kickoff.lower()
+        assert "Before irreversible commits" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
         assert "save and update a script file via `write`/`edit`" not in kickoff
         assert "Playwright/CDP" not in kickoff
         guidance_line = next(
-            line
-            for line in kickoff.splitlines()
-            if line.startswith("Prefer direct native file/shell/Python tools (")
+            line for line in kickoff.splitlines() if line.startswith("Use native tools (")
         )
-        assert 105 <= len(guidance_line.split()) <= 155
+        assert 125 <= len(guidance_line.split()) <= 175
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -5486,7 +5484,11 @@ class TestMatchedEvaluationHooks:
         assert "clarify instead of guessing" in with_ask
         assert "active user-clarification channel" in with_ask
         assert "abandoning the task incomplete" in with_ask
-        assert "full-resolution pages/slides" in without_ask
+        assert "complete checkout even if a site marks a selected preference as best-effort" in (
+            without_ask
+        )
+        assert "clarify via `mcp__desktop_ask_user` when needed or complete checkout" in with_ask
+        assert "full-res zoom" in without_ask
         assert "`visual=true`" in without_ask
         assert "in place" in without_ask
 
@@ -6649,7 +6651,7 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg_default.completion_verification == "auto"
-        assert cfg_default.completion_verification_strategy == "deterministic"
+        assert cfg_default.completion_verification_strategy == "verified"
         assert cfg_default.finisher_max_requests == 12
         assert cfg_default.finisher_wall_s == 180.0
 
@@ -6672,6 +6674,16 @@ class TestMatchedEvaluationHooks:
         assert bare.completion_verification_strategy is None
         assert bare.finisher_max_requests is None
         assert bare.finisher_wall_s is None
+
+        parsed_verified = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "verified",
+            ]
+        )
+        assert parsed_verified.completion_verification_strategy == "verified"
 
         parsed_det = parser.parse_args(
             [
@@ -6810,6 +6822,12 @@ class TestMatchedEvaluationHooks:
             "visual_gate_triggered_count": 1,
             "visual_gate_paths": ["chart.png"],
             "visual_gate_requests": 1,
+            "warm_verify_triggered": True,
+            "warm_verify_requests": 3,
+            "warm_verify_tool_calls": 2,
+            "warm_verify_nudge_sent": True,
+            "structural_diff_defects": 1,
+            "git_secret_leak_defects": 2,
         }
 
         @asynccontextmanager
@@ -6851,6 +6869,12 @@ class TestMatchedEvaluationHooks:
             assert target["visual_gate_triggered_count"] == 1
             assert target["visual_gate_paths"] == ["chart.png"]
             assert target["visual_gate_requests"] == 1
+            assert target["warm_verify_triggered"] is True
+            assert target["warm_verify_requests"] == 3
+            assert target["warm_verify_tool_calls"] == 2
+            assert target["warm_verify_nudge_sent"] is True
+            assert target["structural_diff_defects"] == 1
+            assert target["git_secret_leak_defects"] == 2
             assert "fin-job-1" in target["verifier_transcripts"]
             assert (
                 tmp_path / "out_g13_def" / target["verifier_transcripts"]["fin-job-1"]
@@ -6924,3 +6948,171 @@ class TestMatchedEvaluationHooks:
         assert outcome["completion_verification_challenge_kinds"] == ["finisher_needs_fix"]
         assert outcome["completion_verification_critic_efforts"] == ["high"]
         assert outcome["completion_verification_needs_visual_audit"] is True
+
+    @pytest.mark.asyncio
+    async def test_step275_warm_verify_budget_exhaustion_completes_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #5328 MAJOR-3 end-to-end regression: exhausting Step 2.75's
+        ``ScopedRequestBudget(8, scope='warm-adversarial-verify')`` on a real
+        ``Session`` inside ``run_guest_worker`` emits the parent-turn refusal
+        cue (never ``Subagent request budget reached``), records
+        ``warm_verify_budget_hit=True``, and finishes with
+        ``status='completed', terminal_reason='warm-verify-request-budget'``
+        (never ``status='failed', terminal_reason='aborted'``)."""
+        import local_operator.session.session as session_mod
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "live_cfg_wv"))
+        ws = tmp_path / "ws_wv_budget"
+        ws.mkdir()
+        target_file = ws / "output.txt"
+        target_file.write_text("initial\n", encoding="utf-8")
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            p = ws / str(args.get("path", "output.txt"))
+            p.write_text(str(args.get("content", "updated\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text=target_file.read_text(encoding="utf-8"))],
+            )
+
+        tools = [
+            AgentTool(name="write", description="write", execute=do_write),
+            AgentTool(name="read", description="read", execute=do_read),
+        ]
+
+        # Advance monotonic clock past the 60s Step 2.75 threshold once the
+        # primary work finishes so Step 2.75 triggers deterministically.
+        base_mono = session_mod.time.monotonic()
+        mono_offset = {"s": 0.0}
+        monkeypatch.setattr(session_mod.time, "monotonic", lambda: base_mono + mono_offset["s"])
+
+        call_num = {"n": 0}
+        seen_tool_results: list[str] = []
+
+        def respond(request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            for msg in request.messages:
+                if getattr(msg, "role", None) == "tool":
+                    seen_tool_results.append(getattr(msg, "text", "") or "")
+            # Request 1: emit 12 tool calls (1 write + 11 reads) to qualify as a
+            # substantive mutating turn.
+            if call_num["n"] == 1:
+                events: list[Any] = [
+                    StreamToolCallDelta(
+                        index=0,
+                        id="w-0",
+                        name="write",
+                        argument_delta=json.dumps({"path": "output.txt", "content": "done\n"}),
+                    )
+                ]
+                for idx in range(1, 12):
+                    events.append(
+                        StreamToolCallDelta(
+                            index=idx,
+                            id=f"r-{idx}",
+                            name="read",
+                            argument_delta=json.dumps({"path": "output.txt"}),
+                        )
+                    )
+                events.append(StreamEndEvent(stop_reason="toolUse"))
+                return events
+            # Request 2: complete primary turn after >= 60s elapsed -> Step 2.75 fires!
+            if call_num["n"] == 2:
+                mono_offset["s"] = 90.0
+                return [
+                    StreamTextDelta(delta="Primary work complete."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+            # Requests 3..10 (Step 2.75 budget = 8): keep requesting tool calls so
+            # request 9 (7/8) hits the tool refusal cue and the 9th Step 2.75
+            # request (attempt #11) exhausts ScopedRequestBudget(8).
+            return [
+                StreamTextDelta(delta=f"Warm verify probe {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"wv-read-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": "output.txt"}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / "real_sess_wv_budget"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="verified")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / "wv_budget_run",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="verified",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # 2 primary requests + 8 Step 2.75 requests = 10 dispatched provider calls.
+        assert len(stream.requests) == 10
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "warm-verify-request-budget"
+        assert outcome["warm_verify_triggered"] is True
+        assert outcome["warm_verify_budget_hit"] is True
+        assert outcome["warm_verify_requests"] == 8
+        assert real_session.completion_verification_telemetry["warm_verify_budget_hit"] is True
+        assert stream._scoped_request_budgets == []
+        # Parent-turn refusal cue emitted on 7/8, never subagent wording.
+        assert any(
+            "Warm adversarial verification request budget reached (7 of 8 requests used)" in txt
+            for txt in seen_tool_results
+        )
+        assert not any("Subagent request budget reached" in txt for txt in seen_tool_results)

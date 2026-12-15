@@ -143,10 +143,11 @@ from local_operator.tools.shell_env import (
 #: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, and ``ask_withdraw``. Retaining ``todo`` lets multi-step planning
-#: models track discrete requirements across complex workflows without hurting
-#: models that omit it. Persistent daemons use ``mcp__desktop_start_service``
-#: and long commands run synchronously via ``bash(timeout=...)``.
+#: ``ask``, ``ask_withdraw``, and ``todo`` (headless single-task workers have
+#: no interactive todo panel, and omitting ``todo`` strips both its JSON schema
+#: and system-prompt todo block while preventing solo ``todo`` turn churn).
+#: Persistent daemons use ``mcp__desktop_start_service`` and long commands run
+#: synchronously via ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -155,7 +156,6 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "grep",
     "bash",
     "eval",
-    "todo",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
@@ -371,8 +371,8 @@ class GuestWorkerConfig(BaseModel):
     verifier_rounds: int = Field(default=0, ge=0, le=2)
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
-    completion_verification_strategy: Literal["deterministic", "finisher", "critic"] = (
-        "deterministic"
+    completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
+        "verified"
     )
     finisher_max_requests: int = Field(default=12, ge=1)
     finisher_wall_s: float = Field(default=180.0, gt=0.0)
@@ -860,8 +860,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines = [
         "You are operating directly inside the target desktop machine.",
         (
-            "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
-            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
+            "You have your native local tools (read, write, edit, glob, grep, bash, eval) "
+            "for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -889,30 +889,39 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
         f" In this session, `{ask_tool}` is your active user-clarification channel "
         "(superseding any generic note about no `ask` tool): if a requirement is "
         "genuinely ambiguous, missing key details, or hits a real constraint trade-off "
-        f"(such as an unavailable option or unguaranteed preference), call `{ask_tool}` "
-        "to clarify instead of guessing or abandoning the task incomplete."
+        f"(such as an unavailable option), call `{ask_tool}` to clarify instead of "
+        "guessing or abandoning the task incomplete."
         if config.ask_dir
         else ""
+    )
+    checkout_clause = (
+        f"and if a site marks a selected preference as best-effort, clarify via `{ask_tool}` "
+        "when needed or complete checkout and note any unguaranteed detail in your summary"
+        if config.ask_dir
+        else (
+            "and complete checkout even if a site marks a selected preference as best-effort "
+            "(note any unguaranteed detail in your summary)"
+        )
     )
     lines.extend(
         [
             (
-                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-                "`read`, `edit`) whenever faster or more reliable than GUI driving — "
-                "including reading/parsing data, running scripts, and checking local "
-                "files — while keeping interactive web-app submissions and session-cookie "
-                "state in the live browser. Combine independent checks into one call, "
-                "keep scripts terse (prefer `edit` over rewriting files with `write`), "
-                "inspect documents/slides/videos directly with `read` (using `visual=true` "
-                "or `eval` `show_image` for rendered checks; use a contact sheet for "
-                "overview, then full-resolution pages/slides for fine text, numbers, or "
-                "layout), and batch predictable GUI actions (avoid standalone "
-                "screenshot-only turns). Before irreversible commits (purchases, "
-                "bookings, submissions, sends), visually inspect the live UI and compare "
-                "viable candidates rather than relying on raw coordinate math alone. "
-                "Update existing target files in place unless a new name is requested, "
-                "treat the task as explicit authorization, and verify final deliverables "
-                f"against raw primary sources and rendered visuals.{ask_guidance}"
+                "Use native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
+                "for files, data, scripts, and headless rendering; keep interactive web-app "
+                "submissions and session cookies in the live browser (respecting any task "
+                "rule against programmatic/DOM bypasses). Batch work coarsely: run one "
+                "complete script per phase in `eval`/`bash` instead of micro-probing, "
+                "combine file changes into one `edit(edits=[...])` call, batch predictable "
+                "GUI actions, and verify Office/PDF/LaTeX deliverables via `read` "
+                "(`visual=true`) or isolated headless LibreOffice + `eval` `show_image` "
+                "(compact labeled grids first, full-res zoom only for dense text/numbers/"
+                "defects). Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place "
+                "preserving layouts, charts/graphics, structured lists/tables, filenames, "
+                "and exact source precision. Treat the task as authorization to complete "
+                "requested bookings/purchases/submissions: visually confirm final purchases "
+                f"or seat selections on the rendered UI (never raw coordinate math alone) "
+                f"{checkout_clause}; send routine chat/email replies directly after "
+                f"programmatic verification without per-message draft screenshots.{ask_guidance}"
             ),
         ]
     )
@@ -2232,6 +2241,7 @@ async def run_guest_worker(
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
             unverified_check_stopped_at_budget = False
+            warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
             try:
                 await _prompt_with_recovery(
@@ -2586,6 +2596,8 @@ async def run_guest_worker(
                         repair_stopped_at_budget = True
                     if core_cv_telemetry.get("unverified_check_budget_hit"):
                         unverified_check_stopped_at_budget = True
+                    if core_cv_telemetry.get("warm_verify_budget_hit"):
+                        warm_verify_stopped_at_budget = True
                 if convergence_timer is not None:
                     convergence_timer.cancel()
                     convergence_timer = None
@@ -2651,6 +2663,9 @@ async def run_guest_worker(
         elif unverified_check_stopped_at_budget:
             status = "completed"
             terminal_reason = "unverified-check-request-budget"
+        elif warm_verify_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "warm-verify-request-budget"
         elif warm_audit_stopped_at_budget:
             status = "completed"
             terminal_reason = "warm-audit-request-budget"
@@ -2731,7 +2746,7 @@ async def run_guest_worker(
             raw_strategy = core_cv_telemetry.get("strategy")
             core_strategy = (
                 str(raw_strategy)
-                if raw_strategy in ("deterministic", "finisher", "critic")
+                if raw_strategy in ("verified", "deterministic", "finisher", "critic")
                 else config.completion_verification_strategy
             )
             core_finisher_outcome = core_cv_telemetry.get("finisher_outcome")
@@ -2960,6 +2975,40 @@ async def run_guest_worker(
                 if isinstance(raw_visual_reqs, int) and not isinstance(raw_visual_reqs, bool)
                 else 0
             )
+            core_warm_verify_triggered = bool(core_cv_telemetry.get("warm_verify_triggered", False))
+            raw_warm_verify_reqs = core_cv_telemetry.get("warm_verify_requests", 0)
+            core_warm_verify_requests = (
+                int(raw_warm_verify_reqs)
+                if isinstance(raw_warm_verify_reqs, int)
+                and not isinstance(raw_warm_verify_reqs, bool)
+                else 0
+            )
+            raw_warm_verify_tools = core_cv_telemetry.get("warm_verify_tool_calls", 0)
+            core_warm_verify_tool_calls = (
+                int(raw_warm_verify_tools)
+                if isinstance(raw_warm_verify_tools, int)
+                and not isinstance(raw_warm_verify_tools, bool)
+                else 0
+            )
+            core_warm_verify_nudge_sent = bool(
+                core_cv_telemetry.get("warm_verify_nudge_sent", False)
+            )
+            core_warm_verify_budget_hit = bool(
+                core_cv_telemetry.get("warm_verify_budget_hit", False)
+            )
+            raw_struct_defects = core_cv_telemetry.get("structural_diff_defects", 0)
+            core_structural_diff_defects = (
+                int(raw_struct_defects)
+                if isinstance(raw_struct_defects, int) and not isinstance(raw_struct_defects, bool)
+                else 0
+            )
+            raw_git_secret_defects = core_cv_telemetry.get("git_secret_leak_defects", 0)
+            core_git_secret_leak_defects = (
+                int(raw_git_secret_defects)
+                if isinstance(raw_git_secret_defects, int)
+                and not isinstance(raw_git_secret_defects, bool)
+                else 0
+            )
 
             elapsed_s = round(time.monotonic() - started_monotonic, 3)
             outcome: dict[str, Any] = {
@@ -3025,6 +3074,13 @@ async def run_guest_worker(
                 "visual_gate_triggered_count": core_visual_gate_triggered_count,
                 "visual_gate_paths": core_visual_gate_paths,
                 "visual_gate_requests": core_visual_gate_requests,
+                "warm_verify_triggered": core_warm_verify_triggered,
+                "warm_verify_requests": core_warm_verify_requests,
+                "warm_verify_tool_calls": core_warm_verify_tool_calls,
+                "warm_verify_nudge_sent": core_warm_verify_nudge_sent,
+                "warm_verify_budget_hit": core_warm_verify_budget_hit,
+                "structural_diff_defects": core_structural_diff_defects,
+                "git_secret_leak_defects": core_git_secret_leak_defects,
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
@@ -3118,12 +3174,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--completion-verification-strategy",
-        choices=("deterministic", "finisher", "critic"),
+        choices=("verified", "deterministic", "finisher", "critic"),
         default=None,
         help=(
             "Override config.completion_verification_strategy "
-            "('deterministic', 'finisher', or 'critic'; "
-            "default 'deterministic' in GuestWorkerConfig)."
+            "('verified', 'deterministic', 'finisher', or 'critic'; "
+            "default 'verified' in GuestWorkerConfig)."
         ),
     )
     parser.add_argument(

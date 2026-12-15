@@ -7868,13 +7868,15 @@ def _normalize_config_completion_verification_mode(
 
 def _config_completion_verification_strategy(
     config_values: Any,
-) -> Literal["deterministic", "finisher", "critic"] | None:
+) -> Literal["verified", "deterministic", "finisher", "critic"] | None:
     """Resolve optional ``completion_verification_strategy`` from ``config.yml``."""
     if not isinstance(config_values, Mapping):
         return None
     raw_strategy = config_values.get("completion_verification_strategy")
     if isinstance(raw_strategy, str):
         norm = raw_strategy.strip().lower()
+        if norm == "verified":
+            return "verified"
         if norm == "deterministic":
             return "deterministic"
         if norm == "finisher":
@@ -8161,13 +8163,13 @@ async def create_session(
 
     # Completion verification policy: for workspace sessions where config.yml
     # does NOT explicitly override ``completion_verification``, default to
-    # zero-cost deterministic gates (``mode="auto"``, ``strategy="deterministic"``).
+    # Gen 15 verified gates (``mode="auto"``, ``strategy="verified"``).
     # No-workspace sessions stay ``"off"``; SDK (``SessionSpec``, including
     # ``automation_pipeline``) and ``lop exec`` explicitly apply their own
     # policy via ``Session.set_completion_verification`` after construction.
     config_values = getattr(config_manager.get_config(), "values", None)
     cv_opt_in = _config_completion_verification(config_values)
-    cv_strategy = _config_completion_verification_strategy(config_values) or "deterministic"
+    cv_strategy = _config_completion_verification_strategy(config_values) or "verified"
     has_explicit_cv_mode = (
         isinstance(config_values, Mapping)
         and _normalize_config_completion_verification_mode(

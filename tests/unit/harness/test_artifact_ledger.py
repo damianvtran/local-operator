@@ -1761,3 +1761,34 @@ def test_gen15_workspace_baseline_prioritizes_desktop_and_documents_over_noisy_d
     assert "Documents/summary.tex" in fps
     assert fps["Documents/summary.tex"].kind == "tex"
     assert not any(rel.startswith("Library/") for rel in baseline_stats)
+
+
+def test_detect_git_write_activity_multiline_continuations_and_heredoc() -> None:
+    """PR #5328 MAJOR-2 regression: newline-separated shell scripts split cleanly
+    into per-command segments without misclassifying comments or heredoc bodies."""
+    from local_operator.harness.artifact_ledger import (
+        _detect_git_write_activity,
+        _extract_git_push_refs,
+        _is_mutating_shell_command,
+    )
+
+    assert _detect_git_write_activity(
+        "set -e\ncd Desktop/repoA && git add train.py && git commit -m 'add'"
+    )
+    assert _detect_git_write_activity("cd Desktop/repoA\ngit add train.py\ngit commit -m 'add'")
+    assert _detect_git_write_activity("git \\\n  commit -m 'add'")
+    assert _extract_git_push_refs("cd Desktop/repoA\ngit push origin main") == ["origin main"]
+
+    # Read-only multiline script with a commented git commit must stay False.
+    assert not _detect_git_write_activity(
+        "cd Desktop/repoA\ngit status\n# git commit -m 'not executed'\ngit diff"
+    )
+    # Heredoc body containing literal ``git commit`` text must NOT trigger git write.
+    heredoc_doc = "cat <<'EOF' > README.md\ncd Desktop/repoA\ngit commit -m 'example'\nEOF\n"
+    assert not _detect_git_write_activity(heredoc_doc)
+    assert _is_mutating_shell_command(heredoc_doc)
+    # Quoted multiline strings and here-strings stay non-git.
+    assert not _detect_git_write_activity('echo "cd Desktop/repoA\ngit commit -m fake"')
+    assert not _detect_git_write_activity('grep commit <<< "git commit"')
+    # Real mutation on line 2 after a read-only line 1 is detected.
+    assert _is_mutating_shell_command("ls -la\nrm -f scratch.tmp")

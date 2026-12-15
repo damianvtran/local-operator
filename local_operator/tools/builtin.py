@@ -13314,39 +13314,160 @@ _SYNTAX_ADVISORY_KEY = "_syntax_advisory"
 _SYNTAX_ADVISORY_MAX_BYTES = 1024 * 1024
 
 
+def _is_git_ignored(repo_root: Path, path: Path, *, timeout_s: float = 2.0) -> bool | None:
+    """Return True if ``path`` is gitignored in ``repo_root``, False if not, None on error.
+
+    Uses ``git check-ignore -q`` with isolated git environment and bounded
+    timeout (``2.0 s`` matches ``artifact_integrity._run_git_text`` so macOS's
+    ``/usr/bin/git`` shim never flakes under concurrent load while staying off
+    the hot path because this only runs after a literal credential matches).
+    Fails open (returns ``None``) if ``git`` is missing or errors so
+    non-blocking advisories never stall or break ``write``/``edit``.
+    """
+    import subprocess
+
+    env = {
+        key: val
+        for key, val in os.environ.items()
+        if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
+    }
+    env["GIT_CONFIG_SYSTEM"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "/bin/false"
+    try:
+        resolved_path = path.resolve()
+        rel_arg = resolved_path.relative_to(repo_root).as_posix()
+    except (OSError, ValueError):
+        rel_arg = str(path)
+    try:
+        completed = subprocess.run(
+            ["git", "check-ignore", "-q", "--", rel_arg],
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode == 0:
+        return True
+    if completed.returncode == 1:
+        return False
+    return None
+
+
+def _post_edit_credential_advisory(path: Path, content: str) -> str | None:
+    """Immediate non-blocking advisory when a hardcoded secret lands in a non-gitignored repo file.
+
+    Uses a pure-string anchor/assignment prefilter before UTF-8 encoding, git
+    root lookup, or ``git check-ignore`` so ordinary writes/edits pay zero
+    subprocess or encoding overhead. Never echoes the raw secret value.
+    """
+    if not content:
+        return None
+    try:
+        from local_operator import redaction_shapes
+        from local_operator.harness.artifact_integrity import (
+            _CREDENTIAL_KEY_ASSIGN_QUOTED_RE,
+            _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE,
+            _NON_TEXT_CREDENTIAL_EXTENSIONS,
+            DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+            _is_env_filename,
+            _is_test_fixture_path,
+            _locate_git_root,
+            check_text_for_credential_leaks,
+        )
+
+        if len(content) > DEFAULT_MAX_CREDENTIAL_FILE_BYTES:
+            return None
+        ext = path.suffix.lower()
+        if ext in _NON_TEXT_CREDENTIAL_EXTENSIONS or _is_env_filename(path.name):
+            return None
+        # Pure-string fast path: avoid UTF-8 encode, stat walk, and git subprocess
+        # on the ~99.9% of edits containing no credential shape or key assignment.
+        if not (
+            redaction_shapes.has_shape_anchor(content)
+            or _CREDENTIAL_KEY_ASSIGN_QUOTED_RE.search(content) is not None
+            or _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE.search(content) is not None
+        ):
+            return None
+        repo_root = _locate_git_root(path)
+        if repo_root is None:
+            return None
+        # Evaluate test-fixture exclusion against the repo-relative path so
+        # repositories checked out beneath an ancestor dir named ``tests/`` or
+        # ``fixtures/`` still receive advisories for non-test repo files.
+        try:
+            rel_path = path.resolve().relative_to(repo_root)
+        except (OSError, ValueError):
+            rel_path = Path(path.name)
+        if _is_test_fixture_path(rel_path):
+            return None
+        findings = check_text_for_credential_leaks(
+            rel_path,
+            content,
+            max_bytes=DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+        )
+        if not findings:
+            return None
+        if _is_git_ignored(repo_root, path) is not False:
+            return None
+        loc = (findings[0].location or "").strip()
+        loc_part = f" at {loc}" if loc else ""
+        return (  # i18n: ignore model-facing prompt
+            f"⚠ Credential check: possible hardcoded credential{loc_part} (value redacted) in a "
+            "non-gitignored git file. Externalize it to an env var or gitignored .env before "
+            "`git add`/`git commit`."
+        )
+    except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit
+        return None
+
+
 def _post_edit_syntax_advisory(path: Path, content: str) -> str | None:
-    """Fast (<2 ms), non-blocking syntax advisory for in-memory structured writes/edits.
+    """Fast (<2 ms), non-blocking syntax + git-credential advisory for writes/edits.
 
     Runs directly on ``content`` already held in memory inside
     ``_write_file_result_locked`` / ``_edit_file_result_locked`` (zero extra disk
-    reads; skips payloads >1 MiB). Never raises, blocks, or refuses a write.
+    reads; skips oversized payloads). Never raises, blocks, or refuses a write.
     """
+    advisories: list[str] = []
     ext = path.suffix.lower()
-    if not ext or len(content) > _SYNTAX_ADVISORY_MAX_BYTES:
-        return None
-    try:
-        from local_operator.harness.artifact_integrity import (
-            TEXT_SYNTAX_EXTENSIONS,
-            check_text_syntax,
-        )
+    if ext and len(content) <= _SYNTAX_ADVISORY_MAX_BYTES:
+        try:
+            from local_operator.harness.artifact_integrity import (
+                TEXT_SYNTAX_EXTENSIONS,
+                check_text_syntax,
+            )
 
-        # Gate on supported extensions before UTF-8 encoding so writes/edits to
-        # non-checked types (.md, .txt, .ts, .rs, .csv, etc.) do zero allocation.
-        if ext not in TEXT_SYNTAX_EXTENSIONS:
-            return None
-        if len(content.encode("utf-8", errors="ignore")) > _SYNTAX_ADVISORY_MAX_BYTES:
-            return None
-        findings = check_text_syntax(path, content, max_bytes=_SYNTAX_ADVISORY_MAX_BYTES)
-    except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit
-        return None
-    if not findings:
-        return None
-    first = findings[0]
-    loc = (first.location or "").strip()
-    msg = (first.message or "").strip()
-    if loc:
-        return f"⚠ Syntax check ({ext}): {loc}: {msg}"  # i18n: ignore model-facing prompt
-    return f"⚠ Syntax check ({ext}): {msg}"  # i18n: ignore model-facing prompt
+            # Gate on supported extensions before UTF-8 encoding so writes/edits to
+            # non-checked types (.md, .txt, .ts, .rs, .csv, etc.) do zero allocation.
+            if ext in TEXT_SYNTAX_EXTENSIONS and (
+                len(content.encode("utf-8", errors="ignore")) <= _SYNTAX_ADVISORY_MAX_BYTES
+            ):
+                findings = check_text_syntax(path, content, max_bytes=_SYNTAX_ADVISORY_MAX_BYTES)
+                if findings:
+                    first = findings[0]
+                    loc = (first.location or "").strip()
+                    msg = (first.message or "").strip()
+                    if loc:
+                        advisories.append(
+                            f"⚠ Syntax check ({ext}): {loc}: {msg}"  # i18n: ignore model-facing
+                        )
+                    else:
+                        advisories.append(
+                            f"⚠ Syntax check ({ext}): {msg}"  # i18n: ignore model-facing
+                        )
+        except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit
+            pass
+
+    cred_advisory = _post_edit_credential_advisory(path, content)
+    if cred_advisory:
+        advisories.append(cred_advisory)
+
+    return "\n".join(advisories) if advisories else None
 
 
 #: The same one-way worker-to-result channel for the complete raw file sides.

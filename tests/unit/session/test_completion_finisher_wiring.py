@@ -1466,7 +1466,7 @@ async def test_automation_pipeline_hard_invariance_with_finisher_default(
     assert aux == []
     assert session._turn_artifact_ledger is None
     tel = session.completion_verification_telemetry
-    assert tel["strategy"] == "deterministic"
+    assert tel["strategy"] == "verified"
     assert tel["triggered"] is False
     assert tel["finisher_runs"] == []
     assert tel["skip_reason"] is None

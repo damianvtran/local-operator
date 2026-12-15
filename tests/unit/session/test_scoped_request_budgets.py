@@ -746,3 +746,28 @@ def test_scoped_request_budget_verifier_unverified_refusal_message() -> None:
     assert "Subagent request budget reached (2 of 3 requests used)" in (
         sub.tool_refusal_message() or ""
     )
+
+
+def test_scoped_request_budget_warm_adversarial_verify_refusal_message() -> None:
+    """PR #5328 MAJOR-3 regression: ``warm-adversarial-verify`` emits a parent-turn
+    summary cue (never ``Subagent request budget reached``)."""
+    budget = ScopedRequestBudget(8, scope="warm-adversarial-verify")
+    for idx in range(7):
+        assert budget.tool_refusal_message() is None
+        finish, _rollback = budget.admit(f"wv-{idx + 1}")
+        finish()
+
+    cue = budget.tool_refusal_message()
+    assert cue is not None
+    assert "Warm adversarial verification request budget reached (7 of 8 requests used)" in cue
+    assert "stop calling tools" in cue
+    assert "Subagent request budget" not in cue
+
+    finish, _rollback = budget.admit("wv-8")
+    finish()
+    with pytest.raises(ScopedRequestBudgetExceeded) as exc_info:
+        budget.admit("wv-9")
+    assert exc_info.value.scope == "warm-adversarial-verify"
+    assert exc_info.value.used == 8
+    assert exc_info.value.limit == 8
+    assert budget.exhausted is True

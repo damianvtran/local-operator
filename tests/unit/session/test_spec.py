@@ -489,11 +489,11 @@ def test_include_resources_catalog_defaults_true_and_stays_off_exec_namespace() 
 def test_completion_verification_fields_default_off_and_stay_off_exec_namespace() -> None:
     default = SessionSpec()
     assert default.completion_verification == "off"
-    assert default.completion_verification_strategy == "deterministic"
+    assert default.completion_verification_strategy == "verified"
     assert default.completion_verification_effort == "adaptive"
     assert default.completion_screenshot_provider is None
 
-    for ok_strategy in ("deterministic", "finisher", "critic"):
+    for ok_strategy in ("verified", "deterministic", "finisher", "critic"):
         spec_strat = SessionSpec(completion_verification_strategy=ok_strategy)
         assert spec_strat.completion_verification_strategy == ok_strategy
 
