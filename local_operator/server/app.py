@@ -65,6 +65,7 @@ from local_operator.server.routes import (
     desktop_claim,
     desktop_code_requests,
     desktop_community,
+    desktop_computer,
     desktop_credentials,
     desktop_guard,
     desktop_hub,
@@ -1941,6 +1942,8 @@ app.include_router(notification_sounds.router)
 # `/utterance` and `/text` children. Literal paths that no template above
 # declares, so declaration order cannot make one swallow them.
 app.include_router(desktop_voice.router)
+# Native Computer Use companion status, signed per-app approvals, and live worker peering.
+app.include_router(desktop_computer.router)
 
 # Install the loop-local work fence before lifespan publishes its reload
 # capability. It drains real request bodies, not just endpoint construction;

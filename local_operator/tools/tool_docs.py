@@ -1581,6 +1581,110 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "action, not a tool op."
         ),
     ),
+    "computer": ToolDocNotes(
+        ops=(
+            ToolDocOp(
+                op="status",
+                blurb=(
+                    "Read-only companion status, permissions, displays, "
+                    "and active lease (never launches)."
+                ),
+            ),
+            ToolDocOp(
+                op="apps",
+                blurb="List windows (operation='list') or focus/launch an approved app.",
+                fields=("operation", "app_id", "window_id"),
+            ),
+            ToolDocOp(
+                op="observe",
+                blurb=(
+                    "Tier 0 AX tree/diff (ax, ax_diff) or Tier 1 single-shot "
+                    "screenshot (window_screenshot, screenshot)."
+                ),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "mode",
+                    "base_observation_id",
+                    "max_depth",
+                    "line_budget",
+                    "scale",
+                    "app_ids",
+                ),
+            ),
+            ToolDocOp(
+                op="act",
+                blurb=(
+                    "Run one validated action bound to observation_id "
+                    "(semantic ax_action preferred over pointer coords)."
+                ),
+                fields=("app_id", "window_id", "action", "settle", "lease_id", "app_ids"),
+            ),
+            ToolDocOp(
+                op="batch",
+                blurb=(
+                    "Run an ordered sequence of pre-verified actions on one "
+                    "approved app; stops at first failure."
+                ),
+                fields=("app_id", "window_id", "actions", "settle", "lease_id", "app_ids"),
+            ),
+            ToolDocOp(
+                op="lease_acquire",
+                blurb=(
+                    "Acquire single-writer desktop lease (mode='input' "
+                    "or opt-in TTL-bounded 'stream')."
+                ),
+                fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids"),
+            ),
+            ToolDocOp(
+                op="lease_release",
+                blurb="Release active desktop lease and stop any capture stream.",
+                fields=("lease_id",),
+            ),
+            ToolDocOp(
+                op="permissions_guide",
+                blurb=(
+                    "Read-only permission state and instructions "
+                    "(never opens windows from agent_tool)."
+                ),
+                fields=("permission",),
+            ),
+            ToolDocOp(
+                op="worker_start",
+                blurb=(
+                    "Launch a steerable background ComputerUseWorker "
+                    "subagent for a multi-step desktop task."
+                ),
+                fields=("goal", "app_id", "window_id", "app_ids", "max_steps"),
+            ),
+            ToolDocOp(
+                op="worker_status",
+                blurb="Peer into a live or finished worker's state and redacted trajectory.",
+                fields=("worker_id", "from_step", "to_step", "tail", "after_seq"),
+            ),
+            ToolDocOp(
+                op="worker_steer",
+                blurb="Steer a running worker mid-flight (instruct, pause, resume, cancel).",
+                fields=("worker_id", "command", "instruction"),
+            ),
+            ToolDocOp(
+                op="worker_stop",
+                blurb="Cancel a worker and immediately release its desktop lease.",
+                fields=("worker_id",),
+            ),
+        ),
+        notes=(
+            "Prefer `browser` for web DOM work and `bash`/`console` for terminal work; "
+            "use `computer` for native desktop apps, OS dialogs, and unpaired real "
+            "browsers. Every call uses `invocation_source='agent_tool'` (strictly zero "
+            "windows and zero focus changes on errors). Policy is default-deny per app "
+            "with a hard non-overridable deny-list (SecurityAgent, LocalAuthentication, "
+            "Keychain, TCC/consent sheets, UAC/Secure Desktop, polkit/pinentry, "
+            "password/secure fields). `app_ids` only narrows authority and never grants "
+            "unapproved apps. Element refs are `e1`, `e2`, ... (no `@`). Canonical keys "
+            "use `meta`/`ctrl`/`alt`/`shift` (never `cmd`/`command`)."
+        ),
+    ),
 }
 
 #: Tool-specific renderers for surfaces that must be BYTE-IDENTICAL to another

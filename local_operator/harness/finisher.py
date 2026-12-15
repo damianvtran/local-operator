@@ -120,6 +120,7 @@ FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
         "integrations",
         "guard",
         "secret",
+        "computer",
         "mcp__desktop_ask_user",
         "desktop_ask_user",
     }

@@ -1,0 +1,460 @@
+"""``lop computer`` CLI subcommand group.
+
+Subcommands:
+* ``lop computer status [--json]`` — strictly read-only host discovery & health
+  status (never launches the companion or triggers permission prompts).
+* ``lop computer start [--path ...]`` — verify and launch the staged companion.
+* ``lop computer stop`` — gracefully terminate the discovered companion PID.
+* ``lop computer permissions [--json] [--wizard]`` — read-only permission
+  status, or open the native drag-to-System-Settings wizard on ``--wizard``.
+* ``lop computer observe --app <app_id> [--window ...] [--mode ...] [--json]``
+* ``lop computer run --app <app_id> --action <json> [--settle none|change|idle] [--json]``
+* ``lop computer approvals list|grant|revoke ...`` — operator CLI approval store management.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from local_operator.computer_use import state as state_store
+from local_operator.computer_use.backend import (
+    ComputerHostClient,
+    ComputerHostError,
+    ComputerHostUnreachable,
+    companion_executable_for,
+    default_staged_companion_path,
+    verify_staged_companion,
+)
+from local_operator.computer_use.policy import ComputerPolicyStore, PolicyError
+from local_operator.computer_use.protocol import (
+    Target,
+    validate_action,
+)
+from local_operator.computer_use.tool import format_ax_tree
+
+
+def _print_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _status_snapshot(root: Path | None = None) -> dict[str, Any]:
+    """Read-only status summary combining host.json liveness, staged probe, and live /status."""
+    liv, record = state_store.liveness(root)
+    staged_path = default_staged_companion_path()
+    probe = verify_staged_companion(staged_path) if staged_path.exists() else None
+    result: dict[str, Any] = {
+        "liveness": liv.value,
+        "state_path": str(state_store.state_path(root)),
+        "host": record.model_dump(mode="json") if record is not None else None,
+        "staged": {
+            "path": str(staged_path),
+            "exists": staged_path.exists(),
+            "verified": probe.ok if probe is not None else False,
+            "version": probe.version if probe is not None else "",
+            "bundle_id": probe.bundle_id if probe is not None else "",
+            "cdhash": probe.cdhash if probe is not None else None,
+            "error": probe.error if (probe is not None and not probe.ok) else "",
+        },
+        "live_status": None,
+    }
+    # Never print session_key in CLI status output!
+    if isinstance(result["host"], dict):
+        result["host"].pop("session_key", None)
+
+    if liv is not state_store.Liveness.ABSENT:
+        client = ComputerHostClient(root)
+        try:
+            live = asyncio.run(client.status(session_id="cli-status", timeout_s=3.0))
+            result["live_status"] = live.model_dump(mode="json")
+        except (ComputerHostUnreachable, ComputerHostError) as exc:
+            result["live_error"] = str(exc)
+    return result
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    snap = _status_snapshot()
+    if getattr(args, "json", False):
+        _print_json(snap)
+        return 0
+    print(f"Local Operator Computer status: {snap['liveness']}")
+    staged = snap["staged"]
+    if staged["exists"]:
+        status_str = (
+            f"verified (v{staged['version']})"
+            if staged["verified"]
+            else f"unverified ({staged['error']})"
+        )
+        print(f"Staged companion: {staged['path']} [{status_str}]")
+        if staged.get("cdhash"):
+            print(f"Code hash (cdhash): {staged['cdhash']}")
+    else:
+        print(f"Staged companion: not installed ({staged['path']})")
+
+    host = snap.get("host")
+    if host:
+        print(
+            f"Host record: pid={host['pid']} port={host['port']} "
+            f"instance={host['instance_id']} proto={host['proto']}"
+        )
+    live = snap.get("live_status")
+    if live:
+        perms = live.get("permissions", {})
+        print(
+            "Permissions: "
+            f"accessibility={perms.get('accessibility', 'unknown')}, "
+            f"screen_recording={perms.get('screen_recording', 'unknown')}, "
+            f"microphone={perms.get('microphone', 'unknown')}, "
+            f"input={perms.get('input', 'unknown')}"
+        )
+        print(
+            f"Capture tier: {live.get('capture_tier', 0)} · "
+            f"Listening: {live.get('listening', False)} · "
+            f"Active lease: {(live.get('active_lease') or {}).get('lease_id', 'none')}"
+        )
+    elif snap.get("live_error"):
+        print(f"Live probe: {snap['live_error']}")
+    return 0
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    companion_path = (
+        Path(args.path) if getattr(args, "path", None) else default_staged_companion_path()
+    )
+    client = ComputerHostClient(companion_path=companion_path)
+    try:
+        state = asyncio.run(client.launch_staged_companion())
+    except ComputerHostUnreachable as exc:
+        print(f"Failed to start Local Operator Computer: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        out = state.model_dump(mode="json")
+        out.pop("session_key", None)
+        _print_json({"ok": True, "host": out})
+    else:
+        print(
+            f"Local Operator Computer started (pid={state.pid}, port={state.port}, "
+            f"instance={state.instance_id})."
+        )
+    return 0
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    record = state_store.read()
+    if record is None or not state_store.pid_alive(record.pid):
+        state_store.remove()
+        if getattr(args, "json", False):
+            _print_json({"ok": True, "stopped": False, "reason": "not_running"})
+        else:
+            print("Local Operator Computer is not running.")
+        return 0
+
+    try:
+        os.kill(record.pid, signal.SIGTERM)
+    except OSError as exc:
+        print(f"Could not signal pid {record.pid}: {exc}", file=sys.stderr)
+        return 1
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and state_store.pid_alive(record.pid):
+        time.sleep(0.1)
+
+    still_alive = state_store.pid_alive(record.pid)
+    if not still_alive:
+        state_store.remove()
+    if getattr(args, "json", False):
+        _print_json({"ok": not still_alive, "stopped": not still_alive, "pid": record.pid})
+    else:
+        if still_alive:
+            print(f"Sent SIGTERM to pid {record.pid}, but process is still exiting.")
+        else:
+            print(f"Stopped Local Operator Computer (pid={record.pid}).")
+    return 0 if not still_alive else 1
+
+
+def launch_permissions_wizard(companion_path: Path | None = None) -> int:
+    """Verify and open the native companion permissions wizard."""
+    target = companion_path or default_staged_companion_path()
+    probe = verify_staged_companion(target)
+    if not probe.ok:
+        print(
+            f"Cannot open permissions wizard: {probe.error} ({target})",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        if sys.platform == "darwin" and target.suffix == ".app":
+            subprocess.Popen(
+                ["/usr/bin/open", "-a", str(target), "--args", "--permissions-wizard"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            exe = companion_executable_for(target)
+            subprocess.Popen(
+                [str(exe), "--permissions-wizard"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except OSError as exc:
+        print(f"Failed to launch permissions wizard: {exc}", file=sys.stderr)
+        return 1
+    print("Opened Local Operator Computer permissions wizard.")
+    return 0
+
+
+def _cmd_permissions(args: argparse.Namespace) -> int:
+    if getattr(args, "wizard", False):
+        companion = Path(args.path) if getattr(args, "path", None) else None
+        return launch_permissions_wizard(companion)
+    snap = _status_snapshot()
+    live = snap.get("live_status") or {}
+    perms = live.get("permissions") or {
+        "accessibility": "unknown",
+        "screen_recording": "unknown",
+        "microphone": "unknown",
+        "input": "unknown",
+    }
+    payload = {
+        "liveness": snap["liveness"],
+        "staged": snap["staged"],
+        "permissions": perms,
+    }
+    if getattr(args, "json", False):
+        _print_json(payload)
+        return 0
+    print(f"Local Operator Computer permissions (host={snap['liveness']}):")
+    for key in ("accessibility", "screen_recording", "microphone", "input"):
+        print(f"  {key}: {perms.get(key, 'unknown')}")
+    return 0
+
+
+def _cmd_observe(args: argparse.Namespace) -> int:
+    client = ComputerHostClient()
+    policy = ComputerPolicyStore()
+    target = Target(app_id=args.app, window_id=getattr(args, "window", None))
+    decision = policy.evaluate_target(target, session_id="cli-observe")
+    if not decision.allowed:
+        print(f"Policy denied: {decision.reason}", file=sys.stderr)
+        return 1
+    try:
+        obs = asyncio.run(
+            client.observe(
+                target=target,
+                mode=args.mode,
+                session_id="cli-observe",
+                base_observation_id=getattr(args, "base_observation_id", None),
+                max_depth=getattr(args, "max_depth", None),
+                line_budget=getattr(args, "line_budget", None),
+            )
+        )
+    except (ComputerHostUnreachable, ComputerHostError) as exc:
+        print(f"Observe failed: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        out = obs.model_dump(mode="json")
+        if isinstance(out.get("frame"), dict):
+            out["frame"].pop("data_b64", None)
+        _print_json(out)
+    else:
+        print(f"Observation {obs.observation_id} ({obs.target.app_id}, mode={obs.mode})")
+        if obs.tree is not None:
+            print(format_ax_tree(obs.tree))
+        if obs.frame is not None:
+            mv = obs.frame.geometry.model_visible
+            nat = obs.frame.geometry.native
+            print(
+                f"Frame {obs.frame.frame_id}: {mv.width}x{mv.height} "
+                f"(native {nat.width}x{nat.height})"
+            )
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    client = ComputerHostClient()
+    policy = ComputerPolicyStore()
+    target = Target(app_id=args.app, window_id=getattr(args, "window", None))
+    decision = policy.evaluate_target(target, session_id="cli-run")
+    if not decision.allowed:
+        print(f"Policy denied: {decision.reason}", file=sys.stderr)
+        return 1
+    try:
+        raw = json.loads(args.action)
+        parsed = validate_action(raw)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Invalid action JSON: {exc}", file=sys.stderr)
+        return 2
+    try:
+        receipt = asyncio.run(
+            client.act(
+                action=parsed,
+                settle=args.settle,
+                session_id="cli-run",
+                lease_id=getattr(args, "lease_id", None),
+            )
+        )
+    except (ComputerHostUnreachable, ComputerHostError) as exc:
+        print(f"Run failed: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        _print_json(receipt.model_dump(mode="json"))
+    else:
+        print(
+            f"Action {receipt.action_kind}: ok={receipt.ok} ({receipt.elapsed_ms:.1f}ms) "
+            f"{receipt.details or ''}".strip()
+        )
+    return 0 if receipt.ok else 1
+
+
+def _cmd_approvals(args: argparse.Namespace) -> int:
+    store = ComputerPolicyStore()
+    action = getattr(args, "approvals_action", None) or "list"
+    if action == "list":
+        grants = store.list_grants(session_id=getattr(args, "session_id", None))
+        if getattr(args, "json", False):
+            _print_json({"grants": [g.model_dump(mode="json") for g in grants]})
+        else:
+            if not grants:
+                print("No computer-use app approvals recorded (default-deny).")
+            for g in grants:
+                print(
+                    f"- {g.app_id} scope={g.scope} decision={g.decision} "
+                    f"authority={g.authority} id={g.grant_id}"
+                )
+        return 0
+    if action == "grant":
+        try:
+            grant = store.grant(
+                args.app_id,
+                scope=args.scope,
+                authority="operator_cli",
+                session_id=getattr(args, "session_id", None),
+                note=getattr(args, "note", ""),
+            )
+        except PolicyError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            _print_json({"ok": True, "grant": grant.model_dump(mode="json")})
+        else:
+            print(f"Granted {grant.app_id} ({grant.scope}, id={grant.grant_id}).")
+        return 0
+    if action == "revoke":
+        removed = store.revoke(
+            args.app_id,
+            scope=getattr(args, "scope", None),
+            session_id=getattr(args, "session_id", None),
+        )
+        if getattr(args, "json", False):
+            _print_json({"ok": True, "removed": removed})
+        else:
+            print(f"Revoked {removed} grant(s) for {args.app_id}.")
+        return 0
+    return 2
+
+
+def register(subparsers: "argparse._SubParsersAction[Any]", help_locale: str | None = None) -> None:
+    """Register ``lop computer`` subcommands on the top-level CLI parser."""
+    del help_locale
+    parser = subparsers.add_parser(
+        "computer",
+        help="Inspect and control the Local Operator Computer native companion",
+    )
+    actions = parser.add_subparsers(dest="computer_command")
+
+    p_status = actions.add_parser("status", help="Show companion status (read-only)")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_start = actions.add_parser("start", help="Verify and launch the staged companion")
+    p_start.add_argument("--path", default=None, help="Override staged companion path")
+    p_start.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_stop = actions.add_parser("stop", help="Stop the running companion process")
+    p_stop.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_perms = actions.add_parser(
+        "permissions", help="Show companion permissions or launch drag-to-Settings wizard"
+    )
+    p_perms.add_argument("--wizard", action="store_true", help="Open native permissions wizard")
+    p_perms.add_argument("--path", default=None, help="Override staged companion path")
+    p_perms.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_obs = actions.add_parser("observe", help="Observe an approved target application")
+    p_obs.add_argument("--app", required=True, help="Target app bundle/process id")
+    p_obs.add_argument("--window", default=None, help="Optional window id")
+    p_obs.add_argument(
+        "--mode",
+        default="ax",
+        choices=("ax", "ax_diff", "window_screenshot", "screenshot"),
+        help="Observation mode (default: ax)",
+    )
+    p_obs.add_argument("--base-observation-id", default=None)
+    p_obs.add_argument("--max-depth", type=int, default=None)
+    p_obs.add_argument("--line-budget", type=int, default=None)
+    p_obs.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_run = actions.add_parser("run", help="Execute one validated action on an approved app")
+    p_run.add_argument("--app", required=True, help="Target app bundle/process id")
+    p_run.add_argument("--window", default=None, help="Optional window id")
+    p_run.add_argument("--action", required=True, help="Action JSON object")
+    p_run.add_argument("--lease-id", default=None, help="Active lease id")
+    p_run.add_argument(
+        "--settle",
+        default="change",
+        choices=("none", "change", "idle"),
+        help="Settle mode",
+    )
+    p_run.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_app = actions.add_parser("approvals", help="Manage signed per-app computer-use approvals")
+    app_sub = p_app.add_subparsers(dest="approvals_action")
+    p_al = app_sub.add_parser("list", help="List active approvals")
+    p_al.add_argument("--session-id", default=None)
+    p_al.add_argument("--json", action="store_true")
+    p_ag = app_sub.add_parser("grant", help="Grant approval for an application")
+    p_ag.add_argument("app_id", help="Application bundle/process id")
+    p_ag.add_argument("--scope", default="persistent", choices=("session", "persistent"))
+    p_ag.add_argument("--session-id", default=None)
+    p_ag.add_argument("--note", default="")
+    p_ag.add_argument("--json", action="store_true")
+    p_ar = app_sub.add_parser("revoke", help="Revoke approval for an application")
+    p_ar.add_argument("app_id", help="Application bundle/process id")
+    p_ar.add_argument("--scope", default=None, choices=("session", "persistent"))
+    p_ar.add_argument("--session-id", default=None)
+    p_ar.add_argument("--json", action="store_true")
+
+
+def main(args: argparse.Namespace) -> int:
+    """Dispatch ``lop computer <subcommand>``."""
+    sub = getattr(args, "computer_command", None) or "status"
+    if sub == "status":
+        return _cmd_status(args)
+    if sub == "start":
+        return _cmd_start(args)
+    if sub == "stop":
+        return _cmd_stop(args)
+    if sub == "permissions":
+        return _cmd_permissions(args)
+    if sub == "observe":
+        return _cmd_observe(args)
+    if sub == "run":
+        return _cmd_run(args)
+    if sub == "approvals":
+        return _cmd_approvals(args)
+    print(f"Unknown computer subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
+__all__ = ["launch_permissions_wizard", "main", "register"]

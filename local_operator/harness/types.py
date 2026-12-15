@@ -3270,6 +3270,11 @@ class ToolContext(BaseModel):
     # acknowledged. ``None`` (bare tool tests, hosts without a session) degrades
     # to exactly the shipped behaviour: the result is the notice.
     journal_send_notice: Any | None = None
+    #: Session-owned ComputerUseWorkerController (``computer_use.worker``).
+    #: Excluded from wire serialization and bound per turn by Session so
+    #: direct leases and steerable background computer-use workers outlive
+    #: individual tool calls and clean up deterministically on turn end/dispose.
+    computer_worker: Any | None = Field(default=None, exclude=True, repr=False)
 
 
 ToolExecuteFn = Callable[

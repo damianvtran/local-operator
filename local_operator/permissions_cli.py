@@ -155,9 +155,80 @@ def _optin_line(app_team: str | None) -> str:
     return _t(_k.status_optin_off())
 
 
+def _computer_companion_lines() -> list[str]:
+    """Read-only companion status section for ``lop permissions status``.
+
+    Strictly non-mutating and non-prompting: reads ``host.json`` and checks
+    staged bundle presence without launching any process or triggering OS
+    permission prompts. Queries loopback ``/status`` ONLY when a live host
+    record already exists.
+    """
+    import asyncio
+
+    from local_operator.computer_use import state as computer_state
+    from local_operator.computer_use.backend import (
+        ComputerHostClient,
+        ComputerHostError,
+        ComputerHostUnreachable,
+        default_staged_companion_path,
+    )
+
+    lines: list[str] = ["", f"Local Operator Computer ({computer_state.BUNDLE_ID}):"]
+    staged = default_staged_companion_path()
+    staged_state = "installed" if staged.exists() else "not installed"
+    lines.append(f"  Staged bundle: {staged} ({staged_state})")
+
+    liv, record = computer_state.liveness()
+    if record is not None and liv is not computer_state.Liveness.ABSENT:
+        lines.append(
+            f"  Companion host: {liv.value} (pid={record.pid}, port={record.port}, "
+            f"version={record.app_version or 'unknown'})"
+        )
+        try:
+            client = ComputerHostClient()
+            live = asyncio.run(client.status(session_id="permissions-status", timeout_s=2.0))
+            perms = live.permissions
+            lines.append(
+                f"  Permissions: accessibility={perms.accessibility}, "
+                f"screen_recording={perms.screen_recording}, "
+                f"microphone={perms.microphone}, input={perms.input}"
+            )
+            lines.append(
+                f"  Capture tier: {live.capture_tier}, "
+                f"listening: {'on' if live.listening else 'off'}"
+            )
+        except (ComputerHostUnreachable, ComputerHostError, RuntimeError):
+            lines.append("  Permissions: host record present, live /status unreachable")
+    else:
+        lines.append("  Companion host: not running")
+        lines.append(
+            "  Permissions: unavailable while companion is stopped "
+            "(run 'lop permissions wizard')"
+        )
+    return lines
+
+
+def _wizard(args: argparse.Namespace) -> int:
+    """Open the verified native Local Operator Computer drag-to-Settings wizard."""
+    from pathlib import Path
+
+    from local_operator.computer_use.cli import launch_permissions_wizard
+
+    raw_path = getattr(args, "path", None)
+    path = Path(raw_path) if raw_path else None
+    ok, message = launch_permissions_wizard(path)
+    if not ok:
+        print(message, file=sys.stderr)
+        return 1
+    print(message)
+    return 0
+
+
 def _status() -> int:
     if sys.platform != "darwin":
         print(_t(_k.status_not_macos()))
+        for line in _computer_companion_lines():
+            print(line)
         return 0
     info = procname.runtime_identity()
     flavor = info.get("flavor")
@@ -203,6 +274,8 @@ def _status() -> int:
         else:
             print(_t(_k.status_screen_unknown()))
     print(_t(_k.status_scope()))
+    for line in _computer_companion_lines():
+        print(line)
     print(_t(_k.status_guide(path=_guide_path())))
     return 0
 
@@ -338,10 +411,12 @@ def _setup() -> int:
 
 
 def permissions_command(args: argparse.Namespace) -> int:
-    """Dispatch ``lop permissions <status|setup>``; bare ``permissions`` is ``status``."""
+    """Dispatch ``lop permissions <status|setup|wizard>``; bare ``permissions`` is ``status``."""
     action = getattr(args, "permissions_command", None) or "status"
     if action == "setup":
         return _setup()
+    if action == "wizard":
+        return _wizard(args)
     return _status()
 
 
@@ -353,6 +428,11 @@ def register(subparsers: "argparse._SubParsersAction[Any]", help_locale: str | N
     actions = parser.add_subparsers(dest="permissions_command")
     actions.add_parser("status", help=_k.help_status().envelope(locale=help_locale)["text"])
     actions.add_parser("setup", help=_k.help_setup().envelope(locale=help_locale)["text"])
+    wizard_parser = actions.add_parser(
+        "wizard",
+        help="Open the native Local Operator Computer drag-to-Settings permissions wizard",
+    )
+    wizard_parser.add_argument("--path", default=None, help="Override staged companion path")
 
 
 __all__ = ["permissions_command", "register"]

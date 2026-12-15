@@ -1435,6 +1435,11 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     permissions_cli.register(subparsers, help_locale)
 
+    # Local Operator Computer companion CLI (`lop computer ...`).
+    from local_operator.computer_use import cli as computer_cli
+
+    computer_cli.register(subparsers, help_locale)
+
     # Browser bridge command: lazy for the same reason as mobile. Ordinary CLI
     # startup must not pull Starlette/uvicorn in just to render --help.
     browser_parser = subparsers.add_parser(
@@ -19780,6 +19785,10 @@ def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
         from local_operator import permissions_cli
 
         return permissions_cli.permissions_command(args)
+    if sub == "computer":
+        from local_operator.computer_use import cli as computer_cli
+
+        return computer_cli.main(args)
     if sub == "disk":
         from local_operator.disk_cli import main as disk_main
 
@@ -20390,6 +20399,7 @@ def main() -> int:
             "operator",
             "pair",
             "permissions",
+            "computer",
             "disk",
             "sound",
         ):
