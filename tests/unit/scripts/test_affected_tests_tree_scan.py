@@ -719,7 +719,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/harness_import/test_pagination.py:337 calls `os.listdir` in
 #: `_denied` to verify directory permissions only on mock harness directories
 #: under `tmp_path/home` (lines 899, 984, 1006), never scanning product code.
-_UNSEEN_WALKS = 449
+#: 449 -> 452 after #5295 (546f714a1105, 2026-12-14):
+#: tests/unit/harness_import/test_antigravity_titles.py (lines 74, 79) and
+#: tests/unit/harness_import/test_sidebar_titles.py (line 152) call `iterdir()`
+#: only on synthetic `tmp_path` fixture/config directories, never scanning
+#: product code.
+_UNSEEN_WALKS = 452
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
