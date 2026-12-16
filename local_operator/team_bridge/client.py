@@ -2984,9 +2984,10 @@ _CROSSING_INBOUND_ID_RE = re.compile(CROSSING_INBOUND_APPROVAL_ID_PATTERN)
 
 
 def _require_crossing_conversation_id(conversation_id: str) -> str:
-    if not isinstance(conversation_id, str) or _CROSSING_CONVERSATION_ID_RE.fullmatch(
-        conversation_id
-    ) is None:
+    if (
+        not isinstance(conversation_id, str)
+        or _CROSSING_CONVERSATION_ID_RE.fullmatch(conversation_id) is None
+    ):
         raise ValueError("invalid conversation_id")
     return conversation_id
 
@@ -2998,10 +2999,7 @@ def _require_crossing_request_id(request_id: str) -> str:
 
 
 def _require_crossing_outbound_id(approval_id: str) -> str:
-    if (
-        not isinstance(approval_id, str)
-        or _CROSSING_OUTBOUND_ID_RE.fullmatch(approval_id) is None
-    ):
+    if not isinstance(approval_id, str) or _CROSSING_OUTBOUND_ID_RE.fullmatch(approval_id) is None:
         raise ValueError("invalid crossing outbound approval_id")
     return approval_id
 
@@ -3015,26 +3013,30 @@ def _require_crossing_inbound_id(approval_id: str) -> str:
 def _conversation_binds_endpoint_avatar(
     conversation: Any, sender_account_id: str, endpoint: tuple[str, str]
 ) -> bool:
-    """Whether a conversation's ``members`` view publishes ``endpoint`` for this sender.
+    """Whether an external Crossing conversation's active ``members`` binds ``endpoint``.
 
     Used as the cross-tenant fallback in :meth:`TeamBridgeClient._endpoint_belongs_to`
     when an external agent sender in a Crossing shared channel is not present in
-    the viewer's single-organization directory.
+    the viewer's single-organization directory. Requires ``external: true`` on the
+    conversation and ``state == "active"`` on the agent member row so removed,
+    left, or invited agents cannot authorize avatar fetches.
     """
 
-    members = conversation.get("members") if isinstance(conversation, Mapping) else None
+    if not isinstance(conversation, Mapping) or conversation.get("external") is not True:
+        return False
+    members = conversation.get("members")
     if not isinstance(members, list):
         return False
     for member in members:
         if not isinstance(member, Mapping):
             continue
+        if member.get("state") != "active":
+            continue
         if member.get("kind") != "agent" or member.get("account_id") != sender_account_id:
             continue
         if member.get("endpoint_id") != endpoint[0]:
             continue
-        v = parse_avatar_version(
-            member.get("avatar_url"), kind="endpoint", target_id=endpoint[0]
-        )
+        v = parse_avatar_version(member.get("avatar_url"), kind="endpoint", target_id=endpoint[0])
         if v == endpoint[1]:
             return True
     return False
@@ -8356,7 +8358,7 @@ class TeamBridgeClient:
         conversation_id: str,
         *,
         tenant_id: str | None = None,
-        local_name: str | EllipsisType = ...,
+        local_name: str | None | EllipsisType = ...,
         topic: str | None | EllipsisType = ...,
         expected_account_id: str | None = None,
         access: OAuthAccess | None = None,

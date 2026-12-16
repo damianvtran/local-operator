@@ -2398,8 +2398,30 @@ def _tenant_connected(view: Mapping[str, Any], tenant_id: str) -> bool:
     )
 
 
+def _row_is_held(row: Mapping[str, Any]) -> bool:
+    """Whether a message row is server-held (``awaiting_review`` / ``held``)."""
+    if row.get("hold_class") == "awaiting_review":
+        return True
+    if row.get("agent_delivery_status") == "held":
+        return True
+    body_state = row.get("body_state")
+    return isinstance(body_state, Mapping) and body_state.get("state") == "held"
+
+
+def _scrub_held_message_rows(rows: Sequence[Any]) -> None:
+    """Strip plaintext and attachment descriptors from any server-held message row (S-3)."""
+    for row in rows:
+        if not isinstance(row, dict) or not _row_is_held(row):
+            continue
+        row["body"] = None
+        for key in ("attachments", "files", "files_hash", "vault_items"):
+            row.pop(key, None)
+        reduced = _hub_body_state(row.get("body_state"))
+        row["body_state"] = reduced if reduced is not None else {"state": "held"}
+
+
 def _payload_is_external(runtime: BridgeRuntime, channel_id: str, payload: Any) -> bool:
-    """Detect whether a conversation list/history/thread payload touches an external channel.
+    """Detect whether a conversation list/history/thread/react payload touches an external channel.
 
     Records every observed external ``bcv_`` id on ``runtime.external_conversation_ids``
     and sets ``runtime.run_external_read_tainted = True`` when external content is
@@ -2408,22 +2430,29 @@ def _payload_is_external(runtime: BridgeRuntime, channel_id: str, payload: Any) 
     is_external = bool(channel_id and channel_id in runtime.external_conversation_ids)
     viewer_tenant = str(getattr(runtime, "tenant_id", "") or "")
     if isinstance(payload, Mapping):
-        if payload.get("external") is True:
+        if payload.get("external") is True or isinstance(payload.get("connected_tenants"), list):
             is_external = True
-        conv = payload.get("conversation")
-        if isinstance(conv, Mapping) and conv.get("external") is True:
-            is_external = True
-            cid = conv.get("id")
-            if isinstance(cid, str) and _CONVERSATION_ID.fullmatch(cid):
-                runtime.external_conversation_ids.add(cid)
-        convs = payload.get("conversations")
-        if isinstance(convs, list):
-            for row in convs:
-                if isinstance(row, Mapping) and row.get("external") is True:
-                    is_external = True
-                    cid = row.get("id")
-                    if isinstance(cid, str) and _CONVERSATION_ID.fullmatch(cid):
-                        runtime.external_conversation_ids.add(cid)
+        for nested_key in ("conversation", "channel"):
+            conv = payload.get(nested_key)
+            if isinstance(conv, Mapping) and (
+                conv.get("external") is True or isinstance(conv.get("connected_tenants"), list)
+            ):
+                is_external = True
+                cid = conv.get("id")
+                if isinstance(cid, str) and _CONVERSATION_ID.fullmatch(cid):
+                    runtime.external_conversation_ids.add(cid)
+        for list_key in ("conversations", "channels"):
+            convs = payload.get(list_key)
+            if isinstance(convs, list):
+                for row in convs:
+                    if isinstance(row, Mapping) and (
+                        row.get("external") is True
+                        or isinstance(row.get("connected_tenants"), list)
+                    ):
+                        is_external = True
+                        cid = row.get("id") or row.get("conversation_id")
+                        if isinstance(cid, str) and _CONVERSATION_ID.fullmatch(cid):
+                            runtime.external_conversation_ids.add(cid)
         msg_rows: list[Any] = []
         for key in ("messages", "replies"):
             items = payload.get(key)
@@ -2449,6 +2478,28 @@ def _payload_is_external(runtime: BridgeRuntime, channel_id: str, payload: Any) 
                 stid = sender.get("tenant_id")
                 if isinstance(stid, str) and stid and viewer_tenant and stid != viewer_tenant:
                     is_external = True
+        # Reaction summaries may list reacting accounts with cross-tenant tenant_id.
+        reactions = payload.get("reactions")
+        if isinstance(reactions, list):
+            for rx in reactions:
+                if not isinstance(rx, Mapping):
+                    continue
+                for key in ("tenant_id", "sender_tenant_id"):
+                    rtid = rx.get(key)
+                    if isinstance(rtid, str) and rtid and viewer_tenant and rtid != viewer_tenant:
+                        is_external = True
+                reactors = rx.get("reactors") or rx.get("users")
+                if isinstance(reactors, list):
+                    for actor in reactors:
+                        if isinstance(actor, Mapping):
+                            atid = actor.get("tenant_id")
+                            if (
+                                isinstance(atid, str)
+                                and atid
+                                and viewer_tenant
+                                and atid != viewer_tenant
+                            ):
+                                is_external = True
     if is_external:
         if channel_id and _CONVERSATION_ID.fullmatch(channel_id):
             runtime.external_conversation_ids.add(channel_id)
@@ -2652,9 +2703,11 @@ async def _shared_conversations(
         return _error(
             f"could not list shared conversations: {_failure_text(failure)}", code="list_failed"
         )
+    external_taint = _payload_is_external(runtime, "", result)
     return {
         "ok": True,
         "state": "ok",
+        **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
         "content": f"{BRIDGE_UNTRUSTED_CLAUSE}\n\n{json.dumps(result, ensure_ascii=False)}",
     }
 
@@ -2708,13 +2761,16 @@ async def _shared_history(
                 shared_rows.extend(result[key])
         if isinstance(result.get("root"), dict):
             shared_rows.append(result["root"])
+        _scrub_held_message_rows(shared_rows)
         _mark_non_member_senders(shared_rows)
     vault_note = _vault_items_note(result)
     external_taint = _payload_is_external(runtime, channel_id, result)
     return {
         "ok": True,
         "state": "ok",
-        **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
+        **(
+            {EXTERNAL_READ_TAINT_KEY: True, "conversation_id": channel_id} if external_taint else {}
+        ),
         # ``content`` stays the RAW page: it persists in ``details`` and is what a
         # human's renderer reads. The bounded copy is the private key, popped by
         # ``_execute`` before details is built — exactly the ``_IMAGES_KEY`` rule.
@@ -5375,10 +5431,16 @@ async def execute_bridge(
             return _error(
                 f"the reaction did not confirm: {_failure_text(failure)}", code="react_failed"
             )
+        external_taint = _payload_is_external(runtime, channel_id, result)
         return {
             "ok": True,
             "state": "removed" if params.remove else "reacted",
             "message_id": params.message_id,
+            **(
+                {EXTERNAL_READ_TAINT_KEY: True, "conversation_id": channel_id}
+                if external_taint
+                else {}
+            ),
             # Labels in reaction summaries are member-authored external data,
             # just like a history sender label: keep the untrusted framing.
             "content": f"{BRIDGE_UNTRUSTED_CLAUSE}\n\n{json.dumps(result, ensure_ascii=False)}",
@@ -5422,9 +5484,15 @@ async def execute_bridge(
         # Bodies are external content even when the sender is a teammate's
         # agent: the same untrusted wrap as take_up. Unadmitted messages carry
         # ``body: null`` — metadata only — and stay that way (no local cache).
+        external_taint = _payload_is_external(runtime, channel_id, result)
         if isinstance(result, dict) and isinstance(result.get("messages"), list):
+            _scrub_held_message_rows(result["messages"])
             restored = await _restore_own_bodies(
-                runtime, channel_id, result["messages"], endpoint_id
+                runtime,
+                channel_id,
+                result["messages"],
+                endpoint_id,
+                is_external_channel=external_taint,
             )
             await _settle_read_bodies(runtime, channel_id, result["messages"], restored)
             await _annotate_body_state(runtime, result["messages"])
@@ -5443,13 +5511,16 @@ async def execute_bridge(
         resolved_keys: dict[str, Any] = (
             resolution.result_keys(resolved_from_name) if resolution is not None else {}
         )
-        external_taint = _payload_is_external(runtime, channel_id, result)
         return {
             "ok": True,
             "state": "ok",
             "channel_name": _result_channel_name(runtime, channel_id, resolution, None),
             **resolved_keys,
-            **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
+            **(
+                {EXTERNAL_READ_TAINT_KEY: True, "conversation_id": channel_id}
+                if external_taint
+                else {}
+            ),
             # See _shared_history: content is the RAW page (details keeps it, for a
             # human's renderer) and the model-facing copy rides the private key. File
             # blocks go on the MODEL copy only: they are fetched sender content, and
@@ -5499,6 +5570,7 @@ async def execute_bridge(
         # Images too (R1-02): the channel timeline excludes replies, so this
         # is the ONLY read through which a reply's admitted images can reach
         # the agent — same caption, same fresh context fetch, same budget.
+        external_taint = _payload_is_external(runtime, channel_id, result)
         thread_rows: list[Any] = []
         root = result.get("root") if isinstance(result, dict) else None
         if isinstance(result, dict):
@@ -5507,7 +5579,14 @@ async def execute_bridge(
             replies = result.get("replies")
             if isinstance(replies, list):
                 thread_rows.extend(replies)
-        restored = await _restore_own_bodies(runtime, channel_id, thread_rows, endpoint_id)
+        _scrub_held_message_rows(thread_rows)
+        restored = await _restore_own_bodies(
+            runtime,
+            channel_id,
+            thread_rows,
+            endpoint_id,
+            is_external_channel=external_taint,
+        )
         await _settle_read_bodies(
             runtime, channel_id, thread_rows, restored, thread=(thread_root_id, root)
         )
@@ -5522,11 +5601,14 @@ async def execute_bridge(
         files = await _history_files(
             runtime, channel_id, {"messages": thread_rows}, endpoint_id, file_states
         )
-        external_taint = _payload_is_external(runtime, channel_id, result)
         return {
             "ok": True,
             "state": "ok",
-            **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
+            **(
+                {EXTERNAL_READ_TAINT_KEY: True, "conversation_id": channel_id}
+                if external_taint
+                else {}
+            ),
             # See _shared_history: content is the RAW page (details keeps it, for a
             # human's renderer) and the model-facing copy rides the private key. File
             # blocks go on the MODEL copy only: they are fetched sender content, and
@@ -5613,7 +5695,12 @@ OWN_BODY_FETCH_MAX = 25
 
 
 async def _restore_own_bodies(
-    runtime: BridgeRuntime, channel_id: str, rows: list[Any], endpoint_id: str
+    runtime: BridgeRuntime,
+    channel_id: str,
+    rows: list[Any],
+    endpoint_id: str,
+    *,
+    is_external_channel: bool = False,
 ) -> set[str]:
     """Fill ``body`` on the agent rows THIS account authored, in place.
 
@@ -5651,8 +5738,30 @@ async def _restore_own_bodies(
     import asyncio
 
     own = getattr(runtime.owner, "account_id", "")
+    own_tenant = str(getattr(runtime, "tenant_id", "") or getattr(runtime.owner, "tenant_id", ""))
+    channel_external = bool(is_external_channel or channel_id in runtime.external_conversation_ids)
     if not own:
         return set()
+
+    def _same_org_own_agent_row(row: Mapping[str, Any]) -> bool:
+        if _row_is_held(row):
+            return False
+        sender = row.get("sender")
+        if not isinstance(sender, Mapping):
+            return False
+        row_tid = sender.get("tenant_id")
+        if not isinstance(row_tid, str) or not row_tid:
+            row_tid = row.get("sender_tenant_id")
+        if isinstance(row_tid, str) and row_tid:
+            if own_tenant and row_tid != own_tenant:
+                return False
+        elif channel_external or row.get("external") is True:
+            # On external Crossing channels, require explicit same-org tenant
+            # proof before reading back an agent row so a dual-org agent in an
+            # external partner tenant never bypasses screening/holds (S-3).
+            return False
+        return True
+
     wanted = [
         row
         for row in rows
@@ -5667,6 +5776,7 @@ async def _restore_own_bodies(
         # post even if a hub mislabelled its participant, and an app's text is
         # never this account's own authority to read back unscreened.
         and sender_class(row["sender"].get("kind"), row.get("origin")) == "agent"
+        and _same_org_own_agent_row(row)
     ][:OWN_BODY_FETCH_MAX]
     if not wanted:
         return set()
@@ -5684,6 +5794,19 @@ async def _restore_own_bodies(
             except Exception:  # noqa: BLE001 — the hub's null stands; never a crash
                 return
         if not isinstance(served, dict) or served.get("message_id") != row["id"]:
+            return
+        if _row_is_held(served):
+            return
+        served_tid = served.get("sender_tenant_id")
+        if not isinstance(served_tid, str) or not served_tid:
+            served_sender = served.get("sender")
+            if isinstance(served_sender, Mapping):
+                served_tid = served_sender.get("tenant_id")
+        if isinstance(served_tid, str) and served_tid and own_tenant and served_tid != own_tenant:
+            return
+        if (channel_external or served.get("external") is True) and (
+            not isinstance(served_tid, str) or not own_tenant or served_tid != own_tenant
+        ):
             return
         text = served.get("body")
         try:
@@ -5989,6 +6112,9 @@ async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
     for row in rows:
         if not isinstance(row, dict):
             continue
+        # Defense-in-depth (S-3): held rows never keep stray plaintext or drop body_state.
+        if _row_is_held(row):
+            _scrub_held_message_rows([row])
         if row.get("body") is not None:
             row.pop("body_state", None)
             continue
@@ -6871,9 +6997,9 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         call_approval_tier=lambda args: (
             community_approval_tier(str(args.get("op")))
             if str(args.get("op")) in COMMUNITY_OPS
-            else "read"
-            if str(args.get("op")) in (*READ_OPS, *CROSSING_READ_OPS, "ack")
-            else "write"
+            else (
+                "read" if str(args.get("op")) in (*READ_OPS, *CROSSING_READ_OPS, "ack") else "write"
+            )
         ),
         concurrency="exclusive",
         interruptible=True,

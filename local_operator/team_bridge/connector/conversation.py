@@ -435,24 +435,25 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
     label = _one_line(metadata.conversation_label) or metadata.conversation_id
     sender = _one_line(metadata.sender_label) or "unknown"
     kind = "Thread reply" if metadata.thread_root_id else "Channel message"
+    if metadata.external_channel:
+        from ..types import format_external_organization
+
+        tenant_label = format_external_organization(metadata.sender_tenant_name)
+    else:
+        tenant_label = "same tenant"
     # A 1:1 DM has no conversation NAME: printing the raw ``bcv_`` id as if it
     # were one reads like a channel (E2E round 1, Q-2). The live row's
     # conversation kind is the only thing that can say so; when the wire does not
     # carry it, the pre-existing label text is kept verbatim.
     if metadata.conversation_kind == "dm" and not metadata.thread_root_id:
-        header = f"Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"Direct message · from {sender} ({metadata.sender_kind}, {tenant_label})"
     elif metadata.conversation_kind == "dm":
         # A DM thread reply keeps the thread framing AND says it is a direct
         # message (round 6, n1): dropping the conversation entirely left nothing
         # in the header to distinguish it from a channel thread.
-        header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
-    elif metadata.external_channel:
-        from ..types import format_external_organization
-
-        ext_org = format_external_organization(metadata.sender_tenant_name)
-        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, {ext_org})"
+        header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, {tenant_label})"
     else:
-        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, {tenant_label})"
     # ONE home for the untrusted clause: the shipped constant, verbatim.
     # Installed organization integration apps carry the dedicated app clause so
     # an alert/webhook is never mislabelled as a colleague's agent while
@@ -3363,6 +3364,16 @@ async def _resolve_v10_screening_context(
             sender_account_id=sender_account_id,
             prompt_sender_kind=prompt_sender_kind,
         )
+    if is_external:
+        # Cross-tenant isolation (S-3/S-6): external Crossing messages are
+        # screened cold with zero same-org context backfill so external
+        # participants are never mislabeled teammate_*/recipient_owner_history,
+        # dual-org posts never trigger ongoing_bidirectional softening, and
+        # server-held external rows never enter DisplayBodyStore.
+        item["trust_tier"] = trust_tier
+        item["continuity"] = "cold_start"
+        item["screening_context_items"] = []
+        return
     owner_key = _owner_key(owner)
     display_store = DisplayBodyStore(config_dir)
     target_items = 5 if ref.thread_root_id else 4
@@ -3414,6 +3425,32 @@ async def _resolve_v10_screening_context(
                 if row.get("conversation_id", ref.conversation_id) != ref.conversation_id:
                     continue
                 if _hub_row_deleted(row):
+                    continue
+                # Defense-in-depth (S-3/S-6): never ingest held or cross-tenant
+                # rows into same-org v10 screening context.
+                row_body_state = row.get("body_state")
+                if (
+                    row.get("hold_class") == "awaiting_review"
+                    or row.get("agent_delivery_status") == "held"
+                    or (
+                        isinstance(row_body_state, Mapping)
+                        and row_body_state.get("state") == "held"
+                    )
+                    or row.get("external") is True
+                ):
+                    continue
+                raw_row_sender = row.get("sender")
+                row_sender_tid = (
+                    raw_row_sender.get("tenant_id")
+                    if isinstance(raw_row_sender, Mapping)
+                    and isinstance(raw_row_sender.get("tenant_id"), str)
+                    else row.get("sender_tenant_id")
+                )
+                if (
+                    isinstance(row_sender_tid, str)
+                    and row_sender_tid
+                    and row_sender_tid != owner.tenant_id
+                ):
                     continue
                 row_id = row.get("id")
                 row_body = row.get("body")

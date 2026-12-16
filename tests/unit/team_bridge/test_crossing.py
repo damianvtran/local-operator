@@ -35,20 +35,32 @@ from local_operator.session.session import TRIGGER_TYPED, Session
 from local_operator.team_bridge import agent_files
 from local_operator.team_bridge import authority as authority_mod
 from local_operator.team_bridge import client as tb_client
-from local_operator.team_bridge import crossing_ops
+from local_operator.team_bridge import crossing_ops, display_receipt
 from local_operator.team_bridge import events as tb_events
 from local_operator.team_bridge import host as host_mod
-from local_operator.team_bridge import screening, tool as tb_tool
+from local_operator.team_bridge import screening
+from local_operator.team_bridge import tool as tb_tool
 from local_operator.team_bridge.client import BridgeRefusal, TeamBridgeClient
-from local_operator.team_bridge.connector import batch_screen, conversation as conv_connector
+from local_operator.team_bridge.connector import batch_screen
+from local_operator.team_bridge.connector import conversation as conv_connector
 from local_operator.team_bridge.connector.loop import _record_crossing_refresh_hint
-from local_operator.team_bridge.store import OwnerReceipt, OwnerSnapshot, Store, is_owner_principal
+from local_operator.team_bridge.display_bodies import DisplayBodyStore
+from local_operator.team_bridge.store import (
+    OWNER_PRINCIPAL_SHA256,
+    OwnerReceipt,
+    OwnerSnapshot,
+    Store,
+    _owner_key,
+    is_owner_principal,
+    receipt_authority,
+)
 from local_operator.team_bridge.types import (
     ConversationFeedRef,
     crossing_enabled_from_status,
     crossing_unread_counts,
     format_external_organization,
     is_outbound_approval_pending,
+    parse_avatar_version,
     parse_conversation_crossing,
     parse_conversation_ref_value,
     parse_outbound_approval_pending,
@@ -315,12 +327,16 @@ async def test_desktop_feed_publishes_live_crossing_refresh_and_doorbell(tmp_pat
     feed = DesktopFeed(tmp_path)
     sub = feed.subscribe()
     try:
-        feed.publish_team_bridge_crossing(("crossing_request_changed",))
-        frame = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
-        assert isinstance(frame, dict)
-        assert frame["type"] == "team_bridge_crossing"
-        assert frame["payload"]["events"] == ["crossing_request_changed"]
-        assert frame["payload"]["revision"] >= 1
+        feed.publish_team_bridge_crossing(("crossing_request_changed", "crossing_approval_changed"))
+        frame_a = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
+        frame_b = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
+        assert isinstance(frame_a, dict) and isinstance(frame_b, dict)
+        assert {frame_a["type"], frame_b["type"]} == {
+            "crossing_request_changed",
+            "crossing_approval_changed",
+        }
+        assert frame_a["payload"]["revision"] >= 1
+        assert frame_b["payload"]["revision"] > frame_a["payload"]["revision"]
 
         # Prime the feed before the doorbell file is written (startup state).
         feed._approvals_probed_at = 0.0
@@ -334,8 +350,8 @@ async def test_desktop_feed_publishes_live_crossing_refresh_and_doorbell(tmp_pat
         await feed._maybe_emit_approvals()
         frame2 = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
         assert isinstance(frame2, dict)
-        assert frame2["type"] == "team_bridge_crossing"
-        assert frame2["payload"]["events"] == ["crossing_approval_changed"]
+        assert frame2["type"] == "crossing_approval_changed"
+        assert frame2["payload"]["revision"] > frame_b["payload"]["revision"]
     finally:
         feed.unsubscribe(sub)
 
@@ -380,7 +396,7 @@ async def test_client_all_20_crossing_methods_wire_contracts(
     await client.decline_crossing_request(REQ_ID)
     await client.withdraw_crossing_request(REQ_ID, tenant_id=HOST_TENANT)
     await client.resend_crossing_request(REQ_ID, tenant_id=HOST_TENANT)
-    await client.list_crossing_channels(tenant_id=HOST_TENANT, status="active", limit=20)
+    await client.list_crossing_channels(tenant_id=HOST_TENANT, status="open", limit=20)
     await client.get_crossing_channel(CONV_ID, tenant_id=HOST_TENANT)
     await client.update_crossing_channel(
         CONV_ID, tenant_id=HOST_TENANT, local_name="acme-local", topic="Shared topic"
@@ -728,9 +744,7 @@ async def test_connector_fetch_body_respects_awaiting_review_and_held_status() -
 
     class _Held403Client:
         async def conversation_body(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            raise BridgeRefusal(
-                "awaiting_review", "Held for inbound owner review", http_status=403
-            )
+            raise BridgeRefusal("awaiting_review", "Held for inbound owner review", http_status=403)
 
     fetched = await conv_connector._fetch_body(
         _Held403Client(), ref, _owner(), None  # type: ignore[arg-type]
@@ -760,12 +774,18 @@ async def test_connector_fetch_body_respects_awaiting_review_and_held_status() -
 
 def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path: Path) -> None:
     base_schema = tb_tool.BridgeToolParams.model_json_schema()
-    assert tb_tool.extend_bridge_crossing_schema(
-        base_schema, crossing_enabled=False, is_owner_session=True
-    ) is base_schema
-    assert tb_tool.extend_bridge_crossing_schema(
-        base_schema, crossing_enabled=True, is_owner_session=False
-    ) is base_schema
+    assert (
+        tb_tool.extend_bridge_crossing_schema(
+            base_schema, crossing_enabled=False, is_owner_session=True
+        )
+        is base_schema
+    )
+    assert (
+        tb_tool.extend_bridge_crossing_schema(
+            base_schema, crossing_enabled=True, is_owner_session=False
+        )
+        is base_schema
+    )
 
     extended = tb_tool.extend_bridge_crossing_schema(
         base_schema, crossing_enabled=True, is_owner_session=True
@@ -1118,3 +1138,582 @@ def test_agent_bridge_tool_never_calls_approval_endpoints() -> None:
             "inbound-approvals",
         ):
             assert forbidden not in src, f"{mod.__name__} must not reference {forbidden!r}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 1 Remediation Regressions (S-1..S-8, M1..M4, Minors)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_s1_display_receipt_external_wake_card_and_pending_body_taint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-1: validated_display_receipt preserves conversation.external and taints Session."""
+    owner = _owner()
+    carriage = {
+        "bridge_receipt": {
+            "v": 1,
+            "sender": {"name": "Alice", "kind": "human"},
+            "conversation": {"kind": "channel", "label": "partner-hq", "external": True},
+            "attachment_count": 0,
+        },
+        "bridge_receipt_source": {
+            "account_id": owner.account_id,
+            "tenant_id": owner.tenant_id,
+            "endpoint_id": owner.endpoint_id,
+            "conversation_id": CONV_ID,
+            "message_ids": ["bcmsg_ext_wake_1"],
+            "conversation_seq": 9,
+        },
+    }
+    validated = display_receipt.validated_display_receipt(carriage, owner=owner)
+    assert validated["bridge_receipt"]["conversation"]["external"] is True
+    assert be.entry_has_external_read_taint(
+        "message", {"custom_type": be.TEAM_BRIDGE_MESSAGE_TYPE, "details": validated}
+    )
+
+    # Non-boolean external value is rejected fail-closed.
+    bad_carriage = json.loads(json.dumps(carriage))
+    bad_carriage["bridge_receipt"]["conversation"]["external"] = "yes"
+    assert display_receipt.validated_display_receipt(bad_carriage, owner=owner) == {}
+
+    # End-to-end Session._peer_custom_message -> _on_bridge_taint_commit -> owner_turn_witness.
+    monkeypatch.setattr(authority_mod, "authority_fence", lambda runtime: None)
+    monkeypatch.setattr(
+        "local_operator.guardrails.provenance.session_lineage",
+        lambda sid, **kw: ("sess_owner_1", True),
+    )
+
+    def body_hub(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/body"):
+            text = "External body wake"
+            return httpx.Response(
+                200,
+                json={
+                    "msg": "ok",
+                    "result": {
+                        "message_id": "bcmsg_ext_wake_2",
+                        "body": text,
+                        "body_hash": hashlib.sha256(text.encode()).hexdigest(),
+                        "external": True,
+                        "sender_tenant_id": EXT_TENANT,
+                        "sender_kind": "human",
+                        "sender_label": "Alice",
+                        "conversation_name": "partner-hq",
+                    },
+                },
+            )
+        return httpx.Response(200, json={"msg": "ok", "result": {}})
+
+    runtime = _runtime(tmp_path / "s1_a", body_hub)
+    req_cmd = "crossing request partner@acme.io partner-hq"
+    session = _fake_owner_session(owner_text=req_cmd, runtime=runtime)
+    session._config_dir = tmp_path / "s1_a"
+    msg = session._peer_custom_message(
+        "External wake body",
+        {"name": "Alice", **carriage},
+        custom_type=be.TEAM_BRIDGE_MESSAGE_TYPE,
+    )
+    assert msg.details[be.EXTERNAL_READ_TAINT_KEY] is True
+    assert CONV_ID in runtime.external_conversation_ids
+    assert session._run_external_read_taint is True
+    verdict = session.owner_turn_witness(req_cmd)
+    assert verdict.ok is False
+    assert verdict.reason == owner_turn.REASON_EXTERNAL_READ_TAINT
+
+    # Pending body-only wake fetch also taints session & primes external_conversation_ids.
+    runtime2 = _runtime(tmp_path / "s1_b", body_hub)
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda base: True)
+    session2 = _fake_owner_session(owner_text=req_cmd, runtime=runtime2)
+    fetched = await session2._fetch_pending_body(CONV_ID, "bcmsg_ext_wake_2")
+    assert fetched is not None
+    assert session2._run_external_read_taint is True
+    assert runtime2.run_external_read_tainted is True
+    assert CONV_ID in runtime2.external_conversation_ids
+
+
+def test_s2_external_read_taint_blocks_profile_owner_consent_and_foreground_input(
+    tmp_path: Path,
+) -> None:
+    """S-2: external read mid-run blocks privileged owner-prompt and foreground approval gates."""
+    runtime = _runtime(tmp_path, lambda req: httpx.Response(200))
+    session = _fake_owner_session(owner_text="update my assistant agent", runtime=runtime)
+    session._run_owner_consent = True
+    session._run_triggers = {"user"}
+    session._turn_task = object()  # type: ignore[assignment]
+    session._attention_run_token = "run_7"
+
+    from local_operator.session.session import _APPROVAL_RUN
+
+    assert session._profile_owner_consent() is True
+    tok = _APPROVAL_RUN.set((session, "run_7"))
+    try:
+        assert session._has_local_foreground_approval_input() is True
+        # Mid-run external read via runtime mirror blocks BOTH gates immediately.
+        runtime.run_external_read_tainted = True
+        assert session._profile_owner_consent() is False
+        assert session._has_local_foreground_approval_input() is False
+        # Fresh run reset restores clean foreground authority.
+        runtime.run_external_read_tainted = False
+        session._run_external_read_taint = False
+        assert session._profile_owner_consent() is True
+        assert session._has_local_foreground_approval_input() is True
+    finally:
+        _APPROVAL_RUN.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_s3_s4_held_scrubbing_restore_own_guard_and_shared_react_taint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-3 & S-4: held plaintext scrubbing, dual-org restore guard, shared_conversations & react."""
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda base: True)
+    monkeypatch.setattr(host_mod, "owner_fence_refusal", lambda runtime: None)
+    monkeypatch.setattr(authority_mod, "authority_fence", lambda runtime: None)
+    monkeypatch.setattr(authority_mod, "outbound_authority_fence", lambda runtime: None)
+    monkeypatch.setattr(host_mod, "admission_refusal", lambda runtime, *, is_read=False: None)
+
+    body_calls: list[str] = []
+    cross_text = "Dual-org external agent secret"
+    cross_sha = hashlib.sha256(cross_text.encode()).hexdigest()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/body"):
+            body_calls.append(path)
+            return httpx.Response(
+                200,
+                json={
+                    "msg": "ok",
+                    "result": {
+                        "message_id": "bcmsg_12345678",
+                        "body": cross_text,
+                        "body_hash": cross_sha,
+                        "hold_class": "awaiting_review",
+                    },
+                },
+            )
+        if path == f"/v1/messaging/conversations/{CONV_ID}/messages":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": "ok",
+                    "result": {
+                        "external": True,
+                        "messages": [
+                            {
+                                "id": "bcmsg_12345678",
+                                "seq": 1,
+                                "body": None,
+                                "body_hash": cross_sha,
+                                "sender": {
+                                    "account_id": "acc_1",
+                                    "kind": "agent",
+                                    "tenant_id": EXT_TENANT,
+                                },
+                            },
+                            {
+                                "id": "bcmsg_12345679",
+                                "seq": 2,
+                                "body": "LEAKED HELD TEXT",
+                                "body_hash": "d" * 64,
+                                "hold_class": "awaiting_review",
+                                "attachments": [{"id": "batt_1"}],
+                                "files": [{"id": "batt_2"}],
+                                "vault_items": [{"vault_id": "v1", "item_id": "i1"}],
+                                "sender": {
+                                    "account_id": "acc_ext_1",
+                                    "kind": "human",
+                                    "tenant_id": EXT_TENANT,
+                                },
+                            },
+                        ],
+                    },
+                },
+            )
+        if path == "/v1/messaging/cos-read/conversations":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": "ok",
+                    "result": {
+                        "conversations": [{"id": CONV_ID, "name": "partner-hq", "external": True}]
+                    },
+                },
+            )
+        if "/reactions" in path:
+            return httpx.Response(200, json={"msg": "ok", "result": {"reactions": []}})
+        return httpx.Response(200, json={"msg": "ok", "result": {}})
+
+    runtime = _runtime(tmp_path / "s3_a", handler)
+
+    # channel_history scrubs held plaintext/attachments AND never calls /body for dual-org external!
+    hist = await tb_tool.execute_bridge(runtime, {"op": "channel_history", "channel_id": CONV_ID})
+    assert hist["ok"] is True
+    assert body_calls == []
+    assert "LEAKED HELD TEXT" not in hist["content"]
+    assert "batt_1" not in hist["content"]
+    assert hist[be.EXTERNAL_READ_TAINT_KEY] is True
+
+    # S-4: shared_conversations returning an external room sets external_read_taint & primes ID.
+    runtime2 = _runtime(tmp_path / "s3_b", handler)
+    shared = await tb_tool.execute_bridge(runtime2, {"op": "shared_conversations"})
+    assert shared["ok"] is True
+    assert shared[be.EXTERNAL_READ_TAINT_KEY] is True
+    assert CONV_ID in runtime2.external_conversation_ids
+
+    # S-4: react on a known external channel sets external_read_taint.
+    runtime2.run_external_read_tainted = False
+    rx = await tb_tool.execute_bridge(
+        runtime2,
+        {"op": "react", "channel_id": CONV_ID, "message_id": "bcmsg_12345678", "emoji": ":+1:"},
+    )
+    assert rx["ok"] is True
+    assert rx[be.EXTERNAL_READ_TAINT_KEY] is True
+    assert runtime2.run_external_read_tainted is True
+
+
+@pytest.mark.asyncio
+async def test_s6_receipt_authority_and_v10_external_context_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-6: receipt_authority rejects cross-tenant owner principal; v10 isolates external."""
+    owner = _owner(tenant_id=HOST_TENANT, account_id="acc_dual_org")
+    policy = {"revision": 1, "template_sha256": "t" * 64, "serving_models": ["m"]}
+    receipt = {
+        "template_sha256": OWNER_PRINCIPAL_SHA256,
+        "verdict": "allow",
+        "admission_revision": 1,
+        "epoch": 1,
+        "creator_generation": 1,
+        "body_sha256": "a" * 64,
+        "envelope_digest": "b" * 64,
+        "categories": "[]",
+    }
+    auth, damage, _note = receipt_authority(
+        owner,
+        policy,
+        receipt,
+        principal=(owner.account_id, "human", EXT_TENANT, True),
+    )
+    assert auth is None
+    assert damage is not None
+
+    # Seed DisplayBodyStore with a row authored by owner.account_id; external v10 screen must stay
+    # cold_start with empty context_items so dual-org posts never soften screening continuity.
+    async def _v10_versions(*args: Any, **kwargs: Any) -> tuple[str, str, str]:
+        return (screening.SCREENING_VERSION_V10, "", "")
+
+    monkeypatch.setattr(conv_connector, "_negotiated_screening_versions", _v10_versions)
+    display_store = DisplayBodyStore(tmp_path)
+    display_store.record(
+        _owner_key(owner),
+        message_id="bcmsg_prev_1",
+        conversation_id=CONV_ID,
+        body="Earlier dual-org message",
+        body_sha256=hashlib.sha256(b"Earlier dual-org message").hexdigest(),
+        sender_kind="human",
+        source="hub",
+        conversation_seq=1,
+        sender_account_id=owner.account_id,
+    )
+    ext_ref = ConversationFeedRef(
+        conversation_id=CONV_ID,
+        message_id="bcmsg_cur_2",
+        conversation_seq=2,
+        mention=False,
+        sender_kind="human",
+        external_channel=True,
+        sender_tenant_id=EXT_TENANT,
+    )
+    item: dict[str, Any] = {}
+    await conv_connector._resolve_v10_screening_context(
+        owner,
+        ext_ref,
+        store=Store(tmp_path),
+        config_dir=tmp_path,
+        client=None,
+        access=None,
+        sender={"account_id": owner.account_id, "kind": "human"},
+        display={"external_channel": True, "sender_tenant_id": EXT_TENANT},
+        item=item,
+    )
+    assert item["trust_tier"] == "untrusted"
+    assert item["continuity"] == "cold_start"
+    assert item["screening_context_items"] == []
+
+
+def test_s7_s8_unicode_bidi_external_dm_and_avatar_url_hardening() -> None:
+    """S-7 & S-8: Unicode Cf/Cc stripping, external DM header, strict parse_avatar_version."""
+    assert (
+        format_external_organization("Acme\u202eCorp\u200b\x85\x90\U000e0041 (external) (external)")
+        == "Acme Corp (external)"
+    )
+    assert format_external_organization("bad\ud800surrogate") == "External organization (external)"
+
+    # External DM header must NEVER render "same tenant".
+    meta = conv_connector.ConversationCardMetadata(
+        conversation_id=CONV_ID,
+        tenant_id=HOST_TENANT,
+        message_id="bcmsg_dm_1",
+        conversation_seq=1,
+        mention=False,
+        sender_kind="human",
+        sender_label="Partner",
+        conversation_label="partner-dm",
+        conversation_kind="dm",
+        external_channel=True,
+        sender_tenant_name="Partner Corp",
+    )
+    card = conv_connector.build_conversation_card(meta)
+    assert "same tenant" not in card
+    assert "Partner Corp (external)" in card
+
+    # S-8: parse_avatar_version rejects traversal, extra query params, and fragments.
+    assert parse_avatar_version(f"/v1/accounts/../../secret/avatar?v={AVATAR_VER}") is None
+    assert parse_avatar_version(f"/v1/accounts/acc_1/avatar?v={AVATAR_VER}&foo=bar") is None
+    assert parse_avatar_version(f"/v1/accounts/acc_1/avatar?v={AVATAR_VER}#frag") is None
+    assert parse_avatar_version(f"/v1/accounts/acc_1/avatar?v={AVATAR_VER}") == AVATAR_VER
+
+    # M3: _conversation_binds_endpoint_avatar requires external=True and state="active".
+    for bad_state in ("removed", "left", "invited"):
+        assert (
+            tb_client._conversation_binds_endpoint_avatar(
+                {
+                    "external": True,
+                    "members": [
+                        {
+                            "kind": "agent",
+                            "state": bad_state,
+                            "account_id": "acc_ext_1",
+                            "endpoint_id": EXT_ENDPOINT_ID,
+                            "avatar_url": (
+                                f"/v1/messaging/endpoints/{EXT_ENDPOINT_ID}/avatar?v={AVATAR_VER}"
+                            ),
+                        }
+                    ],
+                },
+                "acc_ext_1",
+                (EXT_ENDPOINT_ID, AVATAR_VER),
+            )
+            is False
+        )
+    assert (
+        tb_client._conversation_binds_endpoint_avatar(
+            {
+                "external": False,
+                "members": [
+                    {
+                        "kind": "agent",
+                        "state": "active",
+                        "account_id": "acc_ext_1",
+                        "endpoint_id": EXT_ENDPOINT_ID,
+                        "avatar_url": (
+                            f"/v1/messaging/endpoints/{EXT_ENDPOINT_ID}/avatar?v={AVATAR_VER}"
+                        ),
+                    }
+                ],
+            },
+            "acc_ext_1",
+            (EXT_ENDPOINT_ID, AVATAR_VER),
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_s5_m1_m2_m4_crossing_ops_binding_retry_after_and_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-5, M1, M2, M4 & Minors 1/5: exact parameter binding, Retry-After, status routing."""
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda base: True)
+    monkeypatch.setattr(host_mod, "owner_fence_refusal", lambda runtime: None)
+    monkeypatch.setattr(host_mod, "admission_refusal", lambda runtime, *, is_read=False: None)
+    monkeypatch.setattr(
+        "local_operator.guardrails.provenance.session_lineage",
+        lambda sid, **kw: ("sess_owner_1", True),
+    )
+
+    seen_params: list[tuple[str, dict[str, str]]] = []
+    return_429 = {"on": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params.append((request.url.path, dict(request.url.params)))
+        if return_429["on"]:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "45"},
+                json={"code": "rate_limited", "msg": "too many requests"},
+            )
+        if request.url.path == "/v1/messaging/crossing/requests" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": "ok",
+                    "result": {
+                        "requests": [{"id": REQ_ID, "status": "pending"}],
+                        "candidate_tenants": [{"tenant_id": HOST_TENANT, "name": "Host Org"}],
+                    },
+                },
+            )
+        if request.url.path == "/v1/messaging/crossing/channels" and request.method == "GET":
+            return httpx.Response(200, json={"msg": "ok", "result": {"channels": []}})
+        if request.url.path == f"/v1/messaging/crossing/channels/{CONV_ID}":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": "ok",
+                    "result": {
+                        "id": CONV_ID,
+                        "name": "Partner HQ",
+                        "external": True,
+                        "connected_tenants": [
+                            {
+                                "tenant_id": HOST_TENANT,
+                                "tenant_name": "Host Org",
+                                "role": "host",
+                                "status": "active",
+                                "is_self": True,
+                            },
+                            {
+                                "tenant_id": "org_old_disconnected",
+                                "tenant_name": "Partner Corp",
+                                "role": "guest",
+                                "status": "disconnected",
+                                "is_self": False,
+                            },
+                            {
+                                "tenant_id": EXT_TENANT,
+                                "tenant_name": "Partner Corp",
+                                "role": "guest",
+                                "status": "active",
+                                "is_self": False,
+                            },
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(200, json={"msg": "ok", "result": {"id": REQ_ID, "status": "ok"}})
+
+    runtime = _runtime(tmp_path, handler)
+
+    # M2 + Minor 5: scope="all" routes request status ONLY to requests & keeps candidate_tenants.
+    listed = await tb_tool.execute_bridge(
+        runtime, {"op": "crossing_list", "scope": "all", "status": "pending"}
+    )
+    assert listed["ok"] is True
+    assert "candidate_tenants" in listed["content"]
+    req_calls = [p for path, p in seen_params if path == "/v1/messaging/crossing/requests"]
+    ch_calls = [p for path, p in seen_params if path == "/v1/messaging/crossing/channels"]
+    assert req_calls[-1].get("status") == "pending"
+    assert "status" not in ch_calls[-1]
+    runtime.run_external_read_tainted = False
+
+    # S-5: unbound note/topic refused when operator typed plain crossing request!
+    plain_sess = _fake_owner_session(
+        owner_text="crossing request partner@acme.io partner-hq", runtime=runtime
+    )
+    smuggled = await tb_tool.execute_bridge(
+        runtime,
+        {
+            "op": "crossing_request",
+            "target_email": "partner@acme.io",
+            "name": "partner-hq",
+            "note": "secret internal leak",
+        },
+        owner_turn=plain_sess.owner_turn_witness,
+    )
+    assert smuggled["ok"] is False
+    assert smuggled["code"] == "owner_confirmation_required"
+
+    # S-5: explicit bound topic + note succeeds!
+    bound_sess = _fake_owner_session(
+        owner_text="crossing request partner@acme.io partner-hq | topic: Q4 | note: Hello",
+        runtime=runtime,
+    )
+    ok_bound = await tb_tool.execute_bridge(
+        runtime,
+        {
+            "op": "crossing_request",
+            "target_email": "partner@acme.io",
+            "name": "partner-hq",
+            "topic": "Q4",
+            "note": "Hello",
+        },
+        owner_turn=bound_sess.owner_turn_witness,
+    )
+    assert ok_bound["ok"] is True
+
+    # S-5: existing_channel rejects name/topic; control chars rejected.
+    bad_existing = await tb_tool.execute_bridge(
+        runtime,
+        {
+            "op": "crossing_request",
+            "mode": "existing_channel",
+            "target_email": "partner@acme.io",
+            "channel_id": CONV_ID,
+            "topic": "smuggled",
+        },
+        owner_turn=plain_sess.owner_turn_witness,
+    )
+    assert bad_existing["ok"] is False and bad_existing["code"] == "invalid_request"
+
+    bad_ctrl = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_rename", "channel_id": CONV_ID, "name": "team\nsync"},
+        owner_turn=_fake_owner_session(
+            owner_text=f"crossing rename {CONV_ID} to team sync", runtime=runtime
+        ).owner_turn_witness,
+    )
+    assert bad_ctrl["ok"] is False and bad_ctrl["code"] == "invalid_request"
+
+    # S-5: crossing_disconnect refuses unbound tenant_id, accepts explicit (<tenant_id>),
+    # and Minor 1 skips disconnected duplicate tenant name.
+    disc_plain_sess = _fake_owner_session(
+        owner_text=f"crossing disconnect org Partner Corp from {CONV_ID}", runtime=runtime
+    )
+    unbound_tid = await tb_tool.execute_bridge(
+        runtime,
+        {
+            "op": "crossing_disconnect",
+            "channel_id": CONV_ID,
+            "org_name": "Partner Corp",
+            "tenant_id": EXT_TENANT,
+        },
+        owner_turn=disc_plain_sess.owner_turn_witness,
+    )
+    assert unbound_tid["ok"] is False and unbound_tid["code"] == "owner_confirmation_required"
+
+    ok_skip_disc = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_disconnect", "channel_id": CONV_ID, "org_name": "Partner Corp"},
+        owner_turn=disc_plain_sess.owner_turn_witness,
+    )
+    assert ok_skip_disc["ok"] is True and ok_skip_disc["target_tenant_id"] == EXT_TENANT
+
+    # M4: crossing_accept accepts explicit `into <own_tenant_id>`.
+    accept_explicit_sess = _fake_owner_session(
+        owner_text=f"crossing accept {REQ_ID} into {HOST_TENANT}", runtime=runtime
+    )
+    ok_accept = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_accept", "request_id": REQ_ID, "tenant_id": HOST_TENANT},
+        owner_turn=accept_explicit_sess.owner_turn_witness,
+    )
+    assert ok_accept["ok"] is True
+    runtime.run_external_read_tainted = False
+
+    # M1: HTTP 429 with Retry-After surfaces retry_after_seconds + retry_after.
+    return_429["on"] = True
+    rl = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_decline", "request_id": REQ_ID},
+        owner_turn=_fake_owner_session(
+            owner_text=f"crossing decline {REQ_ID}", runtime=runtime
+        ).owner_turn_witness,
+    )
+    assert rl["ok"] is False
+    assert rl["http_status"] == 429
+    assert rl["retry_after_seconds"] == 45
+    assert rl["retry_after"] == 45

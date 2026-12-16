@@ -103,6 +103,7 @@ async def crossing_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     recorded: list[tuple[str, str, dict[str, str], Any, dict[str, str]]] = []
     override_response: dict[str, httpx.Response | None] = {"resp": None}
+    member_state: dict[str, str] = {"state": "active"}
 
     def hub_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode()) if request.content else None
@@ -140,7 +141,7 @@ async def crossing_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                                 "account_id": "acc_ext_1",
                                 "kind": "agent",
                                 "endpoint_id": EXT_ENDPOINT_ID,
-                                "state": "active",
+                                "state": member_state["state"],
                                 "avatar_url": (
                                     f"/v1/messaging/endpoints/{EXT_ENDPOINT_ID}/avatar"
                                     f"?v={AVATAR_VER}"
@@ -179,12 +180,12 @@ async def crossing_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as http_client:
-        yield http_client, recorded, override_response, feed
+        yield http_client, recorded, override_response, feed, member_state
 
 
 @pytest.mark.asyncio
 async def test_all_20_desktop_crossing_routes_and_live_feed(crossing_api: Any) -> None:
-    http, recorded, _override, feed = crossing_api
+    http, recorded, _override, feed, _state = crossing_api
     sub = feed.subscribe()
     try:
         responses = [
@@ -227,7 +228,7 @@ async def test_all_20_desktop_crossing_routes_and_live_feed(crossing_api: Any) -
             ),
             await http.get(
                 f"/v1/desktop/team-bridge/crossing/channels"
-                f"?tenant_id={TENANT}&status=active&limit=20",
+                f"?tenant_id={TENANT}&status=open&limit=20",
                 headers=AUTH,
             ),
             await http.get(
@@ -253,9 +254,7 @@ async def test_all_20_desktop_crossing_routes_and_live_feed(crossing_api: Any) -
                 headers=AUTH,
                 json={
                     "tenant_id": TENANT,
-                    "members": [
-                        {"account_id": "acc_2", "kind": "human", "display_label": "Alice"}
-                    ],
+                    "members": [{"account_id": "acc_2", "kind": "human", "display_label": "Alice"}],
                 },
             ),
             await http.delete(
@@ -305,10 +304,11 @@ async def test_all_20_desktop_crossing_routes_and_live_feed(crossing_api: Any) -
         assert recorded[13][1] == f"/v1/messaging/conversations/{CONV_ID}/disconnect"
         assert recorded[13][3] == {"tenant_id": TENANT, "target_tenant_id": EXT_TENANT}
 
-        # Mutating Crossing routes publish live SSE refresh events to DesktopFeed.
+        # Mutating Crossing routes publish canonical event-typed SSE frames to DesktopFeed (B1).
         frame = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
         assert isinstance(frame, dict)
-        assert frame["type"] == "team_bridge_crossing"
+        assert frame["type"] == "crossing_request_changed"
+        assert frame["payload"]["revision"] >= 1
     finally:
         feed.unsubscribe(sub)
 
@@ -328,7 +328,7 @@ async def test_all_20_desktop_crossing_routes_and_live_feed(crossing_api: Any) -
 async def test_desktop_crossing_surfaces_structured_refusals_and_retry_after(
     crossing_api: Any, http_status: int, code: str, retry_after: str | None
 ) -> None:
-    http, _recorded, override, _feed = crossing_api
+    http, _recorded, override, _feed, _state = crossing_api
     headers = {"Retry-After": retry_after} if retry_after else {}
     override["resp"] = httpx.Response(
         http_status,
@@ -350,7 +350,7 @@ async def test_desktop_crossing_surfaces_structured_refusals_and_retry_after(
 
 @pytest.mark.asyncio
 async def test_desktop_crossing_validation_rejects_malformed_inputs(crossing_api: Any) -> None:
-    http, recorded, _override, _feed = crossing_api
+    http, recorded, _override, _feed, _state = crossing_api
 
     bad_req = await http.post(
         "/v1/desktop/team-bridge/crossing/requests/not_a_request_id/decline",
@@ -391,6 +391,31 @@ async def test_desktop_crossing_validation_rejects_malformed_inputs(crossing_api
     )
     assert unknown_q.status_code == 422
 
+    # S-8: malformed tenant_id, unknown status, and invalid Idempotency-Key header refuse 422.
+    bad_tenant = await http.get(
+        "/v1/desktop/team-bridge/crossing/channels?tenant_id=../bad",
+        headers=AUTH,
+    )
+    assert bad_tenant.status_code == 422
+
+    bad_status = await http.get(
+        f"/v1/desktop/team-bridge/crossing/channels?tenant_id={TENANT}&status=pending",
+        headers=AUTH,
+    )
+    assert bad_status.status_code == 422
+
+    bad_idem = await http.post(
+        "/v1/desktop/team-bridge/crossing/requests",
+        headers={**AUTH, "Idempotency-Key": "bad key with spaces"},
+        json={
+            "tenant_id": TENANT,
+            "mode": "new_channel",
+            "target_email": "partner@acme.io",
+            "proposed_channel_name": "partner-acme",
+        },
+    )
+    assert bad_idem.status_code == 422
+
     # None of these invalid inputs may reach the hub client!
     assert recorded == []
 
@@ -399,7 +424,7 @@ async def test_desktop_crossing_validation_rejects_malformed_inputs(crossing_api
 async def test_feature_flag_status_crossing_enabled_and_cross_tenant_avatar(
     crossing_api: Any,
 ) -> None:
-    http, _recorded, _override, _feed = crossing_api
+    http, _recorded, _override, _feed, member_state = crossing_api
 
     assert feature_flags()["team_bridge_crossing"] == 1
 
@@ -407,7 +432,7 @@ async def test_feature_flag_status_crossing_enabled_and_cross_tenant_avatar(
     assert status_resp.status_code == 200
     assert status_resp.json()["result"]["crossing_enabled"] is True
 
-    # Cross-tenant agent notification-avatar accepts optional conversation_id query param.
+    # Cross-tenant active agent notification-avatar renders the agent's picture (no fallback).
     av_resp = await http.get(
         "/v1/desktop/team-bridge/accounts/acc_ext_1/notification-avatar"
         f"?tenant_id={TENANT}&kind=person_agent&theme=dark&size=64&initials=PA"
@@ -417,6 +442,19 @@ async def test_feature_flag_status_crossing_enabled_and_cross_tenant_avatar(
     )
     assert av_resp.status_code == 200, av_resp.text
     assert av_resp.headers["content-type"].startswith("image/png")
+    assert av_resp.headers.get("x-avatar-fallback") is None
+
+    # M3: removed external agent fails the binding fence and falls back to the glyph.
+    member_state["state"] = "removed"
+    removed_resp = await http.get(
+        "/v1/desktop/team-bridge/accounts/acc_ext_1/notification-avatar"
+        f"?tenant_id={TENANT}&kind=person_agent&theme=dark&size=64&initials=PA"
+        f"&expected_account_id=acc_1&v={AVATAR_VER}&avatar_endpoint_id={EXT_ENDPOINT_ID}"
+        f"&conversation_id={CONV_ID}",
+        headers=AUTH,
+    )
+    assert removed_resp.status_code == 200, removed_resp.text
+    assert removed_resp.headers.get("x-avatar-fallback") == "glyph"
 
 
 def test_desktop_team_bridge_lazy_import_discipline() -> None:

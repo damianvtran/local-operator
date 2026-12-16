@@ -2582,23 +2582,23 @@ class DesktopFeed:
         self._publish("team_bridge_authorize", dict(payload))
 
     def publish_team_bridge_crossing(self, event_types: list[str] | tuple[str, ...]) -> None:
-        """Announce live Team Bridge Crossing refresh hints (``team_bridge_crossing``).
+        """Announce live Team Bridge Crossing refresh hints on the SSE feed.
 
-        LIVE-ONLY metadata signal carrying ONLY closed event names
-        (``crossing_request_changed`` / ``crossing_approval_changed``) and a
-        monotone revision so sidebar badges, the Approvals panel, and Dock/Tray
-        attention refresh without carrying bodies, emails, or PII.
+        Emits one LIVE-ONLY frame per allowed Crossing event type using the
+        canonical event name directly as ``frame_type``
+        (``"crossing_request_changed"`` / ``"crossing_approval_changed"``),
+        carrying ONLY a monotone revision (never bodies, emails, or PII) so
+        Electron main and renderer listeners refresh sidebar badges, the
+        Approvals panel, and Dock/Tray attention live.
         """
 
         allowed = {"crossing_request_changed", "crossing_approval_changed"}
         events = sorted({str(item) for item in event_types if str(item) in allowed})
         if not events:
             return
-        self._crossing_revision += 1
-        self._publish(
-            "team_bridge_crossing",
-            {"events": events, "revision": self._crossing_revision},
-        )
+        for event_type in events:
+            self._crossing_revision += 1
+            self._publish(event_type, {"revision": self._crossing_revision})
 
     def _crossing_hint_snapshot(self) -> tuple[tuple[int, int, int] | None, list[str]]:
         try:

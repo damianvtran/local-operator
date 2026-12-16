@@ -118,13 +118,18 @@ from local_operator.team_bridge.types import (
     _CONVERSATION_MESSAGE_ID,
     ATTACHMENT_ID_PATTERN,
     CONVERSATION_ID_PATTERN,
+    CROSSING_CHANNEL_STATUSES,
     CROSSING_INBOUND_APPROVAL_ID_PATTERN,
+    CROSSING_INBOUND_APPROVAL_STATUSES,
     CROSSING_INBOUND_POLICIES,
     CROSSING_OUTBOUND_APPROVAL_ID_PATTERN,
+    CROSSING_OUTBOUND_APPROVAL_STATUSES,
     CROSSING_OUTBOUND_POLICIES,
     CROSSING_REQUEST_DIRECTIONS,
     CROSSING_REQUEST_ID_PATTERN,
     CROSSING_REQUEST_MODES,
+    CROSSING_REQUEST_STATUSES,
+    CROSSING_TENANT_ID_PATTERN,
     VAULT_ID_PATTERN,
     VAULT_ITEM_ID_PATTERN,
     VAULT_ITEMS_MAX_PER_MESSAGE,
@@ -218,6 +223,8 @@ _VAULT_ITEMS = Field(default=None, min_length=1, max_length=VAULT_ITEMS_MAX_PER_
 _CROSSING_REQUEST_ID = re.compile(CROSSING_REQUEST_ID_PATTERN)
 _CROSSING_OUTBOUND_APPROVAL_ID = re.compile(CROSSING_OUTBOUND_APPROVAL_ID_PATTERN)
 _CROSSING_INBOUND_APPROVAL_ID = re.compile(CROSSING_INBOUND_APPROVAL_ID_PATTERN)
+_CROSSING_TENANT_ID = re.compile(CROSSING_TENANT_ID_PATTERN)
+_CROSSING_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 def _normalize_vault_items_field(
@@ -6128,6 +6135,8 @@ def _require_crossing_inbound_approval_id(approval_id: str) -> None:
 def _crossing_query(
     request: Request,
     allowed: frozenset[str],
+    *,
+    allowed_statuses: frozenset[str] | tuple[str, ...] | None = None,
 ) -> dict[str, str]:
     """Closed, single-valued query validator for Crossing GET/DELETE routes."""
 
@@ -6145,13 +6154,15 @@ def _crossing_query(
         out[name] = val
     if "expected_account_id" in out and not is_account_id(out["expected_account_id"]):
         _raise_read("invalid_request")
-    if "tenant_id" in out and len(out["tenant_id"]) > 128:
+    if "tenant_id" in out and _CROSSING_TENANT_ID.fullmatch(out["tenant_id"]) is None:
         _raise_read("invalid_request")
     if "conversation_id" in out and _CONVERSATION_ID.fullmatch(out["conversation_id"]) is None:
         _raise_read("invalid_request")
     if "endpoint_id" in out and _ENDPOINT_ID.fullmatch(out["endpoint_id"]) is None:
         _raise_read("invalid_request")
     if "direction" in out and out["direction"] not in CROSSING_REQUEST_DIRECTIONS:
+        _raise_read("invalid_request")
+    if "status" in out and (allowed_statuses is None or out["status"] not in allowed_statuses):
         _raise_read("invalid_request")
     return out
 
@@ -6213,6 +6224,10 @@ class _CrossingAccountGuardIn(_Strict):
     def _validate_account(self) -> "_CrossingAccountGuardIn":
         if self.expected_account_id is not None and not is_account_id(self.expected_account_id):
             raise ValueError("expected_account_id is outside the accepted grammar")
+        for tenant_field in ("tenant_id", "target_tenant_id"):
+            val = getattr(self, tenant_field, None)
+            if val is not None and _CROSSING_TENANT_ID.fullmatch(val) is None:
+                raise ValueError(f"{tenant_field} is outside the accepted grammar")
         return self
 
 
@@ -6223,21 +6238,20 @@ class CrossingCreateRequestIn(_CrossingAccountGuardIn):
     target_email: str = Field(min_length=3, max_length=320)
     proposed_channel_name: str | None = Field(default=None, max_length=128)
     proposed_topic: str | None = Field(default=None, max_length=512)
-    note: str | None = Field(default=None, max_length=1000)
+    # Aligned with agent-server PR #745 Crossing note cap (500 chars).
+    note: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
     def _validate_mode(self) -> "CrossingCreateRequestIn":
         if self.mode not in CROSSING_REQUEST_MODES:
             raise ValueError("invalid crossing request mode")
         if self.mode == "existing_channel":
-            if (
-                not self.conversation_id
-                or _CONVERSATION_ID.fullmatch(self.conversation_id) is None
-            ):
+            if not self.conversation_id or _CONVERSATION_ID.fullmatch(self.conversation_id) is None:
                 raise ValueError("conversation_id is required for existing_channel mode")
-        elif self.conversation_id is not None and _CONVERSATION_ID.fullmatch(
-            self.conversation_id
-        ) is None:
+        elif (
+            self.conversation_id is not None
+            and _CONVERSATION_ID.fullmatch(self.conversation_id) is None
+        ):
             raise ValueError("invalid conversation_id")
         return self
 
@@ -6323,7 +6337,9 @@ async def crossing_list_requests(
     """List incoming and/or outgoing Team Bridge Crossing requests."""
 
     query = _crossing_query(
-        request, frozenset({"direction", "tenant_id", "status", "limit", "expected_account_id"})
+        request,
+        frozenset({"direction", "tenant_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_REQUEST_STATUSES,
     )
     client = _conversation_client(config_manager)
     return reply(
@@ -6348,7 +6364,13 @@ async def crossing_create_request(
     """Create a new Team Bridge Crossing shared channel request."""
 
     _refuse_write_scope(request)
-    idempotency_key = request.headers.get("Idempotency-Key") or None
+    raw_idem = request.headers.get("Idempotency-Key")
+    idempotency_key: str | None = None
+    if raw_idem is not None:
+        cleaned_idem = raw_idem.strip()
+        if not cleaned_idem or _CROSSING_IDEMPOTENCY_KEY.fullmatch(cleaned_idem) is None:
+            _raise_read("invalid_request")
+        idempotency_key = cleaned_idem
     client = _conversation_client(config_manager)
     result = await _crossing_reply(
         client.create_crossing_request(
@@ -6461,9 +6483,9 @@ async def crossing_resend_request(
     _refuse_write_scope(request)
     query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
     tenant_id = (body.tenant_id if body is not None else None) or query.get("tenant_id")
-    expected_account_id = (
-        body.expected_account_id if body is not None else None
-    ) or query.get("expected_account_id")
+    expected_account_id = (body.expected_account_id if body is not None else None) or query.get(
+        "expected_account_id"
+    )
     client = _conversation_client(config_manager)
     result = await _crossing_reply(
         client.resend_crossing_request(
@@ -6484,7 +6506,9 @@ async def crossing_list_channels(
     """List external Crossing shared channels connected to an organization."""
 
     query = _crossing_query(
-        request, frozenset({"tenant_id", "status", "limit", "expected_account_id"})
+        request,
+        frozenset({"tenant_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_CHANNEL_STATUSES,
     )
     client = _conversation_client(config_manager)
     return reply(
@@ -6547,9 +6571,7 @@ async def crossing_update_channel(
         kwargs["local_name"] = body.local_name
     if "topic" in body.model_fields_set:
         kwargs["topic"] = body.topic
-    return reply(
-        await _crossing_reply(client.update_crossing_channel(conversation_id, **kwargs))
-    )
+    return reply(await _crossing_reply(client.update_crossing_channel(conversation_id, **kwargs)))
 
 
 @router.patch(
@@ -6623,9 +6645,7 @@ async def crossing_remove_channel_member(
     _require_conversation_id(conversation_id)
     _require_account_id(account_id)
     _refuse_write_scope(request)
-    query = _crossing_query(
-        request, frozenset({"tenant_id", "endpoint_id", "expected_account_id"})
-    )
+    query = _crossing_query(request, frozenset({"tenant_id", "endpoint_id", "expected_account_id"}))
     client = _conversation_client(config_manager)
     return reply(
         await _crossing_reply(
@@ -6657,9 +6677,9 @@ async def crossing_disconnect_channel(
     query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
     tenant_id = (body.tenant_id if body is not None else None) or query.get("tenant_id")
     target_tenant_id = body.target_tenant_id if body is not None else None
-    expected_account_id = (
-        body.expected_account_id if body is not None else None
-    ) or query.get("expected_account_id")
+    expected_account_id = (body.expected_account_id if body is not None else None) or query.get(
+        "expected_account_id"
+    )
     client = _conversation_client(config_manager)
     result = await _crossing_reply(
         client.disconnect_crossing_channel(
@@ -6686,6 +6706,7 @@ async def crossing_list_outbound_approvals(
     query = _crossing_query(
         request,
         frozenset({"tenant_id", "conversation_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_OUTBOUND_APPROVAL_STATUSES,
     )
     client = _conversation_client(config_manager)
     return reply(
@@ -6765,6 +6786,7 @@ async def crossing_list_inbound_approvals(
     query = _crossing_query(
         request,
         frozenset({"tenant_id", "conversation_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_INBOUND_APPROVAL_STATUSES,
     )
     client = _conversation_client(config_manager)
     return reply(

@@ -97,9 +97,14 @@ _TENANT_ID = r"[A-Za-z0-9_-]{1,128}"
 _EMAIL = r"[^\s@]+@[^\s@]+\.[^\s@]+"
 
 _COMMAND = re.compile(rf"(?i:(?:please )?rename) ({_CONV_ID}) (?i:to) (.+)")
-_CROSSING_REQUEST_NEW = re.compile(rf"(?i:(?:please )?crossing request) ({_EMAIL}) (.+)")
+_CROSSING_REQUEST_NEW = re.compile(
+    rf"(?i:(?:please )?crossing request) ({_EMAIL}) ([^|]+?)"
+    rf"(?: \| (?i:topic:) ([^|]+?))?"
+    rf"(?: \| (?i:note:) ([^|]+?))?"
+)
 _CROSSING_REQUEST_EXISTING = re.compile(
     rf"(?i:(?:please )?crossing invite) ({_EMAIL}) (?i:to) ({_CONV_ID})"
+    rf"(?: \| (?i:note:) ([^|]+?))?"
 )
 _CROSSING_ACCEPT = re.compile(
     rf"(?i:(?:please )?crossing accept) ({_CROSSING_REQ_ID})"
@@ -109,6 +114,9 @@ _CROSSING_ACCEPT = re.compile(
 _CROSSING_DECLINE = re.compile(rf"(?i:(?:please )?crossing decline) ({_CROSSING_REQ_ID})")
 _CROSSING_WITHDRAW = re.compile(rf"(?i:(?:please )?crossing withdraw) ({_CROSSING_REQ_ID})")
 _CROSSING_RENAME = re.compile(rf"(?i:(?:please )?crossing rename) ({_CONV_ID}) (?i:to) (.+)")
+_CROSSING_DISCONNECT_ORG_TENANT = re.compile(
+    rf"(?i:(?:please )?crossing disconnect org) (.+?) \(({_TENANT_ID})\) (?i:from) ({_CONV_ID})"
+)
 _CROSSING_DISCONNECT_ORG = re.compile(
     rf"(?i:(?:please )?crossing disconnect org) (.+) (?i:from) ({_CONV_ID})"
 )
@@ -122,9 +130,20 @@ def _command(text: str) -> tuple[str, ...] | None:
     if (match := _COMMAND.fullmatch(normalized)) is not None:
         return ("channel_rename", match[1], match[2])
     if (match := _CROSSING_REQUEST_NEW.fullmatch(normalized)) is not None:
-        return ("crossing_request_new", match[1].lower(), match[2])
+        return (
+            "crossing_request_new",
+            match[1].lower(),
+            match[2].strip(),
+            (match[3] or "").strip(),
+            (match[4] or "").strip(),
+        )
     if (match := _CROSSING_REQUEST_EXISTING.fullmatch(normalized)) is not None:
-        return ("crossing_request_existing", match[1].lower(), match[2])
+        return (
+            "crossing_request_existing",
+            match[1].lower(),
+            match[2],
+            (match[3] or "").strip(),
+        )
     if (match := _CROSSING_ACCEPT.fullmatch(normalized)) is not None:
         return ("crossing_accept", match[1], match[2] or "", match[3] or "")
     if (match := _CROSSING_DECLINE.fullmatch(normalized)) is not None:
@@ -133,8 +152,10 @@ def _command(text: str) -> tuple[str, ...] | None:
         return ("crossing_withdraw", match[1])
     if (match := _CROSSING_RENAME.fullmatch(normalized)) is not None:
         return ("crossing_rename", match[1], match[2])
+    if (match := _CROSSING_DISCONNECT_ORG_TENANT.fullmatch(normalized)) is not None:
+        return ("crossing_disconnect_org", match[3], match[1].strip(), match[2])
     if (match := _CROSSING_DISCONNECT_ORG.fullmatch(normalized)) is not None:
-        return ("crossing_disconnect_org", match[2], match[1])
+        return ("crossing_disconnect_org", match[2], match[1].strip(), "")
     if (match := _CROSSING_DISCONNECT_SELF.fullmatch(normalized)) is not None:
         return ("crossing_disconnect_self", match[1], match[2])
     return None

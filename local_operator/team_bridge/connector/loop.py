@@ -1752,9 +1752,7 @@ async def _run_iteration_inner(
         "handled": handled,
         "retries": retries,
         **(
-            {"crossing_refresh": list(plan.crossing_refresh_types)}
-            if plan.crossing_refresh
-            else {}
+            {"crossing_refresh": list(plan.crossing_refresh_types)} if plan.crossing_refresh else {}
         ),
     }
 

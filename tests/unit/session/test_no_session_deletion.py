@@ -141,6 +141,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "no filesystem path is involved.",
     ),
     (
+        "local_operator/team_bridge/connector/loop.py::_record_crossing_refresh_hint",
+        "os.replace",
+        "Atomically replaces the fixed regular file <config_dir>/team_bridge/crossing_hint.json "
+        "from its sibling temp file under team_bridge/; never touches a session directory.",
+    ),
+    (
         "local_operator/definition_transaction.py::_durable_json",
         "os.replace",
         "Publishes the O_EXCL-created regular JSON temp file; "

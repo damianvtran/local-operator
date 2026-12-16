@@ -27,12 +27,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-import threading
 from typing import Any, Literal, Mapping, NewType, TypedDict
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 # WHY the two imports differ from the branch's original pair: ``quote`` /
 # ``unquote`` left with #2856 (durable refs no longer carry display labels, so
@@ -103,6 +104,7 @@ __all__ = [
     "CROSSING_REQUEST_MODES",
     "CROSSING_REQUEST_DIRECTIONS",
     "CROSSING_REQUEST_STATUSES",
+    "CROSSING_CHANNEL_STATUSES",
     "CROSSING_OUTBOUND_APPROVAL_STATUSES",
     "CROSSING_INBOUND_APPROVAL_STATUSES",
     "CROSSING_REFRESH_EVENT_TYPES",
@@ -318,6 +320,7 @@ CROSSING_REQUEST_STATUSES = (
     "expired",
     "canceled",
 )
+CROSSING_CHANNEL_STATUSES = ("open", "archived")
 CROSSING_OUTBOUND_APPROVAL_STATUSES = (
     "pending",
     "approved",
@@ -1465,13 +1468,6 @@ def parse_conversation_ref_value(value: str) -> ConversationFeedRef | None:
         return None
     edit_of: str | None = None
     revision: int | None = None
-    #: Team Bridge Crossing external-channel provenance (RFC §3.1/§5.3). Carried
-    #: as ONE tagged slot (``/external=1`` or ``/external=t.<sender_tenant_id>``)
-    #: so single-tenant refs stay byte-identical and external refs stay within
-    #: :data:`_MAX_CONVERSATION_REF_PARTS` (11) for rollback compatibility.
-    #: Only the opaque tenant id is persisted — never a display org name.
-    external_channel: bool = False
-    sender_tenant_id: str | None = None
     if "edit_of" in tags:
         # ONE spelling, ``<bcmsg_X>:<N>`` with N canonical decimal. A known tag
         # with a malformed value is a damaged row and reads as malformed, never as
@@ -1480,6 +1476,11 @@ def parse_conversation_ref_value(value: str) -> ConversationFeedRef | None:
         if not sep or _CANONICAL_DECIMAL.fullmatch(revision_text) is None:
             return None
         edit_of, revision = original, int(revision_text)
+    #: Team Bridge Crossing external-channel provenance (RFC §3.1/§5.3). Carried
+    #: as ONE tagged slot (``/external=1`` or ``/external=t.<sender_tenant_id>``)
+    #: so single-tenant refs stay byte-identical and external refs stay within
+    #: :data:`_MAX_CONVERSATION_REF_PARTS` (11) for rollback compatibility.
+    #: Only the opaque tenant id is persisted — never a display org name.
     external_channel = False
     sender_tenant_id: str | None = None
     if "external" in tags:
@@ -2008,8 +2009,8 @@ def reply_window_params(
 _EXTERNAL_ORG_SUFFIX = " (external)"
 _EXTERNAL_ORG_FALLBACK = "External organization"
 _EXTERNAL_ORG_MAX_CHARS = 200
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-_PROMPT_DELIM_RE = re.compile(r"\{\{|\}\}|[<>]")
+_DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_PROMPT_DELIM_RE = re.compile(r"[{}[\]<>`]")
 
 _EXTERNAL_TENANT_NAME_LOCK = threading.Lock()
 _EXTERNAL_TENANT_NAMES_BY_MSG: OrderedDict[tuple[str, str], str] = OrderedDict()
@@ -2017,21 +2018,35 @@ _EXTERNAL_TENANT_NAMES_BY_TENANT: OrderedDict[str, str] = OrderedDict()
 _EXTERNAL_TENANT_CACHE_MAX = 512
 
 
+def _sanitize_external_org_text(raw: str) -> str:
+    """Strip Unicode controls/bidi/tags/surrogates and template/markup delimiters."""
+
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    stripped = "".join(
+        " " if unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES else ch for ch in raw
+    )
+    stripped = _PROMPT_DELIM_RE.sub(" ", stripped)
+    return " ".join(stripped.split())
+
+
 def format_external_organization(sender_org: str | None) -> str:
     """Sanitize an external sender organization name for ``{{organization}}``.
 
-    Strips control characters and template/XML delimiters, collapses whitespace,
-    avoids double-suffixing ``(external)``, bounds length to 200 chars, and
-    always ends with ``" (external)"`` so existing screening templates identify
+    Strips all Unicode Cc/Cf/Cs/Zl/Zp controls (including bidi overrides,
+    zero-width chars, C1 controls, and tag chars), fails closed on lone
+    surrogates, strips template/markup delimiters, collapses whitespace, avoids
+    repeated ``(external)`` suffixing, bounds length to 200 chars, and always
+    ends with ``" (external)"`` so existing screening templates identify
     cross-tenant senders without bumping ``ScreeningVersion``.
     """
 
     cleaned = ""
     if isinstance(sender_org, str):
-        cleaned = _CONTROL_CHARS_RE.sub(" ", sender_org)
-        cleaned = _PROMPT_DELIM_RE.sub(" ", cleaned)
-        cleaned = " ".join(cleaned.split())
-        if cleaned.lower().endswith("(external)"):
+        cleaned = _sanitize_external_org_text(sender_org)
+        while cleaned.lower().endswith("(external)"):
             cleaned = cleaned[: -len("(external)")].strip()
     if not cleaned:
         cleaned = _EXTERNAL_ORG_FALLBACK
@@ -2052,7 +2067,7 @@ def remember_external_tenant_name(
 
     if not isinstance(tenant_name, str) or not tenant_name.strip():
         return
-    cleaned = " ".join(_CONTROL_CHARS_RE.sub(" ", tenant_name).split())[:_EXTERNAL_ORG_MAX_CHARS]
+    cleaned = _sanitize_external_org_text(tenant_name)[:_EXTERNAL_ORG_MAX_CHARS]
     if not cleaned:
         return
     with _EXTERNAL_TENANT_NAME_LOCK:
@@ -2395,6 +2410,7 @@ def is_outbound_approval_pending(result: Any) -> bool:
 
 
 _AVATAR_VERSION_RE = re.compile(r"^[0-9a-f]{16}$")
+_AVATAR_ENDPOINT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 def parse_avatar_version(
@@ -2405,35 +2421,38 @@ def parse_avatar_version(
 ) -> str | None:
     """Extract the validated 16-hex ``v`` parameter from a relative hub avatar URL.
 
-    Accepts ``/v1/accounts/<account_id>/avatar?v=<16-hex>`` and
-    ``/v1/messaging/endpoints/<endpoint_id>/avatar?v=<16-hex>``. Rejects any
-    scheme/host or mismatched target id so cross-tenant avatar URLs feed safely
-    into the closed desktop/client avatar fetchers.
+    Accepts strictly ``/v1/accounts/<account_id>/avatar?v=<16-hex>`` and
+    ``/v1/messaging/endpoints/<endpoint_id>/avatar?v=<16-hex>`` with no extra
+    query parameters, no fragment, and no path traversal segments.
     """
 
     if not isinstance(avatar_url, str) or not avatar_url.startswith("/"):
         return None
     parts = urlsplit(avatar_url)
-    if parts.scheme or parts.netloc:
+    if parts.scheme or parts.netloc or parts.fragment:
         return None
     path = parts.path
-    if kind == "account":
-        if target_id and path != f"/v1/accounts/{target_id}/avatar":
+    extracted_kind: Literal["account", "endpoint"] | None = None
+    extracted_id = ""
+    if path.startswith("/v1/accounts/") and path.endswith("/avatar"):
+        extracted_kind = "account"
+        extracted_id = path[len("/v1/accounts/") : -len("/avatar")]
+        if "/" in extracted_id or not is_account_id(extracted_id):
             return None
-        if not path.startswith("/v1/accounts/") or not path.endswith("/avatar"):
-            return None
-    elif kind == "endpoint":
-        if target_id and path != f"/v1/messaging/endpoints/{target_id}/avatar":
-            return None
-        if not path.startswith("/v1/messaging/endpoints/") or not path.endswith("/avatar"):
+    elif path.startswith("/v1/messaging/endpoints/") and path.endswith("/avatar"):
+        extracted_kind = "endpoint"
+        extracted_id = path[len("/v1/messaging/endpoints/") : -len("/avatar")]
+        if "/" in extracted_id or _AVATAR_ENDPOINT_ID_RE.fullmatch(extracted_id) is None:
             return None
     else:
-        if not (
-            (path.startswith("/v1/accounts/") and path.endswith("/avatar"))
-            or (path.startswith("/v1/messaging/endpoints/") and path.endswith("/avatar"))
-        ):
-            return None
-    values = parse_qs(parts.query).get("v")
-    if not values or len(values) != 1 or _AVATAR_VERSION_RE.fullmatch(values[0]) is None:
         return None
-    return values[0]
+    if kind is not None and extracted_kind != kind:
+        return None
+    if target_id is not None and extracted_id != target_id:
+        return None
+    if not parts.query.startswith("v="):
+        return None
+    version = parts.query[2:]
+    if _AVATAR_VERSION_RE.fullmatch(version) is None or parts.query != f"v={version}":
+        return None
+    return version

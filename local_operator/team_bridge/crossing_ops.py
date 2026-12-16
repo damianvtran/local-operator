@@ -32,6 +32,7 @@ import copy
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
@@ -42,9 +43,11 @@ from . import secret_guard
 from .inline_data import bound_inline_data_payload
 from .types import (
     CONVERSATION_ID_PATTERN,
+    CROSSING_CHANNEL_STATUSES,
     CROSSING_REQUEST_DIRECTIONS,
     CROSSING_REQUEST_ID_PATTERN,
     CROSSING_REQUEST_MODES,
+    CROSSING_REQUEST_STATUSES,
     CROSSING_TENANT_ID_PATTERN,
 )
 
@@ -214,6 +217,54 @@ def _clean_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+_DISALLOWED_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _validate_bound_text(
+    value: Any,
+    *,
+    field: str,
+    disallow_pipe: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Validate and whitespace-normalize a witness-bound string argument (S-5).
+
+    Rejects control characters (including newlines, tabs, C1 controls, bidi
+    overrides, and line/paragraph separators) and collapses internal spaces
+    identically to ``owner_turn._command`` so the dispatched value matches the
+    verified command byte-for-byte.
+    """
+    if value is None or value == "":
+        return "", None
+    if not isinstance(value, str):
+        return "", _error(
+            # i18n: ignore model-facing tool refusal
+            f"{field} must be a string; nothing was sent",
+            code="invalid_request",
+        )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return "", _error(
+            # i18n: ignore model-facing tool refusal
+            f"{field} contains invalid Unicode; nothing was sent",
+            code="invalid_request",
+        )
+    if any(unicodedata.category(ch) in _DISALLOWED_TEXT_CATEGORIES for ch in value):
+        return "", _error(
+            # i18n: ignore model-facing tool refusal
+            f"{field} must not contain control characters, newlines, or tabs; nothing was sent",
+            code="invalid_request",
+        )
+    normalized = " ".join(value.split())
+    if disallow_pipe and "|" in normalized:
+        return "", _error(
+            # i18n: ignore model-facing tool refusal
+            f"{field} must not contain '|'; nothing was sent",
+            code="invalid_request",
+        )
+    return normalized, None
+
+
 def _reject_unknown_keys(op: str, args: Mapping[str, Any]) -> dict[str, Any] | None:
     allowed = _OP_ALLOWED_KEYS.get(op, frozenset({"op"}))
     unknown = sorted(str(k) for k in args.keys() if k not in allowed)
@@ -250,8 +301,11 @@ def _hub_refusal(verb: str, failure: BaseException, fallback_code: str) -> dict[
     )
     if isinstance(status, int):
         refused["http_status"] = status
-    retry_after = getattr(failure, "retry_after", None)
+    retry_after = getattr(failure, "retry_after_seconds", None)
+    if retry_after is None:
+        retry_after = getattr(failure, "retry_after", None)
     if isinstance(retry_after, (int, float)) and retry_after > 0:
+        refused["retry_after_seconds"] = retry_after
         refused["retry_after"] = retry_after
     details = getattr(failure, "details", None)
     if isinstance(details, Mapping):
@@ -376,6 +430,43 @@ async def _crossing_list(runtime: Any, args: Mapping[str, Any]) -> dict[str, Any
             code="invalid_request",
         )
     status = _clean_str(args.get("status")) or None
+    req_status: str | None = None
+    ch_status: str | None = None
+    if status is not None:
+        if scope == "requests":
+            if status not in CROSSING_REQUEST_STATUSES:
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    f"crossing_list request status must be one of: "
+                    f"{', '.join(CROSSING_REQUEST_STATUSES)}",
+                    code="invalid_request",
+                )
+            req_status = status
+        elif scope == "channels":
+            if status not in CROSSING_CHANNEL_STATUSES:
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    f"crossing_list channel status must be one of: "
+                    f"{', '.join(CROSSING_CHANNEL_STATUSES)}",
+                    code="invalid_request",
+                )
+            ch_status = status
+        else:
+            # scope == "all": request and channel status vocabularies are
+            # disjoint on agent-server; route strictly to the matching resource
+            # instead of forwarding an unknown status to the other endpoint (M2).
+            if status in CROSSING_REQUEST_STATUSES:
+                req_status = status
+            elif status in CROSSING_CHANNEL_STATUSES:
+                ch_status = status
+            else:
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    "crossing_list status must be a valid request status "
+                    f"({', '.join(CROSSING_REQUEST_STATUSES)}) or channel status "
+                    f"({', '.join(CROSSING_CHANNEL_STATUSES)})",
+                    code="invalid_request",
+                )
     raw_limit = args.get("limit", 50)
     if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 100:
         return _error(
@@ -395,23 +486,23 @@ async def _crossing_list(runtime: Any, args: Mapping[str, Any]) -> dict[str, Any
             req_page = await runtime.client.list_crossing_requests(
                 direction=direction,
                 tenant_id=runtime.tenant_id,
-                status=status,
+                status=req_status,
                 limit=raw_limit,
                 expected_account_id=expected_account_id,
             )
             payload["requests"] = (
                 req_page.get("requests", req_page) if isinstance(req_page, Mapping) else req_page
             )
+            if isinstance(req_page, Mapping) and "candidate_tenants" in req_page:
+                payload["candidate_tenants"] = req_page["candidate_tenants"]
         if scope in ("all", "channels"):
             ch_page = await runtime.client.list_crossing_channels(
                 tenant_id=runtime.tenant_id,
-                status=status,
+                status=ch_status,
                 limit=raw_limit,
                 expected_account_id=expected_account_id,
             )
-            channels = (
-                ch_page.get("channels", ch_page) if isinstance(ch_page, Mapping) else ch_page
-            )
+            channels = ch_page.get("channels", ch_page) if isinstance(ch_page, Mapping) else ch_page
             _remember_external_channels(runtime, channels)
             payload["channels"] = channels
     except Exception as failure:
@@ -440,6 +531,7 @@ async def _crossing_mutate(
 ) -> dict[str, Any]:
     # 1. Validate arguments & build the exact target-bound command string.
     required_text = ""
+    fallback_required_text = ""
     command_hint = ""
     validated: dict[str, Any] = {}
 
@@ -458,10 +550,16 @@ async def _crossing_mutate(
                 "crossing_request needs a valid target_email; nothing was sent",
                 code="invalid_request",
             )
-        name = _clean_str(args.get("name"))
+        name, err = _validate_bound_text(args.get("name"), field="name", disallow_pipe=True)
+        if err is not None:
+            return err
+        topic, err = _validate_bound_text(args.get("topic"), field="topic", disallow_pipe=True)
+        if err is not None:
+            return err
+        note, err = _validate_bound_text(args.get("note"), field="note", disallow_pipe=True)
+        if err is not None:
+            return err
         channel_id = _clean_str(args.get("channel_id"))
-        topic = _clean_str(args.get("topic"))
-        note = _clean_str(args.get("note"))
         for field_val in (email, name, topic, note):
             if field_val:
                 sec = secret_guard.refuse_secret_in(op, field_val)
@@ -481,9 +579,20 @@ async def _crossing_mutate(
                     "crossing_request with mode='new_channel' must not include channel_id",
                     code="invalid_request",
                 )
-            required_text = f"crossing request {email} {name}"
-            command_hint = f"'crossing request {email} {name}'"
+            req_parts = [f"crossing request {email} {name}"]
+            if topic:
+                req_parts.append(f"topic: {topic}")
+            if note:
+                req_parts.append(f"note: {note}")
+            required_text = " | ".join(req_parts)
+            command_hint = f"'{required_text}'"
         else:
+            if name or topic:
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    "crossing_request with mode='existing_channel' must not include name or topic",
+                    code="invalid_request",
+                )
             if not channel_id or _CONVERSATION_ID_RE.fullmatch(channel_id) is None:
                 return _error(
                     # i18n: ignore model-facing tool refusal
@@ -491,8 +600,11 @@ async def _crossing_mutate(
                     "(bcv_...); nothing was sent",
                     code="invalid_request",
                 )
-            required_text = f"crossing invite {email} to {channel_id}"
-            command_hint = f"'crossing invite {email} to {channel_id}'"
+            req_parts = [f"crossing invite {email} to {channel_id}"]
+            if note:
+                req_parts.append(f"note: {note}")
+            required_text = " | ".join(req_parts)
+            command_hint = f"'{required_text}'"
         validated = {
             "mode": mode,
             "target_email": email,
@@ -516,7 +628,9 @@ async def _crossing_mutate(
                 "crossing_accept tenant_id is malformed; nothing was sent",  # i18n: ignore
                 code="invalid_request",
             )
-        channel_name = _clean_str(args.get("name"))
+        channel_name, err = _validate_bound_text(args.get("name"), field="name")
+        if err is not None:
+            return err
         if channel_name:
             sec = secret_guard.refuse_secret_in(op, channel_name)
             if sec is not None:
@@ -527,12 +641,24 @@ async def _crossing_mutate(
                 "crossing_accept requires a target tenant_id; nothing was sent",  # i18n: ignore
                 code="invalid_request",
             )
-        parts = ["crossing accept", request_id]
-        if explicit_tenant and explicit_tenant != runtime.tenant_id:
-            parts.append(f"into {explicit_tenant}")
-        if channel_name:
-            parts.append(f"as {channel_name}")
-        required_text = " ".join(parts)
+        # When explicit_tenant is given, verify the explicit `into <tenant>` form
+        # first; if explicit_tenant equals runtime.tenant_id, also allow the
+        # implicit-tenant command so operators typing either spelling succeed (M4).
+        if explicit_tenant:
+            parts = ["crossing accept", request_id, f"into {explicit_tenant}"]
+            if channel_name:
+                parts.append(f"as {channel_name}")
+            required_text = " ".join(parts)
+            if explicit_tenant == runtime.tenant_id:
+                implicit_parts = ["crossing accept", request_id]
+                if channel_name:
+                    implicit_parts.append(f"as {channel_name}")
+                fallback_required_text = " ".join(implicit_parts)
+        else:
+            parts = ["crossing accept", request_id]
+            if channel_name:
+                parts.append(f"as {channel_name}")
+            required_text = " ".join(parts)
         command_hint = f"'{required_text}'"
         validated = {
             "request_id": request_id,
@@ -554,8 +680,9 @@ async def _crossing_mutate(
 
     elif op == "crossing_rename":
         channel_id = _clean_str(args.get("channel_id"))
-        raw_name = args.get("name")
-        name = raw_name.strip(" \t") if isinstance(raw_name, str) else ""
+        name, err = _validate_bound_text(args.get("name"), field="name")
+        if err is not None:
+            return err
         if not channel_id or _CONVERSATION_ID_RE.fullmatch(channel_id) is None:
             return _error(
                 # i18n: ignore model-facing tool refusal
@@ -583,8 +710,12 @@ async def _crossing_mutate(
                 "crossing_disconnect needs a valid channel_id (bcv_...); nothing was sent",
                 code="invalid_request",
             )
-        channel_name = _clean_str(args.get("name"))
-        org_name = _clean_str(args.get("org_name"))
+        channel_name, err = _validate_bound_text(args.get("name"), field="name")
+        if err is not None:
+            return err
+        org_name, err = _validate_bound_text(args.get("org_name"), field="org_name")
+        if err is not None:
+            return err
         explicit_target_tenant = _clean_str(args.get("tenant_id"))
         if explicit_target_tenant and _TENANT_ID_RE.fullmatch(explicit_target_tenant) is None:
             return _error(
@@ -603,7 +734,13 @@ async def _crossing_mutate(
             sec = secret_guard.refuse_secret_in(op, org_name)
             if sec is not None:
                 return sec
-            required_text = f"crossing disconnect org {org_name} from {channel_id}"
+            if explicit_target_tenant:
+                required_text = (
+                    f"crossing disconnect org {org_name} ({explicit_target_tenant}) "
+                    f"from {channel_id}"
+                )
+            else:
+                required_text = f"crossing disconnect org {org_name} from {channel_id}"
             command_hint = f"'{required_text}'"
             validated = {
                 "channel_id": channel_id,
@@ -639,7 +776,13 @@ async def _crossing_mutate(
 
     # 2. Verify exact target-bound operator-turn witness (blocks subagents,
     # agent-opened sessions, peer/bridge triggers, AND external-read tainted runs).
+    matched_required_text = required_text
     witness = _read_witness(owner_turn, required_text)
+    if not witness.ok and fallback_required_text:
+        alt_witness = _read_witness(owner_turn, fallback_required_text)
+        if alt_witness.ok:
+            witness = alt_witness
+            matched_required_text = fallback_required_text
     if not witness.ok:
         return _error(
             # i18n: ignore model-facing tool refusal
@@ -668,7 +811,7 @@ async def _crossing_mutate(
         session_id=runtime.session_id,
         config_dir=runtime.config_dir,
         owner_turn=owner_turn,
-        required_text=required_text,
+        required_text=matched_required_text,
         witness=witness,
     )
 
@@ -717,9 +860,8 @@ async def _crossing_mutate(
             cid = ""
             if isinstance(result, Mapping):
                 conv = result.get("conversation")
-                raw_cid = (
-                    (conv.get("id") if isinstance(conv, Mapping) else None)
-                    or result.get("conversation_id")
+                raw_cid = (conv.get("id") if isinstance(conv, Mapping) else None) or result.get(
+                    "conversation_id"
                 )
                 if isinstance(raw_cid, str) and _CONVERSATION_ID_RE.fullmatch(raw_cid):
                     cid = raw_cid
@@ -843,8 +985,10 @@ async def _crossing_mutate(
                         continue
                     if entry.get("is_self") is True:
                         continue
+                    if entry.get("status") == "disconnected":
+                        continue
                     tid = str(entry.get("tenant_id") or "")
-                    tname = str(entry.get("tenant_name") or "").strip()
+                    tname = " ".join(str(entry.get("tenant_name") or "").split())
                     if not tid or tname != org_name:
                         continue
                     if explicit_tid and tid != explicit_tid:
