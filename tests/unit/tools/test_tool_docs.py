@@ -635,7 +635,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # new methods and the capacity/cleanup detail are the whole delta.
     # Native Computer Use companion tool (deferred; createIf-gated on host.json),
     # measured via render_tool_doc/count_text_tokens on the full default surface.
-    "computer": 1263,
+    # RE-MEASURED 2026-12-15 (Phase 2 System 1 visual grounding): 1263 -> 1434
+    # (+171 tokens for op='ground' and its 5 parameters in tool://computer;
+    # deferred so start-of-session wire context budget is unchanged).
+    "computer": 1434,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

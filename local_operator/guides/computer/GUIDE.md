@@ -32,10 +32,13 @@ background `ComputerUseWorker`.
    truthful partial receipt.
 3. **Event-driven waits (`wait_until`):** Prefer `wait_until`
    (`ax_change`, `window_title`, `element_present`) over blind `wait` sleeps.
-4. **Tier 1 — Single-shot window screenshot (`mode="window_screenshot"`):**
+4. **Tier 1 — Single-shot window screenshot (`mode="window_screenshot"`) & System 1 grounding (`op="ground"`):**
    Use ONLY when AX nodes are missing/canvas-only or to verify final visual
-   state. Never starts a persistent screen recording stream. Screenshots return
-   as bounded inline images (`ImageContent`), never raw base64 text.
+   state. Call `op="ground"` with `target_description` to resolve calibrated
+   `ClickAction` coordinates in a single pass via Jev 1.14 (with fast-vision
+   fallback and strict `min_confidence` gating). Never starts a persistent
+   screen recording stream. Screenshots return as bounded inline images
+   (`ImageContent`), never raw base64 text.
 5. **Tier 2 — Opt-in bounded stream (`lease_mode="stream"`):** Explicit TTL
    (default 60 s, max 300 s), auto-released on turn end, cancel, pause, or
    human input.

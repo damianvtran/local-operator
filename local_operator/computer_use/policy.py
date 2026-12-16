@@ -57,7 +57,7 @@ ApprovalDecision = Literal["allow", "deny"]
 #: Hard non-overridable exact bundle/process identifiers (lowercased).
 HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
     {
-        # macOS security / TCC / Keychain / LocalAuthentication
+        # macOS security / TCC / Keychain / LocalAuthentication / Passwords
         "com.apple.securityagent",
         "com.apple.keychainaccess",
         "com.apple.authorizationhost",
@@ -68,6 +68,16 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.apple.localauthentication.uiagent",
         "com.apple.localauthenticationremoteservice",
         "com.apple.coreauthui",
+        "com.apple.passwords",
+        # Password & credential managers (non-overridable secret vaults)
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.agilebits.onepassword-osx",
+        "com.bitwarden.desktop",
+        "com.lastpass.lastpass",
+        "com.dashlane.dashlane",
+        "com.dashlane.dashlanephonefinal",
+        "org.keepassxc.keepassxc",
         # Companion's own permission/approval controls
         "com.local-operator.computer",
         "local-operator-computer",
@@ -102,6 +112,8 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
 
 #: Hard non-overridable app-ID prefixes (lowercased).
 HARD_DENIED_APP_PREFIXES: tuple[str, ...] = (
+    "com.1password.",
+    "com.agilebits.onepassword",
     "com.apple.localauthentication.",
     "com.apple.security.",
     "com.apple.tcc.",
