@@ -679,7 +679,14 @@ class ClassificationService:
             settings=self._settings,
             roster_cache=self._roster_cache,
         )
-        decision_request = build_decision_request(plan, state)
+        decision_request = build_decision_request(
+            plan,
+            state,
+            radient_suggestions=(
+                pinned_vendor(self._settings) == DEFAULT_VENDOR
+                and not model_override(self._settings)
+            ),
+        )
         timeout_s = self.timeout_s
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + timeout_s
@@ -1087,6 +1094,14 @@ class ClassificationService:
         # standalone caller's result when there is nowhere to send the record.
         if self._spend_sink is None:
             return await send()
+
+        # An unpinned Radient suggestion requests no particular model. Prefer
+        # the receipt, then the actual answer, not the leg's legacy default.
+        def requested_model() -> str:
+            if isinstance(vendor, _HttpDecisionVendor):
+                return vendor.request_model(request) or ""
+            return accounting.model_of(vendor)
+
         meter, token = accounting.begin_attempt()
         try:
             response = await send()
@@ -1095,7 +1110,7 @@ class ClassificationService:
                 self._emit(
                     lambda: accounting.interrupted_record(
                         vendor.name,
-                        accounting.model_of(vendor),
+                        requested_model(),
                         posts=meter.posts,
                         note=note,
                     )
@@ -1107,7 +1122,7 @@ class ClassificationService:
                 self._emit(
                     lambda: accounting.failed_record(
                         vendor.name,
-                        accounting.model_of(vendor),
+                        requested_model(),
                         error,
                         posts=meter.posts,
                         note=note,
@@ -1119,10 +1134,7 @@ class ClassificationService:
                 self._emit(
                     lambda: accounting.answered_record(
                         response,
-                        # The leg model is the fallback when the server stated
-                        # no cost object: the id we ASKED for is the identity
-                        # the row was billed under, not the vendor's echo.
-                        requested_model=accounting.model_of(vendor),
+                        requested_model=requested_model(),
                         posts=meter.posts,
                         note=note,
                     )

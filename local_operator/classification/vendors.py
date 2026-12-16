@@ -138,6 +138,8 @@ logger = logging.getLogger(__name__)
 RADIENT_ENDPOINT = "https://api.radienthq.com/v1/decisions"
 """Radient's passthrough of the TypeSafe shape (§10)."""
 
+_RADIENT_ROUTE_HEADER = "X-Radient-Decision-Route"
+
 TYPESAFE_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 """TypeSafe's native "System One" endpoint — the shape the other two copy."""
 
@@ -225,10 +227,10 @@ def _criteria_payload(question: Question) -> Any:
     return dict(criteria)
 
 
-def request_body(request: DecisionRequest, model: str) -> dict[str, Any]:
-    """The complete vendor body: model, state, questions."""
+def request_body(request: DecisionRequest, model: str | None) -> dict[str, Any]:
+    """A server-selected model must be absent, not even a JSON null."""
     return {
-        "model": model,
+        **({"model": model} if model is not None else {}),
         "state": request.state,
         "questions": questions_payload(request.questions),
     }
@@ -536,6 +538,7 @@ class _HttpDecisionVendor:
         self._config_dir = config_dir
         # An empty override means "the vendor's own id" — §8's ``model`` key
         # defaults to "", and an empty string is not a model id to send.
+        self._model_pinned = bool(model)
         self.model_id = model or self.default_model
         self._client = client
         self._credential_ttl_s = credential_ttl_s
@@ -712,6 +715,16 @@ class _HttpDecisionVendor:
         self.invalidate_credential()
         return True
 
+    def request_model(self, request: DecisionRequest) -> str | None:
+        """The wire and the ledger must agree about which model was requested."""
+        if (
+            isinstance(self, RadientVendor)
+            and request.radient_suggestions
+            and not self._model_pinned
+        ):
+            return None
+        return self.model_id
+
     async def decide(
         self,
         request: DecisionRequest,
@@ -734,12 +747,19 @@ class _HttpDecisionVendor:
             raise DecisionVendorError(
                 f"{self.name} has no credential", kind="auth", status=401, attempts=0
             )
-        body = request_body(request, self.model_id)
-        started = time.monotonic()
+        model = self.request_model(request)
+        body = request_body(request, model)
 
-        response = await self._send_with(
-            self._client, body, self._headers(key.get_secret_value()), timeout_s
-        )
+        async def send(credential: SecretStr) -> httpx.Response:
+            # Rebuild only the credential on a retry; never mutate the shared
+            # client's headers or carry routing intent into another decision.
+            headers = self._headers(credential.get_secret_value())
+            if model is None:
+                headers[_RADIENT_ROUTE_HEADER] = "resource-suggestions-v1"
+            return await self._send_with(self._client, body, headers, timeout_s)
+
+        started = time.monotonic()
+        response = await send(key)
         refusal = _refusal(response, key.get_secret_value())
         if isinstance(refusal, DecisionSchemaError):
             # Ours, not the vendor's: never quietly retried, never another leg's
@@ -771,9 +791,7 @@ class _HttpDecisionVendor:
             refreshed = await resolve_key()
             if refreshed is None or not refreshed.get_secret_value():
                 raise refusal
-            response = await self._send_with(
-                self._client, body, self._headers(refreshed.get_secret_value()), timeout_s
-            )
+            response = await send(refreshed)
             refusal = _refusal(response, refreshed.get_secret_value())
             if (
                 isinstance(refusal, DecisionVendorError)
@@ -796,9 +814,7 @@ class _HttpDecisionVendor:
                 fallback = await resolve_key()
                 if fallback is None or not fallback.get_secret_value():
                     raise refusal
-                response = await self._send_with(
-                    self._client, body, self._headers(fallback.get_secret_value()), timeout_s
-                )
+                response = await send(fallback)
                 refusal = _refusal(response, fallback.get_secret_value())
         if refusal is not None:
             raise refusal
@@ -854,7 +870,17 @@ class _HttpDecisionVendor:
         # no return value would otherwise report.
         note_post()
         try:
-            return await client.post(self.endpoint, json=body, headers=headers, timeout=timeout_s)
+            # An injected client may follow redirects. The opt-in belongs to
+            # Radient alone; a redirect must fall through like any other refusal.
+            return await client.post(
+                self.endpoint,
+                json=body,
+                headers=headers,
+                timeout=timeout_s,
+                follow_redirects=(
+                    False if _RADIENT_ROUTE_HEADER in headers else httpx.USE_CLIENT_DEFAULT
+                ),
+            )
         except httpx.HTTPError as exc:
             raise DecisionVendorError(
                 f"{self.name} transport failure: {type(exc).__name__}",

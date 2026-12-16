@@ -175,6 +175,9 @@ class DecisionRequest:
 
     state: str | dict[str, Any]
     questions: tuple[Question, ...]
+    # Local routing intent, never serialized. Typed callers can ask the exact
+    # same questions as the recommender without opting into a different model.
+    radient_suggestions: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
