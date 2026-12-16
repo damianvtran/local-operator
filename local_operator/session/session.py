@@ -28965,6 +28965,12 @@ class Session:
         finally:
             _APPROVAL_RUN.reset(approval_origin)
             self._turn_task = None
+            # Tool steps and in-lock continuations are over. Retire the peer
+            # body even on failure; a later wake must neither match it against
+            # a changed tree nor fall back to billing the previous user. The
+            # empty owner has no query until a new user or peer is admitted.
+            if self._peer_advice is not None:
+                self._peer_advice = ("", "")
             await self._flush_held_end()
             # Capture the turn outcome BEFORE ``_publish_attention_outcome``
             # consumes ``_attention_outcome`` so Aida's greeting settles on the

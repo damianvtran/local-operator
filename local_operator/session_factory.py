@@ -2299,6 +2299,10 @@ class _KnowledgeHooks:
     #: cadences: the roster is per message, the block is frozen per task.
     skills_fingerprint: tuple[object, ...] | None = None
     knowledge_fingerprint: tuple[object, ...] | None = None
+    # The user roster can advance its fingerprint without rebuilding the
+    # primary vectors. Peer matches must instead reflect the actual live tree.
+    peer_index_fingerprint: tuple[object, ...] | None = None
+    peer_index: SkillIndex | None = None
     #: The block ``frozen_block`` held just before a skill-tree change invalidated it.
     #: Kept because a SUBAGENT's knowledge block is built synchronously from
     #: ``frozen_block``: without this, a child spawned in the window between the
@@ -2609,6 +2613,7 @@ async def _setup_knowledge(
         #: tree has just been walked: recording it at first use instead would make a
         #: session's first message look like a change and pay a second full scan.
         hooks.skills_fingerprint = _skills_fingerprint(hooks)
+        hooks.peer_index_fingerprint = hooks.skills_fingerprint
         skills, discovery_warnings = discover_skills(
             hooks.skill_roots, boundary=world_root, config_dir=config_dir
         )
@@ -4653,16 +4658,35 @@ async def _empty_selection() -> list[Skill]:
     return []
 
 
-async def _peer_recommendation(hooks: _KnowledgeHooks, body: str) -> _DeterministicRecommendation:
+async def _peer_recommendation(
+    hooks: _KnowledgeHooks, body: str, fingerprint: tuple[object, ...] | None
+) -> _DeterministicRecommendation:
     """Match a peer task locally. Only receiver-owned URLs can enter the advice.
 
     Explicit references outrank guesses, including when none are available
     here. Never use a vendor roster/shortlist, project data, the configured
     embedding backend, or a trigger intended to infer *operator* intent.
     """
+    from local_operator.skills.embeddings import LocalEmbedder
     from local_operator.skills.index import SkillIndex
     from local_operator.skills.protocol import resource_url
 
+    # Reuse the startup index until the tree moves, then replace (never union)
+    # the peer snapshot. Both URL and semantic matches must honor edits, hides
+    # and removals even after a normal classification warmed its own roster.
+    # A failed scan leaves packaged guides only and is retried next task.
+    if hooks.skill_roots and (fingerprint is None or fingerprint != hooks.peer_index_fingerprint):
+        discovered = await asyncio.to_thread(
+            _discover_skills_for_roots,
+            list(hooks.skill_roots),
+            skill_config_dir=hooks.skill_config_dir,
+            world_root=hooks.world_root,
+        )
+        hooks.peer_index = SkillIndex(
+            [*hooks.guides_by_name.values(), *(discovered or ())], LocalEmbedder()
+        )
+        hooks.peer_index_fingerprint = fingerprint if discovered is not None else None
+    index = hooks.peer_index or hooks.index
     inline_ui_ok = _resolve_inline_ui_eligible(hooks)
 
     def eligible(item: Skill) -> bool:
@@ -4699,13 +4723,13 @@ async def _peer_recommendation(hooks: _KnowledgeHooks, body: str) -> _Determinis
         for name in hooks.mcp_server_names:
             url = resource_url("mcp", name)
             by_url[url] = _ClassificationCandidate("mcp", name, "", url)
-        for item in _current_skill_resources(hooks):
+        for item in index.skills if index is not None else ():
             url = resource_url(item.resource_type, item.name)
             if url in refs and eligible(item):
                 by_url[url] = candidate(item)
         resources = tuple(by_url[url] for url in refs if url in by_url)
-    elif isinstance(hooks.index, SkillIndex):
-        selected = await hooks.index.select_local(
+    elif isinstance(index, SkillIndex):
+        selected = await index.select_local(
             body, k=hooks.classification_max_recommendations, eligible=eligible
         )
         resources = tuple(candidate(item) for item in selected)
@@ -4816,7 +4840,7 @@ async def _select_knowledge_block(
         )
 
     if peer_query and hooks.classifier is not None and hooks.classification_max_recommendations > 0:
-        recommendation = await _peer_recommendation(hooks, peer_query)
+        recommendation = await _peer_recommendation(hooks, peer_query, fingerprint)
     if active_routing_query:
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
