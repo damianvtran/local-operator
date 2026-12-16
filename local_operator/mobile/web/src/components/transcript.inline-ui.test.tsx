@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sendCommand } from "../api";
 import { readInlineUiMessages } from "../inline-ui-parts";
+import { clearPendingEchoes } from "../pending-echo";
+import { clearCachedProjections } from "../store";
 import { SessionScreen } from "../screens/session-view";
 import { FetchStreamFixture as Stream, settleStream } from "../sse-test-fixture";
 import type { SessionProjection, TranscriptEntry } from "../types";
@@ -194,8 +196,15 @@ describe("live session inline UI negotiation", () => {
 	});
 	afterEach(async () => {
 		cleanup();
+		// This fixture acknowledges sends, but does not echo a matching user
+		// row. A retained optimistic echo makes the next mount look live and
+		// intentionally suppresses the first historical page until it settles.
+		clearPendingEchoes();
+		clearCachedProjections(true);
+		localStorage.clear();
 		await vi.runOnlyPendingTimersAsync();
 		vi.useRealTimers();
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
 
@@ -223,12 +232,24 @@ describe("live session inline UI negotiation", () => {
 
 	it("stages editable prompts, never parses a command or submits on Enter, and preserves the ordinary draft", async () => {
 		await openReplies();
+		// Give the ordinary draft an actual attachment. A missing images field
+		// in the prompt alone would not prove that we kept the draft's image.
+		vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
+		vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 10, height: 10 })));
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+		vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(callback => callback(new Blob(["png"], { type: "image/png" })));
+		await act(async () => {
+			fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [new File(["png"], "kept.png", { type: "image/png" })] } });
+			await settleStream();
+		});
+		expect(button("remove attachment")).toBeTruthy();
 		fireEvent.change(composer(), { target: { value: "124 draft" } });
 		expect(fireEvent.keyDown(composer(), { key: "1" })).toBe(true);
 		expect(screen.queryByRole("link", { name: /Projects/ })).toBeNull();
 		expect(screen.getByText("Projects").parentElement?.textContent).toContain("Desktop only");
 		fireEvent.click(button("Example"));
 		expect(composer().value).toBe("/usage");
+		expect(screen.queryByRole("button", { name: "remove attachment" })).toBeNull();
 		expect(screen.queryByRole("dialog")).toBeNull();
 		fireEvent.change(composer(), { target: { value: "/usage $example" } });
 		expect(fireEvent.keyDown(composer(), { key: "Enter" })).toBe(true);
@@ -242,6 +263,7 @@ describe("live session inline UI negotiation", () => {
 		expect(commands()[0]).not.toHaveProperty("expand_skills");
 		expect(commands()[0]).not.toHaveProperty("images");
 		expect(composer().value).toBe("124 draft");
+		expect(button("remove attachment")).toBeTruthy();
 		expect(button(/Reply cards · 1/)).toBeTruthy();
 	});
 
