@@ -203,6 +203,12 @@ _AMBIENT_VARS = (
     # set it through ``monkeypatch`` explicitly, which is also where the reason
     # is written down.
     "LOP_ASK_NONBLOCKING",
+    # Voice Lock Stage B's local kill switch (``LOP_VOICE_LOCK_LIVE``, read by
+    # ``server/routes/desktop_voice``). The same ESCAPE-HATCH class: a value
+    # exported by an operator or a QA rig would turn the live loopback off in
+    # every cell, so the cells that pin the shipped (on) path would assert the
+    # 4501 refusal instead. Cells that mean the override set it via monkeypatch.
+    "LOP_VOICE_LOCK_LIVE",
     # The ask GATE's kill switch (``asks/policy.ASK_GATE``, read from
     # ``LOP_ASK_GATE``). The same ESCAPE-HATCH class as the queue switch
     # beside it, and scrubbed for the same reason: the gate is the shipped
