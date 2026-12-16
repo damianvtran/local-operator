@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 GOOGLE_VERTEX = "google-vertex"
 VERTEX_HINT_MODEL = "gemini-3.1-flash-lite"
+# Route key only: both models bill google-vertex, but never share a leg memo.
+VERTEX_HINTS = "google-vertex-hints"
 
 
 class RadientCredentialsChanged(Exception):
@@ -106,14 +108,10 @@ class AdvisoryAuthSource(Protocol):
     ) -> OAuthAccess | None: ...
 
 
-async def resolve_advisory_access(
-    provider: str,
-    model: str,
-    config_dir: Path | None,
-    *,
-    auth_store: AdvisoryAuthSource | None,
-    session_id: str | None,
-) -> OAuthAccess | None:
+def local_auth_store(
+    config_dir: Path | None, auth_store: AdvisoryAuthSource | None
+) -> AdvisoryAuthSource | None:
+    """Prefer the session facade: it owns the mesh binding and gateway overrides."""
     if auth_store is None:
         from local_operator.providers.auth_store import (
             default_db_path,
@@ -124,6 +122,20 @@ async def resolve_advisory_access(
         if not db.is_file():
             return None
         auth_store = shared_auth_store(db, config_dir=config_dir)
+    return auth_store
+
+
+async def resolve_advisory_access(
+    provider: str,
+    model: str,
+    config_dir: Path | None,
+    *,
+    auth_store: AdvisoryAuthSource | None,
+    session_id: str | None,
+) -> OAuthAccess | None:
+    auth_store = local_auth_store(config_dir, auth_store)
+    if auth_store is None:
+        return None
     return await auth_store.get_oauth_access(
         provider, session_id, read_only=True, model_id=model, local_oauth_only=True
     )
@@ -317,7 +329,7 @@ def _count(usage: Mapping[str, Any], field: str) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _check_status(response: httpx.Response) -> None:
+def _check_status(response: httpx.Response, label: str = "structured hint") -> None:
     status = response.status_code
     if status != 200:
         # A schema rejection here is our adapter's contract, not a native vendor
@@ -327,4 +339,4 @@ def _check_status(response: httpx.Response) -> None:
             if status in {401, 403}
             else "rate-limit" if status == 429 else "server" if status >= 500 else "http"
         )
-        raise VendorError(f"structured hint HTTP {status}", kind=kind, status=status)
+        raise VendorError(f"{label} HTTP {status}", kind=kind, status=status)

@@ -250,9 +250,13 @@ def answered_record(
         unit=CALL_UNIT,
         amount_micro=amount,
         billing_basis=response.cost_basis or BASIS_BILLED,
-        funding={"radient": "usage_based", "typesafe": "api_key", "openrouter": "api_key"}.get(
-            response.vendor
-        ),
+        funding={
+            "radient": "usage_based",
+            "google-vertex": "usage_based",
+            "google": "api_key",
+            "typesafe": "api_key",
+            "openrouter": "api_key",
+        }.get(response.vendor),
         cost_source=_cost_source(response.vendor) if amount is not None else COST_SOURCE_NONE,
         status=STATUS_OK,
         detail=detail,

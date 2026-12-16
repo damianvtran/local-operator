@@ -107,7 +107,8 @@ import httpx
 from pydantic import SecretStr
 
 from local_operator.classification.accounting import note_post
-from local_operator.classification.advisory import GOOGLE_VERTEX, AdvisoryVendor
+from local_operator.classification.advisory import VERTEX_HINTS, AdvisoryVendor
+from local_operator.classification.gemini import DECISION_ROUTES, GeminiDecisionVendor
 from local_operator.classification.types import (
     Answer,
     DecisionRequest,
@@ -728,7 +729,11 @@ class _HttpDecisionVendor:
 
         key = await resolve_key()
         if key is None or not key.get_secret_value():
-            raise DecisionVendorError(f"{self.name} has no credential", kind="auth", status=401)
+            # Preserve the direct vendor's auth error, but distinguish a local
+            # miss from a real 401 so a cascade of empty legs isn't an outage.
+            raise DecisionVendorError(
+                f"{self.name} has no credential", kind="auth", status=401, attempts=0
+            )
         body = request_body(request, self.model_id)
         started = time.monotonic()
 
@@ -901,6 +906,7 @@ def _parse_response(
     # identity (``accounting.answered_record``); parsing it twice would let a
     # future edit read two different objects for the two facts.
     server_cost = cost_from_payload(payload)
+    cost_usd: float | None
     if usage_cost is not None:
         # The leg stated its own charge inline (OpenRouter and TypeSafe both do).
         # It wins, and it carries no basis: a `usage.cost` is the request's own
@@ -1089,6 +1095,46 @@ VENDOR_CLASSES: dict[str, type[_HttpDecisionVendor]] = {
 }
 
 
+def has_local_fallback(legs: Sequence[DecisionVendor], config_dir: Path | None) -> bool:
+    """Can a later native leg use a known key? Never refresh or borrow to budget a call.
+
+    A normal ``credential`` lookup can contact a mesh peer or refresh OAuth. This
+    lookahead must not: consult only the existing memo, usable API-key rows and
+    static key names, leaving the actual credential resolution to the winning leg.
+    Run off-loop like other synchronous store checks.
+    """
+    from local_operator.providers.auth_store import default_db_path, shared_auth_store
+    from local_operator.providers.registry import stored_provider_env_keys
+
+    db = config_dir / "auth.db" if config_dir is not None else default_db_path()
+    names: set[str] = set()
+    for leg in legs:
+        if not isinstance(leg, _HttpDecisionVendor):
+            continue
+        now = leg._clock()
+        if leg._key and now < leg._key_expires_at:
+            return True
+        # Don't reserve for a tier the 401/403 walk has already left behind.
+        settled = leg._memo_settled_at
+        tier = leg._tier if settled is not None and now < settled + leg._credential_ttl_s else 0
+        names.update(leg.credential_tiers[max(1, tier) :])
+        # Creating a missing auth.db would itself trip the Radient login fence.
+        if tier == 0 and db.is_file():
+            try:
+                store = shared_auth_store(db, config_dir=config_dir)
+                provider = storage_provider_id(leg.provider_id)
+                if store.override_keys(provider) or any(
+                    row.data.get("key")
+                    for row in store._usable_key_rows(provider, "api_key", source=None)
+                ):
+                    return True
+            except Exception:  # A broken auth store doesn't rule out static keys.
+                logger.debug("classification: %s local key probe failed", leg.name)
+    return any(os.environ.get(name) for name in names) or bool(
+        names and names.intersection(stored_provider_env_keys(config_dir))
+    )
+
+
 def build_vendor(
     name: str,
     config_dir: "Path | None",
@@ -1099,7 +1145,11 @@ def build_vendor(
     session_id: str | None = None,
 ) -> DecisionVendor:
     """Construct a native leg or a private, auto-only structured hint leg."""
-    if name == GOOGLE_VERTEX:
+    if name in DECISION_ROUTES:
+        return GeminiDecisionVendor(
+            name, config_dir, client=client, auth_store=auth_store, session_id=session_id
+        )
+    if name == VERTEX_HINTS:
         return AdvisoryVendor(
             config_dir, client=client, auth_store=auth_store, session_id=session_id
         )

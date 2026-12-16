@@ -2207,8 +2207,15 @@ async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatc
 
             monkeypatch.setattr(registry, "provider_secret_value", held_secret)
 
+        probes = []
+
         class Auth:
             async def get_oauth_access(self, *_args, **_kwargs):
+                probes.append(_kwargs["model_id"])
+                # Exercise detached Flash-Lite, not a foreground native decision.
+                # This account has no eligible grant for the new native model.
+                if _kwargs["model_id"] == "gemini-decision-2":
+                    return None
                 oauth_started.set()
                 if route in {"oauth", "spent-probe"}:
                     await release.wait()
@@ -2364,7 +2371,7 @@ async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatc
                 elif route != "native" and not takeover:
                     assert "<resource_recommendations>" not in prompts[1]
                 if route == "native":
-                    assert posts == ["api.radienthq.com"] and not oauth_started.is_set()
+                    assert posts == ["api.radienthq.com"] and not probes
                 if route in {"disabled", "no-vertex", "oauth"}:
                     assert posts == []
                 if held_probe:
@@ -2400,8 +2407,9 @@ async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatc
                     )
                     assert not posts and oauth_started.is_set() == (route == "spent-probe")
                     assert completed_before_release
+                pre_login_probes = probes.copy()
                 if takeover:
-                    assert posts == ["api.typesafe.ai"] and not oauth_started.is_set()
+                    assert posts == ["api.typesafe.ai"] and set(probes) == {"gemini-decision-2"}
                     if route == "takeover-vertex-breaker":
                         classifier._structured_circuit_open = True
                     monkeypatch.setenv("RADIENT_API_KEY", "fixture-new-radient")
@@ -2414,7 +2422,7 @@ async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatc
                     await session.prompt("a third alpha skill")
                     print(f"warm native authority: POSTs={posts}")
                     assert posts == ["api.typesafe.ai", "api.radienthq.com", "api.radienthq.com"]
-                    assert not oauth_started.is_set()
+                    assert probes == pre_login_probes
                     assert all("<resource_recommendations>" in prompts[i] for i in (2, 3))
         finally:
             release_native_probe.set()
