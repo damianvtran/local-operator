@@ -9,7 +9,8 @@ Subcommands:
   status, or open the native drag-to-System-Settings wizard on ``--wizard``.
 * ``lop computer observe --app <app_id> [--window ...] [--mode ...] [--json]``
 * ``lop computer run --app <app_id> --action <json> [--settle none|change|idle] [--json]``
-* ``lop computer approvals list|grant|revoke ...`` — operator CLI approval store management.
+* ``lop computer blocklist list|add|remove ...`` — manage the optional user app
+  block list.
 
 Module-level imports stay strictly stdlib-only so ``build_cli_parser()`` can
 register ``lop computer`` without pulling ``pydantic``, ``httpx``, ``asyncio``,
@@ -380,51 +381,69 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if receipt.ok else 1
 
 
-def _cmd_approvals(args: argparse.Namespace) -> int:
-    from local_operator.computer_use.policy import ComputerPolicyStore, PolicyError
+def _cmd_blocklist(args: argparse.Namespace) -> int:
+    from local_operator.computer_use.policy import (
+        ComputerPolicyStore,
+        PolicyError,
+        normalize_app_id,
+    )
 
     store = ComputerPolicyStore()
-    action = getattr(args, "approvals_action", None) or "list"
+    action = getattr(args, "blocklist_action", None) or "list"
     if action == "list":
-        grants = store.list_grants(session_id=getattr(args, "session_id", None))
-        if getattr(args, "json", False):
-            _print_json({"grants": [g.model_dump(mode="json") for g in grants]})
-        else:
-            if not grants:
-                print("No computer-use app approvals recorded (default-deny).")
-            for g in grants:
-                print(
-                    f"- {g.app_id} scope={g.scope} decision={g.decision} "
-                    f"authority={g.authority} id={g.grant_id}"
-                )
-        return 0
-    if action == "grant":
         try:
-            grant = store.grant(
-                args.app_id,
-                scope=args.scope,
-                authority="operator_cli",
-                session_id=getattr(args, "session_id", None),
-                note=getattr(args, "note", ""),
-            )
+            blocked = store.list_blocked_apps()
+        except PolicyError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            _print_json({"blocked_apps": blocked, "count": len(blocked)})
+        else:
+            if not blocked:
+                print(
+                    "No apps on the Computer block list (all non-restricted apps allowed "
+                    "once OS permissions are granted)."
+                )
+            for app_id in blocked:
+                print(f"- {app_id}")
+        return 0
+    if action == "add":
+        try:
+            blocked = store.block_app(args.app_id, authority="operator_cli")
         except PolicyError as exc:
             print(f"Refused: {exc}", file=sys.stderr)
             return 2
+        norm = normalize_app_id(args.app_id)
         if getattr(args, "json", False):
-            _print_json({"ok": True, "grant": grant.model_dump(mode="json")})
+            _print_json(
+                {"ok": True, "app_id": norm, "blocked_apps": blocked, "count": len(blocked)}
+            )
         else:
-            print(f"Granted {grant.app_id} ({grant.scope}, id={grant.grant_id}).")
+            print(f"Blocked {norm}.")
         return 0
-    if action == "revoke":
-        removed = store.revoke(
-            args.app_id,
-            scope=getattr(args, "scope", None),
-            session_id=getattr(args, "session_id", None),
-        )
+    if action == "remove":
+        try:
+            removed = store.unblock_app(args.app_id, authority="operator_cli")
+            blocked = store.list_blocked_apps()
+        except PolicyError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            return 2
+        norm = normalize_app_id(args.app_id)
         if getattr(args, "json", False):
-            _print_json({"ok": True, "removed": removed})
+            _print_json(
+                {
+                    "ok": True,
+                    "app_id": norm,
+                    "removed": removed,
+                    "blocked_apps": blocked,
+                    "count": len(blocked),
+                }
+            )
         else:
-            print(f"Revoked {removed} grant(s) for {args.app_id}.")
+            if removed:
+                print(f"Removed {norm} from the Computer block list.")
+            else:
+                print(f"{norm} was not on the Computer block list.")
         return 0
     return 2
 
@@ -455,7 +474,7 @@ def register(subparsers: "argparse._SubParsersAction[Any]", help_locale: str | N
     p_perms.add_argument("--path", default=None, help="Override staged companion path")
     p_perms.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_obs = actions.add_parser("observe", help="Observe an approved target application")
+    p_obs = actions.add_parser("observe", help="Observe a target application")
     p_obs.add_argument("--app", required=True, help="Target app bundle/process id")
     p_obs.add_argument("--window", default=None, help="Optional window id")
     p_obs.add_argument(
@@ -469,7 +488,7 @@ def register(subparsers: "argparse._SubParsersAction[Any]", help_locale: str | N
     p_obs.add_argument("--line-budget", type=int, default=None)
     p_obs.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_run = actions.add_parser("run", help="Execute one validated action on an approved app")
+    p_run = actions.add_parser("run", help="Execute one validated action on a target app")
     p_run.add_argument("--app", required=True, help="Target app bundle/process id")
     p_run.add_argument("--window", default=None, help="Optional window id")
     p_run.add_argument("--action", required=True, help="Action JSON object")
@@ -482,22 +501,18 @@ def register(subparsers: "argparse._SubParsersAction[Any]", help_locale: str | N
     )
     p_run.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    p_app = actions.add_parser("approvals", help="Manage signed per-app computer-use approvals")
-    app_sub = p_app.add_subparsers(dest="approvals_action")
-    p_al = app_sub.add_parser("list", help="List active approvals")
-    p_al.add_argument("--session-id", default=None)
-    p_al.add_argument("--json", action="store_true")
-    p_ag = app_sub.add_parser("grant", help="Grant approval for an application")
-    p_ag.add_argument("app_id", help="Application bundle/process id")
-    p_ag.add_argument("--scope", default="persistent", choices=("session", "persistent"))
-    p_ag.add_argument("--session-id", default=None)
-    p_ag.add_argument("--note", default="")
-    p_ag.add_argument("--json", action="store_true")
-    p_ar = app_sub.add_parser("revoke", help="Revoke approval for an application")
-    p_ar.add_argument("app_id", help="Application bundle/process id")
-    p_ar.add_argument("--scope", default=None, choices=("session", "persistent"))
-    p_ar.add_argument("--session-id", default=None)
-    p_ar.add_argument("--json", action="store_true")
+    p_bl = actions.add_parser(
+        "blocklist", help="Manage the user-configured Computer app block list"
+    )
+    bl_sub = p_bl.add_subparsers(dest="blocklist_action")
+    p_bll = bl_sub.add_parser("list", help="List blocked applications")
+    p_bll.add_argument("--json", action="store_true")
+    p_bla = bl_sub.add_parser("add", help="Block an application from Computer access")
+    p_bla.add_argument("app_id", help="Application bundle/process id")
+    p_bla.add_argument("--json", action="store_true")
+    p_blr = bl_sub.add_parser("remove", help="Remove an application from the block list")
+    p_blr.add_argument("app_id", help="Application bundle/process id")
+    p_blr.add_argument("--json", action="store_true")
 
 
 def main(args: argparse.Namespace) -> int:
@@ -515,8 +530,8 @@ def main(args: argparse.Namespace) -> int:
         return _cmd_observe(args)
     if sub == "run":
         return _cmd_run(args)
-    if sub == "approvals":
-        return _cmd_approvals(args)
+    if sub == "blocklist":
+        return _cmd_blocklist(args)
     print(f"Unknown computer subcommand: {sub}", file=sys.stderr)
     return 2
 

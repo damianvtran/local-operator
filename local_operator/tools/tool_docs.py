@@ -1592,7 +1592,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="apps",
-                blurb="List windows (operation='list') or focus/launch an approved app.",
+                blurb="List windows (operation='list') or focus/launch a target app.",
                 fields=("operation", "app_id", "window_id"),
             ),
             ToolDocOp(
@@ -1642,7 +1642,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 op="batch",
                 blurb=(
                     "Run an ordered sequence of pre-verified actions on one "
-                    "approved app; stops at first failure."
+                    "target app; stops at first failure."
                 ),
                 fields=("app_id", "window_id", "actions", "settle", "lease_id", "app_ids"),
             ),
@@ -1695,11 +1695,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "Prefer `browser` for web DOM work and `bash`/`console` for terminal work; "
             "use `computer` for native desktop apps, OS dialogs, and unpaired real "
             "browsers. Every call uses `invocation_source='agent_tool'` (strictly zero "
-            "windows and zero focus changes on errors). Policy is default-deny per app "
-            "with a hard non-overridable deny-list (SecurityAgent, LocalAuthentication, "
-            "Keychain, TCC/consent sheets, UAC/Secure Desktop, polkit/pinentry, "
-            "password/secure fields). `app_ids` only narrows authority and never grants "
-            "unapproved apps. Element refs are `e1`, `e2`, ... (no `@`). Canonical keys "
+            "windows and zero focus changes on errors). Once Local Operator Computer has "
+            "OS permissions, all non-restricted apps are allowed without per-app "
+            "approvals unless listed on the user's Computer block list (`Settings -> "
+            "Computer` or `lop computer blocklist`), and the hard non-overridable "
+            "deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, "
+            "Passwords, password managers, TCC/consent sheets, UAC/Secure Desktop, "
+            "polkit/pinentry, password/secure fields) is always enforced. `app_ids` only "
+            "narrows scope. Element refs are `e1`, `e2`, ... (no `@`). Canonical keys "
             "use `meta`/`ctrl`/`alt`/`shift` (never `cmd`/`command`)."
         ),
     ),

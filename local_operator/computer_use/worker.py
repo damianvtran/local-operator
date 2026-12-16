@@ -637,8 +637,10 @@ class ComputerUseWorkerController:
             if ErrorCode.USER_INTERRUPTED.value in combined:
                 record.state = "interrupted"
                 record.last_error = "user_interrupted"
-            elif "not approved for computer use" in combined or "policy_denied" in combined:
+            elif ErrorCode.PERMISSION_DENIED.value in combined:
                 record.state = "waiting_approval"
+                record.last_error = "permission_denied"
+            elif ErrorCode.POLICY_DENIED.value in combined:
                 record.last_error = "policy_denied"
 
         # Use an empty ceiling plus `host_tools=(worker_tool,)` so the child

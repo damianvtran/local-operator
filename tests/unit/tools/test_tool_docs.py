@@ -638,7 +638,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED 2026-12-15 (Phase 2 System 1 visual grounding): 1263 -> 1434
     # (+171 tokens for op='ground' and its 5 parameters in tool://computer;
     # deferred so start-of-session wire context budget is unchanged).
-    "computer": 1434,
+    # RE-MEASURED 2026-12-16 (blanket access + user block list): 1434 -> 1474
+    # (+40 tokens documenting blanket access, Settings -> Computer / lop computer
+    # blocklist, and password managers in deferred tool://computer notes).
+    "computer": 1474,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

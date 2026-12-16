@@ -5,8 +5,9 @@ Provides:
 * :mod:`protocol`: Strict ``proto: 1`` wire envelopes, actions, and exact
   ``FrameGeometry`` coordinate mapping.
 * :mod:`backend`: Authenticated loopback HTTP/1.1 client with no-replay safety.
-* :mod:`policy`: Default-deny signed per-app approvals, hard non-overridable
-  security deny-list, and V7 voice-never-approves enforcement.
+* :mod:`policy`: Blanket app access with user-managed app block list, hard
+  non-overridable security deny-list, and V7 voice-never-modifies-policy
+  enforcement.
 * :mod:`trajectory`: Append-only redacted JSONL trajectory store without base64.
 * :mod:`worker`: ``run_subagent``-backed steerable ``ComputerUseWorkerController``.
 * :mod:`tool`: Builtin ``computer`` tool with per-action Guardrails verification.
@@ -33,11 +34,11 @@ if TYPE_CHECKING:
         verify_staged_companion,
     )
     from local_operator.computer_use.policy import (  # noqa: F401
-        AppApprovalGrant,
         ComputerPolicyStore,
         PolicyDecision,
         PolicyError,
         VoiceApprovalForbiddenError,
+        VoicePolicyForbiddenError,
         is_hard_denied_app,
         is_hard_denied_node,
     )
@@ -103,13 +104,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "release_session_lease_best_effort",
     ),
     "verify_staged_companion": ("local_operator.computer_use.backend", "verify_staged_companion"),
-    "AppApprovalGrant": ("local_operator.computer_use.policy", "AppApprovalGrant"),
     "ComputerPolicyStore": ("local_operator.computer_use.policy", "ComputerPolicyStore"),
     "PolicyDecision": ("local_operator.computer_use.policy", "PolicyDecision"),
     "PolicyError": ("local_operator.computer_use.policy", "PolicyError"),
     "VoiceApprovalForbiddenError": (
         "local_operator.computer_use.policy",
         "VoiceApprovalForbiddenError",
+    ),
+    "VoicePolicyForbiddenError": (
+        "local_operator.computer_use.policy",
+        "VoicePolicyForbiddenError",
     ),
     "is_hard_denied_app": ("local_operator.computer_use.policy", "is_hard_denied_app"),
     "is_hard_denied_node": ("local_operator.computer_use.policy", "is_hard_denied_node"),
@@ -155,7 +159,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "PROTO_VERSION",
     "ActionVetResult",
-    "AppApprovalGrant",
     "ComputerHostClient",
     "ComputerHostError",
     "ComputerHostState",
@@ -184,8 +187,9 @@ __all__ = [
     "TrajectoryQueryResult",
     "TrajectoryStore",
     "VisualGroundingResult",
-    "VoiceLatencyMetrics",
     "VoiceApprovalForbiddenError",
+    "VoiceLatencyMetrics",
+    "VoicePolicyForbiddenError",
     "advertisable",
     "available",
     "build_computer_tool",

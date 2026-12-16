@@ -1692,9 +1692,8 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     "local_operator/computer_use/policy.py": (
         1,
         "``POLICY_FILENAME`` (``computer-use-policy.json``) lives at the config root "
-        "``<config_dir>/computer-use-policy.json`` and carries machine-local signed per-app "
-        "approvals bound to this device's policy key / operator anchor; never an entry of a "
-        "session directory",
+        "``<config_dir>/computer-use-policy.json`` and carries this device's user-managed "
+        "Computer app block list; never an entry of a session directory",
     ),
     "local_operator/ui_browser/backend.py": (
         1,

@@ -1,9 +1,9 @@
-"""Policy store, hard deny-list, V7 voice guard, and batch per-action Guardrails tests."""
+"""Policy store (blanket access + block list), hard deny-list, V7, and batch Guardrails."""
 
 from __future__ import annotations
 
-import base64
 import json
+import stat
 from pathlib import Path
 
 import pytest
@@ -12,7 +12,7 @@ from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyError,
     VoiceApprovalForbiddenError,
-    approval_signed_payload,
+    VoicePolicyForbiddenError,
     is_hard_denied_app,
     is_hard_denied_node,
 )
@@ -25,51 +25,107 @@ from local_operator.harness.types import ToolContext
 from tests.computer_use.conftest import MockComputerHostServer
 
 
-def test_default_deny_and_signed_per_app_grants_and_tamper_detection(
+def test_blanket_access_user_blocklist_legacy_compat_and_fail_closed(
     isolated_config_root: Path,
+    tmp_path: Path,
 ) -> None:
     store = ComputerPolicyStore(isolated_config_root)
 
-    # Default deny
+    # 1. Missing policy file => empty block list => blanket allow for ordinary apps
+    assert store.list_blocked_apps() == []
     d0 = store.evaluate(Target(app_id="com.example.Notes"), session_id="s1")
-    assert d0.allowed is False
-    assert d0.code is ErrorCode.POLICY_DENIED
-    assert d0.requires_approval is True
+    assert d0.allowed is True
+    assert d0.code is None
+    assert d0.blocked_by_user is False
 
-    # Session-scoped grant applies ONLY to its session
-    grant = store.grant(
-        "com.example.Notes",
-        scope="session",
-        session_id="s1",
-        authority="operator_ui",
-    )
-    assert grant.signature != ""
-    assert store.evaluate(Target(app_id="com.example.Notes"), session_id="s1").allowed is True
-    assert store.evaluate(Target(app_id="com.example.Notes"), session_id="s2").allowed is False
+    # 2. Blocking an app persists v2 JSON at 0600 and refuses target with blocked_by_user=True
+    blocked = store.block_app("Com.Example.Notes", authority="operator_ui")
+    assert blocked == ["com.example.notes"]
+    assert store.is_user_blocked_app("com.example.Notes") is True
+    raw_on_disk = json.loads(store.policy_path.read_text(encoding="utf-8"))
+    assert raw_on_disk == {"version": 2, "blocked_apps": ["com.example.notes"]}
+    assert stat.S_IMODE(store.policy_path.stat().st_mode) == 0o600
 
-    # app_ids strictly NARROWS authority and NEVER grants unapproved apps
-    narrow_deny = store.evaluate(
+    d_blocked = store.evaluate(Target(app_id="com.example.Notes"), session_id="s1")
+    assert d_blocked.allowed is False
+    assert d_blocked.code is ErrorCode.POLICY_DENIED
+    assert d_blocked.blocked_by_user is True
+    assert "lop computer blocklist remove com.example.notes" in d_blocked.reason
+    assert "Settings -> Computer" in d_blocked.reason
+
+    # 3. app_ids strictly NARROWS authority and NEVER overrides the user block list
+    never_override = store.evaluate(
         Target(app_id="com.example.Notes"),
+        session_id="s1",
+        allowed_app_ids=["com.example.Notes"],
+    )
+    assert never_override.allowed is False
+    assert never_override.code is ErrorCode.POLICY_DENIED
+    assert never_override.blocked_by_user is True
+
+    narrow_deny = store.evaluate(
+        Target(app_id="com.example.Mail"),
         session_id="s1",
         allowed_app_ids=["com.example.Other"],
     )
     assert narrow_deny.allowed is False
     assert narrow_deny.code is ErrorCode.POLICY_DENIED
+    assert narrow_deny.blocked_by_user is False
 
-    never_grant = store.evaluate(
-        Target(app_id="com.example.Other"),
-        session_id="s1",
-        allowed_app_ids=["com.example.Other"],
+    # 4. Unblocking restores blanket access cleanly
+    assert store.unblock_app("com.example.Notes", authority="operator_cli") is True
+    assert store.unblock_app("com.example.Notes", authority="operator_cli") is False
+    assert store.evaluate(Target(app_id="com.example.Notes"), session_id="s1").allowed is True
+
+    # 5. Legacy v1 file: merges denied_apps & ignores legacy grants/allowed_apps/mode
+    store.policy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "grants": [{"app_id": "com.example.Legacy"}],
+                "allowed_apps": ["com.example.BlockedLegacy"],
+                "mode": "allowlist",
+                "denied_apps": ["Com.Example.BlockedLegacy"],
+            }
+        ),
+        encoding="utf-8",
     )
-    assert never_grant.allowed is False
-    assert never_grant.code is ErrorCode.POLICY_DENIED
+    assert store.list_blocked_apps() == ["com.example.blockedlegacy"]
+    d_legacy = store.evaluate(Target(app_id="com.example.BlockedLegacy"), session_id="s1")
+    assert d_legacy.allowed is False
+    assert d_legacy.code is ErrorCode.POLICY_DENIED
+    assert d_legacy.blocked_by_user is True
+    assert store.evaluate(Target(app_id="com.example.Ordinary"), session_id="s1").allowed is True
 
-    # Tampering with policy JSON on disk fails closed!
-    raw = json.loads(store.policy_path.read_text(encoding="utf-8"))
-    raw["grants"][0]["app_id"] = "com.example.Tampered"
-    store.policy_path.write_text(json.dumps(raw), encoding="utf-8")
-    assert store.evaluate(Target(app_id="com.example.Tampered"), session_id="s1").allowed is False
-    assert store.evaluate(Target(app_id="com.example.Notes"), session_id="s1").allowed is False
+    # 6. Invalid app_ids (empty, control chars/NUL, >256 chars) refused cleanly
+    for bad_id in ("", "   ", "com.example.\x00bad", "com.example.\nbad", "a" * 257):
+        with pytest.raises(PolicyError) as bad_exc:
+            store.block_app(bad_id, authority="operator_ui")
+        assert bad_exc.value.code is ErrorCode.INVALID_REQUEST
+
+    # 7. Corrupt JSON on disk MUST fail closed (never silently drop user blocks!)
+    store.policy_path.write_text("{corrupt-json", encoding="utf-8")
+    d_corrupt = store.evaluate(Target(app_id="com.example.Notes"), session_id="s1")
+    assert d_corrupt.allowed is False
+    assert d_corrupt.code is ErrorCode.POLICY_DENIED
+    assert d_corrupt.blocked_by_user is False
+    with pytest.raises(PolicyError) as corrupt_exc:
+        store.list_blocked_apps()
+    assert corrupt_exc.value.code is ErrorCode.POLICY_DENIED
+
+    # 8. Symlinked policy file MUST fail closed!
+    sym_root = tmp_path / "sym-cfg"
+    sym_root.mkdir(parents=True, exist_ok=True)
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text(json.dumps({"version": 2, "blocked_apps": []}), encoding="utf-8")
+    sym_store = ComputerPolicyStore(sym_root)
+    sym_store.policy_path.symlink_to(decoy)
+    d_sym = sym_store.evaluate(Target(app_id="com.example.Notes"), session_id="s1")
+    assert d_sym.allowed is False
+    assert d_sym.code is ErrorCode.POLICY_DENIED
+    with pytest.raises(PolicyError) as sym_exc:
+        sym_store.block_app("com.example.Notes", authority="operator_ui")
+    assert sym_exc.value.code is ErrorCode.POLICY_DENIED
 
 
 def test_hard_deny_list_and_secure_input_cannot_be_overridden(
@@ -82,20 +138,31 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
         "com.apple.LocalAuthentication.UIAgent",
         "com.apple.keychainaccess",
         "com.apple.systempreferences",
+        "com.apple.systemsettings",
+        "com.apple.passwords",
+        "com.1password.1password",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.lastpass.lastpass",
+        "com.dashlane.dashlane",
         "com.local-operator.computer",
         "consent.exe",
         "polkit-gnome-authentication-agent-1",
         "pinentry-mac",
     ):
         assert is_hard_denied_app(forbidden) is True
-        with pytest.raises(PolicyError):
-            store.grant(forbidden, scope="persistent", authority="operator_ui")
-        res = store.evaluate(Target(app_id=forbidden), session_id="s1")
+        with pytest.raises(PolicyError) as unblock_exc:
+            store.unblock_app(forbidden, authority="operator_ui")
+        assert unblock_exc.value.code is ErrorCode.HARD_DENIED_SURFACE
+        res = store.evaluate(
+            Target(app_id=forbidden),
+            session_id="s1",
+            allowed_app_ids=[forbidden],
+        )
         assert res.allowed is False
         assert res.code is ErrorCode.HARD_DENIED_SURFACE
 
-    # Even for an approved app, AXSecureTextField or Secure Input fails closed
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
+    # Even for an allowed app, AXSecureTextField, Secure Input, or consent sheet fails closed
     pw_node = Node(ref="e5", role="AXSecureTextField", name="Password")
     assert is_hard_denied_node(pw_node) is True
     assert (
@@ -118,11 +185,24 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
     )
 
 
-def test_v7_voice_never_approves(isolated_config_root: Path) -> None:
+def test_v7_voice_never_modifies_policy(isolated_config_root: Path) -> None:
     store = ComputerPolicyStore(isolated_config_root)
-    with pytest.raises(VoiceApprovalForbiddenError):
-        store.grant("com.example.Notes", scope="persistent", authority="voice")
-    assert store.evaluate(Target(app_id="com.example.Notes"), session_id="s1").allowed is False
+    assert VoiceApprovalForbiddenError is VoicePolicyForbiddenError
+    with pytest.raises(VoicePolicyForbiddenError):
+        store.block_app("com.example.Notes", authority="voice")
+    with pytest.raises(VoicePolicyForbiddenError):
+        store.block_app("com.example.Notes", authority="voice_copilot")
+    assert store.list_blocked_apps() == []
+
+    store.block_app("com.example.Notes", authority="operator_ui")
+    with pytest.raises(VoicePolicyForbiddenError):
+        store.unblock_app("com.example.Notes", authority="voice")
+    assert store.is_user_blocked_app("com.example.Notes") is True
+
+    # Arbitrary non-operator authorities are also refused
+    with pytest.raises(PolicyError) as auth_exc:
+        store.block_app("com.example.Mail", authority="agent_tool")
+    assert auth_exc.value.code is ErrorCode.POLICY_DENIED
 
 
 def test_guardrails_credential_scan_covers_computer_tool() -> None:
@@ -147,9 +227,6 @@ async def test_batch_per_action_guardrails_blocks_before_any_dispatch(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     """Every action in batch is verified BEFORE dispatching anything to the companion."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-
     controller = ComputerUseWorkerController(
         session_id="sess-batch",
         config_dir=mock_computer_host.config_root,
@@ -193,9 +270,6 @@ async def test_batch_per_action_guardrails_blocks_before_any_dispatch(
 async def test_batch_stops_at_first_failure_with_truthful_partial_receipt(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-
     approved_descriptions: list[str] = []
 
     async def approve(tool_name: str, description: str) -> bool:
@@ -248,8 +322,6 @@ async def test_act_op_succeeds_and_reports_failure_without_crashing(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     """B1: op='act' uses Receipt.elapsed_ms/details and _ok_result(is_error=...)."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
     controller = ComputerUseWorkerController(
         session_id="sess-act",
         config_dir=mock_computer_host.config_root,
@@ -326,10 +398,6 @@ async def test_act_and_batch_reject_target_app_spoofing_and_secure_input(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     """B2: Spoofed app_id mismatch and cached secure_input=True fail closed; target sent on RPC."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-    store.grant("com.example.Other", scope="persistent", authority="operator_ui")
-
     controller = ComputerUseWorkerController(
         session_id="sess-b2",
         config_dir=mock_computer_host.config_root,
@@ -477,8 +545,6 @@ async def test_harness_callbacks_accept_cwd_and_3arg_approval_with_taint(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     """B6: describe_approval/resource_keys accept (args, cwd) and batch uses ask_approval."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
     controller = ComputerUseWorkerController(
         session_id="sess-b6",
         config_dir=mock_computer_host.config_root,
@@ -585,8 +651,6 @@ async def test_ax_diff_merges_preserving_refs_redactions_and_return_diff(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     """M1 + M2(return_diff): ax_diff merges onto base tree preserving e2 and secure e3 redaction."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
     controller = ComputerUseWorkerController(
         session_id="sess-m1",
         config_dir=mock_computer_host.config_root,
@@ -757,127 +821,11 @@ async def test_ax_diff_merges_preserving_refs_redactions_and_return_diff(
         await controller.dispose()
 
 
-def test_es256_anchor_verification_and_no_hmac_downgrade(
-    isolated_config_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """M3: ES256 verifies via OperatorAnchor.spki (raw point & DER) and refuses HMAC downgrade."""
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    from local_operator.operator import trust as op_trust
-    from local_operator.operator.verify import key_id_for
-
-    priv = ec.generate_private_key(ec.SECP256R1())
-    pub = priv.public_key()
-    raw_point = pub.public_bytes(
-        serialization.Encoding.X962,
-        serialization.PublicFormat.UncompressedPoint,
-    )
-    der_spki = pub.public_bytes(
-        serialization.Encoding.DER,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-
-    store = ComputerPolicyStore(isolated_config_root)
-
-    # 1. operator_signed WITHOUT es256_signature MUST FAIL (never downgrade to HMAC!)
-    with pytest.raises(PolicyError) as exc_info:
-        store.grant("com.example.Notes", scope="persistent", authority="operator_signed")
-    assert exc_info.value.code is ErrorCode.UNAUTHORIZED
-
-    # 2. Verify with real OperatorAnchor (65-byte uncompressed point)
-    anchor_raw = op_trust.OperatorAnchor(
-        key_id=key_id_for(raw_point),
-        spki=raw_point,
-        backend="file_only",
-        presence=False,
-    )
-    monkeypatch.setattr(
-        op_trust,
-        "load_anchor",
-        lambda uid=None: op_trust.AnchorLoad(
-            anchor=anchor_raw,
-            path=isolated_config_root / "anchor.json",
-            root_owned=True,
-            reason="",
-            exists=True,
-        ),
-    )
-    now_ts = 1797350000
-    payload = approval_signed_payload(
-        app_id="com.example.Notes",
-        scope="persistent",
-        session_id="",
-        decision="allow",
-        granted_at=now_ts,
-        expires_at=0,
-        authority="operator_signed",
-    )
-    sig_b64 = base64.b64encode(priv.sign(payload, ec.ECDSA(hashes.SHA256()))).decode("ascii")
-    grant = store.grant(
-        "com.example.Notes",
-        scope="persistent",
-        authority="operator_signed",
-        es256_signature=sig_b64,
-        now=float(now_ts),
-    )
-    assert grant.sig_alg == "es256"
-    assert store.evaluate("com.example.Notes", session_id="s1").allowed is True
-
-    # 3. Also verifies when anchor.spki carries DER SubjectPublicKeyInfo bytes
-    anchor_der = op_trust.OperatorAnchor(
-        key_id=key_id_for(der_spki),
-        spki=der_spki,
-        backend="file_only",
-        presence=False,
-    )
-    monkeypatch.setattr(
-        op_trust,
-        "load_anchor",
-        lambda uid=None: op_trust.AnchorLoad(
-            anchor=anchor_der,
-            path=isolated_config_root / "anchor.json",
-            root_owned=True,
-            reason="",
-            exists=True,
-        ),
-    )
-    assert store.evaluate("com.example.Notes", session_id="s1").allowed is True
-
-    # 4. Unusable anchor (root_owned=False) fails closed!
-    monkeypatch.setattr(
-        op_trust,
-        "load_anchor",
-        lambda uid=None: op_trust.AnchorLoad(
-            anchor=anchor_raw,
-            path=isolated_config_root / "anchor.json",
-            root_owned=False,
-            reason="not root-owned",
-            exists=True,
-        ),
-    )
-    assert store.evaluate("com.example.Notes", session_id="s1").allowed is False
-
-    # 5. Tampered on-disk grant claiming operator_signed with hmac-sha256 fails closed!
-    store.grant("com.example.Mail", scope="persistent", authority="operator_ui")
-    raw = json.loads(store.policy_path.read_text(encoding="utf-8"))
-    for row in raw["grants"]:
-        if row["app_id"] == "com.example.mail":
-            row["authority"] = "operator_signed"
-    store.policy_path.write_text(json.dumps(raw), encoding="utf-8")
-    assert store.evaluate("com.example.Mail", session_id="s1").allowed is False
-
-
 @pytest.mark.asyncio
 async def test_params_app_ids_narrowing_enforced_on_direct_ops(
     mock_computer_host: MockComputerHostServer,
 ) -> None:
     """M4: params.app_ids strictly narrows direct ops and never widens closure allowed_app_ids."""
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-    store.grant("com.example.Mail", scope="persistent", authority="operator_ui")
-
     controller = ComputerUseWorkerController(
         session_id="sess-m4",
         config_dir=mock_computer_host.config_root,
@@ -952,31 +900,29 @@ async def test_minors_formatting_none_target_post_observe_policy_and_key_hardeni
     formatted_capped = format_ax_tree(cyclic_tree, max_lines=1)
     assert "more nodes" in formatted_capped
 
-    # m4: LocalOperatorComputer names hard-denied + corrupt/symlinked policy.key refused cleanly
+    # m4: LocalOperatorComputer names hard-denied + corrupt/symlinked policy file fails closed
     assert is_hard_denied_app("LocalOperatorComputer") is True
     assert is_hard_denied_app("Local Operator Computer") is True
 
     corrupt_root = tmp_path / "corrupt-cfg"
     corrupt_store = ComputerPolicyStore(corrupt_root)
-    corrupt_store.key_path.parent.mkdir(parents=True, exist_ok=True)
-    corrupt_store.key_path.write_text("not-valid-hex!", encoding="utf-8")
+    corrupt_store.policy_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_store.policy_path.write_text("not-valid-json!", encoding="utf-8")
     with pytest.raises(PolicyError) as corrupt_exc:
-        corrupt_store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
-    assert corrupt_exc.value.code is ErrorCode.INTERNAL_ERROR
+        corrupt_store.block_app("com.example.Notes", authority="operator_ui")
+    assert corrupt_exc.value.code is ErrorCode.POLICY_DENIED
 
     symlink_root = tmp_path / "symlink-cfg"
     symlink_store = ComputerPolicyStore(symlink_root)
-    symlink_store.key_path.parent.mkdir(parents=True, exist_ok=True)
-    decoy = tmp_path / "decoy.key"
-    decoy.write_text("aa" * 32, encoding="utf-8")
-    symlink_store.key_path.symlink_to(decoy)
+    symlink_store.policy_path.parent.mkdir(parents=True, exist_ok=True)
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text("{}", encoding="utf-8")
+    symlink_store.policy_path.symlink_to(decoy)
     with pytest.raises(PolicyError) as sym_exc:
-        symlink_store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
+        symlink_store.block_app("com.example.Notes", authority="operator_ui")
     assert sym_exc.value.code is ErrorCode.POLICY_DENIED
 
     # m2 + n2: observe handles target=None safely AND blocks hard-denied returned window_title
-    store = ComputerPolicyStore(mock_computer_host.config_root)
-    store.grant("com.example.Notes", scope="persistent", authority="operator_ui")
     controller = ComputerUseWorkerController(
         session_id="sess-m2n2",
         config_dir=mock_computer_host.config_root,
