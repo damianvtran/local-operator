@@ -23,6 +23,8 @@ family when they want the cascade.
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import shutil
 import tempfile
@@ -30,7 +32,16 @@ import time
 from pathlib import Path
 from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
 from starlette.status import (
     HTTP_400_BAD_REQUEST,
@@ -51,7 +62,11 @@ from local_operator.server.dependencies import (
     get_provider_auth_store,
 )
 from local_operator.server.models.schemas import CRUDResponse
-from local_operator.server.utils.voice_spend import emit_voice_spend
+from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.voice_spend import (
+    composer_session_dir,
+    emit_voice_spend,
+)
 from local_operator.stt import AudioPath, AudioPathResolution
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.cascade import (
@@ -61,6 +76,7 @@ from local_operator.stt.cascade import (
 )
 from local_operator.stt.cleanup import InvalidCleanupMode, configured_cleanup
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -88,6 +104,12 @@ class SttTranscriptionPayload(BaseModel):
     path: AudioPath
     attempts: list[SttAttemptPayload]
     duration_s: float
+    # The serving vendor can differ from the ledger provider (the hub).
+    provider: str = ""
+    # Same details as the channel ledger, including a nullable amount. The
+    # opaque claim is for unsent desktop drafts only; no session exists yet.
+    spend: dict[str, Any] | None = None
+    stt_receipt_id: str | None = None
     #: Cleanup provenance for ``text`` (never empty).
     cleanup: str = "none"
     #: Text before OUR rules. ``None`` means no raw copy exists; the reason is
@@ -157,6 +179,7 @@ async def stt_paths_endpoint(
     store: Annotated[AuthStore, Depends(get_provider_auth_store)],
     provider: Optional[str] = Query(None, description="Model provider to probe for audio input"),
     model: Optional[str] = Query(None, description="Model id to probe for audio input"),
+    composer: bool = Query(False),
 ) -> CRUDResponse[AudioPathResolution]:
     """Report the cascade's rungs for this daemon, and the chosen path.
 
@@ -168,6 +191,7 @@ async def stt_paths_endpoint(
         config_dir=config_manager.config_dir,
         base_url=env_config.radient_api_base_url,
         model=_resolve_query_model(provider, model),
+        include_groq=composer,
         store=store,
     )
     return CRUDResponse(
@@ -184,6 +208,7 @@ async def stt_paths_endpoint(
     tags=["Transcription"],
 )
 async def create_stt_transcription_endpoint(
+    request: Request,
     config_manager: Annotated[ConfigManager, Depends(get_config_manager)],
     env_config: Annotated[EnvConfig, Depends(get_env_config)],
     store: Annotated[AuthStore, Depends(get_provider_auth_store)],
@@ -195,6 +220,8 @@ async def create_stt_transcription_endpoint(
     #: the spend record (analytics + the session's pending marker) and the hub
     #: correlation header on the Radient rung; never for credential lookup.
     session_id: Optional[str] = Form(None),
+    composer: bool = Form(False),
+    audio_duration_s: float | None = Form(None),
     provider: Optional[str] = Query(
         None,
         description=(
@@ -204,8 +231,17 @@ async def create_stt_transcription_endpoint(
     ),
     model: Optional[str] = Query(None, description="Optional; see provider"),
 ) -> CRUDResponse[SttTranscriptionPayload]:
-    """Transcribe one upload through the provider cascade (Radient → EL → OpenAI)."""
+    """Transcribe one upload; composer clients also understand the final Groq rung."""
     model_spec = _resolve_query_model(provider, model)
+    if composer and session_id:
+        # A speculative warm may already have a directory and a live owner.
+        # Never cause that owner to materialise a chat for an unsent take,
+        # even if an older viewer supplied its draft ID as a correlation.
+        pool = getattr(request.app.state, "desktop_sessions", None)
+        if session_id in getattr(pool, "drafts", {}) or not await run_interactive(
+            request.app, composer_session_dir, config_manager.config_dir, session_id
+        ):
+            session_id = None
 
     # Save the upload before transcribing; the directory is created before the
     # try so the cleanup below owns it unconditionally (the legacy route's
@@ -246,6 +282,7 @@ async def create_stt_transcription_endpoint(
             base_url=env_config.radient_api_base_url,
             store=store,
             model=model_spec,
+            include_groq=composer,
             language=language,
             prompt=prompt,
             cleanup=effective_cleanup,
@@ -293,30 +330,51 @@ async def create_stt_transcription_endpoint(
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir)
 
-    # The charge (PR-3): only the Radient rung reports one — the hub's envelope
-    # carries the cost object and the executor parsed it into ``outcome.cost``.
-    # The unit count is the server's metered seconds when stated; a BYO rung
-    # states neither count nor amount (no audio-duration reader exists here),
-    # and both stay unknown rather than zero. The provider label names the
-    # vendor that actually served when the cost object omits one.
+    # The hub's cost.units (including explicit zero) wins in the record
+    # builder. The hub rounds audio up to whole seconds. Never meter on
+    # duration_s below: it measures the network and processing, NOT audio.
+    radient = outcome.path == AudioPath.PROVIDER_STT_RADIENT
+    seconds = outcome.audio_duration_s
+    if seconds is None and composer and not radient:
+        # MediaRecorder WebM need not carry a duration. A recorded length
+        # can price a BYOK estimate, never create/replace a hub charge.
+        seconds = audio_duration_s
+    if seconds is not None:
+        if not math.isfinite(seconds) or seconds < 0:
+            seconds = None
+        elif radient:
+            seconds = math.ceil(seconds)
     cost = outcome.cost if isinstance(outcome.cost, RadientCost) else None
     _rung_providers = {
         AudioPath.PROVIDER_STT_ELEVENLABS.value: "elevenlabs",
         AudioPath.PROVIDER_STT_OPENAI.value: "openai",
+        AudioPath.PROVIDER_STT_GROQ.value: "groq",
     }
-    emit_voice_spend(
+    record = emit_voice_spend(
         config_manager=config_manager,
         channel="stt",
         # The envelope's own provider field outranks the path label (QA round
         # 1, Q3): an amount-less older hub still names the vendor it used, and
         # the cost object — when one was stated — wins inside the builder.
         provider=outcome.provider or _rung_providers.get(outcome.path.value, ""),
-        units=None,
+        units=seconds,
         unit="seconds",
+        model=outcome.model,
+        composer_radient=radient if composer else None,
         cost=cost,
         session_id=str(session_id or ""),
         request_id="",
     )
+    receipt_id = None
+    if composer and record is not None:
+        from local_operator.server.routes.desktop_sessions import receipts
+
+        try:
+            record, receipt_id = await run_interactive(
+                request.app, receipts(request).issue_stt, record, session_id
+            )
+        except Exception:  # noqa: BLE001 — never lose a paid transcript over accounting
+            logger.warning("could not store desktop transcription receipt", exc_info=True)
 
     return CRUDResponse(
         status=200,
@@ -329,6 +387,9 @@ async def create_stt_transcription_endpoint(
                 for attempt in outcome.attempts
             ],
             duration_s=round(time.monotonic() - started, 3),
+            provider=outcome.provider,
+            spend=record.to_details() if record is not None else None,
+            stt_receipt_id=receipt_id,
             cleanup=outcome.cleanup,
             raw_text=outcome.raw_text,
             raw_unavailable=outcome.raw_unavailable,

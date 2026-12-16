@@ -16,13 +16,16 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from local_operator.server.utils.executors import run_interactive
+from local_operator.session.channel_spend import ChannelSpendRecord
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
 #: How long a lock wait on this store's connections may last, in milliseconds.
@@ -216,6 +219,107 @@ class DesktopReceipts:
         finalizer.atexit = False
         self._conn_finalizer = finalizer
         return db
+
+    def issue_stt(
+        self, record: ChannelSpendRecord, session_id: str | None = None
+    ) -> tuple[ChannelSpendRecord, str | None]:
+        """Register one composer event, returning a claim only while unbound.
+
+        The same usage ID can arrive from both a draft and an existing chat.
+        Keep the first charge (never audio, words or a client price), and let
+        the first local destination win regardless of which path found it.
+        """
+        from local_operator.server.utils.voice_spend import composer_session_dir
+
+        if record.channel != "stt" or record.session_id:
+            return record, None
+        # Check again after the provider call: the destination can disappear
+        # during transcription. In that case the take stays transferable.
+        directory = composer_session_dir(self.path.parent, session_id) if session_id else None
+        with self._lock:
+            db = self._ensure_conn_locked()
+            with db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS stt_receipts (id TEXT PRIMARY KEY, "
+                    "record_id TEXT UNIQUE NOT NULL, details TEXT NOT NULL, session_id TEXT, "
+                    "delivered INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO stt_receipts(id, record_id, details) VALUES (?, ?, ?)",
+                    (uuid.uuid4().hex, record.record_id, json.dumps(record.to_details())),
+                )
+                (key,) = db.execute(
+                    "SELECT id FROM stt_receipts WHERE record_id = ?", (record.record_id,)
+                ).fetchone()
+                stored, delivered = self._stt_owner(db, key, directory)
+        if stored is None:
+            return record, None
+        if not stored.session_id:
+            return stored, key
+        if directory and stored.session_id == directory.name and not delivered:
+            self._deliver_stt(directory, [(key, stored)])
+        return stored, None
+
+    @staticmethod
+    def _stt_owner(
+        db: sqlite3.Connection, key: str, destination: Path | None
+    ) -> tuple[ChannelSpendRecord | None, bool]:
+        """Decide inside the caller's write transaction; never move a binding."""
+        if destination is not None:
+            db.execute(
+                "UPDATE stt_receipts SET session_id = ? WHERE id = ? AND session_id IS NULL",
+                (destination.name, key),
+            )
+        row = db.execute(
+            "SELECT details, session_id, delivered FROM stt_receipts WHERE id = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return None, False
+        details, owner, delivered = row
+        record = ChannelSpendRecord.from_details(json.loads(details))
+        if record is not None and owner:
+            # The immutable stored event is rev 0. Both delivery paths and
+            # every replay reconstruct the same higher analytics revision.
+            record = replace(record, session_id=owner, rev=record.rev + 1)
+        return record, bool(delivered)
+
+    def claim_stt(self, session_id: str, receipt_ids: list[str], *, replay: bool = False) -> None:
+        """Bind on local admission only. Commit the one-owner decision FIRST.
+
+        A retry after a crash between the binding and handoff may redeliver to
+        that owner (record_id + rev dedup), never to another conversation.
+        """
+        from local_operator.server.utils.voice_spend import composer_session_dir
+
+        directory = composer_session_dir(self.path.parent, session_id)
+        if directory is None:
+            return
+        with self._lock:
+            db = self._ensure_conn_locked()
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stt_receipts'"
+            ).fetchone():
+                return  # An expired/missing store cannot manufacture a charge.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                rows = []
+                for key in dict.fromkeys(receipt_ids):
+                    # Cached success is authority to retry the handoff only,
+                    # never to acquire an unbound receipt on a later request.
+                    record, delivered = self._stt_owner(db, key, None if replay else directory)
+                    if record and record.session_id == session_id and not delivered:
+                        rows.append((key, record))
+        self._deliver_stt(directory, rows)
+
+    def _deliver_stt(self, directory: Path, rows: list[tuple[str, ChannelSpendRecord]]) -> None:
+        from local_operator.server.utils.voice_spend import handoff_stt
+
+        delivered = [(key,) for key, record in rows if handoff_stt(directory, record)]
+        if delivered:
+            with self._lock:
+                db = self._ensure_conn_locked()
+                with db:
+                    db.executemany("UPDATE stt_receipts SET delivered = 1 WHERE id = ?", delivered)
 
     def _claim(
         self, key: str, fingerprint: str, retry_safe: bool, equivalent: tuple[str, ...]

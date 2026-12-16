@@ -422,7 +422,9 @@ def new_record_id(channel: str, correlation: str = "") -> str:
     return f"{channel}:{key}"
 
 
-def write_pending_record(directory: str | os.PathLike[str], record: ChannelSpendRecord) -> bool:
+def write_pending_record(
+    directory: str | os.PathLike[str], record: ChannelSpendRecord, *, handoff: bool = False
+) -> bool:
     """Append ONE record's pending marker to a session directory's sidecar.
 
     THE §4.2 FALLBACK'S WRITE HALF. A route-level voice caller (the daemon's
@@ -455,12 +457,17 @@ def write_pending_record(directory: str | os.PathLike[str], record: ChannelSpend
             # alone. The wire then simply carries no pending state, exactly as
             # for a call that never named a session.
             return False
-        payload = {
+        payload: dict[str, Any] = {
             "record_id": record.record_id,
             "channel": record.channel,
             "ts_ms": int(record.ts_ms),
             "reason": PENDING_OWNER_APPEND,
         }
+        # Only composer STT hands the owner a full charge. Old readers still
+        # see an ordinary marker; ID-only legacy markers and TTS must never
+        # acquire an invented amount or cause a transcript append.
+        if handoff and record.channel == "stt":
+            payload["record"] = record.to_details()
         line = json.dumps(payload, separators=(",", ":")) + "\n"
         with open(os.path.join(root, PENDING_SIDECAR_NAME), "a", encoding="utf-8") as handle:
             handle.write(line)
@@ -468,6 +475,39 @@ def write_pending_record(directory: str | os.PathLike[str], record: ChannelSpend
     except Exception:  # noqa: BLE001 — a lost marker is not a failed request
         logger.debug("channel pending marker write failed", exc_info=True)
         return False
+
+
+def read_stt_handoffs(
+    path: str | os.PathLike[str], offset: int, session_id: str
+) -> tuple[int, list[ChannelSpendRecord]]:
+    """Read new complete owner records off-loop, not the marker display window.
+
+    The append-only sidecar can contain more than a paint's last 2,000 lines
+    before a dormant owner starts. A new process replays from zero against
+    its journal fold; only this process needs the byte cursor.
+    """
+    records = []
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        for line in handle:
+            if not line.endswith(b"\n"):
+                break  # a concurrent append has not finished
+            offset += len(line)
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict) or entry.get("channel") != "stt":
+                    continue
+                record = ChannelSpendRecord.from_details(entry.get("record"))
+                if (
+                    record is not None
+                    and record.channel == "stt"
+                    and record.record_id == entry.get("record_id")
+                    and record.session_id == session_id
+                ):
+                    records.append(record)
+            except (ValueError, OverflowError, RecursionError):
+                continue  # a corrupt line must not hide later charges
+    return offset, records
 
 
 def read_pending_records(directory: str | os.PathLike[str]) -> list[dict[str, Any]]:

@@ -1311,6 +1311,9 @@ def static_feature_flags() -> dict[str, Any]:
         # transcription route is untouched by all of this and remains the
         # ungated path for a client that has it.
         "stt": 1,
+        # Opt-in composer takes can transfer opaque receipts via Prompt.
+        # Do not bump stt: existing clients parse the generic rung list strictly.
+        "stt_receipts": 1,
         # THE VOICING SURFACE: `GET /v1/tts/paths` (the synthesis availability
         # report) and the `voice_descriptor` block the speak-aloud route sends
         # to the hub. A SEPARATE key from `stt` rather than a bump of it: the

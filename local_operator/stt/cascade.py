@@ -154,6 +154,8 @@ class _RungResult:
     language: str | None = None
     cleanup: str = "none"
     removed: tuple[RemovedSpan, ...] = ()
+    model: str = ""
+    audio_duration_s: float | None = None
 
 
 class SttUnavailable(RuntimeError):
@@ -469,6 +471,8 @@ async def _run_radient_rung(
         text=normalized.text,
         cost=cost,
         provider=provider,
+        model=getattr(result, "model", None) or "",
+        audio_duration_s=getattr(result, "duration", None),
         raw_text=normalized.raw_text,
         raw_unavailable=normalized.raw_unavailable,
         language=normalized.language,
@@ -528,6 +532,8 @@ async def _run_elevenlabs_rung(
         )
     return _RungResult(
         text=cleaned.text if cleaned else result.text,
+        model=getattr(result, "model", None) or "",
+        audio_duration_s=getattr(result, "audio_duration_s", None),
         raw_text=(result.text if cleaned else getattr(result, "raw_text", None)),
         raw_unavailable=("" if cleaned else getattr(result, "raw_unavailable", "")),
         language=getattr(result, "language", None),
@@ -577,6 +583,8 @@ async def _run_openai_rung(
         )
     return _RungResult(
         text=cleaned.text if cleaned else result.text,
+        model=getattr(result, "model", None) or "",
+        audio_duration_s=getattr(result, "audio_duration_s", None),
         raw_text=(result.text if cleaned else getattr(result, "raw_text", result.text)),
         raw_unavailable=("" if cleaned else getattr(result, "raw_unavailable", "")),
         language=getattr(result, "language", None),
@@ -624,6 +632,8 @@ async def _run_groq_rung(
         )
     return _RungResult(
         text=cleaned.text if cleaned else result.text,
+        model=getattr(result, "model", None) or "",
+        audio_duration_s=getattr(result, "audio_duration_s", None),
         raw_text=(result.text if cleaned else getattr(result, "raw_text", result.text)),
         raw_unavailable=("" if cleaned else getattr(result, "raw_unavailable", "")),
         language=getattr(result, "language", None),
@@ -836,6 +846,8 @@ async def transcribe_audio(
                 attempts=tuple(attempts),
                 cost=rung.cost,
                 provider=rung.provider,
+                model=rung.model,
+                audio_duration_s=rung.audio_duration_s,
                 raw_text=rung.raw_text,
                 raw_unavailable=rung.raw_unavailable,
                 language=rung.language,

@@ -1458,6 +1458,9 @@ class Prompt(Input):
     # ``input_mode``/``input_path``) and the consequence is the same for all
     # of them.
     audio: list[Audio] = Field(default_factory=list, max_length=1)
+    # Opaque capabilities only. Kept off the model/attach frame, but part
+    # of a dictated send's retry identity just like the recording itself.
+    stt_receipt_ids: list[str] = Field(default_factory=list)
     mode: Literal["prompt", "steer"] = "prompt"
     # SILENT INPUT METADATA (see ``harness.types.Message.input_mode``): how the
     # user produced this send, and the route slot beside it. The enum is
@@ -1501,6 +1504,8 @@ class Prompt(Input):
         #   dump: it is part of the retry identity, like ``input_mode``.
         data = handler(self)
         if isinstance(data, dict):
+            if not data.get("stt_receipt_ids"):
+                data.pop("stt_receipt_ids", None)
             if data.get("delivery") is None:
                 data.pop("delivery", None)
             if data.get("inline_ui") is False:
@@ -5375,6 +5380,23 @@ async def supplement_document(session_id: str, digest: AttachmentDigest, request
     )
 
 
+async def _claim_stt(
+    request: Request, session_id: str, body: Prompt, *, replay: bool = False
+) -> None:
+    # Run only AFTER the local owner accepted the turn. The receipt store binds
+    # once; failed bookkeeping can never turn an accepted send into a refusal.
+    try:
+        await run_interactive(
+            request.app,
+            receipts(request).claim_stt,
+            session_id,
+            body.stt_receipt_ids,
+            replay=replay,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("could not bind desktop transcription receipt", exc_info=True)
+
+
 @router.post(
     "/v1/desktop/sessions/{session_id}/messages", response_model=CRUDResponse[MessageAdmission]
 )
@@ -5527,6 +5549,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             **inline_ui_opt_in(inline_ui),
                         )
                         admitted = True
+                        if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
+                            await _claim_stt(request, session_id, body)
                         # Admission can bind a cold viewer while an event
                         # subscription is already open. Apply its still-live
                         # lease in the background so HTTP 200 never stalls up
@@ -5542,13 +5566,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             "detail": detail,
                         }
 
-                    return reply(
-                        await receipts(request).run_prompt(
-                            session_id + ":" + body.request_id,
-                            body.model_dump(),
-                            admit,
-                        )
+                    result = await receipts(request).run_prompt(
+                        session_id + ":" + body.request_id,
+                        body.model_dump(),
+                        admit,
                     )
+                    # A cached admission (including a prior busy spool) skips
+                    # the callback. Repair only its unfinished local handoff.
+                    if (
+                        result.get("replayed")
+                        and body.stt_receipt_ids
+                        and getattr(bridge, "remote_row", None) is None
+                    ):
+                        await _claim_stt(request, session_id, body, replay=True)
+                    return reply(result)
             except ConnectionError as error:
                 # THE OWNER IS ALIVE AND DID NOT ACKNOWLEDGE IN TIME: QUEUE, NEVER
                 # REFUSE. Both busy arms land here -- ``RuntimeUnresponsiveError``
@@ -5565,12 +5596,16 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 busy_error = error
 
                 async def spool(inline_ui: bool) -> dict[str, Any]:
-                    return await _queue_or_refuse(
+                    result = await _queue_or_refuse(
                         request,
                         session_id,
                         body.model_copy(update={"inline_ui": inline_ui}),
                         busy_error,
                     )
+                    # Only a live LOCAL inbox can return a queued receipt.
+                    if body.stt_receipt_ids:
+                        await _claim_stt(request, session_id, body)
+                    return result
 
                 queued = await receipts(request).run_prompt(
                     session_id + ":" + body.request_id, body.model_dump(), spool
@@ -5579,6 +5614,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                if (
+                    queued.get("replayed")
+                    and queued.get("status") == "queued"
+                    and body.stt_receipt_ids
+                ):
+                    await _claim_stt(request, session_id, body, replay=True)
                 _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:

@@ -86,6 +86,22 @@ class SttClientResult:
     language_probability: float | None = None
     #: Provider-side cleanup provenance (``"none"`` when no switch was sent).
     cleanup: str = "none"
+    audio_duration_s: float | None = None
+
+
+def _audio_seconds(payload: dict[str, Any]) -> float | None:
+    # OpenAI duration-based usage is the meter. A word's last timestamp
+    # isn't a duration: silent stretches also count on the vendor's clock.
+    usage = payload.get("usage")
+    seconds = usage.get("seconds") if isinstance(usage, dict) else None
+    if seconds is None:
+        seconds = payload.get("duration")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    try:
+        return float(seconds)
+    except OverflowError:
+        return None
 
 
 async def _post(
@@ -254,6 +270,7 @@ class ElevenLabsSttClient:
             text=text,
             model=model_id,
             provider="elevenlabs",
+            audio_duration_s=_audio_seconds(payload),
             raw_text=None if provider_removed else text,
             raw_unavailable=(RAW_UNAVAILABLE_PROVIDER_NO_VERBATIM if provider_removed else ""),
             language=detected if isinstance(detected, str) else None,
@@ -335,6 +352,7 @@ class OpenAiSttClient:
                 text=text,
                 model=model_id,
                 provider=self._label.lower(),
+                audio_duration_s=_audio_seconds(payload),
                 raw_text=text,
                 language=None,
                 cleanup="none",
