@@ -32,15 +32,17 @@ For `series`, specify `mode`, `labels` (category labels), and `series` (up to fo
 - `percent`: show changing composition. Use nonnegative values with a positive total in every category; values are normalized within each category.
 - `dual`: compare measurements with distinct units (some viewers show an exact, unit-labeled table). Set `unit` for the left axis and `rightUnit` for the right axis; set each series' `axis` to `left` or `right` and use both. Prefer separate charts if relative magnitudes or visual crossings could mislead.
 
-For `actions`, include 1–8 `items`. Every item has a `label`, an optional `description`, and **exactly one** of `target` (to navigate inside the app) or `prompt` (a short suggested reply sent back to chat when clicked). Allowed `target` values are strictly closed:
+Use one compact card in place of a list of questions. Give context in prose, but don't repeat the questions or ask for information you already have. Let the user answer in the chat composer. A pending choice or draft isn't a reply: wait for the user to send it before acting on it or saving it.
+
+For `actions`, include 1–8 `items`. Every item has a `label`, an optional `description`, and **exactly one** of `target` (Desktop navigation) or `prompt` (a suggested chat reply). Keep `prompt` short and faithful to the visible label, with no hidden instructions or extra commitments. Allowed `target` values are strictly closed:
 
 - Top-level views: `agents`, `agent-hub`, `schedules`, `projects`, `browser`, `library`, `notifications`, `team-bridge`
 - Settings sections: `settings:general`, `settings:models`, `settings:integrations`, `settings:imports`, `settings:instructions`, `settings:notifications`, `settings:appearance`, `settings:voice`, `settings:shortcuts`, `settings:account`, `settings:privacy`
 
-For `preferences`, include 1–6 `fields`, each with a unique `id` (≤64 chars), `label`, and `kind`:
-- `text`: free-form input (`placeholder?`, `default?`; no `options`).
+For `preferences`, prefer `single` or `multi` with short labels when you can list the options. Don't guess personal facts or preselect preferences. If you'll save answers in global memory for future chats, say so up front. Include 1–6 `fields`, each with a unique `id` (≤64 chars), `label`, and `kind`:
 - `single`: pick one (`options`: 2–10 labels, `default?` matching one option).
 - `multi`: pick any (`options`: 2–10 labels, `default?` array of matching options).
+- `text`: only for a short, optional, open-ended detail (`placeholder?`, `default?`; no `options`).
 
 Examples:
 
@@ -49,11 +51,11 @@ Examples:
 ```
 
 ```lop-ui
-{"type":"actions","title":"Jump into setup","description":"Open a section directly or pick a quick next step.","items":[{"label":"Connect tools & plugins","description":"Gmail, Slack, Linear, GitHub, Notion","target":"settings:integrations"},{"label":"Import past chats","description":"Bring history from Claude Code, Codex, or ChatGPT","target":"settings:imports"},{"label":"Build my first team","prompt":"Help me set up a team for my main repository"}]}
+{"type":"actions","title":"What would you like help with?","items":[{"label":"Help me connect my tools","prompt":"Help me connect my tools"},{"label":"Show me how to build a team","prompt":"Show me how to build a team"}]}
 ```
 
 ```lop-ui
-{"type":"preferences","title":"Tailor Local Operator to you","description":"Share a few details so I can save them to global memory.","submitLabel":"Save preferences","fields":[{"id":"role","label":"What do you mainly work on?","kind":"text","placeholder":"e.g. backend engineer, founder, researcher"},{"id":"focus","label":"What would you like help with first?","kind":"multi","options":["Coding & PR review","Email & calendar","Research & writing","Ops & monitoring"]},{"id":"style","label":"Preferred response style","kind":"single","options":["Concise & direct","Detailed walkthroughs","Balanced"],"default":"Concise & direct"}]}
+{"type":"preferences","title":"How you work","description":"I'll save the preferences you send in global memory for future chats.","submitLabel":"Reply","fields":[{"id":"tasks","label":"What do you often work on?","kind":"multi","options":["Writing","Research","Code","Planning"]},{"id":"style","label":"How much detail do you prefer?","kind":"single","options":["Just the answer","Key points","Step by step"]}]}
 ```
 
 Plot numbers must be finite and within the safe numeric range (absolute value at most 9,007,199,254,740,991). Put larger exact counts or decimals needing extra precision in a table as quoted values. The schema is strictly closed: no custom CSS, arbitrary URLs, extra fields, or unapproved navigation targets. If no component fits, use prose or a file deliverable instead of inventing a type.
