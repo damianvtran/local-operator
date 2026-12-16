@@ -494,6 +494,7 @@ def test_npmrc_auth_distinguishes_program_lookups_from_credentials() -> None:
         "//registry.example.org/:_authToken=" + 'cfg.read("name")',
         "vault_auth=" + f'"{_FAKE_AUTH_VALUE}"',
         "client_auth=" + f'load("{_FAKE_AUTH_VALUE}")',
+        "client_auth=" + 'load("' + "sk-" + 'Ab12cD34eF")',
         f'{_AUTH_CALL} or "{_FAKE_AUTH_VALUE}",',
         f'{_AUTH_CALL} or {{}} or "{_FAKE_AUTH_VALUE}",',
         f'{_AUTH_CALL} if enabled else "{_FAKE_AUTH_VALUE}",',
@@ -552,6 +553,43 @@ def test_explicit_commit_scans_unchanged_auth_line(tmp_path: Path, with_literal:
         assert hit is not None
         assert "app.py:22 (npmrc-auth-token)" in hit[0]
         assert _FAKE_AUTH_VALUE not in hit[0]
+    else:
+        assert hit is None
+
+
+@pytest.mark.parametrize(
+    ("comment_token", "should_block"),
+    [
+        ("fixtures/" + "npm-" + "ab/cdab/", False),
+        ("services/" + "fal-" + "my-route/", False),
+        ("fal-" + "Ab/cdab/", True),
+        ("fal-" + "ab1/cdab/", True),
+        ("fal-" + "ab/cdab/=AbCdEf123456", True),
+    ],
+)
+def test_explicit_commit_trailing_slash_vendor_paths_and_controls(
+    tmp_path: Path, comment_token: str, should_block: bool
+) -> None:
+    """Explicit-file commits allow unchanged lowercase trailing-slash paths
+    while preserving whole-file blocking on mixed-case/digit/slash-eq tokens."""
+    repo = _init_repo(tmp_path / "repo")
+    path = repo / "routes.go"
+    unchanged_tail = "// unchanged\n" * 20 + f"// route: {comment_token}\n"
+    path.write_text("package routes\nconst mode = 1\n" + unchanged_tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+    _git(repo, "commit", "-m", "test: seed routes")
+    path.write_text("package routes\nconst mode = 2\n" + unchanged_tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+
+    cmd = 'git commit -m "bump mode"'
+    # Staged delta alone only touches line 2 (mode = 2).
+    assert check_git_secret_leak(cmd, cwd=str(repo)) is None
+    # Explicit file operand scans the whole file including unchanged line 23.
+    hit = check_git_secret_leak(f"{cmd} -- {path.name}", cwd=str(repo))
+    if should_block:
+        assert hit is not None
+        assert "routes.go:23 (vendor-prefixed-token)" in hit[0]
+        assert comment_token not in hit[0]
     else:
         assert hit is None
 
