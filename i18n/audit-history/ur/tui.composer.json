@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "tui.composer",
-  "history_sha256": "3985a60c8628f117994d89fa07d927c3a266d6bdb2b7a6bf291df2204b802aa4",
+  "history_sha256": "5b1a005f2dc30cdf0095bde2d36e43c31f15015b2938c7bf96a98c3da770727d",
   "entries": [
     {
       "locale": "ur",
@@ -117,6 +117,33 @@
       },
       "status": "passed",
       "note": "R1: 8 inline_reply additions; prior values byte-identical. Review ≠ send or approval. ICU, register, RTL and width checks passed. Evidence: i18n/audits/evidence/ur/tui.composer/inline-replies-2f1e8b182135/record.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.composer",
+      "source_sha256": "8fdd3852b59134eccbe79367d26edbd9f69456e1e93ef5fc74483b14694f2bf6",
+      "target_sha256": "637edcb07c0cbf58324c45080b32b748645e2258fb057f5ebd31744dee88aca2",
+      "context_sha256": "94f6c7a4ac699c59e5626be2170b877f48a056da2bde34807a65c1248b34b8f1",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "31097182a148",
+        "job": "f5be15a76739",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "2f1e8b182135",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "D1: removed inline_reply.other only. All 9 retained entries byte-identical to prior pass; English, target and context checked. Evidence: i18n/audits/evidence/ur/tui.composer/inline-replies-delta-2f1e8b182135/record.json"
     }
   ]
 }

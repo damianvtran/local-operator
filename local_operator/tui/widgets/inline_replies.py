@@ -16,8 +16,8 @@ from textual import events
 from textual.widgets import Static, TextArea
 
 from local_operator.i18n.keys import tui_composer as copy
-from local_operator.tui.i18n_status import display_tr, strip_display_controls
-from local_operator.tui.theme import semantic_color
+from local_operator.tui.i18n_status import display_tr
+from local_operator.tui.theme import contrast, semantic_color
 
 # Only the UI chrome gets bidi isolates. Never mix them into a user's answer.
 _t = display_tr("tui.composer", technical_literals=("F3", "Space", "Tab", "Esc", "Enter"))
@@ -173,14 +173,26 @@ class InlineReplies(Static):
     def _titles(self) -> list[str]:
         return [" ".join(sheet.card["title"].split()) for sheet in self.sheets]
 
-    def open(self, editor: TextArea) -> None:
+    def open(self, editor: TextArea, *, recall: ReplySheet | None = None, cursor: int = 0) -> None:
         if not self.display or self.editor is not None:
             return
         self.editor = editor
         self.buffer.display = True
         editor.display = False
         self.buffer.focus()
-        self._start()
+        if recall is None:
+            self._start()
+        elif recall.card["type"] == "actions":
+            # Resume the actual edited action, not the first prompt on the
+            # card or an equally worded suggestion from a different card.
+            self._pick(recall)
+            self.cursor = cursor
+            self._select()
+        else:
+            # Return to the exact review. Esc still edits the final field.
+            self.sheet = recall
+            self.field = len(recall.card["fields"]) - 1
+            self._field(self.field + 1)
 
     def close(self, *, focus: bool = True) -> None:
         if self.editor is None:
@@ -249,11 +261,8 @@ class InlineReplies(Static):
             return
         if self.mode == "prompt":
             sheet.prompts[self.cursor] = self.buffer.text
-        elif self.mode in ("text", "other"):
+        elif self.mode == "text":
             sheet.notes[self.field] = self.buffer.text
-            if self.mode == "other" and self.buffer.text.strip():
-                if sheet.card["fields"][self.field]["kind"] == "single":
-                    sheet.selected.pop(self.field, None)
 
     def _choose(self, mode: str) -> None:
         self.mode = mode
@@ -273,21 +282,9 @@ class InlineReplies(Static):
         if self.mode == "actions":
             return [item["label"] for item in self._actions()]
         assert self.sheet is not None
-        options = self.sheet.card["fields"][self.field]["options"]
-        other = _t(copy.inline_reply_other())
-        # A model may already have included the localized Other choice.
-        # Keep its ordinal and make it edit the note rather than submitting
-        # the word "Other" or offering two indistinguishable rows.
-        if any(self._is_other(option) for option in options):
-            return list(options)
-        return [*options, other]
-
-    @staticmethod
-    def _is_other(label: str) -> bool:
-        return (
-            strip_display_controls(label).strip().casefold()
-            == strip_display_controls(_t(copy.inline_reply_other())).casefold()
-        )
+        # Unlike Ask, v1 choices are opaque data, even if one happens to
+        # spell “Other” in the active locale. Only a text field takes notes.
+        return list(self.sheet.card["fields"][self.field]["options"])
 
     def on_resize(self) -> None:
         if self.mode in ("list", "actions", "options"):
@@ -296,7 +293,13 @@ class InlineReplies(Static):
     def _paint_choices(self) -> None:
         accent = Style(color=semantic_color("accent"), bold=True)
         muted = Style(color=semantic_color("muted"))
-        dim = Style(color=semantic_color("dim"))
+        # On paper, the focus green works for marks but falls short of AA
+        # for small text on the dock. Keep the caret and checks distinct.
+        emphasis = (
+            accent
+            if contrast(semantic_color("accent"), semantic_color("surface")) >= 4.5
+            else Style(color=semantic_color("fg"), bold=True)
+        )
         rows = self._choices()
         self.cursor %= len(rows)
         header = Text(no_wrap=True, overflow="ellipsis")
@@ -326,16 +329,11 @@ class InlineReplies(Static):
             current = i == self.cursor
             checked = False
             header.append("\n› " if current else "\n  ", style=accent)
-            header.append(f"{i + 1:>2}  ", style=accent if current else dim)
+            header.append(f"{i + 1:>2}  ", style=emphasis if current else muted)
             if self.mode == "options" and self.sheet is not None:
                 checked = label in self.sheet.selected.get(self.field, [])
-                if self._is_other(label):
-                    note = self.sheet.notes.get(self.field, "").strip()
-                    if note:
-                        checked = True
-                        label += f": {note}"
                 header.append("[✓] " if checked else "[ ] ", style=accent if checked else muted)
-            header.append(" ".join(label.split()), style=accent if current or checked else muted)
+            header.append(" ".join(label.split()), style=emphasis if current or checked else muted)
         self.update(header)
 
     def _select(self) -> None:
@@ -349,18 +347,9 @@ class InlineReplies(Static):
             item = sheet.card["fields"][self.field]
             value = self._choices()[self.cursor]
             selected = sheet.selected.setdefault(self.field, [])
-            if self._is_other(value):
-                # A literal Other may itself have been the owner's default.
-                # Move it into the document so it can be edited or erased.
-                if value in selected:
-                    selected[:] = [choice for choice in selected if choice != value]
-                    sheet.notes[self.field] = value
-                self._edit("other", item["label"], sheet.notes.get(self.field, ""))
-                return
             if value in selected:
                 selected[:] = [choice for choice in selected if choice != value]
             elif item["kind"] == "single":
-                sheet.notes.pop(self.field, None)
                 selected[:] = [value]
             else:
                 selected.append(value)
@@ -383,7 +372,7 @@ class InlineReplies(Static):
             self._save_edit()
             if self.mode == "prompt":
                 self._choose("actions")
-            elif self.mode in ("review", "other"):
+            elif self.mode == "review":
                 self._field(self.field)
             elif sheet is not None and self.mode != "actions" and self.field:
                 self._field(self.field - 1)
@@ -402,11 +391,11 @@ class InlineReplies(Static):
                 self.sheets = [pending for pending in self.sheets if pending is not sheet]
                 self.close()
         elif (key == "tab" and self.mode not in ("list", "actions")) or (
-            key == "enter" and self.mode in ("text", "other")
+            key == "enter" and self.mode == "text"
         ):
             self._save_edit()
             self._field(self.field + 1)
-        elif self.mode in ("text", "other"):
+        elif self.mode == "text":
             return False
         elif key in ("up", "down"):
             self.cursor += 1 if key == "down" else -1

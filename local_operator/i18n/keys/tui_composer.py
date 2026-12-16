@@ -25,10 +25,6 @@ def inline_reply_open(*, count: int | float) -> Msg:
     return Msg("tui.composer.inline_reply.open", {"count": count})
 
 
-def inline_reply_other() -> Msg:
-    return Msg("tui.composer.inline_reply.other", {})
-
-
 def inline_reply_review() -> Msg:
     return Msg("tui.composer.inline_reply.review", {})
 

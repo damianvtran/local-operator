@@ -4177,6 +4177,18 @@ class _SessionControlOwner(Protocol):
     ) -> None: ...
 
 
+@dataclass(kw_only=True)
+class _ReplyDraft(SessionDraft):
+    """Local return address for a literal reply, never an Editor document.
+
+    Keep it with the accepted send, not keyed by its text: a typed steer
+    with identical words can be waiting on the same turn.
+    """
+
+    sheet: ReplySheet
+    cursor: int
+
+
 class _QueuedPrompt(NamedTuple):
     """One message this surface sent into a draining runtime's spool.
 
@@ -4188,6 +4200,7 @@ class _QueuedPrompt(NamedTuple):
 
     command_id: str
     text: str
+    reply: _ReplyDraft | None = None
 
 
 class _PendingUserEcho(NamedTuple):
@@ -6003,7 +6016,14 @@ class OperatorApp(App[None]):
         #: notice they share. Cleared wherever the blocks are removed (session
         #: swap, `/clear`) for the same reason `_queued_steer_notices` is.
         self._held_steer_blocks: list[
-            tuple[Message, UserBlock, list[ImageBlock], NoticeBlock, dict[int, Marked]]
+            tuple[
+                Message,
+                UserBlock,
+                list[ImageBlock],
+                NoticeBlock,
+                dict[int, Marked],
+                _ReplyDraft | None,
+            ]
         ] = []
         #: The subagent the composer ADDRESSES while its page is open, or
         #: ``None`` for the conversation itself (docs/SUBAGENT_COMPOSER.md §4).
@@ -8090,6 +8110,10 @@ class OperatorApp(App[None]):
         if not any(held is record for held in source.turn.failed_sends):
             return
         unknown = record.unknown_delivery
+        if isinstance(record.accepted, _ReplyDraft):
+            self._return_inline_reply(source, record.accepted, focus=focus)
+            self._resolve_send_failure(source, record, returned=not unknown)
+            return
         self._restore_unsent_for(
             source, record.text, record.images, accepted=record.accepted, seam=True
         )
@@ -18502,7 +18526,12 @@ class OperatorApp(App[None]):
         # with the whole view (design round 3, D15).
         self._interaction.compaction.held_blocks = None
         self._interaction.compaction.held_notice = None
-        if held:
+        accepted = self._interaction.compaction.accepted_draft
+        if held and isinstance(accepted, _ReplyDraft):
+            # A replacement session must not inherit a command-capable copy
+            # of a card answer held by the outgoing conversation.
+            accepted.sheet.sent = False
+        elif held:
             # The TYPED line goes back, not the payload: handing a user the
             # expanded body of a `$skill` they invoked would make them delete a
             # whole SKILL.md by hand to recover the one line they wrote.
@@ -27100,7 +27129,28 @@ class OperatorApp(App[None]):
             for block in self._transcript_view().blocks()
         ):
             return False
-        return self._submit_prompt(text)
+        turn = self._interaction.turn
+        previous = turn.submitted_draft
+        turn.submitted_draft = _ReplyDraft(
+            text=text, sheet=sheet, cursor=self._inline_replies.cursor
+        )
+        try:
+            return self._submit_prompt(text)
+        finally:
+            turn.submitted_draft = previous
+
+    def _return_inline_reply(
+        self, source: SessionInteraction, draft: _ReplyDraft, *, focus: bool
+    ) -> None:
+        # A remote refusal can arrive mid-keystroke. Make the draft available
+        # again, but only an explicit recall/edit may take the keyboard.
+        draft.sheet.sent = False
+        if not self._is_current(source):
+            return
+        self._sync_inline_replies()
+        bar = self._inline_replies
+        if focus and draft.sheet in bar.sheets and self._can_reply_inline():
+            bar.open(self._editor(), recall=draft.sheet, cursor=draft.cursor)
 
     async def on_editor_submitted(self, message: EditorSubmitted) -> None:
         """Slash commands run synchronously BEFORE any prompt is sent.
@@ -27872,7 +27922,9 @@ class OperatorApp(App[None]):
         the press really would be silent, and silence in the ledger is the
         defect this method exists to fix.
         """
-        if self._focus_is_claimed():
+        # Esc may have just restored a queued reply into its own composer.
+        # Refocusing the hidden Editor here would immediately blur that draft.
+        if self._focus_is_claimed() or self._inline_replies.editor is not None:
             return
         try:
             editor = self._editor()
@@ -37208,8 +37260,10 @@ class OperatorApp(App[None]):
             # from them would resend a blur of the original screenshot. The
             # map is only held while the steer is queued — the entry goes at
             # delivery — so the bytes live no longer than the promise.
+            accepted = self._interaction.turn.submitted_draft
+            reply = accepted if isinstance(accepted, _ReplyDraft) else None
             self._held_steer_blocks.append(
-                (steer_message, user_block, image_blocks, queued, dict(attachments or {}))
+                (steer_message, user_block, image_blocks, queued, dict(attachments or {}), reply)
             )
             # Still worth a title: the steering message can be the first thing
             # in the conversation that actually says what the task is.
@@ -37430,7 +37484,8 @@ class OperatorApp(App[None]):
 
                 if receipt == SPOOL_RECEIPT_PROMPT:
                     # The row is marked, not narrated: see the constants above.
-                    self._mark_prompt_queued(source, echo.message_id, text)
+                    reply = accepted if isinstance(accepted, _ReplyDraft) else None
+                    self._mark_prompt_queued(source, echo.message_id, text, reply=reply)
             except asyncio.CancelledError:
                 # NOT OPTIONAL, and not covered by the clause below:
                 # `CancelledError` is a `BaseException`, so it slides straight
@@ -67442,7 +67497,14 @@ class OperatorApp(App[None]):
             _splash_toast_headline(text, headline), duration_ms=duration, owner=SPLASH_NOTICE
         )
 
-    def _mark_prompt_queued(self, source: SessionInteraction, message_id: str, text: str) -> None:
+    def _mark_prompt_queued(
+        self,
+        source: SessionInteraction,
+        message_id: str,
+        text: str,
+        *,
+        reply: _ReplyDraft | None = None,
+    ) -> None:
         """Record a prompt the runtime QUEUED for its successor, and mark its row.
 
         The third outcome beside "admitted" and "refused", and the one the
@@ -67464,7 +67526,9 @@ class OperatorApp(App[None]):
         """
         if not message_id:
             return
-        source.turn.queued_prompts[message_id] = _QueuedPrompt(command_id=message_id, text=text)
+        source.turn.queued_prompts[message_id] = _QueuedPrompt(
+            command_id=message_id, text=text, reply=reply
+        )
         self._refresh_queued_offers(source)
 
     def _settle_queued_prompt(self, message_id: str) -> None:
@@ -67718,7 +67782,10 @@ class OperatorApp(App[None]):
             or self._aside_is_open()
         ):
             del source.turn.queued_prompts[message_id]
-            self._restore_unsent_for(source, queued.text, None)
+            if queued.reply is not None:
+                self._return_inline_reply(source, queued.reply, focus=False)
+            else:
+                self._restore_unsent_for(source, queued.text, None)
             return "withdrawn"
         if not withdrawn:
             self._replace_stop_notice(QUEUED_PROMPT_MISSED_NOTICE, "warning")
@@ -67734,9 +67801,12 @@ class OperatorApp(App[None]):
         # same reasoning as the steer recall's `_consume_user_echo` call, by the
         # same id.
         self._consume_user_echo(queued.text, message_id=queued.command_id)
-        self._load_editor_draft(SessionDraft(text=queued.text))
+        if queued.reply is not None:
+            self._return_inline_reply(source, queued.reply, focus=True)
+        else:
+            self._load_editor_draft(SessionDraft(text=queued.text))
+            self._editor().focus()
         self._replace_stop_notice(QUEUED_PROMPT_TAKEN_BACK_NOTICE, "note")
-        self._editor().focus()
         return "withdrawn"
 
     def _recall_queued_steers(self) -> None:
@@ -67876,7 +67946,7 @@ class OperatorApp(App[None]):
             return
         if entry is None:
             return
-        message, user_block, image_blocks, notice, attachments = entry
+        message, user_block, image_blocks, notice, attachments, reply = entry
         editor = self._editor()
         if self._aside_is_open():
             # The composer is the aside's while the card is up; Enter would
@@ -67923,19 +67993,22 @@ class OperatorApp(App[None]):
         # SENT text, and taking the wrong one for either leaves a stale entry
         # that swallows the resend.
         sent_text = message.text
-        # The steer recorded itself in prompt history on submit; the recall
-        # UNSENT it, so Up-arrow must not offer the line the composer already
-        # holds as a past prompt.
-        editor.forget_prompt(text)
-        editor.load_text(text)
-        # AFTER `load_text`: adoption re-keys onto the markers now in the
-        # buffer, so the text has to be there first (same order `_close_aside`
-        # restores a stashed draft in).
-        editor.adopt_attachments(attachments)
-        # The cursor lands at the END, not the start: the resend gesture is
-        # "edit, then Enter", and the end is where an edit appends. History
-        # navigation uses the same landing (`_navigate_history`).
-        editor.move_cursor(editor._end_of_buffer())
+        if reply is not None:
+            # Never let an intervening gate, detached card or session change
+            # turn a literal reply into an ordinary (executable) draft.
+            if not self._can_reply_inline() or not any(
+                isinstance(block, AssistantBlock) and reply.sheet in block.replies
+                for block in self._transcript_view().blocks()
+            ):
+                return
+            self._return_inline_reply(self._interaction, reply, focus=True)
+        else:
+            # Only a typed steer was recorded in Editor history. Restore the
+            # text before its markers; the caret lands at the end for editing.
+            editor.forget_prompt(text)
+            editor.load_text(text)
+            editor.adopt_attachments(attachments)
+            editor.move_cursor(editor._end_of_buffer())
         # Only now is the recall irreversible: the composer holds the text.
         if not session.recall_steering(message):
             # REACHABLE, and no longer merely defensive. That claim held while
@@ -68004,7 +68077,8 @@ class OperatorApp(App[None]):
         # their text: the fact that made them joined has just been removed from
         # the queue. Derived, so the revert cannot be forgotten here.
         self._refresh_busy_receipts()
-        editor.focus()
+        if reply is None:
+            editor.focus()
 
     def _on_recall_rejected(self, session: Any, command_id: str) -> None:
         """The owner did not honour a recall this app already committed.
@@ -68132,7 +68206,7 @@ class OperatorApp(App[None]):
             # the composer has the text. Nothing to correct.
             logger.debug("no held steer row for undeliverable message %s", command_id)
             return
-        message, user_block, image_blocks, notice, attachments = entry
+        message, user_block, image_blocks, notice, attachments, reply = entry
         self._held_steer_blocks.remove(entry)
         transcript = self._transcript_view()
         # ORDER MATTERS: the echo entry goes first, exactly as in
@@ -68162,12 +68236,15 @@ class OperatorApp(App[None]):
         # the transcript's image blocks, which are a downscaled copy: a resent
         # picture must be the one the user attached.
         text = user_block.text()
-        self._restore_unsent_for(
-            source,
-            text,
-            None,
-            accepted=SessionDraft(text=text, attachments=dict(attachments)),
-        )
+        if reply is not None:
+            self._return_inline_reply(source, reply, focus=False)
+        else:
+            self._restore_unsent_for(
+                source,
+                text,
+                None,
+                accepted=SessionDraft(text=text, attachments=dict(attachments)),
+            )
         self._notice_unsent_runtime(source)
 
     def _settle_queued_steer_notices_unsent(self) -> None:

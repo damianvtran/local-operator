@@ -7,6 +7,8 @@ import json
 from typing import Any
 
 import pytest
+from rich.console import Console
+from rich.text import Text
 
 from local_operator.harness.types import (
     AskOption,
@@ -16,6 +18,7 @@ from local_operator.harness.types import (
     MessageStartEvent,
     MessageUpdateEvent,
 )
+from local_operator.i18n.text import active_locale, set_active_locale
 from local_operator.session.attached import deserialize_event
 from local_operator.session.inline_ui_text import (
     _ACTION_TARGETS,
@@ -26,6 +29,7 @@ from local_operator.session.inline_ui_text import (
 )
 from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
 from local_operator.tui.app import OperatorApp
+from local_operator.tui.theme import contrast, current_theme, semantic_color
 from local_operator.tui.widgets.assistant import AssistantBlock
 from tests.unit.session.test_session import wait_for
 from tests.unit.tui.conftest import await_session_boot
@@ -440,7 +444,155 @@ async def test_suggestions_are_editable_plain_messages_and_preserve_the_primary_
 
 
 @pytest.mark.asyncio
-async def test_preferences_review_reopen_other_and_explicit_send_on_narrow_terminal() -> None:
+async def test_recalled_reply_stays_literal_across_busy_and_idle_resends() -> None:
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    actions = {**_ACTIONS, "items": [*_ACTIONS["items"], {"label": "Usage", "prompt": "/usage"}]}
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        bar, editor = app._inline_replies, app._editor()
+        _emit(session, _marked(actions, _PREFS))
+        await wait_for(lambda: len(bar.sheets) == 2, timeout=10)
+        session.streaming = True
+        await pilot.press("f3", "1", "3", "enter")
+        assert [msg.text for msg in session.queued_steering()] == ["/usage"]
+        assert not session.prompts and app.focused is editor
+        await pilot.press("escape")
+        assert not session.queued_steering() and not editor.picker.is_open() and not editor.text
+        assert app.focused is bar.buffer and bar.mode == "prompt" and bar.buffer.text == "/usage"
+        await pilot.press("7", "enter")
+        assert [msg.text for msg in session.queued_steering()] == ["/usage7"]
+        session.streaming = False
+        await pilot.press("escape")
+        assert bar.buffer.text == "/usage7" and app.focused is bar.buffer
+        assert not editor.picker.is_open() and not editor.text and not session.queued_steering()
+        await pilot.press("backspace", "enter")
+        await wait_for(lambda: bool(session.prompts), timeout=10)
+        assert session.prompts == ["/usage"] and not session.shell_records
+        assert app.focused is editor and not editor.text
+        # A subsequently typed steer still comes back through the usual Editor.
+        session.streaming = True
+        await pilot.press("h", "i", "enter", "escape")
+        assert editor.text == "hi" and app.focused is editor and not session.queued_steering()
+
+
+@pytest.mark.asyncio
+async def test_undeliverable_reply_returns_to_its_sheet_without_retargeting_typing() -> None:
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        bar, editor = app._inline_replies, app._editor()
+        _emit(session, _marked(_ACTIONS))
+        await wait_for(lambda: bar.display, timeout=10)
+        session.streaming = True
+        await pilot.press("f3", "2", "7", "enter", "d", "1", "shift+left")
+        draft = editor.text, editor.selection
+        (queued,) = session.queued_steering()
+        assert queued.text == "! status7" and session.recall_steering(queued)
+        app._on_steer_undeliverable(session, queued.id)
+        await pilot.pause()
+        assert bar.display and app.focused is editor and not app._interaction.unsent
+        assert (editor.text, editor.selection) == draft
+        session.streaming = False
+        await pilot.press("f3", "2")
+        assert bar.buffer.text == "! status7" and not session.prompts
+        await pilot.press("enter")
+        await wait_for(lambda: bool(session.prompts), timeout=10)
+        assert session.prompts == ["! status7"] and not session.shell_records
+        assert (editor.text, editor.selection) == draft
+
+
+@pytest.mark.asyncio
+async def test_preference_recall_reopens_review_and_escape_edits_the_last_field() -> None:
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        bar = app._inline_replies
+        _emit(session, _marked({**_PREFS, "title": "/usage"}))
+        await wait_for(lambda: bar.display, timeout=10)
+        session.streaming = True
+        await pilot.press("f3", "1", "tab", "tab", "7", "tab", "enter", "escape")
+        assert app.focused is bar.buffer and bar.mode == "review" and bar.buffer.read_only
+        assert bar.buffer.text == "/usage:\n- Style: Brief\n- Notes: 7"
+        assert not session.queued_steering() and not session.prompts and not app._editor().text
+        session.streaming = False
+        await pilot.press("escape", "8", "tab")
+        assert not session.prompts
+        await pilot.press("enter")
+        await wait_for(lambda: bool(session.prompts), timeout=10)
+        assert session.prompts == ["/usage:\n- Style: Brief\n- Notes: 78"]
+
+
+@pytest.mark.asyncio
+async def test_compaction_handoff_never_promotes_a_reply_to_a_command() -> None:
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        _emit(session, _marked(_ACTIONS))
+        await wait_for(lambda: app._inline_replies.display, timeout=10)
+        app._compacting = True
+        await pilot.press("f3", "1", "enter")
+        assert app._prompt_held_for_compaction == "/new"
+        await app._reload_session()
+        await pilot.pause()
+        assert not app._editor().text and not app._editor().picker.is_open()
+        assert not session.prompts and not app._prompt_held_for_compaction
+
+
+@pytest.mark.asyncio
+async def test_spooled_reply_withdrawal_keeps_the_literal_document() -> None:
+    from tests.unit.tui.test_retiring_refusal import _queued_session, _spool_row
+
+    session = _queued_session()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        bar = app._inline_replies
+        _emit(session, _marked(_ACTIONS))
+        await wait_for(lambda: bar.display, timeout=10)
+        await pilot.press("f3", "1", "enter")
+        await wait_for(lambda: bool(app._interaction.turn.queued_prompts), timeout=10)
+        _spool_row(app, session.queued_ids[-1], "/new")
+        await pilot.press("escape")
+        await wait_for(lambda: bar.buffer.has_focus, timeout=10)
+        assert bar.buffer.text == "/new" and not app._editor().text
+        assert not app._interaction.turn.queued_prompts and not app._editor().picker.is_open()
+        await pilot.press("enter")
+        await wait_for(lambda: len(session.prompts) == 2, timeout=10)
+        assert session.prompts == ["/new", "/new"]
+
+
+@pytest.mark.asyncio
+async def test_edit_failed_reply_and_retry_while_busy_keep_the_same_document() -> None:
+    from tests.unit.tui.test_send_failure_row import _dead_session
+
+    session = _dead_session()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await await_session_boot(app)
+        bar = app._inline_replies
+        _emit(session, _marked(_ACTIONS))
+        await wait_for(lambda: bar.display, timeout=10)
+        await pilot.press("f3", "1", "enter")
+        source = app._interaction
+        await wait_for(lambda: bool(source.turn.failed_sends), timeout=10)
+        app._edit_failed_send(source, source.turn.failed_sends[0])
+        await pilot.pause()
+        assert app.focused is bar.buffer and bar.buffer.text == "/new" and not app._editor().text
+        await pilot.press("7", "enter")
+        await wait_for(lambda: bool(source.turn.failed_sends), timeout=10)
+        session.streaming = True
+        app._resend_failed_send(source, source.turn.failed_sends[0])
+        assert [msg.text for msg in session.queued_steering()] == ["/new7"]
+        await pilot.press("escape")
+        assert app.focused is bar.buffer and bar.buffer.text == "/new7" and not app._editor().text
+
+
+@pytest.mark.asyncio
+async def test_preferences_review_reopen_and_explicit_send_on_narrow_terminal() -> None:
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(48, 22)) as pilot:
@@ -456,15 +608,74 @@ async def test_preferences_review_reopen_other_and_explicit_send_on_narrow_termi
         assert bar.buffer.text == "Weekly digest:\n- Style: Long\n- Days: Mon, Fri\n- Notes: 12"
         assert bar.buffer.read_only and not session.prompts
         await pilot.press("escape", "backspace", "backspace", "escape", "escape", "3")
-        assert bar.mode == "other" and app.focused is bar.buffer and not bar.buffer.read_only
-        await pilot.press("x", "9", "tab", "tab", "tab")
+        # Unauthored ordinals cannot open a free-text row on either picker.
+        assert (
+            bar.mode == "options" and bar.buffer.read_only and bar._choices() == ["Brief", "Long"]
+        )
+        await pilot.press("tab", "4")
+        assert bar.mode == "options" and bar._choices() == ["Mon", "Wed", "Fri"]
+        await pilot.press("tab")
+        assert bar.mode == "text" and app.focused is bar.buffer and not bar.buffer.read_only
+        await pilot.press("x", "9", "tab")
         assert not session.prompts
-        expected = "Weekly digest:\n- Style: x9\n- Days: Mon, Fri"
+        expected = "Weekly digest:\n- Style: Long\n- Days: Mon, Fri\n- Notes: x9"
         assert bar.buffer.text == expected
         await pilot.press("enter")
         await wait_for(lambda: bool(session.prompts), timeout=10)
         assert session.prompts == [expected]
         assert app.focused is app._editor() and not bar.display
+
+
+@pytest.mark.asyncio
+async def test_choice_labels_are_not_localized_controls_even_when_selected_by_default() -> None:
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    fields = [
+        {**_PREFS["fields"][0], "options": ["Health", "Other"], "default": "Health"},
+        {**_PREFS["fields"][1], "options": ["Mon", "Autre"], "default": ["Autre"]},
+    ]
+    async with app.run_test(size=(60, 20)) as pilot:
+        await await_session_boot(app)
+        bar = app._inline_replies
+        _emit(session, _marked({**_PREFS, "fields": fields}))
+        await wait_for(lambda: bar.display, timeout=10)
+        locale, theme = active_locale(), current_theme()
+        try:
+            await pilot.press("f3", "2")
+            assert bar.mode == "options" and "[✓] Other" in str(bar.content)
+            set_active_locale("fr")
+            assert active_locale() == "fr"
+            await pilot.press("tab")
+            assert bar._choices() == ["Mon", "Autre"] and "[✓] Autre" in str(bar.content)
+            await pilot.press("2", "f3", "f3", "tab")
+            assert bar.mode == "options" and "[✓]" not in str(bar.content)
+            await pilot.press("1", "2")
+            assert bar.buffer.read_only and bar.sheets[0].selected == {
+                0: ["Other"],
+                1: ["Mon", "Autre"],
+            }
+            # Measure the actual styled ordinals and checked text, not the
+            # palette in isolation. The caret/check must survive both ramps.
+            console = Console()
+            for ramp in ("dark", "light"):
+                app._apply_theme(ramp, preview=True)
+                await pilot.press("up", "down")
+                rows = bar.content
+                assert isinstance(rows, Text) and "›  2  [✓] Autre" in rows.plain
+                for token in ("1  [", "2  [", "Mon", "Autre"):
+                    color = rows.get_style_at_offset(console, rows.plain.index(token)).color
+                    assert (
+                        color is not None and contrast(color.name, semantic_color("surface")) >= 4.5
+                    )
+            await pilot.press("tab")
+            expected = "Weekly digest:\n- Style: Other\n- Days: Mon, Autre"
+            assert bar.buffer.text == expected and not session.prompts
+            await pilot.press("enter")
+            await wait_for(lambda: bool(session.prompts), timeout=10)
+            assert session.prompts == [expected]
+        finally:
+            set_active_locale(locale)
+            app._apply_theme(theme, preview=True)
 
 
 @pytest.mark.asyncio
@@ -591,11 +802,11 @@ async def test_long_cards_keep_other_visible_and_empty_answers_unsent() -> None:
         assert bar.cursor == 9 and bar.size.height <= 1 + app.size.height // 4
         assert app.screen.virtual_size == app.screen.size
         await pilot.press("space")
-        assert bar.mode == "other" and bar.buffer.text == ""
-        await pilot.press("enter")
+        assert bar.mode == "options" and "[✓] Other" in str(bar.content)
+        await pilot.press("enter", "tab")
         assert not session.prompts and bar.mode == "options"
-        await pilot.press("0", "1", "tab")
-        assert bar.mode == "review" and bar.buffer.text.endswith(": 1")
+        await pilot.press("0", "tab")
+        assert bar.mode == "review" and bar.buffer.text.endswith(": Other")
         assert not session.prompts and app.screen.size == app.screen.virtual_size
 
 

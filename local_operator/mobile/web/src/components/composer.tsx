@@ -967,7 +967,9 @@ export function Composer({
 	const reply = replies?.reply;
 	const editingField = reply?.target.mode === "text";
 	const reviewing = reply?.target.mode === "review";
-	const displayText = reply?.text ?? text;
+	// A preemption has one layout pass to release focus before the host
+	// clears the target. Don't put the ordinary draft in the focused field.
+	const displayText = replies?.preempted ? "" : reply?.text ?? text;
 	const displayRef = useRef(displayText);
 	displayRef.current = displayText;
 	const replyDelivery = useRef<{ id: string; accepted: () => void } | null>(null);
@@ -1191,6 +1193,13 @@ export function Composer({
 	const onActionFocus = (focused: boolean) => { slotFocusedRef.current = focused; };
 	useLayoutEffect(() => {
 		arrivalRef.current = trackArrival(arrivalRef.current, role, performance.now());
+		// The field will return to an unrelated draft, where Return sends.
+		// Release the keyboard before paint; don't redirect it to the draft or gate.
+		if (replies?.preempted) {
+			slotFocusedRef.current = false;
+			textareaRef.current?.blur();
+			return;
+		}
 		/* A focused action that unmounted drops focus to <body>. Hand it to the
 		   field so keyboard users keep their place. A finger tap does not focus
 		   a button on iOS, so this does not raise the soft keyboard for touch. */
@@ -1198,7 +1207,7 @@ export function Composer({
 			textareaRef.current?.focus();
 			slotFocusedRef.current = false;
 		}
-	}, [role, showSecondaryStop]);
+	}, [role, showSecondaryStop, replies?.preempted]);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	/* The composer's own wrapper, which holds the tray AND the card: the arrow
 	   keys are routed here so the tray stays a pure list (see `trayRows`). */
@@ -3214,7 +3223,7 @@ export function Composer({
 						placeholder={placeholder}
 						aria-label={reply?.title ?? messageRuntime.t("relay.chrome.composer.label")}
 						dir={textDirection(displayText || placeholder)}
-						disabled={disabled}
+						disabled={disabled || replies?.preempted}
 						rows={1}
 						enterKeyHint={reply ? "enter" : "send"}
 						onKeyDown={(e) => {

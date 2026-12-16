@@ -5,7 +5,6 @@
   "tui.composer.inline_reply.choose": "↑↓ اوپر نیچے · Space چنیں · Tab آگے · Esc واپس",
   "tui.composer.inline_reply.edit": "Tab آگے · Esc واپس",
   "tui.composer.inline_reply.send": "Enter بھیجیں · Esc واپس",
-  "tui.composer.inline_reply.other": "دیگر",
   "tui.composer.inline_reply.review": "جواب دیکھ لیں",
   "tui.composer.inline_reply.multi": "جتنے چاہیں چنیں",
   "tui.composer.inline_reply.single": "ایک چنیں"

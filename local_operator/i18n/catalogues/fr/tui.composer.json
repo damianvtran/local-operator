@@ -5,7 +5,6 @@
   "tui.composer.inline_reply.choose": "↑↓ Naviguer · Space Choisir · Tab Suite · Esc Retour",
   "tui.composer.inline_reply.edit": "Tab Suite · Esc Retour",
   "tui.composer.inline_reply.send": "Enter Envoyer · Esc Retour",
-  "tui.composer.inline_reply.other": "Autre",
   "tui.composer.inline_reply.review": "Relire la réponse",
   "tui.composer.inline_reply.multi": "Plusieurs choix possibles",
   "tui.composer.inline_reply.single": "Un seul choix"

@@ -96,7 +96,10 @@ function useReplies(blocked: boolean) {
 	const reply = !blocked && target && card ? compose(target, card) : null;
 	const outstanding = [...cards].reverse().filter(([key, source]) => sheets.get(key)?.sent === undefined &&
 		(source.type === "preferences" || source.items.some(item => "prompt" in item)));
-	return { blocked, busy, setBusy, sheets, write, stage, reply, publish, open, setOpen, outstanding };
+	// Only a gate, disconnect or retraction hides a still-owned target. An
+	// explicit close (including Escape) or delivery clears the target itself.
+	const preempted = !!target && !reply;
+	return { blocked, busy, setBusy, sheets, write, stage, reply, preempted, publish, open, setOpen, outstanding };
 }
 
 const Replies = createContext<ReturnType<typeof useReplies> | null>(null);
@@ -128,11 +131,11 @@ export function ReplyDock() {
 	</Chip>;
 }
 
-function Choice({ kind, index, selected, disabled, onPick, children }: {
-	kind: "prompt" | "single" | "multi"; index: number; selected: boolean; disabled: boolean; onPick: () => void; children: ReactNode;
+function Choice({ kind, index, selected, disabled, tabIndex, onPick, children }: {
+	kind: "prompt" | "single" | "multi"; index: number; selected: boolean; disabled: boolean; tabIndex?: number; onPick: () => void; children: ReactNode;
 }) {
 	const role = kind === "single" ? "radio" : kind === "multi" ? "checkbox" : undefined;
-	return <button type="button" role={role} aria-checked={role ? selected : undefined} disabled={disabled} onClick={onPick}
+	return <button type="button" role={role} aria-checked={role ? selected : undefined} disabled={disabled} tabIndex={tabIndex} onClick={onPick}
 		className={cn("flex min-h-11 min-w-0 max-w-full grow items-center gap-2 rounded-sm border px-2 py-1.5 text-start wrap-anywhere focus-visible:outline-accent",
 			selected ? "border-accent bg-accent-wash text-ink" : "border-control bg-sunken text-ink-muted active:bg-elevated")}>
 		<span aria-hidden className={cn("text-meta tabular-nums", selected ? "text-accent" : "text-ink-dim")}>{index + 1}</span>
@@ -152,6 +155,9 @@ function Field({ source, field, index, value, disabled }: {
 	const model = useContext(Replies);
 	const multi = field.kind === "multi";
 	const picked = Array.isArray(value) ? value : [];
+	// Re-activating a radio clears it. Keep that option as the single tab stop
+	// so Shift+Tab can still leave the group after a keyboard clear.
+	const [clearedIndex, setClearedIndex] = useState(0);
 	if (field.kind === "text") return <button type="button" disabled={disabled}
 		onClick={() => model?.stage({ key: source, mode: "text", index })}
 		className="flex min-h-11 w-full items-center gap-2 rounded-sm border border-control bg-sunken px-2 py-1.5 text-start active:bg-elevated focus-visible:outline-accent">
@@ -159,7 +165,23 @@ function Field({ source, field, index, value, disabled }: {
 		<bdi className="min-w-0 flex-1 text-end text-ink-muted">{value || messageRuntime.t("relay.composer.inline_reply.optional")}</bdi>
 		<span aria-hidden className="text-accent">✎</span>
 	</button>;
-	return <fieldset className="min-w-0" role={multi ? "group" : "radiogroup"} aria-label={field.label}>
+	return <fieldset className="min-w-0" role={multi ? "group" : "radiogroup"} aria-label={field.label}
+		onKeyDown={multi || disabled ? undefined : event => {
+			if (event.target !== document.activeElement || !(event.target instanceof HTMLButtonElement) ||
+				event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+			const { key } = event;
+			const horizontal = key === "ArrowLeft" || key === "ArrowRight";
+			if (!horizontal && key !== "ArrowUp" && key !== "ArrowDown") return;
+			const radios = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+			const current = radios.indexOf(event.target);
+			if (current < 0) return;
+			event.preventDefault();
+			const rtl = horizontal && getComputedStyle(event.currentTarget).direction === "rtl";
+			const forward = key === "ArrowDown" || key === "ArrowRight";
+			const next = (current + (forward !== rtl ? 1 : -1) + radios.length) % radios.length;
+			model?.write(source, index, field.options[next]);
+			radios[next].focus();
+		}}>
 		<legend className="mb-1.5 max-w-full font-medium"><bdi>{field.label}</bdi>{" "}
 			<span className="text-meta font-normal text-ink-muted">{multi ? messageRuntime.t("relay.asks.card.choose_any") : messageRuntime.t("relay.composer.inline_reply.choose_one")}</span>
 		</legend>
@@ -167,9 +189,13 @@ function Field({ source, field, index, value, disabled }: {
 			{field.options.map((option, i) => {
 				const selected = multi ? picked.includes(option) : value === option;
 				return <Choice kind={field.kind} key={option} index={i} selected={selected} disabled={disabled}
-					onPick={() => model?.write(source, index, multi
-						? selected ? picked.filter(item => item !== option) : [...picked, option]
-						: selected ? "" : option)}><bdi>{option}</bdi></Choice>;
+					tabIndex={multi ? undefined : !disabled && (selected || (!value && i === clearedIndex)) ? 0 : -1}
+					onPick={() => {
+						if (!multi && selected) setClearedIndex(i);
+						model?.write(source, index, multi
+							? selected ? picked.filter(item => item !== option) : [...picked, option]
+							: selected ? "" : option);
+					}}><bdi>{option}</bdi></Choice>;
 			})}
 		</div>
 	</fieldset>;

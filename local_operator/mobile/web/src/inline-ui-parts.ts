@@ -121,6 +121,16 @@ function decodeReply(card: Record<string, unknown>): ReplyCard | null {
 	return null;
 }
 
+// Match session/inline_ui_text.py::_plain_reply on the bounded, decoded card,
+// not on arbitrary wire objects. In Unicode mode a valid surrogate pair is a
+// single code point outside the surrogate range. Never rewrite what we'd send.
+function plainReply(value: unknown): boolean {
+	if (typeof value === "string") {
+		return !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(value);
+	}
+	return !value || typeof value !== "object" || Object.values(value).every(plainReply);
+}
+
 function decodePayload(value: unknown): InlineUi | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const record = value as Record<string, unknown>;
@@ -234,19 +244,25 @@ function readOverlay(value: unknown): AssistantPart[] | undefined {
 	const { text, widgets } = envelope;
 	const parts: AssistantPart[] = [];
 	let cursor = 0;
+	let previousOffset = 0;
 	for (const candidate of widgets) {
 		const widget = record(candidate);
 		const offset = widget?.offset;
 		// Slice the envelope's exact UTF-16 text, not the legacy row. A broken
 		// placement invalidates this row's overlay, never the projection.
 		if (typeof offset !== "number" || !Number.isInteger(offset) ||
-			offset < cursor || offset > text.length || splitsSurrogate(text, offset)) return;
+			offset < previousOffset || offset > text.length || splitsSurrogate(text, offset)) return;
+		previousOffset = offset;
 		const payload = decodePayload(widget?.payload);
 		if (!payload) return;
+		// A well-formed but unsafe reply must not suppress sibling charts or
+		// split a Markdown run. Still validate every placement in wire order.
+		if ((payload.type === "actions" || payload.type === "preferences") && !plainReply(payload)) continue;
 		if (offset > cursor) parts.push({ kind: "markdown", text: text.slice(cursor, offset) });
 		parts.push({ kind: "ui", value: payload });
 		cursor = offset;
 	}
+	if (!parts.length) return; // No usable widgets: retain the owner's fallback prose.
 	if (cursor < text.length) parts.push({ kind: "markdown", text: text.slice(cursor) });
 	return parts;
 }

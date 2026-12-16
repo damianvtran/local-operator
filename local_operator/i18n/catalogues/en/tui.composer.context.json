@@ -30,11 +30,6 @@
     "tone": "concise, direct, plain",
     "note": "Only Enter here sends the chat reply. Esc goes back without sending. Keep key names recognizable and actions brief."
   },
-  "tui.composer.inline_reply.other": {
-    "role": "custom answer option",
-    "tone": "concise, direct, plain",
-    "note": "Choose to type an alternative answer instead of one of the suggestions. This does not send."
-  },
   "tui.composer.inline_reply.review": {
     "role": "action to stage answers",
     "tone": "concise, direct, plain",

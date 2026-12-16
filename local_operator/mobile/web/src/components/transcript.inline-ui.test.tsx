@@ -150,6 +150,33 @@ describe("mobile transcript inline UI", () => {
 		expect(readInlineUiMessages(overlay([{ offset: 0, payload }]), [entry("Fallback")])).toBeUndefined();
 	});
 
+	it.each([
+		{ ...actions, title: "Next\u2066" },
+		{ ...actions, description: "\x00hidden" },
+		{ ...actions, items: [{ label: "Example", prompt: "123\u202e456\u202c" }] },
+		{ ...actions, items: [{ label: "Example\ud800", prompt: "Show me" }] },
+		{ ...actions, items: [actions.items[0], { ...actions.items[1], description: "a\x9fb" }] },
+		{ ...preferences, submitLabel: "Send\u2069" },
+		{ ...preferences, fields: [{ ...preferences.fields[0], id: "id\x7f" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[0], label: "Size\u202a" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[0], options: ["Short", "A\x1bB"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[1], options: ["Design", "A\u2067"], default: ["A\u2067"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], placeholder: "A\x0bB" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], default: "A\udfffB" }] },
+	])("withholds the whole reply for unsafe generated text %#", payload => {
+		expect(readInlineUiMessages(overlay([{ offset: 0, payload }]), [entry("Fallback")])).toBeUndefined();
+	});
+
+	it("keeps ordinary RTL, emoji, joins and whitespace; skipped replies still constrain placement order", () => {
+		const safe = { ...actions, items: [{ label: "اگلا 👩‍💻", prompt: "سلام\tدنیا\r\n📈" }] };
+		const unsafe = { offset: 8, payload: { ...actions, title: "Next\u202e" } };
+		const decode = (offset: number) => readInlineUiMessages(overlay([unsafe, { offset, payload: safe }]), [entry("Legacy")]);
+		expect(decode(4)).toBeUndefined();
+		expect(decode(overlayText.length)?.get("answer")).toEqual([
+			{ kind: "markdown", text: overlayText }, { kind: "ui", value: safe },
+		]);
+	});
+
 	it("keeps zero, duplicate and end offsets without losing intervening prose", () => {
 		const decoded = readInlineUiMessages(overlay([
 			{ offset: 0, payload: bar },
@@ -230,8 +257,7 @@ describe("live session inline UI negotiation", () => {
 		return emit;
 	};
 
-	it("stages editable prompts, never parses a command or submits on Enter, and preserves the ordinary draft", async () => {
-		await openReplies();
+	async function attachImage() {
 		// Give the ordinary draft an actual attachment. A missing images field
 		// in the prompt alone would not prove that we kept the draft's image.
 		vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
@@ -243,6 +269,11 @@ describe("live session inline UI negotiation", () => {
 			await settleStream();
 		});
 		expect(button("remove attachment")).toBeTruthy();
+	}
+
+	it("stages editable prompts, never parses a command or submits on Enter, and preserves the ordinary draft", async () => {
+		await openReplies();
+		await attachImage();
 		fireEvent.change(composer(), { target: { value: "124 draft" } });
 		expect(fireEvent.keyDown(composer(), { key: "1" })).toBe(true);
 		expect(screen.queryByRole("link", { name: /Projects/ })).toBeNull();
@@ -267,6 +298,60 @@ describe("live session inline UI negotiation", () => {
 		expect(button(/Reply cards · 1/)).toBeTruthy();
 	});
 
+	it("withholds misleading actions and preferences without dropping sibling prose or charts", async () => {
+		const emit = await openReplies();
+		await emit({ ...replies, inline_ui: overlay([
+			{ offset: 0, payload: { ...actions, items: [{ label: "Example", prompt: "123\u202e456\u202c" }] } },
+			{ offset: overlayText.indexOf("*After*"), payload: bar },
+			{ offset: overlayText.length, payload: { ...preferences, fields: [{ ...preferences.fields[2], default: "x\ud800" }] } },
+		]) });
+		expect(screen.getByText("📈 Before")).toBeTruthy();
+		expect(screen.getByText("After")).toBeTruthy();
+		expect(screen.getByRole("table", { name: "Net change", hidden: true })).toBeTruthy();
+		expect(screen.queryByRole("button", { name: /Example|Review reply|Reply cards/ })).toBeNull();
+		expect(commands()).toEqual([]);
+	});
+
+	it("roves only within a focused radio group and reviews Other as a literal label", async () => {
+		const emit = await openReplies();
+		const card = { ...preferences, fields: [
+			{ ...preferences.fields[0], options: ["Short", "Long", "Other"] }, preferences.fields[1],
+		] };
+		await emit({ ...replies, inline_ui: overlay([{ offset: 0, payload: card }]) });
+		const radios = screen.getAllByRole("radio");
+		const [short, long, other] = radios;
+		const check = (option: HTMLElement) => {
+			expect(document.activeElement).toBe(option);
+			expect(radios.filter(radio => radio.tabIndex === 0)).toEqual([option]);
+			expect(screen.getByRole("radio", { checked: true })).toBe(option);
+		};
+		short.focus();
+		check(short);
+		expect(fireEvent.keyDown(short, { key: "2" })).toBe(true);
+		expect(fireEvent.keyDown(short, { key: "ArrowDown", ctrlKey: true })).toBe(true);
+		check(short);
+		expect(fireEvent.keyDown(short, { key: "ArrowRight" })).toBe(false);
+		check(long);
+		fireEvent.keyDown(long, { key: "ArrowUp" });
+		check(short);
+		fireEvent.keyDown(short, { key: "ArrowLeft" });
+		check(other);
+		fireEvent.keyDown(other, { key: "ArrowDown" });
+		check(short);
+		fireEvent.click(other);
+		fireEvent.click(other);
+		expect(screen.queryByRole("radio", { checked: true })).toBeNull();
+		expect(radios.filter(radio => radio.tabIndex === 0)).toEqual([other]);
+		fireEvent.click(other);
+		const checkbox = screen.getByRole("checkbox", { name: "Design" });
+		checkbox.focus();
+		expect(fireEvent.keyDown(checkbox, { key: "ArrowRight" })).toBe(true);
+		expect(document.activeElement).toBe(checkbox);
+		fireEvent.click(button("Review reply"));
+		expect(composer().value).toBe("Brief:\n- Length: Other\n- Topics: Design");
+		expect(commands()).toEqual([]);
+	});
+
 	it("seeds visible defaults once, keeps edits across disclosure and picker, and sends only reviewed answers", async () => {
 		const emit = await openReplies();
 		const selected = (role: "radio" | "checkbox", name: string) => screen.getByRole(role, { name, checked: true });
@@ -280,6 +365,7 @@ describe("live session inline UI negotiation", () => {
 		expect(document.activeElement).toBe(composer());
 		fireEvent.change(composer(), { target: { value: "" } });
 		fireEvent.keyDown(composer(), { key: "Escape" });
+		expect(document.activeElement).toBe(composer()); // An intentional handoff.
 		fireEvent.click(button("Brief"));
 		await emit({ ...replies, version: 2 });
 		fireEvent.click(button(/Reply cards · 2/));
@@ -298,6 +384,53 @@ describe("live session inline UI negotiation", () => {
 		expect(commands()).toEqual([]);
 		await act(async () => { fireEvent.click(button("send")); });
 		expect(commands()).toEqual([expect.objectContaining({ op: "prompt", text: expected })]);
+	});
+
+	it.each(["approval", "ask", "queued ask", "withdrawal", "replacement", "disconnect"])("releases a focused reply on %s before more typing and Return", async reason => {
+		const emit = await openReplies();
+		await attachImage();
+		const draft = composer();
+		fireEvent.change(draft, { target: { value: "ordinary draft 42" } });
+		fireEvent.click(button(reason === "approval" || reason === "disconnect" ? "Example" : /Notes.*A sample/));
+		const editor = composer();
+		editor.focus();
+		fireEvent.change(editor, { target: { value: "editing this" } });
+		expect(document.activeElement).toBe(editor);
+		if (reason === "disconnect") {
+			await act(async () => {
+				Stream.instances.find(({ url }) => url.startsWith(path))!.fail();
+				await settleStream();
+			});
+		} else if (reason === "withdrawal") {
+			await emit(projection);
+		} else if (reason === "replacement") {
+			await emit({ ...replies, version: 2 });
+			expect(document.activeElement).toBe(editor); // Same key survives a repaint.
+			expect(editor.value).toBe("editing this");
+			await emit({ ...replies, version: 3, inline_ui: overlay([
+				{ offset: 0, payload: actions }, { offset: 0, payload: { ...preferences, title: "Another brief" } },
+			]) });
+		} else if (reason === "queued ask") {
+			await emit({ ...replies, asks: [{
+				ask_id: "ask-1", created_at: 1, expires_at: Date.now() / 1000 + 900, timeout_s: 900,
+				urgent: false, status: "open", delivered: false,
+				questions: [{ id: "q1", question: "Which?", options: [], multi: false, secret: false, persist: false }],
+			}] });
+		} else {
+			await emit({ ...replies, pending_count: 1, pending: { request_id: "test", kind: reason, title: "Review",
+				detail: "Demo", options: [], secret: false, question_index: 0, question_total: 1 } });
+		}
+		// Send keystrokes where the browser would, never re-focus the draft.
+		// happy-dom dispatches keydown without inserting printable text itself.
+		const owner = document.activeElement!;
+		if (fireEvent.keyDown(owner, { key: "7" }) && (owner instanceof HTMLTextAreaElement || owner instanceof HTMLInputElement)) {
+			fireEvent.change(owner, { target: { value: `${owner.value}7` } });
+		}
+		await act(async () => { fireEvent.keyDown(document.activeElement!, { key: "Enter" }); });
+		expect(commands()).toEqual([]);
+		expect(owner).toBe(document.body);
+		expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("ordinary draft 42");
+		expect(button("remove attachment")).toBeTruthy();
 	});
 
 	it("preempts staging for approvals, preserves prior selections, and retracts withdrawn sources", async () => {
