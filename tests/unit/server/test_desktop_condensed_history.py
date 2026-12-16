@@ -13,12 +13,21 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from local_operator.config import ConfigManager
+from local_operator.harness.types import Message
+from local_operator.resume import ORIGIN_NAME, write_session_title
 from local_operator.server.features import DESKTOP_ONLY_FEATURES, feature_flags
 from local_operator.server.routes import capabilities, desktop_sessions
-from local_operator.server.utils.desktop_sessions import DesktopSessions
+from local_operator.server.utils.desktop_sessions import (
+    DesktopSessionBridge,
+    DesktopSessions,
+)
 from local_operator.session import index_read_model, page_cache, replay_cache
 from local_operator.session import transcript_index as ti
-from local_operator.session.transcript import TRANSCRIPT_FILENAME, TranscriptEntry
+from local_operator.session.transcript import (
+    TRANSCRIPT_FILENAME,
+    Transcript,
+    TranscriptEntry,
+)
 
 TOKEN = "synthetic-condensed-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -198,6 +207,81 @@ async def test_legacy_condensed_zero_omits_all_condensed_keys(tmp_path: Path) ->
         assert key not in res_omitted
         assert key not in res_zero
         assert key not in snap_hist
+
+
+@pytest.mark.asyncio
+async def test_fork_boundary_is_page_metadata_for_this_fork_only(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    parent = Transcript(sessions / "c0def0000001")
+    first, cut, omitted = await parent.append_messages(
+        [Message.user("question"), Message.assistant("answer"), Message.user("other path")]
+    )
+    original = parent.path.read_bytes()
+    child_id, _, _ = await parent.fork_snapshot(through_entry_id=cut.id)
+    child = Transcript(sessions / child_id)
+    write_session_title(child.directory, "Renamed", user_set=True, past_names=[])
+    sent = await child.append_message(Message.user("new path"))
+    nested_id, _, _ = await child.fork_snapshot()
+    child_stamp = json.loads((child.directory / ORIGIN_NAME).read_bytes())["forked_at"]
+    nested_stamp = json.loads((sessions / nested_id / ORIGIN_NAME).read_bytes())["forked_at"]
+    assert cut.ts <= child_stamp <= sent.ts <= nested_stamp
+    assert child_stamp != nested_stamp
+
+    app, pool = _build_app(tmp_path)
+    base = "/v1/desktop/sessions"
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", headers=AUTH
+        ) as client:
+
+            async def read(path: str) -> dict[str, Any]:
+                response = await client.get(f"{base}/{path}")
+                assert response.status_code == 200, response.text
+                return response.json()["result"]
+
+            source = await read(f"{parent.directory.name}/history")
+            assert "forked_at" not in source
+            assert source["entries"][-1]["id"] == omitted.id
+            raw = await read(f"{child_id}/history")
+            assert [e["id"] for e in raw["entries"]] == [first.id, cut.id, sent.id]
+            assert raw["forked_at"] == child_stamp
+            assert parent.directory.name not in json.dumps(raw)
+            older = await read(f"{child_id}/history?before_id={sent.id}&open_frame=1")
+            assert older["forked_at"] == child_stamp
+            assert older["entries"][-1]["id"] == cut.id
+            condensed = await read(f"{child_id}/history?condensed=1&limit=1")
+            assert condensed["condensed"] and condensed["forked_at"] == child_stamp
+            snapshot = await read(f"{child_id}?open_frame=1&condensed=1&journal_order=1")
+            assert snapshot["payload"]["history"]["forked_at"] == child_stamp
+            # The next generation has no new turn yet; it still owns a new boundary.
+            assert (await read(f"{nested_id}/history"))["forked_at"] == nested_stamp
+            assert parent.path.read_bytes() == original
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_bad_or_legacy_origin_never_breaks_a_cached_history_page(tmp_path: Path) -> None:
+    sid = "c0def0000002"
+    marker = _make_dense_journal(tmp_path, sid, turns=1) / ORIGIN_NAME
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    plain = await bridge.history()
+    assert plain["entries"] and "forked_at" not in plain
+    # Keep the same transcript and bridge: marker reads must not mutate cached rows.
+    marker.write_text('{"origin":"fork","forked_at":1700000000.125}')
+    assert await bridge.history() == {**plain, "forked_at": 1700000000.125}
+    for body in [
+        "{",
+        '{"origin":"fork","parent":"legacy"}',
+        '{"origin":"agent-config","forked_at":42}',
+        *(
+            json.dumps({"origin": "fork", "forked_at": value})
+            for value in (True, "123", 0, -1, float("nan"), float("inf"), 10**400)
+        ),
+        "[" * 2000 + "]" * 2000,
+    ]:
+        marker.write_text(body)
+        assert await bridge.history() == plain, body
 
 
 @pytest.mark.asyncio
@@ -462,13 +546,16 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
 ) -> None:
     """R1-6: peer fallback uses raw default limit 100 (not 12), and through_id is never bypassed."""
     sid = "c0de00000006"
-    _make_dense_journal(tmp_path, sid, turns=5, tools_per_turn=2)
+    directory = _make_dense_journal(tmp_path, sid, turns=5, tools_per_turn=2)
+    # A same-id local copy is not authority for the peer's fork provenance.
+    (directory / ORIGIN_NAME).write_text('{"origin":"fork","forked_at":1700000000.125}')
     _index_session(tmp_path, sid)
 
     pool = DesktopSessions(tmp_path)
     async with pool.session(sid, read=True) as bridge:
         # 1. Local condensed=True with through_id="ans-1": must NOT serve rows past "ans-1"!
         cut_page = await bridge.history(condensed=True, through_id="ans-1")
+        assert cut_page["forked_at"] == 1700000000.125
         assert cut_page["condensed"] is False
         assert cut_page["condensed_state"] == "unsupported"
         cut_ids = [e["id"] for e in cut_page["entries"]]
@@ -488,6 +575,7 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
         monkeypatch.setattr(bridge, "_remote_history", _fake_remote_history)
 
         peer_page = await bridge.history(condensed=True)
+        assert "forked_at" not in peer_page
         assert peer_page["condensed"] is False
         assert peer_page["condensed_state"] == "unsupported"
         assert captured_limits == [100]
@@ -510,6 +598,7 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
             body = resp.json()["result"]
             assert body["condensed"] is False
             assert body["condensed_state"] == "unsupported"
+            assert "forked_at" not in body
             assert route_limits == [100]
 
 
