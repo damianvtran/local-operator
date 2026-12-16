@@ -83,6 +83,10 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: rendered in-process by settings_io._t into plain strings for /settings and
 #: /v1/settings with zero envelope-identity consumers, so it was deferred
 #: alongside wire.settings, returning hi to 81,558 B (362 B headroom).
+#:
+#: NOT raised for wire.credential_delete or wire.errors.approval (PR #5095):
+#: both carry in-process rendered strings rather than startup envelope keys, so
+#: they stay deferred and keep hi at its existing eager total.
 EAGER_TOTAL_MAX_BYTES = 80 * 1024
 
 
@@ -149,6 +153,8 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.providers.reauth",
         "wire.errors.sdk_spec",
         "wire.team_integrations",
+        "wire.credential_delete",
+        "wire.errors.approval",
         "wire.hub_pull",
     }, (
         "The deferred set is a reviewed policy, not a place to park a large "

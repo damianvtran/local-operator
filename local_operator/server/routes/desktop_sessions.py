@@ -161,6 +161,7 @@ from local_operator.session.condensed_reader import (
     SPAN_MIN_MAX_BYTES,
 )
 from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
     MoveIndeterminate,
     OperatorAuthorityRequired,
     SessionStoreUnavailable,
@@ -6797,15 +6798,10 @@ async def answer(session_id: str, body: Answer, request: Request):
                 question_index=body.question_index,
                 deadline=deadline,
             )
-        except OperatorAuthorityRequired as error:
-            # BEFORE the ``RuntimeError`` arm below, which would otherwise
-            # swallow this as "no longer pending" — the opposite of the truth:
-            # the card is STILL PARKED, waiting for a console that may approve
-            # it, and this caller is not one (agent review round 1 R1-2, QA Q1:
-            # the route answered 409 "no longer pending" while the card was
-            # still on screen, so the operator's next move was to stop looking
-            # for it). ``still_pending`` says so in a field rather than only in
-            # prose, and the copy names the remedies.
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
+            # These refusals arrive after the owner reads the answer, but it
+            # has not settled the card. Keep it answerable instead of falling
+            # through to the 409 for a gate that actually went away.
             raise HTTPException(
                 422,
                 _wd.desktop_refusal(error=str(error)).envelope(code=error.code)

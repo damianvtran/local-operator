@@ -708,6 +708,9 @@ export type MessageParams = {
   "wire.console.title": undefined;
   "wire.console.user_reserved.help": undefined;
   "wire.console.user_reserved.label": undefined;
+  "wire.credential_delete.card.confirm": undefined;
+  "wire.credential_delete.card.session": { "name": string };
+  "wire.credential_delete.card.stored": { "name": string };
   "wire.errors.agent_avatar.empty_body": undefined;
   "wire.errors.agent_avatar.imaging_unavailable": undefined;
   "wire.errors.agent_avatar.not_found": undefined;
@@ -759,6 +762,7 @@ export type MessageParams = {
   "wire.errors.agents.team_tenant_mismatch": { "owner": string; "tenant_id": string };
   "wire.errors.agents.validation_error": { "error": string };
   "wire.errors.agents.variable_not_found": { "variable_key": string; "agent_id": string };
+  "wire.errors.approval.review_in_terminal": undefined;
   "wire.errors.auth.account_not_found": undefined;
   "wire.errors.auth.auth_refusal": { "error": string };
   "wire.errors.auth.credentials_missing": undefined;

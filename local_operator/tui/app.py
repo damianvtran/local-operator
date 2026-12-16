@@ -29353,8 +29353,7 @@ class OperatorApp(App[None]):
             # after every answered approval.
             if self._approval is prompt:
                 self._approval = None
-            if tool_name == MUSIC_UPLOAD_GATE:
-                prompt.dismiss_upload_review()
+            prompt.dismiss_detail_view()
             self._unmount_prompt(prompt)
             self._refresh_tool_fold()
             if self._is_current(source):

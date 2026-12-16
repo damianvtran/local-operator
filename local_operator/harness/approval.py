@@ -312,6 +312,10 @@ VAULT_SHARE_GATE = "vault share"
 #: confirmation (or fail closed headless) before outbound egress.
 PLUGIN_SEND_CONFIRM_GATE = "plugin outbound send confirmation"
 
+#: Removing a credential is irreversible even when it is only held in this
+#: session. A standing tool grant is not consent to lose this specific copy.
+CREDENTIAL_DELETE_GATE = "credential delete"
+
 #: Ask reviews the exact bytes and measured fee once, in the tool, not at
 #: dispatch. Unlike a person-only gate this follows the live conversation mode.
 MUSIC_UPLOAD_GATE = "music reference upload"
@@ -321,6 +325,7 @@ _PERSON_ONLY_GATES: frozenset[str] = frozenset(
     {
         ACCOUNT_PROFILE_GATE,
         COMMUNITY_POST_GATE,
+        CREDENTIAL_DELETE_GATE,
         GUARD_CONSENT_GATE,
         VAULT_SHARE_GATE,
         PLUGIN_SEND_CONFIRM_GATE,
@@ -1887,6 +1892,7 @@ __all__ = [
     "CARD_APPROVAL_REFUSED_NOTICE",
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
+    "CREDENTIAL_DELETE_GATE",
     "MUSIC_UPLOAD_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",
     "REARM_KEPT_BY_AUTO_NOTICE",
