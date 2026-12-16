@@ -749,6 +749,26 @@ async def test_the_captured_account_rides_the_same_snapshot_and_stays_local():
     assert json.loads(sent[0].content) == {"state": "paused"}
 
 
+async def test_scheduled_reply_requires_a_separate_guard_even_with_pinned_access():
+    requests: list[httpx.Request] = []
+    client = _make_client(lambda request: requests.append(request) or _ok({}))
+    access = await client.current_access()
+    body = {"thread_root_id": "bcmsg_root0001", "tenant_id": "org-a", "body": "later"}
+
+    with pytest.raises(ValueError, match="expected_account_id"):
+        await client.scheduled_create(body, access=access)
+    with pytest.raises(ValueError, match="expected_account_id"):
+        await client.scheduled_create(body, expected_account_id="  ")
+    with pytest.raises(ValueError, match="expected_account_id"):
+        await client.scheduled_create(
+            body | {"expected_account_id": "acc_1"}, expected_account_id="acc_1"
+        )
+    with pytest.raises(BridgeRefusal) as info:
+        await client.scheduled_create(body, access=access, expected_account_id="acc_2")
+    assert info.value.code == "account_mismatch"
+    assert requests == []
+
+
 async def test_the_allowlist_write_takes_the_same_guard():
     """R6: a policy surface must not be the one mutation that skips the receipt."""
 

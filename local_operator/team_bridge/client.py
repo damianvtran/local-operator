@@ -5324,10 +5324,26 @@ class TeamBridgeClient:
         )
 
     async def scheduled_create(
-        self, body: Mapping[str, Any], *, access: OAuthAccess | None = None
+        self,
+        body: Mapping[str, Any],
+        *,
+        access: OAuthAccess | None = None,
+        expected_account_id: str | None = None,
     ) -> dict[str, Any]:
-        """Schedule an existing conversation through the server's canonical Send policy."""
-        return await self._send("POST", "/messaging/scheduled", body=body, access=access)
+        """Schedule through the hub's Send policy, pinning replies to their author."""
+        # This method accepts a wire mapping, not a desktop request. Fail closed
+        # if a caller bypasses the route or puts the local receipt on the wire.
+        if "expected_account_id" in body:
+            raise ValueError("expected_account_id must be passed separately from the schedule")
+        if body.get("thread_root_id") is not None and not (expected_account_id or "").strip():
+            raise ValueError("a threaded reply needs expected_account_id")
+        return await self._send(
+            "POST",
+            "/messaging/scheduled",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+        )
 
     async def scheduled_update(
         self,
