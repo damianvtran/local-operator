@@ -399,8 +399,12 @@ describe("live session inline UI negotiation", () => {
 		if (reason === "disconnect") {
 			await act(async () => {
 				Stream.instances.find(({ url }) => url.startsWith(path))!.fail();
+				// A failed leg isn't yet a disconnect. Leave the retry without
+				// a snapshot through the store's 2.5 s outage grace, then paint.
+				await vi.advanceTimersByTimeAsync(2500);
 				await settleStream();
 			});
+			expect((button("Example") as HTMLButtonElement).disabled).toBe(true);
 		} else if (reason === "withdrawal") {
 			await emit(projection);
 		} else if (reason === "replacement") {
@@ -431,6 +435,12 @@ describe("live session inline UI negotiation", () => {
 		expect(owner).toBe(document.body);
 		expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("ordinary draft 42");
 		expect(button("remove attachment")).toBeTruthy();
+		if (reason === "queued ask") {
+			expect(screen.queryByRole("dialog")).toBeNull();
+			await act(async () => { fireEvent.click(button("1 question waiting")); });
+			expect(screen.getByRole("dialog", { name: "Questions" })).toBeTruthy();
+			expect(commands()).toEqual([]);
+		}
 	});
 
 	it("preempts staging for approvals, preserves prior selections, and retracts withdrawn sources", async () => {

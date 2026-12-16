@@ -3163,7 +3163,9 @@ export function Composer({
 					<textarea
 						ref={textareaRef}
 						value={displayText}
-						readOnly={reviewing || (!!reply && sending)}
+						/* Keep the field inert but blur-able for the preemption layout
+						   pass. A disabled control can ignore blur and retain focus. */
+						readOnly={replies?.preempted || reviewing || (!!reply && sending)}
 						onChange={(e) => onChange(e.target.value, e.target.selectionStart)}
 						/* The caret the `$` parse reads. `onSelect` also covers a tap
 						   that moves it without a change; `onChange` alone would leave a
@@ -3223,7 +3225,7 @@ export function Composer({
 						placeholder={placeholder}
 						aria-label={reply?.title ?? messageRuntime.t("relay.chrome.composer.label")}
 						dir={textDirection(displayText || placeholder)}
-						disabled={disabled || replies?.preempted}
+						disabled={disabled}
 						rows={1}
 						enterKeyHint={reply ? "enter" : "send"}
 						onKeyDown={(e) => {

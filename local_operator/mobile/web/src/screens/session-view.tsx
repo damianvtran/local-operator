@@ -753,6 +753,11 @@ export function SessionScreen({
 	   storage, so it is intact when the sheet closes). Vetoing on it would hide the
 	   sheet from every returning user who ever left a half-written message, which
 	   is the discoverability failure this feature exists to remove. */
+	// A queued Ask preempts a focused inline reply in the composer's layout
+	// effect. Remember who held the keyboard when this frame arrived: by the
+	// passive policy check, that safety blur is not permission to open a modal.
+	const typingOnArrival = answerableAsks.length > 0 && askOpenPolicy.awaiting(sessionId) &&
+		typeof document !== "undefined" && aTextFieldHoldsTheKeyboard();
 	useEffect(() => {
 		if (jobId || !projection || !connected) return;
 		if (!askOpenPolicy.awaiting(sessionId)) return;
@@ -763,7 +768,7 @@ export function SessionScreen({
 			{
 				nowMs: Date.now(),
 				occupied:
-					blocking !== null || aTextFieldHoldsTheKeyboard() || anotherSheetIsOpen(),
+					blocking !== null || typingOnArrival || aTextFieldHoldsTheKeyboard() || anotherSheetIsOpen(),
 				surfaceOpen: asksOpen,
 				outstandingIds: namesEveryOutstanding(projection.asks_open, ids.length) ? ids : null,
 			},
