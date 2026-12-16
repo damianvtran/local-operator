@@ -126,14 +126,25 @@ class FakeConn:
             if item is None or predicate(item):
                 return item
 
-    async def close(self, code: int, *, reason: str | None = None, cost: bool = True) -> None:
+    async def close(
+        self,
+        code: int,
+        *,
+        reason: str | None = None,
+        cost: bool | dict[str, Any] = True,
+        reconnect_after_ms: int | None = None,
+    ) -> None:
         if reason is not None:
             frame: dict[str, Any] = {
                 "type": "session.draining" if code == 1012 else "session.closed",
                 "reason": reason,
                 "last_settled_seq": 0,
             }
-            if cost:
+            if code == 1012 and reconnect_after_ms is not None:
+                frame["reconnect_after_ms"] = reconnect_after_ms
+            if isinstance(cost, dict):
+                frame["cost"] = cost
+            elif cost:
                 frame["cost"] = COST
             await self.send(frame)
         await self.ws.close(code=code)
@@ -158,7 +169,10 @@ class FakeRadientLive:
     def __init__(self) -> None:
         self.mints: list[dict[str, Any]] = []
         self.mint_refusals: list[tuple[int, str]] = []
+        self.mint_ws_urls: list[str] = []
+        self.fresh_session_on_resume = False
         self.upgrade_refusals: list[tuple[int, str]] = []
+        self.upgrade_redirects: list[str] = []
         self.scripts: list[Script] = []
         self.conns: list[FakeConn] = []
         self.upgrade_headers: list[dict[str, str]] = []
@@ -184,14 +198,18 @@ class FakeRadientLive:
             status, code = self.mint_refusals.pop(0)
             return JSONResponse({"error": "refused", "code": code}, status)
         resume = body.get("resume_session_id")
-        if resume:
+        if resume and not self.fresh_session_on_resume:
             session_id = resume
         else:
             self._sessions += 1
             session_id = f"vls_{self._sessions:024x}"
         ticket = f"vlt_SYNTHETIC_TICKET_{len(self.mints):04d}"
         self._tickets[ticket] = session_id
-        ws_url = self.base_url.replace("http://", "ws://") + "/v1/tools/transcriptions/live"
+        ws_url = (
+            self.mint_ws_urls.pop(0)
+            if self.mint_ws_urls
+            else self.base_url.replace("http://", "ws://") + "/v1/tools/transcriptions/live"
+        )
         return JSONResponse(
             {
                 "message": "Live transcription ticket issued",
@@ -217,6 +235,12 @@ class FakeRadientLive:
         self.upgrade_queries.append(query)
         if "ticket" in query:
             await websocket.send_denial_response(JSONResponse({"code": "bad_request"}, 400))
+            return
+        if self.upgrade_redirects:
+            location = self.upgrade_redirects.pop(0)
+            await websocket.send_denial_response(
+                Response(status_code=302, headers={"Location": location})
+            )
             return
         if self.upgrade_refusals:
             status, code = self.upgrade_refusals.pop(0)

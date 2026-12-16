@@ -47,6 +47,7 @@ from tests.unit.server.test_desktop_voice import (  # noqa: F401 - fixture reuse
     rig as rig,
 )
 from tests.unit.stt.fake_radient_live import (
+    COST,
     FAKE_BEARER,
     FakeConn,
     FakeRadientLive,
@@ -71,7 +72,12 @@ class _HubThread:
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
-        self.loop.run_until_complete(self._main())
+        try:
+            self.loop.run_until_complete(self._main())
+        finally:
+            with contextlib.suppress(Exception):
+                self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+            self.loop.close()
 
     async def _main(self) -> None:
         self.stop = asyncio.Event()
@@ -87,9 +93,11 @@ class _HubThread:
         return self.hub
 
     def __exit__(self, *_: Any) -> None:
-        assert self.stop is not None
-        self.loop.call_soon_threadsafe(self.stop.set)
+        if self.stop is not None and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.stop.set)
         self.thread.join(10)
+        if not self.loop.is_closed():
+            self.loop.close()
 
 
 @pytest.fixture
@@ -209,7 +217,9 @@ async def test_text_door_cannot_claim_the_live_origin(rig: Any) -> None:  # noqa
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}])
-def test_handshake_without_the_desktop_bearer_is_refused(live: Any, headers: dict) -> None:
+def test_handshake_without_the_desktop_bearer_is_refused(
+    live: Any, headers: dict[str, str]
+) -> None:
     with pytest.raises(WebSocketDisconnect) as refused:
         with live.client.websocket_connect(_url(), headers=headers) as ws:
             ws.receive_json()
@@ -477,3 +487,165 @@ def test_no_secret_reaches_a_log_line(live: Any, caplog: pytest.LogCaptureFixtur
     logged = "\n".join(r.getMessage() + json.dumps(r.__dict__, default=str) for r in caplog.records)
     for secret in [FAKE_BEARER, TOKEN, *tickets, "private dictation"]:
         assert secret not in logged
+
+
+def test_1012_reused_session_id_records_both_spend_settlements(live: Any) -> None:
+    """When the hub reuses session_id across a 1012 resume, both settlements record."""
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(
+            1012,
+            reason="server_shutdown",
+            cost={**COST, "usage_record_id": "ur_same_1"},
+        )
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(
+            1000,
+            reason="normal",
+            cost={**COST, "usage_record_id": "ur_same_2"},
+        )
+
+    live.hub.scripts.extend([first, second])
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        frames: list[dict[str, Any]] = []
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                frames.append(ws.receive_json())
+
+    pending = live.root / "sessions" / SESSION_A / "channel_pending.jsonl"
+    assert _wait_for(
+        lambda: pending.exists()
+        and "stt:ur_same_1" in pending.read_text()
+        and "stt:ur_same_2" in pending.read_text()
+    )
+
+
+def test_three_way_supersede_closes_middle_stream_without_starting_a_client(
+    live: Any,
+) -> None:
+    """If C arrives while B is awaiting A's teardown, B closes 4409 with zero mints."""
+    gate_entered = threading.Event()
+    release_gate = threading.Event()
+    b_closed_result: list[tuple[dict[str, Any], int]] = []
+    c_ready_result: list[dict[str, Any]] = []
+
+    with live.client.websocket_connect(_url(), headers=AUTH) as stream_a:
+        assert stream_a.receive_json()["type"] == "session.ready"
+        active_a = getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR)
+        orig_close = active_a.client.close
+
+        async def slow_close() -> None:
+            gate_entered.set()
+            while not release_gate.is_set():
+                await asyncio.sleep(0.01)
+            await orig_close()
+
+        active_a.client.close = slow_close
+
+        def run_b() -> None:
+            with live.client.websocket_connect(_url(), headers=AUTH) as stream_b:
+                b_closed_result.append(_closed(stream_b))
+
+        def run_c() -> None:
+            with live.client.websocket_connect(_url(), headers=AUTH) as stream_c:
+                c_ready_result.append(stream_c.receive_json())
+
+        tb = threading.Thread(target=run_b)
+        tb.start()
+        assert gate_entered.wait(5), "B did not enter A's close"
+        stream_b_obj = getattr(live.app.state, desktop_voice._LIVE_LATEST_ATTR, None)
+        assert stream_b_obj not in (None, active_a)
+
+        tc = threading.Thread(target=run_c)
+        tc.start()
+        # Wait until C has registered itself as the latest stream ahead of the lock.
+        assert _wait_for(
+            lambda: getattr(live.app.state, desktop_voice._LIVE_LATEST_ATTR, None)
+            not in (None, active_a, stream_b_obj)
+            and getattr(live.app.state, desktop_voice._LIVE_STREAM_ATTR, None) is active_a
+        )
+        release_gate.set()
+        frame_a, code_a = _closed(stream_a)
+        tb.join(10)
+        tc.join(10)
+
+    assert (frame_a["reason"], code_a) == ("superseded", 4409)
+    assert len(b_closed_result) == 1
+    assert (b_closed_result[0][0]["reason"], b_closed_result[0][1]) == ("superseded", 4409)
+    assert len(c_ready_result) == 1
+    assert c_ready_result[0]["type"] == "session.ready"
+    # Only A and C minted hub tickets; superseded B never started a RadientLiveClient.
+    assert len(live.hub.mints) == 2
+
+
+@pytest.mark.asyncio
+async def test_admit_live_drops_segment_when_stream_is_closed(live: Any) -> None:
+    """A superseded stream's queued LiveTranscript must never be admitted."""
+    from local_operator.stt.radient_live import LiveTranscript
+    from local_operator.stt.voice_lock import SpeakerIsolationResult
+
+    fake_ws = SimpleNamespace(
+        scope={"type": "websocket", "headers": [], "path_params": {}, "app": live.app},
+        app=live.app,
+        send_text=lambda _: None,
+        close=lambda code=1000: None,
+    )
+    stream = desktop_voice._LiveStream(fake_ws, SESSION_A)  # type: ignore[arg-type]
+    stream.closed = True
+    event = LiveTranscript(
+        session_id="vls_stale",
+        segment_seq=1,
+        episode_id=1,
+        segment_index=0,
+        dedupe_key="vls_stale:1",
+        text="should never be admitted",
+        speaker_isolation=SpeakerIsolationResult(
+            applied=True, mode="voiceprint", outcome="matched"
+        ),
+        forwarded_secs_total=1.0,
+    )
+    await desktop_voice._admit_live(stream, fake_ws, event)  # type: ignore[arg-type]
+    assert live.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+async def test_pump_desktop_closes_client_on_runtime_error() -> None:
+    """Starlette raises RuntimeError on receive() after close; client.close() still runs."""
+    closed = False
+
+    class _ExplodingWs:
+        async def receive(self) -> dict[str, Any]:
+            raise RuntimeError("WebSocket is not connected.")
+
+    class _FakeClient:
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    stream = desktop_voice._LiveStream(_ExplodingWs(), SESSION_A)  # type: ignore[arg-type]
+    await desktop_voice._pump_desktop(stream, _FakeClient())
+    assert closed is True
+
+
+def test_unexpected_admission_error_includes_text_key(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """500 admission_failed transcript.refused keeps the frozen ``text`` key (None)."""
+
+    async def boom(*_: Any, **__: Any) -> dict[str, Any]:
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr(desktop_voice, "_admit", boom)
+    live.hub.scripts.append(_verified_then_drain("hello"))
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        ws.receive_json()  # session.ready
+        ws.send_bytes(audio(0))
+        ws.receive_json()  # status
+        refused = ws.receive_json()
+    assert refused["type"] == "transcript.refused"
+    assert refused["status"] == 500
+    assert refused["code"] == "admission_failed"
+    assert "text" in refused and refused["text"] is None

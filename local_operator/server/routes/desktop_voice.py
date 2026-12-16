@@ -1084,6 +1084,19 @@ live_router = APIRouter(tags=["Voice"])
 #: the hub's own 501 still keeps the feature dark until it is enabled there.
 _LIVE_OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _LIVE_STREAM_ATTR = "voice_live_stream"
+_LIVE_LATEST_ATTR = "voice_live_latest"
+_LIVE_LOCK_ATTR = "voice_live_lock"
+
+
+def _live_lock(app: Any) -> asyncio.Lock:
+    """Per-app, loop-bound lock serializing live stream registration and supersede."""
+    running = asyncio.get_running_loop()
+    pair = getattr(app.state, _LIVE_LOCK_ATTR, None)
+    if isinstance(pair, tuple) and len(pair) == 2 and pair[0] is running:
+        return pair[1]
+    lock = asyncio.Lock()
+    setattr(app.state, _LIVE_LOCK_ATTR, (running, lock))
+    return lock
 
 
 def _live_supported(config_manager: ConfigManager) -> bool:
@@ -1150,6 +1163,8 @@ class _LiveStream:
         if self.closed:
             return
         async with self._send_lock:
+            if self.closed:
+                return
             with contextlib.suppress(Exception):
                 await self.websocket.send_text(json.dumps(frame))
 
@@ -1157,17 +1172,24 @@ class _LiveStream:
         """Send ``session.closed`` and close the loopback with ``close_code`` (once)."""
         if self.closed:
             return
-        await self.send(
-            {
-                "type": "session.closed",
-                "reason": reason,
-                "close_code": close_code,
-                "fallback": "stage_a" if fallback else None,
-            }
-        )
+        # Flip BEFORE any await so concurrent ``end()`` calls become no-ops and
+        # neither ``send()`` nor ``_admit_live()`` can slip through while the
+        # close frame is on the wire.
         self.closed = True
-        with contextlib.suppress(Exception):
-            await self.websocket.close(code=close_code)
+        async with self._send_lock:
+            with contextlib.suppress(Exception):
+                await self.websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "session.closed",
+                            "reason": reason,
+                            "close_code": close_code,
+                            "fallback": "stage_a" if fallback else None,
+                        }
+                    )
+                )
+            with contextlib.suppress(Exception):
+                await self.websocket.close(code=close_code)
 
 
 @live_router.websocket("/v1/desktop/voice/live")
@@ -1203,13 +1225,6 @@ async def voice_live(websocket: WebSocket) -> None:
         await stream.end(radient_live.CLOSE_CONFLICT, "voice_lock_not_configured")
         return
 
-    previous = getattr(app.state, _LIVE_STREAM_ATTR, None)
-    setattr(app.state, _LIVE_STREAM_ATTR, stream)
-    if isinstance(previous, _LiveStream) and not previous.closed:
-        await previous.end(radient_live.CLOSE_CONFLICT, "superseded")
-        if previous.client is not None:
-            await previous.client.close()
-
     base_url = app.state.env_config.radient_api_base_url
 
     async def bearer() -> str | None:
@@ -1222,15 +1237,37 @@ async def voice_live(websocket: WebSocket) -> None:
         access = await resolve_radient_oauth_access(config_dir, base_url)
         return access.access_token if access is not None else None
 
-    client = radient_live.RadientLiveClient(
-        base_url=base_url,
-        access_resolver=bearer,
-        profile_id=voice_lock.profile_id,
-        sensitivity=voice_lock.sensitivity,
-        correlation_session_id=session_id,
-    )
-    stream.client = client
-    client.start()
+    # Announce ourselves BEFORE awaiting the supersede lock: if a third
+    # connection C arrives while B is waiting for A to close, B observes it is
+    # no longer the latest stream and closes 4409 without ever minting a ticket
+    # or starting an orphaned hub stream.
+    setattr(app.state, _LIVE_LATEST_ATTR, stream)
+    async with _live_lock(app):
+        if stream.closed or getattr(app.state, _LIVE_LATEST_ATTR, None) is not stream:
+            await stream.end(radient_live.CLOSE_CONFLICT, "superseded")
+            return
+        previous = getattr(app.state, _LIVE_STREAM_ATTR, None)
+        if isinstance(previous, _LiveStream) and previous is not stream:
+            await previous.end(radient_live.CLOSE_CONFLICT, "superseded")
+            if previous.client is not None:
+                await previous.client.close()
+            if getattr(app.state, _LIVE_STREAM_ATTR, None) is previous:
+                setattr(app.state, _LIVE_STREAM_ATTR, None)
+        # Re-check after awaiting ``previous`` teardown: another connection may
+        # have superseded us while ``previous`` was closing.
+        if stream.closed or getattr(app.state, _LIVE_LATEST_ATTR, None) is not stream:
+            await stream.end(radient_live.CLOSE_CONFLICT, "superseded")
+            return
+        client = radient_live.RadientLiveClient(
+            base_url=base_url,
+            access_resolver=bearer,
+            profile_id=voice_lock.profile_id,
+            sensitivity=voice_lock.sensitivity,
+            correlation_session_id=session_id,
+        )
+        stream.client = client
+        setattr(app.state, _LIVE_STREAM_ATTR, stream)
+        client.start()
     pump = asyncio.create_task(_pump_desktop(stream, client), name="voice-live-desktop")
     try:
         async for event in client.events():
@@ -1248,6 +1285,8 @@ async def voice_live(websocket: WebSocket) -> None:
                 _record_live_spend(config_manager, session_id, event)
         if getattr(app.state, _LIVE_STREAM_ATTR, None) is stream:
             setattr(app.state, _LIVE_STREAM_ATTR, None)
+        if getattr(app.state, _LIVE_LATEST_ATTR, None) is stream:
+            setattr(app.state, _LIVE_LATEST_ATTR, None)
         closer = asyncio.get_running_loop().create_task(_close_live(stream, client, pump))
         _LIVE_CLOSERS.add(closer)
         closer.add_done_callback(_LIVE_CLOSERS.discard)
@@ -1297,11 +1336,13 @@ async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
                 )
                 await stream.end(CLOSE_PROTOCOL_ERROR, "protocol_error")
                 break
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
-    # The desktop is gone (or broke the protocol): stop the hub stream, which
-    # ends ``events()`` and with it the handler.
-    await client.close()
+    finally:
+        # The desktop is gone (or broke the protocol, or the server closed the
+        # socket): stop the hub stream, which ends ``events()`` and with it the
+        # handler.
+        await client.close()
 
 
 async def _on_live_event(
@@ -1348,6 +1389,8 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
     costs nothing more, and nothing reaches the owner. V7: ``_admit`` reaches
     only ``prompt``/``steer``, never a gate answer.
     """
+    if stream.closed:
+        return
     request = _socket_request(websocket)
     base = {"segment_seq": event.segment_seq, "episode_id": event.episode_id}
     config_dir = Path(request.app.state.config_manager.config_dir)
@@ -1355,6 +1398,8 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
         require_slot(config_dir, stream.session_id)
         if await _card_pending(request, stream.session_id):
             raise _refuse(409, "approval_pending", _wv.approval_pending())
+        if stream.closed:
+            return
         from local_operator.stt.radient_live import live_request_id
 
         admission = await _admit(
@@ -1393,7 +1438,13 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
     except Exception as exc:  # noqa: BLE001 - one bad admission must not kill listening
         logger.warning("voice live: admission failed (%s)", type(exc).__name__)
         await stream.send(
-            {"type": "transcript.refused", **base, "status": 500, "code": "admission_failed"}
+            {
+                "type": "transcript.refused",
+                **base,
+                "status": 500,
+                "code": "admission_failed",
+                "text": None,
+            }
         )
         return
     await stream.send(
@@ -1409,7 +1460,9 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
 
 
 def _record_live_spend(config_manager: ConfigManager, session_id: str, settled: Any) -> None:
-    """One spend record per hub session, keyed by its ``vls_`` id (idempotent)."""
+    """One spend record per hub socket, keyed by ``usage_record_id`` or socket id."""
+    seq = getattr(settled, "connection_seq", 1)
+    fallback_id = settled.session_id if seq <= 1 else f"{settled.session_id}:{seq}"
     emit_voice_spend(
         config_manager=config_manager,
         channel="stt",
@@ -1418,7 +1471,7 @@ def _record_live_spend(config_manager: ConfigManager, session_id: str, settled: 
         unit="seconds",
         cost=settled.cost,
         session_id=session_id,
-        request_id=settled.session_id,
+        request_id=fallback_id,
     )
 
 

@@ -59,6 +59,7 @@ _TOOL_TYPE_CHANNELS = {
     "video_generation": "other",
     "speech": "tts",
     "transcription": "stt",
+    "live_transcription": "stt",
     "web_search": "search",
     "chat": "inference",
     "embeddings": "other",

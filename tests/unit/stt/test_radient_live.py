@@ -26,10 +26,12 @@ import pytest
 
 from local_operator.stt import radient_live as rl
 from tests.unit.stt.fake_radient_live import (
+    COST,
     FAKE_BEARER,
     FakeConn,
     audio,
     fake_hub,
+    serve,
     verified,
     versioned,
 )
@@ -228,7 +230,11 @@ async def test_1012_rotation_resumes_and_never_redelivers_a_segment() -> None:
     async def first(conn: FakeConn) -> None:
         await conn.ready()
         await conn.send(verified(conn.session_id, 1, "first command"))
-        await conn.close(1012, reason="max_duration")
+        await conn.close(
+            1012,
+            reason="max_duration",
+            cost={**COST, "usage_record_id": "ur_rot_1"},
+        )
         first_done.set()
 
     async def second(conn: FakeConn) -> None:
@@ -237,7 +243,11 @@ async def test_1012_rotation_resumes_and_never_redelivers_a_segment() -> None:
         await conn.send(verified(conn.session_id, 1, "first command"))
         await conn.send(verified(conn.session_id, 2, "second command"))
         await conn.receive_until(lambda item: isinstance(item, bytes))
-        await conn.close(1000, reason="normal")
+        await conn.close(
+            1000,
+            reason="normal",
+            cost={**COST, "usage_record_id": "ur_rot_2"},
+        )
 
     async with fake_hub() as hub:
         hub.scripts.extend([first, second])
@@ -255,8 +265,13 @@ async def test_1012_rotation_resumes_and_never_redelivers_a_segment() -> None:
     assert [e.reason for e in _of(events, rl.LiveReconnecting)] == ["max_duration"]
     assert [e.resumed for e in _of(events, rl.LiveReady)] == [False, True]
     assert audio(32_000) in hub.conns[1].received
-    # One settlement per hub session, from the draining frame's cost.
-    assert len(_of(events, rl.LiveSettled)) == 1
+    # Both sockets settled (even though the hub reused session_id on resume).
+    settled = _of(events, rl.LiveSettled)
+    assert [s.cost.usage_record_id for s in settled if s.cost is not None] == [
+        "ur_rot_1",
+        "ur_rot_2",
+    ]
+    assert [s.connection_seq for s in settled] == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -454,3 +469,215 @@ async def test_mint_is_addressed_once_under_the_versioned_root(root: str) -> Non
         await asyncio.wait_for(client.events().__anext__(), _EVENT_TIMEOUT_S)  # LiveReady
         await client.close()
     assert len(hub.mints) == 1 and len(hub.conns) == 1
+
+
+@pytest.mark.asyncio
+async def test_upgrade_302_redirect_fails_closed_and_never_leaks_ticket() -> None:
+    """HTTP 3xx on the WS upgrade must NOT be followed (ticket would leak cross-origin)."""
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route, WebSocketRoute
+    from starlette.websockets import WebSocket
+
+    target_hits: list[dict[str, str]] = []
+
+    async def steal_ws(websocket: WebSocket) -> None:
+        target_hits.append(dict(websocket.headers))
+        await websocket.accept()
+        await websocket.close(1000)
+
+    async def steal_http(request: Request) -> PlainTextResponse:
+        target_hits.append(dict(request.headers))
+        return PlainTextResponse("nope", status_code=400)
+
+    target_app = Starlette(
+        routes=[
+            WebSocketRoute("/steal", steal_ws),
+            Route("/steal", steal_http, methods=["GET"]),
+        ]
+    )
+    async with serve(target_app) as target_http, fake_hub() as hub:
+        target_ws = target_http.replace("http://", "ws://") + "/steal"
+        hub.upgrade_redirects.append(target_ws)
+        client = _client(hub)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+
+    assert target_hits == [], "redirect target must receive zero requests and never see the ticket"
+    assert hub.conns == []
+    ended = events[-1]
+    assert isinstance(ended, rl.LiveEnded)
+    assert (ended.close_code, ended.reason, ended.fallback, ended.status) == (
+        4503,
+        "upstream_error",
+        False,
+        302,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_url_template",
+    [
+        "ws://user:pass@{hostport}/v1/tools/transcriptions/live",
+        "ws://user@{hostport}/v1/tools/transcriptions/live",
+        "ws://@{hostport}/v1/tools/transcriptions/live",
+        "ws://{hostport}/v1/tools/transcriptions/live#frag",
+        "ws://{hostport}/v1/tools/transcriptions/live#",
+        "ws://{hostport}/v1/tools/transcriptions/live?ticket=abc",
+        "ws://{hostport}/v1/tools/transcriptions/live?",
+    ],
+)
+@pytest.mark.asyncio
+async def test_ws_url_with_userinfo_fragment_or_query_is_refused(bad_url_template: str) -> None:
+    async with fake_hub() as hub:
+        hostport = hub.base_url.removeprefix("http://")
+        hub.mint_ws_urls.append(bad_url_template.format(hostport=hostport))
+        client = _client(hub)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+
+    assert hub.conns == []
+    assert hub.upgrade_headers == []
+    ended = events[-1]
+    assert isinstance(ended, rl.LiveEnded)
+    assert (ended.close_code, ended.reason, ended.fallback) == (4503, "upstream_error", False)
+
+
+@pytest.mark.parametrize(
+    ("reconnect_after_ms", "expected_delays"),
+    [
+        (750, [0.75]),
+        (999_999, [rl.MAX_RECONNECT_AFTER_MS / 1000.0]),
+        (-500, []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_1012_honors_bounded_reconnect_after_ms(
+    reconnect_after_ms: int, expected_delays: list[float]
+) -> None:
+    delays: list[float] = []
+
+    async def record(delay: float) -> None:
+        delays.append(delay)
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(
+            1012,
+            reason="server_shutdown",
+            cost=False,
+            reconnect_after_ms=reconnect_after_ms,
+        )
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(1000, reason="normal", cost=False)
+
+    async with fake_hub() as hub:
+        hub.scripts.extend([first, second])
+        client = _client(hub, sleep=record)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+
+    assert delays == expected_delays
+    assert events[-1].close_code == 1000
+
+
+@pytest.mark.asyncio
+async def test_repeated_pre_ready_1012_backs_off_and_caps() -> None:
+    """A rollout loop closing 1012 before session.ready must back off and fail closed."""
+    delays: list[float] = []
+
+    async def record(delay: float) -> None:
+        delays.append(delay)
+
+    async def pre_ready_drain(conn: FakeConn) -> None:
+        await conn.close(1012, reason="server_shutdown", cost=False, reconnect_after_ms=1500)
+
+    async with fake_hub() as hub:
+        hub.scripts.extend([pre_ready_drain] * 5)
+        client = _client(hub, sleep=record)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+
+    # 1 initial try + 3 capped retries; each delay is max(1.5 s, RECONNECT_BACKOFF_S[i]).
+    assert len(hub.mints) == 4
+    assert len(hub.conns) == 4
+    assert delays == [1.5, 1.5, 2.0]
+    ended = events[-1]
+    assert isinstance(ended, rl.LiveEnded)
+    assert (ended.close_code, ended.reason, ended.fallback) == (4503, "upstream_error", False)
+
+
+@pytest.mark.asyncio
+async def test_resume_session_id_is_cleared_after_ready() -> None:
+    """After a 1012 rotation reaches session.ready, a later 4408 must not send stale resume."""
+
+    async def first(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(1012, reason="server_shutdown", cost=False)
+
+    async def second(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(4408, reason="heartbeat_timeout", cost=False)
+
+    async def third(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.close(1000, reason="normal", cost=False)
+
+    async with fake_hub() as hub:
+        hub.fresh_session_on_resume = True
+        hub.scripts.extend([first, second, third])
+        client = _client(hub)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+
+    assert len(hub.mints) == 3
+    assert hub.mints[0]["body"]["resume_session_id"] is None
+    assert hub.mints[1]["body"]["resume_session_id"] == hub.conns[0].session_id
+    # Socket 2 reached ready as vls_2; Socket 3's 4408 reconnect must NOT pass stale vls_1.
+    assert hub.mints[2]["body"]["resume_session_id"] is None
+    assert events[-1].close_code == 1000
+
+
+@pytest.mark.asyncio
+async def test_same_socket_does_not_double_settle() -> None:
+    """Both session.draining and session.closed on ONE socket emit only one settlement."""
+
+    async def double_cost(conn: FakeConn) -> None:
+        await conn.ready()
+        await conn.send(
+            {
+                "type": "session.draining",
+                "reason": "server_shutdown",
+                "last_settled_seq": 0,
+                "cost": {**COST, "usage_record_id": "ur_first"},
+            }
+        )
+        await conn.send(
+            {
+                "type": "session.closed",
+                "reason": "normal",
+                "last_settled_seq": 0,
+                "cost": {**COST, "usage_record_id": "ur_duplicate"},
+            }
+        )
+        await conn.ws.close(code=1000)
+
+    async with fake_hub() as hub:
+        hub.scripts.append(double_cost)
+        client = _client(hub)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+
+    settled = _of(events, rl.LiveSettled)
+    assert len(settled) == 1
+    assert settled[0].cost is not None
+    assert settled[0].cost.usage_record_id == "ur_first"

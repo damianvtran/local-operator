@@ -54,7 +54,6 @@ import json
 import logging
 import math
 import struct
-import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -126,6 +125,9 @@ MAX_RECONNECT_ATTEMPTS = 3
 #: Delays before reconnect attempt 1, 2, 3 (seconds). Short because the hub's
 #: own ticket TTL is 30 s and Gate 1 row 6 expects reconnects in < 2 s.
 RECONNECT_BACKOFF_S = (0.5, 1.0, 2.0)
+#: Upper bound on server-supplied ``session.draining.reconnect_after_ms`` (30 s,
+#: matching the ticket TTL so a malformed frame can neither spin nor stall).
+MAX_RECONNECT_AFTER_MS = 30_000
 
 #: Client keepalive, matching the hub's own 25 s Ping / 10 s Pong budget so a
 #: half-open socket is noticed on the same clock the server uses.
@@ -273,17 +275,20 @@ class LiveReconnecting:
 
 @dataclass(frozen=True)
 class LiveSettled:
-    """One hub session's billing settlement, for ``emit_voice_spend``.
+    """One hub socket's billing settlement, for ``emit_voice_spend``.
 
     ``cost`` is the hub's ``cost`` object from ``session.draining`` /
     ``session.closed``, or ``None`` when the socket ended without one (the hub's
     crash sweep settles it); ``forwarded_secs`` is the last
-    ``forwarded_secs_total`` seen, the client-side fallback count.
+    ``forwarded_secs_total`` seen on this socket, the client-side fallback
+    count. ``connection_seq`` counts the socket generation (1, 2, …) so two
+    sockets sharing a resumed ``session_id`` each record their own settlement.
     """
 
     session_id: str
     cost: RadientCost | None
     forwarded_secs: float | None
+    connection_seq: int = 1
 
 
 @dataclass(frozen=True)
@@ -317,6 +322,35 @@ def _finite_or_none(value: Any) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) and number >= 0 else None
+
+
+def _default_ws_connect(*args: Any, **kwargs: Any) -> Any:
+    """``websockets.asyncio.client.connect`` with HTTP 3xx redirects disabled.
+
+    ``websockets`` follows 3xx upgrade responses by default and only scrubs
+    ``Authorization``/``Cookie``/``Proxy-Authorization`` across origins, so a
+    302 from the hub would forward ``X-Radient-Live-Ticket`` to an unvalidated
+    host or query string. Returning ``exc`` from ``process_redirect`` turns
+    every 3xx into ``InvalidStatus``, which :meth:`RadientLiveClient._open`
+    fails closed.
+    """
+    from websockets.asyncio.client import connect
+
+    class _NoRedirectConnect(connect):
+        def process_redirect(self, exc: Exception) -> Exception:
+            return exc
+
+    return _NoRedirectConnect(*args, **kwargs)
+
+
+@dataclass(frozen=True)
+class _ServeOutcome:
+    """Result of reading one upstream WebSocket to its close."""
+
+    close_code: int
+    reason: str
+    ready: bool
+    reconnect_after_s: float = 0.0
 
 
 # -- the client -----------------------------------------------------------------
@@ -365,9 +399,7 @@ class RadientLiveClient:
         self._correlation_session_id = correlation_session_id
         self._http_transport = http_transport
         if ws_connect is None:
-            from websockets.asyncio.client import connect
-
-            ws_connect = connect
+            ws_connect = _default_ws_connect
         self._ws_connect: Callable[..., Any] = ws_connect
         self._sleep = sleep
 
@@ -387,8 +419,14 @@ class RadientLiveClient:
         self._last_offset = -1
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._session_id: str | None = None
-        self._settled: set[str] = set()
-        self._forwarded_secs: dict[str, float] = {}
+        self._ever_ready = False
+        self._conn_seq = 0
+        # Per-socket settlement guard: reset at the start of every ``_serve`` so
+        # a hub that reuses ``session_id`` across a 1012 resume still records
+        # the resumed socket's settlement, while double-recording on the same
+        # socket stays impossible. Starts True before any socket opens.
+        self._conn_settled = True
+        self._conn_forwarded_secs: float | None = None
         self._last_settled_seq: int | None = None
         self.dropped_audio_bytes = 0
         self.duplicates_dropped = 0
@@ -586,14 +624,19 @@ class RadientLiveClient:
                     transport_attempts, lost.close_code, lost.reason
                 )
                 continue
-            code, reason, ready = await self._serve(ws, ticket)
-            if ready:
-                # A socket that reached ``session.ready`` proved the ticket and the
-                # heartbeat: the one-shot 4401 re-mint and the 4408 budget re-arm.
+            outcome = await self._serve(ws, ticket)
+            if outcome.ready:
+                # A socket that reached ``session.ready`` proved the ticket, the
+                # heartbeat, and any prior 1012 rotation: clear stale ``resume``
+                # so a later 4408/1006 does not re-send an old session id, and
+                # re-arm the bounded reconnect budgets.
+                resume = None
                 ticket_retry_used = False
                 transport_attempts = 0
             if self._closing:
                 return
+            code = outcome.close_code
+            reason = outcome.reason
             if code == CLOSE_NORMAL:
                 raise _Ended(
                     LiveEnded(
@@ -601,9 +644,23 @@ class RadientLiveClient:
                     )
                 )
             if code == CLOSE_SERVICE_RESTART:
-                # ``session.draining`` -> 1012: rotate immediately, resuming.
-                resume = self._session_id
-                self._emit(LiveReconnecting(reason or "server_shutdown", code, 1))
+                if outcome.ready:
+                    # Healthy ``session.draining`` -> 1012: rotate, honoring
+                    # bounded ``reconnect_after_ms``, resuming this session.
+                    resume = self._session_id
+                    self._emit(LiveReconnecting(reason or "server_shutdown", code, 1))
+                    if outcome.reconnect_after_s > 0:
+                        await self._sleep(outcome.reconnect_after_s)
+                    continue
+                # Repeated 1012 before ``session.ready`` (e.g. a rollout loop):
+                # back off and cap attempts so we never hammer ``POST /live-ticket``
+                # into the 20/min account rate limit (429/4429).
+                transport_attempts = await self._backoff(
+                    transport_attempts,
+                    code,
+                    reason or "server_shutdown",
+                    min_delay_s=outcome.reconnect_after_s,
+                )
                 continue
             if code == CLOSE_TICKET_INVALID:
                 if ticket_retry_used:
@@ -630,7 +687,9 @@ class RadientLiveClient:
             logger.warning("voice lock live: unknown hub close code %s; failing closed", code)
             raise _Ended(LiveEnded(CLOSE_UNAVAILABLE, "upstream_error"))
 
-    async def _backoff(self, attempts: int, code: int, reason: str) -> int:
+    async def _backoff(
+        self, attempts: int, code: int, reason: str, *, min_delay_s: float = 0.0
+    ) -> int:
         attempts += 1
         if attempts > MAX_RECONNECT_ATTEMPTS:
             ended_code = (
@@ -643,7 +702,7 @@ class RadientLiveClient:
                 LiveEnded(ended_code, ended_reason, last_settled_seq=self._last_settled_seq)
             )
         self._emit(LiveReconnecting(reason, code, attempts))
-        await self._sleep(RECONNECT_BACKOFF_S[attempts - 1])
+        await self._sleep(max(min_delay_s, RECONNECT_BACKOFF_S[attempts - 1]))
         return attempts
 
     # -- mint -------------------------------------------------------------------
@@ -677,7 +736,9 @@ class RadientLiveClient:
         }
         try:
             async with httpx.AsyncClient(
-                timeout=_HTTP_TIMEOUT_S, transport=self._http_transport
+                timeout=_HTTP_TIMEOUT_S,
+                transport=self._http_transport,
+                follow_redirects=False,
             ) as client:
                 response = await client.post(
                     self._base_url + LIVE_TICKET_PATH, json=body, headers=headers
@@ -726,7 +787,12 @@ class RadientLiveClient:
             and bool(target.hostname)
             and target.hostname == base.hostname
             and target_port == base_port
+            and target.username is None
+            and target.password is None
             and not target.query
+            and "?" not in ws_url
+            and not target.fragment
+            and "#" not in ws_url
         )
 
     def _refusal(self, status: int, body: Any, *, stage: str) -> LiveEnded:
@@ -770,14 +836,18 @@ class RadientLiveClient:
             logger.warning("voice lock live: upgrade transport failure (%s)", type(exc).__name__)
             raise _TransportLost(1006, "upstream_unreachable") from None
 
-    async def _serve(self, ws: Any, ticket: LiveTicket) -> tuple[int, str, bool]:
-        """Read one socket to its end; ``(close code, reason token, reached ready)``."""
+    async def _serve(self, ws: Any, ticket: LiveTicket) -> _ServeOutcome:
+        """Read one socket to its end; return close code, reason, readiness, and drain delay."""
         from websockets.exceptions import ConnectionClosed
 
         self._ws = ws
-        resumed = self._session_id is not None
+        resumed = self._ever_ready
         self._session_id = ticket.session_id
+        self._conn_seq += 1
+        self._conn_settled = False
+        self._conn_forwarded_secs = None
         closed_reason = ""
+        reconnect_after_s = 0.0
         ready = False
         try:
             async for message in ws:
@@ -817,6 +887,10 @@ class RadientLiveClient:
                     reason = frame.get("reason")
                     if isinstance(reason, str):
                         closed_reason = reason
+                    if kind == "session.draining":
+                        raw_ms = _finite_or_none(frame.get("reconnect_after_ms"))
+                        if raw_ms is not None:
+                            reconnect_after_s = min(raw_ms, float(MAX_RECONNECT_AFTER_MS)) / 1000.0
                     self._settle(cost_from_payload(frame))
                 # ``pong`` and unknown types: nothing to do, and never text.
         except ConnectionClosed:
@@ -824,19 +898,20 @@ class RadientLiveClient:
         finally:
             self._socket_ready.clear()
             self._ws = None
-            if ticket.session_id not in self._settled and not self._closing:
+            if not self._conn_settled and not self._closing:
                 # Ended with no cost frame (abrupt drop): the hub's crash sweep
                 # settles it; record the units we saw so the money is not silent.
                 self._settle(None)
         code = ws.close_code if ws.close_code is not None else 1006
         if not closed_reason and isinstance(ws.close_reason, str):
             closed_reason = ws.close_reason
-        return code, closed_reason, ready
+        return _ServeOutcome(code, closed_reason, ready, reconnect_after_s)
 
     def _on_ready(self, frame: dict[str, Any], resumed: bool) -> None:
         session_id = frame.get("session_id")
         if isinstance(session_id, str) and session_id:
             self._session_id = session_id
+        self._ever_ready = True
         self._emit(
             LiveReady(
                 session_id=self._session_id or "",
@@ -877,8 +952,8 @@ class RadientLiveClient:
             logger.warning("voice lock live: malformed transcript.verified")
             return False
         forwarded = _finite_or_none(frame.get("forwarded_secs_total"))
-        if forwarded is not None and self._session_id:
-            self._forwarded_secs[self._session_id] = forwarded
+        if forwarded is not None:
+            self._conn_forwarded_secs = forwarded
         if dedupe_key in self._seen:
             self._seen.move_to_end(dedupe_key)
             self.duplicates_dropped += 1
@@ -905,13 +980,20 @@ class RadientLiveClient:
 
     def _settle(self, cost: RadientCost | None) -> None:
         session_id = self._session_id
-        if not session_id or session_id in self._settled:
+        if not session_id or self._conn_settled:
             return
-        forwarded = self._forwarded_secs.get(session_id)
+        forwarded = self._conn_forwarded_secs
         if cost is None and not forwarded:
             return  # nothing forwarded, nothing to record
-        self._settled.add(session_id)
-        self._emit(LiveSettled(session_id=session_id, cost=cost, forwarded_secs=forwarded))
+        self._conn_settled = True
+        self._emit(
+            LiveSettled(
+                session_id=session_id,
+                cost=cost,
+                forwarded_secs=forwarded,
+                connection_seq=self._conn_seq,
+            )
+        )
 
 
 class _TicketRefused(Exception):
@@ -923,8 +1005,3 @@ class _TransportLost(Exception):
         super().__init__(reason)
         self.close_code = close_code
         self.reason = reason
-
-
-def monotonic_ms() -> int:
-    """Wall-clock-free milliseconds for loopback ``pong`` echoes."""
-    return int(time.monotonic() * 1000)
