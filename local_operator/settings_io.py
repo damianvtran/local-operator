@@ -67,6 +67,7 @@ from local_operator.i18n import runtime as _i18n_runtime
 from local_operator.i18n import text as _i18n_text
 from local_operator.i18n.keys import wire_aida_cadence as _ac
 from local_operator.i18n.keys import wire_console as _cs
+from local_operator.i18n.keys import wire_guard_work_safety as _gws
 from local_operator.i18n.keys import wire_guardrails as _gr
 from local_operator.i18n.keys import wire_host_speed as _hs
 from local_operator.i18n.keys import wire_memory as _mm
@@ -83,6 +84,7 @@ from local_operator.i18n.keys import wire_settings_keymap as _wk
 from local_operator.i18n.keys import wire_settings_network_preauth as _np
 from local_operator.i18n.keys import wire_settings_transcript_display as _td
 from local_operator.i18n.keys import wire_voice as _wv
+from local_operator.i18n.keys import wire_voice_lock as _wvl
 from local_operator.i18n.keys import wire_vpn as _vpn
 from local_operator.i18n.messages import Msg as _Msg
 from local_operator.memory import DEFAULT_EXCLUDED_DEVICES, SCOPES
@@ -165,6 +167,12 @@ _CHILD_SETTINGS_NAMESPACES = (
     # Opt-in VPN keep-alive (``vpn.*``): its own child namespace so its rows
     # never move the audited ``wire.settings`` hash.
     "wire.vpn",
+    # Radient Guard work-safety standing policy defaults (``guard.work_safety.*``):
+    # dedicated child namespace so its rows never move ``wire.settings``.
+    "wire.guard_work_safety",
+    # Radient Voice Lock Stage A speaker-isolated STT settings (``stt.voice_lock.*``):
+    # dedicated child namespace so its rows never move ``wire.settings``.
+    "wire.voice_lock",
 )
 
 
@@ -1020,6 +1028,14 @@ SECTIONS: tuple[Section, ...] = (
     # re-reads `config.yml` on every cycle (retiring cleanly when turned off
     # without dropping active human VPN tunnels).
     Section("vpn", _t(_vpn.section_title()), Scope.LIVE, _t(_vpn.section_description())),
+    # LIVE: ``guard.work_safety_approval.read_standing_policy_v1`` re-reads
+    # ``config.yml`` directly when classifying pauses/milestones, never cached.
+    Section(
+        "guard_work_safety",
+        _t(_gws.section_title()),
+        Scope.LIVE,
+        _t(_gws.section_description()),
+    ),
     # The static file routes' served roots (``server/utils/static_roots.py``).
     # LIVE: the roots are rebuilt from the config on every request, so an edit
     # lands on the next thumbnail or preview with no restart.
@@ -1212,6 +1228,16 @@ SECTIONS: tuple[Section, ...] = (
         _t(_wv.title()),
         Scope.LIVE,
         _t(_wv.description()),
+    ),
+    # Radient Voice Lock Stage A speaker-isolated dictation settings
+    # (``stt.voice_lock.*``). LIVE: read per transcription request with no
+    # restart. Separate section from ``speech`` (TTS voicing descriptor) per
+    # RFC §10.2.
+    Section(
+        "voice_lock",
+        _t(_wvl.section_title()),
+        Scope.LIVE,
+        _t(_wvl.section_description()),
     ),
     # Agent messages (Team Bridge, RFC §5): the local half of a feature whose
     # eligibility, consent and endpoint state are SERVER state. LIVE because
@@ -6751,6 +6777,94 @@ SETTINGS: tuple[Setting, ...] = (
         # test_desktop_controls pins that only the hours row declares a unit.
         help=_t(_wv.max_spoken_chars_help()),
     ),
+    # -- Radient Voice Lock (Stage A speaker-isolated STT, RFC §10.2) ---------
+    # Literals, not imports: ``settings_io`` stays off ``local_operator.stt``'s
+    # import path, and ``_consumer_defaults()`` in tests/unit/test_settings_io.py
+    # pins every default against ``local_operator.stt.voice_lock``.
+    Setting(
+        key="stt.voice_lock.mode",
+        path=("stt", "voice_lock", "mode"),
+        section="voice_lock",
+        label=_t(_wvl.mode_label()),
+        kind=Kind.ENUM,
+        default="off",
+        help=_t(_wvl.mode_help()),
+        choices=(
+            Choice(
+                "off",
+                _t(_wvl.mode_choice_off_label()),
+                _t(_wvl.mode_choice_off_description()),
+            ),
+            Choice(
+                "first_speaker",
+                _t(_wvl.mode_choice_first_speaker_label()),
+                _t(_wvl.mode_choice_first_speaker_description()),
+            ),
+            Choice(
+                "voiceprint",
+                _t(_wvl.mode_choice_voiceprint_label()),
+                _t(_wvl.mode_choice_voiceprint_description()),
+            ),
+        ),
+        synonyms=("bystander", "diarization", "microphone"),
+    ),
+    Setting(
+        key="stt.voice_lock.profile_id",
+        path=("stt", "voice_lock", "profile_id"),
+        section="voice_lock",
+        label=_t(_wvl.profile_id_label()),
+        kind=Kind.TEXT,
+        default="default",
+        empty_unsets=True,
+        help=_t(_wvl.profile_id_help()),
+    ),
+    Setting(
+        key="stt.voice_lock.sensitivity",
+        path=("stt", "voice_lock", "sensitivity"),
+        section="voice_lock",
+        label=_t(_wvl.sensitivity_label()),
+        kind=Kind.ENUM,
+        default="standard",
+        help=_t(_wvl.sensitivity_help()),
+        choices=(
+            Choice(
+                "relaxed",
+                _t(_wvl.sensitivity_choice_relaxed_label()),
+                _t(_wvl.sensitivity_choice_relaxed_description()),
+            ),
+            Choice(
+                "standard",
+                _t(_wvl.sensitivity_choice_standard_label()),
+                _t(_wvl.sensitivity_choice_standard_description()),
+            ),
+            Choice(
+                "strict",
+                _t(_wvl.sensitivity_choice_strict_label()),
+                _t(_wvl.sensitivity_choice_strict_description()),
+            ),
+        ),
+    ),
+    Setting(
+        key="stt.voice_lock.fail_mode",
+        path=("stt", "voice_lock", "fail_mode"),
+        section="voice_lock",
+        label=_t(_wvl.fail_mode_label()),
+        kind=Kind.ENUM,
+        default="closed",
+        help=_t(_wvl.fail_mode_help()),
+        choices=(
+            Choice(
+                "closed",
+                _t(_wvl.fail_mode_choice_closed_label()),
+                _t(_wvl.fail_mode_choice_closed_description()),
+            ),
+            Choice(
+                "degraded_passthrough",
+                _t(_wvl.fail_mode_choice_degraded_passthrough_label()),
+                _t(_wvl.fail_mode_choice_degraded_passthrough_description()),
+            ),
+        ),
+    ),
     # -- team bridge (agent messages, RFC §5) ---------------------------------
     # Defaults are LITERALS here, not imports: this module stays off the import
     # path of the package that reads these keys (it is loaded on every CLI
@@ -7092,7 +7206,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="vpn",
         label=_t(_vpn.defer_while_active_s_label()),
         kind=Kind.INT,
-        default=20,
+        default=3,
         help=_t(_vpn.defer_while_active_s_help()),
         minimum=0,
         maximum=600,
@@ -7114,6 +7228,55 @@ SETTINGS: tuple[Setting, ...] = (
         ),
         gated_by="vpn.enabled",
         synonyms=("power", "overnight"),
+    ),
+    # -- Radient Guard work-safety standing policy (S-25.2 local-only) --------
+    # Literals mirror ``local_operator.guard.work_safety_approval`` (pinned by
+    # ``tests/unit/test_settings_io.py::_consumer_defaults``) so this module
+    # keeps ``local_operator.guard`` off the CLI import path.
+    Setting(
+        key="guard.work_safety.standing_policy_v1.merge_autonomous",
+        path=("guard", "work_safety", "standing_policy_v1", "merge_autonomous"),
+        section="guard_work_safety",
+        label=_t(_gws.merge_autonomous_label()),
+        kind=Kind.ENUM,
+        default="unknown",
+        help=_t(_gws.merge_autonomous_help()),
+        choices=(
+            Choice("unknown", _t(_gws.choice_unknown())),
+            Choice("yes", _t(_gws.choice_yes())),
+            Choice("no", _t(_gws.choice_no())),
+        ),
+        synonyms=("pull request", "autonomy"),
+    ),
+    Setting(
+        key="guard.work_safety.standing_policy_v1.deploy_autonomous",
+        path=("guard", "work_safety", "standing_policy_v1", "deploy_autonomous"),
+        section="guard_work_safety",
+        label=_t(_gws.deploy_autonomous_label()),
+        kind=Kind.ENUM,
+        default="unknown",
+        help=_t(_gws.deploy_autonomous_help()),
+        choices=(
+            Choice("unknown", _t(_gws.choice_unknown())),
+            Choice("yes", _t(_gws.choice_yes())),
+            Choice("no", _t(_gws.choice_no())),
+        ),
+        synonyms=("rollout", "promote", "autonomy"),
+    ),
+    Setting(
+        key="guard.work_safety.standing_policy_v1.continue_in_scope",
+        path=("guard", "work_safety", "standing_policy_v1", "continue_in_scope"),
+        section="guard_work_safety",
+        label=_t(_gws.continue_in_scope_label()),
+        kind=Kind.ENUM,
+        default="unknown",
+        help=_t(_gws.continue_in_scope_help()),
+        choices=(
+            Choice("unknown", _t(_gws.choice_unknown())),
+            Choice("yes", _t(_gws.choice_yes())),
+            Choice("no", _t(_gws.choice_no())),
+        ),
+        synonyms=("unattended", "autonomy"),
     ),
 )
 

@@ -1923,6 +1923,60 @@ class NotificationStore:
 
         return self._read(body, None, "get")
 
+    def get_item(self, item_id: str) -> dict[str, Any] | None:
+        """Read one item by id without creating the store (push-worker seam)."""
+        return self.get(item_id)
+
+    def high_water(self) -> int:
+        """Latest stamped ``seq`` in the store, or ``0`` when absent/empty."""
+
+        def body(conn: sqlite3.Connection) -> int:
+            row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+            return max(0, int(row[0]) - 1) if row is not None else 0
+
+        return self._read(body, 0, "high_water")
+
+    def high_priority_since_with_high_water(
+        self, after_seq: int, *, limit: int = 64
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Unread, undismissed ``priority='high'`` items past ``after_seq`` plus ``high_water``.
+
+        Read-only (never creates ``notifications.db``), bounded by ``limit`` and
+        executed inside one explicit read transaction so ``items`` and
+        ``meta.next_seq`` observe the same WAL snapshot. When ``len(rows) < limit``
+        the push worker can safely advance its cursor across trailing non-high
+        or already-read rows up to ``high_water`` without missing concurrent writes.
+        """
+        cap = max(1, int(limit))
+
+        def body(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], int]:
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(
+                    f"SELECT {_ITEM_COLUMNS} FROM items "
+                    "WHERE seq > ? AND priority = 'high' "
+                    "AND dismissed_at IS NULL AND read_rev < revision "
+                    "ORDER BY seq ASC LIMIT ?",
+                    (int(after_seq), cap),
+                ).fetchall()
+                hw_row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+                high_water = max(0, int(hw_row[0]) - 1) if hw_row is not None else 0
+                return [_row_dict(row) for row in rows], high_water
+            finally:
+                conn.rollback()
+
+        return self._read(body, ([], 0), "high_priority_since_with_high_water")
+
+    def high_priority_since(self, after_seq: int, *, limit: int = 64) -> list[dict[str, Any]]:
+        """Unread, undismissed ``priority='high'`` items with ``seq > after_seq``, oldest first.
+
+        Read-only (never creates ``notifications.db``), bounded by ``limit`` and
+        backed by ``items.seq``'s unique index so the mobile push worker can
+        drain urgent rows incrementally without scanning the whole inbox.
+        """
+        rows, _high_water = self.high_priority_since_with_high_water(after_seq, limit=limit)
+        return rows
+
     def get_by_key(self, session_id: str, key: str) -> dict[str, Any] | None:
         """The item a session holds under ``key``, or ``None``.
 
@@ -2170,7 +2224,12 @@ class NotificationStore:
         return self._read(body, (0, 0, 0, {}), "counts_and_ref_states")
 
     def session_counts(self, *, through_seq: int | None = None) -> dict[str, dict[str, int]]:
-        """Per session: undismissed notify rows and their badge-unread subset, ONE query.
+        return self.session_facts(through_seq=through_seq)[0]
+
+    def session_attention_facts(
+        self, *, through_seq: int | None = None
+    ) -> tuple[dict[str, dict[str, int]], dict[str, int], dict[str, int]]:
+        """Per session: undismissed counts, badge-visible unread time, and urgent time, ONE query.
 
         WHY: the app's "Dismiss all from this conversation" header and confirm
         need, per conversation, the number of rows that gesture would clear. It
@@ -2183,29 +2242,64 @@ class NotificationStore:
         ``undismissed`` counts all undismissed rows (including ``low``) so
         dismiss-all totals stay accurate; ``unread`` counts only badge-visible
         unread rows (``priority != 'low'``).
-        A session appears only when it has at least one undismissed row. Open
-        asks are not rows here and are never counted: the reel never dismisses
-        one (§2.3).
+
+        ``agent_unread`` records the latest unread ``updated_at`` across
+        badge-visible explicit agent ``notify`` items (``priority != 'low'``,
+        i.e. ``normal`` and ``high`` so older clients that only read
+        ``agent_unread_at_ms`` never lose urgent items, while badge-silent
+        ``low`` rows no longer lift conversations into Unread).
+        ``agent_urgent`` narrows that to ``priority = 'high'`` so every surface
+        can elevate urgent escalations into ``Needs you`` without a second
+        SQLite query. A session appears only when it has at least one
+        undismissed row. Open asks are not rows here and are never counted: the
+        reel never dismisses one (§2.3).
         """
+        # Explicit human callouts only (same ownership rules as the tool budget,
+        # plus forwarded notify rows, never forwarded asks or parked gates).
+        agent_sql, agent_params = self._exclude_system_keys_sql()
+        callout_sql = (
+            f"(({agent_sql}) OR "
+            "(key GLOB 'remote-notice:*:*:*' AND key NOT GLOB 'remote-notice:*:*:remote-ask:*'))"
+        )
+        params: list[Any] = [*agent_params, *agent_params]
         sql = (
             "SELECT session_id, COUNT(*), "
             "COALESCE(SUM(CASE WHEN read_rev < revision AND priority != 'low' "
-            "THEN 1 ELSE 0 END), 0) "
+            "THEN 1 ELSE 0 END), 0), "
+            f"MAX(CASE WHEN read_rev < revision AND priority != 'low' AND {callout_sql} "
+            "THEN updated_at END), "
+            f"MAX(CASE WHEN read_rev < revision AND priority = 'high' AND {callout_sql} "
+            "THEN updated_at END) "
             "FROM items WHERE dismissed_at IS NULL"
         )
-        params: list[Any] = []
         if through_seq is not None:
             sql += " AND seq <= ?"
             params.append(through_seq)
         sql += " GROUP BY session_id"
 
-        def body(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
-            return {
-                str(sid): {"undismissed": int(total), "unread": int(unread)}
-                for sid, total, unread in conn.execute(sql, params)
-            }
+        def body(
+            conn: sqlite3.Connection,
+        ) -> tuple[dict[str, dict[str, int]], dict[str, int], dict[str, int]]:
+            counts: dict[str, dict[str, int]] = {}
+            agent_unread: dict[str, int] = {}
+            agent_urgent: dict[str, int] = {}
+            for sid, total, unread, latest_unread, latest_urgent in conn.execute(sql, params):
+                key = str(sid)
+                counts[key] = {"undismissed": int(total), "unread": int(unread)}
+                if latest_unread is not None:
+                    agent_unread[key] = int(latest_unread)
+                if latest_urgent is not None:
+                    agent_urgent[key] = int(latest_urgent)
+            return counts, agent_unread, agent_urgent
 
-        return self._read(body, {}, "session_counts")
+        return self._read(body, ({}, {}, {}), "session_counts")
+
+    def session_facts(
+        self, *, through_seq: int | None = None
+    ) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
+        """Backwards-compatible 2-tuple view of :meth:`session_attention_facts`."""
+        counts, agent_unread, _agent_urgent = self.session_attention_facts(through_seq=through_seq)
+        return counts, agent_unread
 
     def ref_states(self, refs: Sequence[str]) -> dict[str, dict[str, Any]]:
         """Reel-side read marks for refs this store does not own (open asks)."""

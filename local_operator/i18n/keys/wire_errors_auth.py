@@ -33,6 +33,10 @@ def key_rejected() -> Msg:
     return Msg("wire.errors.auth.key_rejected", {})
 
 
+def local_probe_unreachable() -> Msg:
+    return Msg("wire.errors.auth.local_probe_unreachable", {})
+
+
 def local_server_only() -> Msg:
     return Msg("wire.errors.auth.local_server_only", {})
 

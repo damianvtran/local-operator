@@ -1110,8 +1110,9 @@ async def test_a_prompt_during_a_running_body_turn_waits_for_that_turn_only(tmp_
 
 
 @pytest.mark.asyncio
-async def test_an_idle_user_steer_opens_a_body_free_turn(tmp_path) -> None:
-    """D-Q1: the idle steer wake has an empty ``initial`` and still excludes the body."""
+@pytest.mark.parametrize("peer_first", [False, True])
+async def test_an_idle_user_steer_opens_a_body_free_turn(tmp_path, peer_first) -> None:
+    """The person goes first, even if a peer opener wins the lock before the steer wake."""
 
     config_dir = tmp_path / "cfg"
     config_dir.mkdir()
@@ -1121,12 +1122,18 @@ async def test_an_idle_user_steer_opens_a_body_free_turn(tmp_path) -> None:
     stream = CapturingStream([[StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")]])
     session = _session(tmp_path, stream, _runtime(config_dir, client))
     try:
+        if peer_first:
+            await session.receive_peer_message("peer opener", mode="steer", sender={"pid": 41})
         session.steer("idle words", [])
         await _settle(session)
     finally:
         await session.dispose()
 
+    assert len(stream.requests) == 2, _layout(stream)
     assert any("idle words" in text for text in stream.texts(0))
+    if peer_first:
+        assert any("peer opener" in text for text in stream.texts(0))
+    assert _carries_both(stream, "idle words") == []
     assert _carrying(stream) == [1]
     assert _row(config_dir)["state"] == "completed"
 

@@ -1004,6 +1004,7 @@ class PromptHost(DrainHost):
         self._mcp_grant_tasks: set[Any] = set()
         self._mcp_reload_tasks: set[Any] = set()
         self._goal_loop = None
+        self._loop_command_id: str | None = None
         self._loop = asyncio.get_running_loop()
         self._fold = SimpleNamespace(
             note_peer_message=lambda *_a, **_k: None,

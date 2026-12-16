@@ -678,6 +678,8 @@ def test_wire_fixture_is_the_golden_payload_and_the_contract() -> None:
         "total_micro",
         "knowledge",
         "by_basis",
+        "by_funding",
+        "tools",
         "rows",
         "children",
         "breakdown",

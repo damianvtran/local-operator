@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "record_kind": "i18n-audit",
+  "audit_id": "attention-sections-7ddc6c79066c",
+  "audit_date": "2026-12-12",
+  "round": 1,
+  "base_commit": "a4520ce15dcb687a6745c8aadc3672788bcf3e72",
+  "locale": "hi",
+  "namespace": "relay.chrome",
+  "source_sha256": "1c1d5debe7eb298a3037ddc6d1b020f5d768b3b3055188ab5f7bfeeaaa91d7d0",
+  "target_sha256": "10e165b1667551d86fe2744c17dfa76ba37486ee588536053b76aa94bcff8bc0",
+  "context_sha256": "9135f526ca677b392a2acfc1b2b2b34669e2457cfe8100b0bf4d404bab2288b7",
+  "key_count": 103,
+  "keys_audited": [
+    "relay.chrome.list.section.unread",
+    "relay.chrome.list.section.running",
+    "relay.chrome.list.section.week",
+    "relay.chrome.list.section.older",
+    "relay.chrome.row.error"
+  ],
+  "context_only_keys": [],
+  "translator_receipt": "i18n/receipts/attention-sections-translator-hi-46c0f52d2299.json",
+  "translator_receipt_sha256": "3be0abb41214c7f25e120d44be93e3d23a0e9bfabd7c8b7b45b7728251490376",
+  "translator": {
+    "agent": "i18n-translator (lopdev translation pass)",
+    "session": "46c0f52d2299",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-12"
+  },
+  "style_inputs": {
+    "repository": "local-operator",
+    "revision": "a4520ce15dcb687a6745c8aadc3672788bcf3e72",
+    "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5",
+    "terminology_reference": "local-operator-ui@321bf21c55ab267a10f84391440b23e2d721a1cf ui.chat.sidebar_view.section.*"
+  },
+  "cell_widths": {
+    "relay.chrome.list.section.unread": 4,
+    "relay.chrome.list.section.running": 5,
+    "relay.chrome.list.section.week": 6,
+    "relay.chrome.list.section.older": 3,
+    "relay.chrome.row.error": 3
+  },
+  "auditor": {
+    "agent": "i18n-auditor (lopdev)",
+    "session": "7ddc6c79066c",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "none",
+    "independent_from_translator": true,
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0
+  },
+  "checks": {
+    "scope": "Exact additions vs base; every pre-existing English and translated value unchanged. Full namespace key parity; semantic audit limited to the listed delta.",
+    "catalogue": "Valid JSON, no duplicate members. New messages are NFC labels with no arguments, plural/select branches, markup, commands or bidi controls.",
+    "terminology": "चल रहे and पुराने follow the implicit plural सत्र, as in पिन किए गए. अपठित and त्रुटि are distinct states. इस हफ़्ते retains the nukta.",
+    "fit": "Rich cell_len: 6 cells maximum against 20. Bracketed English with one-third padding also fits.",
+    "runtime": "Core catalogue validator and ICU render_message passed for the scoped values.",
+    "client": "Relay message runtime with authored maps: exact text, source locale, direction and pre-registration English fallback. Error matches wire.session_status.error.",
+    "width_probe": {
+      "relay.chrome.list.section.unread": 34,
+      "relay.chrome.list.section.running": 32,
+      "relay.chrome.list.section.week": 39,
+      "relay.chrome.list.section.older": 23,
+      "relay.chrome.row.error": 17
+    },
+    "width_method": "Ceiling of CoreText advances in points, macOS system 12 pt; not browser geometry."
+  },
+  "findings": [],
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "scope": "Independent translation delta, not full namespace retranslation."
+  },
+  "limitations": "Copy and rendering checks only; not a device, terminal shaping, browser layout or design sign-off."
+}

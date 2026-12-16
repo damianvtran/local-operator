@@ -116,6 +116,11 @@ HOLD_IGNORED_UNVERIFIED = "ignored-unverified"
 HOLD_IGNORED_UNREADABLE = "ignored-unreadable"
 #: Tracked or untracked changes sit beside the ignored payload.
 HOLD_CHANGES = "changes"
+#: Plain Git refuses a checkout with tracked deletions, regardless of consent.
+HOLD_TRACKED_DELETIONS = "tracked-deletions"
+#: A confirmed live process held its cwd inside an otherwise-eligible worktree
+#: (not ``busy=unknown``, not an open PR, not a running owning session).
+HOLD_BUSY = "busy"
 
 
 @dataclass
@@ -1832,16 +1837,16 @@ def _git_env() -> dict[str, str]:
 #: the operator's data; here there is none left to protect.
 REMNANT_REASON = "a dropped worktree's leftovers, every byte already in Git"
 
-#: Reason for a LOW that skipped some TOP-LEVEL entries unread because they are
-#: ignored, never tracked at any ref tip and safe to walk
+#: Reason for a LOW that sheds some TOP-LEVEL entries as regenerable because
+#: they are ignored, tracked at no ref tip or worktree HEAD, and safe to shed
 #: (:func:`_remnant_shed_entries`). It deliberately does NOT start with
 #: :data:`REMNANT_REASON`: that prefix is ``check``'s "lossless, so silence
 #: protects nothing" exemption, and this route is not lossless (ignored bytes
 #: are gone). A timed-out, withdrawn, declined or unverified ask about the path
 #: therefore keeps refusing it, exactly as for an ordinary LOW (#4669 S1).
 REMNANT_SHED_REASON = (
-    "a dropped worktree's ignored build output, shed unread "
-    "(pointer file, ignored, tracked at no ref tip)"
+    "a dropped worktree's ignored regenerable build output "
+    "(pointer file, tracked at no ref tip or worktree HEAD)"
 )
 
 #: What :func:`_remnant_proof` proved.
@@ -1849,7 +1854,7 @@ PROOF_LOSSLESS = "lossless"
 PROOF_SHED = "shed"
 
 
-def _former_worktree_repo(real: str) -> str | None:
+def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | None:
     """The repository a folder was a linked worktree of, if Git has DROPPED it.
 
     Two shapes, both what a failed ``git worktree remove`` leaves (#4536):
@@ -1863,10 +1868,13 @@ def _former_worktree_repo(real: str) -> str | None:
       worktree layout), and ``git worktree list`` of ``<repo>`` does not list
       it.
 
+    ``require_pointer`` excludes the second shape for the declaration witness.
     ``None`` for anything else, or on any read or git failure.
     """
     marker = os.path.join(real, ".git")
     if not os.path.lexists(marker):
+        if require_pointer:
+            return None
         parent = os.path.dirname(real)
         repo = os.path.dirname(parent)
         common = os.path.join(repo, ".git")
@@ -2048,7 +2056,7 @@ def _ordinary_boundaries_clear(real: str, dirs: list[str], names: list[str]) -> 
     NOT mount or device boundaries: it hashes whatever a nested mount exposes,
     and those bytes can equal committed blobs. On the plain remnant (no shed
     entry) that is the long-standing #4599 behaviour and stays untouched. But
-    once a sibling is shed unread, the whole remnant is claimed LOW with no
+    once a sibling is shed as regenerable, the whole remnant is claimed LOW with no
     judge call, so a mount hidden in an ordinary subtree (``build/``, a deeper
     directory) must hold it exactly as one hidden in a shed entry does.
 
@@ -2128,9 +2136,8 @@ def _shed_name_key(name: str) -> str:
     WHY (security review S1'(c), #4669): this machine's APFS is case-insensitive
     and normalization-insensitive, so ``Node_Modules`` IS ``node_modules`` to
     the filesystem and to ``rm`` while a plain ``in`` test calls it a different
-    name. Every comparison of the shed name set and of the ref-tip tracked set
-    goes through this key, so an alias can neither dodge the tip check nor be
-    mistaken for a different name than the one Git tracks.
+    name. The shed and ref-tip sets use this key so such spellings cannot dodge
+    the lexical check. It is not a test of all filesystem-specific aliases.
     """
     import unicodedata
 
@@ -2140,10 +2147,48 @@ def _shed_name_key(name: str) -> str:
 _REMNANT_SHED_KEYS = frozenset(_shed_name_key(n) for n in _REMNANT_SHED_NAMES)
 
 
-def _tracked_top_level_keys(repo: str) -> set[str] | None:
-    """:func:`_shed_name_key` of every TOP-LEVEL name that ANY ref tip, a linked
-    worktree's HEAD or the repository's HEAD tracks, or ``None`` when that cannot
-    be answered (the caller then sheds nothing).
+@dataclass(frozen=True)
+class _TrackedTopLevel:
+    keys: set[str]
+    # Only populated by a complete tip scan requested for the declaration.
+    declaration_names: set[bytes] | None
+
+
+_REMNANT_GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_REMNANT_TREE_MODES = frozenset({b"40000", b"100644", b"100755", b"120000", b"160000"})
+
+
+def _tip_inventory_complete(refs: str, worktrees: str) -> bool:
+    # A successful listing is not enough: a broken ref can be omitted with a
+    # warning (checked by the caller), and a worktree with no usable HEAD is
+    # not evidence of absence. Porcelain records end with a blank line.
+    if (refs and not refs.endswith("\n")) or not worktrees.endswith("\n\n"):
+        return False
+    if any(not _REMNANT_GIT_OID.fullmatch(row) for row in refs.splitlines()):
+        return False
+    for index, record in enumerate(worktrees[:-2].split("\n\n")):
+        path_row, *fields = record.split("\n")
+        label, _, path = path_row.partition(" ")
+        if label != "worktree" or not path:
+            return False
+        if index == 0 and fields == ["bare"]:
+            continue  # the common repository's literal HEAD is queried separately
+        if (
+            not fields
+            or not fields[0].startswith("HEAD ")
+            or not _REMNANT_GIT_OID.fullmatch(fields[0][5:])
+            or any(row.partition(" ")[0] in ("worktree", "HEAD") for row in fields[1:])
+        ):
+            return False
+    return True
+
+
+def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _TrackedTopLevel | None:
+    """Folded top-level names tracked by refs, linked HEADs and the repo HEAD.
+
+    Cache directories keep their legacy handling of missing tree rows. The
+    declaration needs a complete answer from the same calls, plus literal
+    names so the filesystem's own name equivalence can be checked.
 
     WHY tips and not ``git rev-list --all -- <name>`` (the stricter test the
     review suggested): that walks all history, and measured on
@@ -2208,6 +2253,13 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
         return None
     data = batch.stdout
     keys: set[str] = set()
+    names: set[bytes] | None = (
+        set()
+        if for_declaration
+        and not (refs.stderr or trees.stderr or batch.stderr)
+        and _tip_inventory_complete(refs.stdout, trees.stdout)
+        else None
+    )
     try:
         pos = 0
         seen_rows = 0
@@ -2217,6 +2269,7 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
             pos = end + 1
             seen_rows += 1
             if len(header) == 2 and header[1] == b"missing":
+                names = None  # even a valid non-tree ref cannot vouch for the declaration
                 continue
             if len(header) != 3 or header[1] != b"tree":
                 return None  # ambiguous or unexpected: the answer is unknown
@@ -2224,24 +2277,139 @@ def _tracked_top_level_keys(repo: str) -> set[str] | None:
             body = data[pos : pos + size]
             if len(body) != size:
                 return None
+            if names is not None and (
+                not _REMNANT_GIT_OID.fullmatch(header[0].decode("ascii", "replace"))
+                or not header[2].isdigit()
+                or data[pos + size : pos + size + 1] != b"\n"
+            ):
+                names = None
             pos += size + 1
             raw = len(header[0]) // 2  # object-id bytes: 20 (sha1) or 32 (sha256)
             i = 0
             while i < len(body):
                 sp = body.index(b" ", i)
                 nul = body.index(b"\0", sp)
-                keys.add(_shed_name_key(body[sp + 1 : nul].decode("utf-8", "surrogateescape")))
-                i = nul + 1 + raw
+                name = body[sp + 1 : nul]
+                keys.add(_shed_name_key(name.decode("utf-8", "surrogateescape")))
+                end = nul + 1 + raw
+                if names is not None:
+                    if body[i:sp] not in _REMNANT_TREE_MODES or end > len(body):
+                        names = None
+                    else:
+                        names.add(name)
+                i = end
         if seen_rows != len(queries):
             return None
     except ValueError:
         return None
-    return keys
+    return _TrackedTopLevel(keys, names)
 
 
-def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[str] | None:
-    """Which TOP-LEVEL ``candidates`` of a remnant with its ``.git`` POINTER
-    may be deleted without being hash-checked; ``None`` is a HARD HOLD of the
+_REMNANT_NEXT_ENV = "next-env.d.ts"
+# Only the default .next/types import layout with image types and root params.
+# Next.js v16.3.0-canary.0 writeAppTypeDeclarations joins with LF or CRLF and
+# appends one final newline. A generated notice alone says nothing about edits.
+_NEXT_ENV_LF = (
+    b'/// <reference types="next" />\n'
+    b'/// <reference types="next/image-types/global" />\n'
+    b'import "./.next/types/routes.d.ts";\n'
+    b'import "./.next/types/root-params.d.ts";\n'
+    b"\n"
+    b"// NOTE: This file should not be edited\n"
+    b"// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.\n"
+)
+_NEXT_ENV_TEMPLATES = (_NEXT_ENV_LF, _NEXT_ENV_LF.replace(b"\n", b"\r\n"))
+_NEXT_ENV_SIZES = frozenset(map(len, _NEXT_ENV_TEMPLATES))
+_RemnantStamp = tuple[int, int, int, int, int, int]
+_NextEnvWitness = tuple[_RemnantStamp, _RemnantStamp]
+
+
+def _remnant_stamp(st: os.stat_result) -> _RemnantStamp:
+    # Exclude atime (our own reads can change it); a rewrite can restore mtime
+    # but not ctime. Use the nanosecond fields rather than stat_result equality.
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _next_env_witness(real: str) -> _NextEnvWitness | None:
+    """Read exactly a supported template, anchored to the real directory.
+
+    A stable non-match belongs to the ordinary blob proof. A failed or racy
+    read raises instead: it cannot vouch for the bytes being removed.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    if not nofollow or not directory:
+        return None
+    root_fd = os.open(real, os.O_RDONLY | directory | nofollow)
+    try:
+        root = os.fstat(root_fd)
+        root_stamp = _remnant_stamp(root)
+        before = os.stat(_REMNANT_NEXT_ENV, dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or before.st_size not in _NEXT_ENV_SIZES:
+            return None
+        full = os.path.join(real, _REMNANT_NEXT_ENV)
+        mounts = _linux_mount_points()
+        if (
+            before.st_dev != root.st_dev
+            or mounts is None
+            or full in mounts
+            or os.path.ismount(full)
+        ):
+            raise OSError("unsafe Next.js declaration boundary")
+        stamp = _remnant_stamp(before)
+        # NOFOLLOW rejects a swapped link; NONBLOCK and fstat keep a swapped
+        # FIFO from hanging the guard or being read as a regular file.
+        fd = os.open(_REMNANT_NEXT_ENV, os.O_RDONLY | os.O_NONBLOCK | nofollow, dir_fd=root_fd)
+        try:
+            if _remnant_stamp(os.fstat(fd)) != stamp:
+                raise OSError("Next.js declaration changed before read")
+            data = os.read(fd, before.st_size + 1)  # full template plus an EOF check
+            if len(data) != before.st_size or _remnant_stamp(os.fstat(fd)) != stamp:
+                raise OSError("Next.js declaration changed during read")
+        finally:
+            os.close(fd)
+        after = os.stat(_REMNANT_NEXT_ENV, dir_fd=root_fd, follow_symlinks=False)
+        if _remnant_stamp(after) != stamp or _remnant_stamp(os.lstat(real)) != root_stamp:
+            raise OSError("Next.js declaration was replaced during read")
+        return (root_stamp, stamp) if data in _NEXT_ENV_TEMPLATES else None
+    finally:
+        os.close(root_fd)
+
+
+def _next_env_untracked_on_disk(real: str, witness: _NextEnvWitness, names: set[bytes]) -> bool:
+    # The folded key also covers names absent on this filesystem, but cannot
+    # model every filesystem's equivalence. Test raw, deduplicated basenames
+    # against the witnessed inode without following links or leaving the root.
+    root_stamp, candidate = witness
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if _remnant_stamp(os.fstat(fd)) != root_stamp:
+                return False
+            for name in names:
+                if name in (b"", b".", b"..") or b"/" in name:
+                    return False
+                name.decode("utf-8")  # an unknown spelling is not evidence of absence
+                try:
+                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if (entry.st_dev, entry.st_ino) == candidate[:2]:
+                    return False
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, NotImplementedError):
+        return False
+
+
+def _remnant_shed_entries(
+    repo: str, real: str, candidates: list[str]
+) -> tuple[set[str], _NextEnvWitness | None] | None:
+    """Which TOP-LEVEL ``candidates`` may be shed without a matching Git blob.
+
+    Return the declaration witness too, if there was a canonical stub to
+    recheck after gathering the other evidence. ``None`` is a HARD HOLD of the
     WHOLE remnant (the caller returns at once, never to the blob proof).
 
     Field case 2026-11-28 (guard 0.113.23, the operator's own leftovers): a
@@ -2258,15 +2426,18 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
     only when ALL of this holds, each checked now, each failing closed:
 
     - its name is on :data:`_REMNANT_SHED_NAMES` (compared case/normalization
-      folded) and is not ``.git``/OS metadata; names real repositories track
-      (``build``, ``dist``, ``out``) are not on it and use the blob proof;
-    - it is a symlink (``rm`` unlinks the entry and never follows it), or a real
-      directory on the remnant's device that :func:`_shed_tree_safe` clears;
+      folded), or exactly ``next-env.d.ts``. Names real repositories track
+      (``build``, ``dist``, ``out``) are not on the list and use the blob proof;
+    - a listed cache is a symlink (``rm`` unlinks the entry and never follows
+      it), or a real directory on the remnant's device that
+      :func:`_shed_tree_safe` clears. The declaration instead must be a regular
+      file matching the exact bounded template via :func:`_next_env_witness`;
     - Git ignores it by the remnant's OWN rules (``check-ignore --no-index``
       against the shared repository and this work tree): ignored content is
       what plain ``git worktree remove`` itself deletes without a ``--force``;
     - no ref tip or worktree HEAD tracks a top-level name that folds to the same
-      key (:func:`_tracked_top_level_keys`).
+      key (:func:`_tracked_top_level_keys`). For the declaration, the tip evidence
+      must also be complete and no tracked name may resolve to its file on disk.
 
     An entry that fails the ignore or tracked test merely stays for the ordinary
     blob proof. An entry whose WALK is unsafe (a mount or device boundary, a
@@ -2274,10 +2445,11 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
     entries, a failure to read the mount table) is different (security review
     S2'): the blob proof would hash the files a nested mount exposes and let
     another directory carry the removal to LOW, so it holds the whole remnant.
-    A regular file of a listed name is never shed (ordinary blob proof).
+    A regular file of a listed cache name is never shed (ordinary blob proof).
     """
     try:
         device = os.lstat(real).st_dev
+        next_env = _next_env_witness(real) if _REMNANT_NEXT_ENV in candidates else None
     except OSError:
         return None
     mounts: frozenset[str] | None = None
@@ -2286,17 +2458,21 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
     for name in candidates:
         if name == ".git" or name in _REMNANT_OS_METADATA:
             continue
-        if _shed_name_key(name) not in _REMNANT_SHED_KEYS:
-            continue
         full = os.path.join(real, name)
         try:
-            mode = os.lstat(full).st_mode
-            if stat.S_ISDIR(mode):
-                if mounts is None:
-                    mounts = _linux_mount_points()
-                if mounts is None or not _shed_tree_safe(full, device, mounts):
-                    return None
-            elif not stat.S_ISLNK(mode):
+            if name == _REMNANT_NEXT_ENV:
+                if next_env is None:
+                    continue
+            elif _shed_name_key(name) in _REMNANT_SHED_KEYS:
+                mode = os.lstat(full).st_mode
+                if stat.S_ISDIR(mode):
+                    if mounts is None:
+                        mounts = _linux_mount_points()
+                    if mounts is None or not _shed_tree_safe(full, device, mounts):
+                        return None
+                elif not stat.S_ISLNK(mode):
+                    continue
+            else:
                 continue
             ignored = subprocess.run(
                 [
@@ -2320,11 +2496,22 @@ def _remnant_shed_entries(repo: str, real: str, candidates: list[str]) -> set[st
         if ignored.returncode == 0:  # 1 = not ignored, 128 = error: both hold
             survivors.append(name)
     if not survivors:
-        return set()
-    tracked = _tracked_top_level_keys(repo)
+        return set(), next_env
+    tracked = (
+        _tracked_top_level_keys(repo, for_declaration=True)
+        if _REMNANT_NEXT_ENV in survivors
+        else _tracked_top_level_keys(repo)
+    )
     if tracked is None:
-        return set()
-    return {n for n in survivors if _shed_name_key(n) not in tracked}
+        return set(), next_env
+    shed = {n for n in survivors if _shed_name_key(n) not in tracked.keys}
+    if _REMNANT_NEXT_ENV in shed and (
+        next_env is None
+        or tracked.declaration_names is None
+        or not _next_env_untracked_on_disk(real, next_env, tracked.declaration_names)
+    ):
+        return shed - {_REMNANT_NEXT_ENV}, next_env
+    return shed, next_env
 
 
 def _removed_worktree_remnant(path: str) -> bool:
@@ -2390,6 +2577,8 @@ def _remnant_proof_uncached(path: str) -> str | None:
       rules, tracked at no ref tip, a safe full-depth walk on one device). A
       name alone proves nothing (#4669 S1); a pointerless folder never takes
       this route; an unsafe walk inside such an entry holds the whole folder;
+      The exact top-level ``next-env.d.ts`` can also be shed, with the same
+      ignore/ref/boundary checks plus a stable match for the generated bytes;
     - EVERY remaining regular file is either a Finder/Explorer metadata file
       or byte-identical to a blob already in ``<repo>``'s object store
       (``git hash-object --stdin-paths`` then ``git cat-file
@@ -2412,7 +2601,25 @@ def _remnant_proof_uncached(path: str) -> str | None:
     repo = _former_worktree_repo(real)
     if repo is None:
         return None
-    shed = False
+    shed: set[str] = set()
+    next_env: _NextEnvWitness | None = None
+
+    def complete() -> str | None:
+        # Git lookups and the ordinary blob walk can take time. Recheck the
+        # full, bounded witness on every success path, including a memo hit.
+        if next_env is not None:
+            try:
+                # Repair can restore only the repo's admin directory. Neither
+                # the remnant's directory nor its declaration need change.
+                if _REMNANT_NEXT_ENV in shed:
+                    if _former_worktree_repo(real, require_pointer=True) != repo:
+                        return None
+                if _next_env_witness(real) != next_env:
+                    return None
+            except Exception:  # noqa: BLE001 - any failure of the proof is a hold
+                return None
+        return PROOF_SHED if shed else PROOF_LOSSLESS
+
     # A process can enter after a cached idle scan. This judge-free exception
     # requires a fresh cwd inventory with no unknown entries. macOS scans cwd
     # only, not open files; Linux also checks readable fd/maps evidence for
@@ -2460,19 +2667,19 @@ def _remnant_proof_uncached(path: str) -> str | None:
                     candidates = [
                         n
                         for n in (*dirs, *names)
-                        if n != ".git" and _shed_name_key(n) in _REMNANT_SHED_KEYS
+                        if n == _REMNANT_NEXT_ENV or _shed_name_key(n) in _REMNANT_SHED_KEYS
                     ]
                     try:
-                        shed_now = _remnant_shed_entries(repo, real, candidates)
+                        evidence = _remnant_shed_entries(repo, real, candidates)
                     except Exception:  # noqa: BLE001 - any failure of the proof is a hold
                         return None
-                    if shed_now is None:
+                    if evidence is None:
                         # Hard hold (S2'): never fall through to the blob proof.
                         return None
-                    if shed_now:
-                        shed = True
-                        dirs[:] = [d for d in dirs if d not in shed_now]
-                        names[:] = [n for n in names if n not in shed_now]
+                    shed, next_env = evidence
+                    if shed:
+                        dirs[:] = [d for d in dirs if d not in shed]
+                        names[:] = [n for n in names if n not in shed]
                         # S2' (round 3): a shed sibling must not carry an
                         # ordinary subtree past the boundary veto.
                         if not _ordinary_boundaries_clear(real, dirs, names):
@@ -2504,7 +2711,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
     except (OSError, ValueError, RecursionError, MemoryError):
         return None
     if not files:
-        return PROOF_SHED if shed else PROOF_LOSSLESS
+        return complete()
     try:
         stamps = []
         for f in files:
@@ -2520,7 +2727,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         and memo[0] == fingerprint
         and time.monotonic() - memo[1] < _REMNANT_MEMO_TTL_S
     ):
-        return PROOF_SHED if shed else PROOF_LOSSLESS
+        return complete()
     _REMNANT_MEMO.pop(real, None)
     env = _git_env()
     # Field case 2026-11-24 (UI leftovers, load 33-54 during disk recovery):
@@ -2557,7 +2764,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         _REMNANT_MEMO[real] = (fingerprint, time.monotonic())
     if not lossless:
         return None
-    return PROOF_SHED if shed else PROOF_LOSSLESS
+    return complete()
 
 
 #: Programs that remove a symlink operand's ENTRY without following it. Not
@@ -2696,6 +2903,7 @@ def _rank(
     *,
     foreign: ForeignCreations | None = None,
     exact_cleanup: bool = False,
+    single_literal_cleanup: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> RankedTarget:
     """Rank one target. Opens the per-ranking remnant-proof scope
@@ -2709,6 +2917,7 @@ def _rank(
             globstar,
             foreign=foreign,
             exact_cleanup=exact_cleanup,
+            single_literal_cleanup=single_literal_cleanup,
             env=env if env is not None else os.environ,
         )
     finally:
@@ -2728,6 +2937,7 @@ def _rank_target(
     # row ranked LOW. A keyword-only parameter makes that mix-up a TypeError.
     foreign: ForeignCreations | None = None,
     exact_cleanup: bool = False,
+    single_literal_cleanup: bool = False,
     env: Mapping[str, str] = os.environ,
 ) -> RankedTarget:
     if target.landings:
@@ -2845,7 +3055,9 @@ def _rank_target(
     forced_cleanup = exact_cleanup and target.worktree_remove and target.forced
     barred_cleanup = forced_cleanup and _finished_route_barred(path, prot)
     if forced_cleanup and not barred_cleanup:
-        strict = _exact_linked_cleanup(target, path, prot, session_id, foreign)
+        strict = _exact_linked_cleanup(
+            target, path, prot, session_id, foreign, allow_delegated=single_literal_cleanup
+        )
         if strict is not None:
             return strict
     plain_activity: WorktreeActivity | None = None
@@ -2864,6 +3076,7 @@ def _rank_target(
         # unknown ranks HIGH with that state named (the one fact the agent can
         # act on); not-linked takes the ordinary ranking below.
         from local_operator.guardrails.provenance import (
+            busy_detail,
             plain_cleanup_ignored_inventory,
             state_phrase,
             worktree_activity,
@@ -2907,7 +3120,11 @@ def _rank_target(
         )
         # Never a bare "busy" (operator directive 2026-11-14): the reason names
         # each holder (pid, command, session) or why the inventory failed.
-        state_text = state_phrase(path, state, session_id, hidden_blocks=target.forced)
+        if state == "busy":
+            state_text, transient_busy = busy_detail(path, session_id, hidden_blocks=target.forced)
+        else:
+            transient_busy = False
+            state_text = state_phrase(path, state, session_id, hidden_blocks=target.forced)
         if state != "not-linked":
             # Clean is not idle (operator incident 2026-11-09: a clean worktree
             # whose branch had an OPEN PR under QA was removed, deleting 34
@@ -2939,12 +3156,8 @@ def _rank_target(
             # ownership/status policy. A checkout with tracked deletions needs
             # a separate verified recovery decision; plain Git cannot remove it.
             if plain_payload and plain_payload.get("tracked_deletions"):
-                return RankedTarget(
-                    target,
-                    Risk.HIGH,
-                    "linked worktree state: tracked deletions remain; only preview can verify "
-                    "a planned literal --force removal",
-                    cleanup_hold=True,
+                return _plain_tracked_deletions_hold(
+                    target, unstaged_only=plain_payload.get("unstaged_deletions_only", False)
                 )
             if plain_payload is not None:
                 # Own trees (this session, its descendants, or an ancestor that
@@ -2979,6 +3192,7 @@ def _rank_target(
                             # allowance and found it clean (no change, lock,
                             # live cwd or nested repo), so its state stands.
                             state = finished.state
+                            transient_busy = False
                             state_text = state_phrase(
                                 path, state, session_id, hidden_blocks=target.forced
                             )
@@ -3013,9 +3227,15 @@ def _rank_target(
                                 hidden_blocks=target.forced,
                                 ignored_payload_verified=True,
                             )
-                            state_text = state_phrase(
-                                path, state, session_id, hidden_blocks=target.forced
-                            )
+                            if state == "busy":
+                                state_text, transient_busy = busy_detail(
+                                    path, session_id, hidden_blocks=target.forced
+                                )
+                            else:
+                                transient_busy = False
+                                state_text = state_phrase(
+                                    path, state, session_id, hidden_blocks=target.forced
+                                )
                 if inventory is None:
                     return RankedTarget(
                         target,
@@ -3051,6 +3271,24 @@ def _rank_target(
                 # A sibling's tree never gets #3816's unknown-PR waiver: that
                 # waiver rests on the caller having made the tree itself.
                 own_idle = own_idle and activity.pr_state == "none"
+            if (
+                state == "busy"
+                and transient_busy
+                and not notes
+                and not _finished_route_barred(path, prot)
+                and (idle or (own is not None and relation != "kin" and own_idle))
+            ):
+                # Deterministically hold an otherwise-eligible compound
+                # ``git worktree remove`` while a confirmed live process holds
+                # a cwd inside (no open PR, no running owner, no unreadable
+                # inventory/hidden pid) without spending a judge call.
+                return RankedTarget(
+                    target,
+                    Risk.HIGH,
+                    f"a git repository root; linked worktree state: {state_text}; {facts}",
+                    cleanup_hold=True,
+                    hold_conditions=(HOLD_BUSY,),
+                )
             if own is not None and own_idle and state == "clean":
                 # Nothing uncommitted, nobody else in it, no open PR: the
                 # creator removing it loses nothing, ``--force`` or not.
@@ -3928,6 +4166,33 @@ def _plain_ignored_hold(
     )
 
 
+def _plain_tracked_deletions_hold(target: Target, *, unstaged_only: bool) -> RankedTarget:
+    return RankedTarget(
+        target,
+        Risk.HIGH,
+        "linked worktree state: tracked deletions remain; plain Git refuses a dirty checkout",
+        cleanup_hold=True,
+        hold_conditions=(HOLD_TRACKED_DELETIONS,) if unstaged_only else (HOLD_CHANGES,),
+    )
+
+
+def _cleanup_git_env_known(env: Mapping[str, str]) -> bool:
+    # The probes don't inherit Git routing/config overrides. Their results
+    # cannot vouch for an invocation that can use another repo, index or config.
+    return not any(
+        key.startswith("GIT_")
+        and key
+        not in {
+            "GIT_TERMINAL_PROMPT",
+            "GIT_ASKPASS",
+            "GIT_OPTIONAL_LOCKS",
+            "GIT_PAGER",
+            "GIT_EDITOR",
+        }
+        for key in env
+    )
+
+
 def _exact_plain_cleanup(
     target: Target, path: str, prot: _Protected, session_id: str, env: Mapping[str, str]
 ) -> RankedTarget | WorktreeActivity | None:
@@ -3942,21 +4207,7 @@ def _exact_plain_cleanup(
         # subdirectory or another linked checkout keeps the legacy policy.
         or target.worktree_cwd != root
         or _finished_route_barred(path, prot)
-        # The probes deliberately don't inherit Git routing/config overrides.
-        # Never authorize by their results when the real invocation can use
-        # a different repository, index or config.
-        or any(
-            key.startswith("GIT_")
-            and key
-            not in {
-                "GIT_TERMINAL_PROMPT",
-                "GIT_ASKPASS",
-                "GIT_OPTIONAL_LOCKS",
-                "GIT_PAGER",
-                "GIT_EDITOR",
-            }
-            for key in env
-        )
+        or not _cleanup_git_env_known(env)
     ):
         return None
     from functools import cache
@@ -3982,13 +4233,9 @@ def _exact_plain_cleanup(
         # A durable ref alone does not establish that a PR is closed. Keep
         # legacy merge-proof ranking without repeating the same forge lookup.
         return activity
-    if state == "tracked deletions remain":
-        return RankedTarget(
-            target,
-            Risk.HIGH,
-            "linked worktree state: tracked deletions remain; only preview can verify "
-            "a planned literal --force removal",
-            cleanup_hold=True,
+    if state in ("tracked deletions remain", "unstaged tracked deletions only"):
+        return _plain_tracked_deletions_hold(
+            target, unstaged_only=state == "unstaged tracked deletions only"
         )
     ownership = owned() or _owned_by_session(target, path, prot, session_id, kin=True)
     if ownership is None and activity is not None:
@@ -4035,28 +4282,68 @@ def _exact_plain_cleanup(
             hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
         )
     review = state.startswith("dirty") or state == "unverified local payload"
+    hold_conditions: tuple[str, ...] = ()
     if state == "busy":
-        state = prov.state_phrase(path, state, session_id)
+        if activity is not None and activity.owners_running:
+            # ``registered_plain_worktree`` returns ``"busy"`` for running
+            # owners even when no cwd sits inside; keep this hold FINAL and
+            # avoid claiming "the holder exited before it could be named".
+            phrase, _ = prov.busy_detail(path, session_id)
+            state = (
+                "another session still holds it"
+                if phrase == "busy: the holder exited before it could be named"
+                else phrase
+            )
+        else:
+            phrase, transient_busy = prov.busy_detail(path, session_id)
+            state = phrase
+            if transient_busy:
+                hold_conditions = (HOLD_BUSY,)
     changes = f"; {_changes_phrase(path)}" if state == "dirty" and ownership is not None else ""
     return RankedTarget(
         target,
         Risk.HIGH,
         f"{owner_note}linked worktree state: {state}{changes}{detail}",
         cleanup_hold=not review,
+        hold_conditions=hold_conditions,
     )
 
 
 def _exact_linked_cleanup(
-    target: Target, path: str, prot: _Protected, session_id: str, foreign: ForeignCreations | None
+    target: Target,
+    path: str,
+    prot: _Protected,
+    session_id: str,
+    foreign: ForeignCreations | None,
+    *,
+    allow_delegated: bool = False,
 ) -> RankedTarget | None:
     from local_operator.guardrails import provenance as prov
 
     own = _owned_by_session(target, path, prot, session_id)
     if own is not None and own[2] == "kin":
         own = None
-    # Don't replace the separate, narrowly located detached-scratch policy.
+    delegated = None
     if own is not None and _scratch_location(path) and prov.own_detached_scratch(path):
-        return None
+        # Preserve the creator/ended-descendant scratch policy. A child cannot
+        # treat the delegator's edits as its own scratch; only an exact creation
+        # row for this checkout can enter the stricter deletions-only proof.
+        container = os.path.dirname(path)
+        if (
+            not allow_delegated
+            or target.force_count != 1
+            or own[2] != "ancestor"
+            or os.path.basename(container) != ".worktrees"
+            or target.worktree_cwd != os.path.dirname(container)
+        ):
+            return None
+        delegated = prov.owned_record(path, session_id)
+        if delegated is None or (delegated.path, delegated.kind, delegated.relation) != (
+            path,
+            "worktree",
+            "ancestor",
+        ):
+            return None
     identity = prov.cleanup_identity(path)
     payload: dict[str, bool] = {}
 
@@ -4067,10 +4354,13 @@ def _exact_linked_cleanup(
             session_id=session_id,
             hidden_blocks=True,
             interrupted_cleanup=True,
+            delegated_deletions=delegated is not None,
             facts=facts,
         )
 
     state = read_state(payload)
+    if delegated is not None and state == "not-deletions":
+        return None  # leave clean or ordinary dirty work to its existing policy
     # Leave the prior consent/ranking paths for foreign work that is outside
     # this narrow recovery route, but never fall back with unknown ignored data.
     if own is None and state in ("clean", "dirty", "locked", "busy") and not payload.get("ignored"):
@@ -4081,19 +4371,6 @@ def _exact_linked_cleanup(
             target, Risk.HIGH, f"linked worktree state: {reason}", cleanup_hold=True
         )
 
-    if state == "not-linked":
-        return hold(
-            "not a registered linked checkout; verify the exact path and Git registration. "
-            "This route excludes unregistered residue: it cannot verify durable prior "
-            "registration, a reachable preserved commit, and preservation of current work"
-        )
-    if state == "busy":
-        return hold(prov.state_phrase(path, state, session_id, hidden_blocks=True))
-    if state == "locked":
-        return hold("locked; have the holder finish and unlock it")
-    if state not in ("clean", "deletions-only", "dirty"):
-        return hold("could not verify the checkout; inspect the exact path and Git registration")
-
     def check_open(activity: WorktreeActivity) -> RankedTarget | None:
         if activity.pr_state == "open":
             return RankedTarget(
@@ -4103,22 +4380,57 @@ def _exact_linked_cleanup(
             )
         return None
 
+    if state == "not-linked":
+        return hold(
+            "not a registered linked checkout; verify the exact path and Git registration. "
+            "This route excludes unregistered residue: it cannot verify durable prior "
+            "registration, a reachable preserved commit, and preservation of current work"
+        )
+    if state == "busy":
+        # Check open-PR (CRITICAL) and running owning sessions (FINAL) before
+        # emitting a transient busy hold so neither can ever be downgraded.
+        activity = prov.worktree_activity(path, session_id)
+        if opened := check_open(activity):
+            return opened
+        if activity.owners_running:
+            return hold("another session still holds it; wait for that session to finish")
+        phrase, transient_busy = prov.busy_detail(path, session_id, hidden_blocks=True)
+        return RankedTarget(
+            target,
+            Risk.HIGH,
+            f"linked worktree state: {phrase}",
+            cleanup_hold=True,
+            hold_conditions=(HOLD_BUSY,) if transient_busy else (),
+        )
+    if state == "locked":
+        return hold("locked; have the holder finish and unlock it")
+    if state == "Git operation pending":
+        return hold("a Git operation is pending; preserve or finish it before cleanup")
+    if state not in ("clean", "deletions-only", "dirty"):
+        return hold("could not verify the checkout; inspect the exact path and Git registration")
+
     activity = prov.worktree_activity(path, session_id)
     if opened := check_open(activity):
         return opened
     if activity.owners_running:
         return hold(f"another session still holds it; {activity.facts()}")
     if state == "dirty":
-        if merged := _merged_force_payload(target, path, session_id, foreign, activity, identity):
+        if delegated is None and (
+            merged := _merged_force_payload(target, path, session_id, foreign, activity, identity)
+        ):
             return merged
         return hold(
             "preservation check failed; stash or commit changes and preserve unverified "
             "files separately, including ignored output"
         )
-    if identity is None:
+    if identity is None or (delegated is not None and identity.ref is not None):
         return hold("checkout, Git registration, branch, HEAD or origin could not be verified")
+    if delegated is not None and state != "deletions-only":
+        return hold("only absent unstaged tracked deletions qualify for delegated recovery")
     try:
         creators = prov.worktree_creators(path)
+        if delegated is not None and creators != {delegated.creator}:
+            return hold("exact worktree creator could not be verified")
         if prov._running_owners(path, session_id, strict=True):
             return hold("another session still holds it; wait for that session to finish")
     except (OSError, ValueError, sqlite3.Error):
@@ -4173,8 +4485,10 @@ def _exact_linked_cleanup(
             fresh.close()
     except (OSError, ValueError, sqlite3.Error):
         return hold("ownership could not be verified")
-    if _owned_by_session(target, path, prot, session_id) != own or (
-        prov.cleanup_identity(path) != identity
+    if (
+        _owned_by_session(target, path, prot, session_id) != own
+        or (delegated is not None and prov.owned_record(path, session_id) != delegated)
+        or prov.cleanup_identity(path) != identity
     ):
         return hold(changed)
     return RankedTarget(target, Risk.LOW, f"{reason}; verified removal payload ({state})")
@@ -4519,6 +4833,7 @@ def classify_targets(
     blind: Sequence[str] = (),
     globstar: bool = False,
     exact_cleanup: frozenset[str] = frozenset(),
+    single_literal_cleanup: bool = False,
     python_removals: Sequence[str] = (),
 ) -> Verdict:
     from local_operator.guardrails.removals import capture_targets
@@ -4652,6 +4967,7 @@ def classify_targets(
                 # Per target (0.113.3 field case): one path's ineligibility
                 # must not take the exact route away from the others.
                 exact_cleanup=t.path in exact_cleanup,
+                single_literal_cleanup=single_literal_cleanup,
                 env=env,
             )
             for t in targets
@@ -4737,12 +5053,24 @@ def classify_bash(
     # The process chdir()s to ``cwd`` as given, so a ``..`` in it lands
     # physically (``abspath`` would collapse it lexically, hence the plain
     # join); unpinnable means the cwd is unknown (relative words HIGH).
+    physical_cwd = (
+        physical_path(os.path.join(os.getcwd(), os.path.expanduser(cwd))) if cwd else None
+    )
     resolution = resolve_command(
         command,
-        cwd=physical_path(os.path.join(os.getcwd(), os.path.expanduser(cwd))) if cwd else None,
+        cwd=physical_cwd,
         env=env,
         home=home,
         scratchpad=scratchpad,
+    )
+    # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
+    exact_cleanup = _literal_worktree_remove(command, resolution.targets, cwd) or frozenset()
+    # The new delegation rule takes just one direct literal invocation. Do
+    # not inherit the other exact routes' loop and multi-command allowance.
+    literal = (
+        _literal_remove_path(command.strip(" \t\n"), cwd=cwd)
+        if exact_cleanup and len(resolution.targets) == 1 and _cleanup_git_env_known(env)
+        else None
     )
     verdict = classify_targets(
         resolution.targets,
@@ -4755,8 +5083,12 @@ def classify_bash(
         blind=resolution.blind,
         globstar=resolution.globstar,
         python_removals=resolution.python_removals,
-        # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
-        exact_cleanup=_literal_worktree_remove(command, resolution.targets, cwd) or frozenset(),
+        exact_cleanup=exact_cleanup,
+        single_literal_cleanup=(
+            literal is not None
+            and literal in exact_cleanup
+            and not (physical_cwd and _under(physical_cwd, literal))
+        ),
     )
     if not resolution.vanished_delete_operands:
         return verdict

@@ -10,11 +10,15 @@ useful for watching it in the foreground while debugging.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
+from contextlib import suppress
+from pathlib import Path
 from types import FrameType
 
 from local_operator import procname
+from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.secrets.broker import IDLE_SHUTDOWN_S, run_broker
 
 
@@ -33,6 +37,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bind", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--successor-of", type=int, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    # Anchor relative CLI/env paths with ``os.path.abspath`` (never
+    # ``Path.resolve``, which would rewrite macOS ``/var/folders`` symlinks and
+    # alter ``_runtime_fallback_dir``'s socket digest), then shed any inherited
+    # working directory so even manual ``python -m local_operator.secrets.brokerd``
+    # launches never pin a caller's worktree or temporary directory open.
+    bind_path = Path(os.path.abspath(args.bind)) if args.bind else None
+    env_cfg = os.environ.get(CONFIG_DIR_ENV)
+    base = Path(os.path.abspath(env_cfg)) if env_cfg and not os.path.isabs(env_cfg) else None
+    with suppress(OSError):
+        os.chdir(os.path.abspath(os.sep))
 
     def _terminate(signum: int, frame: FrameType | None) -> None:
         """Turn SIGTERM into the same clean path as Ctrl-C.
@@ -56,11 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     # carries only the family name.
     procname.brand_this_process()
 
-    from pathlib import Path
-
     return run_broker(
+        base,
         idle_shutdown_s=args.idle_shutdown,
-        bind_path=Path(args.bind) if args.bind else None,
+        bind_path=bind_path,
         predecessor_pid=args.successor_of,
     )
 

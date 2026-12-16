@@ -645,10 +645,22 @@ def test_openai_astra_long_context_prices_entire_request(count: int, expected: f
     assert cost_for_usage("openai", model, usage) == pytest.approx(expected)
 
 
-@pytest.mark.parametrize(("count", "expected"), [(272_000, 0.169), (272_001, 0.288004)])
-def test_default_sol_uses_its_documented_long_context_price(count: int, expected: float) -> None:
-    model = get_model_info("openai", "gpt-6.2-sol")
+@pytest.mark.parametrize(
+    ("model_id", "count", "tier", "expected"),
+    [
+        ("gpt-6.2-sol", 272_000, "default", 0.169),
+        ("gpt-6.2-sol", 272_001, "default", 0.288004),
+        ("gpt-6.3-astra", 272_000, "default", 0.676),
+        ("gpt-6.3-astra", 300_000, "default", 1.6),
+        ("gpt-6.3-astra", 300_000, "fast", 3.2),
+    ],
+)
+def test_openai_defaults_use_their_documented_tier_prices(
+    model_id: str, count: int, tier: Literal["default", "fast"], expected: float
+) -> None:
+    model = get_model_info("openai", model_id)
     usage = Usage(
+        openai_service_tier=tier,
         input_tokens=count,
         output_tokens=10_000,
         cache_read_tokens=250_000,

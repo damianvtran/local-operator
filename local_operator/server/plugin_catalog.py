@@ -30,6 +30,7 @@ _SETUP: dict[str, PluginSetupAction] = {
     "posthog": "oauth",
     "hubspot": "provider_setup",
     "minerva": "oauth",
+    "pergamon": "oauth",
     "notion": "oauth",
     "atlassian": "oauth",
     "sentry": "oauth",
@@ -40,6 +41,36 @@ _SETUP: dict[str, PluginSetupAction] = {
     "vercel": "provider_setup",
     "figma": "provider_setup",
     "google-developer-knowledge": "provider_setup",
+    "cloudflare": "oauth",
+    "datadog": "oauth",
+    "asana": "provider_setup",
+    "canva": "oauth",
+    "dropbox": "oauth",
+    "box": "provider_setup",
+    "intercom": "oauth",
+    "zapier": "oauth",
+    "salesforce": "provider_setup",
+    "zoom": "provider_setup",
+    "airtable": "oauth",
+    "monday": "oauth",
+    "clickup": "oauth",
+    "trello": "oauth",
+    "granola": "oauth",
+    "fireflies": "oauth",
+    "miro": "oauth",
+    "docusign": "provider_setup",
+    "paypal": "oauth",
+    "square": "oauth",
+    "shopify": "provider_setup",
+    "plaid": "provider_setup",
+    "webflow": "oauth",
+    "netlify": "oauth",
+    "wix": "oauth",
+    "grafana-cloud": "oauth",
+    "pagerduty": "provider_setup",
+    "snowflake": "provider_setup",
+    "databricks": "provider_setup",
+    "amplitude": "oauth",
 }
 
 
@@ -60,6 +91,35 @@ class DesktopPlugins(BaseModel):
     items: list[DesktopPlugin]
 
 
+def _select_template_urls(spec: PluginMcpSpec) -> tuple[str, frozenset[str]] | None:
+    """Resolve a single ``select`` ``url_template`` field into ``(default_url, allowed_urls)``.
+
+    Used for regional connectors such as Datadog whose curated manifest ships a
+    select-backed URL template (e.g. ``https://${DATADOG_MCP_HOST}/v1/mcp``):
+    desktop installs write the default regional URL, while installed-state
+    matching still recognizes any official regional option edited into
+    ``mcp.json`` and refuses arbitrary third-party hosts.
+    """
+    if not spec.url or "${" not in spec.url or len(spec.config_fields) != 1:
+        return None
+    field = spec.config_fields[0]
+    if (
+        field.kind != "select"
+        or field.target != "url_template"
+        or not field.default
+        or field.default not in field.options
+    ):
+        return None
+    token = f"${{{field.key}}}"
+    if token not in spec.url:
+        return None
+    default_url = spec.url.replace(token, field.default)
+    allowed = frozenset(spec.url.replace(token, option) for option in field.options)
+    if any("${" in candidate for candidate in allowed):
+        return None
+    return default_url, allowed
+
+
 def _spec(plugin_id: str) -> PluginManifest:
     manifest = get_curated_plugin(plugin_id)
     if manifest is None:
@@ -77,16 +137,53 @@ def _spec(plugin_id: str) -> PluginManifest:
                 ),
             }
         )
+    if plugin_id == "paypal":
+        # Keep catalog_data.json's legacy SSE spec untouched for existing CLI/store
+        # callers; the desktop shelf installs PayPal's Streamable HTTP OAuth endpoint.
+        return manifest.model_copy(
+            update={
+                "mcp": PluginMcpSpec(
+                    server_name="paypal",
+                    transport="http",
+                    url="https://mcp.paypal.com/mcp",
+                    oauth=True,
+                ),
+            }
+        )
+    if manifest.mcp is not None and (resolved := _select_template_urls(manifest.mcp)) is not None:
+        default_url, _ = resolved
+        return manifest.model_copy(
+            update={
+                "mcp": manifest.mcp.model_copy(update={"url": default_url, "config_fields": []}),
+            }
+        )
     return manifest
 
 
-def _matches(raw: Any, spec: PluginMcpSpec) -> bool:
+def _allowed_urls(plugin_id: str, spec: PluginMcpSpec) -> frozenset[str]:
+    # Prefer official regional variants from the packaged curated manifest when
+    # the desktop shelf resolved a select-backed URL template (e.g. Datadog).
+    curated = get_curated_plugin(plugin_id)
+    if curated is not None and curated.mcp is not None:
+        resolved = _select_template_urls(curated.mcp)
+        if resolved is not None and spec.url in resolved[1]:
+            return resolved[1]
+    return frozenset({spec.url}) if spec.url is not None else frozenset()
+
+
+def _matches(raw: Any, spec: PluginMcpSpec, *, allowed_urls: frozenset[str] | None = None) -> bool:
     # Match the endpoint and auth identity, not mutable enablement/tool filters.
     # A name, or even a name and URL, is insufficient evidence of ownership.
+    urls = (
+        allowed_urls
+        if allowed_urls is not None
+        else (frozenset({spec.url}) if spec.url is not None else frozenset())
+    )
     return (
         isinstance(raw, dict)
         and raw.get("type") == spec.transport
-        and raw.get("url") == spec.url
+        and isinstance(url := raw.get("url"), str)
+        and url in urls
         and raw.get("headers", {}) == spec.headers
         and raw.get("auth") == {"type": "oauth" if spec.oauth else "apikey"}
         and raw.get("oauth") is None
@@ -142,7 +239,9 @@ class _Shelf:
 
     def installed(self, plugin_id: str, spec: PluginMcpSpec) -> bool:
         raw = self.declarations.get(spec.server_name, {}).get(str(self.global_path))
-        return self.has_provenance(plugin_id, spec.server_name) and _matches(raw, spec)
+        return self.has_provenance(plugin_id, spec.server_name) and _matches(
+            raw, spec, allowed_urls=_allowed_urls(plugin_id, spec)
+        )
 
     def document(self) -> DesktopPlugins:
         items = []

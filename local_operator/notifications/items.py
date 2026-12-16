@@ -54,7 +54,10 @@ LIST_LIMIT_DEFAULT = 50
 
 
 def open_asks(
-    config_dir: Path | str, *, lapsed_visible_ms: int | None = None
+    config_dir: Path | str,
+    *,
+    lapsed_visible_ms: int | None = None,
+    unreadable: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Every OPEN ask across sessions, newest first, from the derived index.
 
@@ -67,6 +70,8 @@ def open_asks(
     kwargs: dict[str, Any] = {}
     if lapsed_visible_ms is not None:
         kwargs["lapsed_visible_ms"] = lapsed_visible_ms
+    if unreadable is not None:
+        kwargs["unreadable"] = unreadable
     rows = ask_store.index_asks(config_dir, include_orphans=True, **kwargs)
     return [
         row
@@ -797,6 +802,40 @@ def unread_waiting_count(config_dir: Path | str, store: NotificationStore) -> in
     return _waiting_counts(open_asks(config_dir), store)[1]
 
 
+def session_attention_with_urgent(
+    config_dir: Path | str, asks: Sequence[Mapping[str, Any]]
+) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int]]:
+    """Sidebar facts for the whole fleet, including high-priority notice timestamps.
+
+    Only open questions compete for position. A notification's read mark and
+    the completion receipt are independent: neither settles the question.
+    """
+    from local_operator.asks import store as ask_store
+
+    counts_by_id: dict[str, int] = {}
+    opened: dict[str, int] = {}
+    for row in asks:
+        # Match conversation_only on live/cold projections. Native requests
+        # still belong to the inbox, but have no answer card in this session.
+        if ask_store.is_lapsed(row.get("status")) or ask_store.is_native_bridge_request(row):
+            continue
+        sid = str(row.get("session_id") or "")
+        counts_by_id[sid] = counts_by_id.get(sid, 0) + 1
+        at = int(row.get("created_at") or 0)
+        if at > opened.get(sid, 0):
+            opened[sid] = at
+    _, notified, urgent = NotificationStore(config_dir).session_attention_facts()
+    return counts_by_id, opened, notified, urgent
+
+
+def session_attention(
+    config_dir: Path | str, asks: Sequence[Mapping[str, Any]]
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Backwards-compatible 3-tuple view of :func:`session_attention_with_urgent`."""
+    counts_by_id, opened, notified, _urgent = session_attention_with_urgent(config_dir, asks)
+    return counts_by_id, opened, notified
+
+
 def counts(
     config_dir: Path | str,
     store: NotificationStore | None = None,
@@ -917,7 +956,11 @@ def list_page(
         "high_water": high_water,
     }
     if include_session_counts:
-        answer["session_counts"] = store.session_counts(through_seq=high_water)
+        (
+            answer["session_counts"],
+            answer["agent_unread_at_ms"],
+            answer["agent_urgent_at_ms"],
+        ) = store.session_attention_facts(through_seq=high_water)
     # ``waiting`` rides the FIRST page only (no cursor): asks are not paged, so
     # a second page repeating them would double-render the pinned group. Not
     # under ``state=dismissed`` (an open ask cannot be dismissed through the

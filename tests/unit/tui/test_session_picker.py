@@ -386,6 +386,7 @@ def test_the_repaint_signature_covers_every_field_the_rows_render() -> None:
     assert "last_user_at" in excluded
     # A typed Team Not Attached claim changes the inbox, never picker pixels.
     assert "remote_team_restore" in excluded
+    assert "remote_reply" in excluded  # Desktop-only; no picker decoration or ordering.
 
 
 def test_a_draining_record_reaches_the_catalogue_row_and_its_words(

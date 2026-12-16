@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.harness_import_detail",
-  "history_sha256": "33bfb43d3d0530b5779130ad4874fabf045e60fabae838c5315a66453b6a7f90",
+  "history_sha256": "298c53ef3045d49d6eed5dc2335c7eb81cdde169ebb25db253345ada144e9b20",
   "entries": [
     {
       "locale": "zh-CN",
@@ -102,6 +102,68 @@
       },
       "status": "passed",
       "note": "Round 2 copy: 2 corrected values; 13/15 PR keys and all 3 inherited keys byte-identical to round 1. UTF-8, ICU and render checks passed; no terminal shaping claim."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "7219d0875783e1e94022c008dca07ff7c5bafccc03645391fa2af0233cd01d75",
+      "context_sha256": "f342c9ea1802043723de878c97bc723d44aa6e7c8b4efd3683d854e65f4705f1",
+      "target_sha256": "0bb2dd935120ecb5ec3e22819dbdc964a4acf2aae806f78c492828b27754e478",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "3e65be95cc74",
+        "provenance": "Served model and session supplied by the delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "c0c80eefa225",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "3 new secondary diagnostic keys; 18 inherited values verified unchanged",
+        "audited_keys": [
+          "grokbot_snapshot",
+          "grokbot_incomplete",
+          "grokbot_counts"
+        ]
+      },
+      "status": "passed",
+      "note": "3 Grok Bot diagnostics; 18 inherited values unchanged. Possible vs detected gaps, replay vs history-only, overlapping omissions. ICU, preview/result, fallback, pseudo and wrapping passed. 快照; 条 for messages, 项 for entries; full-width punctuation."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "5c4471191ea6c9d92d0b079bf1e768da937dc86a61ddda86bce1e6f2b73e3f3b",
+      "context_sha256": "ebc06b39106d62f91c011bc6a17aea3dabbf871967889c80ab83f4b440ccebd5",
+      "target_sha256": "84b2e6950e77f1d6db3c2cdec685d1051a1bc09068a249394270d03b1188ca07",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "3e65be95cc74",
+        "provenance": "Served model and session supplied by the delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "c0c80eefa225",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "3 new secondary diagnostic keys; 21 inherited values verified unchanged",
+        "audited_keys": [
+          "grokbot_version",
+          "grokbot_invalid",
+          "grokbot_no_chat"
+        ]
+      },
+      "status": "passed",
+      "note": "3 Grok Bot diagnostics; 21 inherited values unchanged. Unsupported version vs unreadable vs no restorable chat/no conversation. ICU, preview/result, fallback, pseudo and wrapping passed. 快照; full-width punctuation, no extra spaces."
     }
   ]
 }

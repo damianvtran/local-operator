@@ -133,8 +133,12 @@ class FakeConversationClient:
         self.calls.append(("conversation_send", {"conversation_id": conversation_id, **kwargs}))
         return {"id": "bcmsg_1", "seq": 1}
 
-    async def scheduled_create(self, body: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append(("scheduled_create", {"body": body}))
+    async def scheduled_create(
+        self, body: dict[str, Any], *, expected_account_id: str | None = None
+    ) -> dict[str, Any]:
+        self.calls.append(
+            ("scheduled_create", {"body": body, "expected_account_id": expected_account_id})
+        )
         return {"id": "bsch_1", "status": "scheduled"}
 
     async def scheduled_update(
@@ -387,6 +391,7 @@ async def test_desktop_send_and_scheduled_routes_forward_vault_items(desktop_app
         )
         assert r4.status_code == 200, r4.text
         assert conv_client.calls[-1][1]["body"]["vault_items"] == pills
+        assert conv_client.calls[-1][1]["expected_account_id"] is None
 
         # 5. Scheduled update can update vault_items cleanly.
         r5 = await http.patch(

@@ -118,6 +118,7 @@ import base64
 import codecs
 import functools
 import json
+import math
 import re
 import urllib.parse
 from contextlib import contextmanager
@@ -2500,7 +2501,14 @@ def _base64_value_guard(match: Match[str]) -> bool:
 #: alphabet, and dropping the digit discriminator is the change this table already
 #: measured and refused (see ``_VENDOR_TAIL``). That residual is recorded, not
 #: closed.
-_VENDOR_TAIL_IS_A_NAME = re.compile(r"[a-z]+(?:[-_/][a-z]+)+(?:=\S*)?")
+#:
+#: A single trailing ``/`` on an all-lowercase separator-joined path or route
+#: (e.g. ``fixtures/npm-ab/cdab/``, ``services/fal-my-route/``) is still a NAME,
+#: just like the same path without the trailing slash. Keeping ``/`` and
+#: ``=\S*`` mutually exclusive preserves masking for ``<path>/=<value>``;
+#: uppercase letters, digits, base64 ``+``, doubled ``//``, and 16+ letter
+#: unbroken words all stay masked.
+_VENDOR_TAIL_IS_A_NAME = re.compile(r"[a-z]+(?:[-_/][a-z]+)+(?:/|=\S*)?")
 
 #: A SINGLE lowercase word of 8-15 letters is a NAME too. Sixteen or more letters is outside
 #: this form and keeps its mask: the corpus pins an ``pk-`` prefix plus sixteen letters,
@@ -2615,6 +2623,11 @@ def _is_vendor_token(value: str) -> bool:
     """
     match = _VENDOR_PATTERN.search(value)
     return match is not None and _vendor_tail_guard(match)
+
+
+def is_vendor_prefixed_token(value: str) -> bool:
+    """Whether ``value`` contains a vendor-issued token (prefix + opaque tail)."""
+    return _is_vendor_token(value)
 
 
 #: An ENVIRONMENT-VARIABLE (or secret-store NAME) spelling: capitals, digits and
@@ -3092,6 +3105,138 @@ def _client_inline_password_guard(match: Match[str]) -> bool:
     return words[-1].lower() != "kubectl"
 
 
+#: Strong issuer-prefixed credential token patterns checked against lookup keys
+#: inside :func:`is_program_auth_lookup` so a literal key passed to a helper call
+#: or subscript still stays masked and blocked.
+_AUTH_LOOKUP_STRONG_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|"
+    r"sk-ant-[A-Za-z0-9_\-]{12,}|sk-proj-[A-Za-z0-9_\-]{12,}|"
+    r"sk-or-v1-[A-Za-z0-9_\-]{16,}|"
+    r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"glpat-[A-Za-z0-9_\-]{16,}|"
+    r"xox[baprs]-[A-Za-z0-9\-]{16,}|"
+    r"AIza[0-9A-Za-z_\-]{30,}|"
+    r"wandb_v1_[A-Za-z0-9_\-]{20,}"
+    r")$"
+)
+_AUTH_LOOKUP_PLAIN_SLUG_RE = re.compile(r"^[a-z]+(?:[-_][a-z]+)+$")
+_AUTH_LOOKUP_REPEATED_FILLER_RE = re.compile(r"^[xX*._0-9\-]+$")
+_AUTH_LOOKUP_LONG_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+
+# ``npmrc-auth-token`` also sees the suffix of longer identifiers in source code
+# (for instance ``vault_auth`` assigned a config lookup). Only discount a
+# complete single-key call or subscript lookup ending on the same line (LF or
+# CRLF), never a literal, a non-empty fallback, or a prefix of a run that might
+# carry another credential without whitespace.
+_AUTH_LOOKUP_RE = re.compile(
+    r"""[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*(?:(?P<call>\()|\[)"""
+    r"""(?P<quote>['"])(?P<key>[a-zA-Z_][\w.-]*)(?P=quote)(?(call)\)|\])"""
+    # A literal fallback can follow the first whitespace. Require the end of
+    # the line/expression, allowing only an empty default and an optional next
+    # keyword argument in a separate run (so the scanner still sees it).
+    r"(?:[ \t]+or[ \t]+\{\})?\)*"
+    r"(?:,?[ \t]*(?:\r?\n|$)|,(?=[ \t]+[a-zA-Z_]\w*[ \t]*=(?!=)))"
+)
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = len(text)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def _auth_lookup_key_looks_like_secret_literal(value: str) -> bool:
+    """Whether an auth-lookup key string itself resembles a secret literal."""
+    if _AUTH_LOOKUP_STRONG_PREFIX_RE.match(value) or is_vendor_prefixed_token(value):
+        return True
+    if len(value) < 16:
+        return False
+    if _AUTH_LOOKUP_PLAIN_SLUG_RE.match(value):
+        return False
+    lowered = value.lower()
+    if (
+        len(set(lowered)) <= 3
+        or (_AUTH_LOOKUP_REPEATED_FILLER_RE.match(value) and len(set(lowered)) <= 4)
+        or "xxx" in lowered
+        or "***" in value
+    ):
+        return False
+    if _AUTH_LOOKUP_LONG_HEX_RE.match(value) and _shannon_entropy(value) >= 2.8:
+        return True
+    has_lower = any(c.islower() for c in value)
+    has_upper = any(c.isupper() for c in value)
+    has_digit = any(c.isdigit() for c in value)
+    has_symbol = any(not c.isalnum() for c in value)
+    classes = sum((has_lower, has_upper, has_digit, has_symbol))
+    entropy = _shannon_entropy(value)
+    if has_digit and classes >= 2 and entropy >= 3.2:
+        return True
+    if len(value) >= 20 and has_lower and has_upper and entropy >= 3.5:
+        return True
+    return False
+
+
+def is_program_auth_lookup(match: Match[str]) -> bool:
+    """Whether an ``npmrc-auth-token`` match is a benign program lookup expression.
+
+    Shared across ``redaction_shapes``, ``guardrails.git_secrets``, and
+    ``harness.artifact_integrity`` so all three surfaces agree on program
+    lookups while keeping bare ``_auth`` and registry-scoped ``_authToken``
+    entries, literal fallbacks, and secret-shaped lookup keys masked & blocked.
+    """
+    start = match.start()
+    if not start or not (match.string[start - 1].isalnum() or match.string[start - 1] == "_"):
+        return False  # Bare and registry-scoped keys remain authoritative.
+    # The shared shape's value (group 2) stops at whitespace; inspect the rest
+    # of the same line from that exact offset rather than trusting a truncated
+    # expression.
+    lookup = _AUTH_LOOKUP_RE.match(match.string, match.start(2))
+    if not lookup:
+        return False
+    return not _auth_lookup_key_looks_like_secret_literal(lookup.group("key"))
+
+
+def _npmrc_auth_token_guard(match: Match[str]) -> bool:
+    """Keep real ``.npmrc`` auth tokens masked; release benign program lookups."""
+    return not is_program_auth_lookup(match)
+
+
+#: The assignment scanner reads a colon inside a raw workflow check as a binding
+#: and can register the entire regex tail. Prove the *literal*, not just a word
+#: or a credential-shaped key: only the fixed GitHub Actions permission and a
+#: closed set of anchors, whitespace and boundaries, between matching quotes.
+_PERMISSION_PREFIX = re.compile(
+    r"(?<![^\s(,=])r(?P<quote>[\"'])(?:\(\?m\))?(?:\^|\\A)(?:\\s[*+?]?)?(?:\\b)?id-token\Z"
+)
+_LONGEST_PERMISSION_PREFIX = len(r'r"(?m)\A\s*\bid-token')
+_PERMISSION_VALUE = re.compile(r"(?:\\s[*+?]?)?write(?:\\b|(?:\\b)?(?:\\s[*+?]?)?(?:\$|\\Z))")
+
+
+def _is_permission_pattern(match: Match[str]) -> bool:
+    """Recognize a complete source expression, never a prefix of the greedy value."""
+    if match.group("separator") != ":" or match.group(3):
+        return False
+    if not _PERMISSION_VALUE.fullmatch(match.group(4)):
+        return False
+    # An escape like \A or \b can glue its letter to the scanner's name. Prove
+    # the exact key back from the colon instead, keeping the lookbehind on the
+    # original string so an identifier or 'fr' cannot supply the raw prefix.
+    colon = match.end("name")
+    text = match.string
+    prefix = _PERMISSION_PREFIX.search(text, max(0, colon - _LONGEST_PERMISSION_PREFIX), colon)
+    if prefix is None:
+        return False
+    end = match.end(4)
+    return text.startswith(prefix["quote"], end) and (
+        end + 1 == len(text) or text[end + 1] in ",) \t\r\n"
+    )
+
+
 def _assignment_value_guard(match: Match[str]) -> bool:
     """The checks both spellings of the named-assignment rule share.
 
@@ -3138,6 +3283,8 @@ def _assignment_value_guard(match: Match[str]) -> bool:
             return False
         if _value_is_a_reference_to_a_credential(match.group(4)):
             return False
+    if _is_permission_pattern(match):
+        return False
     # The VALUE is read the way the NAME is: the rendering's line breaks are line
     # breaks for the judgement too, so what is judged is the run before the first
     # of them while the mask covers the whole run (see
@@ -4727,8 +4874,9 @@ CREDENTIAL_SHAPES: tuple[Shape, ...] = (
             # A quote INSIDE the token does not end it (round 3's partial-mask class).
             r"(?i)(_auth(?:token)?=)(?=[^\s]{6})([^\s]+(?:[\x27\x22][^\s]+)*)"
         ),
-        r"\1" + REDACTION_MARKER,
+        None,
         2,
+        guard=_npmrc_auth_token_guard,
     ),
     # ``docker login`` with a password on ``-p``. Anchored on ``docker login``
     # because ``-p`` is a PORT on ``docker run`` — the published-port case is in

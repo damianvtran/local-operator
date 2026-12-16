@@ -1560,3 +1560,64 @@ def test_a_real_roll_keeps_the_lineage_marker_through_reregistration(
         f"{roll_module.OLD_EXIT_TIMEOUT_S}s exit wait"
     )
     assert signalled[-1] == ROLL_GRACE_S, "not re-armed for the hold after the exit"
+
+
+def test_hand_off_anchors_relative_bind_path_and_preserves_symlinks(
+    config_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``roll._hand_off`` passes ``os.path.abspath(temp)`` without resolving symlinks."""
+    from local_operator.secrets import roll as roll_module
+
+    work = tmp_path / "roll_work"
+    work.mkdir()
+    real_dir = tmp_path / "real_sock_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_sock_dir"
+    sym_dir.symlink_to(real_dir)
+    monkeypatch.chdir(work)
+
+    seen_args: list[tuple[str, ...]] = []
+
+    def abort_spawn(_base: Path | None, extra: tuple[str, ...]) -> int:
+        seen_args.append(extra)
+        raise RuntimeError("stop after recording")
+
+    rel_temp = Path("sub/broker.next")
+    res_rel = roll_module._hand_off(
+        config_root,
+        canonical=config_root / "broker.sock",
+        canonical_inode=0,
+        sentinel=config_root / "broker.rolling",
+        temp=rel_temp,
+        protocol=PROTOCOL_VERSION,
+        old_pid=12345,
+        old_identity=object(),
+        locked=False,
+        version="0.0.0",
+        spawn=abort_spawn,
+        ready_timeout=0.1,
+        before_switch=None,
+        store_error=RuntimeError,
+    )
+    assert res_rel.status == "failed" and res_rel.code == "spawn"
+    assert seen_args[-1] == ("--bind", os.path.abspath(rel_temp), "--successor-of", "12345")
+
+    sym_temp = sym_dir / "broker.next"
+    res_sym = roll_module._hand_off(
+        config_root,
+        canonical=config_root / "broker.sock",
+        canonical_inode=0,
+        sentinel=config_root / "broker.rolling",
+        temp=sym_temp,
+        protocol=PROTOCOL_VERSION,
+        old_pid=12345,
+        old_identity=object(),
+        locked=False,
+        version="0.0.0",
+        spawn=abort_spawn,
+        ready_timeout=0.1,
+        before_switch=None,
+        store_error=RuntimeError,
+    )
+    assert res_sym.status == "failed" and res_sym.code == "spawn"
+    assert seen_args[-1] == ("--bind", str(sym_temp), "--successor-of", "12345")

@@ -226,6 +226,7 @@ def adopt_skill(
             expected_tree_hash=tree.tree_hash,
             snapshot=captured["snapshot"],
             expected_policy_revision=policy.revision,
+            commit_admit=ctx.policy_commit_admit,
             basis=basis,
             carried_paths=tuple(
                 str(row.get("local_path") or row["path"])

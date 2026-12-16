@@ -57,7 +57,10 @@ from local_operator.harness.message_types import (
     SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
     TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
 )
-from local_operator.harness.rows import is_visible_transcript_row
+from local_operator.harness.rows import (
+    is_internal_transcript_notice,
+    is_visible_transcript_row,
+)
 from local_operator.harness.types import (
     ATTACHMENT_KINDS,
     CACHE_DIAGNOSTICS_ID_KEY,
@@ -101,11 +104,17 @@ from local_operator.session.runtime.engagement import (  # noqa: F401
     TRANSCRIPT_FILENAME,
     durable_conversation_path,
 )
-from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE, SessionSpend
+from local_operator.session.spend import (
+    SESSION_SPEND_CUSTOM_TYPE,
+    SessionSpend,
+    spend_boundary,
+)
 from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 
 if TYPE_CHECKING:
     from local_operator.session.history_window import _DisplayWindowCache
+    from local_operator.session.input_classifiers import ProfileTrustFold
+    from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +286,9 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         # ``video.records.VIDEO_JOB_CUSTOM_TYPE`` by a unit test (the
         # ``stt.sidecar`` drift rule: this module does not import the writer).
         "video_job_v1",
+        # Music observation and upload receipts likewise never mark a session active.
+        "music_job_v1",
+        "music_reference_v1",
         # The audio lane's post-cancel settlement record (``local_operator.
         # audiogen.settle``): a job that refused a mid-flight cancel finishes
         # minutes later, so the row lands while the user is away. Bookkeeping
@@ -756,6 +768,8 @@ def _skeleton(entry: "TranscriptEntry") -> "TranscriptEntry | None":
         for key in ("role", "kind", "custom_type", "tool_name", "tool_call_id", "usage")
         if key in payload
     }
+    if "spend_session_id" in payload:
+        kept["spend_session_id"] = payload["spend_session_id"]
     if payload.get(LOST_USAGE_KEY):
         kept[LOST_USAGE_KEY] = payload[LOST_USAGE_KEY]
     small_provider: dict[str, Any] = {}
@@ -829,6 +843,9 @@ class _PrefixSaveSnapshot:
     skip_bytes: int
     residue_bytes: int
     first_context_tokens: int
+    profile_trust_fold: ProfileTrustFold | None
+    input_driver: str | None
+    input_driver_known: bool
     _residue_zlib: bytes | None
     _residue_cache: list[TranscriptEntry] | None
 
@@ -860,6 +877,9 @@ def _snapshot_prefix_for_save(sink: _PrefixSink) -> _PrefixSaveSnapshot:
         skip_bytes=int(sink.skip_bytes),
         residue_bytes=int(sink.residue_bytes),
         first_context_tokens=int(sink.first_context_tokens),
+        profile_trust_fold=sink.profile_trust_fold,
+        input_driver=sink.input_driver,
+        input_driver_known=bool(sink.input_driver_known),
         _residue_zlib=bytes(raw_zlib) if isinstance(raw_zlib, (bytes, bytearray)) else None,
         _residue_cache=list(raw_cache) if raw_cache is not None else None,
     )
@@ -1099,6 +1119,10 @@ class _PrefixSink:
         self.offsets = array("Q")
         self.lengths = array("Q")
         self.ids: list[str] = []
+        # User turns can be separated by thousands of tool results. Keep raw
+        # positions, not bodies or a policy about which turns count as chrome.
+        self.user_indices = array("Q")
+        self.user_index_complete = True
         #: Entry time of each prefix row, parallel to ``ids`` (8 bytes/row).
         #: WHY: a compaction's preserved user turns sit BEFORE its anchor, so
         #: the display page hoists prefix rows and must stamp their true entry
@@ -1128,10 +1152,44 @@ class _PrefixSink:
         self.residue_bytes = 0
         self.first_context_tokens = 0
         self.admitted_command_ids: set[str] = set()
+        # Exact O(1) prefix folds for ``Session._reconstruct_profile_trust``
+        # and ``Session._reconstruct_input_driver`` so resumed sessions never
+        # materialise the dropped prefix to answer either boot/turn probe.
+        self._pt_known = True
+        self._pt_has_record = False
+        self._pt_record_tainted = False
+        self._pt_untrusted_since_assistant = False
+        self._pt_legacy_tainted = False
+        self.input_driver: str | None = None
+        self.input_driver_known = True
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
+        from local_operator.session.attention import ATTENTION_CUSTOM_TYPE
+        from local_operator.session.input_classifiers import (
+            INPUT_SURFACES,
+            _input_surface_of,
+            _profile_input_class,
+        )
 
         self._sources = (entry_is_taint_source, entry_is_community_source)
+        self._attention_custom_type = ATTENTION_CUSTOM_TYPE
+        self._input_surfaces = INPUT_SURFACES
+        self._input_surface_of = _input_surface_of
+        self._profile_input_class = _profile_input_class
+
+    @property
+    def profile_trust_fold(self) -> ProfileTrustFold | None:
+        """4-bool summary of ``_reconstruct_profile_trust`` over the prefix, or ``None``."""
+        if not self._pt_known:
+            return None
+        from local_operator.session.input_classifiers import ProfileTrustFold
+
+        return ProfileTrustFold(
+            has_record=self._pt_has_record,
+            record_tainted=self._pt_record_tainted,
+            untrusted_since_assistant=self._pt_untrusted_since_assistant,
+            legacy_tainted=self._pt_legacy_tainted,
+        )
 
     @property
     def positions(self) -> dict[str, int]:
@@ -1145,6 +1203,12 @@ class _PrefixSink:
     @positions.setter
     def positions(self, value: dict[str, int]) -> None:
         self._positions = value
+
+    def last_position(self, entry_id: str) -> int | None:
+        """A one-off join must not allocate a journal-sized dict just for one key."""
+        if self._positions is not None:
+            return self._positions.get(entry_id)
+        return next((i for i in reversed(range(len(self.ids))) if self.ids[i] == entry_id), None)
 
     @property
     def entry_ids_set(self) -> set[str]:
@@ -1185,6 +1249,10 @@ class _PrefixSink:
         sink.lengths = loaded.lengths
         sink.ts = loaded.ts
         sink.ids = loaded.ids
+        # A v1 sidecar knows only the last user. Reconstruct the sparse index
+        # newest first, and only as far as readers actually walk.
+        sink.user_indices = array("Q")
+        sink.user_index_complete = loaded.latest_user is None
         sink._positions = None
         sink._entry_ids_set = None
         sink.compactions = [
@@ -1219,6 +1287,23 @@ class _PrefixSink:
         sink.residue_bytes = loaded.residue_bytes
         sink.first_context_tokens = loaded.first_context_tokens
         sink.admitted_command_ids = loaded.admitted_command_ids
+        pt_fold = getattr(loaded, "profile_trust_fold", None)
+        if pt_fold is not None:
+            sink._pt_known = True
+            sink._pt_has_record = bool(pt_fold.has_record)
+            sink._pt_record_tainted = bool(pt_fold.record_tainted)
+            sink._pt_untrusted_since_assistant = bool(pt_fold.untrusted_since_assistant)
+            sink._pt_legacy_tainted = bool(pt_fold.legacy_tainted)
+        else:
+            sink._pt_known = False
+            sink._pt_has_record = False
+            sink._pt_record_tainted = False
+            sink._pt_untrusted_since_assistant = False
+            sink._pt_legacy_tainted = False
+        sink.input_driver_known = bool(getattr(loaded, "input_driver_known", False))
+        sink.input_driver = (
+            getattr(loaded, "input_driver", None) if sink.input_driver_known else None
+        )
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
 
@@ -1245,12 +1330,65 @@ class _PrefixSink:
             self.has_message = True
             if payload.get("role") == "assistant":
                 self.has_assistant = True
+            if payload.get("role") == "user":
+                self.user_indices.append(idx)
             if payload.get("kind") == CUSTOM_KIND_CUSTOM and custom_type:
                 self.injection_ids.add(entry.id)
         if not is_bookkeeping_entry(entry):
             self.has_non_bookkeeping = True
             if not custom_type:
                 self.has_channel_activity = True
+        # Update the profile-trust and input-driver folds BEFORE the early
+        # returns below (keep-set customs, taint sources, and compactions).
+        if entry.type == ENTRY_CUSTOM:
+            if custom_type == PROFILE_TRUST_CUSTOM_TYPE:
+                self._pt_has_record = True
+                details = payload.get("details")
+                flag = details.get("untrusted") if isinstance(details, Mapping) else None
+                self._pt_record_tainted = (not isinstance(flag, bool)) or flag
+            elif custom_type == self._attention_custom_type:
+                details = payload.get("details")
+                origin = details.get("origin") if isinstance(details, Mapping) else None
+                if isinstance(origin, str) and origin in self._input_surfaces:
+                    self.input_driver = origin
+        elif entry.type == ENTRY_MESSAGE:
+            role = payload.get("role")
+            if role == "tool":
+                # Both reconstructions ignore tool messages (and any corrupt row
+                # that fails _entry_to_message is also a no-op), so avoid
+                # allocating Message objects on the dominant prefix row type.
+                pass
+            elif role == "assistant":
+                # Assistant rows never stamp input_driver and only clear
+                # ``untrusted_since_assistant`` in the legacy fold. When it is
+                # already False, clearing is a no-op whether the row parses or
+                # fails; validate only on the rare True->False transition so
+                # corrupt assistant rows keep exact parity with _entry_to_message.
+                if self._pt_untrusted_since_assistant:
+                    msg = _entry_to_message(entry)
+                    if msg is not None and getattr(msg, "role", None) == "assistant":
+                        self._pt_untrusted_since_assistant = False
+            else:
+                msg = _entry_to_message(entry)
+                if msg is not None:
+                    msg_role = getattr(msg, "role", None)
+                    if msg_role == "user":
+                        stamped = self._input_surface_of(msg)
+                        if stamped is not None:
+                            self.input_driver = stamped
+                    if msg_role == "tool":
+                        pass
+                    elif msg_role == "assistant":
+                        self._pt_untrusted_since_assistant = False
+                    else:
+                        kind = self._profile_input_class(msg)
+                        if kind == "untrusted":
+                            if self._pt_has_record:
+                                self._pt_record_tainted = True
+                            self._pt_untrusted_since_assistant = True
+                            self._pt_legacy_tainted = True
+                        elif kind == "owner":
+                            self._pt_legacy_tainted = self._pt_untrusted_since_assistant
         residue = self.residue
         if entry.type == ENTRY_COMPACTION:
             first_kept = payload.get("first_kept_entry_id")
@@ -1294,12 +1432,13 @@ class _PrefixSink:
         new_ts = array("d")
         new_ids: list[str] = []
         remap: dict[int, int] = {}
-        residue_set = set(self.residue_index)
+        indexed_slots = set(self.residue_index)
+        indexed_slots.update(self.user_indices)
         for old_idx in range(len(self.ids)):
             if old_idx in dropped_indices:
                 continue
             new_idx = len(new_ids)
-            if old_idx in residue_set:
+            if old_idx in indexed_slots:
                 remap[old_idx] = new_idx
             new_offsets.append(self.offsets[old_idx])
             new_lengths.append(self.lengths[old_idx])
@@ -1320,6 +1459,8 @@ class _PrefixSink:
         self._residue_cache = new_residue
         self._residue_zlib = None
         self.residue_index = new_residue_index
+        # Only custom rows collapse, but their removal shifts user slots.
+        self.user_indices = array("Q", (remap[i] for i in self.user_indices))
         self._positions = None
         self._entry_ids_set = None
 
@@ -1355,7 +1496,7 @@ def _entry_from_raw_bytes(
             id=str(raw["id"]),
             ts=float(raw.get("ts", 0.0)),
             type=str(raw["type"]),
-            payload=dict(raw.get("payload", {})),
+            payload=_decoded_payload(raw),
             inline_ui_source_version=_parse_inline_ui_version(raw.get("inline_ui_source_version")),
             inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
         )
@@ -1506,6 +1647,17 @@ def _is_loadable_custom_row(line: str, custom_type: str) -> bool:
     return isinstance(payload, dict) and payload.get("custom_type") == custom_type
 
 
+def _decoded_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    # The prefix cache stores (id, ts, type, payload). Carry the writer in
+    # that in-memory projection, but never in the strict on-disk Message
+    # schema: older readers ignore new envelope fields, not message fields.
+    payload = dict(raw.get("payload", {}))
+    writer = raw.get("spend_session_id")
+    if isinstance(writer, str):
+        payload["spend_session_id"] = writer
+    return payload
+
+
 @dataclass
 class TranscriptEntry:
     """One line of the transcript. ``id`` is stable and referenced by
@@ -1529,6 +1681,10 @@ class TranscriptEntry:
             "type": self.type,
             "payload": self.payload,
         }
+        if "spend_session_id" in self.payload:
+            payload = dict(self.payload)
+            row["spend_session_id"] = payload.pop("spend_session_id")
+            row["payload"] = payload
         if self.inline_ui_source_version is not None:
             row["inline_ui_source_version"] = self.inline_ui_source_version
             if self.inline_ui_source_blocks:
@@ -1549,7 +1705,7 @@ class TranscriptEntry:
                 id=str(raw["id"]),
                 ts=float(raw.get("ts", 0.0)),
                 type=str(raw["type"]),
-                payload=dict(raw.get("payload", {})),
+                payload=_decoded_payload(raw),
                 inline_ui_source_version=_parse_inline_ui_version(
                     raw.get("inline_ui_source_version")
                 ),
@@ -3248,12 +3404,15 @@ def read_latest_custom_entry(
     return None
 
 
-def read_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | None:
+def read_entry_by_id(
+    directory: str | Path, entry_id: str, *, read_only: bool = False
+) -> TranscriptEntry | None:
     """The NEWEST row carrying ``entry_id`` as its transcript entry id, or ``None``.
 
     The by-ID sibling of :func:`read_latest_custom_entry`, with the same two
     guarantees: it NEVER creates the directory (a pure read of another
-    session's journal leaves nothing behind), and it answers with the same
+    session's journal leaves nothing behind; pass ``read_only`` to also
+    forbid restoring a compressed journal in place), and it answers with the same
     parse semantics the walk uses — a malformed line is skipped individually
     and an absent journal answers ``None``.
 
@@ -3274,9 +3433,9 @@ def read_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | 
     encoded = json.dumps(entry_id)
     if encoded != f'"{entry_id}"':
         # An escaped spelling cannot be searched for by bytes; the walk answers.
-        return _walk_entry_by_id(directory, entry_id)
+        return _walk_entry_by_id(directory, entry_id, read_only=read_only)
     needle = b'{"id":' + encoded.encode("utf-8")
-    path = _resolved_transcript_path(directory)
+    path = _resolved_transcript_path(directory, read_only=read_only)
     if path is None:
         return None
     try:
@@ -3302,13 +3461,15 @@ def read_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | 
                         return located[1]
                 index = buf.rfind(needle, 0, index)
             position = start
-    return _walk_entry_by_id(directory, entry_id)
+    return _walk_entry_by_id(directory, entry_id, read_only=read_only)
 
 
-def _walk_entry_by_id(directory: str | Path, entry_id: str) -> TranscriptEntry | None:
+def _walk_entry_by_id(
+    directory: str | Path, entry_id: str, *, read_only: bool = False
+) -> TranscriptEntry | None:
     """Parse-walk fallback for :func:`read_entry_by_id` (re-serialized rows)."""
 
-    path = _resolved_transcript_path(directory)
+    path = _resolved_transcript_path(directory, read_only=read_only)
     if path is None:
         return None
     with path.open("rb") as handle:
@@ -4263,6 +4424,9 @@ class Transcript:
         cwd: str | None = None,
     ) -> None:
         self.directory = Path(directory)
+        # Immutable provenance. Keep this out of replay: prompt and prefix-cache
+        # history belong to the conversation, only accounting starts at the cut.
+        self.spend_boundary = spend_boundary(self.directory)
         self._read_only = read_only
         # THE CREATOR'S WORKING DIRECTORY, recorded at birth beside the created-at
         # sidecar (``creation.CWD_RECORD_NAME``). Only the session factory knows it
@@ -5031,6 +5195,17 @@ class Transcript:
 
             def write() -> tuple[list[TranscriptEntry], tuple[int, int, float]]:
                 rows = build()
+                # Stamp only new commits, never replay or rewrites: the copied
+                # prefix stays byte-identical, and compaction cannot turn old
+                # purchases into local ones. Keep the tag outside model/tool
+                # details and don't mutate callers' prebuilt import rows.
+                if self.spend_boundary is not None:
+                    rows = [
+                        replace(
+                            row, payload={**row.payload, "spend_session_id": self.directory.name}
+                        )
+                        for row in rows
+                    ]
                 source = self._write_entries(rows, preserve_mtime=preserve_mtime)
                 if _file_finish is not None:
                     # Same worker/shield/order lock: cancellation cannot expose
@@ -5155,6 +5330,7 @@ class Transcript:
         *,
         message: str = "",
         is_compacting: Callable[[], bool] = lambda: False,
+        side: SideSnapshot | None = None,
         through_entry_id: str | None = None,
     ) -> tuple[str, bool, str | None]:
         """Copy a committed transcript without racing append or file compaction.
@@ -5304,13 +5480,14 @@ class Transcript:
                         and row.type == ENTRY_CUSTOM
                         and row.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
                     )
+                landed = paired[-1].id if paired else None
                 fork_id = fork_session(
                     self.directory.parent.parent,
                     self.directory.name,
                     message=message,
                     exclude_entry_ids=frozenset(excluded),
+                    side=replace(side, cut_entry_id=landed) if side is not None else None,
                 )
-                landed = paired[-1].id if paired else None
                 return fork_id, bool(excluded), landed
 
             worker = asyncio.create_task(asyncio.to_thread(copy_snapshot))
@@ -5925,6 +6102,7 @@ class Transcript:
         sink.latest_user = prefix_latest_user
         sink.admitted_command_ids = prefix_admitted
         sink.identity = (st.st_ino, st.st_dev)
+        sink.user_indices.reverse()  # same newest-first order as the sidecar fallback
         self._prefix = sink
         self._latest_by_type = dict(prefix_latest_by_type)
         self._latest_custom_entries = dict(prefix_latest_custom)
@@ -6055,6 +6233,7 @@ class Transcript:
             return
         stat = os.stat(self.path) if self._open_folded else os.fstat(handle.fileno())
         sink.identity = (stat.st_ino, stat.st_dev)
+        sink.user_indices.reverse()
         self._prefix = sink
         # Superseded rows left on disk inside the prefix are copied verbatim by
         # ``compact_file``, so they are not bytes a fold can free.
@@ -6234,7 +6413,7 @@ class Transcript:
             yield from list(self._entries)
             return
         self._note_materialisation()
-        yield from self._stream_prefix_rows(0, len(self._prefix.ids))
+        yield from self._stream_prefix_rows(range(len(self._prefix.ids)))
         yield from list(self._entries)
 
     def entry_ids(self) -> set[str]:
@@ -6304,6 +6483,104 @@ class Transcript:
             return False
         return bool(getattr(self._prefix, name))
 
+    def prefix_profile_trust_fold(self) -> ProfileTrustFold | None:
+        """Exact 4-bool profile-trust fold over the dropped prefix, or ``None``.
+
+        Returns ``None`` when eager (no prefix) or when restored from an older
+        v1 sidecar that did not store ``profile_trust_fold``.
+        """
+        if self._prefix is None:
+            return None
+        return self._prefix.profile_trust_fold
+
+    def resolve_prefix_input_driver(self) -> str | None:
+        """Resolve the newest valid input driver in the dropped prefix.
+
+        Fast path (cold open or new-v1 sidecar): returns the O(1) prefix fold
+        with zero disk reads. Fallback (older v1 sidecar without
+        ``input_driver_known``): inspects ``prefix.residue`` in RAM for the
+        newest valid ``completion_attention`` origin and reads only prefix user
+        rows strictly newer than that marker (never a full materialisation).
+        """
+        prefix = self._prefix
+        if prefix is None:
+            return None
+        if prefix.input_driver_known:
+            return prefix.input_driver
+        from local_operator.session.attention import ATTENTION_CUSTOM_TYPE
+        from local_operator.session.input_classifiers import (
+            INPUT_SURFACES,
+            _input_surface_of,
+        )
+
+        residue = prefix.residue
+        residue_index = prefix.residue_index
+        if len(residue) != len(residue_index):
+            raise _StalePrefix(f"{self.path}: prefix residue index length mismatch")
+        attn_idx: int | None = None
+        attn_origin: str | None = None
+        for row, idx in zip(reversed(residue), reversed(residue_index)):
+            if row.type != ENTRY_CUSTOM:
+                continue
+            if row.payload.get("custom_type") != ATTENTION_CUSTOM_TYPE:
+                continue
+            details = row.payload.get("details")
+            origin = details.get("origin") if isinstance(details, Mapping) else None
+            if isinstance(origin, str) and origin in INPUT_SURFACES:
+                attn_idx = idx
+                attn_origin = origin
+                break
+
+        if attn_idx is not None:
+            if prefix.latest_user is None:
+                return attn_origin
+            last_user_pos = prefix.last_position(prefix.latest_user.id)
+            if last_user_pos is not None and last_user_pos <= attn_idx:
+                return attn_origin
+            for entry in self._prefix_users_newest_first(min_exclusive=attn_idx):
+                message = _entry_to_message(entry)
+                if getattr(message, "role", None) != "user":
+                    continue
+                stamped = _input_surface_of(message)
+                if stamped is not None:
+                    return stamped
+            return attn_origin
+
+        for entry in self._prefix_users_newest_first():
+            message = _entry_to_message(entry)
+            if getattr(message, "role", None) != "user":
+                continue
+            stamped = _input_surface_of(message)
+            if stamped is not None:
+                return stamped
+        return None
+
+    def entries_since_ms(self, cutoff_ms: int) -> list[TranscriptEntry]:
+        """Rows needed for a backward timestamp-bounded scan down to ``cutoff_ms``.
+
+        Matches ``wakes.patience.scan_entries``'s exact stop rule
+        (``0 < ts_ms <= cutoff_ms``): when a resident row already satisfies it,
+        returns only the resident suffix (0 prefix reads). Otherwise locates
+        the newest stop row in ``prefix.ts`` (RAM) and reads only the prefix
+        slice strictly newer than it — zero full materialisation.
+        """
+        prefix = self._prefix
+        if prefix is None:
+            return list(self._entries)
+        for row in reversed(self._entries):
+            if 0 < _entry_ts_ms(row) <= cutoff_ms:
+                return list(self._entries)
+        ts_arr = prefix.ts
+        lo = 0
+        for idx in range(len(ts_arr) - 1, -1, -1):
+            ts_ms = int(float(ts_arr[idx]) * 1000)
+            if 0 < ts_ms <= cutoff_ms:
+                lo = idx + 1
+                break
+        if lo >= len(ts_arr):
+            return list(self._entries)
+        return [*self._read_prefix_rows(lo, len(ts_arr)), *self._entries]
+
     def _note_materialisation(self) -> None:
         import inspect
 
@@ -6357,8 +6634,8 @@ class Transcript:
             "transcript: %s changed inode under its prefix; verifying rows by id", self.path
         )
 
-    def _stream_prefix_rows(self, lo: int, hi: int) -> Iterator[TranscriptEntry]:
-        """Prefix rows ``[lo, hi)`` read back by offset, verified by id.
+    def _stream_prefix_rows(self, indices: Iterable[int]) -> Iterator[TranscriptEntry]:
+        """Read the requested slots in caller order on one handle, verified by id.
 
         Each row's bytes must parse to the id the index recorded; anything else
         means the file changed under the index (a foreign replace, an archive
@@ -6366,12 +6643,9 @@ class Transcript:
         """
         prefix = self._prefix
         assert prefix is not None
-        if lo >= hi:
-            return
         with self.path.open("rb") as handle:
             self._verify_prefix_read_source(handle)
-            handle.seek(prefix.offsets[lo])
-            for index in range(lo, hi):
+            for index in indices:
                 handle.seek(prefix.offsets[index])
                 raw = handle.read(prefix.lengths[index])
                 entry = TranscriptEntry.from_json(raw.decode("utf-8"))
@@ -6380,7 +6654,46 @@ class Transcript:
                 yield entry
 
     def _read_prefix_rows(self, lo: int, hi: int) -> list[TranscriptEntry]:
-        return list(self._stream_prefix_rows(lo, hi))
+        return list(self._stream_prefix_rows(range(lo, hi)))
+
+    def _prefix_users_newest_first(self, *, min_exclusive: int = -1) -> Iterator[TranscriptEntry]:
+        """Seek known users directly, extending an incomplete sidecar index on demand.
+
+        When ``min_exclusive >= 0``, yields only user rows at prefix indices
+        strictly greater than ``min_exclusive`` and stops there without marking
+        the whole prefix index complete.
+        """
+        prefix = self._prefix
+        assert prefix is not None
+        known = prefix.user_indices
+        if known:
+            eligible = (
+                [idx for idx in known if idx > min_exclusive] if min_exclusive >= 0 else known
+            )
+            if eligible:
+                yield from filter(_is_user_entry, self._stream_prefix_rows(eligible))
+        if prefix.user_index_complete:
+            return
+        # A warm cache without role metadata still knows the latest raw user.
+        # Its LAST id occurrence is a safe upper bound even for reused ids.
+        if known:
+            start = known[-1] - 1
+        else:
+            assert prefix.latest_user is not None
+            last = prefix.last_position(prefix.latest_user.id)
+            start = last if last is not None else len(prefix.ids) - 1
+        if start <= min_exclusive:
+            return
+        indices = range(start, min_exclusive, -1)
+        for index, entry in zip(indices, self._stream_prefix_rows(indices)):
+            if _is_user_entry(entry):
+                # Record only proven positions, before yielding: a caller stops
+                # on its last match. An interrupted walk can resume below it.
+                if not known or index < known[-1]:
+                    known.append(index)
+                yield entry
+        if min_exclusive < 0:
+            prefix.user_index_complete = True
 
     def recent_entries(self, limit: int) -> list[TranscriptEntry]:
         """The newest ``limit`` entries in append order, without copying the rest.
@@ -6434,6 +6747,12 @@ class Transcript:
         """
         return usages_since_newest_shrink(self._entries)
 
+    def spend_projection(self) -> list[TranscriptEntry]:
+        """All local receipts, even pre-compaction, without loading old bodies."""
+        entries = self.history_projection()
+        cut = self.spend_boundary
+        return entries if cut is None else [entry for entry in entries if cut.owns_entry(entry)]
+
     def all_usage_rows(self) -> list[dict[str, Any]]:
         """Every message entry's ``usage``, oldest first, with NO boundary.
 
@@ -6460,7 +6779,7 @@ class Transcript:
         removing any money (see :func:`lost_money_rows`), so a marker is not a
         reason to claim ``≥``.
         """
-        return lost_money_rows(self.history_projection())
+        return lost_money_rows(self.spend_projection())
 
     def search_spend_rows(self) -> list[dict[str, Any]]:
         """Every ``web_search`` cost this conversation recorded, oldest first.
@@ -6489,7 +6808,7 @@ class Transcript:
         for ``Usage``.
         """
         rows: list[dict[str, Any]] = []
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_MESSAGE:
                 continue
             details = (entry.payload.get("provider_payload") or {}).get("details")
@@ -6540,7 +6859,7 @@ class Transcript:
         are dropped individually, so one bad line cannot hide the rest.
         """
         rows: list[dict[str, Any]] = []
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_CUSTOM:
                 continue
             payload = entry.payload
@@ -6563,6 +6882,11 @@ class Transcript:
         journal deliberately has rows but no marker — recovered history is
         partial by definition, and the combiner degrades it.
         """
+        # Older forks relied on an inherited start marker and wrote no local
+        # one. It proves tracking, not payment. Losing it would backfill a
+        # second purchase from every natively recorded search's tool result.
+        cut = self.spend_boundary
+        inherited_start = False
         for entry in self.history_projection():
             if entry.type != ENTRY_CUSTOM:
                 continue
@@ -6570,7 +6894,15 @@ class Transcript:
             if payload.get("custom_type") != CHANNEL_SPEND_CUSTOM_TYPE:
                 continue
             details = payload.get("details")
-            if isinstance(details, dict) and details.get("kind") == "start":
+            if not isinstance(details, dict):
+                continue
+            if details.get("kind") == "start":
+                if cut is None or cut.legacy_cut is not None or cut.owns_entry(entry):
+                    return True
+                inherited_start = True
+            elif inherited_start and cut is not None and cut.owns_entry(entry):
+                # A newly created branch still writes its own marker. If it
+                # already has native purchases, the copied marker suffices.
                 return True
         return False
 
@@ -6608,7 +6940,7 @@ class Transcript:
           (QA round 1, Q6: ``$0.053   0 images`` was a fabricated zero).
         """
         rows: list[dict[str, Any]] = []
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_MESSAGE:
                 continue
             details = (entry.payload.get("provider_payload") or {}).get("details")
@@ -7107,7 +7439,10 @@ def _pruned_entry(entry: TranscriptEntry, notice: str | dict[str, Any]) -> Trans
             and entry.payload.get("tool_call_id") == notice.get("tool_call_id")
             and entry.payload.get("tool_name") == notice.get("tool_name")
         ):
-            return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=dict(notice))
+            replacement = dict(notice)
+            if "spend_session_id" in entry.payload:
+                replacement["spend_session_id"] = entry.payload["spend_session_id"]
+            return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=replacement)
         return entry
     payload = dict(entry.payload)
     payload["content"] = [TextContent(text=notice).model_dump()]
@@ -7256,6 +7591,11 @@ def usages_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[dict[
     the persistence layer and does not own the harness's models, and the caller
     is already parsing them.
     """
+    return [dict(entry.payload["usage"]) for entry in usage_entries_since_newest_shrink(entries)]
+
+
+def usage_entries_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[TranscriptEntry]:
+    """Keep the journal timestamp beside a seed; provider usage clocks are optional."""
     start = 0
     for index in range(len(entries) - 1, -1, -1):
         entry = entries[index]
@@ -7300,7 +7640,7 @@ def usages_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[dict[
             start = index + 1
             break
     return [
-        dict(entry.payload["usage"])
+        entry
         for entry in entries[start:]
         if entry.type == ENTRY_MESSAGE and isinstance(entry.payload.get("usage"), dict)
     ]
@@ -7479,8 +7819,16 @@ def context_preserved_turn_ids(entries: Sequence[TranscriptEntry]) -> set[str]:
     return set()
 
 
+def _is_audit_message_row(entry: TranscriptEntry) -> bool:
+    # Agent guidance is kept in the journal for model replay, but must not spend
+    # one of the human audit pager's bounded message slots.
+    return entry.type == ENTRY_MESSAGE and not is_internal_transcript_notice(
+        entry.payload.get("custom_type")
+    )
+
+
 def first_message_index(entries: Sequence[TranscriptEntry]) -> int | None:
-    """Index of the journal's first message row, or ``None`` if it has none.
+    """Index of the first audit message row, or ``None`` if there is none.
 
     The audit chain's termination test. Paging stops when a page's window
     reaches this index and NOT before — that is the whole point of the audit
@@ -7488,7 +7836,7 @@ def first_message_index(entries: Sequence[TranscriptEntry]) -> int | None:
     ``start == 0`` that a later edit can quietly redefine.
     """
     for index, entry in enumerate(entries):
-        if entry.type == ENTRY_MESSAGE:
+        if _is_audit_message_row(entry):
             return index
     return None
 
@@ -7524,15 +7872,13 @@ def audit_slice(
     end_index = max(0, min(end_index, len(entries)))
     if prunes is None:
         prunes = collect_prunes(entries)
-    # Walk back over journal rows until ``limit`` MESSAGE rows are in hand.
-    # Non-message rows (customs, prunes, checkpoints) are free to include: they
-    # cost nothing to skip and stopping on them would make the window's size
-    # depend on journal noise rather than on rows the reader sees.
+    # Walk back until ``limit`` audit message rows are in hand. Non-message
+    # entries and typed agent guidance do not determine the window's size.
     start = end_index
     counted = 0
     while start > 0 and counted < limit:
         start -= 1
-        if entries[start].type == ENTRY_MESSAGE:
+        if _is_audit_message_row(entries[start]):
             counted += 1
     # Never BEGIN a window inside a tool group. A tool result row is rendered
     # on the card of the call above it, so a window whose first row is a result
@@ -7543,13 +7889,18 @@ def audit_slice(
     # this walks a handful of rows.
     while start > 0 and start < end_index:
         row = entries[start]
-        if row.type != ENTRY_MESSAGE or str(row.payload.get("role", "")) != "tool":
+        if row.type != ENTRY_MESSAGE or (
+            _is_audit_message_row(row) and row.payload.get("role") != "tool"
+        ):
             break
         start -= 1
     out: list[AgentMessage] = []
     indices: list[int] = []
     for offset in range(start, end_index):
-        message = _replay_row(entries[offset], attachments, prunes)
+        row = entries[offset]
+        if row.type == ENTRY_MESSAGE and not _is_audit_message_row(row):
+            continue
+        message = _replay_row(row, attachments, prunes)
         if message is not None:
             out.append(message)
             indices.append(offset)
@@ -8252,17 +8603,93 @@ def resident_entries(transcript: Any) -> list[TranscriptEntry]:
     return list(method()) if callable(method) else list(transcript.entries())
 
 
-def entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
-    """Every row NEWEST first, reading the dropped prefix only if walked into.
+def _entry_ts_ms(entry: Any) -> int:
+    raw = getattr(entry, "ts", 0)
+    if not raw:
+        return 0
+    return int(float(raw) * 1000)
 
-    For backward "find the newest X" walks that usually stop in the resident
-    suffix: the prefix is materialised (counted) only when the caller keeps
-    iterating past the suffix, which is exactly when eager would have needed it.
-    """
+
+def prefix_entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
+    """Dropped prefix rows newest first, reading only as far back as walked."""
+    if getattr(transcript, "has_prefix", False) is not True:
+        return
+    if isinstance(transcript, Transcript):
+        yield from transcript._stream_prefix_rows(reversed(range(transcript.prefix_rows)))
+    else:
+        # Older embedders can expose a suffix but no indexed reader.
+        yield from reversed(transcript.entries()[: transcript.prefix_rows])
+
+
+def entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
+    """Every row newest first, reading only as far back as the caller walks."""
     yield from reversed(resident_entries(transcript))
-    if getattr(transcript, "has_prefix", False) is True:
-        rows = transcript.entries()
-        yield from reversed(rows[: transcript.prefix_rows])
+    yield from prefix_entries_newest_first(transcript)
+
+
+def prefix_profile_trust_fold(transcript: Any) -> ProfileTrustFold | None:
+    """:meth:`Transcript.prefix_profile_trust_fold` with a ``None`` default for doubles."""
+    method: Callable[[], ProfileTrustFold | None] | None = getattr(
+        transcript, "prefix_profile_trust_fold", None
+    )
+    return method() if callable(method) else None
+
+
+def prefix_input_driver(transcript: Any) -> tuple[bool, str | None]:
+    """Return ``(handled, driver)`` for a transcript's dropped prefix.
+
+    Returns ``(True, driver)`` for :class:`Transcript` (via O(1) prefix fold or
+    bounded older-v1 fallback with zero full materialisation), and
+    ``(False, None)`` for duck-typed test doubles that lack the method.
+    """
+    method: Callable[[], str | None] | None = getattr(
+        transcript, "resolve_prefix_input_driver", None
+    )
+    if callable(method):
+        return (True, method())
+    return (False, None)
+
+
+def entries_since_ms(transcript: Any, cutoff_ms: int) -> list[TranscriptEntry]:
+    """:meth:`Transcript.entries_since_ms` with a duck-typed fallback for doubles."""
+    if isinstance(transcript, Transcript):
+        return transcript.entries_since_ms(cutoff_ms)
+    rows = resident_entries(transcript)
+    if getattr(transcript, "has_prefix", False) is True and not any(
+        0 < _entry_ts_ms(row) <= cutoff_ms for row in reversed(rows)
+    ):
+        return list(transcript.entries())
+    return rows
+
+
+def _is_user_entry(entry: TranscriptEntry) -> bool:
+    payload = getattr(entry, "payload", None) or {}
+    return getattr(entry, "type", None) == ENTRY_MESSAGE and payload.get("role") == "user"
+
+
+def user_entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
+    """Raw user turns, including notices; each routing policy filters its own."""
+    if isinstance(transcript, Transcript):
+        yield from filter(_is_user_entry, reversed(transcript.live_entries()))
+        if transcript.has_prefix:
+            yield from transcript._prefix_users_newest_first()
+    else:
+        yield from filter(_is_user_entry, entries_newest_first(transcript))
+
+
+def newest_entry_by_id(transcript: Any, entry_id: str) -> TranscriptEntry | None:
+    """Join a replay id to the newest durable occurrence, or none for synthetic ids."""
+    if not isinstance(transcript, Transcript) or not transcript.has_prefix:
+        return next((row for row in entries_newest_first(transcript) if row.id == entry_id), None)
+    for row in reversed(transcript.live_entries()):
+        if row.id == entry_id:
+            return row
+    prefix = transcript._prefix
+    assert prefix is not None
+    index = prefix.last_position(entry_id)
+    if index is None:
+        return None
+    return transcript._read_prefix_rows(index, index + 1)[0]
 
 
 def projection_entries(transcript: Any) -> list[TranscriptEntry]:
@@ -8332,10 +8759,11 @@ def _entry_to_message(
         return None
     payload = dict(entry.payload)
     kind = payload.pop("kind", CUSTOM_KIND_MESSAGE)
-    # Producer identity belongs to the transcript envelope, never the Message
+    # Producer and spend identity belong to the transcript, never the Message
     # schema. Leaving it in makes strict Message decoding reject every valid
     # producer row as an unknown field during both replay and admission checks.
     payload.pop("producer_command_id", None)
+    payload.pop("spend_session_id", None)
     # The entry id IS the message id for BOTH kinds — the writer passes
     # ``message.id`` as the entry id and the encoder omits it from the
     # payload, so a custom entry that read its id from the payload would come

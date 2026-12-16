@@ -68,7 +68,10 @@ from local_operator.tui.session_catalog import (  # noqa: E402
     SidebarSettings,
 )
 from local_operator.tui.widgets.assistant import AssistantBlock  # noqa: E402
-from local_operator.tui.widgets.session_sidebar import SessionSidebar  # noqa: E402
+from local_operator.tui.widgets.session_sidebar import (  # noqa: E402
+    _RANK_PINNED,
+    SessionSidebar,
+)
 from local_operator.tui.widgets.transcript import UserBlock  # noqa: E402
 from tests.unit.tui.test_app_pilot import FakeSession, _factory  # noqa: E402
 
@@ -449,7 +452,9 @@ def _serve_fixture_to_app_poll() -> list[str]:
         limit: int | None = None,
         *,
         include_subagents: bool = False,
+        include_temporary: bool = False,
         pinned_hidden_ids: Sequence[str] = (),
+        pinned_off_page: Sequence[str] = (),
     ) -> list[CatalogEntry]:
         # `_entries` already models both arguments the refresh path passes:
         # `include_subagents` by filtering the hidden population, and the
@@ -691,7 +696,7 @@ def _require_pinned_remote(sidebar: Any, pinned_id: str) -> None:
     seed.
     """
     ranks = {entry.id: sidebar._section_of(entry) for entry in sidebar.entries}
-    if ranks.get(pinned_id) != 0:
+    if ranks.get(pinned_id) != _RANK_PINNED:
         raise SystemExit(
             f"the pinned remote row {pinned_id!r} ranks {ranks.get(pinned_id)!r}: "
             "the pin placed it outside `★ Pinned`"
@@ -756,12 +761,23 @@ def _require_merged_bins(sidebar: Any) -> None:
     "no stray heading" passes vacuously on a frame where the rows fell below
     the fold, and a guard that cannot fail refutes nothing.
     """
-    tier = {"header:pinned", "header:active", "header:previous", "header:subagent"}
+    tier = {
+        "header:needs_you",
+        "header:pinned",
+        "header:unread",
+        "header:running",
+        "header:today",
+        "header:yesterday",
+        "header:week",
+        "header:older",
+        "header:subagent",
+        "header:temporary",
+    }
     kinds = [kind for kind, _entry in sidebar._display_rows()]
     stray = [kind for kind in kinds if kind.startswith("header:") and kind not in tier]
     if stray:
         raise SystemExit(
-            f"the frame paints {stray!r}: a section outside the four tier names is "
+            f"the frame paints {stray!r}: a section outside the shared tier names is "
             "the per-device peer section this case exists to show REMOVED — remote "
             "rows are first-class now, so re-capture against the changed tree"
         )

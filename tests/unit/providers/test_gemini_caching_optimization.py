@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -1621,7 +1622,8 @@ async def test_direct_compat_server_unattributed_reasoning_details_stays_endpoin
     base_url = "https://direct-gemini.example/v1"
     monkeypatch.setattr("local_operator.providers.local.resolve_base_url", lambda _p: base_url)
     spec = _compat_spec("openai-compatible", "gemini-4-neon")
-    api_key = "sk-direct-1"
+    monkeypatch.setenv("TEST_DIRECT_COMPAT_API_KEY", "synthetic-endpoint-scope")
+    api_key = os.environ["TEST_DIRECT_COMPAT_API_KEY"]
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -2787,6 +2789,7 @@ async def test_session_sweeps_respect_gemini_4_idle_and_stale_ceilings(
             return self._history
 
         _saver_frontier = Session._saver_frontier
+        _elided_only_read_text_anchor_indices = Session._elided_only_read_text_anchor_indices
         _sweep_stale_outputs = Session._sweep_stale_outputs
         _sweep_before_run = Session._sweep_before_run
 
@@ -2871,6 +2874,7 @@ async def test_session_sweeps_respect_gemini_4_idle_and_stale_ceilings(
             return None
 
         _saver_frontier = Session._saver_frontier
+        _elided_only_read_text_anchor_indices = Session._elided_only_read_text_anchor_indices
         _sweep_stale_outputs = Session._sweep_stale_outputs
 
     legacy_api = types.SimpleNamespace(prune_tool_outputs=legacy_prune)
@@ -3806,6 +3810,7 @@ async def test_session_sweep_mixed_legacy_prune_hooks_on_gemini_4(
             return None
 
         _saver_frontier = Session._saver_frontier
+        _elided_only_read_text_anchor_indices = Session._elided_only_read_text_anchor_indices
         _sweep_stale_outputs = Session._sweep_stale_outputs
 
     tiny_png = base64.b64encode(b"png-bytes").decode()

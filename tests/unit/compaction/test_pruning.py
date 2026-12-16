@@ -1394,20 +1394,34 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     openai_gpt6 = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
     openai_device_gpt6 = types.SimpleNamespace(provider="openai-device", model_id="gpt-6.2-sol")
     openai_api_key_gpt6 = types.SimpleNamespace(provider="openai-api-key", model_id="gpt-6.2-sol")
-    openrouter_model = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+    openrouter_openai_sol = types.SimpleNamespace(
+        provider="openrouter", model_id="openai/gpt-6.2-sol"
+    )
+    openrouter_openai_4o = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-4o")
+    openrouter_anthropic = types.SimpleNamespace(
+        provider="openrouter", model_id="anthropic/claude-sonnet-5-5"
+    )
     deepseek_v4 = types.SimpleNamespace(provider="deepseek", model_id="deepseek-flash")
 
-    # Provider image limits: OpenAI >=400k gets 500; Anthropic/unknown <1M stays 100; >=1M gets 600.
+    # Provider image limits: OpenAI (direct or aggregator openai/*) >=400k gets 500;
+    # non-OpenAI / small-window / unknown <1M stays 100; >=1M gets 600.
     assert provider_image_limit(872_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(1_050_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(872_000, model=openai_device_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(872_000, model=openai_api_key_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(872_000, model=openrouter_openai_sol) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert (
+        provider_image_limit(1_050_000, model=openrouter_openai_sol) == PROVIDER_IMAGE_LIMIT_OPENAI
+    )
+    assert provider_image_limit(128_000, model=openrouter_openai_4o) == 100
+    assert provider_image_limit(399_999, model=openrouter_openai_sol) == 100
     assert provider_image_limit(200_000, model=openai_gpt6) == 100
     assert provider_image_limit(399_999, model=openai_gpt6) == 100
     assert provider_image_limit(872_000, model=anthropic_sonnet) == 100
-    assert provider_image_limit(872_000, model=openrouter_model) == 100
+    assert provider_image_limit(872_000, model=openrouter_anthropic) == 100
     assert provider_image_limit(872_000) == 100
     assert provider_image_limit(1_000_000, model=anthropic_sonnet) == 600
+    assert provider_image_limit(1_000_000, model=openrouter_anthropic) == 600
 
     large_expected = (
         STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES,
@@ -1464,6 +1478,18 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     )
     assert (
         stale_flush_ceilings_for_route(
+            model=openrouter_openai_sol, context_window=872_000, cache_read_to_write_ratio=0.04
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openrouter_openai_sol, context_window=1_050_000, cache_read_to_write_ratio=0.04
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
             model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
         )
         == large_expected
@@ -1507,10 +1533,22 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     )
     assert (
         stale_flush_ceilings_for_route(
-            model=openrouter_model, context_window=872_000, cache_read_to_write_ratio=0.05
+            model=openrouter_anthropic, context_window=872_000, cache_read_to_write_ratio=0.05
         )
         == small_hd_expected
     )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openrouter_openai_sol, context_window=200_000, cache_read_to_write_ratio=0.04
+        )
+        == small_hd_expected
+    )
+    assert stale_flush_ceilings_for_route(
+        model=openrouter_openai_4o, context_window=128_000, cache_read_to_write_ratio=0.04
+    ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
+    assert stale_flush_ceilings_for_route(
+        model=openrouter_openai_sol, context_window=1_050_000, cache_read_to_write_ratio=None
+    ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
     assert (
         stale_flush_ceilings_for_route(
             model=None, context_window=872_000, cache_read_to_write_ratio=0.05
@@ -1739,6 +1777,10 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
     anthropic_1m = types.SimpleNamespace(provider="anthropic", model_id="claude-sonnet-5-5")
     openai_sol = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
     openrouter_sol = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+    openrouter_4o = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-4o")
+    openrouter_anthropic = types.SimpleNamespace(
+        provider="openrouter", model_id="anthropic/claude-sonnet-5-5"
+    )
 
     # Verified >=10x large-window routes -> 0.85.
     assert (
@@ -1755,6 +1797,18 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
     )
     assert (
         stale_flush_wire_trigger_share_for_route(
+            model=openrouter_sol, context_window=872_000, cache_read_to_write_ratio=0.04
+        )
+        == 0.85
+    )
+    assert (
+        stale_flush_wire_trigger_share_for_route(
+            model=openrouter_sol, context_window=1_050_000, cache_read_to_write_ratio=0.04
+        )
+        == 0.85
+    )
+    assert (
+        stale_flush_wire_trigger_share_for_route(
             model=openrouter_sol, context_window=1_050_000, cache_read_to_write_ratio=0.10
         )
         == 0.85
@@ -1764,7 +1818,10 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
     for model, window, ratio in (
         (anthropic_1m, 200_000, 0.08),
         (anthropic_1m, 872_000, 0.08),
-        (openrouter_sol, 872_000, 0.05),
+        (openrouter_anthropic, 872_000, 0.05),
+        (openrouter_4o, 128_000, 0.04),
+        (openrouter_sol, 399_999, 0.04),
+        (openrouter_sol, 1_050_000, None),
         (openai_sol, 200_000, 0.05),
         (anthropic_1m, 1_000_000, None),
         (anthropic_1m, 1_000_000, 0.25),
@@ -1827,9 +1884,16 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
     from local_operator.compaction import pruning as pruning_mod
 
     expected = {
-        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
+        # Gen 9 PR 1: raised min_frames 64 -> 80 and tightened breakeven
+        # 10.0 -> 8.0 for default routes; Gen 16 PR 1 adds calibrated OpenAI
+        # image tokens (750) and stricter large-window high-discount floors
+        # (120 frames, 6.0 turns) without shifting legacy 200k defaults.
+        "OPENAI_IMAGE_TOKEN_ESTIMATE": 750,
+        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 80,
+        "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES": 120,
         "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
-        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
+        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 8.0,
+        "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS": 6.0,
         "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
         "STALE_TOOL_READ_IMAGES_KEEP": 8,
     }
@@ -1950,9 +2014,23 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
     mixed_long_reads = [
         _frame(f"/docs/slide-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)
     ]
-    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(30)]
+    mixed_long_caps_80 = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(42)]
+    mixed_long_80 = [user_paste, *mixed_long_reads, *mixed_long_caps_80]
+    # 40 excess reads + 40 stale captures = 80 frames: stays quiet on 1M high-discount
+    # (floor 120), while 40 excess reads + 80 stale captures = 120 frames triggers cleanly.
+    assert (
+        stale_flush_reason(
+            mixed_long_80,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+        )
+        is None
+    )
+    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(82)]
     mixed_long = [user_paste, *mixed_long_reads, *mixed_long_caps]
-    # 40 excess reads (48 - 8) + 28 stale captures (30 - 2) = 68 >= 64 frames.
+    # 40 excess reads (48 - 8) + 80 stale captures (82 - 2) = 120 >= 120 frames.
     assert (
         stale_flush_reason(
             mixed_long,
@@ -1966,14 +2044,16 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
 
 
 def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
-    """Economic breakeven flush triggers when freeing >=20 stale images (>=20k
-    tokens) repays rewriting surviving post-victim tokens within 18 turns,
-    defers when surviving post-victim text is heavy, ignores pre-victim text,
-    excludes superseded read text from rewrite cost, and fails closed on
-    missing/invalid ratios."""
+    """Economic breakeven flush triggers at >=120 frames (<=6.0 turns) on
+    verified high-discount >=400k routes and >=80 frames (<=8.0 turns) on
+    smaller/low-discount routes, calibrates OpenAI images to 750 tok/img,
+    defers on heavy surviving history or wire growth, excludes superseded read
+    text from rewrite cost, and fails closed on missing/invalid ratios."""
     import logging
+    import types
 
     from local_operator.compaction.pruning import (
+        STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES,
         STALE_FLUSH_ECONOMIC_MIN_FRAMES,
         stale_flush_reason,
     )
@@ -1984,8 +2064,8 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             for i in range(stale_count + SESSION_KEEP_RECENT_FRAMES)
         ]
 
-    # 19 stale frames (< STALE_FLUSH_ECONOMIC_MIN_FRAMES=20) stays quiet.
-    below = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES - 1)
+    # Below 120 stale frames on a 1M high-discount route stays quiet.
+    below = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES - 1)
     assert (
         stale_flush_reason(
             below,
@@ -1997,9 +2077,32 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         is None
     )
 
-    # 20 stale frames (freed=24,000 tokens) with tiny surviving suffix pays back
-    # in ~2.6 turns at ratio=0.04 (25x) -> triggers "stale_frames_economic".
-    at_min = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    # Default 80-frame floor still applies on non-high-discount (ratio=0.25)
+    # and smaller-window (200k) routes.
+    assert (
+        stale_flush_reason(
+            _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES),
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.25,
+        )
+        == "stale_frames_economic"
+    )
+    assert (
+        stale_flush_reason(
+            _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES - 1),
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.25,
+        )
+        is None
+    )
+
+    # 120 stale frames (freed=144,000 tokens) with tiny surviving suffix pays
+    # back cleanly within 6.0 turns at ratio=0.04 (25x) -> "stale_frames_economic".
+    at_min = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES)
     assert (
         stale_flush_reason(
             at_min,
@@ -2028,7 +2131,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     # economic flush MUST defer when pre-victim history is heavy!
     with_heavy_prefix = [
         Message.user("prefix " * 80_000),
-        *_frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES),
+        *_frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES),
     ]
     assert (
         stale_flush_reason(
@@ -2044,8 +2147,8 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     # Hidden server-retained thinking tokens (captured via
     # ``measured_conversation_tokens``) floor surviving rewrite tokens so an
     # expensive thinking-heavy history defers instead of triggering unprofitable
-    # cache rewrites (e.g. 48 stale frames = 57,600 freed vs 120,000 wire growth
-    # -> 62,400 surviving * 25 / 57,600 = 27.1 turns > 10.0).
+    # cache rewrites (120 stale frames = 144,000 freed vs 200,000 wire growth
+    # -> 56,000 surviving * 25 / 144,000 = 9.72 turns > 6.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2053,12 +2156,12 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=120_000,
+            measured_conversation_tokens=200_000,
         )
         is None
     )
     # A thin pure-GUI history with matching low wire growth still flushes cleanly
-    # (75,000 wire - 57,600 freed = 17,400 surviving * 25 / 57,600 = 7.55 <= 10.0).
+    # (164,000 wire - 144,000 freed = 20,000 surviving * 25 / 144,000 = 3.47 <= 6.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2066,15 +2169,74 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=75_000,
+            measured_conversation_tokens=164_000,
         )
         == "stale_frames_economic"
     )
 
-    # Heavy surviving text AFTER earliest_victim pushes breakeven > 10 turns -> defers!
-    # At 48 stale frames (freed=57,600) and ratio=0.05 (write_to_read=20):
-    # 50,000+ surviving tokens -> > 17.0 > 10.0.
-    with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    # Gen 16 PR 1: OpenAI vision calibration (750 tok/img vs 1,200 Anthropic) on
+    # both direct OpenAI and OpenRouter openai/* routes:
+    # (a) Exact t029 Sol replay (82 stale frames, 89,373 wire growth) must NOT
+    #     wipe the warm 95k-token prompt cache!
+    # (b) At 120 stale frames + 120,000 wire growth, OpenAI frees 90,000 tokens
+    #     (30,000 surviving -> 8.33 turns > 6.0 -> defers!), whereas thin pure-GUI
+    #     105,000 wire growth (15,000 surviving -> 4.17 turns <= 6.0) flushes!
+    for openai_model in (
+        types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol"),
+        types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol"),
+    ):
+        assert (
+            stale_flush_reason(
+                _frames(82),
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=89_373,
+            )
+            is None
+        )
+        assert (
+            stale_flush_reason(
+                at_min,
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=120_000,
+            )
+            is None
+        )
+        assert (
+            stale_flush_reason(
+                at_min,
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=105_000,
+            )
+            == "stale_frames_economic"
+        )
+        # Hard max_frames ceiling still protects against genuine unbounded bloat.
+        assert (
+            stale_flush_reason(
+                _frames(180),
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=200_000,
+            )
+            == "stale_frames"
+        )
+
+    # Heavy surviving text AFTER earliest_victim pushes breakeven > 6.0 turns -> defers!
+    with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES)
     with_heavy_suffix.insert(1, Message.assistant("context " * 50_000))
     assert (
         stale_flush_reason(
@@ -2104,7 +2266,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         content=[TextContent(text="fresh short")],
         provider_payload={"details": {"path": "/repo/huge.log"}},
     )
-    with_superseded_heavy = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    with_superseded_heavy = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES)
     with_superseded_heavy.insert(1, old_big_read)
     with_superseded_heavy.append(new_small_read)
     assert (
@@ -2115,7 +2277,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_request_images=200,
             max_text_bytes=1_000_000,
             cache_read_to_write_ratio=0.05,
-            measured_conversation_tokens=120_000,
+            measured_conversation_tokens=164_000,
         )
         == "stale_frames_economic"
     )
@@ -2143,3 +2305,75 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         )
         == "stale_frames"
     )
+
+
+def test_oversized_supersede_respects_high_discount_cache_ratio() -> None:
+    """On high-discount prompt-cache routes (``cache_read_to_write_ratio <= 0.10``),
+    ``prune_tool_outputs`` refuses to break a warm sent prefix mid-turn unless
+    ``victim_tokens >= max(64_000, int(suffix_tokens[i] * 0.5 / ratio))``, while
+    preserving legacy behavior when the ratio is omitted or > 0.10."""
+    from local_operator.compaction.pruning import (
+        OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS,
+    )
+
+    assert OVERSIZED_SUPERSEDE_HIGH_DISCOUNT_MIN_TOKENS == 64_000
+
+    def _history(victim_words: int, suffix_words: int) -> list[Message]:
+        victim = Message(
+            role="tool",
+            tool_call_id="read-1",
+            tool_name="read",
+            content=[TextContent(text="token " * victim_words)],
+            provider_payload={"details": {"path": "/repo/big.log"}},
+        )
+        tail_msg = Message.assistant("word " * suffix_words)
+        newer = Message(
+            role="tool",
+            tool_call_id="read-2",
+            tool_name="read",
+            content=[TextContent(text="fresh short")],
+            provider_payload={"details": {"path": "/repo/big.log"}},
+        )
+        # Trailing assistant message puts ``victim`` inside the sent prefix.
+        return [Message.user("inspect"), victim, tail_msg, newer, Message.assistant("ack")]
+
+    # 1. ~15k-token victim over ~4k-token suffix:
+    #    - Legacy (ratio=None) and low-discount (ratio=0.25): supersedes warm prefix.
+    #    - High-discount 25x (ratio=0.04): requires max(64_000, int(4k * 12.5)) = 64_000.
+    for ratio in (None, 0.25):
+        msgs = _history(victim_words=15_000, suffix_words=4_000)
+        _, changed = prune_tool_outputs(msgs, NOW, ACTIVE, cache_read_to_write_ratio=ratio)
+        assert changed is True
+        assert msgs[1].text == SUPERSEDED_NOTICE
+
+    msgs_hd_small = _history(victim_words=15_000, suffix_words=4_000)
+    _, changed_hd_small = prune_tool_outputs(
+        msgs_hd_small, NOW, ACTIVE, cache_read_to_write_ratio=0.04
+    )
+    assert changed_hd_small is False
+    assert msgs_hd_small[1].text != SUPERSEDED_NOTICE
+
+    # 2. ~70k-token victim over ~4k-token suffix on 25x route (threshold 64_000): supersedes!
+    msgs_hd_huge = _history(victim_words=70_000, suffix_words=4_000)
+    _, changed_hd_huge = prune_tool_outputs(
+        msgs_hd_huge, NOW, ACTIVE, cache_read_to_write_ratio=0.04
+    )
+    assert changed_hd_huge is True
+    assert msgs_hd_huge[1].text == SUPERSEDED_NOTICE
+
+    # 3. ~70k-token victim over ~10k-token suffix on 25x route
+    #    (threshold = max(64_000, int(10_000 * 0.5 / 0.04)) = 125_000): preserved!
+    msgs_hd_heavy_suffix = _history(victim_words=70_000, suffix_words=10_000)
+    _, changed_heavy = prune_tool_outputs(
+        msgs_hd_heavy_suffix, NOW, ACTIVE, cache_read_to_write_ratio=0.04
+    )
+    assert changed_heavy is False
+    assert msgs_hd_heavy_suffix[1].text != SUPERSEDED_NOTICE
+
+    # 4. Invalid ratios degrade safely to legacy threshold without dividing by zero.
+    for bad_ratio in (0.0, -0.05, float("nan"), float("inf")):
+        msgs_bad = _history(victim_words=15_000, suffix_words=4_000)
+        _, changed_bad = prune_tool_outputs(
+            msgs_bad, NOW, ACTIVE, cache_read_to_write_ratio=bad_ratio
+        )
+        assert changed_bad is True

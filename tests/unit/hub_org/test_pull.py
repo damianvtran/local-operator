@@ -10,6 +10,7 @@ policy).
 from __future__ import annotations
 
 import os
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -44,6 +45,26 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
     return tmp_path
+
+
+def _local_member(root: Path) -> None:
+    """The config-locked admission check uses the local account, never the HTTP fake."""
+    from local_operator.providers.auth_store import AuthStore
+
+    store = AuthStore(db_path=root / "auth.db", config_dir=root)
+    try:
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "account_id": "acct",
+                "access": "synthetic-member",
+                "refresh": "synthetic-refresh",
+                "expires": int(time.time() * 1000) + 3_600_000,
+            },
+        )
+    finally:
+        store.close()
 
 
 def _skill_doc(name: str, body: str) -> dict[str, Any]:
@@ -289,6 +310,48 @@ def test_exact_team_pulls_only_missing_named_dependencies(rig, monkeypatch) -> N
     assert resolve_profile("release-specialist", registry=rig["agents"]) is not None
     assert rig["teams"].get_team_by_name("release-top").instructions == "Authored brief"
     assert rig["teams"].get_team_by_name("release-pod").manager == "release-specialist"
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_teams_only_import_never_fetches_unrelated_or_removed_roles(rig, monkeypatch, removed):
+    from local_operator.hub_org import eligibility as el
+    from local_operator.hub_org import enrol
+    from local_operator.hub_org.settings import TeamSubscription
+
+    root, hub = rig["root"], rig["hub"]
+    hub.agents[AGENT_ID] = {
+        "name": "release-specialist",
+        "description": "d",
+        "text": "Brief.",
+        "tags": ["role"],
+    }
+    other = "12345678-1234-4234-8234-123456789012"
+    hub.agents[other] = {"name": "unrelated", "description": "d", "text": "Unrelated."}
+    hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "tenant_id": TENANT,
+        "name": "release-pod",
+        "manager": "release-specialist",
+        "instructions": "Team brief",
+        "members": [],
+    }
+    monkeypatch.setattr(el, "person_client", lambda *_: (hub, "acct"))
+    el.update_record(
+        root,
+        lambda data: data.update(
+            account_id="acct",
+            base_url=hub.base_url,
+            seen={TENANT: {"agent": [AGENT_ID] if removed else []}},
+        ),
+    )
+    _local_member(root)
+    TeamSubscription(hub.base_url, "acct", TENANT).set_selection(
+        root, {"agent": False, "skill": False, "team": True}
+    )
+    enrol.sync_new_teams(root)
+    assert hub.downloads == ([] if removed else [AGENT_ID])
+    assert (TeamRegistry(root).get_team_by_name("release-pod") is None) == removed
+    assert (el.read_record(root) or {})["seen"][TENANT]["agent"] == [AGENT_ID]
 
 
 def test_names_filter_accepts_ids_and_names(rig) -> None:
@@ -626,8 +689,11 @@ def test_document_skill_adopt_link_differing_keeps_every_byte(rig, allow_llm: bo
     assert [c.classification.state for c in checks if c.classification] == ["local-only"]
 
 
-def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(rig, monkeypatch) -> None:
-    """U1 on the unattended path: real ``enrol.sync_new_items`` → real ``pull_all``."""
+@pytest.mark.parametrize("subscribe", [False, True])
+def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(
+    rig, monkeypatch, subscribe
+) -> None:
+    """U1 on the unattended path: real ``enrol.sync_new_teams`` → real ``pull_all``."""
     from local_operator.hub_org import eligibility as el
     from local_operator.hub_org import enrol
 
@@ -649,13 +715,30 @@ def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(rig, monke
     )
     monkeypatch.setattr(svc, "apply_items", lambda *_a, **_k: pytest.fail("enrol merged"))
 
-    enrol.sync_new_items(rig["root"], [OrgRef(TENANT, "Minerva", "member")])
+    el.update_record(
+        rig["root"], lambda data: data.update(account_id="acct", base_url=hub.base_url)
+    )
+    from local_operator.config import read_config_values
+    from local_operator.hub_org.settings import TeamSubscription
+    from local_operator.hub_sync.policies import stored_link_policy
+
+    _local_member(rig["root"])
+    if subscribe:
+        TeamSubscription(hub.base_url, "acct", TENANT).set_selection(
+            rig["root"], {"agent": True, "skill": True, "team": True, "subscribe": True}
+        )
+    enrol.sync_new_teams(rig["root"])
 
     assert (folder / "SKILL.md").read_bytes() == skill_before
     assert AgentRegistry(rig["root"]).get_agent_system_prompt(local.id) == agent_before[0]
     rows = enrol.last_enrol(rig["root"])[TENANT]["adopted"]
     adopted = {row["name"]: row["result"] for row in rows}
     assert adopted == {"acme-style": "kept-local-linked", "coder": "kept-local-linked"}
+    values = read_config_values(rig["root"]) or {}
+    for record in prov.iter_baselines(rig["root"]):
+        assert record.identity is not None
+        policy = stored_link_policy(values, record.identity.link_id)
+        assert policy and policy.subscribe is subscribe and not policy.auto_push
 
 
 def test_interrupted_bundle_adoption_is_restored_on_the_next_run(rig, tmp_path) -> None:

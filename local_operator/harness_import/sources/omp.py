@@ -15,27 +15,42 @@ Discovery uses omp's own resolver: ``PI_CODING_AGENT_DIR``, else
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
+import json
 import os
 import re
+import stat
+import threading
 from collections.abc import Iterator, Sequence
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from local_operator.harness.types import ImageContent
 from local_operator.harness_import import store
 from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.sources.base import (
+    cursor_tie_breaker,
+    decode_cursor,
+    encode_cursor,
     json_list,
     json_object,
     json_text,
+    matches_query,
     parse_ts,
+)
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
 )
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
     Availability,
     CompactionInfo,
     MemoryRecord,
+    SessionPage,
     SourceEvent,
     SourceInfo,
     SourceKind,
@@ -86,11 +101,18 @@ def _shares_pi_sessions(root: Path) -> bool:
         return False
 
 
-def _session_files(agent_dir: Path, *, pi: bool) -> Iterator[Path]:
+def _session_files(
+    agent_dir: Path, *, pi: bool, status: store.BrowseStatus | None = None
+) -> Iterator[Path]:
     sessions = agent_dir / "sessions"
-    if not sessions.is_dir():
-        return
-    candidates = sessions.glob("*/*.jsonl") if pi else sessions.rglob("*.jsonl")
+    if status is not None:
+        candidates = (
+            p
+            for p in status.files(sessions, subdirs=("*",) if pi else None)
+            if p.suffix == ".jsonl"
+        )
+    else:
+        candidates = sessions.glob("*/*.jsonl") if pi else sessions.rglob("*.jsonl")
     for path in sorted(candidates):
         if path.name.startswith(".") or not store.is_confined(sessions, path):
             continue
@@ -150,6 +172,56 @@ def _parent_id(record: dict[str, Any]) -> str | None:
     return parent if isinstance(parent, str) and parent else None
 
 
+class _BranchTopics:
+    """Propagate only a bounded heading, not messages, along observed parent links."""
+
+    def __init__(self, pi: bool) -> None:
+        self.pi = pi
+        self.topics: dict[str, str] = {}
+        self.leaf: str | None = None
+        self.last_self_selected = ""
+
+    def observe(self, record: dict[str, Any], sid: str) -> None:
+        rid = _entry_id(record)
+        kind = record.get("type")
+        if not rid or kind == "session" or (not self.pi and kind == "title"):
+            return
+        # A reset, explicit null cursor, or jump to another branch must not
+        # advertise a cleared or off-branch request in the session picker.
+        leaf = rid if self.pi else record.get("activeLeafId", rid)
+        self.leaf = leaf if isinstance(leaf, str) else None
+        if leaf == rid:
+            self.last_self_selected = rid
+        topic = self.topics.get(_parent_id(record) or "", "")
+        if kind == "reset_boundary":
+            topic = ""
+        if not topic and kind == "message":
+            message = json_object(record.get("message"))
+            if message.get("role") == "user":
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        block if isinstance(block, str) else block["text"]
+                        for block in content
+                        if isinstance(block, str)
+                        or (
+                            isinstance(block, dict)
+                            and block.get("type") == "text"
+                            and isinstance(block.get("text"), str)
+                        )
+                    )
+                if isinstance(content, str):
+                    topic = topic_title(content, sid)
+        self.topics[rid] = topic
+
+    @property
+    def heading(self) -> str:
+        if self.leaf is None:
+            return ""
+        # Same missing-cursor fallback as _omp_leaf; an explicit null stays clear.
+        return self.topics.get(self.leaf, self.topics.get(self.last_self_selected, ""))
+
+
 def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
     """Light scan for listing: title, model, counts, timestamps, parent."""
     result = {
@@ -166,14 +238,18 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
     parents: dict[str, str | None] = {}
     models: dict[str, str] = {}
     leaf = ""
+    topics = _BranchTopics(pi)
+    sid = path.stem
     for ordinal, record in store.iter_jsonl(path):
         kind = record.get("type")
         if kind == "session" and not result["header"]:
+            sid = str(record.get("id") or path.stem)
             result["header"] = record
             result["created"] = parse_ts(record.get("timestamp"))
             result["parent"] = record.get("parentSession")
             result["updated"] = max(result["updated"], parse_ts(record.get("timestamp")))
             continue
+        topics.observe(record, sid)
         rid = _entry_id(record)
         if pi and rid:
             parents[rid] = _parent_id(record)
@@ -210,6 +286,7 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
         result["updated"] = max(result["updated"], parse_ts(record.get("timestamp")))
         if ordinal > _MAX_RECORDS:
             break
+    result["topic"] = topics.heading
     if pi and models:
         active, _ = _path_ids(parents, leaf)
         result["model"] = next((models[rid] for rid in reversed(active) if rid in models), None)
@@ -357,12 +434,749 @@ def _compaction_event(
     )
 
 
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _decode_jsonl_lines(lines: Sequence[bytes]) -> Iterator[tuple[int, dict[str, Any]]]:
+    for number, raw in enumerate(lines, 1):
+        if len(raw) > store.MAX_LINE_BYTES:
+            continue
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            value = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            yield number, value
+
+
+def _quick_browse_meta(
+    path: Path,
+    *,
+    pi: bool,
+    prefer_pi: bool,
+    handle: BinaryIO | None = None,
+    file_size: int | None = None,
+) -> dict[str, Any] | None:
+    """Single-pass head/tail browse metadata; exact counts when file <= 96 KiB."""
+    with ExitStack() as stack:
+        if handle is None:
+            handle = stack.enter_context(path.open("rb"))
+        st = os.fstat(handle.fileno())
+        size = st.st_size if file_size is None else file_size
+        if size > store.MAX_SOURCE_BYTES:
+            raise ValueError(f"source exceeds the {store.MAX_SOURCE_BYTES} byte import cap")
+        head_lines, tail_lines, covered = store.read_head_tail_lines(
+            handle, file_size=size, head_bytes=65_536, tail_bytes=32_768
+        )
+        header: dict[str, Any] | None = None
+        slot_title: str | None = None
+        for number, record in _decode_jsonl_lines(head_lines):
+            is_header = record.get("type") == "session"
+            pi_v3 = (
+                number == 1 and is_header and record.get("version") == 3 and bool(_entry_id(record))
+            )
+            if (pi and not pi_v3) or (prefer_pi and pi_v3):
+                return None
+            if is_header:
+                header = record
+                break
+            # omp rewrites the 256-byte v1 slot in place, before the header.
+            # A sampled title_change can predate a rename hidden in the gap.
+            if (
+                not covered
+                and not pi
+                and number == 1
+                and len(head_lines[0]) == 256
+                and record.get("type") == "title"
+                and record.get("v") == 1
+            ):
+                value = record.get("title")
+                if isinstance(value, str):
+                    slot_title = value.strip()
+            if number > 64:
+                return None
+        if header is None:
+            return None
+
+        title: str | None = None
+        model: str | None = None
+        created = parse_ts(header.get("timestamp"))
+        updated = created
+        parent = header.get("parentSession")
+        cwd = header.get("cwd") if isinstance(header.get("cwd"), str) else None
+        sid = str(header.get("id") or path.stem)
+
+        if covered:
+            topics = _BranchTopics(pi)
+            messages = 0
+            compactions = 0
+            parents: dict[str, str | None] = {}
+            models: dict[str, str] = {}
+            leaf = ""
+            header_seen = False
+            for ordinal, record in _decode_jsonl_lines(head_lines):
+                kind = record.get("type")
+                if kind == "session" and not header_seen:
+                    header_seen = True
+                    updated = max(updated, parse_ts(record.get("timestamp")))
+                    continue
+                topics.observe(record, sid)
+                rid = _entry_id(record)
+                if pi and rid:
+                    parents[rid] = _parent_id(record)
+                    leaf = rid
+                if pi and kind == "session_info":
+                    name = record.get("name")
+                    title = (name.strip() or None) if isinstance(name, str) else None
+                if not pi and kind in ("title", "title_change"):
+                    value = record.get("title")
+                    if isinstance(value, str) and value.strip():
+                        title = value.strip()
+                        updated = max(updated, parse_ts(record.get("timestamp")))
+                    continue
+                if kind == "model_change":
+                    m = record.get("modelId" if pi else "model")
+                    if isinstance(m, str) and m:
+                        if pi:
+                            models[rid] = m
+                        else:
+                            model = m
+                if kind == "message":
+                    message = json_object(record.get("message"))
+                    role = message.get("role")
+                    if role in ("user", "assistant", "toolResult"):
+                        messages += 1
+                elif not pi and kind == "custom_message":
+                    if record.get("attribution") == "user":
+                        messages += 1
+                elif kind == "compaction":
+                    compactions += 1
+                updated = max(updated, parse_ts(record.get("timestamp")))
+                if ordinal > _MAX_RECORDS:
+                    break
+            if pi and models:
+                active, _ = _path_ids(parents, leaf)
+                model = next((models[rid] for rid in reversed(active) if rid in models), None)
+            return {
+                "id": sid,
+                "cwd": cwd,
+                "title": title,
+                "topic": topics.heading,
+                "model": model,
+                "messages": messages,
+                "compactions": compactions,
+                "created": created or updated,
+                "updated": updated,
+                "parent": parent,
+            }
+
+        # A gap can hide a reset, the final leaf, or a cursor's target. Only
+        # explicit names survive sampling; never infer a branch from two windows.
+        for chunk in (head_lines, tail_lines):
+            for _number, record in _decode_jsonl_lines(chunk):
+                kind = record.get("type")
+                if pi and kind == "session_info":
+                    name = record.get("name")
+                    title = (name.strip() or None) if isinstance(name, str) else None
+                elif not pi and kind in ("title", "title_change"):
+                    value = record.get("title")
+                    if isinstance(value, str) and value.strip():
+                        title = value.strip()
+                elif kind == "model_change":
+                    m = record.get("modelId" if pi else "model")
+                    if isinstance(m, str) and m:
+                        model = m
+                updated = max(updated, parse_ts(record.get("timestamp")))
+        if not updated:
+            updated = st.st_mtime
+        return {
+            "id": sid,
+            "cwd": cwd,
+            "title": slot_title if usable_title(slot_title, sid) else title,
+            "model": model,
+            "messages": None,
+            "compactions": 0,
+            "created": created or updated,
+            "updated": updated,
+            "parent": parent,
+        }
+
+
+def _browse_meta_bytes(path: Path, meta: dict[str, Any] | None) -> int:
+    base = len(bytes(path)) + 128
+    if meta is None:
+        return base
+    return (
+        base
+        + len(str(meta.get("id") or ""))
+        + len(str(meta.get("title") or "").encode("utf-8", errors="ignore"))
+        + len(str(meta.get("topic") or "").encode("utf-8"))
+        + len(str(meta.get("cwd") or ""))
+        + len(str(meta.get("model") or ""))
+        + len(str(meta.get("parent") or ""))
+    )
+
+
 class PiFamilyAdapter:
     source: SourceKind
     label: str
 
+    def __init__(self) -> None:
+        self._browse_lock = threading.Lock()
+        self._browse_cache: dict[Path, tuple[tuple[int, ...], bool, dict[str, Any] | None]] = {}
+        self._browse_cache_bytes = 0
+
     def _agent_dir(self) -> Path | None:
         raise NotImplementedError
+
+    def _cache_evict(self, path: Path) -> None:
+        with self._browse_lock:
+            old = self._browse_cache.pop(path, None)
+            if old is not None:
+                self._browse_cache_bytes = max(
+                    0, self._browse_cache_bytes - _browse_meta_bytes(path, old[2])
+                )
+
+    def _cache_put(
+        self, path: Path, stamp: tuple[int, ...], prefer_pi: bool, meta: dict[str, Any] | None
+    ) -> None:
+        size = _browse_meta_bytes(path, meta)
+        if size > store.MAX_LINE_BYTES:
+            return
+        with self._browse_lock:
+            old = self._browse_cache.pop(path, None)
+            if old is not None:
+                self._browse_cache_bytes = max(
+                    0, self._browse_cache_bytes - _browse_meta_bytes(path, old[2])
+                )
+            while self._browse_cache and self._browse_cache_bytes + size > store.MAX_LINE_BYTES:
+                evicted = next(iter(self._browse_cache))
+                evicted_val = self._browse_cache.pop(evicted)
+                self._browse_cache_bytes = max(
+                    0, self._browse_cache_bytes - _browse_meta_bytes(evicted, evicted_val[2])
+                )
+            self._browse_cache[path] = (stamp, prefer_pi, meta)
+            self._browse_cache_bytes += size
+
+    def _scan_browse_candidates(
+        self,
+        sessions_dir: Path,
+        *,
+        pi: bool,
+        include_subagents: bool,
+        status: store.BrowseStatus,
+    ) -> list[tuple[int, str, tuple[str, ...], Path, tuple[int, ...]]]:
+        """Confined os.scandir walk; skips omp artifact subtrees unless include_subagents."""
+        candidates: list[tuple[int, str, tuple[str, ...], Path, tuple[int, ...]]] = []
+        if os.scandir not in os.supports_fd:
+            # Fallback to status.files if fd scandir unavailable.
+            for path in _session_files(sessions_dir.parent, pi=pi, status=status):
+                rel = path.relative_to(sessions_dir)
+                if not pi and not include_subagents and len(rel.parts) > 2:
+                    continue
+                try:
+                    st = os.stat(path, follow_symlinks=False)
+                except OSError:
+                    status.complete = False
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                candidates.append(
+                    (st.st_mtime_ns, rel.as_posix(), rel.parts, path, _file_stamp(st))
+                )
+            return candidates
+
+        def walk(dir_fd: int, rel_parts: tuple[str, ...], dir_path: Path) -> None:
+            depth = len(rel_parts)
+            try:
+                with os.scandir(dir_fd) as entries:
+                    entry_list = list(entries)
+            except OSError:
+                status.complete = False
+                return
+            for entry in entry_list:
+                name = entry.name
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    status.complete = False
+                    continue
+                if is_dir:
+                    if pi and depth >= 1:
+                        continue
+                    if not pi and not include_subagents and depth >= 1:
+                        # Skip nested omp artifact subdirs without descending.
+                        continue
+                    try:
+                        with store.open_source_directory(dir_fd, name) as child_fd:
+                            walk(child_fd, (*rel_parts, name), dir_path / name)
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                            status.complete = False
+                    continue
+                if name.startswith(".") or not name.endswith(".jsonl"):
+                    continue
+                if pi and depth != 1:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    status.complete = False
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                parts = (*rel_parts, name)
+                candidates.append(
+                    (st.st_mtime_ns, "/".join(parts), parts, dir_path / name, _file_stamp(st))
+                )
+
+        try:
+            with store.open_source_directory(sessions_dir) as root_fd:
+                walk(root_fd, (), sessions_dir)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                status.complete = False
+            return []
+        return candidates
+
+    def _row_from_meta(
+        self,
+        path: Path,
+        root: Path,
+        meta: dict[str, Any],
+        *,
+        pi: bool,
+        known_ids: dict[str, str],
+    ) -> tuple[SourceSession, str | None]:
+        parent = meta.get("parent")
+        nested = not pi and _is_nested(path, root)
+        fork_parent: str | None = None
+        fork_parent_path: str | None = None
+        if not nested and isinstance(parent, str) and Path(parent).is_absolute():
+            fork_parent_path = os.path.normpath(parent)
+            fork_parent = known_ids.get(fork_parent_path)
+        row = SourceSession(
+            source=self.source,
+            source_id=str(meta["id"]),
+            path=path,
+            fork_parent_source_id=fork_parent,
+            title=meta.get("title"),
+            topic=meta.get("topic") or "",
+            cwd=meta.get("cwd"),
+            created_ts=meta.get("created") or float(meta.get("updated") or 0.0),
+            updated_ts=meta.get("updated") or 0.0,
+            message_count=meta.get("messages"),
+            compaction_count=meta.get("compactions") or 0,
+            parent_source_id=parent if nested and isinstance(parent, str) else None,
+            kind="subagent" if nested else "conversation",
+            availability="full",
+            model=meta.get("model"),
+        )
+        return row, fork_parent_path
+
+    def browse_page(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+    ) -> SessionPage:
+        cursor_key: tuple[int, str] | None = None
+        if cursor is not None:
+            ck, cid = decode_cursor(cursor)
+            cursor_key = (-ck, cid)
+        needle = (query or "").strip().lower()
+        status = status or store.BrowseStatus()
+        root = self._agent_dir()
+        if root is None:
+            return SessionPage(
+                [],
+                complete=status.complete,
+                total_count=0 if (not needle and cursor is None) else None,
+            )
+        sessions_dir = root / "sessions"
+        pi = self.source == "pi"
+        shared = not pi and _shares_pi_sessions(root)
+        candidates = self._scan_browse_candidates(
+            sessions_dir, pi=pi, include_subagents=include_subagents, status=status
+        )
+        ranked_candidates = [
+            (mtime_ns, cursor_tie_breaker(rel_posix), rel_parts, path, stamp)
+            for mtime_ns, rel_posix, rel_parts, path, stamp in candidates
+        ]
+        ranked_candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        with self._browse_lock:
+            known_ids = {
+                os.path.abspath(p): str(val[2]["id"])
+                for p, val in self._browse_cache.items()
+                if val[2] is not None
+            }
+
+        matched: list[tuple[int, str, SourceSession]] = []
+        fork_refs: list[tuple[SourceSession, str]] = []
+        need = limit + 1 if limit is not None else None
+        for mtime_ns, cid, rel_parts, path, stamp in ranked_candidates:
+            if not rel_parts:
+                continue
+            if cursor_key is not None and (-mtime_ns, cid) <= cursor_key:
+                continue
+            parent_parts, filename = rel_parts[:-1], rel_parts[-1]
+            prefer_pi = shared and len(rel_parts) == 2
+            nested = not pi and len(rel_parts) > 2
+            if nested and not include_subagents:
+                continue
+
+            meta_loaded = False
+            meta: dict[str, Any] | None = None
+            with self._browse_lock:
+                cached = self._browse_cache.get(path)
+                if cached is not None and cached[0] == stamp and cached[1] == prefer_pi:
+                    meta = cached[2]
+                    meta_loaded = True
+            if meta_loaded:
+                # Re-verify directory confinement & non-symlink before trusting cache.
+                hit_ok = False
+                try:
+                    with store.open_source_directory(sessions_dir, *parent_parts) as dir_fd:
+                        cur = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                        hit_ok = stat.S_ISREG(cur.st_mode) and _file_stamp(cur) == stamp
+                except (OSError, ValueError):
+                    hit_ok = False
+                if not hit_ok:
+                    self._cache_evict(path)
+                    meta_loaded = False
+
+            row: SourceSession | None = None
+            fork_path: str | None = None
+            if not meta_loaded:
+                try:
+                    with store.open_source_file(
+                        sessions_dir, *parent_parts, name=filename
+                    ) as handle:
+                        opened_st = os.fstat(handle.fileno())
+                        opened_stamp = _file_stamp(opened_st)
+                        meta = _quick_browse_meta(
+                            path,
+                            pi=pi,
+                            prefer_pi=prefer_pi,
+                            handle=handle,
+                            file_size=opened_st.st_size,
+                        )
+                        if _file_stamp(os.fstat(handle.fileno())) == opened_stamp:
+                            self._cache_put(path, opened_stamp, prefer_pi, meta)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOENT):
+                        continue
+                    status.complete = False
+                    row = SourceSession(
+                        source=self.source,
+                        source_id=f"unreadable:{path.name}",
+                        path=path,
+                        availability="unsupported",
+                        warnings=[f"source unreadable: {exc}"],
+                    )
+                except ValueError as exc:
+                    status.complete = False
+                    row = SourceSession(
+                        source=self.source,
+                        source_id=f"unreadable:{path.name}",
+                        path=path,
+                        availability="unsupported",
+                        warnings=[f"source unreadable: {exc}"],
+                    )
+
+            if row is None:
+                if meta is None:
+                    continue
+                row, fork_path = self._row_from_meta(path, root, meta, pi=pi, known_ids=known_ids)
+                known_ids[os.path.abspath(path)] = row.source_id
+                if fork_path is not None:
+                    fork_refs.append((row, fork_path))
+
+            if needle and not matches_query(row, needle):
+                continue
+            matched.append((mtime_ns, cid, row))
+            if need is not None and len(matched) >= need:
+                break
+
+        for row, fork_path in fork_refs:
+            if row.fork_parent_source_id is None:
+                row.fork_parent_source_id = known_ids.get(fork_path)
+
+        has_more = False
+        next_cursor: str | None = None
+        if limit is not None and len(matched) > limit:
+            has_more = True
+            page_items = matched[:limit]
+            next_cursor = encode_cursor(page_items[-1][0], page_items[-1][1])
+        else:
+            page_items = matched
+
+        page_sessions = [row for _, _, row in page_items]
+        total_count = (
+            len(page_sessions) if (not needle and cursor is None and not has_more) else None
+        )
+        return SessionPage(
+            sessions=page_sessions,
+            complete=status.complete,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            total_count=total_count,
+        )
+
+    def resolve_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+        full_validation: bool = True,
+    ) -> list[SourceSession]:
+        wanted = set(session_ids)
+        if not wanted:
+            return []
+        root = self._agent_dir()
+        if root is None:
+            return []
+        sessions_dir = root / "sessions"
+        pi = self.source == "pi"
+        shared = not pi and _shares_pi_sessions(root)
+        status = status or store.BrowseStatus()
+
+        with self._browse_lock:
+            cached_paths: list[Path] = [
+                p
+                for p, val in self._browse_cache.items()
+                if val[2] is not None and str(val[2]["id"]) in wanted
+            ]
+            known_ids = {
+                os.path.abspath(p): str(val[2]["id"])
+                for p, val in self._browse_cache.items()
+                if val[2] is not None
+            }
+
+        all_candidates = self._scan_browse_candidates(
+            sessions_dir, pi=pi, include_subagents=include_subagents, status=status
+        )
+        by_path = {path: (rel_parts, stamp) for _, _, rel_parts, path, stamp in all_candidates}
+
+        prioritized: list[Path] = []
+        seen_paths: set[Path] = set()
+        for path in cached_paths:
+            if path in by_path and path not in seen_paths:
+                seen_paths.add(path)
+                prioritized.append(path)
+        for _, _, _, path, _ in all_candidates:
+            if path in seen_paths:
+                continue
+            name = path.name
+            if any(sid in name or f"unreadable:{name}" == sid for sid in wanted):
+                seen_paths.add(path)
+                prioritized.append(path)
+        remaining = [path for _, _, _, path, _ in all_candidates if path not in seen_paths]
+
+        found: dict[str, SourceSession] = {}
+        fork_refs: list[tuple[SourceSession, str]] = []
+
+        def inspect_path(path: Path, *, header_prefilter: bool) -> None:
+            rel_parts, stamp = by_path[path]
+            if not rel_parts:
+                return
+            parent_parts, filename = rel_parts[:-1], rel_parts[-1]
+            prefer_pi = shared and len(rel_parts) == 2
+            nested = not pi and len(rel_parts) > 2
+            if nested and not include_subagents:
+                return
+            if not full_validation:
+                with self._browse_lock:
+                    cached = self._browse_cache.get(path)
+                if cached is not None and cached[0] == stamp and cached[1] == prefer_pi:
+                    hit_ok = False
+                    try:
+                        with store.open_source_directory(sessions_dir, *parent_parts) as dir_fd:
+                            cur = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                            hit_ok = stat.S_ISREG(cur.st_mode) and _file_stamp(cur) == stamp
+                    except (OSError, ValueError):
+                        hit_ok = False
+                    if hit_ok:
+                        if cached[2] is None:
+                            return
+                        sid = str(cached[2]["id"])
+                        if sid in wanted and sid not in found:
+                            row, fork_path = self._row_from_meta(
+                                path, root, cached[2], pi=pi, known_ids=known_ids
+                            )
+                            found[sid] = row
+                            known_ids[os.path.abspath(path)] = sid
+                            if fork_path is not None:
+                                fork_refs.append((row, fork_path))
+                        return
+                    self._cache_evict(path)
+                try:
+                    with store.open_source_file(
+                        sessions_dir, *parent_parts, name=filename
+                    ) as handle:
+                        opened_st = os.fstat(handle.fileno())
+                        opened_stamp = _file_stamp(opened_st)
+                        meta = _quick_browse_meta(
+                            path,
+                            pi=pi,
+                            prefer_pi=prefer_pi,
+                            handle=handle,
+                            file_size=opened_st.st_size,
+                        )
+                        if _file_stamp(os.fstat(handle.fileno())) == opened_stamp:
+                            self._cache_put(path, opened_stamp, prefer_pi, meta)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOENT):
+                        return
+                    status.complete = False
+                    unreadable_id = f"unreadable:{path.name}"
+                    if unreadable_id in wanted:
+                        found[unreadable_id] = SourceSession(
+                            source=self.source,
+                            source_id=unreadable_id,
+                            path=path,
+                            availability="unsupported",
+                            warnings=[f"source unreadable: {exc}"],
+                        )
+                    return
+                except ValueError as exc:
+                    status.complete = False
+                    unreadable_id = f"unreadable:{path.name}"
+                    if unreadable_id in wanted:
+                        found[unreadable_id] = SourceSession(
+                            source=self.source,
+                            source_id=unreadable_id,
+                            path=path,
+                            availability="unsupported",
+                            warnings=[f"source unreadable: {exc}"],
+                        )
+                    return
+                if meta is None:
+                    return
+                sid = str(meta["id"])
+                if sid in wanted and sid not in found:
+                    row, fork_path = self._row_from_meta(
+                        path, root, meta, pi=pi, known_ids=known_ids
+                    )
+                    found[sid] = row
+                    known_ids[os.path.abspath(path)] = sid
+                    if fork_path is not None:
+                        fork_refs.append((row, fork_path))
+                return
+
+            # full_validation=True: fresh _read_header + _metadata, never cached.
+            if not store.is_confined(sessions_dir, path):
+                return
+            try:
+                header = _read_header(path, pi=pi, prefer_pi=prefer_pi)
+                if header is None:
+                    return
+                sid = str(header.get("id") or path.stem)
+                if header_prefilter and sid not in wanted:
+                    return
+                if sid not in wanted or sid in found:
+                    return
+                meta = _metadata(path, pi=pi)
+            except (OSError, ValueError) as exc:
+                status.complete = False
+                unreadable_id = f"unreadable:{path.name}"
+                if unreadable_id in wanted:
+                    found[unreadable_id] = SourceSession(
+                        source=self.source,
+                        source_id=unreadable_id,
+                        path=path,
+                        availability="unsupported",
+                        warnings=[f"source unreadable: {exc}"],
+                    )
+                return
+            parent = header.get("parentSession")
+            row = SourceSession(
+                source=self.source,
+                source_id=sid,
+                path=path,
+                title=meta.get("title"),
+                topic=meta.get("topic") or "",
+                cwd=header.get("cwd") if isinstance(header.get("cwd"), str) else None,
+                created_ts=meta.get("created") or float(meta.get("updated") or 0.0),
+                updated_ts=meta.get("updated") or 0.0,
+                message_count=meta.get("messages"),
+                compaction_count=meta.get("compactions") or 0,
+                parent_source_id=parent if nested and isinstance(parent, str) else None,
+                kind="subagent" if nested else "conversation",
+                availability="full",
+                model=meta.get("model"),
+            )
+            found[sid] = row
+            known_ids[os.path.abspath(path)] = sid
+            if not nested and isinstance(parent, str) and Path(parent).is_absolute():
+                fork_refs.append((row, os.path.normpath(parent)))
+
+        for path in prioritized:
+            if len(found) >= len(wanted):
+                break
+            inspect_path(path, header_prefilter=False)
+        if len(found) < len(wanted):
+            for path in remaining:
+                if len(found) >= len(wanted):
+                    break
+                inspect_path(path, header_prefilter=True)
+
+        candidate_by_abspath = {os.path.abspath(path): path for _, _, _, path, _ in all_candidates}
+        for row, fork_path in fork_refs:
+            if row.fork_parent_source_id is None:
+                origin_id = known_ids.get(fork_path)
+                if origin_id is None and full_validation:
+                    # Only inspect a fork origin already present in our own
+                    # confined scan, never an arbitrary source-supplied path.
+                    origin_path = candidate_by_abspath.get(fork_path)
+                    if origin_path is not None and store.is_confined(sessions_dir, origin_path):
+                        rel_parts, _ = by_path[origin_path]
+                        prefer_pi = shared and len(rel_parts) == 2
+                        try:
+                            origin_header = _read_header(origin_path, pi=pi, prefer_pi=prefer_pi)
+                            if origin_header is not None:
+                                origin_id = str(origin_header.get("id") or origin_path.stem)
+                                known_ids[fork_path] = origin_id
+                        except (OSError, ValueError):
+                            pass
+                row.fork_parent_source_id = origin_id
+
+        rows = list(found.values())
+        rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
+        return rows
+
+    def probe(self) -> SourceInfo:
+        root = self._agent_dir()
+        detected = bool(root and store.source_exists(root / "sessions", directory=True))
+        if detected and root is not None and self.source == "omp" and _shares_pi_sessions(root):
+            # A shared directory needs a format check, not metadata for every
+            # transcript. Stop at the first top-level header owned by omp.
+            detected = False
+            status = store.BrowseStatus()
+            for path in _session_files(root, pi=False, status=status):
+                if _is_nested(path, root):
+                    continue
+                try:
+                    prefer_pi = len(path.relative_to(root / "sessions").parts) == 2
+                    if _read_header(path, pi=False, prefer_pi=prefer_pi) is not None:
+                        detected = True
+                        break
+                except (OSError, ValueError):
+                    status.complete = False
+            if not detected and not status.complete:
+                raise OSError("shared store probe incomplete")
+        return self._info(root, detected, [])
 
     def detect(self) -> SourceInfo:
         root = self._agent_dir()
@@ -376,6 +1190,9 @@ class PiFamilyAdapter:
         # A shared directory alone does not prove an omp store is present.
         if detected and root is not None and self.source == "omp" and _shares_pi_sessions(root):
             detected = bool(rows)
+        return self._info(root, detected, rows)
+
+    def _info(self, root: Path | None, detected: bool, rows: list[SourceSession]) -> SourceInfo:
         return SourceInfo(
             source=self.source,
             label=self.label,
@@ -387,7 +1204,9 @@ class PiFamilyAdapter:
             detail_key="omp_missing" if not detected and self.source == "omp" else "",
         )
 
-    def list_sessions(self, *, include_subagents: bool = False) -> list[SourceSession]:
+    def list_sessions(
+        self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
+    ) -> list[SourceSession]:
         root = self._agent_dir()
         if root is None:
             return []
@@ -395,7 +1214,7 @@ class PiFamilyAdapter:
         shared = not pi and _shares_pi_sessions(root)
         rows: list[SourceSession] = []
         fork_parents: list[tuple[SourceSession, str]] = []
-        for path in _session_files(root, pi=pi):
+        for path in _session_files(root, pi=pi, status=status):
             try:
                 # Claim a matching header-first v3 file in Pi's layout only
                 # once. An omp title slot disambiguates even with a v3 header.
@@ -405,6 +1224,8 @@ class PiFamilyAdapter:
                     continue
                 meta = _metadata(path, pi=pi)
             except (OSError, ValueError) as exc:
+                if status is not None:
+                    status.complete = False
                 rows.append(
                     SourceSession(
                         source=self.source,
@@ -426,6 +1247,7 @@ class PiFamilyAdapter:
                 source_id=str(header.get("id") or path.stem),
                 path=path,
                 title=meta.get("title"),
+                topic=meta.get("topic") or "",
                 cwd=header.get("cwd") if isinstance(header.get("cwd"), str) else None,
                 created_ts=meta.get("created") or float(meta.get("updated") or 0.0),
                 updated_ts=meta.get("updated") or 0.0,
@@ -732,7 +1554,7 @@ class PiFamilyAdapter:
 
 class OmpAdapter(PiFamilyAdapter):
     source = "omp"
-    label = "omp (oh-my-pi)"
+    label = SOURCE_LABELS["omp"]
 
     def _agent_dir(self) -> Path | None:
         return resolve_agent_dir()

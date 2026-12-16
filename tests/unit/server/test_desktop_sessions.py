@@ -8409,8 +8409,11 @@ async def test_a_refused_warm_open_leaves_no_reservation_behind(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_path, monkeypatch):
-    """The refusal reaches the desktop VERBATIM, on the route that refused.
+@pytest.mark.parametrize("review_required", [False, True], ids=["authority", "needs_review"])
+async def test_the_command_and_answer_routes_carry_pending_refusals(
+    tmp_path, monkeypatch, review_required: bool
+):
+    """A still-pending refusal reaches the desktop, on the route that refused.
 
     QA could not drive this cell at all before: the refusal crossed as a bare
     ``RuntimeError``, so the command route fell through the shared ladder to
@@ -8438,7 +8441,10 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
     from local_operator.harness.approval import OPERATOR_AUTHORITY_REQUIRED_NOTICE
     from local_operator.server.routes import capabilities, desktop_sessions
     from local_operator.server.utils.desktop_sessions import DesktopSessions
-    from local_operator.session.errors import OperatorAuthorityRequired
+    from local_operator.session.errors import (
+        ApprovalDetailReviewRequired,
+        OperatorAuthorityRequired,
+    )
 
     for name in list(os.environ):
         if name.startswith("CMUX_"):
@@ -8455,6 +8461,11 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
 
     async def refuse(*_args: object, **_kwargs: object) -> None:
         raise OperatorAuthorityRequired()
+
+    async def refuse_gate(*_args: object, **_kwargs: object) -> None:
+        if review_required:
+            raise ApprovalDetailReviewRequired()
+        await refuse()
 
     async def noop(*_args: object, **_kwargs: object) -> None:
         return None
@@ -8493,7 +8504,7 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
                         frontend_state=SimpleNamespace(epoch="epoch-1"),
                         bind_runtime=noop,
                         route_shared_slash=refuse,
-                        answer_gate=refuse,
+                        answer_gate=refuse_gate,
                     ),
                 )
                 command = await client.post(
@@ -8524,8 +8535,13 @@ async def test_the_command_and_answer_routes_carry_the_authority_refusal(tmp_pat
                 # refusal as "no longer pending".
                 assert answer.status_code == 422, answer.text
                 detail = answer.json()["detail"]
-                assert detail["code"] == "operator_authority_required", detail
-                assert detail["text"] == OPERATOR_AUTHORITY_REQUIRED_NOTICE, detail
+                if review_required:
+                    assert detail["code"] == "approval_detail_review_required", detail
+                    prompt = "Review the full details in the terminal before approving."
+                    assert detail["text"] == prompt, detail
+                else:
+                    assert detail["code"] == "operator_authority_required", detail
+                    assert detail["text"] == OPERATOR_AUTHORITY_REQUIRED_NOTICE, detail
                 assert detail["still_pending"] is True, detail
     finally:
         await pool.close()
@@ -10999,17 +11015,23 @@ async def test_history_projects_out_binding_notice_spam_but_keeps_audit(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path) -> None:
-    from local_operator.harness.message_types import (
-        SESSION_INCIDENT_MESSAGE_TYPE,
-        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
-    )
+@pytest.mark.parametrize(
+    ("marker", "text"),
+    [
+        ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
+        ("session_model_switch", "[model switch] You are now running as test/new."),
+        ("team_rederivation_notice", "Team 'test' now uses its current local definition."),
+    ],
+)
+async def test_internal_notices_are_not_in_history_or_reconnect_frames(
+    tmp_path: Path, marker: str, text: str
+) -> None:
+    from local_operator.harness.message_types import SESSION_INCIDENT_MESSAGE_TYPE
     from local_operator.harness.types import CustomMessage, HistoryDeltaEvent, Message
 
-    text = "[session warning] MCP server 'fixture' is unavailable"
     warning = CustomMessage(
-        id="hidden-mcp",
-        custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        id="hidden-notice",
+        custom_type=marker,
         attribution="system",
         details={"text": text},
     )
@@ -11023,7 +11045,7 @@ async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path
     transcript = Transcript(tmp_path / "sessions" / "s1")
     await transcript.append_message(quote)
     await transcript.append_message(warning)
-    await transcript.append_custom(SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE, {"text": text})
+    await transcript.append_custom(marker, {"text": text})
     await transcript.append_message(incident)
     original = transcript.path.read_bytes()
     bridge = module.DesktopSessionBridge(tmp_path, "s1", str(tmp_path))
@@ -11047,10 +11069,14 @@ async def test_mcp_guidance_is_not_in_history_or_reconnect_frames(tmp_path: Path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("open_frame", [0, 1])
-async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_frame) -> None:
+@pytest.mark.parametrize("marker", ["session_mcp_unavailable", "session_model_switch"])
+async def test_desktop_history_limit_counts_past_internal_notices(
+    move_api, open_frame, marker
+) -> None:
     from local_operator.harness.message_types import (
         SESSION_BINDING_NOTICE_MESSAGE_TYPE,
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     )
     from local_operator.harness.types import CustomMessage, Message
     from local_operator.session.page_cache import load_transcript_page
@@ -11059,12 +11085,16 @@ async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_fra
     sid = await app.state.desktop_sessions.create(str(root))
     directory = root / "sessions" / sid
     journal = Transcript(directory)
-    text = "[session warning] MCP server 'fixture' is unavailable"
+    text = (
+        "[model switch] You are now running as test/new."
+        if marker == "session_model_switch"
+        else "[session warning] MCP server 'fixture' is unavailable"
+    )
     await journal.append_message(Message.user(text, id="quoted"))
     await journal.append_message(
         CustomMessage(
             id="typed",
-            custom_type=SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+            custom_type=marker,
             attribution="system",
             details={"text": text},
         )
@@ -11098,9 +11128,12 @@ async def test_desktop_history_limit_counts_past_mcp_guidance(move_api, open_fra
     assert await load_transcript_page(directory, before_id="answer", limit=1) is raw
     assert journal.path.read_bytes() == original
 
-    # The same reader must not just replace the MCP notice with another row
-    # that the existing wire filter will discard.
-    for kind in (SESSION_BINDING_NOTICE_MESSAGE_TYPE, SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE):
+    # The replacement slot must not be spent on another invisible row.
+    for kind in (
+        SESSION_BINDING_NOTICE_MESSAGE_TYPE,
+        SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+    ):
         await journal.append_message(CustomMessage(custom_type=kind, attribution="system"))
     await journal.append_message(Message.assistant("another answer", id="last"))
     mixed = await client.get(
@@ -11169,12 +11202,13 @@ async def test_cold_desktop_peer_skips_legacy_hidden_pages(
 
 
 @pytest.mark.asyncio
-async def test_live_desktop_peer_does_not_spend_slots_on_mcp_guidance(tmp_path) -> None:
+@pytest.mark.parametrize("marker", ["session_mcp_unavailable", "session_model_switch"])
+async def test_live_desktop_peer_does_not_spend_slots_on_internal_notices(tmp_path, marker) -> None:
     from local_operator.harness.types import CustomMessage
 
     rows = [
         Message.user("same words", id="quoted"),
-        CustomMessage(id="typed", custom_type="session_mcp_unavailable", attribution="system"),
+        CustomMessage(id="typed", custom_type=marker, attribution="system"),
         Message.assistant("answer", id="answer"),
     ]
     bridge = _remote_bridge_with(tmp_path, rows, {})
@@ -11987,3 +12021,34 @@ async def test_a_cold_snapshot_carries_the_stored_title(tmp_path):
     frontend = snapshot["payload"]["frontend"]["snapshot"]
     assert frontend["conversation_title"] == "Quarterly invoices"
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_session_reader_keeps_older_urgent_notify_on_head_page(tmp_path):
+    """Unscoped DesktopSessions.list() passes high-priority notification sessions as
+    `urgent_off_page` so older conversations needing the user never fall off page 1."""
+    from local_operator.notifications.store import NotificationStore
+
+    sessions_dir = tmp_path / "sessions"
+    urgent_sid = "a00000000001"
+    for index, sid in enumerate((urgent_sid, "b00000000002", "c00000000003", "d00000000004")):
+        folder = sessions_dir / sid
+        folder.mkdir(parents=True, exist_ok=True)
+        ts = 1_000.0 + index * 100.0
+        (folder / "transcript.jsonl").write_text(
+            json.dumps({"role": "user", "content": f"hello {sid}", "timestamp": ts}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(folder / "transcript.jsonl", (ts, ts))
+        os.utime(folder, (ts, ts))
+
+    NotificationStore(tmp_path).notify(
+        urgent_sid, title="Disk full", body_md="Clean up", priority="high"
+    )
+    pool = DesktopSessions(tmp_path)
+    try:
+        page = await pool.list(limit=2)
+    finally:
+        await pool.close()
+    ids = [row["id"] for row in (*page.rows, *page.off_page)]
+    assert urgent_sid in ids, ids

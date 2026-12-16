@@ -132,6 +132,24 @@ def _finished_loop_session() -> LoopSession:
 
 
 @pytest.mark.asyncio
+async def test_immediate_stop_before_worker_entry_is_durable(tmp_path):
+    session = _finished_loop_session()
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        driver = handle._loop_driver()
+        driver.start("2", session.goal)
+        assert session._frontend_state_store.state.loop["status"] == "running"
+        # No yield between reservation and cancellation: run()'s finally will
+        # never execute. A follower must see a terminal state even on rebind.
+        await driver.cancel()
+        assert not driver.running and not session.prompt_calls
+        assert session._frontend_state_store.state.loop["status"] == "cancelled"
+        assert session._transcript.customs[-1][1]["state"]["loop"] == driver.state
+    finally:
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_loop_clear_flag_resets_a_finished_loops_published_state(tmp_path):
     """`/loop --clear` leaves ``{"status": "idle", "completed": 0}`` published.
 

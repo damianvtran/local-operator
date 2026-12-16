@@ -102,6 +102,12 @@ async def _journal_music_job(record: dict[str, Any]) -> None:
     """Match the durable host callback contract without persisting benchmark data."""
 
 
+async def _session_control(
+    kind: str, action: str, *, prompt: str | None = None, iterations: int | None = None
+) -> dict[str, Any]:
+    raise AssertionError("measuring the tool surface must never run a session control")
+
+
 def build_real_tool_context(cwd: str) -> ToolContext:
     """A ToolContext whose capabilities are all present.
 
@@ -120,9 +126,13 @@ def build_real_tool_context(cwd: str) -> ToolContext:
         # class PR).
         action_class="proactive",
         subagent_launcher=_stub_for(_types.SubagentLauncher),
+        # Count the goal/loop inputs actual owning sessions see, not the
+        # reduced variant for a host without a conversation controller.
+        session_control=_session_control,
         jobs=_stub_for(_types.JobManagerProtocol),
         # Music submission requires durable identity before any paid request.
         journal_music_job=_journal_music_job,
+        journal_music_reference=_journal_music_job,
         browser=_stub_for(_types.BrowserSurfaceProtocol, surface_id="stub"),
         subagent_comms=_UntypedStub(),
         agent_registry=_UntypedStub(),
@@ -393,7 +403,20 @@ def _forced_music_backend() -> Iterator[None]:
         music_tool.radient_available = saved
 
 
-def build_real_tools(cwd: str) -> list[AgentTool]:
+@contextmanager
+def _forced_computer_backend() -> Iterator[None]:
+    """Measure ``computer`` deterministically without requiring a running companion."""
+    from local_operator.computer_use import state as computer_state
+
+    saved = computer_state.advertisable
+    computer_state.advertisable = lambda *args, **kwargs: True
+    try:
+        yield
+    finally:
+        computer_state.advertisable = saved
+
+
+def build_real_tools(cwd: str, *, child: bool = False) -> list[AgentTool]:
     """The default tool set as a fully-capable session would advertise it.
 
     DETERMINISTIC across hosts: the count must not depend on whether the
@@ -415,8 +438,14 @@ def build_real_tools(cwd: str) -> list[AgentTool]:
         _forced_music_backend(),
         _forced_integrations_backend(),
         _forced_guard_backend(),
+        _forced_computer_backend(),
     ):
-        return registry.create_tools(build_real_tool_context(cwd))
+        context = build_real_tool_context(cwd)
+        if child:
+            # A child can hold `sessions`, but Session.set_session_control never
+            # binds the owner-only variant there. Measure its actual schema.
+            context.session_control = None
+        return registry.create_tools(context)
 
 
 if __name__ == "__main__":  # pragma: no cover - developer convenience

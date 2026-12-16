@@ -1,0 +1,18 @@
+{
+  "rendered": {
+    "wire.music_upload.consent": "¿Subir “demo take [01].wav” (9.5 s) a ElevenLabs a través de Radient? ElevenLabs almacena el audio y comprueba si infringe derechos de autor. La subida cuesta $0.34. Si ElevenLabs rechaza la grabación por motivos de derechos de autor, se te cobrará igualmente la mitad de la tarifa de subida ($0.17). Generar música tiene un coste adicional.\n\nAl aprobar la subida, confirmas que tienes los derechos necesarios para enviar esta grabación.\nSHA-256: 0c8a4ac5054c4c08f79acd107cf38ebb19b33dcdb3a8d9c2ede4779b6b95dc4e\nVersión de la tarifa: 2026-12-v2",
+    "wire.music_upload.not_sent": "Esta subida requiere tu aprobación. No se envió ningún audio ni se te cobró nada."
+  },
+  "rich_fold_lines_40_80": {
+    "40": 17,
+    "80": 10
+  },
+  "pseudo_rich_fold_lines_40_80": {
+    "40": 22,
+    "80": 13
+  },
+  "denial_rich_fold_lines_40_80": {
+    "40": 3,
+    "80": 2
+  }
+}

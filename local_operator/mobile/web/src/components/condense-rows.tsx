@@ -350,6 +350,7 @@ export function TurnBar({
 	onToggle,
 	activeFallbackElapsedS = null,
 	inheritsPendingClock = false,
+	progress,
 	children,
 }: {
 	entry: Extract<CondenseEntry, { kind: "turn" }>;
@@ -365,6 +366,8 @@ export function TurnBar({
 	 * gets.
 	 */
 	inheritsPendingClock?: boolean;
+	/** Sibling control, never nested inside the trace's hit target. */
+	progress?: ReactNode;
 	children: ReactNode;
 }) {
 	const { segment } = entry;
@@ -434,6 +437,7 @@ export function TurnBar({
 
 	return (
 		<div
+			className={progress ? "grid grid-cols-[minmax(0,1fr)_fit-content(50%)] items-center" : undefined}
 			data-condensed-turn={entry.run.key}
 			data-condense-segment={segment.key}
 			data-tool-group-active={segment.active ? "true" : undefined}
@@ -475,10 +479,11 @@ export function TurnBar({
 					</span>
 				) : null}
 			</button>
+			{progress}
 			{!expanded && visibleThumbs.length > 0 ? (
 				<div
 					data-tool-group-thumbs=""
-					className="-mt-1 flex flex-wrap items-center gap-1.5 px-2 pb-2"
+					className="col-span-full -mt-1 flex flex-wrap items-center gap-1.5 px-2 pb-2"
 				>
 					{visibleThumbs.map((thumb) => (
 						<CollapsedThumbTile
@@ -499,7 +504,7 @@ export function TurnBar({
 				<div
 					id={`${entry.key}:body`}
 					data-tool-group-rail=""
-					className="mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3"
+					className="col-span-full mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3"
 				>
 					{children}
 				</div>

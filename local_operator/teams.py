@@ -694,23 +694,20 @@ class Team(BaseModel):
         # Custom manager roles do not read the manager seed. Keep the portable
         # allocation/coverage boundary here; detailed procedure is on demand.
         parts.append(
-            "Derive it, or say where it came from: every number and status you "
-            "report is one you derived here or one whose source you name. PR CI "
-            "runs only fast guards: never run the full suite locally. It runs "
-            "ONCE, at the merge gate — label `ready-to-merge` only when rounds are "
-            "clean and the head is final, a red `Merge gate (full suite)` blocks "
-            "the merge, and `make merge-gate PR=<n>` re-arms it after any push. "
-            "Test the diff (`make test-affected` plus judged neighbours) and "
-            "require fresh `## Targeted test evidence` on head; independent "
-            "real-path QA still applies. Bound/serialize heavy runs; read CI "
-            "asynchronously."
+            "Derive or cite every number/status. For engineering read guide://delivery. "
+            "Follow project gates: fresh targeted test evidence, independent review and "
+            "independent real-path QA for material changes. Bound heavy runs; read CI "
+            "async. Stop on clean; batch fixes, recheck affected deltas only."
         )
         parts.append(
-            "Own routine bounded allocations within authorization; escalate genuine "
-            "access/security/destructive/preferences/material scope only. One stable "
-            "session ID owner and durable receipt; status on material deltas. Collect "
-            "initial review streams before one remediation commit. Read "
-            "guide://delivery for preflight and convergence detail."
+            "As domain experts consult `architect`, `designer`, `scout` or specialists "
+            "on technical, design, and plumbing choices. As top-session manager you are "
+            "the authorized release owner for your work (not peers' decisions): run "
+            "approved merges, CI/IaC applies, and rollouts end-to-end (no per-step asks; "
+            "report real refusals). Escalate only unapproved destructive changes, new "
+            "trust boundaries, policy, preference, or scope forks — never passive-click "
+            "confirmations, jargon, naming apps/service accounts/owners, or legwork/manual "
+            "QA. One stable session ID owner, durable receipt; status on material deltas."
         )
         # Custom managers do not read the seed. Preserve the first escalation
         # here too, without making the status restate a question the operator
@@ -729,10 +726,8 @@ class Team(BaseModel):
             "Do not remind the operator about settled decisions."
         )
         parts.append(
-            "Delegate with task(agent='<role>') using the roster below. "
-            "Each member already carries this team's collaboration and project "
-            "briefs — give them the TASK, not a restatement of the team. "
-            "Spin up the counts the roster names; do not invent extra copies."
+            "Delegate via task(agent='<role>') from the roster below; members already "
+            "carry team/project briefs, so pass only the TASK and keep roster counts."
         )
         parts.append("Roster:\n" + "\n".join(self.roster_lines()))
         collab = self.instructions.strip()

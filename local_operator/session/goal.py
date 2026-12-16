@@ -16,6 +16,7 @@ cache prefix while keeping the newest goal authoritative.
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -245,6 +246,103 @@ GOAL_RECORD_OWNER_REFUSAL = (
 )
 
 
+# Private desktop verbs, never arguments to /goal. An old owner must see
+# an unsupported command, not an objective made of the encoded action.
+GOAL_CONTROL_RECEIPTS = {
+    "goal-edit": "goal_edited",
+    "goal-start": "goal_set",
+    "goal-stop": "goal_cleared",
+    "goal-finish": "goal_done",
+    "goal-dismiss": "goal_dismissed",
+}
+
+
+def goal_status_for(text: str, status: str) -> str:
+    """A pre-lifecycle attachment's text is standing work, not a vacant slot."""
+    return status or ("active" if text else "")
+
+
+def _goal_objective(text: str) -> str:
+    from local_operator.slash_commands import unknown_flag_refusal
+
+    cleaned = text.strip()
+    if (
+        not cleaned
+        or len(cleaned) > MAX_GOAL_CHARS
+        or goal_flag_form(cleaned)
+        or unknown_flag_refusal("goal", cleaned)
+    ):
+        raise ValueError("goal_invalid")
+    # JSON permits unpaired surrogates that cannot be journalled as UTF-8.
+    cleaned.encode("utf-8")
+    return cleaned
+
+
+def goal_control_payload(command: str, args: str) -> tuple[str, str] | None:
+    """One strict shape to check the mutation and its returned prompt, if any."""
+    try:
+        payload = json.loads(args)
+    except (ValueError, RecursionError):
+        return None
+    fields = {"expected_revision"}
+    if command in {"goal-start", "goal-edit"}:
+        fields.add("text")
+    if not isinstance(payload, dict) or payload.keys() != fields:
+        return None
+    revision, text = payload["expected_revision"], payload.get("text", "")
+    if not isinstance(revision, str) or not revision or not isinstance(text, str):
+        return None
+    if command == "goal-start":
+        try:
+            text = _goal_objective(text)
+        except ValueError:
+            return None
+    return revision, text
+
+
+def goal_control_result(session: Any, command: str, args: str) -> Any:
+    """Compare and apply synchronously on the owning loop (TUI or detached).
+
+    Status is part of the precondition: settling retains the token, but a
+    delayed Stop must not delete a finished objective. Only Start carries a
+    request for the desktop's normal goal_set admission path.
+    """
+    from local_operator.session.frontend_state import SlashResult, _fold_goal_status
+
+    invalid = SlashResult(kind="error", data={"code": "goal_invalid"})
+    changed = SlashResult(kind="error", data={"code": "goal_changed"})
+    payload = goal_control_payload(command, args)
+    if payload is None:
+        return invalid
+    revision, text = payload
+    current = getattr(session, "goal_control_revision", None)
+    if not current or not callable(getattr(session, "edit_goal", None)):
+        return SlashResult(kind="error", data={"code": "goal_edit_unavailable"})
+    expected = {"goal-start": "", "goal-dismiss": "done"}.get(command, "active")
+    if current != revision or _fold_goal_status(session) != expected:
+        return changed
+    if command == "goal-start":
+        stored = session.arm_goal(text)
+        return SlashResult(data={"type": "goal_set", "stored": stored, "request": text})
+    try:
+        if command == "goal-edit":
+            if not session.edit_goal(text, expected_revision=revision):
+                return changed
+        elif command == "goal-stop":
+            session.delete_goal()
+        elif command == "goal-finish":
+            if session.mark_goal_done() is None:
+                return changed
+        elif command == "goal-dismiss":
+            if not session.dismiss_goal():
+                return changed
+        else:
+            return invalid
+    except ValueError:
+        return invalid
+    return SlashResult(data={"type": GOAL_CONTROL_RECEIPTS[command]})
+
+
 def goal_report(text: str, status: str) -> str:
     """The bare ``/goal`` report: the objective plus the state it is in.
 
@@ -361,7 +459,7 @@ class GoalHistoryEntry:
             return None
         text = payload.get("text")
         status = payload.get("status")
-        if not isinstance(text, str) or status not in {"done", "superseded"}:
+        if not isinstance(text, str) or status not in ("done", "superseded"):
             return None
 
         def _stamp(key: str) -> str:
@@ -456,6 +554,9 @@ class GoalState:
     """Mutable holder for the session's current goal (empty = unset)."""
 
     text: str = ""
+    # Even an empty slot has an identity. Never reuse the old Start permission
+    # after arm → clear/dismiss, or across a restart with no active goal.
+    vacant_revision: str = field(default_factory=_new_id, init=False, compare=False, repr=False)
     #: Team brief stamped by ``/team``. Separate from ``text`` so attaching a
     #: team cannot overwrite a standing ``/goal``, and clearing a goal cannot
     #: drop the roster the manager is coordinating.
@@ -718,6 +819,28 @@ class GoalState:
         self.judge = GoalJudgeState(state="waiting")
         return stored
 
+    def edit(self, text: str, *, expected_revision: str) -> bool:
+        """Compare at execution, not admission: another viewer or judge may win.
+
+        Unlike ``arm``, a correction keeps the start time and settles nothing.
+        Retire both the old verdict and any in-flight judgement or queued
+        continuation about the old wording, even if a later edit restores it.
+        """
+        if (
+            not self.text
+            or goal_status_for(self.text, self.status) != "active"
+            or not self.token
+            or self.token != expected_revision
+        ):
+            return False
+        cleaned = _goal_objective(text)
+        if cleaned != self.text or not self.status:
+            self.status = "active"
+            self.text = cleaned
+            self.token = _new_id()
+            self.judge = GoalJudgeState(state="waiting")
+        return True
+
     def mark_done(self, reason: str = "") -> GoalHistoryEntry | None:
         """Settle the active goal as DONE: strike it, and record it.
 
@@ -792,6 +915,7 @@ class GoalState:
         because it belongs to the goal that just left.
         """
         went = self.text
+        self.vacant_revision = _new_id()
         self.text = ""
         self.status = ""
         self.token = ""
@@ -808,6 +932,7 @@ class GoalState:
         """
         if self.status != "done":
             return False
+        self.vacant_revision = _new_id()
         self.text = ""
         self.status = ""
         self.token = ""
@@ -913,7 +1038,7 @@ class GoalState:
             # Same rule as the fold's migration default: a goal with no readable
             # status is ACTIVE, because reading it as absent would silently
             # un-set an objective the user still expects to be pursued.
-            state.status = status if status in {"active", "done"} else "active"
+            state.status = status if status in ("active", "done") else "active"
             created_at = payload.get("created_at")
             state.created_at = created_at if isinstance(created_at, str) else ""
             token = payload.get("token")

@@ -729,6 +729,75 @@ async def test_the_fleet_tally_sums_the_index_and_the_marks_cover_every_session(
         assert app._session_sidebar._asks_total == 2
 
 
+async def test_live_answers_supersede_the_last_sidebar_poll_only_for_this_session(enabled):
+    session = _RecordingSession()
+    app = _app(session)
+    async with app.run_test(size=(130, 30)) as pilot:
+        await await_booted(app, pilot)
+        sid = str(session.session_id)
+        poll = ({sid: 2, "other": 1}, {}, {})
+        app._adopt_sidebar_attention(poll)
+        sidebar = app._session_sidebar
+        # No tally is not a zero: the index still covers an older runtime.
+        app._sync_ask_surface([])
+        assert sidebar._asking == {sid: 2, "other": 1}
+        for count in (2, 1, 0):
+            rows = ask_rows([_row(f"a{i}") for i in range(count)])
+            app._sync_ask_surface(rows, open_count=count)
+            assert sidebar._asking.get(sid, 0) == count
+            assert sidebar._asks_total == count + 1
+            # A collect started before the answer can land after its wire frame.
+            app._adopt_sidebar_attention(poll)
+            assert sidebar._asking.get(sid, 0) == count
+        app._sync_ask_surface([])
+        assert sidebar._asking == {"other": 1}
+        # A bounded frame can lose every open row but retain the full tally.
+        app._sync_ask_surface([], open_count=1, truncated=True)
+        assert sidebar._asking == {sid: 1, "other": 1}
+        # Older runtimes included lapsed receipts in that tally (#2388).
+        app._sync_ask_surface(ask_rows([_row("old", status="timed_out")]), open_count=1)
+        assert sidebar._asking == {"other": 1}
+
+
+async def test_failed_index_entry_preserves_only_its_own_sidebar_mark(enabled, isolated_index):
+    session = _RecordingSession()
+    app = _app(session)
+    async with app.run_test(size=(130, 30)) as pilot:
+        await await_booted(app, pilot)
+        sid = str(session.session_id)
+
+        async def poll():
+            facts, _ = await asyncio.to_thread(app._sidebar_attention, isolated_index)
+            assert facts is not None
+            app._adopt_sidebar_attention(facts)
+            return app._session_sidebar._asking
+
+        for owner in (sid, "other", "settled"):
+            _seed(isolated_index, owner, [_row("a")])
+        assert await poll() == {sid: 1, "other": 1, "settled": 1}
+        for owner in (sid, "other"):
+            store.entry_path(isolated_index, owner).write_bytes(b"{bad json")
+        _seed(isolated_index, "settled", [])
+        app._sync_ask_surface([], open_count=0)
+        assert await poll() == {"other": 1}
+        _seed(isolated_index, "other", [_row("a", expires_at=1)])
+        assert await poll() == {}
+
+
+async def test_a_peer_snapshot_cannot_override_its_local_namesake_in_the_fleet(enabled):
+    session = _RecordingSession()
+    session.runtime_locality = "another-machine"
+    app = _app(session)
+    async with app.run_test(size=(130, 30)) as pilot:
+        await await_booted(app, pilot)
+        sid = str(session.session_id)
+        app._adopt_sidebar_attention(({sid: 1}, {}, {}))
+        app._sync_ask_surface([], open_count=0)
+        assert app._session_sidebar._asking == {sid: 1}
+        app._sync_ask_surface(ask_rows([_row("a"), _row("b")]), open_count=2)
+        assert app._session_sidebar._asking == {sid: 1}
+
+
 async def test_an_index_with_nothing_outstanding_marks_nobody_and_totals_zero(
     enabled, isolated_index
 ):

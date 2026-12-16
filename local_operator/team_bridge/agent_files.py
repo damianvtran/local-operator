@@ -238,10 +238,17 @@ class FileBatch:
                 self.uncertain = True
 
             try:
+                from .types import is_outbound_approval_pending
+
                 result = await self.client.conversation_send(
                     conversation_id,
                     **{**kwargs, "files": list(self.staged), "pre_http_guard": guard},
                 )
+                if is_outbound_approval_pending(result):
+                    # HTTP 202 Accepted outbound approval staging owns the
+                    # staged files until the human owner approves or rejects.
+                    self.uncertain = False
+                    return result
                 row = result.get("message", result) if isinstance(result, dict) else None
                 if not isinstance(row, dict) or not str(row.get("id", "")).startswith("bcmsg_"):
                     raise ValueError("unconfirmed message receipt")

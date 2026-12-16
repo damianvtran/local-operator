@@ -355,9 +355,11 @@ async def post_aida(body: AidaOp, request: Request) -> CRUDResponse[AidaOpState]
             if outcome == "owner":
                 return _op_reply(
                     state,
-                    f"{name} is open in another window; it will say hello there.",
+                    f"{name} is open in another window; she will say hello there.",
                     held=True,
                 )
+            if outcome == "busy":
+                raise _refuse_lock(body.op, name, WakeLockBusy("aida store lock busy")) from None
             if outcome == "failed":
                 raise HTTPException(
                     500,

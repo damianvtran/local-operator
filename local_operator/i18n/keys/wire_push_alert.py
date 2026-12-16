@@ -11,3 +11,39 @@ from ..messages import Msg
 
 def attention_count(*, total: int | float, count: str) -> Msg:
     return Msg("wire.push_alert.attention_count", {"total": total, "count": count})
+
+
+def body_approval_detail(*, detail: str) -> Msg:
+    return Msg("wire.push_alert.body_approval_detail", {"detail": detail})
+
+
+def body_approval_empty() -> Msg:
+    return Msg("wire.push_alert.body_approval_empty", {})
+
+
+def body_ask_detail(*, detail: str) -> Msg:
+    return Msg("wire.push_alert.body_ask_detail", {"detail": detail})
+
+
+def body_ask_empty() -> Msg:
+    return Msg("wire.push_alert.body_ask_empty", {})
+
+
+def body_error_detail(*, detail: str) -> Msg:
+    return Msg("wire.push_alert.body_error_detail", {"detail": detail})
+
+
+def body_error_empty() -> Msg:
+    return Msg("wire.push_alert.body_error_empty", {})
+
+
+def body_urgent_detail(*, detail: str) -> Msg:
+    return Msg("wire.push_alert.body_urgent_detail", {"detail": detail})
+
+
+def body_urgent_empty() -> Msg:
+    return Msg("wire.push_alert.body_urgent_empty", {})
+
+
+def body_urgent_private() -> Msg:
+    return Msg("wire.push_alert.body_urgent_private", {})

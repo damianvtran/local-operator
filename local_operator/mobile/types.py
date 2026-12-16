@@ -211,7 +211,7 @@ class ContinuationCommand:
             raise ValueError("session_id must be a non-empty string")
         text = data.get("text")
         if not isinstance(text, str) or (
-            not text.strip() and not _has_image_data(data.get("images"))
+            not text.strip() and not _has_prompt_images(data.get("images"))
         ):
             raise ValueError("text must be a non-empty string")
         images = data.get("images", [])
@@ -232,6 +232,40 @@ class ContinuationCommand:
             delivery=_delivery(data),
             inline_ui=data.get("inline_ui") is True,
         )
+
+
+class ImageRefsUnsupported(ValueError):
+    """Only a known, pre-dispatch refusal permits an inline photo retry."""
+
+    code = "image_refs_unsupported"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+def has_image_refs(images: Any) -> bool:
+    """Only the authenticated local control socket carries digest references."""
+    return isinstance(images, list) and any(
+        isinstance(item, dict)
+        and item.get("digest")
+        and not (item.get("data_b64") or item.get("data"))
+        for item in images
+    )
+
+
+def _has_prompt_images(images: Any) -> bool:
+    if _has_image_data(images):
+        return True
+    if not has_image_refs(images):
+        return False
+    from local_operator.session.attachments import AttachmentStore
+
+    return any(
+        isinstance(item, dict)
+        and isinstance(digest := item.get("digest"), str)
+        and AttachmentStore._is_valid_digest(digest)
+        for item in images
+    )
 
 
 def _has_image_data(images: Any) -> bool:
@@ -260,10 +294,14 @@ CHILD_OPS: tuple[str, ...] = (
     "child_status",
 )
 
+#: Same image count as continuation-command.ts. The binary route replaces
+#: the old wire encoding, not the number of photos in a composer message.
+COMPOSER_MAX_IMAGES = 8
+
 #: Attachment ceilings for ``child_input`` (§3.3). Shape-level: the byte bound
 #: is the 900 kB frame fit, these only stop a client from naming more parts
 #: than a composer can show.
-CHILD_INPUT_MAX_IMAGES = 8
+CHILD_INPUT_MAX_IMAGES = COMPOSER_MAX_IMAGES
 CHILD_INPUT_MAX_FILES = 8
 CHILD_INPUT_MAX_AUDIO = 1
 
@@ -418,7 +456,7 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
     if op in ("prompt", "steer"):
         text = frame.get("text")
         if not isinstance(text, str) or (
-            not text.strip() and not _has_image_data(frame.get("images"))
+            not text.strip() and not _has_prompt_images(frame.get("images"))
         ):
             raise ValueError("text must be a non-empty string")
         images = frame.get("images", [])
@@ -888,8 +926,8 @@ class TranscriptEntry:
     elapsed_s: float = 0.0
     error: str = ""
     details: dict[str, Any] = field(default_factory=dict)  # expand payload
-    # Image attachments on a user turn, as lightweight REFERENCES not bytes:
-    # each is ``{"index": int, "mime_type": str}``. The bytes are fetched
+    # Lightweight REFERENCES, not bytes: ``{"index": int, "mime_type": str}``
+    # plus an optional ``name`` for assistant photos. The bytes are fetched
     # lazily from ``/api/sessions/{pid}/image?entry=<id>&i=<index>`` (which
     # reads them from the on-disk transcript), NEVER inlined here — a
     # projection repaint fires on every streaming token, and a few hundred KB
@@ -970,6 +1008,9 @@ class TranscriptEntry:
     # False opts out of question captions; absent means an older/unknown row.
     # Like summary, this must survive a frame cap dropping expansion details.
     ask_caption_safe: bool | None = None
+    # The branch's first own user row. Keep this out of details (dropped
+    # under frame pressure) and out of the prompt, which must copy verbatim.
+    fork_point: bool = False
     # Durable replay keeps the marked source beside the display row. It is
     # never an ordinary row field on the wire; only negotiated overlays use it.
     _inline_ui_source: str | None = field(default=None, repr=False, compare=False)
@@ -1015,6 +1056,8 @@ class TranscriptEntry:
             data["terminal"] = self.terminal
         if self.invocation_start:
             data["invocation_start"] = self.invocation_start
+        if self.kind == "user" and self.fork_point is True:
+            data["fork_point"] = True
         if self.ask_caption_safe is not None:
             data["ask_caption_safe"] = self.ask_caption_safe
         return data
@@ -1025,9 +1068,15 @@ class TodoItem:
     text: str
     status: TodoStatus = "pending"
     reason: str = ""
+    active: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {"text": self.text, "status": self.status, "reason": self.reason}
+        data: dict[str, Any] = {"text": self.text, "status": self.status, "reason": self.reason}
+        # Old frames and unselected items keep their exact shape. Never turn a
+        # stale flag on a resolved item into a running step on another device.
+        if self.status == "pending" and self.active is True:
+            data["active"] = True
+        return data
 
 
 #: The name the tool store gives a flat/implicit list — one phase called

@@ -3,12 +3,13 @@
   "wire.errors.auth.auth_refusal": "{error}",
   "wire.errors.auth.credentials_missing": "Aucun identifiant enregistré n’a été trouvé pour ce fournisseur.",
   "wire.errors.auth.input_invalid": "Saisissez une valeur non vide d’au plus 32768 caractères.",
-  "wire.errors.auth.key_not_accepted": "Ce fournisseur n’accepte pas de clé API.",
-  "wire.errors.auth.key_rejected": "Le fournisseur a rejeté cette clé API.",
+  "wire.errors.auth.key_not_accepted": "Ce fournisseur n’accepte pas de clé API. Connectez-vous via le navigateur ou choisissez un autre fournisseur.",
+  "wire.errors.auth.key_rejected": "Le fournisseur a rejeté cette clé API. Vérifiez l’absence de faute de frappe, d’espace en trop, de révocation, ainsi que la facturation et les autorisations du compte dans le tableau de bord du fournisseur, puis réessayez.",
+  "wire.errors.auth.local_probe_unreachable": "Aucun serveur n’a répondu à cette adresse. Démarrez Ollama, LM Studio, vLLM ou votre serveur local, vérifiez l’URL de base et le port, puis testez à nouveau.",
   "wire.errors.auth.local_server_only": "Seul le serveur d’un fournisseur local peut être testé.",
   "wire.errors.auth.provider_refusal": "{error}",
   "wire.errors.auth.server_address_missing": "Ce fournisseur n’a pas d’adresse de serveur à tester.",
   "wire.errors.auth.sign_in_missing": "Cette connexion n’est plus disponible. Recommencez.",
   "wire.errors.auth.sign_in_not_waiting": "Cette connexion n’attend aucune saisie.",
-  "wire.errors.auth.store_unreadable": "Le stockage des identifiants n’a pas pu être lu — le recensement des fournisseurs en a besoin."
+  "wire.errors.auth.store_unreadable": "Le stockage des identifiants n’a pas pu être lu — le recensement des fournisseurs en a besoin. Vérifiez les droits d’accès à votre dossier de configuration Local Operator ou exécutez `lop login status`, puis réessayez."
 }

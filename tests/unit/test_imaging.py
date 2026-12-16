@@ -1494,3 +1494,191 @@ def test_perceptual_frames_similar_rejects_real_ui_changes() -> None:
     flat_large = _encode_image(Image.new("RGB", (800, 450), (240, 240, 240)), "PNG")
     assert perceptual_screens_similar(flat_small, flat_large) == (False, 255.0)
     assert clock_masked_screen_digest(flat_small) != clock_masked_screen_digest(flat_large)
+
+
+def test_is_clock_only_screen_diff_positive_and_negative_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict zone-locked full-desktop OS clock diff: elides ONLY identical full-desktop
+    frames or <= 120x24 px, <= 900 changed-pixel diffs inside the 3 OS clock zones."""
+    from PIL import Image, ImageDraw
+
+    from local_operator.imaging import (
+        _CLOCK_ONLY_DIFF_CACHE,
+        _CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES,
+        is_clock_only_screen_diff,
+    )
+
+    _CLOCK_ONLY_DIFF_CACHE.clear()
+    # 1280x720:
+    #   top_limit = int(720 * 0.028) = 20 (y=0..19)
+    #   bottom_start = 720 - int(720 * 0.035) = 695 (y=695..719)
+    #   top-center x = [int(1280 * 0.40), int(1280 * 0.60)] = [512, 768]
+    #   right x >= int(1280 * 0.85) = 1088
+    base = _desktop_scene_image()
+    base_png = _encode_image(base, "PNG")
+    base_jpg = _encode_image(base, "JPEG", quality=85)
+
+    # 1. Pixel-identical full-desktop payloads -> True (PNG and JPEG).
+    assert is_clock_only_screen_diff(base_png, base_png) is True
+    assert is_clock_only_screen_diff(base_jpg, base_jpg) is True
+
+    # 2. All 3 OS clock zones (sparse clock-digit ticks within <=120x24 and <=900 px):
+    #    (a) Top-panel center clock (GNOME / XFCE): x=600..647 (48px), y=2..17 (16px) -> 768 px.
+    top_center_clock = base.copy()
+    ImageDraw.Draw(top_center_clock).rectangle((600, 2, 647, 17), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(top_center_clock, "PNG")) is True
+
+    #    (b) Top-panel right clock (macOS / XFCE): x=1160..1207 (48px), y=2..17 (16px) -> 768 px.
+    top_right_clock = base.copy()
+    ImageDraw.Draw(top_right_clock).rectangle((1160, 2, 1207, 17), fill=(255, 255, 255))
+    top_clock_png = _encode_image(top_right_clock, "PNG")
+    assert is_clock_only_screen_diff(base_png, top_clock_png) is True
+
+    #    (c) Bottom-panel right clock (Windows / KDE / LXQt): x=1160..1207, y=698..713 -> 768 px.
+    bottom_right_clock = base.copy()
+    ImageDraw.Draw(bottom_right_clock).rectangle((1160, 698, 1207, 713), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(bottom_right_clock, "PNG")) is True
+
+    #    (d) 1920x1080 GNOME 27px top bar (top_limit=30) & 36px bottom taskbar (bottom_start=1043).
+    hd_base = Image.new("RGB", (1920, 1080), (24, 28, 36))
+    hd_base_png = _encode_image(hd_base, "PNG")
+    hd_gnome_center = hd_base.copy()
+    ImageDraw.Draw(hd_gnome_center).rectangle((920, 5, 969, 22), fill=(240, 240, 240))  # 50x18=900
+    assert is_clock_only_screen_diff(hd_base_png, _encode_image(hd_gnome_center, "PNG")) is True
+    hd_titlebar_dirty = hd_base.copy()
+    # App titlebar dirty '*' below 27px GNOME top bar (y=32..44) -> False even at center x.
+    ImageDraw.Draw(hd_titlebar_dirty).rectangle((940, 32, 952, 44), fill=(240, 240, 240))
+    assert is_clock_only_screen_diff(hd_base_png, _encode_image(hd_titlebar_dirty, "PNG")) is False
+
+    # 3. Exact dimension, bar-edge, and changed-pixel boundary checks:
+    #    120x20 sparse tick (only horizontal stroke rows, 720 changed px <= 900) -> True.
+    sparse_120 = base.copy()
+    for row in range(0, 20, 3):  # 7 rows * 120 cols = 840 <= 900; y2 = 19 <= 20
+        ImageDraw.Draw(sparse_120).line((1100, row, 1219, row), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(sparse_120, "PNG")) is True
+
+    #    Solid filled 100x18 banner inside top-right zone (1800 > 900 changed px) -> False!
+    filled_banner = base.copy()
+    ImageDraw.Draw(filled_banner).rectangle((1120, 1, 1219, 18), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(filled_banner, "PNG")) is False
+
+    #    Exact changed-pixel boundary: 900 px -> True; 901 px -> False.
+    exact_900 = base.copy()
+    ImageDraw.Draw(exact_900).rectangle((1120, 2, 1179, 16), fill=(255, 255, 255))  # 60x15=900
+    assert is_clock_only_screen_diff(base_png, _encode_image(exact_900, "PNG")) is True
+    over_901 = exact_900.copy()
+    over_901.putpixel((1180, 2), (255, 255, 255))  # 901 changed RGB pixels
+    assert is_clock_only_screen_diff(base_png, _encode_image(over_901, "PNG")) is False
+
+    #    121 px wide -> False (even with few changed pixels).
+    too_wide = base.copy()
+    too_wide.putpixel((1100, 4), (255, 255, 255))
+    too_wide.putpixel((1220, 4), (255, 255, 255))  # bbox width = 121
+    assert is_clock_only_screen_diff(base_png, _encode_image(too_wide, "PNG")) is False
+
+    #    Spills 1 px below top 2.8% (y2=21 > 20) -> False.
+    spills_below_top = base.copy()
+    ImageDraw.Draw(spills_below_top).rectangle((1160, 8, 1200, 20), fill=(255, 255, 255))  # y2=21
+    assert is_clock_only_screen_diff(base_png, _encode_image(spills_below_top, "PNG")) is False
+
+    #    Spills 1 px above bottom 3.5% (y1=694 < 695) -> False.
+    spills_above_bottom = base.copy()
+    ImageDraw.Draw(spills_above_bottom).rectangle((1160, 694, 1200, 706), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(spills_above_bottom, "PNG")) is False
+
+    #    25 px tall (> max_clock_h=24) -> False even when top_frac is widened.
+    too_tall = base.copy()
+    too_tall.putpixel((1160, 0), (255, 255, 255))
+    too_tall.putpixel((1160, 24), (255, 255, 255))  # bbox height = 25
+    assert (
+        is_clock_only_screen_diff(base_png, _encode_image(too_tall, "PNG"), top_frac=0.06) is False
+    )
+
+    # 4. Strict horizontal zone negative controls (small diffs inside top/bottom bars
+    #    MUST NEVER match titlebars, dirty '*', browser tabs, or Calc/WPS sheet tabs!):
+    #    (a) Top-left window titlebar / dirty '*' save indicator (12x12 at x=20..31, y=4..15).
+    dirty_star = base.copy()
+    ImageDraw.Draw(dirty_star).rectangle((20, 4, 31, 15), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(dirty_star, "PNG")) is False
+
+    #    (b) Top left-half browser tab indicator (24x14 at x=240..263, y=3..16).
+    browser_tab = base.copy()
+    ImageDraw.Draw(browser_tab).rectangle((240, 3, 263, 16), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(browser_tab, "PNG")) is False
+
+    #    (c) Top gap between center and right zones (x=820..860, y=3..16).
+    top_gap = base.copy()
+    ImageDraw.Draw(top_gap).rectangle((820, 3, 860, 16), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(top_gap, "PNG")) is False
+
+    #    (d) Bottom-left Calc/WPS sheet tab (30x14 at x=60..89, y=698..711).
+    sheet_tab_left = base.copy()
+    ImageDraw.Draw(sheet_tab_left).rectangle((60, 698, 89, 711), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(sheet_tab_left, "PNG")) is False
+
+    #    (e) Bottom-center sheet tab / status bar (30x14 at x=600..629, y=698..711).
+    sheet_tab_center = base.copy()
+    ImageDraw.Draw(sheet_tab_center).rectangle((600, 698, 629, 711), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(sheet_tab_center, "PNG")) is False
+
+    # 5. Simultaneous top AND bottom bar change -> False (bbox spans whole height).
+    both_bars = top_right_clock.copy()
+    ImageDraw.Draw(both_bars).rectangle((1160, 698, 1207, 713), fill=(255, 255, 255))
+    assert is_clock_only_screen_diff(base_png, _encode_image(both_bars, "PNG")) is False
+
+    # 6. Negative control: 1-pixel workspace diff (even 1 RGB level!) -> False.
+    one_px = base.copy()
+    px_orig = one_px.getpixel((640, 360))
+    assert isinstance(px_orig, tuple)
+    one_px.putpixel((640, 360), ((px_orig[0] + 1) % 256, px_orig[1], px_orig[2]))
+    assert is_clock_only_screen_diff(base_png, _encode_image(one_px, "PNG")) is False
+
+    # 7. Full-desktop geometry guard: small crops/subregions/thumbnails/square/portrait
+    #    MUST fail closed (False), even when pixel-identical or top-right-only!
+    for small_size in ((640, 360), (799, 450), (800, 449), (800, 800), (800, 1200)):
+        crop_a = Image.new("RGB", small_size, (30, 35, 45))
+        crop_b = crop_a.copy()
+        crop_b.putpixel((small_size[0] - 10, 4), (255, 255, 255))
+        crop_a_png = _encode_image(crop_a, "PNG")
+        assert is_clock_only_screen_diff(crop_a_png, crop_a_png) is False
+        assert is_clock_only_screen_diff(crop_a_png, _encode_image(crop_b, "PNG")) is False
+
+    #    Minimum valid desktop (800x450) still works.
+    min_desk_a = Image.new("RGB", (800, 450), (30, 35, 45))
+    min_desk_b = min_desk_a.copy()
+    ImageDraw.Draw(min_desk_b).rectangle((700, 1, 740, 10), fill=(255, 255, 255))  # y2=11<=12
+    assert (
+        is_clock_only_screen_diff(
+            _encode_image(min_desk_a, "PNG"), _encode_image(min_desk_b, "PNG")
+        )
+        is True
+    )
+
+    # 8. Fail-closed on mismatched dimensions, empty/corrupt bytes, invalid params, missing Pillow.
+    smaller_png = _encode_image(base.resize((640, 360)), "PNG")
+    assert is_clock_only_screen_diff(base_png, smaller_png) is False
+    assert is_clock_only_screen_diff(b"", base_png) is False
+    assert is_clock_only_screen_diff(base_png, b"") is False
+    assert is_clock_only_screen_diff(b"corrupt-bytes", b"corrupt-bytes") is False
+    assert is_clock_only_screen_diff(base_png, base_png[:40]) is False
+    assert (
+        is_clock_only_screen_diff(base_png, top_clock_png, top_frac=0.6, bottom_frac=0.5) is False
+    )
+    assert is_clock_only_screen_diff(base_png, top_clock_png, top_frac=-0.1) is False
+    assert is_clock_only_screen_diff(base_png, top_clock_png, top_frac=float("nan")) is False
+    assert is_clock_only_screen_diff(base_png, top_clock_png, max_clock_w=-1) is False
+    assert is_clock_only_screen_diff(base_png, top_clock_png, max_changed_pixels=-1) is False
+
+    # 9. Bounded LRU cache stores results and enforces maxsize=256.
+    assert len(_CLOCK_ONLY_DIFF_CACHE) > 0
+    for i in range(_CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES + 20):
+        _CLOCK_ONLY_DIFF_CACHE[(f"k{i}", "b", 120, 24, 0.028, 0.035, 900)] = True
+    # Trigger one real cached call to ensure eviction keeps size bounded.
+    fresh = base.copy()
+    ImageDraw.Draw(fresh).rectangle((1150, 2, 1190, 16), fill=(200, 210, 220))
+    assert is_clock_only_screen_diff(base_png, _encode_image(fresh, "PNG")) is True
+    assert len(_CLOCK_ONLY_DIFF_CACHE) <= _CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES
+
+    monkeypatch.setattr(imaging, "pillow_image_module", lambda: None)
+    assert is_clock_only_screen_diff(base_png, top_clock_png) is False

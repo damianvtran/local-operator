@@ -42,6 +42,7 @@ from local_operator.harness.types import (
     ProviderTurnStartEvent,
     ReasoningDeltaEvent,
     StreamEndEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -253,6 +254,9 @@ async def test_native_capture_wire_echo_execution_and_cleanup() -> None:
                 yield StreamTextDelta(delta=canary[:5])
                 yield StreamReasoningDelta(delta="think " + canary)
                 yield StreamTextDelta(delta=canary[5:])
+                # Neither a switch to reasoning nor an explicit boundary may
+                # publish a prose-ended update for text that was held back.
+                yield StreamProseEndEvent()
                 for event in _tool_delta("echo-call", "echo", json.dumps({"text": canary})):
                     yield event
                 yield StreamEndEvent(stop_reason="toolUse")

@@ -1,4 +1,4 @@
-"""Bulk pull of an organization's catalogue: one call, every kind, subscribed.
+"""Bulk pull of an organization's catalogue: one call, every kind, optional subscription.
 
 WHY. "Pull the org's latest and stay subscribed" used to take one command per
 item (about 20 for a typical org). Agents and teams were also NOT idempotent:
@@ -16,7 +16,7 @@ runner's/``sync``'s job, so there is no second update path.
 CONFLICTS (an unlinked local copy with the org item's name), ``on_conflict``:
 
 - ``adopt-link`` (default; automatic runs too): back the local copy up ONCE
-  and link it subscribed WITHOUT writing a byte of its content. Identical
+  and link it WITHOUT writing a byte of its content. Identical
   content is ``identical``. Differing content is ``kept-local-linked``: the
   baseline is the HUB revision, so the check classifies the copy
   ``local-only`` and ``sync --check`` shows the drift instead of it going
@@ -44,6 +44,7 @@ the batch.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -58,6 +59,7 @@ from local_operator.hub_org.catalogue import (
 )
 
 if TYPE_CHECKING:
+    from local_operator.hub_org.settings import TeamSubscription
     from local_operator.hub_org.team_dependencies import PreparedTeams
 
 logger = logging.getLogger(__name__)
@@ -134,6 +136,8 @@ class _Run:
         self.allow_llm = allow_llm
         self.prepared_teams: PreparedTeams | None = None
         self.pinned = False
+        self.automatic_subscribe: bool | None = None
+        self.automatic_binding: str | None = None
         if agent_registry is None:
             from local_operator.agents import AgentRegistry
 
@@ -203,10 +207,12 @@ def _bound_agent_document(run: _Run, item: CatalogueItem) -> dict[str, Any]:
 
 def _pull_agent(run: _Run, item: CatalogueItem) -> PullOutcome:
     extra: dict[str, Any] = {}
-    if run.prepared_teams is not None:
+    if run.prepared_teams is not None or run.ctx.admit is not None:
         from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
 
         extra["timeout"] = REQUEST_TIMEOUT
+    if run.automatic_subscribe is not None:
+        extra["register_agent"] = lambda local_id: _initial_link(run, item, local_id, "pull")
     if run.ctx.admit is not None:
         extra["admit"] = run.ctx.admit
     if run.pinned:
@@ -261,20 +267,26 @@ def _pull_team(run: _Run, item: CatalogueItem) -> PullOutcome:
     guard = {"admit": run.ctx.admit} if run.ctx.admit is not None else {}
     imported = run.teams.import_hub_team(document, **guard)
     run.ctx.require_admission()
-    record_team_pull(
-        run.config_dir,
-        run.teams.get_team(imported.team.id),
-        document,
-        tenant_id=run.tenant,
-        origin=run.origin(),
-    )
+    if run.automatic_subscribe is not None:
+        _initial_link(run, item, imported.team.id, "pull")
+    else:
+        record_team_pull(
+            run.config_dir,
+            run.teams.get_team(imported.team.id),
+            document,
+            tenant_id=run.tenant,
+            origin=run.origin(),
+        )
     return PullOutcome("team", item.hub_id, item.name, "pulled", f"stored as {imported.team.name}")
 
 
 def _install_skill(run: _Run, item: CatalogueItem, **kwargs: Any) -> dict[str, Any]:
     from local_operator.hub_sync import service as svc
 
-    if run.pinned and not item.revision:
+    # A summary is only a candidate. Even an unpinned automatic catalogue
+    # must bind an identical-folder adoption to the revision it compared.
+    pin = run.pinned or kwargs.get("expected_adoption_tree") is not None
+    if pin and not item.revision:
         raise ValueError("skill revision is unavailable; retry with a fresh plan")
     return svc.install_skill(
         run.ctx,
@@ -284,7 +296,7 @@ def _install_skill(run: _Run, item: CatalogueItem, **kwargs: Any) -> dict[str, A
         tenant_id=run.tenant,
         alias=None,
         allow_llm=run.allow_llm,
-        expected_remote_revision=item.revision if run.pinned and item.revision else None,
+        expected_remote_revision=item.revision if pin else None,
         **kwargs,
     )
 
@@ -341,8 +353,13 @@ def _remote_fields(run: _Run, item: CatalogueItem) -> dict[str, Any]:
                 "instructions": norm(doc["instructions"]),
                 "description": norm(doc.get("description") or ""),
             }
+        from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
         instructions, description = _fetch_hub_profile(
-            run.client, item.hub_id, with_credential=True
+            run.client,
+            item.hub_id,
+            with_credential=True,
+            timeout=REQUEST_TIMEOUT if run.ctx.admit is not None else None,
         )
         return {"instructions": norm(instructions), "description": norm(description)}
     document = _fetch_team(run, item)
@@ -360,6 +377,143 @@ def _same(kind: str, local: dict[str, Any], remote: dict[str, Any]) -> bool:
 
     fingerprint = prov.fingerprint_fields
     return fingerprint(kind, local) == fingerprint(kind, remote)  # type: ignore[arg-type]
+
+
+def _agent_generation(agents: Any, local_id: str) -> list[int]:
+    # A stamp atomically replaces agent.yml. Even if a later edit removes
+    # every Hub tag and restores identical text, it isn't the pre-stamp file.
+    metadata = (agents.agents_dir / local_id / "agent.yml").lstat()
+    return [metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mtime_ns]
+
+
+def recover_agent_stamps(
+    config_dir: Path, ref: TeamSubscription, *, admit: Callable[[], bool], deferred: set[str]
+) -> set[str]:
+    """Finish only interrupted registrations, never infer one from a missing tag."""
+    from local_operator.agents import AgentRegistry, hub_origin
+    from local_operator.config import read_config_values
+    from local_operator.config_writer import config_write_lock
+    from local_operator.definition_transaction import definition_lock
+    from local_operator.hub_sync import policies
+    from local_operator.hub_sync import provenance as prov
+    from local_operator.hub_sync.identity import link_origin
+
+    directory = prov.hub_root(config_dir) / "pending-agent-stamps"
+    binding = ref.binding_key()
+    failed: set[str] = set()
+    for path in directory.glob(f"{binding}-*.json"):
+        with definition_lock(config_dir), config_write_lock(config_dir):
+            if not admit():
+                raise PermissionError("the signed-in Team account or subscription changed")
+            prov._refuse_links(path)
+            pending = json.loads(path.read_text(encoding="utf-8"))
+            record = prov.read_baseline(config_dir, "agent", pending["local_id"])
+            if record is None:
+                # A stop before baseline publication leaves an ordinary
+                # unlinked import. Its next adoption starts from scratch.
+                if not prov.baseline_path(config_dir, "agent", pending["local_id"]).exists():
+                    path.unlink()
+                continue
+            if record.hub_id in deferred:
+                continue
+            identity = record.identity
+            if (
+                identity is None
+                or path.name != f"{binding}-{identity.link_id}.json"
+                or identity
+                != prov.link_identity(
+                    "agent",
+                    record.local_id,
+                    record.hub_id,
+                    origin=link_origin(ref.base_url, "org", ref.tenant_id),
+                )
+                or pending["recorded_at"] != record.recorded_at
+            ):
+                continue
+            try:
+                agents = AgentRegistry(config_dir)
+                if _agent_generation(agents, record.local_id) == pending["generation"]:
+                    agent = agents.get_agent(record.local_id)
+                    if hub_origin(agent) is None:
+                        values = read_config_values(config_dir) or {}
+                        if policies.stored_link_policy(values, identity.link_id) is None:
+                            raise ValueError("missing private agent import policy")
+                        stamped = agents._stamp_hub_provenance(agent, record.hub_id)
+                        if hub_origin(stamped) != record.hub_id:
+                            raise ValueError("agent registration did not publish its Hub tag")
+                path.unlink()
+            except Exception:  # noqa: BLE001 - retain the proof and retry this item only
+                logger.debug("agent registration not yet complete", exc_info=True)
+                failed.add(record.hub_id)
+    return failed
+
+
+def _initial_link(
+    run: _Run,
+    item: CatalogueItem,
+    local_id: str,
+    recorded_by: str,
+    baseline: dict[str, Any] | None = None,
+) -> Any:
+    """Publish a private agent/team link only after its policy is durable.
+
+    Neither a post-install PATCH nor a creation default is sufficient: a crash
+    in between would expose an unsubscribed import to the update runner. A
+    failed policy write instead leaves an unlinked local copy for the retry.
+    """
+    from local_operator.config_writer import config_write_lock
+    from local_operator.definition_transaction import definition_lock
+    from local_operator.hub_sync import policies
+    from local_operator.hub_sync import provenance as prov
+
+    fields = baseline or (
+        _local_agent_fields(run, local_id)
+        if item.kind == "agent"
+        else _local_team_fields(run, local_id)
+    )
+    identity = prov.link_identity(item.kind, local_id, item.hub_id, origin=run.origin())
+    if identity is None or run.automatic_subscribe is None:
+        raise ValueError("cannot confirm the private import origin and policy")
+    record = prov.make_record(item.kind, local_id, item.hub_id, run.tenant, fields, recorded_by)
+    with definition_lock(run.config_dir), config_write_lock(run.config_dir):
+        run.ctx.require_admission(policy_commit=True)
+        if prov.read_baseline(run.config_dir, item.kind, local_id) is not None:
+            raise ValueError("the local item is already linked")
+        snapshot = policies.materialize_policy(
+            run.config_manager, identity, legacy_subscribe_hint=run.automatic_subscribe
+        )
+        if snapshot.policy.subscribe != run.automatic_subscribe or snapshot.policy.auto_push:
+            raise ValueError("existing link policy differs from the requested import")
+        pending = None
+        if item.kind == "agent":
+            # The runner discovers agents by tag, but the catalogue trusts
+            # the baseline. Publish replay proof BEFORE those can disagree.
+            pending = (
+                prov.hub_root(run.config_dir)
+                / "pending-agent-stamps"
+                / f"{run.automatic_binding}-{identity.link_id}.json"
+            )
+            prov._refuse_links(pending)
+            prov._atomic_write(
+                pending,
+                {
+                    "local_id": local_id,
+                    "recorded_at": record.recorded_at,
+                    "generation": _agent_generation(run.agents, local_id),
+                },
+            )
+        prov.write_baseline(
+            run.config_dir,
+            replace(record, identity=identity, legacy_subscribe_hint=run.automatic_subscribe),
+        )
+        if pending is not None:
+            from local_operator.agents import hub_origin
+
+            stamped = run.agents._stamp_hub_provenance(run.agents.get_agent(local_id), item.hub_id)
+            if hub_origin(stamped) != item.hub_id:
+                raise ValueError("agent registration did not publish its Hub tag")
+            pending.unlink()
+            return stamped
 
 
 def _link_row(
@@ -386,6 +540,9 @@ def _link_row(
     from local_operator.hub_sync import provenance as prov
 
     run.ctx.require_admission()
+    if run.automatic_subscribe is not None:
+        _initial_link(run, item, local_id, recorded_by, baseline)
+        return
     if item.kind == "agent":
         agent = run.agents.get_agent(local_id)
         # ``agents sync`` enumerates rows by their ``hub:`` tag, so the tag is
@@ -576,10 +733,15 @@ def _skill_conflict(
             except Exception:  # noqa: BLE001 - an unreadable local tree is "differs"
                 identical = False
         if on_conflict == "adopt" or identical:
-            # Same bytes (identical) or hub-wins: the take-hub branch snapshots
-            # the folder first, so either way a restore point exists.
+            # Only an explicit hub-wins may move the authored folder aside.
+            # Identical adoption must verify both trees and leave it in place.
             result = _install_skill(
-                run, item, subscribe=subscribe, confirm=True, adoption_strategy="take-hub"
+                run,
+                item,
+                subscribe=subscribe,
+                confirm=True,
+                adoption_strategy="keep-local" if identical else "take-hub",
+                expected_adoption_tree=item.tree_hash if identical else None,
             )
             return done(
                 "adopt-linked" if identical else "adopted",
@@ -719,6 +881,7 @@ def pull_all(
     *,
     kinds: Sequence[str] = ("agent", "skill", "team"),
     names: Sequence[str] | None = None,
+    automatic: TeamSubscription | None = None,
     subscribe: bool = True,
     auto_push: bool = False,
     on_conflict: OnConflict = "adopt-link",
@@ -729,6 +892,7 @@ def pull_all(
     team_registry: Any = None,
     prepared_teams: PreparedTeams | None = None,
     planned_items: Sequence[CatalogueItem] | None = None,
+    discovered_items: Sequence[CatalogueItem] | None = None,
     admit: Callable[[], bool] | None = None,
     policy_commit_admit: Callable[[], bool] | None = None,
 ) -> OrgPullReport:
@@ -739,6 +903,9 @@ def pull_all(
     failure; a missing client or a failed list is an ``errors`` entry.
     ``prepared_teams`` pins execution to the host-selected items and their roster
     dependencies (already listed/resolved, in dependency order). No relisting.
+    ``discovered_items`` selects exact rows for auto-enrolment or legacy
+    non-Team ID grants without relisting or requiring revisioned documents.
+    ``planned_items`` still pins revision-bound private Team consent.
     """
 
     from local_operator.hub_org.catalogue import _remote_rows
@@ -766,6 +933,11 @@ def pull_all(
         admit=admit,
         policy_commit_admit=policy_commit_admit,
     )
+    if automatic:
+        if auto_push or on_conflict != "adopt-link" or admit is None or policy_commit_admit is None:
+            raise ValueError("automatic imports require a guarded, download-only pull")
+        run.automatic_subscribe = subscribe
+        run.automatic_binding = automatic.binding_key()
     run.prepared_teams = prepared_teams
     run.pinned = planned_items is not None
     if prepared_teams is None and "skill" in kinds and (admit is None or admit()):
@@ -785,14 +957,17 @@ def pull_all(
         selected = (
             planned_items
             if planned_items is not None
-            else (prepared_teams.items if prepared_teams is not None else None)
+            else (prepared_teams.items if prepared_teams is not None else discovered_items)
         )
         if selected is not None:
             for item in selected:
                 local, name, local_id = classify(
                     index_for(item.kind), item.kind, item.hub_id, item.name
                 )
-                if run.pinned and (local, local_id) != (item.local, item.local_id):
+                if (run.pinned or discovered_items is not None) and (local, local_id) != (
+                    item.local,
+                    item.local_id,
+                ):
                     # An absent row that became an unlinked local copy is now an
                     # adoption, not the write this private plan was granted for.
                     errors[item.kind] = f"local standing of {item.name!r} changed; retry the pull"
@@ -816,7 +991,9 @@ def pull_all(
         if admit is not None and not admit():
             break
         outcome, adoption = _one(run, item, on_conflict=on_conflict, subscribe=subscribe)
-        if outcome.outcome not in (
+        # Automatic installs already seeded the initial policy. Never PATCH
+        # afterwards: a concurrent operator edit belongs to the operator.
+        if not automatic and outcome.outcome not in (
             "already-linked",
             "conflict-skipped",
             "linked-elsewhere",

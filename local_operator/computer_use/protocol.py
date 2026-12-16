@@ -1,0 +1,929 @@
+"""Strict ``proto: 1`` wire protocol models for Local Operator Computer.
+
+Unifies the live desktop companion RPC contract with the benchmark action
+vocabulary in :mod:`local_operator.evaluation.protocol`:
+
+* Reuses the canonical action types (``ClickAction``, ``DoubleClickAction``,
+  ``DragAction``, ``ScrollAction``, ``TypeAction``, ``KeyAction``,
+  ``PasteTextAction``, ``WaitAction``) and adds semantic ``AxAction`` and
+  event-driven ``WaitUntilAction``.
+* Enforces the exact ``FrameGeometry`` endpoint mapping rule shared with
+  ``evaluation/protocol.py`` (clamping endpoints ``0 -> 0`` and
+  ``mv - 1 -> nat - 1``, scaling interior pixels with ``(c * nat) // mv``, and
+  rejecting out-of-bounds coordinates).
+* Enforces strict JSON decoding: 16 MiB cap, duplicate-key rejection, finite
+  numbers only, and ``extra="forbid"`` on top-level envelopes.
+* Normalizes canonical key names to lowercase (``meta``, ``ctrl``, ``alt``,
+  ``shift``, ``enter``, ``esc``, ``tab``, ``space``, ``backspace``, ``delete``,
+  arrows, ``f1``–``f24``, single printable ASCII) while rejecting ambiguous
+  ``cmd`` / ``command`` spellings.
+"""
+
+from __future__ import annotations
+
+import enum
+import json
+import math
+import re
+import time
+from typing import Annotated, Any, Literal, Self, TypeAlias
+
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
+
+from local_operator.evaluation import protocol as eval_protocol
+from local_operator.evaluation.protocol import (
+    MAX_BATCH_SIZE,
+    MAX_COORDINATE,
+    MAX_DRAG_MS,
+    MAX_ENVELOPE_BYTES,
+    MAX_SCROLL_DELTA,
+    MAX_TEXT_LENGTH,
+    MAX_WAIT_MS,
+    Coordinate,
+    Identifier,
+    MouseButton,
+)
+
+PROTO_VERSION = 1
+
+HEADER_SESSION_KEY = "X-Local-Operator-Computer-Key"
+HEADER_INSTANCE_ID = "X-Local-Operator-Computer-Instance"
+HEADER_CONTROL_KEY = "X-Local-Operator-Computer-Control-Key"
+
+InvocationSource: TypeAlias = Literal["agent_tool", "direct_ui"]
+PermissionState: TypeAlias = Literal[
+    "granted",
+    "denied",
+    "not_determined",
+    "restricted",
+    "unsupported",
+    "unknown",
+]
+PermissionName: TypeAlias = Literal[
+    "accessibility",
+    "screen_recording",
+    "microphone",
+    "input",
+]
+SettleMode: TypeAlias = Literal["none", "change", "idle"]
+ObserveMode: TypeAlias = Literal["ax", "ax_diff", "window_screenshot", "screenshot"]
+AxOp: TypeAlias = Literal["press", "set_value", "focus", "show_menu", "raise"]
+WaitUntilKind: TypeAlias = Literal["ax_change", "window_title", "element_present"]
+LeaseMode: TypeAlias = Literal["input", "stream"]
+CursorMode: TypeAlias = Literal[
+    "hidden",
+    "pointer",
+    "hover",
+    "click",
+    "double_click",
+    "typing",
+    "drag_open",
+    "drag_closed",
+    "scroll",
+    "thinking",
+]
+DirectEventKind: TypeAlias = Literal[
+    "prompt_submitted",
+    "steer_submitted",
+    "stop_requested",
+    "emergency_stop",
+    "voice_onset",
+    "voice_utterance",
+    "voice_barge_in",
+    "voice_toggle",
+    "hud_shown",
+    "hud_hidden",
+    "permission_changed",
+    "user_interrupted",
+    "shortcut_triggered",
+]
+
+#: Strict AX element reference: ``e1``, ``e2``, ... (no ``@`` prefix).
+REF_PATTERN = r"^e[1-9][0-9]*$"
+_REF_RE = re.compile(REF_PATTERN)
+ElementRef: TypeAlias = Annotated[str, Field(pattern=REF_PATTERN)]
+
+_MODIFIER_KEYS_LOWER: frozenset[str] = frozenset({"ctrl", "alt", "shift", "meta"})
+_REJECTED_CMD_KEYS: frozenset[str] = frozenset({"cmd", "command"})
+
+
+class ErrorCode(str, enum.Enum):
+    """Machine-readable error codes returned by the ``proto: 1`` companion host."""
+
+    SOURCE_FORBIDDEN = "source_forbidden"
+    UNAUTHORIZED = "unauthorized"
+    INSTANCE_MISMATCH = "instance_mismatch"
+    PROTO_MISMATCH = "proto_mismatch"
+    INVALID_REQUEST = "invalid_request"
+    PERMISSION_DENIED = "permission_denied"
+    POLICY_DENIED = "policy_denied"
+    HARD_DENIED_SURFACE = "hard_denied_surface"
+    SECURE_INPUT_ACTIVE = "secure_input_active"
+    DESKTOP_BUSY = "desktop_busy"
+    LEASE_REQUIRED = "lease_required"
+    LEASE_EXPIRED = "lease_expired"
+    USER_INTERRUPTED = "user_interrupted"
+    STALE_OBSERVATION = "stale_observation"
+    INVALID_REF = "invalid_ref"
+    OUT_OF_BOUNDS = "out_of_bounds"
+    ACTION_FAILED = "action_failed"
+    BATCH_FAILED = "batch_failed"
+    APP_NOT_FOUND = "app_not_found"
+    WINDOW_NOT_FOUND = "window_not_found"
+    CAPABILITY_UNSUPPORTED = "capability_unsupported"
+    TIMEOUT = "timeout"
+    HOST_UNAVAILABLE = "host_unavailable"
+    INTERNAL_ERROR = "internal_error"
+
+
+def _ensure_finite(value: Any, *, path: str = "payload") -> None:
+    """Recursively reject NaN / Inf floats in decoded structures."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} contains non-finite number")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _ensure_finite(item, path=f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _ensure_finite(item, path=f"{path}[{idx}]")
+
+
+def decode_strict_json(payload: bytes | str) -> Any:
+    """Decode a ``proto: 1`` JSON payload with strict cap, key, and number checks.
+
+    Rejects payloads over 16 MiB, invalid UTF-8, duplicate object keys at any
+    depth, and non-finite JSON constants (``NaN``, ``Infinity``, ``-Infinity``).
+    """
+    raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+    if len(raw) > MAX_ENVELOPE_BYTES:
+        raise ValueError(f"envelope exceeds {MAX_ENVELOPE_BYTES} bytes")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("envelope is not valid UTF-8") from exc
+
+    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON object key: {key!r}")
+            out[key] = value
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+    decoded = json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicates,
+        parse_constant=_reject_constant,
+    )
+    _ensure_finite(decoded)
+    return decoded
+
+
+def encode_strict_json(value: Any) -> bytes:
+    """Encode a ``proto: 1`` JSON payload, forbidding NaN/Infinity."""
+    raw = json.dumps(
+        value,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(raw) > MAX_ENVELOPE_BYTES:
+        raise ValueError(f"encoded envelope exceeds {MAX_ENVELOPE_BYTES} bytes")
+    return raw
+
+
+def canonical_computer_key(key: str) -> str:
+    """Validate and normalize one key name to the ``proto: 1`` vocabulary.
+
+    Delegates vocabulary membership to :func:`local_operator.evaluation.protocol.canonical_key`
+    so both subsystems share one authoritative key set, rejects ``cmd`` /
+    ``command`` explicitly (callers must spell ``meta``), and emits lowercase
+    named keys (``meta``, ``ctrl``, ``alt``, ``shift``, ``enter``, ``esc``,
+    ``tab``, ``space``, ``backspace``, ``delete``, arrows, ``f1``–``f24``)
+    plus single printable ASCII characters.
+    """
+    if not isinstance(key, str) or not key:
+        raise ValueError("key must be a non-empty string")
+    if key.strip().lower() in _REJECTED_CMD_KEYS:
+        raise ValueError(
+            f"key {key!r} is rejected; use canonical 'meta' instead of 'cmd'/'command'"
+        )
+    resolved = eval_protocol.canonical_key(key)
+    if resolved is None:
+        raise ValueError(f"unknown key: {key!r}")
+    return resolved.lower() if len(resolved) > 1 else resolved
+
+
+def map_model_visible_axis(coord: int, mv: int, nat: int, *, axis: str = "coord") -> int:
+    """Map one axis coordinate from ``model_visible`` space (``0..mv-1``) to ``native``.
+
+    Exact locked rule matching ``evaluation/protocol.py``:
+      * Rejects non-integers, booleans, and out-of-bounds values (``< 0`` or ``>= mv``).
+      * ``coord == 0`` -> ``0``
+      * ``coord == mv - 1`` -> ``nat - 1``
+      * otherwise -> ``(coord * nat) // mv``
+
+    Golden check for ``800x500 -> 1600x1000``:
+      ``(0,0)->(0,0)``, ``(400,250)->(800,500)``, ``(798,498)->(1596,996)``,
+      ``(799,499)->(1599,999)``.
+    """
+    if isinstance(coord, bool) or not isinstance(coord, int):
+        raise ValueError(f"{axis} must be an integer, got {type(coord).__name__}")
+    if isinstance(mv, bool) or not isinstance(mv, int) or mv < 1:
+        raise ValueError(f"model_visible size must be a positive integer, got {mv!r}")
+    if isinstance(nat, bool) or not isinstance(nat, int) or nat < 1:
+        raise ValueError(f"native size must be a positive integer, got {nat!r}")
+    if coord < 0 or coord >= mv:
+        raise ValueError(f"{axis}={coord} is out of bounds for model_visible range 0..{mv - 1}")
+    if coord == 0:
+        return 0
+    if coord == mv - 1:
+        return nat - 1
+    return (coord * nat) // mv
+
+
+class _WireModel(BaseModel):
+    """Strict immutable base for ``proto: 1`` wire models."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_non_finite_floats(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            _ensure_finite(value)
+        return value
+
+
+class Rect(_WireModel):
+    """Top-left logical desktop rectangle (AppKit Y-flip normalized once by host)."""
+
+    x: float
+    y: float
+    width: float = Field(ge=0.0)
+    height: float = Field(ge=0.0)
+
+
+class Display(_WireModel):
+    display_id: str = Field(min_length=1, max_length=128)
+    bounds: Rect
+    native_width: int = Field(ge=1)
+    native_height: int = Field(ge=1)
+    scale_x: float = Field(gt=0.0)
+    scale_y: float = Field(gt=0.0)
+
+
+class Target(_WireModel):
+    app_id: str = Field(min_length=1, max_length=256)
+    window_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class Window(_WireModel):
+    window_id: str = Field(min_length=1, max_length=256)
+    title: str = ""
+    bounds: Rect | None = None
+    focused: bool = False
+    minimized: bool = False
+    onscreen: bool = True
+
+
+class App(_WireModel):
+    app_id: str = Field(min_length=1, max_length=256)
+    name: str
+    pid: int | None = Field(default=None, ge=1)
+    frontmost: bool = False
+    windows: tuple[Window, ...] = ()
+
+
+class Permissions(_WireModel):
+    accessibility: PermissionState = "unknown"
+    screen_recording: PermissionState = "unknown"
+    microphone: PermissionState = "unknown"
+    input: PermissionState = "unknown"
+
+
+class LeaseInfo(_WireModel):
+    lease_id: str = Field(min_length=1, max_length=256)
+    mode: LeaseMode
+    session_id: str = Field(min_length=1, max_length=256)
+    turn_id: str | None = None
+    worker_id: str | None = None
+    target: Target | None = None
+    acquired_at: float
+    expires_at: float
+    ttl_s: int | None = Field(default=None, ge=1)
+    interrupted: bool = False
+
+
+class Node(_WireModel):
+    ref: ElementRef
+    parent: ElementRef | None = None
+    index: int = Field(default=0, ge=0)
+    role: str = Field(min_length=1, max_length=128)
+    name: str | None = None
+    value: str | None = None
+    enabled: bool = True
+    focused: bool = False
+    bounds: Rect | None = None
+    actions: tuple[str, ...] = ()
+    redacted: bool = False
+
+
+class Tree(_WireModel):
+    kind: Literal["full", "diff"]
+    base_observation_id: str | None = None
+    nodes: tuple[Node, ...] = ()
+    removed: tuple[ElementRef, ...] = ()
+    truncated: bool = False
+
+    @model_validator(mode="after")
+    def _validate_diff_base(self) -> Self:
+        if self.kind == "full" and self.base_observation_id is not None:
+            raise ValueError("full tree must have base_observation_id=None")
+        if self.kind == "diff" and not self.base_observation_id:
+            raise ValueError("diff tree must carry base_observation_id")
+        return self
+
+
+def apply_tree_diff(base: Tree, diff: Tree) -> Tree:
+    """Apply an incremental AX diff onto ``base``: remove first, then upsert."""
+    if diff.kind == "full":
+        return diff
+    by_ref: dict[str, Node] = {node.ref: node for node in base.nodes}
+    for ref in diff.removed:
+        by_ref.pop(ref, None)
+    for node in diff.nodes:
+        by_ref[node.ref] = node
+    # Preserve deterministic tree ordering: base order for surviving nodes,
+    # appended order for newly inserted nodes.
+    ordered: list[Node] = []
+    seen: set[str] = set()
+    for node in base.nodes:
+        if node.ref in by_ref and node.ref not in seen:
+            ordered.append(by_ref[node.ref])
+            seen.add(node.ref)
+    for node in diff.nodes:
+        if node.ref in by_ref and node.ref not in seen:
+            ordered.append(by_ref[node.ref])
+            seen.add(node.ref)
+    return Tree(
+        kind="full",
+        base_observation_id=None,
+        nodes=tuple(ordered),
+        removed=(),
+        truncated=diff.truncated,
+    )
+
+
+class CoordinateSpace(_WireModel):
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    origin: Literal["top_left"] = "top_left"
+    unit: Literal["pixel"] = "pixel"
+
+
+class FrameGeometry(_WireModel):
+    native: CoordinateSpace
+    model_visible: CoordinateSpace
+    # Optional logical display origin and crop sub-rectangle for multi-display /
+    # window-cropped frames. Defaults preserve 100% backwards compatibility with
+    # existing proto: 1 payloads that omit these fields.
+    origin_x: float = 0.0
+    origin_y: float = 0.0
+    crop_rect: Rect | None = None
+
+    def map_point(self, x: int, y: int) -> tuple[int, int]:
+        """Map ``(x, y)`` from ``model_visible`` pixel space to ``native`` space."""
+        return (
+            map_model_visible_axis(x, self.model_visible.width, self.native.width, axis="x"),
+            map_model_visible_axis(y, self.model_visible.height, self.native.height, axis="y"),
+        )
+
+
+class Frame(_WireModel):
+    frame_id: Identifier
+    mime_type: str = "image/png"
+    data_b64: str | None = None
+    artifact_path: str | None = None
+    sha256: str | None = None
+    geometry: FrameGeometry
+
+
+class Observation(_WireModel):
+    observation_id: Identifier
+    target: Target | None = None
+    captured_at: float = Field(default_factory=time.time)
+    mode: ObserveMode
+    tree: Tree | None = None
+    frame: Frame | None = None
+    window_title: str | None = None
+    secure_input: bool = False
+
+
+class Receipt(_WireModel):
+    action_kind: str
+    observation_id: Identifier
+    ok: bool = True
+    elapsed_ms: float = Field(default=0.0, ge=0.0)
+    settled: bool = False
+    new_observation_id: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+    post_observation: Observation | None = None
+
+
+class BatchResult(_WireModel):
+    receipts: tuple[Receipt, ...] = ()
+    completed: int = Field(ge=0)
+    failed_index: int | None = Field(default=None, ge=0)
+    remaining: int = Field(ge=0)
+    post_observation: Observation | None = None
+
+
+# ---------------------------------------------------------------------------
+# Action union (reusing evaluation.protocol actions + AxAction + WaitUntilAction)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_modifiers(modifiers: Any) -> tuple[str, ...]:
+    if modifiers is None:
+        return ()
+    if isinstance(modifiers, list):
+        raw = tuple(modifiers)
+    elif isinstance(modifiers, tuple):
+        raw = modifiers
+    else:
+        raise ValueError("modifiers must be a list of modifier key names")
+    out: list[str] = []
+    for key in raw:
+        norm = canonical_computer_key(key)
+        if norm not in _MODIFIER_KEYS_LOWER:
+            raise ValueError(
+                f"not a modifier: {key!r}; allowed modifiers are ctrl, alt, shift, meta"
+            )
+        out.append(norm)
+    if len(out) != len(set(out)):
+        raise ValueError("modifiers cannot contain duplicate keys")
+    return tuple(out)
+
+
+def _normalize_keys(keys: Any) -> tuple[str, ...]:
+    if isinstance(keys, list):
+        raw = tuple(keys)
+    elif isinstance(keys, tuple):
+        raw = keys
+    else:
+        raise ValueError("keys must be a list of key names")
+    if not raw or len(raw) > 8:
+        raise ValueError("keys must contain between 1 and 8 key names")
+    normalized = [canonical_computer_key(k) for k in raw]
+    # Reuse evaluation.protocol's chord-as-typed-text & duplicate guards.
+    upper_for_check = [k.upper() if len(k) > 1 else k for k in normalized]
+    typed = eval_protocol._chord_as_typed_text(raw, upper_for_check)
+    if typed is not None:
+        raise ValueError(
+            "keys in one action are pressed together as one chord, not typed in order; "
+            f'to type this text send {{"kind": "type", "text": {json.dumps(typed)}}}'
+        )
+    if len(normalized) != len(set(normalized)):
+        raise ValueError("a key chord cannot contain duplicate keys")
+    return tuple(normalized)
+
+
+class ClickAction(eval_protocol.ClickAction):
+    """Pointer click reusing :class:`evaluation.protocol.ClickAction` with lowercase modifiers."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _allow_empty_modifiers_in_wire(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("modifiers") in ([], ()):
+            value = {**value}
+            value.pop("modifiers", None)
+        return value
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_modifiers(value)
+
+    @field_validator("modifiers")
+    @classmethod
+    def _known_unique_modifiers(cls, modifiers: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_modifiers(modifiers)
+
+
+class DoubleClickAction(eval_protocol.DoubleClickAction):
+    """Double-click reusing :class:`evaluation.protocol.DoubleClickAction`."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _allow_empty_modifiers_in_wire(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("modifiers") in ([], ()):
+            value = {**value}
+            value.pop("modifiers", None)
+        return value
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_modifiers(value)
+
+    @field_validator("modifiers")
+    @classmethod
+    def _known_unique_modifiers(cls, modifiers: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_modifiers(modifiers)
+
+
+class DragAction(eval_protocol.DragAction):
+    """Atomic press-drag-release reusing :class:`evaluation.protocol.DragAction`."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _allow_empty_modifiers_in_wire(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("modifiers") in ([], ()):
+            value = {**value}
+            value.pop("modifiers", None)
+        return value
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_modifiers(value)
+
+    @field_validator("modifiers")
+    @classmethod
+    def _known_unique_modifiers(cls, modifiers: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_modifiers(modifiers)
+
+
+class ScrollAction(eval_protocol.ScrollAction):
+    """Scroll wheel action reusing :class:`evaluation.protocol.ScrollAction`."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _allow_empty_modifiers_in_wire(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("modifiers") in ([], ()):
+            value = {**value}
+            value.pop("modifiers", None)
+        return value
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_modifiers(value)
+
+    @field_validator("modifiers")
+    @classmethod
+    def _known_unique_modifiers(cls, modifiers: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_modifiers(modifiers)
+
+
+class TypeAction(eval_protocol.TypeAction):
+    """Unicode text typing reusing :class:`evaluation.protocol.TypeAction`."""
+
+
+class KeyAction(eval_protocol.KeyAction):
+    """Key chord action reusing :class:`evaluation.protocol.KeyAction` with lowercase names."""
+
+    @field_validator("keys", mode="before")
+    @classmethod
+    def _validate_computer_keys(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_keys(value)
+
+    @field_validator("keys")
+    @classmethod
+    def _known_unique_keys(cls, keys: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_keys(keys)
+
+
+class PasteTextAction(eval_protocol.PasteTextAction):
+    """Explicit clipboard paste reusing :class:`evaluation.protocol.PasteTextAction`."""
+
+    @field_validator("keys", mode="before")
+    @classmethod
+    def _validate_computer_keys(cls, value: Any) -> tuple[str, ...]:
+        return _normalize_keys(value)
+
+    @field_validator("keys")
+    @classmethod
+    def _known_unique_keys(cls, keys: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_keys(keys)
+
+
+class WaitAction(eval_protocol.WaitAction):
+    """Bounded sleep (0..60000 ms) extending :class:`evaluation.protocol.WaitAction`."""
+
+    duration_ms: int = Field(ge=0, le=MAX_WAIT_MS)
+
+
+class AxAction(_WireModel):
+    """Semantic accessibility action executed directly without pointer synthesis."""
+
+    kind: Literal["ax_action"] = "ax_action"
+    observation_id: Identifier
+    ref: ElementRef
+    ax_op: AxOp
+    value: str | None = Field(default=None, max_length=MAX_TEXT_LENGTH)
+
+    @model_validator(mode="after")
+    def _set_value_requires_value(self) -> Self:
+        if self.ax_op == "set_value" and self.value is None:
+            raise ValueError("ax_action with ax_op='set_value' requires 'value'")
+        return self
+
+
+class WaitUntilAction(_WireModel):
+    """Event-driven wait via native accessibility/window observers."""
+
+    kind: Literal["wait_until"] = "wait_until"
+    observation_id: Identifier
+    until: WaitUntilKind
+    match: str | None = Field(default=None, max_length=1024)
+    timeout_ms: int = Field(default=5_000, ge=50, le=MAX_WAIT_MS)
+
+
+ComputerAction: TypeAlias = Annotated[
+    ClickAction
+    | DoubleClickAction
+    | DragAction
+    | ScrollAction
+    | TypeAction
+    | KeyAction
+    | PasteTextAction
+    | WaitAction
+    | AxAction
+    | WaitUntilAction,
+    Field(discriminator="kind"),
+]
+
+ACTION_ADAPTER: TypeAdapter[ComputerAction] = TypeAdapter(ComputerAction)
+
+
+def validate_action(data: Any) -> ComputerAction:
+    """Parse and strictly validate a single ``proto: 1`` action dictionary."""
+    if isinstance(data, BaseModel):
+        return ACTION_ADAPTER.validate_python(data.model_dump(mode="python"))
+    return ACTION_ADAPTER.validate_python(data)
+
+
+def validate_action_for_observation(
+    action: ComputerAction, observation: Observation | None
+) -> None:
+    """Reject stale observations, unknown frames, or out-of-bounds pointer coords."""
+    if observation is None:
+        return
+    if action.observation_id != observation.observation_id:
+        raise ValueError(
+            f"action observation_id {action.observation_id!r} does not match "
+            f"current observation {observation.observation_id!r}"
+        )
+    if isinstance(action, (ClickAction, DoubleClickAction, DragAction, ScrollAction)):
+        frame = observation.frame
+        if frame is None or frame.frame_id != action.frame_id:
+            raise ValueError(
+                f"pointer action references frame_id {action.frame_id!r} not present in observation"
+            )
+        if isinstance(action, DragAction):
+            frame.geometry.map_point(action.start_x, action.start_y)
+            frame.geometry.map_point(action.end_x, action.end_y)
+        else:
+            frame.geometry.map_point(action.x, action.y)
+    elif isinstance(action, AxAction) and observation.tree is not None:
+        if observation.tree.kind == "full":
+            refs = {node.ref for node in observation.tree.nodes}
+            if refs and action.ref not in refs:
+                raise ValueError(f"ax_action ref {action.ref!r} not found in observation tree")
+        elif action.ref in set(observation.tree.removed):
+            raise ValueError(f"ax_action ref {action.ref!r} was removed in observation diff")
+
+
+# ---------------------------------------------------------------------------
+# Wire envelopes
+# ---------------------------------------------------------------------------
+
+
+class RpcRequest(_WireModel):
+    proto: Literal[1] = PROTO_VERSION
+    request_id: Identifier
+    invocation_source: InvocationSource
+    session_id: Identifier
+    turn_id: str | None = None
+    worker_id: str | None = None
+    lease_id: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class RpcError(_WireModel):
+    code: str = Field(min_length=1, max_length=128)
+    message: str
+    retryable: bool = False
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class RpcSuccessResponse(_WireModel):
+    proto: Literal[1] = PROTO_VERSION
+    instance_id: Identifier
+    request_id: Identifier
+    ok: Literal[True] = True
+    result: dict[str, Any] = Field(default_factory=dict)
+
+
+class RpcErrorResponse(_WireModel):
+    proto: Literal[1] = PROTO_VERSION
+    instance_id: Identifier
+    request_id: Identifier
+    ok: Literal[False] = False
+    error: RpcError
+
+
+RpcResponse: TypeAlias = Annotated[
+    RpcSuccessResponse | RpcErrorResponse,
+    Field(discriminator="ok"),
+]
+_RESPONSE_ADAPTER: TypeAdapter[RpcResponse] = TypeAdapter(RpcResponse)
+
+
+class HealthResponse(_WireModel):
+    proto: Literal[1] = PROTO_VERSION
+    ok: bool
+    host: Literal["computer"] = "computer"
+    instance_id: Identifier
+    ready: bool
+
+
+class HostStatusResult(_WireModel):
+    platform: str
+    arch: str
+    app_version: str = ""
+    capabilities: tuple[str, ...] = ()
+    permissions: Permissions
+    frontmost_app_id: str | None = None
+    displays: tuple[Display, ...] = ()
+    active_lease: LeaseInfo | None = None
+    listening: bool = False
+    capture_tier: Literal[0, 1, 2] = 0
+
+
+class CursorStateParams(_WireModel):
+    """Backwards-compatible ``proto: 1`` parameters for ``POST /cursor/state``."""
+
+    mode: CursorMode
+    x: float | None = None
+    y: float | None = None
+    display_id: str | None = Field(default=None, min_length=1, max_length=128)
+    label: str | None = Field(default=None, max_length=256)
+    ttl_ms: int | None = Field(default=None, ge=0, le=60_000)
+
+
+class DirectEventsParams(_WireModel):
+    """Parameters for ``POST /direct/events`` passive-listener delivery.
+
+    ``wait_ms`` defaults to ``0`` (immediate return) for 100% backwards
+    compatibility with polling callers while enabling instant (<1 ms) long-poll
+    delivery up to 30 s.
+    """
+
+    after_seq: int = Field(default=0, ge=0)
+    limit: int = Field(default=64, ge=1, le=500)
+    wait_ms: int = Field(default=0, ge=0, le=30_000)
+
+
+class VoiceLatencyMetrics(_WireModel):
+    """Optional voice pipeline latency breakdown carried on :class:`DirectEvent`."""
+
+    onset_detect_ms: float | None = Field(default=None, ge=0.0)
+    eos_detect_ms: float | None = Field(default=None, ge=0.0)
+    trim_saved_ms: float | None = Field(default=None, ge=0.0)
+    queue_wait_ms: float | None = Field(default=None, ge=0.0)
+    audio_duration_ms: float | None = Field(default=None, ge=0.0)
+
+
+class DirectEvent(_WireModel):
+    """One passive-listener event emitted by the companion's direct event stream."""
+
+    event_id: str | None = Field(default=None, min_length=1, max_length=128)
+    seq: int = Field(default=0, ge=0)
+    kind: DirectEventKind
+    timestamp: float = Field(default_factory=time.time)
+    session_id: str | None = None
+    text: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    voice_metrics: VoiceLatencyMetrics | None = Field(
+        default=None,
+        validation_alias=AliasChoices("voice_metrics", "voice_latency_metrics"),
+    )
+
+
+def parse_request_bytes(payload: bytes | str) -> RpcRequest:
+    """Decode and strictly validate an inbound ``proto: 1`` POST request."""
+    decoded = decode_strict_json(payload)
+    if not isinstance(decoded, dict):
+        raise ValueError("request envelope must be a JSON object")
+    return RpcRequest.model_validate(decoded)
+
+
+def parse_response_bytes(payload: bytes | str) -> RpcResponse:
+    """Decode and strictly validate an inbound ``proto: 1`` POST response."""
+    decoded = decode_strict_json(payload)
+    if not isinstance(decoded, dict):
+        raise ValueError("response envelope must be a JSON object")
+    return _RESPONSE_ADAPTER.validate_python(decoded)
+
+
+def parse_health_bytes(payload: bytes | str) -> HealthResponse:
+    """Decode and strictly validate a bare ``GET /health`` response."""
+    decoded = decode_strict_json(payload)
+    if not isinstance(decoded, dict):
+        raise ValueError("health response must be a JSON object")
+    return HealthResponse.model_validate(decoded)
+
+
+__all__ = [
+    "ACTION_ADAPTER",
+    "HEADER_CONTROL_KEY",
+    "HEADER_INSTANCE_ID",
+    "HEADER_SESSION_KEY",
+    "MAX_BATCH_SIZE",
+    "MAX_COORDINATE",
+    "MAX_DRAG_MS",
+    "MAX_ENVELOPE_BYTES",
+    "MAX_SCROLL_DELTA",
+    "MAX_TEXT_LENGTH",
+    "MAX_WAIT_MS",
+    "PROTO_VERSION",
+    "REF_PATTERN",
+    "App",
+    "AxAction",
+    "AxOp",
+    "BatchResult",
+    "ClickAction",
+    "ComputerAction",
+    "Coordinate",
+    "CoordinateSpace",
+    "CursorMode",
+    "CursorStateParams",
+    "DirectEvent",
+    "DirectEventKind",
+    "DirectEventsParams",
+    "Display",
+    "DoubleClickAction",
+    "DragAction",
+    "ElementRef",
+    "ErrorCode",
+    "Frame",
+    "FrameGeometry",
+    "HealthResponse",
+    "HostStatusResult",
+    "Identifier",
+    "InvocationSource",
+    "KeyAction",
+    "LeaseInfo",
+    "LeaseMode",
+    "MouseButton",
+    "Node",
+    "Observation",
+    "ObserveMode",
+    "PasteTextAction",
+    "PermissionName",
+    "PermissionState",
+    "Permissions",
+    "Receipt",
+    "Rect",
+    "RpcError",
+    "RpcErrorResponse",
+    "RpcRequest",
+    "RpcResponse",
+    "RpcSuccessResponse",
+    "ScrollAction",
+    "SettleMode",
+    "Target",
+    "Tree",
+    "TypeAction",
+    "VoiceLatencyMetrics",
+    "WaitAction",
+    "WaitUntilAction",
+    "WaitUntilKind",
+    "Window",
+    "apply_tree_diff",
+    "canonical_computer_key",
+    "decode_strict_json",
+    "encode_strict_json",
+    "map_model_visible_axis",
+    "parse_health_bytes",
+    "parse_request_bytes",
+    "parse_response_bytes",
+    "validate_action",
+    "validate_action_for_observation",
+]

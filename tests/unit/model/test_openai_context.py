@@ -75,6 +75,205 @@ def catalogue(monkeypatch):
     return calls
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "effort", "route", "wire_id", "wire_effort"),
+    [
+        ("", None, "subscription", "gpt-6.3-astra", "high"),
+        ("", "low", "subscription", "gpt-6.3-astra", "low"),
+        ("", None, "late-oauth", "gpt-6.3-astra", "high"),
+        ("", None, "key-override", "gpt-6.2-sol", None),
+        ("", "high", "key-override", "gpt-6.2-sol", "high"),
+        ("gpt-6.3-astra", None, "subscription", "gpt-6.3-astra", "high"),
+        ("gpt-6.3-astra", None, "key-override", "gpt-6.3-astra", None),
+        ("gpt-6.2-sol", None, "subscription", "gpt-6.2-sol", None),
+    ],
+)
+async def test_openai_subscription_effort_follows_the_wire_route(
+    tmp_path, monkeypatch, model, effort, route, wire_id, wire_effort
+):
+    import json
+
+    import httpx
+
+    from local_operator.harness.types import ChatRequest, Message
+    from local_operator.providers.clients import CODEX_RESPONSES_URL, client_for_spec
+
+    catalogue(monkeypatch)
+    seen = []
+
+    def handler(request):
+        seen.append((str(request.url), json.loads(request.content)))
+        return httpx.Response(
+            200,
+            content=b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+            b'data: {"type":"response.completed","response":{"output":[]}}\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    oauth = {"type": "oauth", "access": "synthetic", "org_id": "account-a"}
+    try:
+        if route != "late-oauth":
+            store.upsert_credential("openai", oauth)
+        spec = configure.configure_model(
+            "openai", model, config_dir=tmp_path, reasoning_effort=effort
+        ).spec
+        if route == "late-oauth":
+            store.upsert_credential("openai", oauth)
+        elif route == "key-override":
+            store.set_runtime_api_key("openai", "synthetic-key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async for _ in stream_with_failover(
+                ChatRequest(model=spec, messages=[Message.user("hello")]),
+                store,
+                None,
+                lambda target: client_for_spec(target, http_client=http),
+                session_id="synthetic-openai-default",
+            ):
+                pass
+    finally:
+        store.close()
+    [(url, body)] = seen
+    assert (url == CODEX_RESPONSES_URL) is (route != "key-override")
+    assert body["model"] == wire_id
+    assert body.get("reasoning", {}).get("effort") == wire_effort
+    if route != "late-oauth" and spec.model_id == "gpt-6.3-astra":
+        assert spec.reasoning_default_effort == "high"
+        assert spec.reasoning_effort == (effort or "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dial", "route", "expected"),
+    [
+        ("high", "blocked", [("gpt-6.2-sol", "high", "priority")]),
+        ("low", "blocked", [("gpt-6.2-sol", "low", "priority")]),
+        ("auto", "blocked", [("gpt-6.2-sol", None, "priority")]),
+        (None, "refused", [("gpt-6.2-sol", None, "priority"), ("gpt-6.2-sol", None, None)]),
+        ("high", "retry", [("gpt-6.3-astra", "high", None), ("gpt-5.5", "high", None)]),
+        ("low", "retry", [("gpt-6.3-astra", "low", None), ("gpt-5.5", "low", None)]),
+        ("auto", "retry", [("gpt-6.3-astra", "high", None), ("gpt-5.5", None, None)]),
+        (None, "retry", [("gpt-6.3-astra", "high", None), ("gpt-5.5", None, None)]),
+    ],
+)
+async def test_live_subscription_dials_survive_only_when_chosen(
+    tmp_path, monkeypatch, dial, route, expected
+):
+    """Drive the live controls, not configure_model's separate launch-time choice."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from local_operator.session.frontend_state import SlashResult
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from tests.unit.session.test_active_route import _session
+
+    catalogue(monkeypatch)
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(
+            (body["model"], body.get("reasoning", {}).get("effort"), body.get("service_tier"))
+        )
+        if len(seen) == 1 and route == "retry":
+            return httpx.Response(
+                503, json={"error": {"message": "Service temporarily unavailable"}}
+            )
+        if len(seen) == 1 and route == "refused":
+            return httpx.Response(400, json={"error": {"message": "Unsupported service_tier"}})
+        return httpx.Response(
+            200,
+            content=b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+            b'data: {"type":"response.completed","response":{"output":[]}}\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        oauth = store.upsert_credential(
+            "openai", {"type": "oauth", "access": "synthetic", "org_id": "account-a"}
+        )
+        spec = configure.configure_model("openai", "", config_dir=tmp_path).spec
+        assert spec.reasoning_effort == "high" and spec.reasoning_effort_model_only
+        chains = {"default": ["openai/gpt-5.5"]} if route == "retry" else {}
+        settings = {"retry": {"maxRetries": 0, "fallbackChains": chains}}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            stream = configure.create_stream_fn(
+                store, settings, session_id="live-dials", http_client=http
+            )
+            session = _session(
+                tmp_path, stream, model=spec, session_id="live-dials", cwd=str(tmp_path)
+            )
+            handle = ServingSessionHandle(
+                session,
+                asyncio.get_running_loop(),
+                cwd=str(tmp_path),
+                config_dir=tmp_path,
+                install_gates=False,
+            )
+            try:
+                if dial:
+                    await handle.set_effort("high" if dial == "auto" else dial)
+                if dial == "auto":
+                    # The TUI withdraws by restoring the seed, even if the rung didn't move.
+                    session.set_model(session.model, effort_choice=None)
+                if route != "retry":
+                    handle._fast_slash(session, "on", SlashResult)
+                    assert session.model.fast_mode
+                    store.upsert_credential("openai", {"type": "api_key", "key": "synthetic-key"})
+                    store.block_credential(oauth.id, "openai")
+                await session.prompt("List two colors.")
+            finally:
+                await handle.dispose()
+                await stream.close()
+    finally:
+        store.close()
+    assert seen == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oauth", "configured", "expected"),
+    [(True, "", "high"), (True, "low", "low"), (False, "", None)],
+)
+async def test_pinned_astra_draft_uses_local_subscription_evidence(
+    tmp_path, monkeypatch, oauth, configured, expected
+):
+    from local_operator.config import ConfigManager
+    from local_operator.session.cold_model import (
+        configured_base_model,
+        synthesise_cold_state,
+    )
+
+    catalogue(monkeypatch)
+    config = ConfigManager(config_dir=tmp_path)
+    config.set_config_value("hosting", "openai")
+    config.set_config_value("model_name", "gpt-6.3-astra")
+    if configured:
+        config.set_config_value("model_effort", configured)
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        if oauth:
+            store.upsert_credential("openai", {"type": "oauth", "access": "synthetic"})
+        else:
+            store.upsert_credential("openai", {"type": "api_key", "key": "synthetic-key"})
+        # The frontend frame deliberately excludes internal carry provenance.
+        # Check it on the base used to resolve a saved model, before projection.
+        base = configured_base_model(tmp_path)
+        assert base.reasoning_effort_model_only is (oauth and not configured)
+        state = await synthesise_cold_state(config_dir=tmp_path, session_id="", cwd=str(tmp_path))
+    finally:
+        store.close()
+    spec = state.selected_model
+    assert spec is not None and spec.model_id == "gpt-6.3-astra" and not spec.auth_route_default
+    assert spec.reasoning_effort == expected
+    assert spec.reasoning_default_effort == ("high" if oauth else None)
+    assert "reasoning_effort_model_only" not in spec.model_dump()
+
+
 def test_complete_public_registry_does_not_bypass_account_catalogue(monkeypatch):
     calls = catalogue(monkeypatch)
     spec = ModelSpec(provider="openai", model_id="gpt-5.6-sol", context_window=1050000)

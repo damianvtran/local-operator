@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.push_alert",
-  "history_sha256": "a551e93320f33c8148869a458e38bb388df2c2b4258b9eaa76264201fa7d9983",
+  "history_sha256": "f57c33829a54ce98c6648e7d31ad948c50d4ecd5c30b40324f6f8b911b087cd6",
   "entries": [
     {
       "locale": "ru",
@@ -74,6 +74,40 @@
       },
       "status": "passed",
       "note": "Second independent full audit of the remediated bytes (target_sha256 re-derived at write time): clean-with-findings (0 blocker, 0 major, 1 minor, 2 nit). The later remediation (job 5949d5e49570) and delta re-audit were scoped to wire.outcome_notices.retired, so these bytes are unchanged since this audit. Evidence is the translators' and auditors' own reports, not coder-invented output; verdicts are as reported to the coder and verdict counts span both namespaces of the locale (wire.outcome_notices and wire.push_alert), repeated in both rows. Per-finding text lives in the audit reports and the PR thread (damianvtran/local-operator#3543); unresolved minors/nits are deferred, not fixed. Dates are the day the coder recorded the row."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.push_alert",
+      "source_sha256": "2f75ca9a6a3314fa53d8d710a9c2dcaa591f2e4d8feeee2a8677b2b65d1229e8",
+      "context_sha256": "0f872a3a291b7314c56e0a15ee29a2bf441a504ff4cc7b273d5854031131c1a1",
+      "target_sha256": "1239a7545ae5e4f0909cb6462f858390627fcfbc3ab1bf4e01fe8f4bffe029a9",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "commit": "1d8823239e32ad34ff65408d78b8deab75e84988",
+        "provenance_note": "Commit 1d8823239e32 carried no embedded translator session/model; manager to fill actual translator agent/session/model before ledger.py append.",
+        "session": "5203925e-f520-440c-bfb5-8321721b6ca9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (Antigravity independent translation auditor subagent)",
+        "session": "b8639823-668f-452f-915a-cc61bd82146d",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "fallback": "none observed in this session",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R1 independent delta audit (2026-12-14, auditor b8639823-668f-452f-915a-cc61bd82146d): 9 new key(s), 10 at parity; 0 blocker/major/minor/nit. Head 1d8823239e32; max cell_len 60 <= maxCells; check.py & ICU render pass."
     }
   ]
 }

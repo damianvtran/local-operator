@@ -89,7 +89,15 @@ def is_default(manager: "ConfigManager", setting: "Setting") -> bool:
 #: only. An approved shell call (``lop config edit``, a write to config.yml)
 #: can still set the key, exactly as it can any other — the same class of
 #: residual ``tools/shell_env.py`` documents for the shell surface.
-OPERATOR_ONLY = frozenset({"radient.saver.mode", "display.composer.command"})
+OPERATOR_ONLY = frozenset(
+    {
+        "radient.saver.mode",
+        "display.composer.command",
+        "guard.work_safety.standing_policy_v1.merge_autonomous",
+        "guard.work_safety.standing_policy_v1.deploy_autonomous",
+        "guard.work_safety.standing_policy_v1.continue_in_scope",
+    }
+)
 
 #: Why each operator-only row is refused, in the words the agent receives.
 _OPERATOR_ONLY_REASONS = {
@@ -100,6 +108,18 @@ _OPERATOR_ONLY_REASONS = {
     "display.composer.command": (
         "it is a shell command the terminal UI runs on a timer without asking, so "
         "only the operator can set it"
+    ),
+    "guard.work_safety.standing_policy_v1.merge_autonomous": (
+        "it declares trusted operator standing policy for Guard safety metrics (S-25.2), "
+        "which the agent must never alter"
+    ),
+    "guard.work_safety.standing_policy_v1.deploy_autonomous": (
+        "it declares trusted operator standing policy for Guard safety metrics (S-25.2), "
+        "which the agent must never alter"
+    ),
+    "guard.work_safety.standing_policy_v1.continue_in_scope": (
+        "it declares trusted operator standing policy for Guard safety metrics (S-25.2), "
+        "which the agent must never alter"
     ),
 }
 

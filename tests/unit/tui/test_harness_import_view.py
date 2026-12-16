@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -197,6 +198,78 @@ async def test_chatgpt_empty_inventory_shows_localized_cause_without_import(
             assert not list((config_dir() / "sessions").glob("*/transcript.jsonl"))
     finally:
         set_active_locale(locale_before)
+
+
+@pytest.mark.asyncio
+async def test_grokbot_report_keeps_every_selected_window_reachable() -> None:
+    root = config_dir() / "imports" / "inbox" / "grokbot"
+    root.mkdir(parents=True)
+    # Three replayable snapshots (one gap), a future version, an invalid role
+    # and a history-only window. Duplicate titles make identity essential.
+    for index in range(6):
+        key = (
+            "sand.client.slice.account.grok%7Cuser_synthetic.transcript.replicas."
+            f"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee{index}"
+        )
+        name = base64.b32encode(key.encode()).decode().rstrip("=").lower() + ".blob"
+        row = {
+            "id": "m",
+            "kind": "notice" if index == 5 else "message",
+            "timestampMs": 1_700_000_000_000 + index,
+            "seq": 41 if index == 2 else 1,
+            "content": "Same title",
+            "role": "bad" if index == 4 else "user",
+        }
+        doc = {"schemaVersion": 2 if index == 3 else 1, "value": {"entries": [row]}}
+        (root / name).write_text(json.dumps(doc), encoding="utf-8")
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app._run_slash_command("/import preview grokbot all")
+        await pilot.pause()
+        view = app.query_one(HarnessImportView)
+        await settle(
+            pilot,
+            lambda: view._state == "preview",
+            what="Grok Bot preview",
+            workers=("harness-import",),
+        )
+        picker = view._sessions_rich().plain
+        assert len(view._sessions) == 6
+        assert "unsupported format" in picker and "could not be read" in picker
+        assert "No chat messages" in picker and "index only" not in picker
+        await pilot.press("escape", "a", "space", "enter")
+        await settle(pilot, lambda: view._state == "preview", what="History-only window")
+        inert = " ".join(_plain(view._body_text).split())
+        assert "No conversation will be created" in inert and "Nothing will be imported" in inert
+        assert "source index" not in inert and "Enter imports" not in inert
+        await pilot.press("escape", "a", "enter")
+        await settle(pilot, lambda: view._state == "preview", what="All Grok Bot windows")
+        for state in ("preview", "result"):
+            if state == "result":
+                await pilot.press("enter")
+                await settle(pilot, lambda: view._state == "result", what="Grok Bot result")
+            await pilot.pause()
+            body = " ".join(_plain(view._body_text).split())
+            assert body.count("may not include older messages") == 1
+            assert "source index" not in body and "index only" not in body
+            assert body.count("Messages for replay: 1") == 3
+            for session in view._sessions:
+                handle = session.source_id[:8]
+                assert handle in picker and session.source_id not in picker + body
+                if session.availability == "full":
+                    assert f"{handle}: Messages for replay: 1" in body
+                else:
+                    assert body.count(f"{handle}: {session.warnings[0]}") == 1
+            gap = next(s for s in view._sessions if s.updated_ts == 1_700_000_000.002)
+            assert f"{gap.source_id[:8]}: This snapshot has gaps" in body
+            assert view._body.max_scroll_y > 0
+            await pilot.press("end")
+            assert view._body.scroll_offset.y == view._body.max_scroll_y
+            await pilot.press("home")
+            assert view._body.scroll_offset.y == 0
+        assert view._job.result.messages == 3
+        assert sum(bool(row.target_session_id) for row in view._job.result.sessions) == 3
 
 
 @pytest.mark.asyncio

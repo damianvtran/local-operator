@@ -46,6 +46,7 @@ from typing import (
     Callable,
     Coroutine,
     Iterable,
+    Literal,
     TypeVar,
     cast,
 )
@@ -63,6 +64,7 @@ from local_operator.harness.approval import (
 from local_operator.harness.approval import (
     LOOSENING_REFUSED_NOTICE as _LOOSENING_REFUSED_NOTICE,
 )
+from local_operator.harness.approval import MUSIC_UPLOAD_GATE
 from local_operator.harness.approval import (
     REARM_KEPT_BY_AUTO_NOTICE as _REARM_KEPT_BY_AUTO_NOTICE,
 )
@@ -95,6 +97,7 @@ if TYPE_CHECKING:
 from local_operator.mobile.command_reservation import CommandReservations
 from local_operator.mobile.projection import (
     ProjectionFold,
+    bind_owner_fork_point,
     bind_owner_identity,
     effective_owner_identity,
 )
@@ -867,8 +870,12 @@ def _file_admission_for(
 INPUT_SURFACE_SENDER_KEY = "input_surface"
 
 
-def _owner_sender(owner_typed: bool, input_surface: str | None = None) -> dict[str, Any]:
+def _owner_sender(
+    owner_typed: bool, input_surface: str | None = None, *, machine_input: bool = False
+) -> dict[str, Any]:
     sender: dict[str, Any] = {} if owner_typed else {REMOTE_ORIGIN_SENDER_KEY: True}
+    if machine_input:
+        sender["machine_input"] = True
     sender[INPUT_SURFACE_SENDER_KEY] = input_surface if input_surface is not None else "tui"
     return sender
 
@@ -931,6 +938,7 @@ class _PromptCommand:
     input_surface: str | None = None
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
+    machine_input: bool = False
 
     def __iter__(self):  # type: ignore[no-untyped-def]
         # Tuple compatibility for older diagnostics that inspect the queue.
@@ -1379,6 +1387,7 @@ class ServingSessionHandle(SessionHandle):
         self._session = session
         self._goal_loop: Any = None
         self._loop_command_id: str | None = None
+        self._loop_reservation_generation: int | None = None
         #: The edge-triggered goal judge (see ``_goal_judge_driver``), built on
         #: first use. Typed ``Any`` for the same reason ``_goal_loop`` is: the
         #: driver's module is imported lazily so this module stays importable
@@ -1391,6 +1400,7 @@ class ServingSessionHandle(SessionHandle):
         self._goal_recovery_queued = False
         self._aida_trigger_drain_queued = False
         self._aida_trigger_seen_stat: tuple[int, int, int] | None = None
+        self._aida_onboarding_seen_stat: tuple[int, int, int] | None = None
         self._active_prompt_command_id: str | None = None
         self._desktop_mcp: Any = None
         self._desktop_cwd = cwd
@@ -1928,10 +1938,17 @@ class ServingSessionHandle(SessionHandle):
                 session_grant_covers,
             )
 
+            upload = tool_name == MUSIC_UPLOAD_GATE
+            if upload and self._gates_closed_for_exit:
+                return False
             if session_grant_covers(
                 self._approval_grant(), title=tool_name, sensitive_reference=sensitive_reference
             ):
                 return True
+            if upload and self._auto_approve:
+                # The implicit grant didn't cover this turn. No substitute
+                # card, inbox item or notification on any attached surface.
+                return False
             latched = bool(bridge_latched) or self._session_bridge_latched()
             if self._gates_closed_for_exit:
                 # Leaving on a signal: nobody will be asked before the exit, and
@@ -1987,9 +2004,11 @@ class ServingSessionHandle(SessionHandle):
                 return False
             finally:
                 self._pending_futures.pop(request_id, None)
-                self._fold.pop_pending(request_id)
-                self._notify()
-                self._announce_settled()
+                # An Auto switch may already have withdrawn this card. Its
+                # delayed cleanup must not erase a surviving sibling's claim.
+                if self._fold.pop_pending(request_id):
+                    self._notify()
+                    self._announce_settled()
                 await self._clear_gate_item("approval", request_id)
                 self._active_gate_items.pop(request_id, None)
 
@@ -2467,11 +2486,8 @@ class ServingSessionHandle(SessionHandle):
 
         Two further limits, unchanged. ``--yolo`` (``_approval_pinned``)
         outranks the key entirely — an explicit flag on this run is narrower
-        and newer than a default in a file — and a prompt already PARKED
-        (``_pending_futures``) is left alone: the gate reads ``_auto_approve``
-        when a decision is made, so a card on screen keeps waiting for the
-        human, never auto-answered on a loosening and never auto-denied on a
-        tightening.
+        and newer than a default in a file — and parked prompts stay parked
+        except for the mode-bound music upload review (see `_settle_auto_uploads`).
 
         The receipt goes out as a :class:`NoticeEvent` from THIS process, the
         one that owns the gate, so every attached viewer and the phone see
@@ -4228,8 +4244,10 @@ class ServingSessionHandle(SessionHandle):
         while len(settled) > self._SETTLED_FUTURE_MAX:
             settled.pop(min(settled, key=lambda k: settled[k][0]), None)
 
-    async def _resolve_pending(self, request_id: str, value: Any) -> None:
-        """Atomically reserve and settle one gate on its owning event loop."""
+    async def _resolve_pending(
+        self, request_id: str, value: Any, *, kind: Literal["approval", "ask"]
+    ) -> None:
+        """Atomically reserve and settle one gate of the named kind on its owning loop."""
         # THE GATE PATH NEEDS THE REFUSAL TOO (review round 2, UX U8). This is the
         # one body on the decorator half of the seam that touches the loop
         # directly — ``call_soon_threadsafe`` below — so on a closed session loop
@@ -4242,6 +4260,13 @@ class ServingSessionHandle(SessionHandle):
         receipt: concurrent.futures.Future[None] = concurrent.futures.Future()
 
         def settle() -> None:
+            # Ask replies and approvals use different authority. A question
+            # answer must not resolve an approval future, even with a valid id.
+            if request_id in self._pending_futures and (
+                (request_id in self._pending_question_ids) != (kind == "ask")
+            ):
+                receipt.set_exception(ValueError("that prompt needs a different kind of answer"))
+                return
             future = self._pending_futures.pop(request_id, None)
             if future is None or future.done():
                 settled = self._settled_futures.get(request_id)
@@ -4413,8 +4438,12 @@ class ServingSessionHandle(SessionHandle):
         return state
 
     @_on_session_loop
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
-        state = await self._session.acknowledge_attention(token)
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
+        state = (
+            await self._session.acknowledge_attention(token, human=True)
+            if human
+            else await self._session.acknowledge_attention(token)
+        )
         self._projection.attention = state
         return state
 
@@ -4733,11 +4762,13 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, self._session, self._notify, self._loop
         )
+        unsubscribe_fork = bind_owner_fork_point(self._fold, self._session, on_projection)
         unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_fork()
             unsubscribe_identity()
             unsubscribe_events()
 
@@ -4836,6 +4867,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> str:
         """Admit one ordinary prompt; the receipt is its durable append.
 
@@ -5097,7 +5129,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -5153,7 +5185,9 @@ class ServingSessionHandle(SessionHandle):
                         text,
                         mode="mailbox",
                         wake=True,
-                        sender=_owner_sender(owner_typed, input_surface),
+                        sender=_owner_sender(
+                            owner_typed, input_surface, machine_input=machine_input
+                        ),
                         inline_ui=inline_ui,
                         source=SOURCE_USER,
                         command_id=command_id,
@@ -5190,6 +5224,7 @@ class ServingSessionHandle(SessionHandle):
                     files=files,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
+                    machine_input=machine_input,
                     delivery=delivery,
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
@@ -5261,6 +5296,7 @@ class ServingSessionHandle(SessionHandle):
             audio=audio_blocks_decoded,
             documents=document_blocks_decoded,
             owner_typed=owner_typed,
+            machine_input=machine_input,
             mesh_origin=dict(mesh_origin) if mesh_origin is not None else None,
             _file_capture=file_capture,
             input_surface=input_surface,
@@ -5301,6 +5337,54 @@ class ServingSessionHandle(SessionHandle):
         if legacy_prompt and position > 1:
             return f"prompt queued ({position})"
         return "prompt admitted"
+
+    def _bind_session_control(self) -> None:
+        """Only a persistent owner can promise work beyond the requesting turn."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        bind = getattr(self._session, "set_session_control", None)
+        if not callable(bind) or not owns_the_session(self._session):
+            return
+
+        def loop(
+            action: str,
+            prompt: str | None,
+            iterations: int | None,
+            after_turn: Callable[[], Awaitable[bool]],
+        ) -> dict[str, Any]:
+            driver = self._loop_driver()
+            if action == "start":
+                if self._goal_judge is not None and self._goal_judge.in_flight:
+                    raise ValueError("The standing goal judge is still active.")
+                # A count is attached to this goal's life, not just its words.
+                # Completing it retains the token; re-arming it mints a new one.
+                identity = self._session.goal_token, self._session.goal_status
+                state = driver.start(
+                    str(iterations) if iterations is not None else "",
+                    self._session.goal,
+                    goal_override=prompt,
+                    after_turn=after_turn,
+                    current=lambda: self._goal_context_available()
+                    and (
+                        iterations is None
+                        or identity == (self._session.goal_token, self._session.goal_status)
+                    ),
+                )
+                # The reservation owns this turn's verdict even if /loop --stop
+                # cancels its task before AgentEnd. Never fall back to a paid
+                # standing-goal continuation on the very turn the user stopped.
+                self._loop_reservation_generation = self._session.goal_turn_serial
+                return state
+            if action == "stop":
+                driver.request_stop()
+            return dict(driver.state)
+
+        bind(
+            available=lambda: self._goal_context_available() and self._goal_continuations_open,
+            loop_revision=lambda: self._loop_driver().revision,
+            loop=loop,
+            notify=self._notify,
+        )
 
     def _loop_driver(self):
         from local_operator.session.goal_loop import GoalLoop
@@ -5566,6 +5650,8 @@ class ServingSessionHandle(SessionHandle):
         try:
             if quiet_completion_accepted(event) or not owns_the_session(self._session):
                 return
+            if event.generation and event.generation == self._loop_reservation_generation:
+                return
             driver = self._goal_judge_driver()
             if driver is None:
                 return
@@ -5708,16 +5794,51 @@ class ServingSessionHandle(SessionHandle):
         )
         if root is None or not session_id:
             return
+        from local_operator.aida import onboarding as aida_onboarding
+        from local_operator.aida import state as aida_state
         from local_operator.wakes import triggers
 
-        path = triggers.pending_path(Path(root), session_id)
+        root_path = Path(root)
+        path = triggers.pending_path(root_path, session_id)
         try:
             st = path.stat()
+            trigger_stat_key: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             self._aida_trigger_seen_stat = None
-            return
-        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
-        if stat_key == self._aida_trigger_seen_stat:
+            trigger_stat_key = None
+
+        onboarding_path = aida_state.onboarding_path(root_path)
+        try:
+            ob_st = onboarding_path.stat()
+            onboarding_stat_key: tuple[int, int, int] | None = (
+                ob_st.st_mtime_ns,
+                ob_st.st_size,
+                ob_st.st_ino,
+            )
+        except OSError:
+            self._aida_onboarding_seen_stat = None
+            onboarding_stat_key = None
+
+        trigger_changed = (
+            trigger_stat_key is not None and trigger_stat_key != self._aida_trigger_seen_stat
+        )
+        onboarding_changed = (
+            onboarding_stat_key is not None
+            and onboarding_stat_key != self._aida_onboarding_seen_stat
+        )
+        onboarding_armable_now = False
+        if onboarding_stat_key is not None:
+            attended_fn = getattr(session, "_aida_greeting_may_land", None)
+            may_check = onboarding_changed or (callable(attended_fn) and attended_fn())
+            if may_check:
+                try:
+                    onboarding_armable_now = aida_onboarding.greeting_armable(root_path)
+                except Exception:  # noqa: BLE001
+                    onboarding_armable_now = False
+
+        if not (trigger_changed or onboarding_armable_now):
+            if onboarding_changed and onboarding_stat_key is not None:
+                self._aida_onboarding_seen_stat = onboarding_stat_key
             return
         reconcile: Callable[[], Awaitable[Any]] | None = getattr(
             session, "_aida_reconcile_now", None
@@ -5738,13 +5859,24 @@ class ServingSessionHandle(SessionHandle):
                 result = await reconcile()
                 if result is False:
                     return
-                try:
-                    post = path.stat()
-                except OSError:
-                    self._aida_trigger_seen_stat = None
-                else:
-                    post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
-                    self._aida_trigger_seen_stat = stat_key if post_key == stat_key else None
+                if trigger_stat_key is not None:
+                    try:
+                        post = path.stat()
+                    except OSError:
+                        self._aida_trigger_seen_stat = None
+                    else:
+                        post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
+                        self._aida_trigger_seen_stat = (
+                            trigger_stat_key if post_key == trigger_stat_key else None
+                        )
+                if onboarding_stat_key is not None:
+                    try:
+                        ob_post = onboarding_path.stat()
+                    except OSError:
+                        self._aida_onboarding_seen_stat = None
+                    else:
+                        ob_post_key = (ob_post.st_mtime_ns, ob_post.st_size, ob_post.st_ino)
+                        self._aida_onboarding_seen_stat = ob_post_key
             except Exception:  # noqa: BLE001 — trigger drain must never break serving
                 logger.debug("aida trigger heartbeat drain failed", exc_info=True)
             finally:
@@ -5786,6 +5918,10 @@ class ServingSessionHandle(SessionHandle):
                 command_id=str(uuid.uuid4()),
                 wait_complete=True,
                 owner_typed=owner_typed,
+                # Only this exec entry point receives the agent-shell bit
+                # from exec_session.submit. Elsewhere a non-owner prompt can
+                # be a person on a phone or peer, including in this runtime.
+                machine_input=not owner_typed,
                 # Headless exec runs in the owner's own process: a local admission.
                 _file_admission=_file_admission_for("local", (), "prompt"),
             )
@@ -6302,6 +6438,18 @@ class ServingSessionHandle(SessionHandle):
                     # ``wait_for_turn=False`` existed. A streaming turn still takes
                     # the immediate refusal and the steer path.
                     await self._await_turn_lock_free()
+                # An iteration can already be queued behind a user turn that
+                # stops it. Withdraw only that unadmitted iteration, never the
+                # user's turn or the queue drain that owns them both.
+                if (
+                    command.command_id == self._loop_command_id
+                    and self._goal_loop is not None
+                    and self._goal_loop.should_stop()
+                ):
+                    self._command_reservations.reject(command.command_id)
+                    if not command.admitted.done():
+                        command.admitted.set_exception(RuntimeError("loop no longer current"))
+                    continue
                 if command.goal_context is not None and not self._goal_prompt_current(
                     command.goal_context
                 ):
@@ -6321,10 +6469,19 @@ class ServingSessionHandle(SessionHandle):
                         # keyword's whole job is to stamp a marker those hosts
                         # never read.
                         fields["harness_injected"] = command.harness_injected
+                    # The queue can also contain human turns and unrelated
+                    # harness continuations while an iteration waits its turn.
+                    if (
+                        command.command_id == self._loop_command_id
+                        and "_loop_iteration" in parameters
+                    ):
+                        fields["_loop_iteration"] = True
                     if "_file_capture" in parameters:
                         fields["_file_capture"] = command._file_capture
                     if "owner_typed" in parameters and not command.owner_typed:
                         fields["owner_typed"] = False
+                    if "machine_input" in parameters and command.machine_input:
+                        fields["machine_input"] = True
                     if "mesh_origin" in parameters and command.mesh_origin is not None:
                         fields["mesh_origin"] = command.mesh_origin
                     if "input_surface" in parameters and command.input_surface is not None:
@@ -6443,6 +6600,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> str:
         # ``owner_typed``: see ``prompt`` — False for a remote connection's steer.
         # ``mesh_origin``: see ``prompt`` — the receiver-minted stamp, carried to
@@ -6517,6 +6675,7 @@ class ServingSessionHandle(SessionHandle):
                     carries_attachments=carries_attachments,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
+                    machine_input=machine_input,
                     delivery=delivery,
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
@@ -6615,6 +6774,7 @@ class ServingSessionHandle(SessionHandle):
         _file_admission: Any = None,
         input_surface: str | None = None,
         inline_ui: bool = False,
+        machine_input: bool = False,
     ) -> tuple[str, bool]:
         """The admission half of :meth:`steer`, once its blocks are decoded.
 
@@ -6656,7 +6816,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -6702,7 +6862,7 @@ class ServingSessionHandle(SessionHandle):
                     text,
                     mode="mailbox",
                     wake=True,
-                    sender=_owner_sender(owner_typed, input_surface),
+                    sender=_owner_sender(owner_typed, input_surface, machine_input=machine_input),
                     inline_ui=inline_ui,
                     source=SOURCE_USER,
                     command_id=command_id,
@@ -6752,6 +6912,8 @@ class ServingSessionHandle(SessionHandle):
             fields["harness_injected"] = harness_injected
         if "owner_typed" in parameters and not owner_typed:
             fields["owner_typed"] = False
+        if "machine_input" in parameters and machine_input:
+            fields["machine_input"] = True
         # The busy-send delivery mode: probed like the fields above, so a
         # session that predates the keyword never receives it. Added only
         # when the wire carried one, so a legacy steer stays byte-identical.
@@ -8241,7 +8403,9 @@ class ServingSessionHandle(SessionHandle):
             return self._session._profile_actions.activate(
                 request_id, approved=approved, remember=remember
             )
-        await self._resolve_pending(request_id, approved)
+        if type(approved) is not bool:
+            raise ValueError("approval needs a boolean answer")
+        await self._resolve_pending(request_id, approved, kind="approval")
         return "approved" if approved else "denied"
 
     def note_answer_surface(self, ask_id: str | None, surface: str) -> Callable[[], None] | None:
@@ -8292,7 +8456,9 @@ class ServingSessionHandle(SessionHandle):
         # request id, which the harness never saw.
         question_id = self._pending_question_ids.get(request_id, request_id)
         try:
-            await self._resolve_pending(request_id, {question_id: [value]} if value else None)
+            await self._resolve_pending(
+                request_id, {question_id: [value]} if value else None, kind="ask"
+            )
         except ValueError as exc:
             # Human, reconciling copy: a stale tap means another front end won.
             raise ValueError("that question was already answered") from exc
@@ -8666,6 +8832,7 @@ class ServingSessionHandle(SessionHandle):
         # which the operator named as places the greeting must NOT land.
         try:
             self._session._aida_attended_probe = lambda: bool(self._attended_surfaces())
+            self._session._aida_inline_ui_probe = self._attended_inline_ui_surface
         except Exception:  # noqa: BLE001 — a session without the slot keeps its default
             logger.debug("could not install the attended probe", exc_info=True)
         # R2-2: the item ladder's rung-4 stand-down reads the same surface table,
@@ -8738,6 +8905,38 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 — unreadable means "cannot tell"
             logger.debug("could not read the attended surfaces", exc_info=True)
             return frozenset()
+
+    def _attended_inline_ui_surface(self) -> tuple[str, bool] | None:
+        """Attended surface and inline-UI capability for Aida's first-run wake."""
+        reader = getattr(self._registrant, "attended_inline_ui_surface", None)
+        if not callable(reader):
+            return None
+        try:
+            return cast("tuple[str, bool] | None", reader())
+        except Exception:  # noqa: BLE001
+            logger.debug("could not read attended inline-UI surface", exc_info=True)
+            return None
+
+    def aida_onboarding_needs_nudge(self) -> bool:
+        """Cheap stat check for desktop lease beats: True when onboarding.json changed
+        or holds an armable greeting request for Aida's live runtime."""
+        session = self._session
+        if not getattr(session, "_aida_duty", False) or self._disposing:
+            return False
+        root = self._config_dir or getattr(session, "_config_dir", None)
+        if root is None:
+            return False
+        try:
+            from local_operator.aida import onboarding as aida_onboarding
+            from local_operator.aida import state as aida_state
+
+            root_path = Path(root)
+            ob_path = aida_state.onboarding_path(root_path)
+            if not ob_path.exists():
+                return False
+            return aida_onboarding.greeting_armable(root_path)
+        except Exception:  # noqa: BLE001
+            return False
 
     def aida_attended(self) -> None:
         """A local human surface arrived: let a withheld greeting re-arm now.
@@ -9082,11 +9281,13 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 — a toast must never affect the gate
             logger.debug("detached notification failed", exc_info=True)
 
-    def _announce_settled(self) -> None:
-        """Clear the waiting-for-a-person state once the gate resolves."""
-        # Cleared FIRST and unconditionally: the question is no longer owed,
-        # so a later detach must not resurrect a toast for it (B2).
-        self._parked_announcement = None
+    def _announce_settled(self, remaining: PendingRequest | None = None) -> None:
+        """Retire the resolved gate's claim without sending another toast."""
+        # Update FIRST so a detach cannot replay the retired upload. The
+        # phone card's detail is empty for asks, including secret questions.
+        self._parked_announcement = (
+            (remaining.kind, remaining.title, remaining.detail) if remaining else None
+        )
         server = self._registrant
         setter = getattr(server, "set_record_pending", None)
         if not callable(setter):
@@ -9095,7 +9296,9 @@ class ServingSessionHandle(SessionHandle):
             # An open QUEUED ask still owes the operator an answer after the
             # gate settles: hand the claim back to it rather than clearing a
             # fact that is still true (``_sync_queued_ask_pending``).
-            if getattr(self, "_queued_asks_open", False):
+            if remaining is not None:
+                setter(remaining.kind)
+            elif getattr(self, "_queued_asks_open", False):
                 setter("ask", queued=True)
             else:
                 setter(None)
@@ -9603,11 +9806,13 @@ class ServingSessionHandle(SessionHandle):
                 # privacy gate belongs on the publication boundary where every
                 # other notification fact is decided.
                 payload["session_name"] = self._notifiable_session_name()
-            store.mutate(pending_gate=payload)
+            # One state update: a viewer folding deltas must never see Auto
+            # alongside the previous Ask-only card, even for a single frame.
+            self._publish_approval_mode(pending_gate=payload)
         except Exception:  # noqa: BLE001 — a card is never worth failing a gate
             logger.debug("could not publish the pending gate", exc_info=True)
 
-    def _publish_approval_mode(self) -> None:
+    def _publish_approval_mode(self, **changes: Any) -> None:
         """Mirror the live gate onto ``FrontendSessionState.approval_mode``.
 
         The desktop's ``/approvals`` picker and composer chip cannot read the
@@ -9622,9 +9827,12 @@ class ServingSessionHandle(SessionHandle):
         try:
             store = getattr(self._session, "_frontend_state_store", None)
             live = getattr(self, "_auto_approve", None)
-            if store is None or live is None:
+            if store is None:
                 return
-            store.mutate(approval_mode="auto" if live else "ask")
+            if live is not None:
+                changes["approval_mode"] = "auto" if live else "ask"
+            if changes:
+                store.mutate(**changes)
         except Exception:  # noqa: BLE001 — advisory mirror; the gate stands
             logger.debug("could not publish the approval mode", exc_info=True)
 
@@ -10445,6 +10653,52 @@ class ServingSessionHandle(SessionHandle):
                     complete_fn=complete_fn,
                 ),
             )
+        if command in {"desktop_side_snapshot", "desktop_side_promote"}:
+            # A distinct internal verb is essential: an older owner ignores
+            # unknown /fork payload keys and would produce a normal session.
+            from local_operator.fork import ForkError, first_child_seq
+            from local_operator.session import temporary
+            from local_operator.session.side_conversations import (
+                SideSnapshot,
+                can_snapshot,
+            )
+
+            root = _fork_store(session)
+            if (
+                locality != "local"
+                or temporary.is_marked(root, session.session_id)
+                or not can_snapshot(root / "sessions" / session.session_id)
+            ):
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            if command == "desktop_side_promote":
+                if not session.promote_side_conversation():
+                    return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+                return SlashResult(
+                    kind="block",
+                    data={
+                        "type": "side_promoted",
+                        "session_id": session.session_id,
+                    },
+                )
+            try:
+                snapshot = await session.fork_snapshot(
+                    side=SideSnapshot(require_approval=not self._approval_grant().auto)
+                )
+            except (ForkError, OSError):
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            boundary = first_child_seq(root / "sessions" / snapshot["fork_id"])
+            if boundary is None:
+                return SlashResult(kind="error", data={"code": "side_conversation_unavailable"})
+            return SlashResult(
+                kind="block",
+                data={
+                    "type": "side_snapshot",
+                    "first_child_seq": boundary,
+                    "session_id": snapshot["fork_id"],
+                    "parent_id": session.session_id,
+                    "cut_entry_id": snapshot["cut_entry_id"],
+                },
+            )
         if command == "fork":
             from local_operator.fork import fork_session
             from local_operator.session.errors import ForkRefused
@@ -10554,6 +10808,13 @@ class ServingSessionHandle(SessionHandle):
             return await self._mcp_slash(session, args, SlashResult, locality)
         if command == "model":
             return await self._model_slash(session, args, SlashResult)
+        if command.startswith("goal-"):
+            from local_operator.session.goal import goal_control_result
+
+            result = goal_control_result(session, command, args)
+            if result.kind != "error":
+                self._notify()
+            return result
         if command == "goal":
             return self._goal_slash(session, args, SlashResult)
         if command == "rename":
@@ -13632,9 +13893,46 @@ class ServingSessionHandle(SessionHandle):
 
     # -- internals ----------------------------------------------------------------
 
+    def _settle_auto_uploads(self) -> None:
+        """Retire all now-Auto uploads before projecting to any viewer.
+
+        Only the gate owner can do this. Reserve the same request id that a
+        reply or stop would consume; a settled denial must never turn into a
+        send. A bridge-latched *pending* card still requires a person, so
+        withdraw it without sending, rather than leave an Auto question up.
+        """
+        from local_operator.harness.bridge_egress import (
+            requires_person,
+            session_grant_covers,
+        )
+
+        # A parent and its children share this queue. A stop/answer can also
+        # have reserved an id whose gate hasn't reached its finally yet: drop
+        # that stale card with the batch, but never replace its decision.
+        cards = self._fold.pop_pending_matching(
+            lambda card: card.kind == "approval" and card.title == MUSIC_UPLOAD_GATE
+        )
+        for card in cards:
+            future = self._pending_futures.pop(card.request_id, None)
+            if future is None or future.done():
+                continue
+            allowed = (
+                not self._gates_closed_for_exit
+                and not requires_person(
+                    card.title, bridge_latched=card.bridge_latched or self._session_bridge_latched()
+                )
+                and session_grant_covers(self._approval_grant(), title=card.title)
+            )
+            self._loop.call_soon_threadsafe(_resolve_gate_future, future, allowed)
+        if cards:
+            # A legacy mirrored ask isn't a blocking wait, even when fronted.
+            remaining = self._projection.pending if self._projection.pending_count else None
+            self._announce_settled(remaining)
+
     def _notify(self) -> None:
+        if self._auto_approve and self._projection.pending_count:
+            self._settle_auto_uploads()
         self._publish_busy()
-        self._publish_approval_mode()
         # Published HERE rather than beside each push/pop: `_notify` already
         # follows every gate mutation, so one seam keeps the phone's fold and
         # the full TUI's `pending_gate` in step and a future gate cannot
@@ -14462,6 +14760,9 @@ async def spawn_owned_session(
         # wiring ungated (see ``create_session``).
         mcp_publication_gate=mcp_publication_gate,
     )
+    # Not in the handle constructor: one-shot exec --control shares that
+    # transport, but cannot keep driving a loop after its command exits.
+    handle._bind_session_control()
     attach_gate_config_watch(handle, config_directory)
     attach_display_config_watch(config_directory)
     attach_language_config_watch(config_directory)

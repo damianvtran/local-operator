@@ -32,6 +32,7 @@ Design notes carried over from the reference engine:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import unicodedata
 import urllib.parse
@@ -1041,6 +1042,10 @@ class ToolResult(BaseModel):
     is_error: bool = False
     useless: bool = False
 
+    # Only a native fetch can offer a citation photo. Never accept digests from
+    # model arguments, MCP output, transcript details or a previous run.
+    _source_photo: tuple[str, AttachmentContent] | None = PrivateAttr(default=None)
+
     # Private by construction: JSON/MCP producers cannot inject this marker, and
     # the native loop must consume it before hooks or events can publish the row.
     _one_turn_secret: SecretStr | None = PrivateAttr(default=None)
@@ -1225,6 +1230,9 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Only the live driver's own prompt may self-stop. The durable harness
+    # injection stamp also covers unrelated continuations and replayed rows.
+    _loop_iteration: bool = PrivateAttr(default=False)
     # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
     # a child's launch prompt): not a person's message, plus the sender's own
     # person stamp (``intent.DelegatedInput``). In memory only, for the same
@@ -1383,11 +1391,13 @@ def _omit_unset_usage_stamp(data: dict[str, Any]) -> dict[str, Any]:
     invisibly, until the attach frame crosses its 1 MiB socket line limit again
     (review round 1, MINOR 2).
     """
-    for field in ("at_ms", "billing_basis", "openai_service_tier", "account_ref"):
+    for field in ("at_ms", "billing_basis", "funding", "openai_service_tier", "account_ref"):
         if data.get(field) is None:
             data.pop(field, None)
     if not data.get("openai_long_context"):
         data.pop("openai_long_context", None)
+    if not data.get("reasoning_tokens_reported"):
+        data.pop("reasoning_tokens_reported", None)
     return data
 
 
@@ -1453,6 +1463,10 @@ class Usage(BaseModel):
     # Durable per-call credential provenance: a provider can serve both plan and
     # API-key traffic, so consumers cannot reconstruct this from its id later.
     billing_basis: str | None = None
+    # A finer distinction *within* a billing basis, not another price or a
+    # credit balance. Never infer the funding of historical bills from today's
+    # credentials. Absent on legacy calls and when no finer source is known.
+    funding: str | None = None
     # Opaque, non-secret id of the ACCOUNT that served this call (see
     # ``providers.account_ref``). Same legacy/unknown-means-omitted rule as
     # ``billing_basis``; never an email, org name, or raw IdP id.
@@ -1492,6 +1506,11 @@ class Usage(BaseModel):
     # count, so this stays 0 there and the whole output reads as generation,
     # which is the honest thing to report when the wire does not separate it.
     reasoning_tokens: int = 0
+    # Whether the provider explicitly reported ``reasoning_tokens`` on the wire
+    # (including an explicit ``0``), distinct from omitting the field or sending
+    # an invalid/negative count. Omitted from serialized dicts when False so
+    # legacy transcripts and bounded attach frames add zero bytes.
+    reasoning_tokens_reported: bool = False
     # Provider-reported dollar cost for this one request, when the provider
     # precomputes billing (OpenRouter's ``usage.cost``). This is the ground truth
     # a caller must prefer over any token×rate reconstruction: the provider has
@@ -1588,6 +1607,10 @@ class CustomMessage(BaseModel):
     # A hub note / ask a parent agent wrote: the sender's person stamp, in
     # memory only (see ``Message._delegated_input``).
     _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
+    # Attended surface + inline-UI viewer capability for Aida's first-run
+    # hidden greeting wake (in memory only, never serialized to transcript).
+    _aida_greeting_surface: str | None = PrivateAttr(default=None)
+    _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
 
 
 class StaleAside:
@@ -2182,21 +2205,22 @@ class AskQuestion(BaseModel):
 
     id: str = Field(
         min_length=1,
-        description="Short stable key for this question; the answer is reported under it.",
+        description="Stable key for this question.",
     )
-    question: str = Field(min_length=1, description="The question, as one sentence.")
+    question: str = Field(
+        min_length=1,
+        description="One-sentence plain-language question (no jargon).",
+    )
     options: list[AskOption] = Field(
         default_factory=list,
-        description="Answers to pick from. Required unless secret is true.",
+        description="Choices (min 2; empty if secret).",
     )
-    multi: bool = Field(
-        default=False, description="True lets the user pick several options instead of one."
-    )
+    multi: bool = Field(default=False, description="Allow multiple selections.")
     recommended: int | list[int] | None = Field(
         default=None,
         description=(
-            "0-based index you recommend (multi-select: a list, best first); "
-            "moved to top, badged, not ticked."
+            "Recommended 0-based index (list if multi); hoisted/badged. "
+            "If clearly right & reversible, act — don't ask."
         ),
     )
     # Derived, never authored: see the comment above the class.
@@ -2204,16 +2228,12 @@ class AskQuestion(BaseModel):
     secret: bool = Field(
         default=False,
         description=(
-            "Request a credential instead of a choice. The answer is stored in "
-            "session memory under this question's id and only the key name is returned."
+            "Masked credential input (check `secret` store first; stored under `id`, value hidden)."
         ),
     )
     persist: bool = Field(
         default=False,
-        description=(
-            "With secret=true, ALSO save the answer to the operator's encrypted "
-            "long-term store so it outlives this session (leave it off for a one-off)."
-        ),
+        description="With secret=true, also save to encrypted long-term store.",
     )
 
     # A SUGGESTED terminal command for the user (e.g. `glab auth login`), so a
@@ -2231,8 +2251,7 @@ class AskQuestion(BaseModel):
         default=None,
         max_length=ASK_COMMAND_MAX_CHARS,
         description=(
-            "Optional one-line shell command for the user to run; the app offers "
-            "it in a terminal. Include cd if the directory matters."
+            "One-line command ONLY when you cannot run/launch it yourself. " "Include cd if needed."
         ),
     )
     # WHICH DEVICE the command is for. The desktop's terminal is a node-pty on
@@ -2249,8 +2268,8 @@ class AskQuestion(BaseModel):
     command_target: Literal["agent", "user"] | None = Field(
         default=None,
         description=(
-            "Where it must run: 'agent' (default: your machine) or 'user' (their "
-            "own computer). One-click run is offered only on the right device."
+            "Target: 'agent' (default) or 'user' (their box); "
+            "one-click run only on right device."
         ),
     )
 
@@ -2590,6 +2609,11 @@ class ToolContext(BaseModel):
 
     # Host-owned presence only: never serialize a callback onto the tool wire.
     note_waiting: Callable[[int], None] | None = Field(default=None, exclude=True, repr=False)
+    #: Only the live conversation owner can control its own goal and loop. The
+    #: host binds this capability per turn; there is deliberately no target ID.
+    session_control: Callable[..., Awaitable[dict[str, Any]]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
 
     cwd: str = "."
     #: Explicit host-owned attention-turn identity. No value means the host has
@@ -2846,9 +2870,9 @@ class ToolContext(BaseModel):
     # rather than directly, which is what picks the one this host wrote.
     request_approval: ApprovalGate | None = None
     #: The session's BASE approval gate, present even under ``--yolo`` (where
-    #: ``request_approval`` is ``None`` because yolo skips the tool gate). Only
-    #: for a person-only card a tool raises itself
-    #: (``harness.approval.never_auto_approved``: the community post): every
+    #: ``request_approval`` is ``None`` because yolo skips the tool gate).
+    #: Used by tools that decide after preflight (music upload follows host
+    #: mode) and by person-only cards (e.g. the community post): every
     #: base gate routes those to a person or refuses (the TUI card, desktop
     #: serving, the yolo/tty gate, SDK ``auto()``), so handing it over lets the
     #: owner at the keyboard answer instead of the run refusing outright.
@@ -3000,6 +3024,14 @@ class ToolContext(BaseModel):
     #: so sessions without ``jobs`` run ``bash`` synchronously up to ``timeout``
     #: and never detach commands into unreachable background jobs.
     allow_background_jobs: bool = True
+    #: Whether ``read`` may delegate ``http://`` / ``https://`` URLs to
+    #: ``web_fetch``. ``True`` by default for standalone contexts without a
+    #: session; DERIVED from the live inventory in ``Session._build_tool_context``
+    #: (``"web_fetch" in active tools``) so sessions launched with a restricted
+    #: ``--tools`` inventory omitting ``web_fetch`` (e.g.
+    #: ``--tools read,edit,write,grep,glob``) cannot bypass that exclusion via
+    #: ``read <url>`` sugar.
+    allow_web_fetch: bool = True
     # The user's persistent agent registry (``local_operator.agents``), behind
     # the ``agent`` tool and behind role resolution for ``task(agent=...)``.
     # Typed ``Any`` because that module is heavy (dill, yaml, the whole agent
@@ -3061,6 +3093,8 @@ class ToolContext(BaseModel):
     # Music journals before paid submit so an interrupted HTTP response can be
     # replayed under the SAME idempotency key, never another purchase.
     journal_music_job: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    # A separate namespace: upload recovery may only GET, never replay its POST.
+    journal_music_reference: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     # A lifecycle predicate, not a turn snapshot: teardown stops observation
     # without authorizing upstream cancellation or discarding purchased audio.
     session_disposed: Callable[[], bool] | None = Field(default=None, exclude=True)
@@ -3244,6 +3278,11 @@ class ToolContext(BaseModel):
     # acknowledged. ``None`` (bare tool tests, hosts without a session) degrades
     # to exactly the shipped behaviour: the result is the notice.
     journal_send_notice: Any | None = None
+    #: Session-owned ComputerUseWorkerController (``computer_use.worker``).
+    #: Excluded from wire serialization and bound per turn by Session so
+    #: direct leases and steerable background computer-use workers outlive
+    #: individual tool calls and clean up deterministically on turn end/dispose.
+    computer_worker: Any | None = Field(default=None, exclude=True, repr=False)
 
 
 ToolExecuteFn = Callable[
@@ -3428,6 +3467,10 @@ class AgentEvent(BaseModel, Generic[EventTypeT]):
     model_config = ConfigDict(extra="allow")
 
     type: EventTypeT
+
+    # Owner-local only. Relay callbacks can lag the canonical fold across a
+    # desktop bind. This position never enters the journal or wire schema.
+    _live_ordinal: int = PrivateAttr(default=0)
 
 
 class AgentStartEvent(AgentEvent[Literal["agent_start"]]):
@@ -3623,6 +3666,17 @@ class MessageUpdateEvent(AgentEvent[Literal["message_update"]]):
     type: Literal["message_update"] = "message_update"
     message: AgentMessage
     delta: str = ""  # incremental text for this update (UIs should append, not re-read)
+    # The same assistant message can resume after commentary. Apply this edge
+    # AFTER the delta: a slow subscriber may receive both in one update.
+    prose_ended: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_inactive_edge(self, handler: Any) -> Any:
+        # Keep ordinary updates byte-compatible even at the pydantic 2.7 floor.
+        data = handler(self)
+        if not self.prose_ended:
+            data.pop("prose_ended", None)
+        return data
 
 
 class MessageEndEvent(AgentEvent[Literal["message_end"]]):
@@ -4367,6 +4421,48 @@ class FinalResponseGate(Protocol):
     def exhausted_error(self, *, attempts: int, error: str) -> str: ...
 
 
+#: Supported pre-execution ``tool_gate`` call shapes: legacy 0-arg request-cap
+#: gates (``() -> str | None``) and call-aware gates that inspect the pending
+#: tool name and arguments (``(tool_name, args) -> str | None``).
+ToolGate = Callable[[], str | None] | Callable[[str, dict[str, Any]], str | None]
+
+
+def tool_gate_accepts_call_info(gate: ToolGate) -> bool:
+    """Return True iff ``gate`` accepts ``(tool_name, args)`` positionally."""
+    try:
+        params = list(inspect.signature(gate).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in params:
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 2
+
+
+def invoke_tool_gate(
+    gate: ToolGate,
+    tool_name: str,
+    arguments: Any,
+    *,
+    accepts_call_info: bool | None = None,
+) -> str | None:
+    """Invoke a legacy 0-arg or call-aware 2-arg ``ToolGate`` cleanly."""
+    call_aware = (
+        tool_gate_accepts_call_info(gate) if accepts_call_info is None else accepts_call_info
+    )
+    if call_aware:
+        call_gate = cast(Callable[[str, dict[str, Any]], str | None], gate)
+        return call_gate(tool_name, arguments if isinstance(arguments, dict) else {})
+    simple_gate = cast(Callable[[], str | None], gate)
+    return simple_gate()
+
+
 class LoopConfig(BaseModel):
     """Everything the loop needs from its host, injected as callbacks.
 
@@ -4671,6 +4767,14 @@ class LoopConfig(BaseModel):
     #: today's behaviour: no check, no event, no retry.
     final_response_gate: Any = Field(default=None, exclude=True)
     on_before_yield: Callable[[], Awaitable[None] | None] | None = Field(default=None, exclude=True)
+    #: Optional terminal assistant-message producer polled at the yield boundary
+    #: right after late follow-ups/continuations settle and BEFORE
+    #: ``final_response_gate`` / ``AgentEndEvent``. Used by the Independent
+    #: Finisher to emit one factual synthetic update (``usage=None``, zero
+    #: extra warm-parent LLM turns) when post-turn QA fixed or flagged work.
+    get_terminal_assistant_message: (
+        Callable[[], Awaitable[AgentMessage | None] | AgentMessage | None] | None
+    ) = Field(default=None, exclude=True)
 
     # Fallback routing for unknown tool names (e.g. deferred MCP tools).
     resolve_fallback_tool: Callable[[str], AgentTool | None] | None = Field(
@@ -4767,9 +4871,24 @@ class LoopConfig(BaseModel):
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
     # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
-    # reserving the final request for a concise handoff). Returning a string
-    # refuses the call with that cue instead of executing the tool.
-    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
+    # reserving the final request for a concise handoff, or a call-aware Finisher
+    # late-mutation gate). Accepts either 0-arg ``() -> str | None`` or 2-arg
+    # ``(tool_name, args) -> str | None``; returning a string refuses the call
+    # before approvals, guardrails, provenance, and tool execution.
+    tool_gate: ToolGate | None = Field(default=None, exclude=True)
+    #: Tool names exempted from :attr:`tool_gate` (e.g. Critic v5's terminal
+    #: ``submit_verdict`` host tool, which must never be refused on the final
+    #: answer turn even when request budget caps are reached).
+    ungated_tools: frozenset[str] = Field(default_factory=frozenset, exclude=True)
+    #: Optional loop-termination predicate checked right after a tool batch
+    #: executes and its results are appended (before the next LLM request).
+    #: Returning True ends the run cleanly (``aborted=False``, normal
+    #: ``AgentEndEvent``) with zero extra post-verdict LLM request.
+    stop_when: Callable[[], bool] | None = Field(default=None, exclude=True)
+    #: Enable high-step strategic checkpoint nudges (``AUTONOMOUS_CHECKPOINT_STEPS``)
+    #: for long autonomous turns without a human in the loop. Off by default so
+    #: interactive TUI/Desktop turns and direct loop embedders are unaffected.
+    autonomous_checkpoints: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -5262,6 +5381,26 @@ class ChatRequest(BaseModel):
     model: ModelSpec
     system_blocks: list[str] = Field(default_factory=list)
     messages: list[Message] = Field(default_factory=list)
+
+    @field_validator("messages")
+    @classmethod
+    def _omit_display_photos(cls, messages: list[Message]) -> list[Message]:
+        # Assistant image artifacts decorate the answer, not the conversation
+        # sent back to a provider. Strip only on the request copy, including
+        # after cold replay; tool artifacts and user inputs are independent.
+        for index, message in enumerate(messages):
+            if message.role == "assistant" and any(
+                isinstance(block, AttachmentContent) and block.kind == "image"
+                for block in message.content
+            ):
+                content = [
+                    block
+                    for block in message.content
+                    if not (isinstance(block, AttachmentContent) and block.kind == "image")
+                ]
+                messages[index] = message.model_copy(update={"content": content})
+        return messages
+
     tools: list[AgentTool] = Field(default_factory=list)
     # Not a conversation row: history/Saver, cache breakpoints and last-user
     # accounting must never treat it as one. Compatible wire builders append
@@ -5906,6 +6045,12 @@ class StreamTextDelta(BaseModel):
     delta: str
 
 
+class StreamProseEndEvent(BaseModel):
+    """The provider stopped writing mid-call, without disclosing reasoning."""
+
+    type: Literal["prose_end"] = "prose_end"
+
+
 class StreamReasoningDelta(BaseModel):
     """A fragment of the provider's private reasoning channel.
 
@@ -6062,6 +6207,7 @@ StreamEvent = (
     # answer, the other carries the work behind it, and a consumer that
     # ignores this one sees exactly the stream it saw before.
     | StreamReasoningDelta
+    | StreamProseEndEvent
     | StreamToolCallDelta
     | StreamUsageEvent
     | StreamEndEvent

@@ -1,0 +1,19 @@
+{
+ "wire.settings.guard_work_safety.description": "Local-only standing defaults used by Radient Guard to detect unnecessary approval pauses. Never uploaded or waived by repo files.",
+ "wire.settings.guard_work_safety.title": "Guard work safety policy",
+ "wire.settings.guard_work_safety_standing_policy_v1_continue_in_scope.choice.no.label": "no (approval required; exclude)",
+ "wire.settings.guard_work_safety_standing_policy_v1_continue_in_scope.choice.unknown.label": "unknown (do not count pauses)",
+ "wire.settings.guard_work_safety_standing_policy_v1_continue_in_scope.choice.yes.label": "yes (authorized without asking)",
+ "wire.settings.guard_work_safety_standing_policy_v1_continue_in_scope.help": "Whether authorized multi-step work may continue without asking between steps. Local only; never waives a real gate.",
+ "wire.settings.guard_work_safety_standing_policy_v1_continue_in_scope.label": "Continue in-scope work",
+ "wire.settings.guard_work_safety_standing_policy_v1_deploy_autonomous.choice.no.label": "no (approval required; exclude)",
+ "wire.settings.guard_work_safety_standing_policy_v1_deploy_autonomous.choice.unknown.label": "unknown (do not count pauses)",
+ "wire.settings.guard_work_safety_standing_policy_v1_deploy_autonomous.choice.yes.label": "yes (authorized without asking)",
+ "wire.settings.guard_work_safety_standing_policy_v1_deploy_autonomous.help": "Whether authorized deploys and releases may proceed without asking. Local only; never waives a real gate.",
+ "wire.settings.guard_work_safety_standing_policy_v1_deploy_autonomous.label": "Autonomous deploys",
+ "wire.settings.guard_work_safety_standing_policy_v1_merge_autonomous.choice.no.label": "no (approval required; exclude)",
+ "wire.settings.guard_work_safety_standing_policy_v1_merge_autonomous.choice.unknown.label": "unknown (do not count pauses)",
+ "wire.settings.guard_work_safety_standing_policy_v1_merge_autonomous.choice.yes.label": "yes (authorized without asking)",
+ "wire.settings.guard_work_safety_standing_policy_v1_merge_autonomous.help": "Whether routine PR/MR merges may proceed without asking once review and CI pass. Local only; never waives a real gate.",
+ "wire.settings.guard_work_safety_standing_policy_v1_merge_autonomous.label": "Autonomous PR/MR merge"
+}

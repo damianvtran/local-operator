@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.operator_setup",
-  "history_sha256": "3f0adfda11815a14227f39df0ec5130a0ce32c4f1dfb622f2fe4aa6565c4a563",
+  "history_sha256": "ce313ab006385512c93dbd73c55726e0f2dd8d9c5d6709147d8d4ffab5efe0e4",
   "entries": [
     {
       "locale": "zh-CN",
@@ -57,6 +57,29 @@
       },
       "status": "passed",
       "note": "Round-1 remediation audit at ed2e82a80368 (branch feat/approvals-setup-no-terminal, PR #3950): the 10 changed/added keys (prompt.phone_approvals, refused.terminal_cannot_prompt, refused.cannot_install, refused.key_failed, refused.unsafe_staging, outcome.not_verified, outcome.changed_elsewhere, outcome.file_only, tui.usage, tui.approvals_report_not_set_up) and the removal of tui.anchor_clause, per git diff d72765c18905..ed2e82a80368, read against en + context sidecar, i18n/glossary.md and i18n/style-guides/zh-CN.md; the 14 unchanged keys are byte-identical to d72765c18905 (previous passed receipt) and were re-read only for glossary consistency. Mechanical (verified in bytes): 24/24 key parity with en, {live}/{saved}x2 placeholder multiset equal, verbatim '/mobile approvals on', '/approvals {saved}', 'config.yml', 'Touch ID', 'Local Operator'; no manual bidi controls; full-width ：（）“”， and no space at CJK/Latin seams; tui.usage has no trailing period; Settings -> Phone access path equals the desktop labels ui.settings.page.title + ui.providers.phone.heading in local-operator-ui; tui.approvals_report_not_set_up is rendered whole (serving.py:11409, tui/app.py:31938). Target zh-CN/wire.operator_setup.json sha256 4bffe90d0a7ba65f0ef2c35b85cf59edf01c023af7090fd5c25467663a829127. Findings: ZH-R1-1 NIT outcome.file_only: \"注意：在这台电脑本身上审批时，不会要求指纹或密码。\" -> \"注意：直接在这台电脑上审批时，不会要求指纹或密码。\" ('在这台电脑本身上' reads calqued from 'itself'; '直接在…上' carries the same this-computer-not-the-phone contrast idiomatically) — open, non-gating, for the translator/implementer. This receipt does not stand in for the separate second independent audit of the high-visibility prompt.* keys."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.operator_setup",
+      "source_sha256": "aec8d818766e934cb14139c53557de208e62caf7019439f711da8c39a30a748d",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of zh-CN/wire.operator_setup (3 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
     }
   ]
 }

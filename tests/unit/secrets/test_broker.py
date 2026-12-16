@@ -1481,3 +1481,159 @@ def test_stop_clears_the_accept_thread_and_stays_silent_when_it_stopped(
     assert broker._accept_thread is None
     assert thread.join_timeout == 1.5
     assert _broker_warnings(caplog) == [], caplog.text
+
+
+def _process_cwd(pid: int) -> str | None:
+    """Read the real OS working directory of ``pid`` on Linux or macOS."""
+    if os.path.isdir("/proc/self"):
+        try:
+            return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return None
+    proc = subprocess.run(
+        ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        if line.startswith("n"):
+            return line[1:]
+    return None
+
+
+def test_spawned_broker_sheds_worktree_cwd_and_allows_worktree_remove(
+    config_root: Path, broker_store: SecretStore, tmp_path: Path
+) -> None:
+    """A detached broker spawned inside a Git worktree must never pin that worktree open.
+
+    Real-path regression test for the field incident where a lazily spawned
+    ``brokerd`` inherited a worktree ``cwd`` and kept ``cwd_holders`` reporting
+    a live foreign process for ``IDLE_SHUTDOWN_S``.
+    """
+    from local_operator.guardrails import provenance as prov
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    def git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@e", *args],
+            cwd=cwd,
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
+    wt = repo / ".worktrees" / "broker-cwd-test"
+    wt.parent.mkdir(parents=True)
+    git("worktree", "add", "-q", "-b", "broker-cwd-test", str(wt), "main", cwd=repo)
+
+    original_cwd = os.getcwd()
+    with owned_broker_children() as children:
+        try:
+            os.chdir(wt)
+            child = client._spawn_broker(config_root)
+            children.append(child)
+        finally:
+            os.chdir(original_cwd)
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not client.is_running(config_root):
+            assert child.poll() is None, f"broker exited early with code {child.returncode}"
+            time.sleep(0.05)
+        assert client.is_running(config_root), "spawned broker did not answer ping"
+
+        broker_cwd = _process_cwd(child.pid)
+        assert broker_cwd is not None
+        assert os.path.realpath(broker_cwd) == os.path.realpath(os.path.abspath(os.sep))
+
+        prov._cwd_inventory_cache = None
+        holders = prov.cwd_holders(os.path.realpath(wt), session_id="")
+        assert holders is None or all(h.pid != child.pid for h in holders), holders
+
+        # Removing the worktree succeeds immediately while the broker stays alive.
+        removed = git("worktree", "remove", str(wt), cwd=repo)
+        assert removed.returncode == 0
+        assert not wt.exists()
+        assert client.is_running(config_root)
+
+
+def test_direct_brokerd_module_sheds_inherited_cwd_and_anchors_relative_paths(
+    config_root: Path, broker_store: SecretStore, tmp_path: Path
+) -> None:
+    """Direct ``python -m local_operator.secrets.brokerd`` also sheds its inherited cwd."""
+    from local_operator.paths import CONFIG_DIR_ENV
+
+    launch_dir = tmp_path / "launch_here"
+    launch_dir.mkdir()
+    rel_cfg = os.path.relpath(config_root, launch_dir)
+    # Keep the temporary socket path short enough for macOS 104-byte sun_path.
+    short_sock_dir = socket_path(config_root).parent
+    rel_bind = os.path.relpath(short_sock_dir / "direct.sock", launch_dir)
+    expected_sock = Path(os.path.abspath(os.path.join(str(launch_dir), rel_bind)))
+
+    env = os.environ.copy()
+    env[CONFIG_DIR_ENV] = rel_cfg
+    pkg_root = str(Path(client.__file__).resolve().parents[2])
+    existing_pp = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+
+    with owned_broker_children() as children:
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "local_operator.secrets.brokerd",
+                "--bind",
+                rel_bind,
+                "--idle-shutdown",
+                "0",
+            ],
+            cwd=launch_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        children.append(child)
+
+        deadline = time.monotonic() + 15
+        answered = False
+        while time.monotonic() < deadline:
+            assert child.poll() is None, f"direct brokerd exited early ({child.returncode})"
+            if expected_sock.exists():
+                try:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(2.0)
+                    try:
+                        sock.connect(str(expected_sock))
+                        send_frame(sock, {"version": PROTOCOL_VERSION, "op": "ping"})
+                        reply = recv_frame(sock)
+                        if reply.get("ok") and reply.get("pid") == child.pid:
+                            answered = True
+                            break
+                    finally:
+                        sock.close()
+                except OSError:
+                    pass
+            time.sleep(0.05)
+
+        assert answered, f"direct brokerd did not answer on anchored socket {expected_sock}"
+        broker_cwd = _process_cwd(child.pid)
+        assert broker_cwd is not None
+        assert os.path.realpath(broker_cwd) == os.path.realpath(os.path.abspath(os.sep))
+        assert os.path.realpath(broker_cwd) != os.path.realpath(launch_dir)

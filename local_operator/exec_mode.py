@@ -184,6 +184,10 @@ class ExecArgs:
     output_schema: str | None = None
     #: Max retries after a rejected final response (0-5; default 2 when set).
     output_retries: int | None = None
+    #: Completion verification override (``"on"`` via ``--verify``, ``"off"``
+    #: via ``--no-verify``, or ``None`` for default ``"auto"`` on workspace runs
+    #: and ``"off"`` on no-workspace runs).
+    completion_verification: str | None = None
 
 
 def slugify(command: str, max_length: int = 40) -> str:
@@ -264,6 +268,10 @@ def build_worker_argv(command: str, exec_args: ExecArgs) -> list[str]:
         # against the wrong history — the failure `ExecArgs.resume` exists to
         # prevent, one process boundary further out.
         argv.append(f"--resume={exec_args.resume}")
+    if exec_args.completion_verification == "on":
+        argv.append("--verify")  # i18n: ignore flag token, not copy
+    elif exec_args.completion_verification == "off":
+        argv.append("--no-verify")  # i18n: ignore flag token, not copy
     return argv
 
 

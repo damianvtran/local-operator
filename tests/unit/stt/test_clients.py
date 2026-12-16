@@ -39,7 +39,7 @@ async def test_elevenlabs_success_shape() -> None:
     assert seen["xi-api-key"] == "el-secret"
     body = seen["body"]
     assert isinstance(body, bytes)
-    assert b'name="model_id"' in body and b"scribe_v2" in body
+    assert b'name="model_id"' in body and b"scribe_v3" in body
     assert b'name="file"' in body and b'filename="audio.wav"' in body
     assert b"RIFFdata" in body
     # Scribe has no prompt field; the hint must not be invented onto the wire.
@@ -303,7 +303,7 @@ def test_the_fallback_constant_is_whisper_one() -> None:
     would move those accounts to a 404."""
     assert clients.OPENAI_STT_FALLBACK_MODEL == "whisper-1"
     assert clients.OPENAI_STT_MODEL == "gpt-4o-transcribe"
-    assert clients.ELEVENLABS_STT_MODEL == "scribe_v2"
+    assert clients.ELEVENLABS_STT_MODEL == "scribe_v3"
 
 
 # h11 puts the WHOLE header value in its message when a value has a character a header

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "cli.guard_help",
+  "history_sha256": "9bd3fd8a54f213ac7ecc57d8f728c7e58d8904757137078bd9eaee8fc9e6c8b2",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "cli.guard_help",
+      "source_sha256": "ee15807776b8335ab03c87e10b1cf4613fd6fc605f72c93715d0f13e220cf917",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (7/7 keys at 14cbac1634c5): polite आप imperatives, consistent nukta (फ़/ज़), glossary (टीम/एजेंट/कौशल/स्वीकृति) and verbatim Radient Guard/JSON/ranges verified; 0 findings. Target hi/cli.guard_help.json sha256 6f71317a6d8e1df9c7e96ddf251622b5e85a767269e99a24bba90e4e3d4f278e."
+    }
+  ]
+}

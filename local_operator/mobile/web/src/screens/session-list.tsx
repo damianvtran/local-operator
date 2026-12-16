@@ -1,3 +1,17 @@
+import { confirmsRead, listReceipt } from "../lib/completion-receipt";
+import {
+	isAckablePassiveUnread,
+	isDirectUnreadError,
+	isPassiveUnread,
+	isSessionAsking,
+	isSessionBlockingGate,
+	isSessionNeedsYou,
+	isSessionUrgentNotice,
+	isSessionWedged,
+	sessionSections,
+	sortNeedsYouRows,
+	unreadReply,
+} from "../lib/session-sections";
 import { contentDir } from "../lib/content-direction";
 import { useScrollCues } from "../lib/use-scroll-cues";
 import { usePriorityFit } from "../lib/use-priority-fit";
@@ -10,22 +24,11 @@ import { usePriorityFit } from "../lib/use-priority-fit";
  * rides above the sections only while the daemon's unread aggregate is
  * non-empty, clearing every rendered completion in a single write.
  *
- * Visual contract: a streaming session shimmers its name (the row itself is
- * the indicator — no spinner); a session waiting on the user carries the
- * danger dot and a word ("approval" / "question"), because that is the one
- * card that needs a decision (branding §7).
+ * Streaming, decisions and failures keep the state slot. A separate dot can
+ * announce an unread answer without replacing that state.
  *
- * SECTIONS AND ORDER COME FROM THE DAEMON, and this screen re-derives neither.
- * The server sorts every row on the shared catalog key
- * (`session.catalog.CatalogEntry.rank` — the same key the terminal sidebar and
- * the desktop app sort on) and marks each row `active`/`previous` with the
- * shared `active` rule, so the list is STABLE across activity refreshes (the
- * jitter this change removes) and identical to the other two surfaces. This
- * screen only GROUPS what it is given: ★ Pinned, Active Sessions, Previous
- * Sessions — the sidebar's own section order, minus the subagent layer the
- * phone does not carry. A pin is a display lift like the sidebar's, so it never
- * changes the daemon's ranking and pinning a row never moves it inside its own
- * section.
+ * The daemon owns the facts and broad badge. The reader's calendar owns
+ * date sections; a new ambient completion cannot promote a row into Unread.
  */
 import {
 	useCallback,
@@ -184,57 +187,11 @@ function delegatedChip(children: number): string {
 	return `${shown} ${subagentNoun(children)}`;
 }
 
-/** The end-cluster word `new`. It lingers through a 120ms opacity fade when
-    the mark clears (session opened) instead of blinking out — but it MUST
-    unmount once the fade lands: an opacity-0 `shrink-0` span would keep
-    pushing the `N agents` / `N todo` chips rightward forever. The fade is a
-    transition, so the global prefers-reduced-motion block caps it to instant
-    for free; the unmount timer still runs its course. */
-function NewMark({ visible }: { visible: boolean }) {
-	const [mounted, setMounted] = useState(visible);
-	/* The unmount timer is driven by the visible -> hidden TRANSITION, so the
-	   effect tracks the previous `visible` in a ref rather than depending on
-	   `mounted` — the state it sets itself. Depending on your own output is
-	   the shape that becomes a re-entrant timer the moment someone adds a
-	   branch: correct here only because of a guard, and a trap next edit. */
-	const wasVisible = useRef(visible);
-	useEffect(() => {
-		const had = wasVisible.current;
-		wasVisible.current = visible;
-		if (visible) {
-			setMounted(true);
-			return;
-		}
-		if (!had) return;
-		/* Matches --transition-duration-fast (120ms): the timeout only removes
-		   the node after the CSS fade has landed. */
-		const timer = setTimeout(() => setMounted(false), 120);
-		return () => clearTimeout(timer);
-	}, [visible]);
-	if (!mounted) return null;
-	return (
-		<span
-			/* Sighting users see `new`; assistive tech hears the unambiguous
-			   phrase. While fading out the word is already meaningless, so it
-			   leaves the accessibility tree at once. */
-			aria-label={visible ? "new activity" : undefined}
-			aria-hidden={visible ? undefined : true}
-			className="shrink-0 text-meta text-accent"
-			style={{
-				opacity: visible ? 1 : 0,
-				transition:
-					"opacity var(--transition-duration-fast, 120ms) ease-out",
-			}}
-		>
-			new
-		</span>
-	);
-}
-
 function SessionCard({
 	s,
 	home,
 	pinned,
+	elevated = false,
 	onLongPress,
 	ref,
 	temporaryLabel,
@@ -250,6 +207,9 @@ function SessionCard({
 	   never be mistaken for the fact that decides which section the row renders
 	   in. */
 	pinned: boolean;
+	/** True when this card is currently elevated inside the `Needs you` section
+	    so pinned rows keep a quiet inline ★ beside their title. */
+	elevated?: boolean;
 	/* A long-press opens the pin action sheet for this row. Passed in rather
 	   than handled here so the card stays a pure presentation of one summary and
 	   the gesture's timer lives with the screen that owns the sheet — and so the
@@ -317,18 +277,18 @@ function SessionCard({
 	const mirroredAskWord = s.pending_kind === "ask" && s.asks_open === undefined;
 	const pendingLabel =
 		s.pending_kind === "approval"
-			? "approval"
+			? messageRuntime.t("relay.chrome.row.approval")
 			: mirroredAskWord
-				? "question"
-				: null;
-	/* Flags coexist in data; exactly one state renders. The daemon classifies
-	   non-streaming unread outcomes above work in progress, but a resumed
-	   session must show its current work rather than its stale outcome. A session
-	   blocked on a decision must be opened anyway, so the unread mark would
-	   add noise; a streaming session is drawing the eye already, and "new"
-	   marks COMPLETED unviewed activity, never in-flight work. */
-	const decision = Boolean(s.needs_attention && pendingLabel);
-	const unread = Boolean(s.unseen) && !decision && !s.streaming;
+				? messageRuntime.t("relay.chrome.row.question")
+				: isSessionBlockingGate(s)
+					? messageRuntime.t("relay.chrome.row.question")
+					: null;
+	const decision = Boolean(isSessionBlockingGate(s) && pendingLabel);
+	const asking = isSessionAsking(s);
+	const urgent = isSessionUrgentNotice(s);
+	const wedged = isSessionWedged(s);
+	const unread = unreadReply(s);
+	const failed = isDirectUnreadError(s);
 	/* The delegated-work counts, normalised once, and the derived state the slot
 	   ladder and the chip both read.
 
@@ -356,10 +316,22 @@ function SessionCard({
 	const running = typeof s.subagents_running === "number" ? s.subagents_running : null;
 	const queued = typeof s.subagents_queued === "number" ? s.subagents_queued : null;
 	const children = (running ?? 0) + (queued ?? 0);
-	const delegating = !leaving && children >= 1;
+	const delegating = !leaving && !wedged && children >= 1;
+	// A job or wait keeps a non-streaming row busy even in groups without a
+	// Running heading. Gates, wedged runtimes and children already have more specific marks.
+	const working = !wedged && (s.streaming || Boolean((s.running || s.background_work) &&
+		!decision && !delegating && !leaving && !s.degraded && !s.ended));
+	const visibleError = failed && !working && !wedged;
+	const hasPassiveNotify = (s.agent_unread_at_ms ?? 0) > 0 && !urgent;
+	// A visible failure or urgent mark already says more than a dot. Restore the
+	// dot if a decision/work/failure owns the slot and an independent passive reply exists.
+	const showDot = unread && (!visibleError || decision || working || hasPassiveNotify) &&
+		(!urgent || Boolean(s.unseen && s.human_unread?.completion_token && s.human_unread.kind !== "error"));
+	const slotOccupiedByNeedsYou = decision || wedged || visibleError || asking || urgent;
 	/* The second line's cwd half, computed once so the D1 reservation below can
 	   test emptiness against exactly what is rendered. */
-	const cwdText = (home ? shortenHome(s.cwd, home) : s.cwd).split("/").filter(Boolean).at(-1) ?? "";
+	const cwd = s.cwd ?? ""; // Peer summaries don't publish a local path.
+	const cwdText = (home ? shortenHome(cwd, home) : cwd).split("/").filter(Boolean).at(-1) ?? "";
 	/* The bound agent's picture; `avatar.url` is null again if it failed to load,
 	   and the row then lays out exactly as a pictureless one. */
 	const avatar = useAgentAvatar(s.agent_id, s.avatar_sha256);
@@ -426,7 +398,7 @@ function SessionCard({
 				    the ladder — the pulse is the only motion reserved for danger,
 				    and it was being spent on ordinary work. Decision wins the
 				    slot; "working" is still carried on that row by the title's
-				    shimmer (applied below whenever `s.streaming`), which is
+				    shimmer (applied below whenever `working`), which is
 				    sufficient and costs no geometry — a second mark would have
 				    to come out of the same 12px box the alignment depends on. */}
 				{/* THE AGENT'S PICTURE, when the row's session is bound to an agent
@@ -436,43 +408,26 @@ function SessionCard({
 				    no picture renders the slot exactly as before. */}
 				<AvatarWithStatus
 					avatar={avatar}
-					hasStatus={decision || s.streaming || unread || delegating}
+					hasStatus={decision || working || visibleError || wedged || asking || urgent || unread || delegating}
 					status={
 					<span
 						className="flex size-3 shrink-0 items-center justify-center"
-						aria-hidden={!decision && s.streaming ? undefined : true}
+						aria-hidden={!decision && working ? undefined : true}
 					>
 						{decision ? (
 							<span className="lo-pulse inline-block size-1.5 rounded-full bg-danger" />
-						) : s.streaming ? (
+						) : working ? (
 							/* The obvious in-progress mark beside the title: a small
 							   loading wheel, not just the text sweep — the sweep alone
 							   was too subtle to catch at a glance. */
 							<Spinner />
-						) : unread ? (
-							<span className="inline-block size-1.5 rounded-full bg-accent" />
+						) : visibleError ? (
+							<span className="text-danger">×</span>
+						) : asking || wedged || urgent ? (
+							<span className="inline-block size-1.5 rounded-full bg-warning" />
+						) : showDot && !delegating ? (
+							<span data-unread-dot="" className="inline-block size-1.5 rounded-full bg-accent" />
 						) : delegating ? (
-							/* DELEGATING — the parent's own turn is not running but it still
-							   owns children. BELOW unread on purpose: the unread dot is a
-							   receipt for an outcome the operator has not seen yet, and a
-							   receipt must never be masked by live activity (the same rule
-							   the desktop and TUI ladders follow). ABOVE plain idle, which
-							   is the whole point of the state.
-
-							   TWO 4px DOTS rather than one, because this package carries no
-							   icon dependency and a single dot would be indistinguishable
-							   from the unread mark sitting one rung above it in the same
-							   slot and the same accent ink. The pair reads as "more than
-							   one thing moving", and the SHAPE is what separates the two
-							   states — the TUI's own reasoning for putting `⇉` in its
-							   column instead of recolouring `●`.
-
-							   2 × 4px + 2px gap = 10px inside the existing 12px slot, so the
-							   ladder's geometry and the title's start x are untouched. The
-							   dots are aria-hidden (the slot already is): the COUNT is
-							   carried as text by the chip below, which is what a screen
-							   reader should hear — a decorative mark is the wrong place
-							   for a number. */
 							<span className="flex items-center gap-[2px]">
 								<span className="inline-block size-1 rounded-full bg-accent" />
 								<span className="inline-block size-1 rounded-full bg-accent" />
@@ -483,7 +438,7 @@ function SessionCard({
 					</span>
 					}
 				/>
-				{decision && s.streaming ? (
+				{decision && working ? (
 					/* The "working" announcement for assistive tech, carried as TEXT
 					   rather than as a mark in the slot. The spinner owns
 					   role="status" aria-label="working" and covers every OTHER
@@ -496,27 +451,49 @@ function SessionCard({
 					   cost: sr-only is clipped out of the layout, so this cannot
 					   revive the title shift D2 fixed. */
 					<span className="sr-only" role="status">
-						working
+						{messageRuntime.t("relay.chrome.session.subtitle.working_plain")}
 					</span>
 				) : null}
 				<span
 					dir={contentDir(s.conversation_name || "untitled")}
 					className={cn(
 						"min-w-0 flex-1 truncate text-body font-medium",
-						s.streaming && "lo-shimmer",
+						working && "lo-shimmer",
 					)}
 				>
 					{s.conversation_name || "untitled"}
 				</span>
-				{decision && pendingLabel ? <span className="shrink-0 text-meta text-danger">{pendingLabel}</span>
-					: (s.asks_open ?? 0) > 0 ? <span className="shrink-0 text-meta text-accent">{s.asks_open} ask{s.asks_open === 1 ? "" : "s"}</span>
-					: s.ended ? <span className="shrink-0 text-meta text-ink-dim">ended</span>
-					: s.degraded ? <span className="shrink-0 text-meta text-ink-dim">not answering</span> : null}
-				<NewMark visible={unread && !decision && !(s.asks_open ?? 0)} />
+				{elevated && pinned ? (
+					<span aria-hidden className="shrink-0 text-meta text-ink-dim">★</span>
+				) : null}
+				{decision && pendingLabel ? <span className="max-w-[40%] truncate text-meta text-danger">{pendingLabel}</span>
+					: wedged ? <span className="shrink-0 text-meta text-warning">{messageRuntime.t("relay.chrome.session.subtitle.not_answering")}</span>
+					: visibleError ? <span className="shrink-0 text-meta text-danger">{messageRuntime.t("relay.chrome.row.error")}</span>
+					: s.ended ? <span className="shrink-0 text-meta text-ink-dim">{messageRuntime.t("relay.chrome.session.subtitle.ended")}</span>
+					: s.degraded ? <span className="shrink-0 text-meta text-ink-dim">{messageRuntime.t("relay.chrome.session.subtitle.not_answering")}</span> : null}
+				{urgent ? (
+					<span className="inline-flex shrink-0 items-center gap-1 text-meta text-warning">
+						<svg width="12" height="10" viewBox="0 0 12 10" fill="currentColor" aria-hidden="true">
+							<rect x="0" y="6" width="2.5" height="4" rx="0.75" />
+							<rect x="4.75" y="3" width="2.5" height="7" rx="0.75" />
+							<rect x="9.5" y="0" width="2.5" height="10" rx="0.75" />
+						</svg>
+						<span>{messageRuntime.t("relay.chrome.row.urgent")}</span>
+					</span>
+				) : null}
+				{s.asks_open && s.asks_open > 0 ? <span role="img" className="shrink-0 text-meta tabular-nums text-warning"
+					aria-label={messageRuntime.t("relay.asks.dock.waiting", { count: s.asks_open })}>{s.asks_open}?</span>
+					: asking && s.pending_queued ? <span role="img" className="shrink-0 text-meta text-warning"
+						aria-label={messageRuntime.t("relay.asks.pending.kind_question")}>?</span> : null}
+				{/* Keep the state slot for a decision, error, ask/urgent/wedged or live work.
+				    In that case the same small reply dot rides beside the title instead. */}
+				{showDot && (slotOccupiedByNeedsYou || working || delegating) ?
+					<span data-unread-dot="" aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
+				{unread ? <span className="sr-only">{messageRuntime.t("relay.chrome.list.section.unread")}</span> : null}
 				{/* The optimistic pin MARK remains observable while the daemon alone
 				    owns section membership; hiding its glyph must not erase the
 				    acknowledgement of a press awaiting confirmation. */}
-				{pinned ? <span aria-label="pinned" className="sr-only">★</span> : null}
+				{pinned ? <span aria-label={messageRuntime.t("relay.chrome.list.section.pinned")} className="sr-only">★</span> : null}
 			</div>
 			{/* THE CONVERSATION'S TAGS, as a LABEL under the title row.
 
@@ -539,11 +516,11 @@ function SessionCard({
 				) : null}
 				<SessionTagLine tags={s.tags ?? []} primary={s.primary ?? null} className="max-w-[45%] shrink-0" />
 				<span dir={contentDir([
-					s.streaming ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
+					working ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
 					delegating ? delegatedChip(children) : null,
 					s.todos_open ? `${s.todos_open} todo` : null,
 					!s.tags?.length ? cwdText : null].filter(Boolean).join(" · ") || "\u00a0")} className="min-w-0 truncate">{[
-					s.streaming ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
+					working ? messageRuntime.t("relay.chrome.session.subtitle.working_plain") : null,
 					delegating ? delegatedChip(children) : null,
 					s.todos_open ? `${s.todos_open} todo` : null,
 					!s.tags?.length ? cwdText : null].filter(Boolean).join(" · ") || "\u00a0"}</span>
@@ -658,8 +635,8 @@ const SETTLE_TRANSITION =
 /** Plays a card from its current pose — the settle's inversion, or the pose a
     touch froze it at — back to its layout slot. The transition is stripped on
     `transitionend` so a later settle starts from a clean element, and the
-    handler checks the TARGET because `transitionend` BUBBLES: the `new` word's
-    opacity fade inside the card also ends, and acting on that event would
+    handler checks the TARGET because `transitionend` BUBBLES: an unrelated
+    transition inside the card can end, and acting on that event would
     strip the transform transition mid-settle. */
 function releaseCard(el: HTMLButtonElement): void {
 	el.style.transition = SETTLE_TRANSITION;
@@ -814,6 +791,9 @@ export function SessionListScreen() {
 	   record because a pin LIFT remounts a card under another section — a new
 	   element must appear in place, never glide across the screen. */
 	const cardRefs = useRef(new Map<string, HTMLButtonElement>());
+	// Lifting a row across section parents remounts both buttons. Restore only
+	// the control that actually held focus, never a sheet or search field.
+	const detachedFocus = useRef<{ id: string; more: boolean } | null>(null);
 	const prevCards = useRef(
 		new Map<string, { el: HTMLButtonElement; top: number }>(),
 	);
@@ -1005,7 +985,8 @@ export function SessionListScreen() {
 	   the STORE's: every pair is compared against the conversation's CURRENT
 	   completion inside one write, so a result that landed after the READ answers
 	   superseded and stays unread. */
-	const unreadCount = sessions.filter((session) => session.unseen).length;
+	const unreadCount = sessions.filter(isPassiveUnread).length;
+	const ackableUnreadCount = sessions.filter(isAckablePassiveUnread).length;
 	const [markingAll, setMarkingAll] = useState(false);
 	/* U11 (UX round 2): the count is derived from the painted pile, so in the one
 	   state where this screen has just said it could NOT read unread state, the
@@ -1030,15 +1011,15 @@ export function SessionListScreen() {
 	   first unseen row appears (the entry animation needs the content present
 	   when 0fr becomes 1fr); only the exit is held. */
 	const [heldControl, setHeldControl] = useState(false);
-	const showMarkAll = unreadCount > 0 || heldControl;
+	const showMarkAll = ackableUnreadCount > 0 || heldControl;
 	useEffect(() => {
-		if (unreadCount > 0) {
+		if (ackableUnreadCount > 0) {
 			setHeldControl(true);
 			return;
 		}
 		const timer = setTimeout(() => setHeldControl(false), 220);
 		return () => clearTimeout(timer);
-	}, [unreadCount]);
+	}, [ackableUnreadCount]);
 	/* KEEP THE KEYBOARD WHERE THE GESTURE WAS (UX round 1, U3). The control
 	   unmounts when the pile clears, and a focused element removed from the DOM
 	   drops focus to `<body>`, so the next Tab restarts at the top of the
@@ -1093,33 +1074,36 @@ export function SessionListScreen() {
 			/* The read answered for real, so the number is verified again (U11) and
 			   the control may state it. */
 			setCountUnverified(false);
-			/* A DIFFERENT PROPERTY THAN "ONLY WHAT WAS RENDERED" (review round 2,
-			   MINOR-1). The badge is read at the press for the TOKENS, then
-			   intersected with the live `sessions` store list: a badge row for a
-			   conversation this screen does not list is dropped from the batch. It
-			   does NOT bound the batch to what was painted — the summary carries no
-			   token, so the phone has nothing to intersect on that would exclude a
-			   newer completion on a listed row. The store's write is the rail: a
-			   token newer than the READ answers superseded and stays unread. */
-			const listed = new Set(
-				sessions.filter((session) => session.unseen).map((session) => session.session_id),
-			);
-			const items = (badge.conversations ?? []).flatMap((conversation) =>
-				conversation.completion_token && listed.has(conversation.session_id)
-					? [
-							{
-								session_id: conversation.session_id,
-								completion_token: conversation.completion_token,
-							},
-						]
-					: [],
-			);
+			// Scope bulk Mark all read strictly to passive Unread completions
+			// (never clearing unread errors or other Needs-you rows).
+			const listed = new Map(rows.filter(isAckablePassiveUnread).map(s => [s.session_id, s]));
+			const observed = new Map((badge.conversations ?? []).map(head => [head.session_id, head]));
+			const items = [];
+			for (const [id, head] of observed) {
+				const row = listed.get(id);
+				if (!row || !head.completion_token) continue;
+				const item = listReceipt(row, head, capabilities?.human_unread === 1);
+				if (!item) {
+					publishMarkNotice({ text: messageRuntime.t("relay.transcript.session.unread_refused"), danger: true });
+					return;
+				}
+				items.push(item);
+			}
 			if (items.length === 0) {
 				// The desktop contract's own sentence for a genuinely empty pile.
 				publishMarkNotice({ text: "Nothing to clear.", danger: false });
 				return;
 			}
 			const receipt = await markAllSeen(items);
+			for (const read of receipt.read) {
+				const id = read.conversation_id?.slice("session/".length);
+				const head = observed.get(id);
+				const reply = listed.get(id)?.human_unread;
+				if (!receipt.ok || !listed.has(id) || !head || !confirmsRead(id, head, reply, read)) {
+					publishMarkNotice({ text: messageRuntime.t("relay.transcript.session.unread_refused"), danger: true });
+					return;
+				}
+			}
 			publishMarkNotice({
 				text: markAllReceipt(
 					receipt.read.length,
@@ -1136,36 +1120,22 @@ export function SessionListScreen() {
 	};
 	const visible = rows.filter((session) =>
 		`${session.conversation_name} ${session.session_id} ${session.cwd}`.toLowerCase().includes(query.toLowerCase()) &&
-		(filter === "all" || (filter === "unread" ? session.unseen : filter === "needs" ?
-			(session.needs_attention || (session.asks_open ?? 0) > 0) : session.tags?.some(tag => tag.id === filter))),
+		(filter === "all" || (filter === "unread" ? isPassiveUnread(session) : filter === "needs" ?
+			isSessionNeedsYou(session) : session.tags?.some(tag => tag.id === filter))),
 	);
-	/* THE SIDEBAR'S SECTION ORDER, top to bottom: pinned, then the shared
-	   active/previous partition, filtered through whatever query is typed. A
-	   pinned row appears ONLY in ★ Pinned (not also in Active/Previous), matching
-	   the sidebar, where a pin lifts the row out of the section it ranked into.
-	   The RANKING is untouched — each group keeps the daemon's order, so pinning
-	   never reorders a section and the FLIP settle below has nothing to animate
-	   when a row merely joins the pinned list at the top.
-
-	   THE PARTITION IS THE DAEMON'S, NEVER THE READER'S PRESS. `sessions`
-	   carries confirmed pins only; a press the server has not answered for is a
-	   MARK (`pinMarks`), which draws the ★ and nothing else. Splitting them is
-	   the fix for the rows that moved under the reader: this partition is what
-	   REORDERS the list, and the browser answers a reorder under the reader with
-	   a scroll adjustment of its own — +88.0px on a successful pin, −51.0px at
-	   100% / −101.5px at 200% on a refused one (QA Q13/D18). Rows now move once,
-	   when the daemon confirms; a refusal reorders nothing because nothing ever
-	   moved. */
+	/* Only confirmed pins affect placement. An optimistic mark changes the
+	   affordance, never the reader's scroll position. */
 	/* TEMPORARY CHATS LEAVE THE ORDINARY SECTIONS (contract §2.2): they are
-	   split off FIRST, so a temporary row is never also Pinned/Active/Previous
+	   split off FIRST, so a temporary row never repeats in an ordinary section
 	   (and a temporary chat cannot be pinned anyway). Without the capability
 	   the split is the identity and the group never renders. */
 	const temporaryEnabled = temporaryChatsEnabled(capabilities);
 	const { normal: ordinary, temporary: temporaryRows } = partitionTemporary(visible, temporaryEnabled);
-	const pinned = ordinary.filter((session) => session.pinned);
-	const rest = ordinary.filter((session) => !session.pinned);
-	const active = rest.filter((session) => session.section === "active");
-	const previous = rest.filter((session) => session.section === "previous");
+	const needsYou = sortNeedsYouRows(ordinary.filter(isSessionNeedsYou));
+	const pinned = ordinary
+		.filter((session) => session.pinned && !isSessionNeedsYou(session))
+		.sort((a, b) => (a.pin_order ?? Infinity) - (b.pin_order ?? Infinity));
+	const rest = ordinary.filter((session) => !session.pinned && !isSessionNeedsYou(session));
 	const pinRow = pinTarget
 		? sessions.find((session) => session.session_id === pinTarget) ?? null
 		: null;
@@ -1259,7 +1229,7 @@ export function SessionListScreen() {
 		setCatalogueError(false);
 		setCatalogueAttempt((attempt) => attempt + 1);
 	};
-	/* THE GROUPED VIEW REPLACES Active/Previous ONLY WHEN ALL FOUR HOLD: the
+	/* THE GROUPED VIEW REPLACES THE ORDINARY SECTIONS ONLY WHEN ALL FOUR HOLD: the
 	   capability, the preference, no search, and a usable catalogue. While the
 	   catalogue loads (or after a failed read) the ordinary sections stay on
 	   screen rather than an empty grouped shell; a list where no unpinned row has
@@ -1404,13 +1374,14 @@ export function SessionListScreen() {
 			warning: label.warning,
 		};
 	};
-	const renderCard = (s: SessionSummary) => (
+	const renderCard = (s: SessionSummary, elevated = false) => (
 		<div key={s.session_id} className="relative flex items-center">
 		<SessionCard
 			s={s}
 			home={home}
 			temporaryLabel={temporaryEnabled ? temporaryLabelFor(s) : undefined}
 			pinned={renderedPin(s)}
+			elevated={elevated}
 			onLongPress={() => {
 				setPinTarget(s.session_id);
 				/* Opening a sheet clears the last refusal AND its text: they belonged
@@ -1421,7 +1392,13 @@ export function SessionListScreen() {
 			}}
 			ref={(el) => {
 				if (el) cardRefs.current.set(s.session_id, el);
-				else cardRefs.current.delete(s.session_id);
+				else {
+					const old = cardRefs.current.get(s.session_id);
+					if (old && old.parentElement?.contains(document.activeElement)) {
+						detachedFocus.current = { id: s.session_id, more: document.activeElement !== old };
+					}
+					cardRefs.current.delete(s.session_id);
+				}
 			}}
 		/>
 		<button type="button" aria-label={messageRuntime.t("relay.chrome.row.more")}
@@ -1487,6 +1464,13 @@ export function SessionListScreen() {
 			settleCard(el, dy);
 		}
 		prevCards.current = nextCards;
+		const lost = detachedFocus.current;
+		detachedFocus.current = null;
+		if (lost && document.activeElement === document.body) {
+			const card = nextCards.get(lost.id)?.el;
+			const control = lost.more ? card?.nextElementSibling : card;
+			if (control instanceof HTMLButtonElement) control.focus({ preventScroll: true });
+		}
 	});
 	useEffect(() => {
 		getDirectories()
@@ -1526,7 +1510,7 @@ export function SessionListScreen() {
 		tags.some(tag => tag.id === filter) ? filter : null,
 	);
 	const visibleTags = tags.filter(tag => tagFit.visible.includes(tag.id));
-	const needsCount = sessions.filter(row => row.needs_attention || (row.asks_open ?? 0) > 0).length;
+	const needsCount = sessions.filter(isSessionNeedsYou).length;
 	const sectionClass = "sticky top-0 z-10 truncate bg-canvas px-4 pt-4 pb-1 text-meta font-medium text-ink-dim";
 	return (
 		<div className="relative mx-auto flex h-dvh w-full max-w-[var(--lo-column-max,28rem)] flex-col">
@@ -1609,13 +1593,18 @@ export function SessionListScreen() {
 								<span aria-hidden className={cn("shrink-0 transition-transform", temporaryGroupIsOpen && "rotate-90")}>▸</span>
 							</button>
 						</h2>
-						{temporaryGroupIsOpen ? temporaryRows.map(renderCard) : null}
+						{temporaryGroupIsOpen ? temporaryRows.map((s) => renderCard(s)) : null}
 					</section> : null}
-					{pinned.length > 0 ? <section><h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.pinned")}</h2>{pinned.map(renderCard)}</section> : null}
-					{showGroups ? groups.map(group => <section key={group.key}><h2 className={sectionClass}>{group.label}</h2>{group.rows.map(renderCard)}</section>) : <>
-						{active.length > 0 ? <section><h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.active")}</h2>{active.map(renderCard)}</section> : null}
-						{previous.length > 0 ? <section><h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.previous")}</h2>{previous.map(renderCard)}</section> : null}
-					</>}
+					{needsYou.length > 0 ? (
+						<section data-section="needs_you">
+							<h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.needs_you")}</h2>
+							{needsYou.map((s) => renderCard(s, true))}
+						</section>
+					) : null}
+					{pinned.length > 0 ? <section data-section="pinned"><h2 className={sectionClass}>{messageRuntime.t("relay.chrome.list.section.pinned")}</h2>{pinned.map((s) => renderCard(s))}</section> : null}
+					{showGroups ? groups.map(group => <section key={group.key}><h2 className={sectionClass}>{group.label}</h2>{group.rows.map((s) => renderCard(s))}</section>) :
+						sessionSections(rest).map(({ key, label, rows: sectionRows }) =>
+							<section key={key} data-section={key}><h2 className={sectionClass}>{messageRuntime.t(label)}</h2>{sectionRows.map((s) => renderCard(s))}</section>)}
 					{visible.length === 0 ? <div className="px-4 py-8 text-center text-body-sm text-ink-dim"><p>{query ? messageRuntime.t("relay.chrome.list.no_matches") : messageRuntime.t("relay.chrome.list.filter_empty")}</p>
 						{query ? <button type="button" className="min-h-11 px-3 text-ink-muted" onClick={() => setQuery("")}>{messageRuntime.t("relay.chrome.list.clear_search")}</button> : null}</div> : null}
 				</>}
@@ -1726,7 +1715,19 @@ export function SessionListScreen() {
 									setPinTarget(null);
 									return;
 								}
-								const receipt = await markAllSeen([{ session_id: pinRow.session_id, completion_token: row.completion_token }]);
+								// This action names the displayed reply; unlike Mark all it must
+								// not consume later ambient work. A newer reply yields superseded.
+								const item = listReceipt(pinRow, row, capabilities?.human_unread === 1);
+								if (!item) {
+									setPinNotice(messageRuntime.t("relay.transcript.session.unread_refused"));
+									return;
+								}
+								const receipt = await markAllSeen([item]);
+								if (receipt.read.length && (!receipt.ok || receipt.read.length !== 1 ||
+									!confirmsRead(pinRow.session_id, row, pinRow.human_unread, receipt.read[0]))) {
+									setPinNotice(messageRuntime.t("relay.transcript.session.unread_refused"));
+									return;
+								}
 								publishMarkNotice({ text: markAllReceipt(receipt.read.length, receipt.superseded.length, receipt.unknown.length), danger: false });
 								setPinTarget(null);
 							} catch (error) { setPinNotice(markAllFailure(error)); }

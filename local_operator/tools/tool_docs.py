@@ -345,6 +345,18 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "Mechanics moved off the wire in the slimming wave (audit item 2):\n"
             "\n"
+            "- Pre-ask self-check: (1) Domain expert — could tools or an "
+            "`architect`/`designer`/`scout` subagent settle this? (2) Passive click — "
+            "if `recommended` is clearly the right reversible choice and the user lacks "
+            "deeper context, act and report what you chose instead of asking. (3) No "
+            "legwork offload — check the `secret` store before `secret=true`; never ask "
+            "the user to run routine CLI, inspect dashboards/IAM/logs, name apps/service "
+            "accounts/owners, or build test fixtures / do manual QA. For interactive "
+            "SSO/OAuth/2FA, launch the command (`console`) or open the page (`browser`) "
+            "yourself and pass `browser_handoff=true` ONLY for the unavoidable "
+            "browser/2FA click; reserve `command` strictly for commands you cannot "
+            "run/launch (e.g., user-device-only or no TTY). (4) Plain language — zero "
+            "unexplained internal jargon in question or option labels.\n"
             "- A question buried in a report is not seen and nothing waits on "
             "it, so writing one and continuing means you decided anyway. If you "
             "are not going to stop for an answer, do not phrase it as a "
@@ -746,6 +758,12 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 op="add",
                 blurb="Append newly discovered work without rewriting the list, "
                 "optionally into a named `phase`.",
+            ),
+            ToolDocOp(
+                op="start",
+                blurb="Replace activity across ALL phases for parallel or out-of-order work. "
+                "Pass nonempty `items`; each must match one pending row. `phase` narrows "
+                "lookup only. `view` marks active rows [>]. Skip for sequential work.",
             ),
             ToolDocOp(op="done", blurb="Mark items finished."),
             ToolDocOp(
@@ -1561,6 +1579,128 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "holds it. Every successful `assign` receipt names the categories and the "
             "session, so the tool ledger is the audit trail. Deleting a category is a sidebar "
             "action, not a tool op."
+        ),
+    ),
+    "computer": ToolDocNotes(
+        ops=(
+            ToolDocOp(
+                op="status",
+                blurb=(
+                    "Read-only companion status, permissions, displays, "
+                    "and active lease (never launches)."
+                ),
+            ),
+            ToolDocOp(
+                op="apps",
+                blurb="List windows (operation='list') or focus/launch an approved app.",
+                fields=("operation", "app_id", "window_id"),
+            ),
+            ToolDocOp(
+                op="observe",
+                blurb=(
+                    "Tier 0 AX tree/diff (ax, ax_diff) or Tier 1 single-shot "
+                    "screenshot (window_screenshot, screenshot)."
+                ),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "mode",
+                    "base_observation_id",
+                    "max_depth",
+                    "line_budget",
+                    "scale",
+                    "app_ids",
+                ),
+            ),
+            ToolDocOp(
+                op="ground",
+                blurb=(
+                    "System 1 visual target grounding (Jev 1.14 with fast-vision "
+                    "fallback) returning calibrated ClickAction coordinates."
+                ),
+                fields=(
+                    "target_description",
+                    "observation_id",
+                    "app_id",
+                    "window_id",
+                    "auto_observe",
+                    "min_confidence",
+                    "vet_action",
+                    "scale",
+                    "app_ids",
+                ),
+            ),
+            ToolDocOp(
+                op="act",
+                blurb=(
+                    "Run one validated action bound to observation_id "
+                    "(semantic ax_action preferred over pointer coords)."
+                ),
+                fields=("app_id", "window_id", "action", "settle", "lease_id", "app_ids"),
+            ),
+            ToolDocOp(
+                op="batch",
+                blurb=(
+                    "Run an ordered sequence of pre-verified actions on one "
+                    "approved app; stops at first failure."
+                ),
+                fields=("app_id", "window_id", "actions", "settle", "lease_id", "app_ids"),
+            ),
+            ToolDocOp(
+                op="lease_acquire",
+                blurb=(
+                    "Acquire single-writer desktop lease (mode='input' "
+                    "or opt-in TTL-bounded 'stream')."
+                ),
+                fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids"),
+            ),
+            ToolDocOp(
+                op="lease_release",
+                blurb="Release active desktop lease and stop any capture stream.",
+                fields=("lease_id",),
+            ),
+            ToolDocOp(
+                op="permissions_guide",
+                blurb=(
+                    "Read-only permission state and instructions "
+                    "(never opens windows from agent_tool)."
+                ),
+                fields=("permission",),
+            ),
+            ToolDocOp(
+                op="worker_start",
+                blurb=(
+                    "Launch a steerable background ComputerUseWorker "
+                    "subagent for a multi-step desktop task."
+                ),
+                fields=("goal", "app_id", "window_id", "app_ids", "max_steps"),
+            ),
+            ToolDocOp(
+                op="worker_status",
+                blurb="Peer into a live or finished worker's state and redacted trajectory.",
+                fields=("worker_id", "from_step", "to_step", "tail", "after_seq"),
+            ),
+            ToolDocOp(
+                op="worker_steer",
+                blurb="Steer a running worker mid-flight (instruct, pause, resume, cancel).",
+                fields=("worker_id", "command", "instruction"),
+            ),
+            ToolDocOp(
+                op="worker_stop",
+                blurb="Cancel a worker and immediately release its desktop lease.",
+                fields=("worker_id",),
+            ),
+        ),
+        notes=(
+            "Prefer `browser` for web DOM work and `bash`/`console` for terminal work; "
+            "use `computer` for native desktop apps, OS dialogs, and unpaired real "
+            "browsers. Every call uses `invocation_source='agent_tool'` (strictly zero "
+            "windows and zero focus changes on errors). Policy is default-deny per app "
+            "with a hard non-overridable deny-list (SecurityAgent, LocalAuthentication, "
+            "Keychain, TCC/consent sheets, UAC/Secure Desktop, polkit/pinentry, "
+            "password/secure fields). `app_ids` only narrows authority and never grants "
+            "unapproved apps. Element refs are `e1`, `e2`, ... (no `@`). Canonical keys "
+            "use `meta`/`ctrl`/`alt`/`shift` (never `cmd`/`command`)."
         ),
     ),
 }

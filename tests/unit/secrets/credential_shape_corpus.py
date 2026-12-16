@@ -1280,6 +1280,58 @@ POSITIVE_CASES: tuple[Case, ...] = (
         "an unbroken issuer tail keeps its mask (and the base label)",
     ),
     *VENDOR_REAL_KEY_POSITIVES,
+    # --- 2026-12-16: trailing-slash vendor-token & npmrc auth-lookup controls ---
+    # Hard security boundaries for ``_VENDOR_TAIL_IS_A_NAME`` (trailing ``/`` on
+    # lowercase separator-joined paths) and the shared ``npmrc-auth-token``
+    # program auth-lookup guard. Every row below MUST keep its mask.
+    Case(
+        "xai-" + "Org/Grok-Build9/",
+        "trailing slash with uppercase and digit in vendor tail keeps its mask",
+    ),
+    Case(
+        "fal-" + "Ab/cdab/",
+        "trailing slash with uppercase letter in vendor tail keeps its mask",
+    ),
+    Case(
+        "fal-" + "ab1/cdab/",
+        "trailing slash with digit in vendor tail keeps its mask",
+    ),
+    Case(
+        "fal-" + "ab/cd+ef/",
+        "trailing slash with base64 plus in vendor tail keeps its mask",
+    ),
+    Case(
+        "npm-" + "ab/cdab//",
+        "double trailing slash on vendor tail keeps its mask",
+    ),
+    Case(
+        "fal-" + "ab/cdab/=AbCdEf123456",
+        "trailing slash followed by equals-value on vendor tail keeps its mask",
+    ),
+    Case(
+        "pk-" + "abcdefghijklmnop/",
+        "16-char unbroken lowercase vendor tail with trailing slash keeps its mask",
+    ),
+    Case(
+        "vault_" + "auth=" + "cfg." + 'get_object("vaultAuth") or "' + "a1b2c3d4e5f6" * 2 + '",',
+        "program auth lookup with non-empty literal fallback keeps its mask",
+    ),
+    Case(
+        "client_" + "auth=" + 'load("' + "a1b2c3d4e5f6" * 2 + '")',
+        "program auth lookup carrying a high-entropy hex key keeps its mask",
+    ),
+    Case(
+        "client_" + "auth=" + 'load("' + "sk-" + 'Ab12cD34eF")',
+        "program auth lookup carrying a short vendor-prefixed token keeps its mask",
+    ),
+    Case(
+        "_" + "auth=" + "cfg." + 'read("vaultAuth")',
+        "bare _auth entry keeps its mask even with a call-like value",
+    ),
+    Case(
+        "//registry.example.org/:_" + "authToken=" + "cfg." + 'read("vaultAuth")',
+        "registry-scoped _authToken entry keeps its mask even with a call-like value",
+    ),
 )
 
 
@@ -2001,6 +2053,19 @@ NEGATIVE_CASES: tuple[Case, ...] = (
     ),
     # --- 2026-10-09: a vendor-prefixed single-word identifier is a NAME -----------
     *VENDOR_IDENTIFIER_NEGATIVES,
+    # --- 2026-12-16: trailing-slash lowercase vendor paths & program auth lookup --
+    Case(
+        "fixtures/" + "npm-" + "ab/cdab/",
+        "all-lowercase slash-joined vendor path with single trailing slash is a NAME",
+    ),
+    Case(
+        "services/" + "fal-" + "my-route/",
+        "all-lowercase hyphen-joined vendor route with single trailing slash is a NAME",
+    ),
+    Case(
+        "vault_" + "auth=" + "cfg." + 'get_object("vaultAuth") or {},',
+        "benign single-key program auth lookup with empty dict default is not an .npmrc token",
+    ),
 )
 
 

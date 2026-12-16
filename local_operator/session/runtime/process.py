@@ -5660,6 +5660,9 @@ async def _run_owner_prompt(
         fields["harness_injected"] = bool(getattr(line, "harness_injected", False))
     if "owner_typed" in parameters and (getattr(line, "sender", None) or {}).get("remote_origin"):
         fields["owner_typed"] = False
+    machine_input = (getattr(line, "sender", None) or {}).get("machine_input") is True
+    if machine_input and "machine_input" in parameters:
+        fields["machine_input"] = True
     # The mesh origin stamp the predecessor minted rides back onto the row, on an
     # OWNER row only: a peer row's fields are the sender's to choose (M-2).
     mesh_origin = _spooled_mesh_origin(line)
@@ -5754,6 +5757,8 @@ async def _run_owner_prompt(
             getattr(line, "sender", None) or {}
         ).get("remote_origin"):
             steer_fields["owner_typed"] = False
+        if machine_input and "machine_input" in inspect.signature(steer).parameters:
+            steer_fields["machine_input"] = True
         if "mesh_origin" in inspect.signature(steer).parameters and mesh_origin is not None:
             steer_fields["mesh_origin"] = mesh_origin
         if "input_surface" in inspect.signature(steer).parameters:
@@ -6007,6 +6012,15 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             pass
         if getattr(handle, "_updating", "") or getattr(handle, "_retiring_cause", ""):
             continue
+        # The same owner-only cadence drains a second daemon handoff. An
+        # idle, already-attached composer may have no messages or frontend
+        # ticks at all after dictation. Never wake/engage it just to journal.
+        ingest: Callable[[], Awaitable[None]] | None = getattr(session, "ingest_stt_handoffs", None)
+        if ingest is not None:
+            try:
+                await ingest()
+            except Exception:  # noqa: BLE001 — never delay a real inbox on a bad sidecar
+                logger.warning("STT handoff failed; retrying next tick", exc_info=True)
         try:
             info = path.stat()
         except OSError:

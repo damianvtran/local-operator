@@ -5512,18 +5512,19 @@ def is_peek_step_entry(entry: Any) -> bool:
       "account change" step; a parent that peeked its child got the child's
       account label (an email) back as model text, which is exactly the
       exclusion that type promises.
-    * MCP availability guidance, which is for the affected session's own prompt,
-      not the conversation read by a terminal or parent.
+    * Internal runtime records (MCP availability, model switches and team
+      re-derivations), not conversation read by a terminal or parent.
     """
-    from local_operator.harness.rows import is_internal_mcp_notice
+    from local_operator.harness.rows import is_internal_transcript_notice
 
     if getattr(entry, "type", "") != "message":
         return False
     payload = getattr(entry, "payload", None) or {}
     if payload.get("kind") == "custom":
         custom_type = payload.get("custom_type")
-        return custom_type != SESSION_BINDING_NOTICE_MESSAGE_TYPE and not is_internal_mcp_notice(
-            custom_type
+        return (
+            custom_type != SESSION_BINDING_NOTICE_MESSAGE_TYPE
+            and not is_internal_transcript_notice(custom_type)
         )
     return True
 

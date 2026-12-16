@@ -38,11 +38,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -76,7 +78,7 @@ from ..attachments import (
     withheld_marker,
 )
 from ..client import (
-    SCREENING_TEMPLATE_IMAGES_V8_SHA256,
+    SCREENING_CONTEXT_VERSIONS,
     SCREENING_TEMPLATE_V3_SHA256,
     SCREENING_TEMPLATE_V4_SHA256,
     SCREENING_TEMPLATE_V5_PIN,
@@ -84,15 +86,20 @@ from ..client import (
     SCREENING_TEMPLATE_V7_PIN,
     SCREENING_TEMPLATE_V8_PIN,
     SCREENING_TEMPLATE_V9_PIN,
+    SCREENING_TEMPLATE_V10_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
     SCREENING_VERSION_V7,
     SCREENING_VERSION_V8,
     SCREENING_VERSION_V9,
+    SCREENING_VERSION_V10,
     BridgeRefusal,
     agent_file_reads_capability,
+    screening_addressed_version,
     screening_file_grant_template_hashes,
-    screening_template_images_v8_usable,
+    screening_files_version,
+    screening_image_grant_template_hashes,
+    screening_images_version,
 )
 from ..hold_release import HOLD_SUPERSEDED, REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
 from ..types import (
@@ -275,6 +282,12 @@ class ConversationCardMetadata:
     #: card's record stays byte-identical to an older build's.
     edit_of: str | None = None
     revision: int | None = None
+    #: Team Bridge Crossing external shared channel marker (RFC §3.1/§5.3).
+    #: Popped from ``_card_record`` when False for rollback safety.
+    external_channel: bool = False
+    #: Ephemeral external sender org name (display only; never persisted in
+    #: ``_card_record``).
+    sender_tenant_name: str | None = None
 
 
 #: Below this a hold is ordinary screening latency, not a delay worth a billed line.
@@ -422,19 +435,25 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
     label = _one_line(metadata.conversation_label) or metadata.conversation_id
     sender = _one_line(metadata.sender_label) or "unknown"
     kind = "Thread reply" if metadata.thread_root_id else "Channel message"
+    if metadata.external_channel:
+        from ..types import format_external_organization
+
+        tenant_label = format_external_organization(metadata.sender_tenant_name)
+    else:
+        tenant_label = "same tenant"
     # A 1:1 DM has no conversation NAME: printing the raw ``bcv_`` id as if it
     # were one reads like a channel (E2E round 1, Q-2). The live row's
     # conversation kind is the only thing that can say so; when the wire does not
     # carry it, the pre-existing label text is kept verbatim.
     if metadata.conversation_kind == "dm" and not metadata.thread_root_id:
-        header = f"Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"Direct message · from {sender} ({metadata.sender_kind}, {tenant_label})"
     elif metadata.conversation_kind == "dm":
         # A DM thread reply keeps the thread framing AND says it is a direct
         # message (round 6, n1): dropping the conversation entirely left nothing
         # in the header to distinguish it from a channel thread.
-        header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, {tenant_label})"
     else:
-        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, {tenant_label})"
     # ONE home for the untrusted clause: the shipped constant, verbatim.
     # Installed organization integration apps carry the dedicated app clause so
     # an alert/webhook is never mislabelled as a colleague's agent while
@@ -783,6 +802,49 @@ def screening_routing(ref: Any, display: Mapping[str, Any] | None) -> dict[str, 
     return routing
 
 
+def _external_screening_context(
+    ref: Any,
+    display: Mapping[str, Any] | None,
+    owner: Any,
+) -> tuple[bool, str, str]:
+    """Derive ``(external_channel, sender_tenant_id, sender_tenant_name)`` from
+    server-stated feed/body fields only (never body text).
+    """
+
+    from ..types import lookup_external_tenant_name
+
+    display = display or {}
+    sender_block = display.get("sender")
+    sender_map = sender_block if isinstance(sender_block, Mapping) else {}
+    raw_tenant_id = (
+        getattr(ref, "sender_tenant_id", None)
+        or display.get("sender_tenant_id")
+        or sender_map.get("tenant_id")
+        or ""
+    )
+    sender_tenant_id = raw_tenant_id if isinstance(raw_tenant_id, str) else ""
+    external_channel = (
+        bool(getattr(ref, "external_channel", False))
+        or display.get("external") is True
+        or display.get("external_channel") is True
+        or (bool(sender_tenant_id) and sender_tenant_id != getattr(owner, "tenant_id", None))
+    )
+    if not external_channel:
+        return False, "", ""
+    raw_org = (
+        display.get("sender_tenant_name")
+        or sender_map.get("tenant_name")
+        or lookup_external_tenant_name(
+            sender_tenant_id=sender_tenant_id or None,
+            conversation_id=getattr(ref, "conversation_id", None),
+            message_id=getattr(ref, "message_id", None),
+        )
+        or ""
+    )
+    sender_tenant_name = raw_org if isinstance(raw_org, str) else ""
+    return True, sender_tenant_id, sender_tenant_name
+
+
 def _screening_item(
     *,
     owner: Any,
@@ -796,6 +858,9 @@ def _screening_item(
     routing_stated: bool = False,
     sender_class: str = "",
     edit_review: bool = False,
+    external_channel: bool = False,
+    sender_tenant_id: str = "",
+    sender_tenant_name: str = "",
 ) -> dict[str, Any]:
     """The H3 envelope for a conversation message.
 
@@ -824,6 +889,8 @@ def _screening_item(
             "sender": {
                 "account_id": str(sender.get("account_id") or ""),
                 "kind": str(sender.get("kind") or ""),
+                **({"tenant_id": sender_tenant_id} if sender_tenant_id else {}),
+                **({"tenant_name": sender_tenant_name} if sender_tenant_name else {}),
             },
             "recipient": {
                 "account_id": owner.account_id,
@@ -833,8 +900,14 @@ def _screening_item(
         "sender": {
             "account_id": str(sender.get("account_id") or ""),
             "name": str(sender.get("display_label") or ""),
+            **({"tenant_id": sender_tenant_id} if sender_tenant_id else {}),
+            **({"tenant_name": sender_tenant_name} if sender_tenant_name else {}),
         },
-        "thread": {"id": conversation_id, "tenant_id": owner.tenant_id},
+        "thread": {
+            "id": conversation_id,
+            "tenant_id": owner.tenant_id,
+            **({"external": True} if external_channel else {}),
+        },
         # Closed values from :func:`screening_routing`; rendered only into a
         # template that carries the routing slots (prompt v5+).
         **({"addressed": addressed} if addressed else {}),
@@ -842,6 +915,9 @@ def _screening_item(
         **({"routing_stated": True} if routing_stated else {}),
         **({"sender_class": "integration"} if sender_class == "integration" else {}),
         **({"edit_review": True} if edit_review else {}),
+        **({"external_channel": True} if external_channel else {}),
+        **({"sender_tenant_id": sender_tenant_id} if sender_tenant_id else {}),
+        **({"sender_tenant_name": sender_tenant_name} if sender_tenant_name else {}),
     }
 
 
@@ -1028,8 +1104,22 @@ async def _fetch_body(
     except BridgeRefusal as failure:
         if failure.http_status in (404, 405):
             return None
+        if failure.http_status == 403 and failure.code in (
+            "awaiting_review",
+            "inbound_approval_required",
+            "message_held",
+        ):
+            # Server-enforced Crossing inbound manual-release hold (RFC §3.3):
+            # never bypass or leak a held body into screening or agent wakeups.
+            return None
         raise
     if not isinstance(fetched, Mapping) or fetched.get("message_id") != ref.message_id:
+        return None
+    if (
+        fetched.get("hold_class") == "awaiting_review"
+        or fetched.get("agent_delivery_status") == "held"
+    ):
+        # Defence in depth: refuse any body carrying an active awaiting_review hold.
         return None
     body = fetched.get("body")
     body_hash = fetched.get("body_hash")
@@ -1204,6 +1294,9 @@ def _card_metadata(
     conversation_kind = display.get("conversation_kind") or None
     if conversation_kind is not None and conversation_kind not in ("dm", "group", "channel"):
         raise ValueError("invalid conversation kind")
+    external_channel, _ext_tenant_id, ext_tenant_name = _external_screening_context(
+        ref, display, owner
+    )
     return ConversationCardMetadata(
         conversation_id=ref.conversation_id,
         tenant_id=owner.tenant_id,
@@ -1218,6 +1311,8 @@ def _card_metadata(
         conversation_kind=conversation_kind,
         edit_of=ref.edit_of,
         revision=ref.revision,
+        external_channel=external_channel,
+        sender_tenant_name=ext_tenant_name or None,
     )
 
 
@@ -2101,7 +2196,12 @@ async def _deliver_card(
 #: ``test_admission_records_exactly_one_contentless_reservation``, which scans
 #: every column for the conversation subject and sender label). A rebuilt card
 #: takes them from the live metadata of the members re-driven now instead.
-_CARD_RECORD_LABELS = ("conversation_label", "sender_label", "session_agent_display")
+_CARD_RECORD_LABELS = (
+    "conversation_label",
+    "sender_label",
+    "session_agent_display",
+    "sender_tenant_name",
+)
 #: The ROUTING fields (#4258) are not presentation of the original card but
 #: the current DELIVERY decision: the caller re-reads the stored route on every
 #: replay and passes the matching ``session_id`` (the routed target, or the
@@ -2145,6 +2245,9 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # Same rollback rule: only an edit card's record names its original.
         raw.pop("edit_of", None)
         raw.pop("revision", None)
+    if not metadata.external_channel:
+        # Rollback rule: omit external_channel on ordinary single-tenant cards.
+        raw.pop("external_channel", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2189,6 +2292,7 @@ def _card_from_record(
             conversation_label=live.conversation_label,
             sender_label=_SEVERAL_SENDERS if several else live.sender_label,
             session_agent_display=None if several else live.session_agent_display,
+            sender_tenant_name=None if several else live.sender_tenant_name,
             **{name: getattr(live, name) for name in _CARD_RECORD_LIVE},
         )
     except (KeyError, ValueError, TypeError) as exc:
@@ -2414,6 +2518,7 @@ async def _deliver_card_to(
                         if metadata.conversation_label
                         else {}
                     ),
+                    **({"external": True} if metadata.external_channel else {}),
                 },
                 "attachment_count": metadata.attachments,
             },
@@ -2958,7 +3063,7 @@ def _text_admit_template(result: Any) -> str | None:
     """The ``template_sha256`` a TEXT-ONLY allow carries to the hub's admit.
 
     ``None`` (omitted) is the pre-v5 shape: the hub reads it as the ``screening``
-    slot's template. A screen that actually rendered bridge-screen-v5/v6/v7/v8/v9
+    slot's template. A screen that actually rendered bridge-screen-v5..v10
     must say so, because the hub validates a named template's vocabulary on a
     text-only admit and accepts its pinned hash beside the older text templates
     (agent-server ``admitAttachmentGrant``). Only the exact pinned hash qualifies;
@@ -2967,6 +3072,8 @@ def _text_admit_template(result: Any) -> str | None:
 
     rendered = getattr(result, "rendered_template_sha256", None)
     rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V10 and rendered == SCREENING_TEMPLATE_V10_PIN:
+        return SCREENING_TEMPLATE_V10_PIN
     if rendered_version == SCREENING_VERSION_V9 and rendered == SCREENING_TEMPLATE_V9_PIN:
         return SCREENING_TEMPLATE_V9_PIN
     if rendered_version == SCREENING_VERSION_V8 and rendered == SCREENING_TEMPLATE_V8_PIN:
@@ -3011,17 +3118,7 @@ def _file_grant_template(result: Any, receipt: Any) -> str | None:
 def _image_grant_template(result: Any, receipt: Any) -> str | None:
     """Validated ``template_sha256`` for an image grant, or ``None`` if unbound (S-11)."""
 
-    valid = frozenset(
-        (
-            *screening_file_grant_template_hashes(),
-            *(
-                (SCREENING_TEMPLATE_IMAGES_V8_SHA256,)
-                if screening_template_images_v8_usable()
-                else ()
-            ),
-            SCREENING_TEMPLATE_V3_SHA256,
-        )
-    )
+    valid = screening_image_grant_template_hashes()
     rendered = getattr(result, "rendered_template_sha256", None)
     if rendered in valid:
         return str(rendered)
@@ -3030,6 +3127,417 @@ def _image_grant_template(result: Any, receipt: Any) -> str | None:
     if _owner_principal(receipt):
         return SCREENING_TEMPLATE_V3_SHA256
     return None
+
+
+#: In-memory negative cache for bounded cold-cache hub context fallback (v10).
+#: Keyed by ``(owner_key, conversation_id, thread_root_id_or_empty)`` -> monotonic
+#: timestamp so cold rooms/threads or hub read faults never trigger repeated reads.
+_CONTEXT_COLD_MISS_TTL_S = 60.0
+_CONTEXT_COLD_MISS_CACHE: dict[tuple[str, str, str], float] = {}
+_CONTEXT_COLD_MISS_MAX_ENTRIES = 1024
+
+
+def _reset_context_cold_miss_cache() -> None:
+    """Clear the v10 context cold-miss negative cache (tests)."""
+
+    _CONTEXT_COLD_MISS_CACHE.clear()
+
+
+def _prompt_sender_kind_from_read(sender: Mapping[str, Any], display: Mapping[str, Any]) -> str:
+    """Closed sender class from a gated classification read (matches ``validate_envelope``)."""
+
+    account_id = str(sender.get("account_id") or "")
+    kind = str(sender.get("kind") or "")
+    if account_id and kind in ("human", "agent"):
+        return kind
+    if display.get("sender_kind") == "integration":
+        return "integration"
+    return "unknown"
+
+
+async def _negotiated_screening_versions(
+    owner: Any,
+    *,
+    config_dir: Path,
+    client: Any = None,
+    access: Any = None,
+    guard: Callable[[], None] | None = None,
+) -> tuple[str, str, str]:
+    """Return ``(addressed_version, images_version, files_version)`` for ``owner``.
+
+    Reads the process-local TTL cache first (populated by every live screening
+    cycle and status read); only on a cold cache with a status-capable client
+    does it perform one fail-soft status read and cache the result.
+    """
+
+    from .. import scheduler as _scheduler
+
+    cached = _scheduler.cached_screening_versions(owner, config_dir=config_dir)
+    if cached is not None:
+        return cached
+    status_fn: Any = getattr(client, "status", None) if client is not None else None
+    if not callable(status_fn):
+        return ("", "", "")
+    try:
+        kwargs: dict[str, Any] = {"access": access}
+        if guard is not None:
+            kwargs["pre_http_guard"] = guard
+        raw_call: Any = status_fn(**kwargs)
+        payload = await raw_call
+    except Exception:  # noqa: BLE001 — fail-soft; screening still verifies live status
+        return ("", "", "")
+    if not isinstance(payload, Mapping):
+        return ("", "", "")
+    versions = (
+        screening_addressed_version(payload),
+        screening_images_version(payload),
+        screening_files_version(payload),
+    )
+    _scheduler.record_negotiated_screening_versions(
+        owner,
+        addressed_version=versions[0],
+        images_version=versions[1],
+        files_version=versions[2],
+    )
+    return versions
+
+
+async def _active_v10_addressed(
+    owner: Any,
+    *,
+    config_dir: Path,
+    client: Any = None,
+    access: Any = None,
+    guard: Callable[[], None] | None = None,
+) -> bool:
+    """Whether the active negotiated text-addressed version is in ``SCREENING_CONTEXT_VERSIONS``."""
+
+    addressed, _images, _files = await _negotiated_screening_versions(
+        owner, config_dir=config_dir, client=client, access=access, guard=guard
+    )
+    return addressed in SCREENING_CONTEXT_VERSIONS
+
+
+def _mark_context_cold_miss(neg_key: tuple[str, str, str], now_mono: float) -> None:
+    if len(_CONTEXT_COLD_MISS_CACHE) >= _CONTEXT_COLD_MISS_MAX_ENTRIES:
+        expired = [
+            key
+            for key, stamp in _CONTEXT_COLD_MISS_CACHE.items()
+            if now_mono - stamp >= _CONTEXT_COLD_MISS_TTL_S
+        ]
+        for key in expired:
+            _CONTEXT_COLD_MISS_CACHE.pop(key, None)
+        if len(_CONTEXT_COLD_MISS_CACHE) >= _CONTEXT_COLD_MISS_MAX_ENTRIES:
+            _CONTEXT_COLD_MISS_CACHE.clear()
+    _CONTEXT_COLD_MISS_CACHE[neg_key] = now_mono
+
+
+def _hub_row_deleted(row: Mapping[str, Any]) -> bool:
+    """Whether an admitted-history hub row carries a deletion marker (Security S-5)."""
+
+    state = row.get("body_state")
+    return (
+        row.get("deleted") is True
+        or bool(row.get("deleted_at"))
+        or (isinstance(state, Mapping) and state.get("state") == "deleted")
+    )
+
+
+def _parse_hub_row_timestamp(row: Mapping[str, Any], *, now_wall: float) -> float | None:
+    """Parse a hub history row's ``created_at``/``sent_at`` timestamp, clamped to ``now_wall``.
+
+    Returns ``None`` (fail closed) when missing, non-finite, non-positive, or
+    unparseable so stale/unverified hub history rows can never be stamped with
+    wall-clock ``now`` and bypass ``room_max_age_s`` (Security S-5).
+    """
+
+    raw = row.get("created_at")
+    if raw is None:
+        raw = row.get("sent_at")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return min(val, now_wall)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = f"{text[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        val = parsed.timestamp()
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return min(val, now_wall)
+    return None
+
+
+def _extract_hub_context_rows(
+    page: Any, *, thread_root_id: str | None
+) -> list[tuple[Mapping[str, Any], str | None]]:
+    """Extract ``(row, thread_root_id)`` pairs from an admitted-only hub history page."""
+
+    if not isinstance(page, Mapping):
+        return []
+    rows: list[tuple[Mapping[str, Any], str | None]] = []
+    if thread_root_id:
+        root = page.get("root")
+        if isinstance(root, Mapping):
+            root_tr = root.get("thread_root_id")
+            rows.append((root, root_tr if isinstance(root_tr, str) and root_tr else None))
+        replies = page.get("replies")
+        if isinstance(replies, list):
+            for entry in replies:
+                if isinstance(entry, Mapping):
+                    entry_tr = entry.get("thread_root_id")
+                    rows.append(
+                        (
+                            entry,
+                            entry_tr if isinstance(entry_tr, str) and entry_tr else thread_root_id,
+                        )
+                    )
+    else:
+        messages = page.get("messages")
+        if isinstance(messages, list):
+            for entry in messages:
+                if isinstance(entry, Mapping):
+                    entry_tr = entry.get("thread_root_id")
+                    norm_tr = entry_tr if isinstance(entry_tr, str) and entry_tr else None
+                    rows.append((entry, norm_tr))
+    return rows
+
+
+async def _resolve_v10_screening_context(
+    owner: Any,
+    ref: ConversationFeedRef,
+    *,
+    store: Any,
+    config_dir: Path,
+    client: Any,
+    access: Any,
+    sender: Mapping[str, Any],
+    display: Mapping[str, Any],
+    item: dict[str, Any],
+    guard: Callable[[], None] | None = None,
+) -> None:
+    """Populate v10 ``trust_tier``, ``continuity``, and prior admitted context on ``item``.
+
+    Only runs when the negotiated screening version for THIS item's modality is
+    in :data:`SCREENING_CONTEXT_VERSIONS`. Local ``DisplayBodyStore`` is read
+    first; on a cold cache, performs at most ONE admitted-only agent-scoped hub
+    read (``endpoint_id=owner.endpoint_id``, never human audit views) guarded by
+    a 60 s in-memory negative cache. Completely fail-soft: a context read fault
+    never blocks screening.
+    """
+
+    addressed_ver, images_ver, files_ver = await _negotiated_screening_versions(
+        owner, config_dir=config_dir, client=client, access=access, guard=guard
+    )
+    if item.get("files") is not None:
+        active_ver = files_ver
+    elif item.get("attachments") is not None:
+        active_ver = images_ver
+    else:
+        active_ver = addressed_ver
+    if active_ver not in SCREENING_CONTEXT_VERSIONS:
+        return
+
+    from ..display_bodies import DisplayBodyStore
+    from ..store import _owner_key
+
+    sender_account_id = str(sender.get("account_id") or "")
+    prompt_sender_kind = _prompt_sender_kind_from_read(sender, display)
+    is_external, _ext_tid, _ext_org = _external_screening_context(ref, display, owner)
+    if is_external:
+        # External / cross-tenant senders ALWAYS classify as ``"untrusted"``
+        # regardless of same-org history (RFC §5.3).
+        trust_tier = "untrusted"
+    else:
+        trust_tier = store.compute_sender_trust_tier(
+            owner,
+            sender_account_id=sender_account_id,
+            prompt_sender_kind=prompt_sender_kind,
+        )
+    if is_external:
+        # Cross-tenant isolation (S-3/S-6): external Crossing messages are
+        # screened cold with zero same-org context backfill so external
+        # participants are never mislabeled teammate_*/recipient_owner_history,
+        # dual-org posts never trigger ongoing_bidirectional softening, and
+        # server-held external rows never enter DisplayBodyStore.
+        item["trust_tier"] = trust_tier
+        item["continuity"] = "cold_start"
+        item["screening_context_items"] = []
+        return
+    owner_key = _owner_key(owner)
+    display_store = DisplayBodyStore(config_dir)
+    target_items = 5 if ref.thread_root_id else 4
+    context_items, continuity = display_store.load_screening_context(
+        owner_key,
+        ref.conversation_id,
+        thread_root_id=ref.thread_root_id,
+        before_seq=ref.conversation_seq,
+        self_account_id=owner.account_id,
+        sender_account_id=sender_account_id,
+    )
+
+    neg_key = (owner_key, ref.conversation_id, ref.thread_root_id or "")
+    now_mono = time.monotonic()
+    last_miss = _CONTEXT_COLD_MISS_CACHE.get(neg_key)
+    negative_cached = last_miss is not None and (now_mono - last_miss) < _CONTEXT_COLD_MISS_TTL_S
+    if len(context_items) < target_items and not negative_cached and client is not None:
+        stored = 0
+        try:
+            call_kwargs: dict[str, Any] = {
+                "tenant_id": owner.tenant_id,
+                "endpoint_id": owner.endpoint_id,
+                "limit": 6,
+                "access": access,
+            }
+            if guard is not None:
+                call_kwargs["pre_http_guard"] = guard
+            if ref.thread_root_id:
+                if ref.conversation_seq >= 1:
+                    call_kwargs["before_seq"] = ref.conversation_seq
+                page = await client.conversation_replies(
+                    ref.conversation_id,
+                    ref.thread_root_id,
+                    **call_kwargs,
+                )
+            else:
+                call_kwargs["before_seq"] = ref.conversation_seq
+                page = await client.conversation_messages(
+                    ref.conversation_id,
+                    **call_kwargs,
+                )
+            from ..display_bodies import TTL_SECONDS as _DISPLAY_TTL_S
+
+            now_wall = time.time()
+            room_max_age_s = 72 * 3600.0
+            for row, row_thread_root in _extract_hub_context_rows(
+                page, thread_root_id=ref.thread_root_id
+            ):
+                if row.get("conversation_id", ref.conversation_id) != ref.conversation_id:
+                    continue
+                if _hub_row_deleted(row):
+                    continue
+                # Defense-in-depth (S-3/S-6): never ingest held or cross-tenant
+                # rows into same-org v10 screening context.
+                row_body_state = row.get("body_state")
+                if (
+                    row.get("hold_class") == "awaiting_review"
+                    or row.get("agent_delivery_status") == "held"
+                    or (
+                        isinstance(row_body_state, Mapping)
+                        and row_body_state.get("state") == "held"
+                    )
+                    or row.get("external") is True
+                ):
+                    continue
+                raw_row_sender = row.get("sender")
+                row_sender_tid = (
+                    raw_row_sender.get("tenant_id")
+                    if isinstance(raw_row_sender, Mapping)
+                    and isinstance(raw_row_sender.get("tenant_id"), str)
+                    else row.get("sender_tenant_id")
+                )
+                if (
+                    isinstance(row_sender_tid, str)
+                    and row_sender_tid
+                    and row_sender_tid != owner.tenant_id
+                ):
+                    continue
+                row_id = row.get("id")
+                row_body = row.get("body")
+                row_hash = row.get("body_hash")
+                if (
+                    not isinstance(row_id, str)
+                    or not row_id
+                    or not isinstance(row_body, str)
+                    or not isinstance(row_hash, str)
+                    or not row_hash
+                ):
+                    continue
+                row_seq = _int_field(row.get("seq"))
+                if row_seq is None or row_seq >= ref.conversation_seq:
+                    continue
+                raw_sender = row.get("sender")
+                row_sender: Mapping[str, Any] = (
+                    raw_sender if isinstance(raw_sender, Mapping) else {}
+                )
+                row_kind = (
+                    row_sender.get("kind")
+                    if isinstance(row_sender.get("kind"), str)
+                    else row.get("sender_kind")
+                )
+                if row_kind not in ("human", "agent"):
+                    continue
+                row_account = (
+                    row_sender.get("account_id")
+                    if isinstance(row_sender.get("account_id"), str)
+                    else row.get("sender_account_id")
+                )
+                # Security S-3 / Review R-5: unattributed rows never enter context.
+                if not isinstance(row_account, str) or not row_account.strip():
+                    continue
+                # Security S-5: stamp the message's actual hub timestamp (clamped
+                # <= now_wall) rather than wall-clock now, and fail closed on
+                # missing/unparseable or stale (>72h room / >30d TTL) rows.
+                row_ts = _parse_hub_row_timestamp(row, now_wall=now_wall)
+                if row_ts is None:
+                    continue
+                age_s = now_wall - row_ts
+                if age_s > _DISPLAY_TTL_S:
+                    continue
+                if ref.thread_root_id is None and age_s > room_max_age_s:
+                    continue
+                try:
+                    computed_hash = hashlib.sha256(row_body.encode("utf-8")).hexdigest()
+                except UnicodeEncodeError:
+                    continue
+                if computed_hash != row_hash:
+                    continue
+                if display_store.record(
+                    owner_key,
+                    message_id=row_id,
+                    conversation_id=ref.conversation_id,
+                    body=row_body,
+                    body_sha256=row_hash,
+                    sender_kind=row_kind,
+                    source="hub",
+                    now=row_ts,
+                    thread_root_id=row_thread_root,
+                    conversation_seq=row_seq,
+                    sender_account_id=row_account,
+                ):
+                    stored += 1
+        except Exception:  # noqa: BLE001 — fail-soft: never block screening on context read fault
+            logger.debug("bridge: v10 context hub fallback skipped", exc_info=False)
+            _mark_context_cold_miss(neg_key, now_mono)
+        else:
+            if stored > 0:
+                context_items, continuity = display_store.load_screening_context(
+                    owner_key,
+                    ref.conversation_id,
+                    thread_root_id=ref.thread_root_id,
+                    before_seq=ref.conversation_seq,
+                    self_account_id=owner.account_id,
+                    sender_account_id=sender_account_id,
+                )
+            if stored == 0 or len(context_items) < target_items:
+                _mark_context_cold_miss(neg_key, now_mono)
+
+    item["trust_tier"] = trust_tier
+    item["continuity"] = continuity
+    item["screening_context_items"] = context_items
+    item["conversation_id"] = ref.conversation_id
+    if ref.thread_root_id:
+        item["thread_root_id"] = ref.thread_root_id
 
 
 def _has_signed_deliver(store: Any, owner: Any, message_id: str) -> bool:
@@ -3343,6 +3851,20 @@ async def _bind_edit_revision(
 
     from .. import hold_release
 
+    # Security S-4: retract ALL prior revisions (including already-admitted
+    # intermediate revisions such as ``m1`` in ``m0 -> m1 -> m2``) from local
+    # screening context once binding/stale validation passes.
+    evict_ids = tuple(
+        dict.fromkeys((ref.edit_of, *edit.get("prior_subjects", ()), *edit["superseded"]))
+    )
+    if evict_ids:
+        try:
+            from ..display_bodies import DisplayBodyStore
+            from ..store import _owner_key
+
+            DisplayBodyStore(config_dir).delete(_owner_key(owner), evict_ids)
+        except Exception:  # noqa: BLE001 — eviction is best-effort
+            logger.debug("bridge: edit prior revisions context evict skipped", exc_info=False)
     for subject in edit["superseded"]:
         # The original's standing review notice goes with its hold; the
         # revision raises its own if it is held for review in turn.
@@ -3960,6 +4482,28 @@ async def handle_conversation_available(
     ) -> dict[str, Any]:
         nonlocal terminal, failure_phase
         guard()
+        # Seed the local admitted screening context ring (v10) immediately after
+        # confirmed hub ``verdict="allow"`` (never on hold/reject, never failing
+        # delivery, and never downgrading a live ``source="turn"`` row).
+        try:
+            from ..display_bodies import DisplayBodyStore
+            from ..store import _owner_key
+
+            admit_sender_kind = _prompt_sender_kind_from_read(sender, display)
+            DisplayBodyStore(config_dir).record(
+                _owner_key(owner),
+                message_id=message_id,
+                conversation_id=ref.conversation_id,
+                body=body_text,
+                body_sha256=served_digest,
+                sender_kind=admit_sender_kind,
+                source="admit",
+                thread_root_id=ref.thread_root_id,
+                conversation_seq=ref.conversation_seq,
+                sender_account_id=str(sender.get("account_id") or "") or None,
+            )
+        except Exception:  # noqa: BLE001 — context cache is best-effort
+            logger.debug("bridge: admit context record skipped", exc_info=False)
         # THE ADMISSION POINT (seam design, Revision 5): the hub has accepted
         # this message for this endpoint/member/consent tuple, so one
         # designated session now owes it a body. Recorded BEFORE the card —
@@ -4191,6 +4735,15 @@ async def handle_conversation_available(
             return await held("body_hash_mismatch")
         edit_review = False
         if ref.edit_of is not None:
+            # Security S-4: retract any edited-away original body from the local
+            # screening context ring before screening or superseding the revision.
+            try:
+                from ..display_bodies import DisplayBodyStore
+                from ..store import _owner_key
+
+                DisplayBodyStore(config_dir).evict_message(_owner_key(owner), ref.edit_of)
+            except Exception:  # noqa: BLE001 — eviction is best-effort
+                logger.debug("bridge: edit context evict skipped", exc_info=False)
             failure_phase = "edit_supersede"
             edit_review, stop = await _bind_edit_revision(
                 store, owner, ref, display, fetched, config_dir=config_dir, designation=designation
@@ -4392,6 +4945,9 @@ async def handle_conversation_available(
             return recovered_delivery.result
 
         failure_phase = "screening"
+        is_external, ext_tenant_id, ext_tenant_name = _external_screening_context(
+            ref, display, owner
+        )
         item = _screening_item(
             owner=owner,
             conversation_id=ref.conversation_id,
@@ -4400,6 +4956,9 @@ async def handle_conversation_available(
             body_hash=body_hash,
             sender=sender,
             edit_review=edit_review,
+            external_channel=is_external,
+            sender_tenant_id=ext_tenant_id,
+            sender_tenant_name=ext_tenant_name,
             **screening_routing(ref, display),
         )
         if screened_images is not None:
@@ -4426,6 +4985,18 @@ async def handle_conversation_available(
         prior_hold = take_prior_hold(ref) or prior_delay_hold(store, owner, message_id)
         result = take_result(ref, body_hash) if fetched.body_only else None
         if result is None:
+            await _resolve_v10_screening_context(
+                owner,
+                ref,
+                store=store,
+                config_dir=config_dir,
+                client=client,
+                access=access,
+                sender=sender,
+                display=display,
+                item=item,
+                guard=guard,
+            )
             if screened_files is not None:
                 guard()
             result = await screen_item(

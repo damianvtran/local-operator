@@ -44,6 +44,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from local_operator.tools.search_guard import (
     _DURATION_RE,
@@ -1747,6 +1748,24 @@ class Creation:
     path: str | None = None
     parent: str | None = None
     pattern: str | None = None
+    #: A worktree can be created outside its repo. History needs the Git
+    #: base for this candidate, not a guess from the destination's parent.
+    worktree_cwd: str | None = None
+
+
+@dataclass(frozen=True)
+class _LoopCwd:
+    """A verified logical cd driven by one literal loop binding.
+
+    The cwd fan deduplicates directories and can include a cross product. Keep
+    the original expression instead: only the very same binding (list identity,
+    not a possibly rebound variable name) may supply its iteration value.
+    """
+
+    variable: str
+    binding: list[str]
+    word: Expanded
+    previous: str | None
 
 
 @dataclass
@@ -1762,6 +1781,7 @@ class _State:
     #: ``cd $VAR`` (``cwd`` holds the first). See ``_Walker._cwd_fan_for``.
     #: Read ONLY to record creations, never to rank a delete.
     cwd_fan: tuple[str, ...] = ()
+    cwd_loop: _LoopCwd | None = None
     #: A ``cd`` of the enclosing ``for`` lands somewhere this walk cannot
     #: name in some LATER iteration, while ``cwd`` (iteration 1) is still
     #: known. ``_add`` then ranks a relative word at ``cwd`` AND as an
@@ -4482,6 +4502,7 @@ class _Snapshot:
     private_cwd: bool = False
     physical: bool = False
     cwd_fan: tuple[str, ...] = ()
+    cwd_loop: _LoopCwd | None = None
     cwd_later_unknown: bool = False
     oldpwd_later_unknown: bool = False
     oldpwd_fan: tuple[str, ...] = ()
@@ -4638,6 +4659,15 @@ class _FunctionDef:
     #: not take effect in this shell and never REPLACES an earlier body
     #: (review R1/R2, PR #4188).
     nested: bool = False
+    #: Available only on a single, top-level, one-command helper. Proof is
+    #: attached to this definition, never inherited by another shell or body.
+    forwarder_roots: dict[str, str] = field(default_factory=dict)
+
+
+class CallReview(StrEnum):
+    """Typed call-level findings. Never infer the category from rendered text."""
+
+    FORWARDED_HELPER = "shell helper forwards arguments to a fixed program with unverified effects"
 
 
 def _function_header(text: str) -> tuple[str, str] | None:
@@ -5247,6 +5277,135 @@ def _collapse_definitions(
     return out_p, out_o, defs
 
 
+def ordinary_forwarder(command: str) -> bool:
+    """Only a fixed helper's simplest local shape can use ordinary review.
+
+    Called after the resolver proved the dispatch. Inspect the original pieces,
+    not deduplicated findings: a second call, a selector in the body or at the
+    call site, a redirect or any other step needs the scoped contract instead.
+    The judge still decides what the one literal operation actually does.
+    """
+    parsed = lex(command)
+    if (
+        parsed.open
+        or any(parsed.bodies)
+        or any(op not in ("", ";", "\n") for _, _, op in parsed.segments)
+    ):
+        return False
+    pieces, _, definitions = _collapse_definitions(
+        parsed.segments, [list(b) for b in parsed.bodies]
+    )
+    helper = definitions.get(1)
+    if (
+        len(pieces) != 3
+        or not _ASSIGN_RE.match(pieces[0][0])
+        or not helper
+        or helper.nested
+        or helper.subshell
+        or len(helper.pieces) != 1
+        or not _NAME_RE.fullmatch(helper.name)
+        or not re.fullmatch(rf"{helper.name}(?:[ \t]+[A-Za-z_]+)?", pieces[2][0])
+    ):
+        return False
+    words, redirects = scan(helper.pieces[0][0])
+    return len(words) == 2 and not redirects
+
+
+_INDIRECT_SETTERS = (
+    _DECLARE_WORDS
+    | _OPAQUE_FUNCTION_CALLERS
+    | {"unset", "read", "mapfile", "readarray", "getopts", "let"}
+)
+
+
+_PLAIN_PARAM_READ = re.compile(r"\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)")
+
+
+def _plain_export_writes(text: str) -> set[str] | None:
+    """Only literal export destinations with inert values and plain reads.
+
+    An exported path derived from the root does not rebind the root. In
+    contrast, options, computed destinations, substitutions and parameter
+    assignments can change shell state this proof does not model.
+    """
+    words, redirects = scan(text)
+    if (
+        redirects
+        or len(words) < 2
+        or words[0].parts != [_Part("bare", "export")]
+        or _CASE_ARGV_STATE_SYNTAX.search(text)
+    ):
+        return None
+    writes: set[str] = set()
+    for word in words[1:]:
+        if (
+            word.broken
+            or not word.parts
+            or word.parts[0].kind != "bare"
+            or not (match := _ASSIGN_RE.match(word.parts[0].text))
+            or any(
+                p.kind not in ("bare", "sq", "dq")
+                and not (p.kind in ("pdq", "pbare") and _PLAIN_PARAM_READ.fullmatch(p.text))
+                for p in word.parts
+            )
+        ):
+            return None
+        writes.add(match[1])
+    return writes
+
+
+def _forwarder_roots(
+    pieces: Sequence[tuple[str, bool, str]], nested: Sequence[bool], helper_index: int
+) -> dict[str, str]:
+    """Prove one unconditional literal assignment before the function walk.
+
+    ``env`` alone has the first loop value and the last branch walked. And two
+    different programs can leave identical review reasons after union. Reject
+    rebinding anywhere, including after a call (a loop can run it again), and
+    keep non-literal or indirect bindings on the speculative function walk.
+    """
+    roots: dict[str, str] = {}
+    uncertain: set[str] = set()
+    callable_seen = False
+    for index, (text, _, op) in enumerate(pieces):
+        if (
+            not callable_seen
+            and not nested[index]
+            and op in (";", "\n")
+            and (not index or pieces[index - 1][2] in (";", "\n"))
+            and (match := _ASSIGN_RE.match(text))
+            and (value := _literal_case_word(text[match.end() :]))
+            and value.startswith("/")
+        ):
+            var = match[1]
+            if var in roots:
+                uncertain.add(var)
+            roots[var] = value
+            continue
+        # A later assignment cannot retroactively prove an earlier call,
+        # even when the same string was also present in the inherited env.
+        callable_seen |= index > helper_index
+        # Only plain parameter reads are harmless mentions. Any other use of
+        # the name (for, unset, a prefix assignment, read, etc.) loses proof.
+        other = _PLAIN_PARAM_READ.sub(" ", text)
+        # A flag like -d is not a use of the shell name d. Keep assignments,
+        # loop headers and other bare names visible even inside substitutions.
+        names = set(re.findall(r"(?<![\w-])[A-Za-z_]\w*", other))
+        if "export" in names and (writes := _plain_export_writes(text)) is not None:
+            uncertain.update(writes)
+            continue
+        # Some shell builtins can mutate a variable named indirectly, so
+        # absence of a literal mention is not proof for those commands.
+        if (
+            names & _INDIRECT_SETTERS
+            or _CASE_ARGV_STATE_SYNTAX.search(text)
+            or ("printf" in names and "-v" in text)
+        ):
+            return {}
+        uncertain.update(names)
+    return {var: value for var, value in roots.items() if var not in uncertain}
+
+
 class _UnsetType:
     pass
 
@@ -5424,6 +5583,7 @@ class _Walker:
             st.private_cwd,
             st.physical,
             st.cwd_fan,
+            st.cwd_loop,
             st.cwd_later_unknown,
             st.oldpwd_later_unknown,
             st.oldpwd_fan,
@@ -5435,6 +5595,7 @@ class _Walker:
         self.state.private_cwd = snap.private_cwd
         self.state.physical = snap.physical
         self.state.cwd_fan = snap.cwd_fan
+        self.state.cwd_loop = snap.cwd_loop
         self.state.cwd_later_unknown = snap.cwd_later_unknown
         self.state.oldpwd_later_unknown = snap.oldpwd_later_unknown
         self.state.oldpwd_fan = snap.oldpwd_fan
@@ -5646,6 +5807,7 @@ class _Walker:
                         for body, nested in zip(owned_bodies[index], lexed.nested_bodies[index])
                         if not nested
                     ]
+        prove_forwarder = False
         if depth == 0 or self.case_argv:
             # Startup files/imported functions can rewrite bindings or shadow
             # builtins before a selected case starts. No new proof in that scope.
@@ -5655,6 +5817,7 @@ class _Walker:
             )
             if depth == 0:
                 self.fresh_scope = _fresh_errexit_scope(command) and not startup_code
+                prove_forwarder = not (startup_code or lexed.open or any(lexed.bodies))
             if self.case_argv and startup_code:
                 self.case_argv_selected = None
         pieces, owned_bodies = _fd_redirect_merge(lexed.segments, owned_bodies)
@@ -5683,7 +5846,7 @@ class _Walker:
         level = _PsubLevel(command, self._redirect_process_bodies(command))
         self.psub_levels.append(level)
         try:
-            self._walk_pieces(pieces, owned_bodies, depth)
+            self._walk_pieces(pieces, owned_bodies, depth, prove_forwarder=prove_forwarder)
             for entry in level.bodies:
                 if entry.used:
                     continue
@@ -5731,6 +5894,8 @@ class _Walker:
         pieces: list[tuple[str, bool, str]],
         owned_bodies: list[list[str]],
         depth: int,
+        *,
+        prove_forwarder: bool = False,
     ) -> None:
         """Walk lexed pieces in order: a whole command, or a called function's body."""
         # Compound coproc bodies are bracketed as subshells by ``walk``; a
@@ -5817,6 +5982,14 @@ class _Walker:
                     and op not in ("|", "|&", "&")
                     and (index == 0 or pieces[index - 1][2] not in ("&&", "||"))
                 )
+                if (
+                    prove_forwarder
+                    and certain
+                    and len(definitions) == 1
+                    and len(definition.pieces) == 1
+                    and '"$@"' in definition.pieces[0][0]
+                ):
+                    definition.forwarder_roots = _forwarder_roots(pieces, nest_at, index)
                 self._register_function(definition, certain=certain)
                 continue
             if self.functions is not None and definitions and _loop_opener(text):
@@ -6133,6 +6306,49 @@ class _Walker:
             if name in self.functions:
                 self._call_candidates(name, depth)
 
+    def _fixed_forwarder(self, raw_words: list[_RawWord], name: str) -> bool:
+        """Recognize only a direct ``"$dir/bin/tool" … "$@"`` in a called body.
+
+        Compare both the raw command position and the actual expanded head:
+        an unset prefix, a dropped word or a wrapper must not pin dispatch.
+        Bash even permits slash-named functions; keep the conservative walk
+        if one could shadow a path under another reading of the assignments.
+        """
+        if (
+            not self.call_stack
+            or not name.startswith("/")
+            or self.functions_exported
+            or not self.functions
+            # Narrow the speculative walk only when its sole candidate is
+            # the function already on the stack. Never lose another body's
+            # higher-ranked effects, even across ambiguous redefinitions.
+            or list(self.functions.values()) != [[self.call_stack[-1]]]
+            or "/" in self.call_stack[-1].name
+            or name in self.function_aliases
+            or len(raw_words) < 2
+            or any(w.broken for w in raw_words)
+            or len(raw_words[0].parts) != 2
+        ):
+            return False
+        ref, tail = raw_words[0].parts
+        if ref.kind != "pdq" or tail.kind != "dq" or not tail.text.startswith("/"):
+            return False
+        var = ref.text[2:-1] if ref.text.startswith("${") else ref.text[1:]
+        if not _NAME_RE.fullmatch(var):
+            return False
+        value = self.call_stack[-1].forwarder_roots.get(var)
+        if (
+            not value
+            or var in self.for_lists
+            or self.state.env.get(var) != value
+            or name != value + tail.text
+            or not name.isprintable()
+        ):
+            return False
+        return raw_words[-1].parts == [_Part("pdq", "$@")] and all(
+            p.kind in ("bare", "sq", "dq") for w in raw_words[1:-1] for p in w.parts
+        )
+
     def _opaque_function_call(
         self,
         raw_words: list[_RawWord],
@@ -6179,6 +6395,11 @@ class _Walker:
             and (command.broken or any(p.kind in ("pbare", "pdq", "sub") for p in command.parts))
         )
         why: str | None = None
+        if dynamic and self._fixed_forwarder(raw_words, name):
+            # Skip only speculative re-entry. The caller still inspects this
+            # program, its operands, redirections and nested commands normally.
+            self.result.opaque_reasons.append(CallReview.FORWARDED_HELPER)
+            return
         if dynamic:
             why = "a command word only known at run time"
         elif name in _OPAQUE_FUNCTION_CALLERS:
@@ -6875,7 +7096,12 @@ class _Walker:
             self._mktemp(args)
             return
         if name == "git":
-            self._git(args)
+            # Wrappers and Git's repository overrides can redirect even an
+            # absolute -C. Preserve the ledger candidates, not history proof.
+            pin_cwd = len(words) == len(unpeeled) and not any(
+                k in st.env or k in assigned for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+            )
+            self._git(args, pin_cwd=pin_cwd)
             return
         if name in ("truncate", "gtruncate"):
             operands, _ = _operands(args, _TRUNCATE_VALUE_FLAGS)
@@ -7547,6 +7773,7 @@ class _Walker:
                     physical = flag == "P"
         operands = [w for w in args if not (w.text.startswith("-") and len(w.text) > 1)]
         previous = st.cwd
+        st.cwd_loop = None
         # A privacy-hidden cd leaves relative deletion roots uninspectable too.
         # This is cwd provenance, not a whole-command taint: a later successful
         # literal cd clears it, and the existing shell snapshots isolate it.
@@ -7687,6 +7914,11 @@ class _Walker:
                 )
             elif to_oldpwd:
                 st.cwd_later_unknown = True
+        if fan and word is not None and not (outer_fan or to_oldpwd or st.cwd_later_unknown):
+            refs = {r[0] for r in word.refs if r[0] in self.for_lists}
+            if len(refs) == 1:
+                var = refs.pop()
+                st.cwd_loop = _LoopCwd(var, self.for_lists[var], word, previous)
 
     def _cwd_fan_for(
         self, w: Expanded | None, physical: bool, path: str | None, previous: str | None
@@ -8083,16 +8315,20 @@ class _Walker:
                 return  # remote destination: not this machine's paths
             self._add(dest, "clean", "rsync")
 
-    def _git(self, args: list[Expanded]) -> None:
+    def _git(self, args: list[Expanded], *, pin_cwd: bool) -> None:
         cwd_override: Expanded | None = None
+        # The parser models a single -C, not chained options or a separate
+        # fan of Git bases that might move with an absolute destination.
         while args and args[0].text.startswith("-"):
             if args[0].text == "-C" and len(args) > 1:
+                pin_cwd = pin_cwd and cwd_override is None
                 cwd_override = args[1]
                 args = args[2:]
                 continue
+            pin_cwd = False
             args = args[1:]
         if args and args[0].text in ("worktree", "clone"):
-            self._git_tree(args, cwd_override)
+            self._git_tree(args, cwd_override, pin_cwd=pin_cwd)
             return
         if not args or args[0].text != "clean":
             return
@@ -8612,6 +8848,8 @@ class _Walker:
         *,
         name_of: Callable[[Expanded], Expanded | None] | None = None,
         cwd_fan: bool = False,
+        pin_worktree_cwd: bool = False,
+        worktree_override: Expanded | None = None,
     ) -> None:
         """Record a creation candidate for ``exp`` and every ``for`` value it takes.
 
@@ -8631,18 +8869,59 @@ class _Walker:
         ``cwd_fan`` (PR #3964): the base is the walk's cwd (not ``git -C``),
         so a RELATIVE word also lands under every later outer-loop iteration's
         cwd in ``state.cwd_fan`` (see ``_cwd_fan_for``); those paths are
-        recorded too. A word that itself moves with a ``for`` loop is left to
-        the value fan above only — the cross product with the cwd fan is not
-        modelled, and recording fewer candidates is the fail-closed side.
+        recorded too. For worktrees with a varying operand, pair only a
+        proven shared loop binding, never the positions of two separate fans.
         """
         iterations = self._iterations(exp)
         if iterations is None:
             return
-        for word in [exp] + [_fan_out(exp, values) for _roots, values in iterations]:
+        moving = kind == "worktree" and bool(self.state.cwd_fan or self.state.cwd_later_unknown)
+        loop = self.state.cwd_loop
+        if worktree_override is not None:
+            # A relative -C inherits a varying shell cwd. As with a varying
+            # -C word itself, we have no verified fan of the Git bases.
+            moving = (moving and not worktree_override.text.startswith("/")) or any(
+                ref[0] in self.for_lists for ref in worktree_override.refs
+            )
+            pin_worktree_cwd = pin_worktree_cwd and not moving
+            loop = None
+        if (
+            moving
+            and iterations
+            and (
+                loop is None
+                or self.for_lists.get(loop.variable) is not loop.binding
+                or iterations[0][1].keys() != {loop.variable}
+            )
+        ):
+            # Different loops (even equally long ones), an unknown later cd
+            # or a rebound variable do not establish a common iteration.
+            loop = None
+            pin_worktree_cwd = False
+        for _roots, values in [((), {}), *iterations]:
+            word = _fan_out(exp, values) if values else exp
             named = name_of(word) if name_of is not None else word
-            path = self._literal_dir(named, base) if named is not None else None
+            if named is None:
+                continue
+            here = base
+            if moving and values:
+                here = _logical(_fan_out(loop.word, values).text, loop.previous) if loop else None
+                # Keep the old conservative first-base *write* for ranking,
+                # not as a creation: even an unpinned relative guess could
+                # claim a concurrent add in the ledger. Absolute operands
+                # name their own path, but need a known cwd for history.
+                if here != base and not named.text.startswith("/"):
+                    prior = self._literal_dir(named, base)
+                    if prior is not None:
+                        self.result.touched.append(Target(path=prior, op="write", program=kind))
+                        self._name(prior)
+                    if here is None:
+                        continue
+            path = self._literal_dir(named, here)
             if path is not None:
-                self.result.created.append(Creation(kind=kind, path=path))
+                self.result.created.append(
+                    Creation(kind=kind, path=path, worktree_cwd=here if pin_worktree_cwd else None)
+                )
                 self._name(path)
         if not cwd_fan or (exp.refs and any(r[0] in self.for_lists for r in exp.refs)):
             return
@@ -8655,7 +8934,9 @@ class _Walker:
         for cwd in self.state.cwd_fan:
             other = self._literal_dir(named, cwd)
             if other is not None and other != first:
-                self.result.created.append(Creation(kind=kind, path=other))
+                self.result.created.append(
+                    Creation(kind=kind, path=other, worktree_cwd=cwd if pin_worktree_cwd else None)
+                )
                 self._name(other)
 
     def _mkdir(self, args: list[Expanded]) -> None:
@@ -8689,7 +8970,9 @@ class _Walker:
             Creation(kind="mktemp", parent=os.path.dirname(path), pattern=pattern)
         )
 
-    def _git_tree(self, args: list[Expanded], cwd_override: Expanded | None) -> None:
+    def _git_tree(
+        self, args: list[Expanded], cwd_override: Expanded | None, *, pin_cwd: bool
+    ) -> None:
         base = self.state.cwd
         if cwd_override is not None:
             base = self._literal_dir(cwd_override)
@@ -8723,7 +9006,14 @@ class _Walker:
             operands, forced = _parse_git_worktree_add_args(args[2:])
             if operands:
                 if base is not None:
-                    self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                    self._create(
+                        "worktree",
+                        operands[0],
+                        base,
+                        cwd_fan=cwd_override is None,
+                        pin_worktree_cwd=pin_cwd,
+                        worktree_override=cwd_override,
+                    )
                 if forced and (base is None or operands[0].opaque):
                     saved = self.state.cwd
                     self.state.cwd = base

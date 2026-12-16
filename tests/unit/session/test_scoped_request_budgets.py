@@ -696,3 +696,126 @@ async def test_subagent_exhausting_inherited_outer_budget_preserves_partial_hand
     finally:
         uninstall_repair()
         await parent.dispose()
+
+
+def test_scoped_request_budget_verifier_unverified_refusal_message() -> None:
+    """Gen 10 ``verifier-unverified`` scope returns a dedicated verification-check handoff cue."""
+    budget = ScopedRequestBudget(8, scope="verifier-unverified")
+    for idx in range(7):
+        assert budget.tool_refusal_message() is None
+        finish, _rollback = budget.admit(f"req-{idx + 1}")
+        finish()
+
+    # Reserve final handoff triggers at used == max_requests - 1 (7 of 8).
+    cue = budget.tool_refusal_message()
+    assert cue is not None
+    assert "Verification check request budget reached (7 of 8 requests used)" in cue
+    assert "stop calling tools" in cue
+    assert "unverified items" in cue
+    assert "Repair request budget" not in cue
+    assert "Subagent request budget" not in cue
+
+    # Final 8th request is still admitted for the summary; 9th raises with exact scope.
+    finish, _rollback = budget.admit("req-8")
+    finish()
+    with pytest.raises(ScopedRequestBudgetExceeded) as exc_info:
+        budget.admit("req-9")
+    assert exc_info.value.scope == "verifier-unverified"
+    assert exc_info.value.used == 8
+    assert exc_info.value.limit == 8
+
+    # Small cap (2) does not starve the 1st request; gates only once 2/2 used.
+    small = ScopedRequestBudget(2, scope="verifier-unverified")
+    f1, _ = small.admit("s1")
+    f1()
+    assert small.tool_refusal_message() is None
+    f2, _ = small.admit("s2")
+    f2()
+    small_cue = small.tool_refusal_message()
+    assert small_cue is not None
+    assert "Verification check request budget reached (2 of 2 requests used)" in small_cue
+
+    # Existing repair and subagent scope messages remain intact.
+    repair = ScopedRequestBudget(3, scope="verifier-repair")
+    repair.used = 2
+    assert "Repair request budget reached (2 of 3 requests used)" in (
+        repair.tool_refusal_message() or ""
+    )
+    sub = ScopedRequestBudget(3, scope="subagent")
+    sub.used = 2
+    assert "Subagent request budget reached (2 of 3 requests used)" in (
+        sub.tool_refusal_message() or ""
+    )
+
+
+def test_scoped_request_budget_warm_adversarial_verify_refusal_message() -> None:
+    """PR #5328 MAJOR-3 regression: ``warm-adversarial-verify`` emits a parent-turn
+    summary cue (never ``Subagent request budget reached``)."""
+    budget = ScopedRequestBudget(8, scope="warm-adversarial-verify")
+    for idx in range(7):
+        assert budget.tool_refusal_message() is None
+        finish, _rollback = budget.admit(f"wv-{idx + 1}")
+        finish()
+
+    cue = budget.tool_refusal_message()
+    assert cue is not None
+    assert "Warm adversarial verification request budget reached (7 of 8 requests used)" in cue
+    assert "stop calling tools" in cue
+    assert "Subagent request budget" not in cue
+
+    finish, _rollback = budget.admit("wv-8")
+    finish()
+    with pytest.raises(ScopedRequestBudgetExceeded) as exc_info:
+        budget.admit("wv-9")
+    assert exc_info.value.scope == "warm-adversarial-verify"
+    assert exc_info.value.used == 8
+    assert exc_info.value.limit == 8
+    assert budget.exhausted is True
+
+
+@pytest.mark.parametrize(
+    ("scope", "limit", "expected_prefix"),
+    [
+        (
+            "artifact-integrity-gate",
+            12,
+            "Artifact integrity repair request budget reached (11 of 12 requests used)",
+        ),
+        (
+            "visual-inspection-gate",
+            6,
+            "Visual inspection request budget reached (5 of 6 requests used)",
+        ),
+        (
+            "skipped-verification-gate",
+            8,
+            "Skipped-verification check request budget reached (7 of 8 requests used)",
+        ),
+    ],
+)
+def test_scoped_request_budget_parent_gate_refusal_messages(
+    scope: str, limit: int, expected_prefix: str
+) -> None:
+    """Gen 16.1: Step 2.25, Step 2.30, and Step 2.45 scopes emit explicit parent-turn
+    refusal messages (never the default ``Subagent request budget reached`` cue)."""
+    budget = ScopedRequestBudget(limit, scope=scope)
+    for idx in range(limit - 1):
+        assert budget.tool_refusal_message() is None
+        finish, _rollback = budget.admit(f"{scope}-{idx + 1}")
+        finish()
+
+    cue = budget.tool_refusal_message()
+    assert cue is not None
+    assert expected_prefix in cue
+    assert "stop calling tools and present your concise final summary now." in cue
+    assert "Subagent request budget" not in cue
+    assert budget.tool_calls_refused == 1
+
+    finish, _rollback = budget.admit(f"{scope}-{limit}")
+    finish()
+    with pytest.raises(ScopedRequestBudgetExceeded) as exc_info:
+        budget.admit(f"{scope}-{limit + 1}")
+    assert exc_info.value.scope == scope
+    assert exc_info.value.used == limit
+    assert exc_info.value.limit == limit
+    assert budget.exhausted is True

@@ -63,6 +63,8 @@ def prepare_teams(
     teams: Sequence[CatalogueItem],
     *,
     agent_registry: Any = None,
+    agent_catalogue: Callable[[], Sequence[CatalogueItem]] | None = None,
+    dependency_allowed: Callable[[CatalogueItem], bool] | None = None,
     admit: Callable[[], bool] | None = None,
 ) -> PreparedTeams:
     from local_operator.agents import AgentRegistry
@@ -103,12 +105,24 @@ def prepare_teams(
                 if kind not in remote:
                     # One org agent listing only when a selected roster needs
                     # a role that cannot be resolved locally or from a seed.
-                    remote[kind] = list_catalogue(
-                        client, tenant, (kind,), config_dir=config_dir, agent_registry=local_agents
+                    remote[kind] = (
+                        agent_catalogue()
+                        if agent_catalogue is not None
+                        else list_catalogue(
+                            client,
+                            tenant,
+                            (kind,),
+                            config_dir=config_dir,
+                            agent_registry=local_agents,
+                        )
                     )
                 candidates = [row for row in remote[kind] if row.name.casefold() == name.casefold()]
                 if len(candidates) != 1 or candidates[0].local != "absent":
                     raise ValueError(f"missing or ambiguous {kind} dependency {name!r}")
+                # A newly published team cannot undo a removal of a previously
+                # seen dependency, or bypass a failed import's retry deadline.
+                if dependency_allowed is not None and not dependency_allowed(candidates[0]):
+                    raise ValueError(f"unavailable {kind} dependency {name!r}")
                 dependencies.extend(visit(candidates[0], path | {item.hub_id}))
         except Exception as exc:  # noqa: BLE001 - one incomplete roster doesn't hide healthy teams
             errors[item.hub_id] = str(exc)[:300]

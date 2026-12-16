@@ -1,9 +1,10 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import requests
 from pydantic import BaseModel, SecretStr
 
 from local_operator.clients._http import MODEL_LIST_TIMEOUT, response_body
+from local_operator.env import resolve_openrouter_api_base
 
 
 class OpenRouterModelPricing(BaseModel):
@@ -68,16 +69,19 @@ class OpenRouterClient:
     This client is used to fetch model pricing information from OpenRouter.
     """
 
-    def __init__(self, api_key: SecretStr, base_url: str = "https://openrouter.ai/api/v1") -> None:
+    def __init__(self, api_key: SecretStr, base_url: Optional[str] = None) -> None:
         """Initializes the OpenRouterClient.
 
         Args:
             api_key (SecretStr | None): The OpenRouter API key. If None, it is assumed that
                 the key is not needed for the specific operation (e.g., listing models).
-            base_url (str): The base URL for the OpenRouter API.
+            base_url (Optional[str]): Explicit base URL for the OpenRouter API. When
+                omitted or blank, resolves ``OPENROUTER_API_BASE`` (then
+                ``OPENROUTER_BASE_URL``), falling back to ``https://openrouter.ai/api/v1``.
         """
         self.api_key = api_key
-        self.base_url = base_url
+        cleaned_base = base_url.strip().rstrip("/") if base_url is not None else ""
+        self.base_url = cleaned_base or resolve_openrouter_api_base()
         self.app_title = "Local Operator"
         self.http_referer = "https://local-operator.com"
 

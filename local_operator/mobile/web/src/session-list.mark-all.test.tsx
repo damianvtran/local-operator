@@ -22,6 +22,7 @@ vi.mock("./store", async (importOriginal) => {
 	return {
 		...actual,
 		useSessions: () => ({ sessions: sessionList, connected: true, revision: 0 }),
+		useCapabilities: () => ({ human_unread: 1 }),
 		retainSessionListStream: () => () => {},
 	};
 });
@@ -129,16 +130,38 @@ describe("Mark all read", () => {
 		expect(control()?.textContent).toBe("Mark all read");
 	});
 
-	it("posts only the rows it is painting, and reports the receipt", async () => {
+	it("posts only passive unread rows it is painting, excluding unread errors and Needs-you rows", async () => {
 		sessionList = [
-			summary({ session_id: "u1", conversation_name: "Alpha", unseen: true }),
+			summary({
+				session_id: "u1",
+				conversation_name: "Alpha",
+				unseen: true,
+				human_unread: { sequence: 1, completion_token: "t1", anchor_id: "a1", kind: "complete", at_ms: 40 },
+			}),
+			// A legacy summary still supports the explicit broad action.
 			summary({ session_id: "u2", conversation_name: "Beta", unseen: true }),
+			// An unread error belongs to Needs you and must NOT be swept by bulk Mark all read.
+			summary({
+				session_id: "err",
+				conversation_name: "Failed",
+				unseen: true,
+				human_unread: { sequence: 2, completion_token: "terr", anchor_id: "ae", kind: "error", at_ms: 50 },
+			}),
+			// Ambient broad-only row is not in passive Unread.
+			summary({ session_id: "amb", conversation_name: "Ambient", unseen: true, human_unread: null, completion_revision: [1, 0] }),
 		];
-		// The badge enumerates a THIRD conversation the list is not painting: a
-		// completion published since the last frame. The batch must be the
-		// rendered set (agent MINOR-2), so u3 is never posted.
+		// The badge enumerates a conversation the list is not painting (u3) plus err and amb.
 		vi.mocked(getAttentionUnread).mockResolvedValue(
-			unread({ count: 3, conversations: [conversation("u1", "t1"), conversation("u2", "t2"), conversation("u3", "t3")] }),
+			unread({
+				count: 5,
+				conversations: [
+					conversation("u1", "t1"),
+					conversation("u2", "t2"),
+					conversation("u3", "t3"),
+					{ ...conversation("err", "terr"), kind: "error" },
+					conversation("amb", "tamb"),
+				],
+			}),
 		);
 		vi.mocked(markAllSeen).mockResolvedValue(
 			receipt({
@@ -156,6 +179,58 @@ describe("Mark all read", () => {
 			{ session_id: "u1", completion_token: "t1" },
 			{ session_id: "u2", completion_token: "t2" },
 		]);
+	});
+
+	it("still allows per-row Mark as read for an unread error while excluding it from Mark all read", async () => {
+		sessionList = [
+			summary({
+				session_id: "err",
+				conversation_name: "Failed",
+				unseen: true,
+				human_unread: { sequence: 1, completion_token: "terr", anchor_id: "a", kind: "error", at_ms: 40 },
+			}),
+		];
+		vi.mocked(getAttentionUnread).mockResolvedValue(
+			unread({ count: 1, conversations: [{ ...conversation("err", "terr"), kind: "error" }] }),
+		);
+		vi.mocked(markAllSeen).mockResolvedValue(
+			receipt({ read: [attentionState({ conversation_id: "session/err", completion_token: "terr", kind: "error" })] }),
+		);
+		render(<SessionListScreen />);
+		expect(control()).toBeNull();
+		// Switch back from the Unread filter (which control() clicked) to Needs you / All.
+		fireEvent.click(screen.getByRole("button", { name: /^Needs you · 1/ }));
+		fireEvent.click(screen.getByRole("button", { name: "More" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Mark as read" }));
+		await screen.findByText("Marked 1 read.");
+		expect(markAllSeen).toHaveBeenCalledWith([{ session_id: "err", completion_token: "terr" }]);
+	});
+
+	it("refuses the first reply arriving after a broad-only row render", async () => {
+		sessionList = [summary({ unseen: true, human_unread: null, completion_revision: [1, 0] })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "first-reply"), revision: [2, 0] },
+		] }));
+		render(<SessionListScreen />);
+		fireEvent.click(screen.getByRole("button", { name: "More" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Mark as read" }));
+		await screen.findByRole("alert");
+		expect(getAttentionUnread).toHaveBeenCalledTimes(1);
+		expect(markAllSeen).not.toHaveBeenCalled();
+	});
+
+	it("never substitutes a newer result for a displayed reply on Mark all", async () => {
+		sessionList = [summary({ session_id: "s", unseen: true, human_unread: {
+			sequence: 1, completion_token: "displayed", anchor_id: "a", kind: "complete", at_ms: 40,
+		} })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "newer-reply"), revision: [3, 0] },
+		] }));
+		vi.mocked(markAllSeen).mockResolvedValue(receipt({ superseded: ["s"] }));
+		render(<SessionListScreen />);
+		fireEvent.click(control()!);
+		await screen.findByText("1 has a newer result and stays unread.");
+		expect(markAllSeen).toHaveBeenCalledWith([{ session_id: "s", completion_token: "displayed", target: "human_unread" }]);
 	});
 
 	it("names the buckets it could not clear instead of a clean sweep", async () => {
@@ -204,6 +279,24 @@ describe("Mark all read", () => {
 	   no error, no close — while the bulk control in the same file stated the
 	   refusal. A pressed control with no outcome is the silence this lane exists
 	   to remove. */
+	it("targets only the retained reply on a per-row read, not a newer ambient head", async () => {
+		sessionList = [summary({ session_id: "s", unseen: true, human_unread: {
+			sequence: 1, completion_token: "answer", anchor_id: "a", kind: "complete", at_ms: 40,
+		} })];
+		vi.mocked(getAttentionUnread).mockResolvedValue(unread({ conversations: [
+			{ ...conversation("s", "ambient"), revision: [2, 0] },
+		] }));
+		vi.mocked(markAllSeen).mockResolvedValue(receipt({ read: [attentionState({
+			completion_token: "ambient", revision: [2, 1], unseen: true, human_unread: null,
+		})] }));
+		render(<SessionListScreen />);
+		fireEvent.click(screen.getByRole("button", { name: "More" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Mark as read" }));
+		await act(async () => {});
+		expect(markAllSeen).toHaveBeenCalledWith([{ session_id: "s", completion_token: "answer", target: "human_unread" }]);
+		expect(screen.queryByRole("button", { name: "Mark as read" })).toBeNull();
+	});
+
 	it("a per-row Mark read states a degraded read instead of doing nothing", async () => {
 		sessionList = [summary({ session_id: "u1", conversation_name: "Alpha", unseen: true })];
 		vi.mocked(getAttentionUnread).mockResolvedValue({ degraded: ["attention"] });

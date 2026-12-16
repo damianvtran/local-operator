@@ -91,6 +91,61 @@ async def test_200_maps_results_and_records_the_billed_cost() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("via", ["search", "read"])
+@pytest.mark.parametrize(
+    "server,basis,funding",
+    [
+        ("billed", "billed", "usage_based"),
+        ("quote", "estimated", "estimated"),
+        ("estimated", "estimated", "estimated"),
+        ("unknown", "not_tracked", "not_tracked"),
+        (None, "estimated", "usage_based"),  # local tariff, not a server quote
+    ],
+)
+async def test_server_basis_survives_tool_and_replay(
+    monkeypatch, tmp_path, via, server, basis, funding
+):
+    from local_operator.harness.types import ToolContext
+    from local_operator.session.channel_spend import combine, records_from_details
+    from local_operator.web_search import read_tool, tool
+    from local_operator.web_search.service import WebSearchService
+
+    payload: dict[str, object] = {
+        "results": [{"title": "Mock", "url": "https://example.org", "content": "Result"}]
+    }
+    if server is not None:
+        payload["cost"] = {**COST, "basis": server, "amount_usd": "0.012345"}
+    response = await _search(lambda _: httpx.Response(200, json=payload))
+    assert response.cost and ("billed by" in response.cost.basis) is (server == "billed")
+
+    async def search(*args, **kwargs):
+        return response
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(WebSearchService, "search", search)
+    rows = []
+    context = ToolContext(
+        cwd=str(tmp_path), session_id=f"mock-{via}-{server}", record_channel_spend=rows.append
+    )
+    if via == "search":
+        await tool.execute_web_search("s", {"query": "mock"}, context=context)
+    else:
+        # No replayable DeepSeek pages, but the initial search was served.
+        await read_tool.execute_web_read(
+            "r", {"search": "mock", "question": "summary"}, context=context
+        )
+    (record,) = records_from_details([row.to_details() for row in rows])
+    assert record.billing_basis == basis
+    assert record.cost_source == ("server_reported" if server else "catalogue")
+    assert record.funding == ("usage_based" if funding == "usage_based" else None)
+    assert record.usage_record_id == (COST["usage_record_id"] if server else "")
+    wire = combine([record], tracked=True)
+    amount = 12345 if server else 10000
+    assert wire["by_funding"] == {funding: amount}
+    assert wire["total_micro"] == wire["tools"]["amount_micro"] == amount
+
+
+@pytest.mark.asyncio
 async def test_200_without_cost_falls_back_to_the_published_rate() -> None:
     response = await _search(
         lambda _r: httpx.Response(

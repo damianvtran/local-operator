@@ -340,6 +340,64 @@ def resolve_radient_credential_sync(config_dir: Path | None, base_url: str) -> S
     raise RuntimeError("Await resolve_radient_credential inside an async host")
 
 
+async def resolve_desktop_org_access(
+    config_dir: Path, base_url: str, desktop: AuthStore, *, worker: bool = False
+) -> OAuthAccess | None:
+    """Follow the desktop's live /me selection, not the next anonymous rotation.
+
+    Only the provider chooses the login. The route's displayed account is a
+    precondition checked by the caller, never a source of row IDs or bearers.
+    """
+    if (
+        not org_oauth_destination_allowed(base_url)
+        or desktop.db_path != (config_dir / "auth.db").resolve()
+    ):
+        return None
+    selected = desktop.current_local_oauth_credential("radient", allow_refresh=True)
+    if selected is None or not selected.data.get("account_id"):
+        return None
+    # An executor owns a private event loop. Do not use the desktop loop's
+    # asyncio refresh locks there, or override the normal mesh source policy.
+    if worker:
+        store = _radient_auth_store(config_dir)
+        try:
+            excluded = {
+                row.id for row in store.list_credentials("radient") if row.id != selected.id
+            }
+            access = await store.get_oauth_access(
+                "radient", read_only=True, exclude_credential_ids=excluded
+            )
+        finally:
+            store.close()
+        if (
+            access is None
+            or access.kind != "oauth"
+            or access.credential_invalid
+            or access.credential_id != selected.id
+            or access.account_created_at != selected.created_at
+        ):
+            return None
+        bearer = access.access_token
+    else:
+        fresh = await desktop.ensure_oauth_fresh(selected.id)
+        bearer = (fresh or {}).get("access")
+    current = desktop.current_local_oauth_credential("radient")
+    if (
+        current is None
+        or (current.id, current.created_at) != (selected.id, selected.created_at)
+        or current.data.get("account_id") != selected.data.get("account_id")
+        or not bearer
+        or current.data.get("access") != bearer
+    ):
+        return None
+    return OAuthAccess(
+        access_token=bearer,
+        credential_id=current.id,
+        account_created_at=current.created_at,
+        account_id=current.data["account_id"],
+    )
+
+
 async def resolve_radient_oauth_access(
     config_dir: Path | None,
     base_url: str,

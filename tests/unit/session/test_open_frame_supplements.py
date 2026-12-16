@@ -1,5 +1,6 @@
 """Cold/SSE carriage is per-viewer negotiated metadata, not arbitrary custom content."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -88,10 +89,10 @@ def test_negotiated_rows_participate_in_cut_and_byte_budget() -> None:
     "viewer,owner,expected", [(False, True, False), (True, False, False), (True, True, True)]
 )
 async def test_history_requires_this_viewer_and_negotiated_owner(
-    viewer: bool, owner: bool, expected: bool
+    tmp_path: Path, viewer: bool, owner: bool, expected: bool
 ) -> None:
-    bridge = object.__new__(DesktopSessionBridge)
-    bridge.remote_row = None
+    # History still reads fork metadata from the session directory with a stubbed frame reader.
+    bridge = DesktopSessionBridge(tmp_path, "c0def0000003", str(tmp_path))
     bridge.remote = cast(
         AttachedSession,
         SimpleNamespace(

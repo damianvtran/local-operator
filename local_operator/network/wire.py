@@ -204,6 +204,7 @@ LINK_CAPABILITIES: tuple[str, ...] = (
     "skills-sync-v1",
     "memory-sync-v1",
     "memory-item-512",
+    "memory-quota-v2",
     "pair-offer-v1",
     "mesh-update-v1",
     "mesh-restart-v1",
@@ -339,6 +340,13 @@ MEMORY_SYNC_V1 = "memory-sync-v1"
 #: advances that peer's cursor, so the withheld revision is NOT re-sent after the
 #: peer updates; a later revision of the fact (or a generation reset) carries it.
 MEMORY_ITEM_512 = "memory-item-512"
+#: Content-token quota accounting and non-stalling receiver apply: a peer that
+#: advertises this charges ``current.tokens`` in content tokens (matching
+#: ``validate_fact``) and does not enforce token quotas on replicated ``apply_ops``
+#: batches (preventing dual-95% sync deadlocks and mixed-cap stalls). A sender
+#: pushing to a peer WITHOUT it rewrites legacy wire-token quota refusals to
+#: ``peer_too_old`` with an actionable ``lop-update`` prompt. Additive; no new op.
+MEMORY_QUOTA_V2 = "memory-quota-v2"
 #: The mesh rolling-updates capability (``meshupdate.py``; mesh-rolling-
 #: updates.md §5). Advertised by every build that ships ``net_update``; the
 #: origin checks it BEFORE its first request, so a member that predates this

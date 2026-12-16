@@ -840,7 +840,17 @@ AskQueueList {
     color: $lo-string;
 }
 
-Editor {
+/* The transcript retains every label in full. Don't let one long title
+ * push the composer off screen; choice hints wrap separately in the row. */
+InlineReplies {
+    width: 1fr;
+    height: auto;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $lo-fg;
+}
+
+Editor, ReplyInput {
     width: 1fr;
     height: auto;
     min-height: 1;
@@ -851,7 +861,7 @@ Editor {
 }
 
 /* TextArea component styling (theme "css" reads these from the widget). */
-Editor .text-area--cursor {
+Editor .text-area--cursor, ReplyInput .text-area--cursor {
     color: $lo-surface;
     background: $lo-fg;
 }
@@ -877,12 +887,12 @@ Editor .text-area--cursor {
  * selection, and the selected chip sits a further step above it (see
  * `.text-area--attachment-marker` below). Swapping the band for another
  * tint would silently retune that relationship. */
-Editor .text-area--selection {
+Editor .text-area--selection, ReplyInput .text-area--selection {
     color: $lo-fg;
     background: $lo-edge;
 }
 
-Editor .text-area--placeholder {
+Editor .text-area--placeholder, ReplyInput .text-area--placeholder {
     color: $lo-dim;
 }
 
@@ -900,7 +910,7 @@ Editor .text-area--gutter {
     background: $lo-surface;
 }
 
-Editor .text-area--cursor-line {
+Editor .text-area--cursor-line, ReplyInput .text-area--cursor-line {
     background: $lo-surface;
 }
 
@@ -3881,14 +3891,59 @@ GuardScreen .guard-card, GuardWorkScreen .guard-card {
     border: tall $lo-fg;
 }
 
+.guard-safety-toggle {
+    width: 100%;
+    height: 1;
+    min-width: 1;
+    border: none;
+    padding: 0 1;
+    background: $lo-raised;
+    color: $lo-fg;
+    content-align: left middle;
+    text-align: left;
+}
+
+.guard-safety-toggle:focus {
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+}
+
 #guard-buttons.guard-buttons-narrow {
     layout: vertical;
     align-horizontal: left;
+    min-height: 1;
 }
 
 #guard-buttons.guard-buttons-narrow Button {
     margin-left: 0;
     width: 100%;
+    height: 1;
+    border: none;
+    padding: 0 1;
+    content-align: left middle;
+}
+
+#guard-buttons.guard-buttons-narrow Button:focus {
+    border: none;
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+}
+
+#guard-buttons.guard-buttons-narrow Button.guard-danger:focus {
+    border: none;
+    background: $lo-tint-danger;
+    color: $lo-danger;
+    text-style: bold;
+}
+
+#guard-hints {
+    width: 100%;
+    height: 1;
+    color: $lo-muted;
 }
 
 #guard-title {

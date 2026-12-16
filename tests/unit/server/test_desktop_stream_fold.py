@@ -96,6 +96,24 @@ def _exact_size(frame: dict[str, Any]) -> int:
 
 
 @pytest.mark.asyncio
+async def test_a_cold_rollover_seed_is_not_folded_into_following_tokens(tmp_path):
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    async with pool.session(sid) as bridge:
+        sub, stream = await _opened_sub(bridge)
+        shell = {"id": "m", "role": "assistant", "content": []}
+        seed = {**shell, "content": [{"type": "text", "text": "Before"}]}
+        bridge.publish("event", {"type": "message_update", "message": seed, "delta": ""})
+        for _ in range(module.REPLAY_COUNT):
+            bridge.publish("event", {"type": "message_update", "message": shell, "delta": "!"})
+        frames = await _drain(sub, stream)
+        await stream.aclose()
+    await pool.close()
+    assert frames[0]["payload"]["message"] == seed
+    assert "".join(frame["payload"]["delta"] for frame in frames) == "!" * module.REPLAY_COUNT
+
+
+@pytest.mark.asyncio
 async def test_a_reasoning_burst_folds_instead_of_disconnecting(tmp_path):
     """2,400 same-stream fragments with nothing reading must not cut the viewer.
 

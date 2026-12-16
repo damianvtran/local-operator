@@ -150,6 +150,13 @@ GLOBAL_TEST_READERS: tuple[str, ...] = (
 #: (including ``tests/fd_readiness.py``) are guarded without duplicating weight.
 GLOBAL_LONG_LIVED_PY_READERS: tuple[str, ...] = ("tests/unit/test_no_select_select.py",)
 
+#: The no-op consumer audit reads these sources with ``Path.read_text()``;
+#: the import graph cannot see that dependency. Select the whole audit file.
+STATIC_SOURCE_READERS: dict[str, str] = {
+    "local_operator/session/runtime/serving.py": "tests/unit/tui/test_noop_consumers.py",
+    "local_operator/tui/app.py": "tests/unit/tui/test_noop_consumers.py",
+}
+
 #: Files owning the six SERIAL_CONTROLS in full-suite.yml.
 SERIAL_CONTROL_FILES: frozenset[str] = frozenset(
     {
@@ -601,7 +608,7 @@ def _balance_targets(
 
 
 def _add_global_readers(root: Path, changed: Sequence[str], selected: set[str]) -> None:
-    """Attach whole-tree invariant nodeids relevant to ``changed``, deduplicated by file."""
+    """Attach static invariant readers relevant to ``changed``, deduplicated by file."""
     readers: list[str] = []
     if any(p.startswith("tests/unit/") for p in changed):
         readers.extend(GLOBAL_TEST_READERS)
@@ -611,6 +618,7 @@ def _add_global_readers(root: Path, changed: Sequence[str], selected: set[str]) 
         for p in changed
     ):
         readers.extend(GLOBAL_LONG_LIVED_PY_READERS)
+    readers.extend(STATIC_SOURCE_READERS[p] for p in changed if p in STATIC_SOURCE_READERS)
     for node in _existing(root, readers):
         if node.split("::", 1)[0] not in selected:
             selected.add(node)

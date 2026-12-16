@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.errors.approval",
+  "history_sha256": "faf327b0aec6f68886be565fb756253e09abead248245c817f7b7da32c27d872",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.errors.approval",
+      "source_sha256": "95b56e24fe19c93388e3663b5b517f77907ea906499f4de3fdd9b98285a2d2e8",
+      "translator": {
+        "agent": "i18n-translator (session 48bbfeaadeb9)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-13"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session a095fe006faf)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-13",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent consent-copy audit 1/2; one key; professional imperative and одобрение. Review precedes approval and does not imply that denial requires the terminal."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.errors.approval",
+      "source_sha256": "95b56e24fe19c93388e3663b5b517f77907ea906499f4de3fdd9b98285a2d2e8",
+      "translator": {
+        "agent": "i18n-translator (session 48bbfeaadeb9)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-13"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session 272ca52c3850)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-13",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent consent-copy audit 2/2; one key; перед одобрением separates approval from review. Review precedes approval and does not imply that denial requires the terminal."
+    }
+  ]
+}

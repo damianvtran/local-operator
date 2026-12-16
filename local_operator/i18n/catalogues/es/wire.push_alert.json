@@ -1,3 +1,12 @@
 {
-  "wire.push_alert.attention_count": "{total, plural, one {{count} conversación te necesita} many {{count} de conversaciones te necesitan} other {{count} conversaciones te necesitan}}"
+  "wire.push_alert.attention_count": "{total, plural, one {{count} conversación te necesita} many {{count} de conversaciones te necesitan} other {{count} conversaciones te necesitan}}",
+  "wire.push_alert.body_approval_detail": "Aprobación necesaria: {detail}",
+  "wire.push_alert.body_approval_empty": "Aprobación necesaria. Abre para revisar y permitir.",
+  "wire.push_alert.body_ask_detail": "Pregunta en espera: {detail}",
+  "wire.push_alert.body_ask_empty": "Pregunta en espera. Abre para responder.",
+  "wire.push_alert.body_error_detail": "Error: {detail}",
+  "wire.push_alert.body_error_empty": "Se detuvo con un error. Abre para revisar o reintentar.",
+  "wire.push_alert.body_urgent_detail": "Urgente: {detail}",
+  "wire.push_alert.body_urgent_empty": "Actualización urgente. Abre para revisar.",
+  "wire.push_alert.body_urgent_private": "Actualización urgente de un agente"
 }

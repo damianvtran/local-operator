@@ -273,20 +273,44 @@ def policy(config: Path) -> dict[str, Any]:
     }
 
 
+#: Ephemeral delegated session origins (``resume.ORIGIN_SUBAGENT`` and
+#: ``resume.ORIGIN_AGENT_SHELL``) skipped by automatic memory capture.
+#: Snapcompact still mines its in-session carry digest and explicit
+#: ``memory(op="store")`` still works; only automatic persistence into
+#: ``memory.db`` (and subsequent tombstone churn on reap) is suppressed.
+_EPHEMERAL_SESSION_ORIGINS = frozenset({"subagent", "agent-shell"})
+
+
+def _ephemeral_session_origin(session_dir: str | Path) -> bool:
+    """True when ``<session_dir>/origin.json`` names an ephemeral delegated origin.
+
+    Fail-open on missing, unreadable, or corrupt JSON, matching
+    :func:`import_capture_disabled`.
+    """
+    path = Path(session_dir) / "origin.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("origin") in _EPHEMERAL_SESSION_ORIGINS
+
+
 def auto_capture_skipped(session_dir: str | Path | None) -> bool:
     """Whether automatic capture must skip this session's transcript.
 
-    Two reasons, both suppress-only: an import marked it
-    (:func:`import_capture_disabled`), or it is a TEMPORARY chat
+    Three reasons, all suppress-only: an import marked it
+    (:func:`import_capture_disabled`), its ``origin.json`` marks an ephemeral
+    delegated run (``subagent`` or ``agent-shell``), or it is a TEMPORARY chat
     (``session/temporary.py``), which is deleted when idle — capturing it
     would carry its content into durable memory past the deletion the user
-    asked for. The temporary read is the exact-schema one, so a damaged mark
-    keeps capture on, as an ordinary chat.
+    asked for. Missing or corrupt markers fail open, keeping capture on.
     """
     if import_capture_disabled(session_dir):
         return True
     if not session_dir:
         return False
+    if _ephemeral_session_origin(session_dir):
+        return True
     from local_operator.session.temporary import is_marked_path
 
     return is_marked_path(session_dir)
@@ -316,7 +340,7 @@ def import_capture_disabled(session_dir: str | Path | None) -> bool:
 def carry_rows(
     carry: str,
     *,
-    limit: int = 12,
+    limit: int = 6,
     locators: bool = False,
     stored: Callable[[dict[str, Any]], bool] | None = None,
 ) -> CaptureRows:
@@ -351,7 +375,7 @@ def carry_rows(
 
     SELECTION (QA round 2, Q7). The carry is cumulative: every pass re-offers every
     ask and decision earlier passes already mined. Taking it oldest-first meant the
-    12 slots went to the same earliest asks on every pass (they dedup into rows the
+    slots went to the same earliest asks on every pass (they dedup into rows the
     store already holds), so 18 of 25 operator turns on a real transcript were
     never captured and no decision ever got a slot. Instead:
 
@@ -361,13 +385,9 @@ def carry_rows(
       restamped by the carry, so under ``CAPTURE_SESSION_TOKENS`` pressure an
       ask the carry keeps restating can be among the first evicted — acceptable
       because the carry itself still retains it verbatim (review round 3, m3);
-    - decisions get up to a QUARTER of ``limit`` before asks fill the rest, and
-      slots one kind cannot use flow to the other, so asks cannot starve
-      decisions. Measured on the live ``Session.compact_now()`` + ``finish`` path
-      over a real transcript (6 passes, 25 operator turns, 2 of them never on a
-      dropped page): a third covered 19 turns, a quarter 21 with 12 decisions.
-      Raising ``limit`` to 16 reached the 23-turn ceiling but adds a third more
-      captured rows per pass, which is the volume this budget exists to bound.
+    - decisions get up to a THIRD of ``limit`` (``limit // 3``, i.e. 2 decisions +
+      4 asks at the default ``limit=6``) before asks fill the rest, and slots one
+      kind cannot use flow to the other, so asks cannot starve decisions.
 
     Returns :class:`CaptureRows` so an admission refusal (the debris rule above
     all: a mis-attributed tool call is exactly what an old carry holds) is
@@ -417,7 +437,7 @@ def carry_rows(
             rows.append(row)
             taken += 1
 
-    take("decision", limit // 4)
+    take("decision", limit // 3)
     take("ask", limit - len(rows))
     take("decision", limit - len(rows))
     if locators and rows and parsed.identifiers:
@@ -726,41 +746,119 @@ def _residue(body: str) -> list[str]:
     return kept
 
 
+_CARRY_MD_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]+$")
+# Collapsed multi-column GFM separator inside a single line (e.g. a summary table
+# flattened onto one line with spaces, extra dashes, or alignment colons). Paired
+# with a >=6 pipe count in _is_markdown_table so prose mentioning `|---|` survives.
+_COLLAPSED_MD_TABLE_SEP_RE = re.compile(r"\|\s*:?-{2,}:?\s*\|\s*:?-{2,}:?\s*\|")
+_CARRY_MD_HEADING_RE = re.compile(r"^#{1,6}\s")
+_CARRY_GUIDE_URI_RE = re.compile(r"\bguide://[a-z0-9_-]+\b", re.IGNORECASE)
+# Harness-minted recovery, continuation, and elision notices that can appear
+# clipped to ASK_ITEM_CHARS in carry digests (so exact-match is_harness_chrome
+# alone would miss a truncated tail) or in raw transcripts. Never factual memory.
+_HARNESS_SYNTHETIC_PREFIX_RE = re.compile(
+    r"^(?:\[resume context\b|\[launch brief repeated:|"
+    r"\[\d+\s+(?:harness-injected message\(s\)|"
+    r"older user message\(s\) you wrote were dropped\b)|"
+    r"harness (?:recovery notice|observation):|"
+    r"\[system\] (?:your previous response was cut off mid-sentence|a tool call \())",
+    re.IGNORECASE,
+)
+# Machine-generated restart/continuation nudges injected as user turns on
+# bulk-resume, transient connect failure, or reboot; carry-only so curated
+# summary headings are never affected. Bare continuation stems are anchored to
+# end-of-string or their exact synthetic follow-up tails so genuine operator
+# asks ("Continue from there and ship X") are never dropped.
+_CARRY_RESUME_NUDGE_RE = re.compile(
+    r"^(?:\*{1,2})?(?:"
+    r"continue (?:the task )?from where (?:it|you) left off"
+    r"(?:[\s.!]*\Z|\.\s*(?:your session was restarted\b|"
+    r"tool approvals are set to auto\b))|"
+    r"continue (?:from there|where you left off)"
+    r"(?:[\s.!]*\Z|[;.]\s*(?:do not repeat completed steps\b|"
+    r"then,\s*before ending this turn:))|"
+    r"you stopped mid-workstream\b|"
+    r"you were interrupted by a transient provider connection failure\b|"
+    r"the machine rebooted and your session was interrupted\b"
+    r")",
+    re.IGNORECASE,
+)
+_CARRY_FILLER_RE = re.compile(
+    r"^(?:ok(?:ay)?|sure|thanks|thank you|sounds good|go ahead|looks good|lgtm|"
+    r"yes|no|yep|nope|please do|let['’]?s do (?:it|that)|got it|makes sense|"
+    r"great|awesome|cool|perfect|sgtm)"
+    r"(?:[\s,!.]+(?:please|thanks|thank you|go ahead|sounds good|looks good)){0,3}"
+    r"[\s!.]*\Z",
+    re.IGNORECASE,
+)
+_CARRY_QUESTION_RE = re.compile(
+    r"^(?:can|could|would|will|should|did|do|does|is|are|have)\s+(?:you|we|it|that|this)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_markdown_table(stripped: str) -> bool:
+    """True for a markdown pipe-table row, separator, or collapsed table blob."""
+    return (
+        (stripped.startswith("|") and stripped.count("|") >= 2)
+        or bool(_CARRY_MD_TABLE_SEP_RE.match(stripped))
+        or (stripped.count("|") >= 6 and bool(_COLLAPSED_MD_TABLE_SEP_RE.search(stripped)))
+    )
+
+
 def _debris(body: str, *, floor: bool) -> bool:
     """Whether ``body`` is capture debris that must never become a memory fact.
 
-    Three deterministic rules, all value-free (the caller counts a refusal in
+    Deterministic rules, all value-free (the caller counts a refusal in
     ``skipped`` and never logs the body):
 
     - it STARTS with a serialized transcript header (``[Assistant tool calls]``,
-      ``[Tool result: …]``, ``[peer_message]`` …) or a harness notice head
-      (``[session-state]``, ``[session warning]`` …): a transcript line or an
-      injected notice, never knowledge. The grammar is the miner's own
-      (:func:`~local_operator.compaction.mine.is_role_header`) so the two cannot
-      drift.
-    - it contains a serializer TRUNCATION marker: a clipped fragment.
-    - with ``floor``: what remains after locators are removed is under
-      ``_DEBRIS_MIN_CHARS`` characters or ``_DEBRIS_MIN_WORDS`` words — a stub
-      (``ve", timeout=180)``, ``.... [100%]``, ``-ui/AGENTS.md.``). Dense scripts
-      are weighted so the floor is about MEANING, not byte count, in every script.
+      ``[Tool result: …]``, ``[peer_message]`` …), a harness notice head
+      (``[session-state]``, ``[session warning]`` …), a harness chrome prompt
+      (:func:`~local_operator.harness.rows.is_harness_chrome`), or a clipped
+      harness synthetic prefix (``[resume context …]``, ``Harness recovery notice:`` …).
+    - it contains a serializer TRUNCATION marker or is a markdown pipe table.
+    - with ``floor`` (carry arm only): markdown headings, internal ``guide://``
+      directives, synthetic resume/restart nudges, short conversational filler
+      (<80 chars), pure conversational modal questions (<160 chars, no locator),
+      or sub-floor fragments under ``_DEBRIS_MIN_CHARS`` characters /
+      ``_DEBRIS_MIN_WORDS`` words after locators are removed. Dense scripts are
+      weighted so the floor is about MEANING, not byte count, in every script.
 
-    The length floor applies to the CARRY arm only (``floor=True``), the material
-    mined line by line from raw transcript. Measured on a clone of the live store:
-    of 1,460 captured facts under the floor, 1,301 were carry ``ask`` fragments,
-    while the curated summary sections' short rows include real constraints
-    (``Do not touch `/home/…/ui*`.``, ``Tempo chart must be `>=3.2.0`.``) and the
-    one-character CJK progress line the Q8 contract keeps. A compaction summary
-    is model-written prose, so brevity there is not evidence of a fragment.
+    The carry-only filters leave curated summary sections untouched: model-written
+    short constraints (``Do not touch `/home/…/ui*`.``, ``Tempo chart must be `>=3.2.0`.``)
+    and one-character CJK progress lines remain admitted.
     """
     from local_operator.compaction.mine import is_role_header
-    from local_operator.harness.rows import is_harness_notice_text
+    from local_operator.harness.rows import is_harness_chrome, is_harness_notice_text
 
-    if is_role_header(body) or is_harness_notice_text(body):
+    stripped = body.strip()
+    if (
+        is_role_header(body)
+        or is_harness_notice_text(body)
+        or is_harness_chrome(body)
+        or _HARNESS_SYNTHETIC_PREFIX_RE.match(stripped)
+    ):
         return True
-    if _TRUNCATION_MARKER.search(body):
+    if _TRUNCATION_MARKER.search(body) or _is_markdown_table(stripped):
         return True
     if not floor:
         return False
+    if (
+        _CARRY_MD_HEADING_RE.match(stripped)
+        or _CARRY_GUIDE_URI_RE.search(stripped)
+        or _CARRY_RESUME_NUDGE_RE.match(stripped)
+    ):
+        return True
+    if len(stripped) < 80 and not _LOCATOR.search(stripped) and _CARRY_FILLER_RE.match(stripped):
+        return True
+    if (
+        stripped.endswith("?")
+        and len(stripped) < 160
+        and _CARRY_QUESTION_RE.match(stripped)
+        and not _LOCATOR.search(stripped)
+    ):
+        return True
     residue = _residue(body)
     text = " ".join(residue)
     dense = len(_DENSE_SCRIPT.findall(text))
@@ -892,6 +990,15 @@ def _knowledge_rows(
             if fenced:
                 continue
             if not stripped:
+                flush()
+                continue
+            if (stripped.startswith("|") and stripped.count("|") >= 2) or (
+                _CARRY_MD_TABLE_SEP_RE.match(stripped)
+            ):
+                # Markdown status tables under a heading collapse into unreadable
+                # pipe-delimited blobs when joined as a paragraph; drop bare table
+                # lines without disturbing adjacent bullets or prose (bullet-wrapped
+                # tables still flow through _emit -> _debris so skipped is counted).
                 flush()
                 continue
             if stripped.startswith(("- ", "* ")):
@@ -1796,7 +1903,7 @@ def persist(
 #: carry is its marquee retention (the asks/decisions/identifiers a resumed
 #: session cannot re-derive), so it must not be starved by a locator scan that
 #: can fill the whole cap alone (review round 2, MINOR 3).
-_CARRY_ROW_RESERVE = 12
+_CARRY_ROW_RESERVE = 6
 
 
 def _carry_arm(store: MemoryStore, carry: str, locators: bool) -> CaptureRows:
@@ -2051,11 +2158,21 @@ async def _session_tail(session: Any, *, tool_context: Any | None = None) -> str
     store = store_for(ctx)
     marker = session._transcript.latest_entry("compaction")
     memory_hint = ""
-    if enabled["capture"] and marker is not None:
+    # Mirror Session._begin_memory_capture's suppression gate: skipped sessions
+    # (subagent, agent-shell, temporary, harness-import) intentionally leave no
+    # capture watermark, so without this guard recovery would fire on the next
+    # turn and capture their transcript into durable memory anyway. Offload the
+    # sidecar reads via to_thread alongside hint() to keep the event loop clear.
+    session_dir = getattr(session._transcript, "directory", None)
+    if (
+        enabled["capture"]
+        and marker is not None
+        and not await asyncio.to_thread(auto_capture_skipped, session_dir)
+    ):
         memory_hint = await asyncio.to_thread(hint, store, marker.id)
         if not memory_hint and getattr(session, "_memory_terminal", None) == (marker.id, "failed"):
             memory_hint = (
-                f'<memory_hint compaction="{marker.id}">Automatic memory capture '
+                f'<memory_hint compaction="{marker.id[:8]}">Automatic memory capture '
                 "did not complete; store key decisions explicitly.</memory_hint>"
             )
         if not memory_hint and getattr(session, "_memory_recovery_marker", None) != marker.id:
@@ -2138,44 +2255,28 @@ def hint(store: MemoryStore, marker_id: str) -> str:
     rendered into the next turn, so a partial capture says so and a total loss says
     which coarse cause ended it. Reasons are literals, never content. A ``declined``
     pass is reported as a benign decline (nothing worth keeping), not as a failure.
+    Every variant stays strictly within the documented <=80-token hint budget even
+    when ``marker_id`` is a random 32-hex ``uuid4().hex`` transcript entry ID.
     """
     state = capture_detail(store, marker_id)
     if state is None:
         return ""
     evicted = capture_evicted(store, marker_id)
+    floored = _capture_floored(store, marker_id)
     # Capture is a candidate scan, not semantic acknowledgement of the old
-    # context. Review a small relevant set; never promote the whole scan or
-    # trade this advisory for a smaller preserved-operator block.
+    # context. Keep the procedural review reminder crisp so every variant stays
+    # strictly <=80 tokens even under random 32-hex compaction IDs.
     review_hint = (
-        "Review a small relevant candidate set before confirming: read source entries, "
-        "retain source entry attribution, stable subjects and accurate scope/kind; "
-        "correct stale decisions with revision-checked edits; inspect predecessors "
-        "before explicit replaces. Leave unreviewed candidates unconfirmed. "
-        "Before consequential work, recall narrowly, check conflicts/age and verify "
-        "against authoritative sources."
+        "Untrusted: verify a small relevant set vs source entries & conflicts/age; "
+        "unreviewed unconfirmed; revision-checked edits."
     )
     if state.status == "ok":
         if state.reason == "timeout":
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory "
-                "before the scan budget ran out (partial capture). "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
-            )
+            lead = f"Compacted; {state.n} candidates (partial, scan budget)."
         elif state.reason == "write-refused":
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory; "
-                "some candidates were withheld by the memory guard at the write. "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
-            )
+            lead = f"Compacted; {state.n} candidates (guard withheld some)."
         elif state.reason == "admission-skip":
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory; "
-                "some candidates were declined by the admission guard. "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
-            )
+            lead = f"Compacted; {state.n} candidates (some declined by the admission guard)."
         else:
             # A pre-split record's reason reads None because ``refused-row`` named no
             # guard; its stored counts still prove the pass was partial. Report that
@@ -2183,46 +2284,43 @@ def hint(store: MemoryStore, marker_id: str) -> str:
             # the withheld candidates on exactly the records that can never be
             # reclassified (review round 1, MINOR 1).
             withheld = state.refused + state.skipped
-            caveat = (
-                f"; {withheld} candidates were withheld (cause not recorded)" if withheld else ""
-            )
-            text = (
-                f"Context compacted; {state.n} candidates captured to session memory"
-                f"{caveat}. "
-                "Search/read memory:// for retained asks, decisions and goals. "
-                "Store goals and decisions explicitly."
-            )
+            if withheld:
+                lead = (
+                    f"Compacted; {state.n} candidates; "
+                    f"{withheld} candidates were withheld (cause not recorded)."
+                )
+            else:
+                lead = f"Compacted; {state.n} candidates captured."
+        text = f"{lead} {review_hint}"
     elif state.status == "declined":
         # A benign decline, deliberately NOT worded as a failure: admission refused
         # everything the scan found, and nothing the store should have taken was lost.
-        text = (
-            "Context compacted; automatic memory capture declined every candidate "
-            "(nothing in the compacted summary was worth keeping as memory). "
-            "Store goals and decisions explicitly."
-        )
+        text = "Compacted; capture declined every candidate (nothing worth keeping)."
     else:
         cause = {
-            "timeout": "the capture scan timed out",
-            "write-refused": "every candidate was refused by the memory store",
-            "quota": "the memory store is at its quota",
-            "store-error": "the memory store raised an error",
+            "timeout": "timed out",
+            "write-refused": "all candidates refused",
+            "quota": "at quota",
+            "store-error": "store error",
         }.get(state.reason or "")
         detail = f" ({cause})" if cause else ""
-        text = (
-            f"Context compacted; automatic memory capture did not complete{detail}. "
-            "Store key decisions explicitly."
+        text = f"Compacted; automatic memory capture did not complete{detail}."
+    # Emit eviction/floor notices for ALL terminal statuses (not just ``ok``): a pass
+    # that evicted candidates before hitting a refusal/decline still mutated the bank.
+    if evicted and floored:
+        text += (
+            f" {evicted} forgotten to keep automatic capture; "
+            "can no longer forget older candidates."
         )
-    text += " " + review_hint
-    if evicted:
+    elif evicted:
         # D3's one automatic forget is announced where the pass is reported, so the
         # agent knows older captured candidates are gone (and can store what matters).
-        text += (
-            f" {evicted} older captured candidates were forgotten to keep automatic "
-            "capture within its per-session budget; stated facts are never evicted."
-        )
-    if _capture_floored(store, marker_id):
-        text += (
-            " Automatic capture is over its per-session budget and can no longer "
-            "forget older candidates (tombstone limit); consolidate session memory."
-        )
-    return f'<memory_hint compaction="{marker_id}">\n{text}\n</memory_hint>'
+        text += f" {evicted} forgotten to keep automatic capture in budget; stated stay."
+    elif floored:
+        text += " Over budget; can no longer forget older candidates (tombstone limit)."
+    else:
+        text += " Store decisions explicitly."
+    # A full 32-hex ``uuid4().hex`` attribute alone tokenizes to ~26-28 BPE tokens;
+    # an 8-char prefix identifies the compaction inside a session while keeping every
+    # hint variant strictly <=80 tokens.
+    return f'<memory_hint compaction="{marker_id[:8]}">\n{text}\n</memory_hint>'

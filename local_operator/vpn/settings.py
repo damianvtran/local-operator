@@ -29,7 +29,7 @@ DEFAULT_VPN_PROFILES: str = ""
 
 #: ``vpn.defer_while_active_s`` — wait until keyboard/mouse have been idle this many seconds
 #: before triggering a browser SSO reconnect so we do not steal focus while the user types.
-DEFAULT_VPN_DEFER_WHILE_ACTIVE_S: int = 20
+DEFAULT_VPN_DEFER_WHILE_ACTIVE_S: int = 3
 MIN_VPN_DEFER_WHILE_ACTIVE_S: int = 0
 MAX_VPN_DEFER_WHILE_ACTIVE_S: int = 600
 
