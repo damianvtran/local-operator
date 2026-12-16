@@ -176,7 +176,7 @@ class MergeOptions:
     #: Roster cap (teams: 64 slots). Refusal text is the hub's own vocabulary.
     max_items: int | None = None
     resolver: Resolver | None = None
-    #: Team pulls follow the publisher's text order when this field is still at base.
+    #: Team pulls follow the publisher's order for untouched fields and sections.
     follow_remote_order: bool = False
 
 
@@ -550,6 +550,7 @@ class _Region:
     triples: list[_Triple] = field(default_factory=list)
     heading: _Triple | None = None
     region_id: str = ""
+    follow_remote_order: bool = False
 
 
 def _mod(pair: tuple[int, bool] | None) -> str | None:
@@ -736,6 +737,10 @@ def _regions_for(inp: FieldInput, ctx: _Ctx, *, remote_only: bool) -> list[_Regi
         b, l, r = bmap.get(key), lmap.get(key), rmap.get(key)
         name = (l or r or b).name  # type: ignore[union-attr]
         region = _Region(key, name, b, l, r)
+        # A local appendix makes the field a two-sided edit, not the entire
+        # brief. Require a present ancestor and exact section equality; never
+        # mistake a locally deleted section or an unknown baseline for stock.
+        region.follow_remote_order = ctx.opts.follow_remote_order and b is not None and l == b
         ctx.region_counter[0] += 1
         region.region_id = f"r{ctx.region_counter[0]}"
         region.heading = _heading_triple(b, l, r) if (l or r or b) and key != "" else None
@@ -859,11 +864,16 @@ def _assemble(regions: list[_Region]) -> tuple[str, dict[str, seg.Region]]:
     for region in regions:
         heading_t = region.heading
         atoms: list[seg.Atom] = []
-        r_total = len(region.r.atoms) if region.r else 0
-        for t in _order(region.triples, r_total):
-            a = _emitted_atom(t)
-            if a is not None:
-                atoms.append(a)
+        if region.follow_remote_order and region.r is not None:
+            # Keep local section placement, but take sentence order and the
+            # separators between them from the only side that edited this body.
+            atoms.extend(region.r.atoms)
+        else:
+            r_total = len(region.r.atoms) if region.r else 0
+            for t in _order(region.triples, r_total):
+                a = _emitted_atom(t)
+                if a is not None:
+                    atoms.append(a)
         heading = ""
         if region.key != "":
             take = heading_t.take if heading_t is not None else "l"
@@ -974,7 +984,7 @@ def _merge_text(inp: FieldInput, opts: MergeOptions) -> MergeResult:
     counts = _zero_counts()
     for region in regions:
         prov, removed_by = _region_rollup(region)
-        if remote_only and prov == "unchanged" and region.l != region.r:
+        if region.follow_remote_order and prov == "unchanged" and region.l != region.r:
             # A move or new separator need not change any atom's words.
             prov = "taken-remote"
         counts[prov] += 1

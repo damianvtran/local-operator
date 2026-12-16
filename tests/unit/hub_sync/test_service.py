@@ -478,6 +478,26 @@ def test_untouched_team_text_follows_hub_order_even_when_another_field_is_custom
     assert brief.regions[-1].removed_by == "remote"
 
 
+def test_team_follows_remote_sentence_order_beside_local_sections(env) -> None:
+    ctx, hub, _a, teams, root = env
+    base = "Publish it. Check it.\n\n## Keep\nShip the draft.\n\n## Drop\nRemove me."
+    team = _pull_team(teams, hub, root, instructions=base)
+    custom = "\n\n## Custom\nWait for approval.\n\n## Keep\nShip the local draft."
+    teams.update_team(team.id, TeamEditFields(instructions="Publish it. Check it." + custom))
+    hub.teams["ht1"]["instructions"] = base.replace(
+        "Publish it. Check it.", "Check it. Publish it."
+    )
+
+    (report,) = svc.apply_items(ctx, kind="team", allow_llm=False).reports
+
+    assert report.applied
+    assert teams.get_team(team.id).instructions == "Check it. Publish it." + custom
+    brief = next(f for f in report.fields if f.field == "instructions")
+    assert brief.regions[0].result == "Check it. Publish it."
+    assert brief.counts["taken-remote"] == 1
+    assert brief.counts["removal-honored"] == 1 and deletion_covered(brief)
+
+
 def test_team_reorder_alone_is_a_reported_update_and_advances_the_baseline(env) -> None:
     ctx, hub, _a, teams, root = env
     team = _pull_team(teams, hub, root, description="Ship it. Check it.")
