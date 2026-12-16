@@ -27,6 +27,7 @@ import { flushSync } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { HttpError, setSessionPin, setSessionTemporary, startSession } from "../api";
 import { AskDock } from "../components/ask-dock";
+import { ReplyDock, ReplyHost } from "../components/inline-replies";
 import { AskChipHostProvider } from "../components/ask-id";
 import { SessionMentionProvider } from "../components/session-mention-pill";
 import { askChipFacts } from "../lib/ask-chip";
@@ -1006,7 +1007,7 @@ export function SessionScreen({
 					projection={projection}
 					connected={connected}
 				/>
-			) : <>
+			) : <ReplyHost key={sessionId} blocked={!connected || !!blocking || asksOpen || answerableAsks.length > 0}>
 			<Header projection={projection} sessionId={sessionId} connected={connected} ended={ended} gateOpen={gateOpen} setGateOpen={setGateOpen} onOpenSpend={() => setSpendOpen(true)} fitLevel={fitLevel} />
 			{showEmptyState ? (
 				/* A just-started session has no messages yet. An empty scroll
@@ -1137,6 +1138,7 @@ export function SessionScreen({
 					{agentsFailed === 0 ? agentsChip : null}
 				</div> : null}
 			</AboveComposerStack>
+			<ReplyDock />
 			<Sheet open={tasksOpen} onClose={() => setTasksOpen(false)} title={messageRuntime.t("relay.chrome.session.tasks_title")}>
 				<TodosPanel todos={projection.todos} sheet />
 			</Sheet>
@@ -1185,7 +1187,7 @@ export function SessionScreen({
 				currentSessionId={sessionId}
 				jumpAsk={askJump}
 			/>
-			</>}
+			</ReplyHost>}
 		</div>
 	);
 }

@@ -3,6 +3,7 @@ import { checklistMarkers, type ChecklistMarker } from "../checklist";
 import type { AssistantPart, InlineUi } from "../inline-ui-parts";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
 import { Markdown } from "./markdown";
+import { ReplyPanel, replyKey } from "./inline-replies";
 
 type Cell = string | number | null;
 
@@ -49,9 +50,14 @@ function Preview({ title, columns, rows }: {
 	);
 }
 
-function InlineUiPreview({ value }: { value: InlineUi }) {
+function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: string; slot: number }) {
 	const { title } = value;
 	switch (value.type) {
+		case "actions":
+		case "preferences": {
+			const source = replyKey(rowId, slot, value);
+			return <ReplyPanel key={source} source={source} card={value} />;
+		}
 		// Charts render through the interactive chart block (inline-chart spec):
 		// hover/tap/keyboard give each mark's exact value and the full value
 		// grid sits behind the collapsed "Chart data" disclosure.
@@ -72,8 +78,10 @@ function InlineUiPreview({ value }: { value: InlineUi }) {
 	}
 }
 
-export function AssistantContent({ text, messageId, overlay, live = false, askChips = false, sessionChips = false }: {
+export function AssistantContent({ text, messageId, rowId = messageId, overlay, live = false, askChips = false, sessionChips = false }: {
 	messageId?: string;
+	/** Identity for streamed sidecars; task markers still require a finalized message. */
+	rowId?: string;
 	text: string;
 	overlay?: readonly AssistantPart[];
 	live?: boolean;
@@ -109,6 +117,7 @@ export function AssistantContent({ text, messageId, overlay, live = false, askCh
 		if (part.kind === "markdown") cursor += part.text.length;
 		return start;
 	});
+	let slot = 0;
 	const lastProse = overlay.reduce((last, part, i) => (part.kind === "markdown" ? i : last), -1);
 	return (
 		<div className="flex min-w-0 flex-col gap-2">
@@ -117,7 +126,7 @@ export function AssistantContent({ text, messageId, overlay, live = false, askCh
 				/* Only the last prose segment is still growing; pacing an earlier one
 				   would reveal it in parallel with the segment being written. */
 				? <Markdown key={`prose-${i}`} tasks={tasks} start={starts[i]} text={part.text} live={live && i === lastProse} askChips={askChips} sessionChips={sessionChips} />
-				: <InlineUiPreview key={`preview-${i}`} value={part.value} />)}
+				: <InlineUiPreview key={`preview-${i}`} rowId={rowId ?? ""} slot={slot++} value={part.value} />)}
 		</div>
 	);
 }

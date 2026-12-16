@@ -9,6 +9,38 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def inline_reply_choose() -> Msg:
+    return Msg("tui.composer.inline_reply.choose", {})
+
+
+def inline_reply_edit() -> Msg:
+    return Msg("tui.composer.inline_reply.edit", {})
+
+
+def inline_reply_multi() -> Msg:
+    return Msg("tui.composer.inline_reply.multi", {})
+
+
+def inline_reply_open(*, count: int | float) -> Msg:
+    return Msg("tui.composer.inline_reply.open", {"count": count})
+
+
+def inline_reply_other() -> Msg:
+    return Msg("tui.composer.inline_reply.other", {})
+
+
+def inline_reply_review() -> Msg:
+    return Msg("tui.composer.inline_reply.review", {})
+
+
+def inline_reply_send() -> Msg:
+    return Msg("tui.composer.inline_reply.send", {})
+
+
+def inline_reply_single() -> Msg:
+    return Msg("tui.composer.inline_reply.single", {})
+
+
 def placeholder_default() -> Msg:
     return Msg("tui.composer.placeholder_default", {})
 

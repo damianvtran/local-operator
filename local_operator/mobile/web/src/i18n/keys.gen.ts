@@ -285,6 +285,14 @@ export type MessageParams = {
   "relay.composer.delivery.queue_hint": undefined;
   "relay.composer.delivery.steer": undefined;
   "relay.composer.delivery.steer_hint": undefined;
+  "relay.composer.inline_reply.cards": { "count": number };
+  "relay.composer.inline_reply.choose_one": undefined;
+  "relay.composer.inline_reply.close": undefined;
+  "relay.composer.inline_reply.desktop": undefined;
+  "relay.composer.inline_reply.optional": undefined;
+  "relay.composer.inline_reply.replying_to": { "label": string };
+  "relay.composer.inline_reply.review": undefined;
+  "relay.composer.inline_reply.sent": undefined;
   "relay.diagram.close": undefined;
   "relay.diagram.copied": undefined;
   "relay.diagram.copy": undefined;

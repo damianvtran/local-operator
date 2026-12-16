@@ -1,4 +1,12 @@
 {
   "tui.composer.placeholder_default": "给Local Operator发消息……",
-  "tui.composer.temporary_placeholder": "消息（临时对话——不保留）……"
+  "tui.composer.temporary_placeholder": "消息（临时对话——不保留）……",
+  "tui.composer.inline_reply.open": "F3 · 回复（{count, number}）",
+  "tui.composer.inline_reply.choose": "↑↓浏览 · Space选择 · Tab下一步 · Esc返回",
+  "tui.composer.inline_reply.edit": "Tab下一步 · Esc返回",
+  "tui.composer.inline_reply.send": "Enter发送 · Esc返回",
+  "tui.composer.inline_reply.other": "其他",
+  "tui.composer.inline_reply.review": "预览回复",
+  "tui.composer.inline_reply.multi": "可多选或不选",
+  "tui.composer.inline_reply.single": "请选择一项"
 }

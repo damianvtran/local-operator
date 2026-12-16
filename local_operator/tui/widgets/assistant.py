@@ -55,6 +55,7 @@ from local_operator.tui.link_markup import autolink_bare_urls
 from local_operator.tui.markdown_theme import brand_markdown_theme
 from local_operator.tui.settings import settings_get
 from local_operator.tui.widgets import _copy_markdown
+from local_operator.tui.widgets.inline_replies import ReplySheet
 from local_operator.tui.widgets.transcript import SPINE_INDENT, TranscriptBlock
 
 #: Reference-link definition line: ``[label]: target`` (TUI-010 refusal).
@@ -479,6 +480,7 @@ class AssistantBlock(TranscriptBlock):
     def __init__(self) -> None:
         super().__init__()
         self.add_class("assistant-block")
+        self.replies: tuple[ReplySheet, ...] = ()
         self._full_text: str = ""
         self.tasks: dict[int, checklist.Marker] = {}
         self.checked: dict[int, bool] = {}

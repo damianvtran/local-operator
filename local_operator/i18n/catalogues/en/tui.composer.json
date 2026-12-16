@@ -1,4 +1,12 @@
 {
   "tui.composer.placeholder_default": "Message Local Operator…",
-  "tui.composer.temporary_placeholder": "Message (temporary chat — not kept)…"
+  "tui.composer.temporary_placeholder": "Message (temporary chat — not kept)…",
+  "tui.composer.inline_reply.open": "F3 · Replies ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ Move · Space Select · Tab Next · Esc Back",
+  "tui.composer.inline_reply.edit": "Tab Next · Esc Back",
+  "tui.composer.inline_reply.send": "Enter Send · Esc Back",
+  "tui.composer.inline_reply.other": "Other",
+  "tui.composer.inline_reply.review": "Review reply",
+  "tui.composer.inline_reply.multi": "Select any",
+  "tui.composer.inline_reply.single": "Select one"
 }

@@ -9,5 +9,45 @@
     "role": "composer placeholder",
     "tone": "plain",
     "note": "Placeholder text in the empty message box while the chat is temporary. Mirrors 'Message Local Operator…'."
+  },
+  "tui.composer.inline_reply.open": {
+    "role": "terminal composer shortcut",
+    "tone": "concise, direct, plain",
+    "note": "F3 reopens the list of suggested replies. The count is the number of outstanding cards, not messages or formal Asks. Preserve the F3 key."
+  },
+  "tui.composer.inline_reply.choose": {
+    "role": "keyboard instructions for a choice",
+    "tone": "concise, direct, plain",
+    "note": "The arrows move through options. Space selects, Tab goes to the next step, Esc goes back without sending. Keep ↑↓ and keyboard names recognizable. Prefer short actions in a narrow terminal."
+  },
+  "tui.composer.inline_reply.edit": {
+    "role": "keyboard instructions for editing a field",
+    "tone": "concise, direct, plain",
+    "note": "Tab continues to the next step. Esc goes back without sending. Keep key names recognizable and actions brief."
+  },
+  "tui.composer.inline_reply.send": {
+    "role": "keyboard instructions at the send step",
+    "tone": "concise, direct, plain",
+    "note": "Only Enter here sends the chat reply. Esc goes back without sending. Keep key names recognizable and actions brief."
+  },
+  "tui.composer.inline_reply.other": {
+    "role": "custom answer option",
+    "tone": "concise, direct, plain",
+    "note": "Choose to type an alternative answer instead of one of the suggestions. This does not send."
+  },
+  "tui.composer.inline_reply.review": {
+    "role": "action to stage answers",
+    "tone": "concise, direct, plain",
+    "note": "Show the reply for review in the composer. Nothing is sent or approved yet."
+  },
+  "tui.composer.inline_reply.multi": {
+    "role": "multi-selection field hint",
+    "tone": "concise, direct, plain",
+    "note": "The user can choose as many options as apply, including none."
+  },
+  "tui.composer.inline_reply.single": {
+    "role": "single selection field hint",
+    "tone": "concise, direct, plain",
+    "note": "Choose just one option for this field, without sending the reply."
   }
 }

@@ -1,4 +1,12 @@
 {
   "tui.composer.placeholder_default": "Nhắn tin cho Local Operator…",
-  "tui.composer.temporary_placeholder": "Tin nhắn (cuộc trò chuyện tạm thời — không được giữ lại)…"
+  "tui.composer.temporary_placeholder": "Tin nhắn (cuộc trò chuyện tạm thời — không được giữ lại)…",
+  "tui.composer.inline_reply.open": "F3 · Trả lời ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ Di chuyển · Space Chọn · Tab Tiếp · Esc Quay lại",
+  "tui.composer.inline_reply.edit": "Tab Tiếp · Esc Quay lại",
+  "tui.composer.inline_reply.send": "Enter Gửi · Esc Quay lại",
+  "tui.composer.inline_reply.other": "Khác",
+  "tui.composer.inline_reply.review": "Xem lại câu trả lời",
+  "tui.composer.inline_reply.multi": "Có thể chọn nhiều mục",
+  "tui.composer.inline_reply.single": "Chọn một mục"
 }

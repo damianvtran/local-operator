@@ -1,0 +1,88 @@
+{
+  "locale": "vi",
+  "namespace": "relay.composer",
+  "source_sha256": "629b6624146a86d2e259416334f6f4087dacb1593e4209954fbb966a2f16b016",
+  "target_sha256": "73fa85649ce45b0bc4cc20f2d3d47319a532d0df1d21a6708774e9089e3daae8",
+  "context_sha256": "edec0833e3cf7db5294b64436d064ffb084a4b8d514055b774c413f5400ebbab",
+  "base": "d72b72bc16ead6a83e154683c43a1fc6effee0d3",
+  "base_source_sha256": "5cde3cfe0b693205fb369fb4680a51cb512b89772cb42c7bbce031d835f53902",
+  "base_target_sha256": "69475b31d143ce8a320d97e1a87afa83b100e4b515440882aa1a874ae9c121c5",
+  "base_keys_byte_identical": 14,
+  "keys": [
+    "relay.composer.inline_reply.cards",
+    "relay.composer.inline_reply.replying_to",
+    "relay.composer.inline_reply.close",
+    "relay.composer.inline_reply.review",
+    "relay.composer.inline_reply.optional",
+    "relay.composer.inline_reply.choose_one",
+    "relay.composer.inline_reply.desktop",
+    "relay.composer.inline_reply.sent"
+  ],
+  "rich_cells": {
+    "cards": 16,
+    "replying_to": 20,
+    "close": 17,
+    "review": 19,
+    "optional": 24,
+    "choose_one": 12,
+    "desktop": 17,
+    "sent": 6
+  },
+  "render_samples": {
+    "cards": "Thẻ trả lời · 21",
+    "replying_to": "Đang trả lời: Plan A",
+    "close": "Đóng phần trả lời",
+    "review": "Xem lại câu trả lời",
+    "optional": "Thêm nội dung (tùy chọn)",
+    "choose_one": "Chọn một mục",
+    "desktop": "Chỉ trên máy tính",
+    "sent": "Đã gửi"
+  },
+  "parameter_samples": {
+    "cards": [
+      "Thẻ trả lời · 0",
+      "Thẻ trả lời · 1",
+      "Thẻ trả lời · 2",
+      "Thẻ trả lời · 21",
+      "Thẻ trả lời · 10.000",
+      "Thẻ trả lời · 1.234.567"
+    ],
+    "replying_to": [
+      "Đang trả lời: ⁨Plan A⁩",
+      "Đang trả lời: ⁨/docs/v2?lang=en · منصوبہ A⁩"
+    ]
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 1,
+  "findings": [],
+  "scope": "Eight new inline_reply values in this pair. Review stages an ordinary draft, never sends, approves or saves preferences.",
+  "terminology": "Direct verbs, natural subject omission and NFC. Xem lại câu trả lời remains distinct from Gửi and Đã gửi.",
+  "style_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Strict JSON, exact key and ICU argument parity, shortcut/arrow order, no markup or manual bidi controls. No plural/select arms or declared width limits on new strings.",
+    "All old serialized entries identical to git base; only appended keys, with JSON comma before first addition. Source and English context sidecar checked too.",
+    "scripts/i18n/check.py --catalogues-only: 0 problems; test_every_missing_key_is_covered_by_the_shrink_only_allowance: 1 passed.",
+    "Python ICU render_message; count samples 0, 1, 2, 21, 10000, 1234567. Missing parameter negative control. Rich cell widths use count 21 or label Plan A; not pixel or screen proof.",
+    "Actual createMessageRuntime with catalog maps; English fallback, Intl number formatting, missing label control and source direction verified. Isolated FSI/PDI labels including path, mixed script and long text; expanded pseudo copy. No browser layout claim."
+  ]
+}

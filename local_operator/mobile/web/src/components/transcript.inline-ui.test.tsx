@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sendCommand } from "../api";
 import { readInlineUiMessages } from "../inline-ui-parts";
@@ -19,6 +19,14 @@ const transcript = (text: string, extra?: Partial<TranscriptEntry>, wire?: unkno
 };
 const fence = (payload: unknown) => `\`\`\`lop-ui\n${JSON.stringify(payload)}\n\`\`\``;
 const bar = { type: "bar", title: "Net change", unit: "USD", data: [["Q1", -3], ["Q2", 9]] };
+const actions = { type: "actions", title: "Next", items: [
+	{ label: "Example", prompt: "/usage" }, { label: "Projects", target: "projects" },
+] };
+const preferences = { type: "preferences", title: "Brief", fields: [
+	{ id: "size", kind: "single", label: "Length", options: ["Short", "Long"], default: "Short" },
+	{ id: "topics", kind: "multi", label: "Topics", options: ["Design", "Research"], default: ["Design"] },
+	{ id: "notes", kind: "text", label: "Notes", default: "A sample" },
+] };
 const overlayText = "**📈 Before**\n\n*After*";
 const overlay = (widgets: unknown = [{ offset: overlayText.indexOf("*After*"), payload: bar }]) => ({
 	version: 1, messages: { answer: { version: 1, text: overlayText, widgets } },
@@ -123,6 +131,23 @@ describe("mobile transcript inline UI", () => {
 		expect(readInlineUiMessages(overlay(placements), [entry("Fallback")])).toBeUndefined();
 	});
 
+	it.each([
+		{ ...actions, url: "https://example.org" },
+		{ ...actions, items: [{ label: "Both", prompt: "Yes", target: "projects" }] },
+		{ ...actions, items: [{ label: "Unknown", target: "settings:unknown" }] },
+		{ ...actions, items: [{ label: "Long", prompt: "🌐".repeat(129) }] },
+		{ ...actions, items: Array(9).fill(actions.items[0]) },
+		{ ...preferences, fields: [{ ...preferences.fields[0], options: ["Short", " Short "] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[0], default: "Unknown" }] },
+		{ ...preferences, fields: [{ ...preferences.fields[1], default: ["Design", "Design"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], options: ["A", "B"] }] },
+		{ ...preferences, fields: [{ ...preferences.fields[2], id: " constructor " }] },
+		{ ...preferences, fields: [...preferences.fields, { ...preferences.fields[2], id: " notes " }] },
+		{ ...preferences, submitLabel: "X".repeat(65) },
+	])("falls back to prose on malformed v1 reply %j", payload => {
+		expect(readInlineUiMessages(overlay([{ offset: 0, payload }]), [entry("Fallback")])).toBeUndefined();
+	});
+
 	it("keeps zero, duplicate and end offsets without losing intervening prose", () => {
 		const decoded = readInlineUiMessages(overlay([
 			{ offset: 0, payload: bar },
@@ -184,6 +209,92 @@ describe("live session inline UI negotiation", () => {
 			await settleStream();
 		});
 	}
+
+	const button = (name: string | RegExp) => screen.getByRole("button", { name });
+	const composer = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+	const commands = () => fetchJson.mock.calls.filter(([url]) => url.endsWith("/command"))
+		.map(([, options]) => JSON.parse(String(options?.body)));
+	const replies = { ...projection, inline_ui: overlay([{ offset: 0, payload: actions }, { offset: 0, payload: preferences }]) };
+	const openReplies = async () => {
+		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&have=`);
+		await emit(replies);
+		return emit;
+	};
+
+	it("stages editable prompts, never parses a command or submits on Enter, and preserves the ordinary draft", async () => {
+		await openReplies();
+		fireEvent.change(composer(), { target: { value: "124 draft" } });
+		expect(fireEvent.keyDown(composer(), { key: "1" })).toBe(true);
+		expect(screen.queryByRole("link", { name: /Projects/ })).toBeNull();
+		expect(screen.getByText("Projects").parentElement?.textContent).toContain("Desktop only");
+		fireEvent.click(button("Example"));
+		expect(composer().value).toBe("/usage");
+		expect(screen.queryByRole("dialog")).toBeNull();
+		fireEvent.change(composer(), { target: { value: "/usage $example" } });
+		expect(fireEvent.keyDown(composer(), { key: "Enter" })).toBe(true);
+		fireEvent.click(button("Close reply"));
+		expect(composer().value).toBe("124 draft");
+		fireEvent.click(button("Example"));
+		expect(composer().value).toBe("/usage $example");
+		expect(commands()).toEqual([]);
+		await act(async () => { fireEvent.click(button("send")); });
+		expect(commands()).toEqual([expect.objectContaining({ op: "prompt", text: "/usage $example", inline_ui: true })]);
+		expect(commands()[0]).not.toHaveProperty("expand_skills");
+		expect(commands()[0]).not.toHaveProperty("images");
+		expect(composer().value).toBe("124 draft");
+		expect(button(/Reply cards · 1/)).toBeTruthy();
+	});
+
+	it("seeds visible defaults once, keeps edits across disclosure and picker, and sends only reviewed answers", async () => {
+		const emit = await openReplies();
+		const selected = (role: "radio" | "checkbox", name: string) => screen.getByRole(role, { name, checked: true });
+		fireEvent.click(button("Review reply"));
+		expect(composer().readOnly).toBe(true);
+		expect(composer().value).toBe("Brief:\n- Length: Short\n- Topics: Design\n- Notes: A sample");
+		fireEvent.click(button("Close reply"));
+		fireEvent.click(selected("radio", "Short"));
+		fireEvent.click(selected("checkbox", "Design"));
+		fireEvent.click(button(/Notes.*A sample/));
+		expect(document.activeElement).toBe(composer());
+		fireEvent.change(composer(), { target: { value: "" } });
+		fireEvent.keyDown(composer(), { key: "Escape" });
+		fireEvent.click(button("Brief"));
+		await emit({ ...replies, version: 2 });
+		fireEvent.click(button(/Reply cards · 2/));
+		const sheet = within(screen.getByRole("dialog"));
+		expect((sheet.getByRole("button", { name: "Review reply" }) as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.click(sheet.getByRole("radio", { name: "Long", checked: false }));
+		fireEvent.click(sheet.getByRole("checkbox", { name: "Research", checked: false }));
+		fireEvent.click(sheet.getByRole("checkbox", { name: "Design", checked: false }));
+		fireEvent.click(sheet.getByRole("button", { name: /Notes.*optional/ }));
+		expect(composer().value).toBe("");
+		fireEvent.change(composer(), { target: { value: "  More detail  " } });
+		expect((button("send") as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.click(button("Review reply"));
+		const expected = "Brief:\n- Length: Long\n- Topics: Research, Design\n- Notes: More detail";
+		expect(composer().value).toBe(expected);
+		expect(commands()).toEqual([]);
+		await act(async () => { fireEvent.click(button("send")); });
+		expect(commands()).toEqual([expect.objectContaining({ op: "prompt", text: expected })]);
+	});
+
+	it("preempts staging for approvals, preserves prior selections, and retracts withdrawn sources", async () => {
+		const emit = await openReplies();
+		fireEvent.change(composer(), { target: { value: "ordinary" } });
+		fireEvent.click(screen.getByRole("radio", { name: "Long" }));
+		fireEvent.click(button("Example"));
+		await emit({ ...replies, pending_count: 1, pending: { request_id: "test", kind: "approval", title: "Review", detail: "Demo", options: [], secret: false, question_index: 0, question_total: 1 } });
+		expect(composer().value).toBe("ordinary");
+		expect((button("Example") as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.queryByRole("button", { name: /Reply cards/ })).toBeNull();
+		await emit(replies);
+		expect(screen.getByRole("radio", { name: "Long", checked: true })).toBeTruthy();
+		fireEvent.click(button("Example"));
+		await emit(projection);
+		expect(composer().value).toBe("ordinary");
+		expect(screen.queryByRole("button", { name: /Reply cards/ })).toBeNull();
+		expect(commands()).toEqual([]);
+	});
 
 	it("renders exact overlay text through SSE and returns to source on a full repaint without it", async () => {
 		const emit = await openSession(`${path}?steer_journal_order=1&inline_ui=1&have=`);
