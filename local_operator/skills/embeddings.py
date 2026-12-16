@@ -412,9 +412,6 @@ class ApiEmbedder:
             await self._client.aclose()
 
 
-_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-
-
 def default_backend_from_env(
     get_credential: Callable[[str], str | None],
     base_url: str | None = None,

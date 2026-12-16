@@ -18,6 +18,7 @@ from local_operator.env import (
     DEFAULT_OPENROUTER_API_BASE,
     EnvConfig,
     get_env_config,
+    normalize_http_base_url,
     normalize_openrouter_api_base,
     resolve_openrouter_api_base,
 )
@@ -47,6 +48,7 @@ def test_env_config_reads_openrouter_api_base(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
     assert EnvConfig().openrouter_api_base is None
     assert get_env_config().openrouter_api_base is None
+    assert normalize_openrouter_api_base is normalize_http_base_url
     assert resolve_openrouter_api_base() == DEFAULT_OPENROUTER_API_BASE
 
     # Exact path (including /api/v1) is preserved verbatim without rewriting.
@@ -355,3 +357,160 @@ def test_openrouter_client_and_aux_paths_honor_openrouter_api_base(
         mock_get.return_value.json.return_value = {"data": []}
         default_client.list_models()
         assert mock_get.call_args.args[0] == f"{DEFAULT_OPENROUTER_API_BASE}/models"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_classification_vendor_fails_closed_on_custom_base(
+    config_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``OpenRouterVendor`` must never contact ``openrouter.ai`` when OpenRouter is overridden."""
+    from local_operator.classification.cascade import resolve_vendor
+    from local_operator.classification.types import (
+        DecisionRequest,
+        DecisionVendorError,
+        Question,
+    )
+    from local_operator.classification.vendors import (
+        OpenRouterVendor,
+        has_local_fallback,
+    )
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret-never-leak")
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
+
+    sent_urls: list[str] = []
+
+    def _boom_handler(request: httpx.Request) -> httpx.Response:
+        sent_urls.append(str(request.url))
+        raise AssertionError(f"unexpected outbound classification request to {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_boom_handler)) as client:
+        vendor = OpenRouterVendor(config_root, client=client)
+
+        # Control: on the default OpenRouter base (unset or explicitly canonical),
+        # credential resolution and local fallback probe both succeed.
+        cred_default = await vendor.credential(config_root)
+        assert cred_default is not None
+        assert cred_default.get_secret_value() == "sk-or-secret-never-leak"
+        assert has_local_fallback([vendor], config_root) is True
+
+        monkeypatch.setenv("OPENROUTER_API_BASE", f"{DEFAULT_OPENROUTER_API_BASE}/")
+        assert await vendor.credential(config_root) is not None
+        assert has_local_fallback([vendor], config_root) is True
+
+        # Redirected via OPENROUTER_API_BASE: even a vendor that already memoized
+        # a credential must fail closed with zero outbound requests.
+        monkeypatch.setenv("OPENROUTER_API_BASE", "http://127.0.0.1:18080/api/v1")
+        assert await vendor._resolve_key(config_root) == (None, None)
+        assert await vendor.credential(config_root) is None
+        assert has_local_fallback([vendor], config_root) is False
+        assert has_local_fallback([OpenRouterVendor(config_root)], config_root) is False
+        assert await resolve_vendor(config_root, {"vendor": "openrouter"}, client=client) is None
+
+        req = DecisionRequest(
+            state={"request": "test prompt that must not leave sandbox"},
+            questions=(
+                Question(
+                    id="q1",
+                    kind="choice",
+                    instructions="Pick one",
+                    criteria={"a": "Option A", "b": "Option B"},
+                ),
+            ),
+        )
+        with pytest.raises(DecisionVendorError) as exc_info:
+            await vendor.decide(req, timeout_s=2.0)
+        assert exc_info.value.kind == "auth"
+        assert exc_info.value.status == 401
+        assert exc_info.value.attempts == 0
+
+        # Redirected via OPENROUTER_BASE_URL fails closed the same way.
+        monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+        monkeypatch.setenv("OPENROUTER_BASE_URL", "http://127.0.0.1:18081/v1")
+        assert await vendor._resolve_key(config_root) == (None, None)
+        assert await vendor.credential(config_root) is None
+        assert has_local_fallback([vendor], config_root) is False
+
+    assert sent_urls == []
+
+
+def test_discovery_cached_available_models_scopes_openrouter_cache_by_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``cached_available_models`` aligns with ``available_models`` on custom OpenRouter bases."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
+
+    public_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "public/default-model",
+                        "name": "Public Default Model",
+                        "context_length": 128000,
+                    }
+                ]
+            },
+        )
+    )
+    shim_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "shim/only-model",
+                        "name": "Shim Only Model",
+                        "context_length": 32000,
+                    }
+                ]
+            },
+        )
+    )
+
+    # 1. Populate the default public OpenRouter listing cache.
+    with httpx.Client(transport=public_transport) as http:
+        live_pub, status_pub = discovery.available_models(
+            "openrouter", api_key="sk-or-pub", cache_dir=cache_dir, client=http
+        )
+    assert status_pub == "ok"
+    assert any(row.id == "public/default-model" for row in live_pub)
+
+    # 2. Switch OPENROUTER_API_BASE to a local shim: cached_available_models must
+    #    NOT leak public/default-model from openrouter.listing.json.
+    monkeypatch.setenv("OPENROUTER_API_BASE", "http://127.0.0.1:18080/api/v1/")
+    before_rows, before_status = discovery.cached_available_models(
+        "openrouter", cache_dir=cache_dir
+    )
+    assert before_status == "static"
+    assert not any(row.id == "public/default-model" for row in before_rows)
+
+    # 3. Populate the shim's endpoint-scoped cache via available_models.
+    with httpx.Client(transport=shim_transport) as http:
+        live_shim, status_shim = discovery.available_models(
+            "openrouter", api_key="sk-or-shim", cache_dir=cache_dir, client=http
+        )
+    assert status_shim == "ok"
+    assert [row.id for row in live_shim] == ["shim/only-model"]
+
+    # 4. cached_available_models hits the shim's endpoint-scoped cache and keeps
+    #    the public OpenRouter rows isolated.
+    cached_shim, cached_shim_status = discovery.cached_available_models(
+        "openrouter", cache_dir=cache_dir
+    )
+    assert cached_shim_status == "cached"
+    assert [row.id for row in cached_shim] == ["shim/only-model"]
+
+    # 5. Unsetting OPENROUTER_API_BASE returns the public cache cleanly without shim rows.
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    cached_pub, cached_pub_status = discovery.cached_available_models(
+        "openrouter", cache_dir=cache_dir
+    )
+    assert cached_pub_status == "cached"
+    assert any(row.id == "public/default-model" for row in cached_pub)
+    assert not any(row.id == "shim/only-model" for row in cached_pub)

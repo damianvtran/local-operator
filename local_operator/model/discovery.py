@@ -65,6 +65,7 @@ from local_operator.model.registry import ModelInfo, static_models
 from local_operator.providers.registry import (
     AGGREGATOR_PROVIDERS,
     PROVIDER_REGISTRY,
+    ProviderDefinition,
     WireFormat,
     credential_provider_id,
     get_provider_definition,
@@ -2485,6 +2486,23 @@ def cached_available_models(
     return _with_catalogue_efforts(provider_id, rows, cache_dir), status
 
 
+def _openrouter_custom_endpoint(definition: ProviderDefinition, resolved_base: str) -> str | None:
+    """Return the normalized non-default OpenRouter base URL, or ``None``.
+
+    Shared by :func:`_cached_available_models` and :func:`_available_models` so
+    both read and write the exact same endpoint-scoped cache key whenever
+    ``OPENROUTER_API_BASE`` / ``OPENROUTER_BASE_URL`` (or an explicit
+    ``base_url`` override) redirects OpenRouter away from its public default.
+    """
+    if definition.id != "openrouter":
+        return None
+    normalized = resolved_base.rstrip("/")
+    default_base = (definition.base_url or "").rstrip("/")
+    if not normalized or normalized == default_base:
+        return None
+    return normalized
+
+
 def _cached_available_models(
     provider_id: str,
     *,
@@ -2576,6 +2594,13 @@ def _cached_available_models(
             # endpoint-scoped document name would name a file nothing writes.
             return merge_models(rows, None), "static"
         key = endpoint_cache_key(key, endpoint)
+    elif definition.id == "openrouter":
+        from local_operator.providers.local import endpoint_cache_key, resolve_base_url
+
+        endpoint = resolve_base_url(definition.id, override=base_url, values=values)
+        custom_openrouter = _openrouter_custom_endpoint(definition, endpoint)
+        if custom_openrouter is not None:
+            key = endpoint_cache_key(key, custom_openrouter)
     listing = peek_listing(key, cache_dir=cache_dir)
     capture = listing_capture_version(storage_id)
     live_rows = _rows_from_payload(listing.payload, capture)
@@ -2908,13 +2933,16 @@ def _available_models(
         account_id=account_id,
         host_scoped=bool(is_oauth and definition.oauth_base_url),
     )
-    if definition.local_setup or (
-        definition.id == "openrouter"
-        and resolved_base.rstrip("/") != (definition.base_url or "").rstrip("/")
-    ):
+    if definition.local_setup:
         from local_operator.providers.local import endpoint_cache_key
 
         key = endpoint_cache_key(key, resolved_base)
+    else:
+        custom_openrouter = _openrouter_custom_endpoint(definition, resolved_base)
+        if custom_openrouter is not None:
+            from local_operator.providers.local import endpoint_cache_key
+
+            key = endpoint_cache_key(key, custom_openrouter)
     if definition.wire == "bedrock":
         # Per Region AND per connection: a listing depends on the source
         # Region and on what that identity may list, so one shared document

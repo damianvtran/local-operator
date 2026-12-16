@@ -122,14 +122,16 @@ def resolve_radient_api_base_url(configured: Optional[str] = None) -> str:
 DEFAULT_OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 
 
-def normalize_openrouter_api_base(value: Optional[str]) -> Optional[str]:
-    """Return a validated, stripped OpenRouter ``http(s)`` base URL, or ``None``.
+def normalize_http_base_url(value: Optional[str]) -> Optional[str]:
+    """Return a validated, stripped ``http(s)`` base URL without trailing slash, or ``None``.
 
-    Preserves the caller's path verbatim (for example ``/api/v1`` or ``/v1`` on
-    a local shim like ``http://127.0.0.1:18080/api/v1``) while stripping
-    surrounding whitespace and trailing slashes. Rejects blank, malformed,
-    credential-bearing, query/fragment-bearing, or non-HTTP(S) values so bad
-    env overrides fail closed to :data:`DEFAULT_OPENROUTER_API_BASE`.
+    Shared across SDK/provider base-URL environment overrides
+    (``ANTHROPIC_BASE_URL``, ``OPENAI_BASE_URL``, ``OPENROUTER_API_BASE``,
+    ``OPENROUTER_BASE_URL``). Preserves the caller's path verbatim (for example
+    ``/api/v1`` or ``/v1`` on a local shim like ``http://127.0.0.1:18080/api/v1``)
+    while stripping surrounding whitespace and trailing slashes. Rejects blank,
+    malformed, credential-bearing, query/fragment-bearing, or non-HTTP(S) values
+    so bad env overrides fail closed to the provider's default endpoint.
     """
     if not value:
         return None
@@ -158,6 +160,10 @@ def normalize_openrouter_api_base(value: Optional[str]) -> Optional[str]:
     return stripped.rstrip("/")
 
 
+#: Backwards-compatible name for :func:`normalize_http_base_url` on OpenRouter paths.
+normalize_openrouter_api_base = normalize_http_base_url
+
+
 def resolve_openrouter_api_base(configured: Optional[str] = None) -> str:
     """Resolve the OpenRouter API base URL a caller should address.
 
@@ -166,13 +172,13 @@ def resolve_openrouter_api_base(configured: Optional[str] = None) -> str:
     override used by evaluation workers), then :data:`DEFAULT_OPENROUTER_API_BASE`.
     Trailing slashes are stripped without rewriting caller-supplied paths.
     """
-    explicit = normalize_openrouter_api_base(configured)
+    explicit = normalize_http_base_url(configured)
     if explicit:
         return explicit
     env_override = get_env_config().openrouter_api_base
     if env_override:
         return env_override
-    sdk_override = normalize_openrouter_api_base(os.getenv("OPENROUTER_BASE_URL"))
+    sdk_override = normalize_http_base_url(os.getenv("OPENROUTER_BASE_URL"))
     if sdk_override:
         return sdk_override
     return DEFAULT_OPENROUTER_API_BASE

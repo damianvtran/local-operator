@@ -28,7 +28,6 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 import uuid
 from collections.abc import (
     AsyncGenerator,
@@ -47,6 +46,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from pydantic import BaseModel, SecretStr
 
+from local_operator.env import normalize_http_base_url
 from local_operator.harness.request_admission import RequestAdmission
 from local_operator.harness.types import (
     AbortSignal,
@@ -3943,7 +3943,7 @@ def configure_model(
         if base_url:
             spec = spec.model_copy(update={"base_url": base_url})
     elif canonical == "openrouter" and env_config is not None:
-        base_url = _validated_http_base_url(getattr(env_config, "openrouter_api_base", None))
+        base_url = normalize_http_base_url(getattr(env_config, "openrouter_api_base", None))
         if base_url:
             spec = spec.model_copy(update={"base_url": base_url})
 
@@ -4001,49 +4001,14 @@ def _resolve_env_base_url(canonical: str) -> str | None:
 
     cred_provider = credential_provider_id(canonical)
     if cred_provider == "anthropic":
-        return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
     if cred_provider == "openai":
-        return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("OPENAI_BASE_URL"))
     if cred_provider == "openrouter":
-        return _validated_http_base_url(
+        return normalize_http_base_url(
             os.environ.get("OPENROUTER_API_BASE")
-        ) or _validated_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
+        ) or normalize_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
     return None
-
-
-def _validated_http_base_url(raw: str | None) -> str | None:
-    """Return a stripped ``http(s)`` base URL without trailing slash, or ``None``.
-
-    Used for ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` SDK overrides so
-    malformed, unroutable, or non-HTTP(S) env values (missing host, invalid
-    port, userinfo, query, or fragment) are ignored rather than corrupting
-    default :class:`ModelSpec` endpoints.
-    """
-    if not raw:
-        return None
-    stripped = raw.strip()
-    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        return None
-    if "?" in stripped or "#" in stripped:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(stripped)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if not parsed.hostname:
-        return None
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return None
-    if parsed.netloc.endswith(":"):
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-    if parsed.query or parsed.fragment:
-        return None
-    return stripped.rstrip("/")
 
 
 OPENAI_USE_MAX_CONTEXT_WINDOW = True
