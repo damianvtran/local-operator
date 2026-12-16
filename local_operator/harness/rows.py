@@ -595,6 +595,8 @@ def is_internal_transcript_notice(custom_type: Any) -> bool:
     )
 
     return custom_type in (
+        # A fork's one-shot instruction belongs to the model, not the live transcript.
+        "fork_boundary",
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
         SESSION_MODEL_SWITCH_MESSAGE_TYPE,
         TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,
@@ -2350,6 +2352,17 @@ def sessions_row_summary(args: Mapping[str, object]) -> str:
             if window:
                 parts.append(window)
         return " · ".join(parts)
+    if op in ("goal", "loop"):
+        # This is a request, not its outcome: in particular a start may be
+        # refused. Keep the action visible even when the objective is clipped.
+        if op == "loop" and args.get("stop") is True:
+            return "loop · stop"
+        if op == "loop" and "iterations" in args:
+            return f"loop · start · ×{_sessions_scalar(args['iterations']) or '?'}"
+        if "prompt" in args:
+            action = "set" if op == "goal" else "start"
+            return f"{op} · {action} · {_sessions_scalar(args['prompt']) or '?'}"
+        return f"{op} · status"
     if op == "move":
         # THE DESTINATION IS THE DISCRIMINATOR (UX round 2, U11): a move and a
         # cancel (``cwd='.'``) painted the same bare ``move``. The raw argument,

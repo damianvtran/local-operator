@@ -434,12 +434,13 @@ def test_the_first_login_routes_to_her_and_arms_the_greeting(tmp_path: Path) -> 
     the rebuild after ``/login`` runs on the shipped path, the seam the U1
     defect skipped. Nothing here reaches the internet: the child's egress is
     refused on loopback (see ``_EgressRefuser``), which is what keeps the leg
-    off a third party's network and its timing off that network's mood. The
-    key is a stub, so the provider refuses it; what the leg asserts is the pair
-    of durable facts the fire and the once-only guard hang off — the
-    ``aida-greeting`` row in her wake index and the ledger stamp — and those
-    land before any provider answer matters. The delivery itself is covered by
-    the engine tests and QA's live walk.
+    off a third party's network and its timing off that network's mood. Because
+    the endpoint is closed, ``key_check`` fails open on the unreachable host
+    and the greeting turn itself cannot deliver — so what the leg asserts is
+    the pair of durable facts the arm sequence writes (the ``aida-greeting``
+    row in her wake index and the ``onboarding.json`` TUI greeting record) AND
+    that ``greeted_at`` / ``delivered`` is NEVER burned on a disconnected
+    endpoint. Delivery itself is covered by the engine tests and QA's live walk.
     """
     child = _TuiChild(tmp_path)
     root = tmp_path / ".local-operator"
@@ -453,27 +454,60 @@ def test_the_first_login_routes_to_her_and_arms_the_greeting(tmp_path: Path) -> 
         ledger = root / "aida" / "onboarding.json"
         deadline = time.monotonic() + _PAINT_DEADLINE
         armed = False
-        stamped = False
+        ledger_recorded = False
+        settled_failed = False
+        prematurely_stamped = False
         gone_since: float | None = None
         while time.monotonic() < deadline:
-            child.drain(0.5)
+            child.drain(0.2)
             if state.exists():
-                session_id = json.loads(state.read_text()).get("session_id")
-                entry = root / "wakes" / f"{session_id}.json"
-                if entry.exists() and "aida-greeting" in entry.read_text():
-                    armed = True
-            # The stamp trails the row by ~2 ms measured, but the writer is the
-            # app's own arm sequence, not this test's, so BOTH facts are polled
-            # inside the deadline (QA round 2, Q2: a single-shot read here
-            # slipped inside that window under fleet load while the product was
-            # correct — row armed, stamp not yet written).
+                try:
+                    session_id = json.loads(state.read_text()).get("session_id")
+                except ValueError:
+                    session_id = None
+                if session_id:
+                    entry = root / "wakes" / f"{session_id}.json"
+                    if entry.exists() and "aida-greeting" in entry.read_text():
+                        armed = True
+            # ``mark_greeted`` writes ``greeting.state == "armed"`` and
+            # ``greeting.armed_at`` right after arming the wake (never stamping
+            # ``greeted_at`` before actual delivery). If the due-now greeting
+            # turn already ran against ``_EgressRefuser`` and failed before a
+            # poll lap saw ``armed``, ``_settle_aida_greeting_turn`` reverts
+            # ``state`` to ``"requested"`` with ``failed_at`` + ``last_error``
+            # while still leaving ``greeted_at`` unset.
             if ledger.exists():
                 try:
-                    if json.loads(ledger.read_text()).get("greeted_at") is not None:
-                        stamped = True
+                    data = json.loads(ledger.read_text())
                 except ValueError:
-                    pass  # a torn read mid-write; the next lap re-reads
-            if armed and stamped:
+                    data = None  # a torn read mid-write; the next lap re-reads
+                if isinstance(data, dict):
+                    greeting = data.get("greeting")
+                    if data.get("greeted_at") is not None or (
+                        isinstance(greeting, dict)
+                        and (
+                            greeting.get("state") == "delivered"
+                            or greeting.get("delivered_at") is not None
+                        )
+                    ):
+                        prematurely_stamped = True
+                    if isinstance(greeting, dict) and greeting.get("surface") == "tui":
+                        g_state = greeting.get("state")
+                        if (
+                            g_state == "armed"
+                            and isinstance(greeting.get("armed_at"), int)
+                            and isinstance(greeting.get("requested_at"), int)
+                        ):
+                            ledger_recorded = True
+                        elif (
+                            g_state == "requested"
+                            and isinstance(greeting.get("requested_at"), int)
+                            and isinstance(greeting.get("failed_at"), int)
+                            and bool(greeting.get("last_error"))
+                        ):
+                            ledger_recorded = True
+                            settled_failed = True
+            if (armed and ledger_recorded) or settled_failed:
                 break
             # A GONE CHILD IS CHECKED AFTER the facts, never before: everything
             # the arm sequence writes is durable before the process ends, so a
@@ -491,13 +525,17 @@ def test_the_first_login_routes_to_her_and_arms_the_greeting(tmp_path: Path) -> 
                         f"still has no aida-greeting row\n{child.diagnosis(root)}\n"
                         f"{child.screen()[-2000:]}"
                     )
-        assert armed, (
+        assert not prematurely_stamped, (
+            "onboarding.json prematurely marked the greeting delivered/greeted_at "
+            f"against a refused endpoint\n{child.diagnosis(root)}\n{child.screen()[-2000:]}"
+        )
+        assert armed or settled_failed, (
             "the wake index never carried an aida-greeting row (the login leg stalled "
             f"with its durable facts unwritten)\n{child.diagnosis(root)}\n{child.screen()[-2000:]}"
         )
-        assert stamped, (
-            f"the row armed but the ledger never stamped greeted_at\n{child.diagnosis(root)}\n"
-            f"{child.screen()[-2000:]}"
+        assert ledger_recorded, (
+            "the row armed but onboarding.json never recorded the TUI greeting arm/retry "
+            f"state\n{child.diagnosis(root)}\n{child.screen()[-2000:]}"
         )
     finally:
         child.reap()

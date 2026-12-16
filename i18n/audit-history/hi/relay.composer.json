@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "relay.composer",
-  "history_sha256": "61e2b9c91f404174e44606e6925b8487d47305797d277d8930236cd42f184657",
+  "history_sha256": "25090fb12e9d7c180f98ed35f8b1090dac61d5561130a34f34ba4beb947395f5",
   "entries": [
     {
       "locale": "hi",
@@ -103,6 +103,33 @@
       },
       "status": "passed",
       "note": "Wave S8 queue-then-steer rename, backend (branch feat/tui-send-chords at ae5669467, English source in 3b2bc7423, translated strings audited while still uncommitted, 2026-11-11): 3 keys in this namespace: relay.composer.delivery.both (changed), relay.composer.delivery.both_hint (changed), relay.composer.delivery.both_chip (new). Translator: task subagent tr8-hi (lopdev manager session 2405ebc40b47; one agent per locale, independent contexts; no i18n-translator role exists on this machine); anthropic/claude-sonnet-5-5 (model the harness reported for the tr8-hi job). Auditor: codex MCP server mcp__codex_codex (independent of the translator, different model family, sandbox read-only, no checkout access; the English source, context sidecar and the translated strings were pasted into the prompt); model gpt-5.6-sol (served; the account refused gpt-6.1-terra, gpt-5.2 and gpt-5.2-codex as unsupported before this model answered). The same audit prompts also carried the matching desktop (local-operator-ui) keys; only backend keys are recorded in this row. Audit rounds for hi until PASS: round 1 PASS, 0 blocker/major at the final round. keys_audited counts only this wave's keys. This is an independent cross-family audit of exactly these keys, not a full-file audit and not a human review; `status: passed` records the auditor's final verdict. No second independent audit: copy is not high-visibility/safety; no second_audit field."
+    },
+    {
+      "locale": "hi",
+      "namespace": "relay.composer",
+      "source_sha256": "629b6624146a86d2e259416334f6f4087dacb1593e4209954fbb966a2f16b016",
+      "target_sha256": "e3cfd5496bdc47d4a771740446f802a7b700e7beb9a0d18ac4ebf19eda3a4585",
+      "context_sha256": "edec0833e3cf7db5294b64436d064ffb084a4b8d514055b774c413f5400ebbab",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "31097182a148",
+        "job": "f5be15a76739",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "2f1e8b182135",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "R1: 8 inline_reply additions; prior values byte-identical. Review ≠ send or approval. ICU, register, RTL and width checks passed. Evidence: i18n/audits/evidence/hi/relay.composer/inline-replies-2f1e8b182135/record.json"
     }
   ]
 }

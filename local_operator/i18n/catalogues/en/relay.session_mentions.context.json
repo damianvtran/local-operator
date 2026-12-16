@@ -1,0 +1,38 @@
+{
+  "relay.session_mentions.copy_id_label": {
+    "role": "accessible button label",
+    "tone": "Imperative verb phrase, no trailing period.",
+    "maxCells": 48,
+    "note": "Accessible label for the copy button beside a session id inside an inline session mention's hover card. {id} is an opaque session identifier; never translate it."
+  },
+  "relay.session_mentions.open_hint": {
+    "role": "hover card helper text",
+    "tone": "Short imperative hint, no trailing period.",
+    "maxCells": 36,
+    "note": "Shown inside an inline session mention's hover card when the cited session is not currently in the live session list (older, archived, or not yet loaded). Works for pointer click, touch tap, and keyboard activation."
+  },
+  "relay.session_mentions.pill_label": {
+    "role": "accessible button label",
+    "tone": "Concise action phrase with live status in parentheses.",
+    "maxCells": 80,
+    "note": "Accessible label (aria-label) for an inline session-mention pill inside assistant prose when the target session has a known live status. {name} is the session title and {status} is an already-localized status word (e.g. Working, Idle, Waiting for you)."
+  },
+  "relay.session_mentions.pill_label_current": {
+    "role": "accessible button label",
+    "tone": "Session title followed by parenthetical state.",
+    "maxCells": 80,
+    "note": "Accessible label for an inline session-mention pill that refers to the session the user is already viewing (clicking is a no-op). {name} is the session title."
+  },
+  "relay.session_mentions.pill_label_unknown": {
+    "role": "accessible button label",
+    "tone": "Concise action phrase, no trailing period.",
+    "maxCells": 64,
+    "note": "Accessible label for an inline session-mention pill when the target session is not in the live session list so no live status is known. {name} is the fallback session label or short id."
+  },
+  "relay.session_mentions.remote_device": {
+    "role": "hover card metadata badge",
+    "tone": "Short preposition plus device name.",
+    "maxCells": 40,
+    "note": "Metadata line in an inline session mention's hover card indicating a mesh/remote session hosted on another device (e.g. 'On MacBook Pro'). {device} is the owner device name; do not translate it."
+  }
+}

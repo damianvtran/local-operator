@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -189,6 +190,118 @@ def test_a_remote_row_carries_the_peer_s_claim_or_null(
     for session_id in ("c" * 12, "d" * 12, "e" * 12):
         assert "last_user_at" in rows[session_id], rows[session_id]
         assert rows[session_id]["last_user_at"] is None, rows[session_id]
+
+
+@pytest.mark.parametrize("seed", [0, 2])
+def test_status_only_rows_follow_the_index_until_the_next_full_projection(listing, seed) -> None:
+    from local_operator.asks import store
+    from local_operator.mobile.daemon import _apply_status_meta, _entry_list_sig
+    from local_operator.mobile.types import PendingAskWire
+
+    daemon, sessions = listing
+    sid = "aaaaaaaaaaaa"
+    _transcript(sessions / sid, [])
+    _live(daemon, _record(sid, 201, busy=True), streaming=True)
+    entry = daemon.table.entries[201]
+    projection = entry.projection
+    assert projection is not None
+    projection.asks_open = seed
+    projection.asks = [PendingAskWire(created_at=900)] if seed else None
+    assert _rows(daemon)[sid]["asks_open"] == seed
+
+    for count in (0, 2, 1, 0):
+        asks = [
+            {"ask_id": f"q{i}", "status": "open", "created_at": 100 + i, "questions": []}
+            for i in range(count)
+        ]
+        store.write_entry(sessions.parent, sid, cwd="/project", asks=asks)
+        assert _apply_status_meta(entry, {"pending": "ask" if count else None})
+        daemon.table.invalidate_merged_summaries()
+        row = _rows(daemon)[sid]
+        assert row["running"] and row["streaming"]
+        assert "_status_only" not in row
+        assert row["asks_open"] == count
+        assert row.get("ask_opened_at_ms") == (99 + count if count else None)
+
+    # Even an identical full frame restores live authority: 0 over a stale
+    # positive index, or a fresh ask arriving ahead of its index write.
+    if not seed:
+        store.write_entry(
+            sessions.parent, sid, cwd="/project", asks=[{"ask_id": "old", "status": "open"}]
+        )
+        assert _rows(daemon)[sid]["asks_open"] == 1
+    before = _entry_list_sig(entry)
+    entry.projection = replace(projection)
+    assert _entry_list_sig(entry) != before
+    daemon.table.invalidate_merged_summaries()
+    assert _rows(daemon)[sid]["asks_open"] == seed
+
+
+def test_status_only_keeps_known_asks_on_failed_index_reads(listing, monkeypatch):
+    from local_operator.asks import store
+    from local_operator.mobile.daemon import _apply_status_meta
+    from local_operator.mobile.types import PendingAskWire
+
+    daemon, sessions = listing
+    root = sessions.parent
+    sid = "aaaaaaaaaaaa"
+    _transcript(sessions / sid, [])
+    _live(daemon, _record(sid, 201, busy=True), streaming=True)
+    entry = daemon.table.entries[201]
+    projection = entry.projection
+    assert projection is not None
+    projection.asks_open = 2
+    projection.asks = [PendingAskWire(created_at=900)]
+    assert _apply_status_meta(entry, {"pending": "ask"})
+    path = store.write_entry(root, sid, cwd="/project", asks=[{"status": "open"}])
+    assert path is not None
+    for corrupt in ("{bad json", json.dumps({"schema": store.INDEX_SCHEMA, "asks": None})):
+        path.write_text(corrupt, encoding="utf-8")
+        row = _rows(daemon)[sid]
+        assert (row["asks_open"], row.get("ask_opened_at_ms")) == (2, 900)
+
+    # A successful partial answer is newer than the frozen full frame.
+    store.write_entry(root, sid, cwd="/project", asks=[{"status": "open", "created_at": 100}])
+    assert _rows(daemon)[sid]["asks_open"] == 1
+    with monkeypatch.context() as patch:
+
+        def unavailable(*args, **kwargs):
+            raise PermissionError("ask directory unavailable")
+
+        patch.setattr(store._dir_cache(), "scan_entries", unavailable)
+        row = _rows(daemon)[sid]
+        assert (row["asks_open"], row["ask_opened_at_ms"]) == (1, 100)
+        entry.projection = replace(projection, asks_open=0, asks=None)
+        daemon.table.invalidate_merged_summaries()
+        assert _rows(daemon)[sid]["asks_open"] == 0
+
+
+def test_status_only_does_not_invent_legacy_counts_or_clear_on_inbox_failure(listing, monkeypatch):
+    from local_operator.mobile.daemon import _apply_status_meta
+    from local_operator.notifications import items
+
+    daemon, sessions = listing
+    for pid, sid, count in ((201, "legacy", None), (202, "modern", 2)):
+        _transcript(sessions / sid, [])
+        _live(daemon, _record(sid, pid, busy=True))
+        entry = daemon.table.entries[pid]
+        assert entry.projection is not None
+        entry.projection.asks_open = count
+        assert _apply_status_meta(entry, {"pending": None})
+
+    def unavailable(root, **kwargs):
+        raise OSError("index unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(items, "open_asks", unavailable)
+        rows = _rows(daemon)
+        assert "asks_open" not in rows["legacy"] and rows["modern"]["asks_open"] == 2
+        assert "_status_only" not in rows["modern"]
+    rows = _rows(daemon)
+    assert "asks_open" not in rows["legacy"] and rows["modern"]["asks_open"] == 0
+    # A failure after a successful empty read must not revive the stale two.
+    monkeypatch.setattr(items, "open_asks", unavailable)
+    assert _rows(daemon)["modern"]["asks_open"] == 0
 
 
 def test_running_is_not_residency_and_pins_follow_the_preference(listing) -> None:

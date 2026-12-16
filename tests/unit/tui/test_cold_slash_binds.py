@@ -287,6 +287,30 @@ async def test_team_pasted_and_entered_at_t0_on_a_cold_viewer_binds_then_runs(
 
 
 @pytest.mark.asyncio
+async def test_cold_loop_start_and_stop_reach_the_same_owner_once(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    land = asyncio.Event()
+    app, handle, server, engagements = _rig(isolated, monkeypatch, land=land)
+    try:
+        async with app.run_test(size=(110, 30)) as pilot:
+            session = await _boot(app, pilot)
+            await _paste_and_enter(app, pilot, "/loop verify staging")
+            assert session.is_cold and not app._loop_running
+            land.set()
+            assert await _until(pilot, lambda: "owner ran /loop" in _transcript_text(app))
+            await _paste_and_enter(app, pilot, "/loop --stop")
+            assert await _until(pilot, lambda: _transcript_text(app).count("owner ran /loop") == 2)
+            assert engagements == [1]
+            assert [
+                args[:2] for name, args, _ in handle.calls if name == "run_slash_authoritative"
+            ] == [("loop", "verify staging"), ("loop", "--stop")]
+            assert not app._loop_running
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
 async def test_agent_entered_at_t0_on_a_cold_viewer_binds_then_routes(
     isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

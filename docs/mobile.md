@@ -328,6 +328,15 @@ Screens, following branding.md §7's agent-output hierarchy:
   composer is deliberately not live there — there is no session to send to and
   a control that silently drops a typed sentence is worse than a reserved box.
 
+  **Fork point.** On the new branch only, the first visible user message written
+  after the fork carries `fork_point: true` at the top level of its existing
+  transcript entry. Render “Forked here” above that bubble only when
+  `kind === "user" && fork_point === true`. This optional display hint travels
+  with the same journal ID through live projections, deltas and history pages.
+  It adds no message, prompt text or parent ID. A page that misses the row has
+  no marker; neither a pinned opener nor a renamed conversation moves it.
+  Older owners may omit the hint. Peers never infer it from the viewer's disk.
+
   Older history is paged in as the reader scrolls: the transcript asks for the
   rows below the oldest row it HOLDS, and the daemon answers from the JOURNAL,
   in journal order — the rows a compaction dropped included, which the fold's

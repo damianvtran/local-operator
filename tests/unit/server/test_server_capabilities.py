@@ -145,6 +145,7 @@ async def test_the_stt_key_is_advertised_unconditionally(test_app_client):
     assert response.status_code == 200
     features = _features(response.json())
     assert features.get("stt", 0) >= 1
+    assert features.get("stt_receipts", 0) >= 1
 
 
 @pytest.mark.asyncio

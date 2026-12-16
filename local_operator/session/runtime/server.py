@@ -7713,6 +7713,28 @@ class RuntimeServer:
             attended.add("desktop")
         return frozenset(attended)
 
+    def attended_inline_ui_surface(self) -> tuple[str, bool] | None:
+        """Best attended surface and whether it supports ``inline-ui-v1``."""
+        desktop_conns = [
+            conn
+            for conn in self._clients.values()
+            if conn.kind == "attach"
+            and conn.surface == "desktop"
+            and self._desktop_lease_live(conn)
+        ]
+        if desktop_conns:
+            return ("desktop", any(conn.inline_ui for conn in desktop_conns))
+        if self._desktop_attach_recent() or self._desktop_record_shows_this_session():
+            return ("desktop", INLINE_UI_V1 in self._record.capabilities)
+        tui_conns = [
+            conn
+            for conn in self._clients.values()
+            if conn.kind == "attach" and conn.surface != "desktop"
+        ]
+        if tui_conns:
+            return ("tui", any(conn.inline_ui for conn in tui_conns))
+        return None
+
     def _note_attended(self) -> None:
         """Tell the session a local human surface just arrived (R-3's re-arm half).
 
@@ -8410,9 +8432,18 @@ class RuntimeServer:
                 first_beat = self._desktop_attach_seen <= 0.0
                 self._desktop_attach_seen = now
                 self._republish_detached()
-                if first_beat:
-                    # Only the FIRST beat of an attachment: a heartbeat every
-                    # few seconds must not become a reconcile every few seconds.
+                needs_onboarding_nudge = False
+                if not first_beat:
+                    probe_nudge = getattr(self._handle, "aida_onboarding_needs_nudge", None)
+                    if callable(probe_nudge):
+                        try:
+                            needs_onboarding_nudge = bool(probe_nudge())
+                        except Exception:  # noqa: BLE001
+                            needs_onboarding_nudge = False
+                if first_beat or needs_onboarding_nudge:
+                    # First beat of an attachment, or when Aida's onboarding
+                    # ledger holds an armable request written while this
+                    # runtime was already open (fixes 503-owner hang).
                     self._note_attended()
                 detail = "desktop lease renewed"
             elif op == "desktop_withdraw":
@@ -12350,6 +12381,9 @@ class RuntimeServer:
             jobs_running,
             subagents_running,
             subagents_queued,
+            # A partial answer leaves pending="ask". Ring the list for the
+            # changed index tally without adding anything to the wire frame.
+            getattr(proj, "asks_open", None),
         )
         frame = {
             "op": "status_meta",
@@ -12451,12 +12485,27 @@ class RuntimeServer:
         # per-connection frames are derived from ``ordinary`` on the loop after
         # the hop returns, so the wire bytes are unchanged.
         revision = self._switch_revision
+        # A forced repaint supersedes the gated daemon's previous status. Sample
+        # before the worker hop: a later mutation may already need another push.
+        gated = (
+            [c for c in recipients if c.kind == "daemon" and c.watch_gated_projections]
+            if force_unwatched
+            else []
+        )
+        baseline = self._status_meta_frame()[0] if gated else None
         ordinary = await asyncio.to_thread(self._projection_payload)
         if revision != self._switch_revision:
             # A worker may finish an old model's frame after the next switch
             # commits. Never publish that stale selection over its newer event.
             self._push_soon()
             return
+        if baseline is not None:
+            # If the queue moved during serialization, do not suppress either
+            # edge on the strength of a count we did not actually send.
+            if baseline[-1] != ordinary["data"].get("asks_open"):
+                baseline = None
+            for conn in gated:
+                conn.last_status_meta = baseline
         await asyncio.gather(
             *(self._send_to(conn, self._projection_frame(conn, ordinary)) for conn in recipients)
         )

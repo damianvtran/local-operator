@@ -10,12 +10,13 @@ from local_operator.harness_import.sources.omp import (
     PiFamilyAdapter,
     default_pi_agent_dir,
 )
+from local_operator.harness_import.titles import SOURCE_LABELS
 from local_operator.harness_import.types import MemoryRecord, SourceSession
 
 
 class PiAdapter(PiFamilyAdapter):
     source = "pi"
-    label = "Pi"
+    label = SOURCE_LABELS["pi"]
 
     def _agent_dir(self) -> Path | None:
         return default_pi_agent_dir()

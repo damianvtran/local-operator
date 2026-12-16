@@ -1695,12 +1695,9 @@ async def test_every_authoritative_slash_routes_to_owner_with_supported_images()
             arg = "coder inspect [Image #1]" if attachments else "value"
             app._run_slash_command(f"/{capability.command} {arg}", attachments)
             await pilot.pause()
-    # A legacy owner's loop classification cannot move the terminal's local
-    # source-bound scheduler to the owner (which explicitly refuses /loop).
+    # The owner's scheduler is shared with self-control and other viewers.
     assert [name for name, _, _ in routed] == [
-        capability.command
-        for capability in session.frontend_state.slash_capabilities
-        if capability.command != "loop"
+        capability.command for capability in session.frontend_state.slash_capabilities
     ]
     assert [(name, count) for name, _, count in routed if name in {"agent", "team"}] == [
         ("agent", 1),
@@ -15291,12 +15288,14 @@ async def test_a_desktop_pin_shows_in_the_tui_and_a_tui_pin_shows_on_the_desktop
                 if len(sidebar.entries) == 3 and sidebar._pins:
                     break
 
+            from local_operator.tui.widgets.session_sidebar import _RANK_PINNED
+
             sections = {entry.id: sidebar._section_of(entry) for entry in sidebar.entries}
             assert set(sections) == {api_id, chord_id, other_id}, sections
-            # 0 is `pinned`; the other two must be in ordinary sections, which is
-            # the half that catches a widget that decided everything was pinned.
-            assert sections[api_id] == 0
-            assert sections[chord_id] != 0 and sections[other_id] != 0
+            # `_RANK_PINNED` is `pinned`; the other two must be in ordinary sections,
+            # which is the half that catches a widget that decided everything was pinned.
+            assert sections[api_id] == _RANK_PINNED
+            assert sections[chord_id] != _RANK_PINNED and sections[other_id] != _RANK_PINNED
             painted = [kind for kind, _entry in sidebar._display_rows()]
             assert "header:pinned" in painted, painted
             assert sidebar._pins == (api_id,), "the section and the pin set disagree"

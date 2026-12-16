@@ -28,6 +28,11 @@ class GoalLoop:
         self.changed = changed
         self.checkpoint = checkpoint
         self.task: asyncio.Task[None] | None = None
+        # An idle stop is a real instruction too: invalidate an in-flight
+        # request to start even if no task has been reserved yet.
+        self.revision = 0
+        self._stop_requested = False
+        self._current: Callable[[], bool] | None = None
         self.state: dict[str, Any] = {"status": "idle", "completed": 0}
 
     @property
@@ -38,12 +43,34 @@ class GoalLoop:
         self.state.update(values)
         self.changed(dict(self.state))
 
+    def request_stop(self) -> None:
+        """Stop between iterations. A tool must not cancel or join its own turn."""
+        if not self.running:
+            raise ValueError("No loop is running")
+        self.revision += 1
+        self._stop_requested = True
+        self.publish(status="cancelled")
+
+    def should_stop(self) -> bool:
+        """Recheck at every admission, including after waiting behind a user turn."""
+        if not self._stop_requested and self._current is not None and not self._current():
+            self.request_stop()
+        return self._stop_requested
+
     async def cancel(self) -> None:
+        self.revision += 1
         if self.running:
-            assert self.task is not None
-            self.task.cancel()
+            task = self.task
+            assert task is not None
+            task.cancel()
             self.abort()
-            await asyncio.gather(self.task, return_exceptions=True)
+            await asyncio.gather(task, return_exceptions=True)
+            # Cancellation before the coroutine's first instruction skips
+            # even its finally. Do not overwrite a successor started meanwhile.
+            if self.task is task and self.state["status"] in {"running", "judging"}:
+                self.publish(status="cancelled")
+                if self.checkpoint is not None:
+                    await self.checkpoint()
 
     async def clear(self) -> bool:
         """Reset a FINISHED loop's published state so its surface can be dismissed.
@@ -65,6 +92,7 @@ class GoalLoop:
         """
         if self.running:
             return False
+        self.revision += 1
         self.state = {"status": "idle", "completed": 0}
         self.publish()
         if self.checkpoint is not None:
@@ -72,7 +100,13 @@ class GoalLoop:
         return True
 
     def start(
-        self, args: str, standing_goal: str, *, goal_override: str | None = None
+        self,
+        args: str,
+        standing_goal: str,
+        *,
+        goal_override: str | None = None,
+        after_turn: Callable[[], Awaitable[bool]] | None = None,
+        current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         if self.running:
             raise ValueError("A loop is already running")
@@ -97,12 +131,20 @@ class GoalLoop:
             raise ValueError(f"Iterations must be between 1 and {MAX_LOOP_ITERATIONS}")
         if not goal and not standing_goal:
             raise ValueError("Set a standing goal or enter a goal for this loop")
+        self.revision += 1
+        self._stop_requested = False
+        self._current = current
         self.state = {"status": "running", "completed": 0, "goal": goal, "iterations": count}
+        self.task = asyncio.create_task(self.run(goal, count, after_turn))
         self.publish()
-        self.task = asyncio.create_task(self.run(goal, count))
         return dict(self.state)
 
-    async def run(self, goal: str, count: int | None) -> None:
+    async def run(
+        self,
+        goal: str,
+        count: int | None,
+        after_turn: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         failures = 0
         try:
             while count is None or self.state["completed"] < count:
@@ -110,18 +152,34 @@ class GoalLoop:
                 # owner exposes its last progress but never replays it on resume.
                 if self.checkpoint is not None:
                     await self.checkpoint()
+                # A tool reserves the driver synchronously so the standing
+                # judge cannot race it. Never re-enter the initiating turn.
+                if after_turn is not None and not await after_turn():
+                    self.publish(status="cancelled")
+                    return
+                after_turn = None
+                if self.should_stop():
+                    return
                 await self.prompt(LOOP_GOAL_PROMPT.format(goal=goal) if goal else LOOP_PROMPT)
                 self.publish(completed=self.state["completed"] + 1)
+                if self.should_stop():
+                    return
                 if goal:
                     self.publish(status="judging")
                     if self.checkpoint is not None:
                         await self.checkpoint()
+                    if self._stop_requested:
+                        return
                     try:
                         verdict, reason = _parse_loop_verdict(
                             await self.judge(LOOP_JUDGE_PROMPT.format(goal=goal))
                         )
                     except Exception:
                         verdict, reason = None, "Judge unavailable"
+                    # An ordinary user turn can request a stop while this
+                    # aside is outstanding. Its late verdict must not win.
+                    if self._stop_requested:
+                        return
                     if verdict is True:
                         self.publish(status="achieved", reason=reason)
                         return
@@ -136,7 +194,8 @@ class GoalLoop:
             raise
         except Exception:
             # Provider exception strings may contain private upstream bodies.
-            self.publish(status="failed", reason="The loop turn failed")
+            if not self.should_stop():
+                self.publish(status="failed", reason="The loop turn failed")
         finally:
             # There may be no next Session turn-end checkpoint (especially in
             # headless mode), so terminal state must be durable before return.

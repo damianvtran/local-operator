@@ -125,6 +125,26 @@ afterEach(() => {
 });
 
 describe("the main session's one live indicator", () => {
+	it("keeps the active plan inside the transcript above work, stilled through disconnect", () => {
+		const plan = row({ id: "init", kind: "tool", tool_call_id: "init", tool_name: "todo",
+			details: { args: { op: "init" } } }); // Lazy projection has no item list.
+		const prose = row({ id: "update", text: "The initial results are in." });
+		const frame = projection({ transcript: [prompt, plan, prose, tool("running")],
+			todos: [{ name: "Todos", items: [{ text: "Check sources", status: "pending", reason: "", active: true }] }] });
+		const view = mount(frame);
+		const list = () => view.container.querySelector('[data-inline-todos="live"]');
+		expect(list()?.textContent).toContain("Check sources");
+		expect(list()?.closest(".lo-scroll")).toBeTruthy();
+		expect(list()?.querySelectorAll(".lo-spinner")).toHaveLength(1);
+		const order = view.container.querySelectorAll('[data-completion-anchor="update"], [data-inline-todos], [data-tool-group-active]');
+		expect(order).toHaveLength(3);
+		expect(order[1]).toBe(list());
+		view.next(frame, false);
+		expect(list()?.querySelector(".lo-spinner")).toBeNull();
+		view.next(frame);
+		expect(list()?.querySelectorAll(".lo-spinner")).toHaveLength(1);
+	});
+
 	it("paints the shimmering Thinking bar between submit and the first row", () => {
 		const view = mount({});
 		expect(view.pendingBar()).toHaveLength(1);

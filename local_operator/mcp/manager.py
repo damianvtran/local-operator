@@ -89,7 +89,12 @@ from local_operator.mcp.config import (
     tool_enabled_by_config,
     validate_server_config,
 )
-from local_operator.mcp.secret_refs import resolve_config_secrets
+from local_operator.mcp.connection_failure import (
+    CONNECT_OBSERVATION,
+    ConnectionFailure,
+    ConnectObservation,
+)
+from local_operator.mcp.secret_refs import McpSecretRefError, resolve_config_secrets
 from local_operator.mcp.tool_bridge import (
     DEFAULT_UI_VISIBILITY,
     McpUiResource,
@@ -527,6 +532,66 @@ def _is_network_failure(exc: BaseException, url: str | None = None) -> bool:
     """Whether ``exc`` is a transport failure WITH a host to name."""
     found = _transport_failure(exc, url)
     return found is not None and _host_of(found[1]) is not None
+
+
+def _observe_http_errors(
+    leaves: list[BaseException], observation: ConnectObservation, url: str
+) -> None:
+    # Like _TRANSPORT_EXC_DETAIL, work across SDK versions without importing
+    # either client's transport stack. httpx2 has a separate exception tree.
+    for error in leaves:
+        for cls in type(error).__mro__:
+            if cls.__module__.partition(".")[0] not in ("httpx", "httpx2"):
+                continue
+            if cls.__name__ in (
+                "LocalProtocolError",
+                "PoolTimeout",
+                "InvalidURL",
+                "UnsupportedProtocol",
+            ):
+                observation.local_failure = True
+            elif cls.__name__ == "HTTPStatusError" and observation.endpoint_status is None:
+                # The hook already covers followed redirects. A status found
+                # only on an exception still has to belong to this MCP dial.
+                request = getattr(error, "request", None)
+                key = _AuthChallengeWatcher._endpoint_key
+                if (
+                    request is not None
+                    and observation.tracks(request)
+                    and key(str(request.url)) == key(url)
+                ):
+                    response = getattr(error, "response", None)
+                    observation.endpoint_status = getattr(response, "status_code", None)
+
+
+def _connection_failure(
+    exc: Exception, observation: ConnectObservation, url: str | None
+) -> ConnectionFailure | None:
+    """Classify a failed *remote* dial, not the prose rendered for the TUI."""
+    if not url:
+        return None
+    leaves = _exception_leaves(exc)
+    for error in leaves:
+        if isinstance(error, (McpRefreshUnconfirmedError, McpRefreshContendedError)):
+            if error.reason_code in (
+                REFRESH_REFUSAL_ENDPOINT,
+                REFRESH_REFUSAL_UNREACHABLE,
+                REFRESH_REFUSAL_UNCONFIRMED,
+            ):
+                return observation.refresh
+            return None
+        if isinstance(error, (McpAuthRequiredError, McpAuthChallengeError)):
+            return observation.recovery if observation.endpoint_status == 401 else None
+    _observe_http_errors(leaves, observation, url)
+    if observation.local_failure:
+        return None
+    # Streamable HTTP often hands us only an SDK error or cancellation. The
+    # dedicated endpoint hooks still saw the actual response. A 4xx outside
+    # the allowlist is NOT a network failure, even if the stream then closed.
+    status = observation.endpoint_status
+    if isinstance(status, int) and status >= 400:
+        return ConnectionFailure.from_http(status)
+    return ConnectionFailure("network") if _is_network_failure(exc, url) else None
 
 
 def _transport_failure_text(exc: BaseException, url: str | None = None) -> str | None:
@@ -1902,6 +1967,7 @@ class _AuthChallengeWatcher:
     def __init__(self, server_url: str) -> None:
         self.server_url = server_url
         self.status_code: int | None = None
+        self._redirect_tag = object()
         #: The challenge seen at ANY point during this attempt, unlike
         #: :attr:`status_code`. One attempt, one watcher, so this never has to be
         #: reset BETWEEN attempts; it is cleared by an endpoint response that is
@@ -1921,6 +1987,11 @@ class _AuthChallengeWatcher:
         try:
             if self._endpoint_key(str(request.url)) == self._endpoint_key(self.server_url):
                 self.status_code = None
+                # A teardown DELETE can succeed after tools/list failed. The
+                # optional streamable-HTTP GET is not the dial's result either.
+                if (observation := CONNECT_OBSERVATION.get()) and observation.tracks(request):
+                    observation.endpoint_status = None
+                    observation.recovery = None
         except Exception:  # noqa: BLE001 — an observer must never break a connect
             logger.debug("auth challenge request observation failed", exc_info=True)
 
@@ -1941,7 +2012,8 @@ class _AuthChallengeWatcher:
     async def observe(self, response: Any) -> None:
         """Record this request's verdict from the MCP endpoint itself.
 
-        Responses from other URLs are ignored entirely. The same client also
+        Only the configured endpoint can establish an auth challenge, even
+        when tracking a redirect for diagnostics. The same client also
         carries the OAuth provider's discovery and token requests, and a 401
         from a metadata probe is a normal part of discovery rather than the
         server refusing us — so such a response must neither set a verdict nor
@@ -1954,9 +2026,22 @@ class _AuthChallengeWatcher:
         is up and content — the state an earlier 401 must not outlive.
         """
         try:
-            if self._endpoint_key(str(response.request.url)) != self._endpoint_key(self.server_url):
-                return
+            request = response.request
+            endpoint = self._endpoint_key(str(request.url)) == self._endpoint_key(self.server_url)
             status = response.status_code
+            observation = CONNECT_OBSERVATION.get()
+            if observation is not None and (
+                (endpoint and observation.tracks(request))
+                or getattr(request, "extensions", {}).get("lop_mcp_dial") is self._redirect_tag
+            ):
+                if 300 <= status < 400:
+                    # Both httpx clients copy request extensions along redirects.
+                    # This tag stays off the wire and grants no challenge trust.
+                    request.extensions["lop_mcp_dial"] = self._redirect_tag
+                else:
+                    observation.endpoint_status = status
+            if not endpoint:
+                return
             # 3xx is the redirect itself, not a verdict: the client is about to
             # re-request the canonical URL, and the request hook will clear the
             # slot again for that follow-up.
@@ -2272,6 +2357,9 @@ class McpManager:
         # the COMBINED outcome once. Signature: (). Never fires when no server
         # was deferred (the gate snapshot was already final).
         self.on_startup_settled: Callable[[], None] | None = None
+        # A pending observation doubles as an identity guard: a late failed
+        # attempt cannot overwrite a newer dial, recovery, disconnect or reload.
+        self._diagnostics: dict[str, ConnectObservation | ConnectionFailure] = {}
         # Combined per-server startup failures for the CURRENT round, accumulated
         # across both the gate pass and the background continuations, so the
         # settled outcome names every failure and not just the ones fast enough
@@ -2473,7 +2561,7 @@ class McpManager:
         connect_cfg = (
             cfg.model_copy(update={"timeout": timeout_ms}) if timeout_ms is not None else cfg
         )
-        conn = await self._connect_server(name, connect_cfg, interactive=interactive)
+        conn = await self._observed_connect(name, connect_cfg, interactive=interactive)
         # ``_connect_server`` installs the PRISTINE config it was handed — the
         # reference form, no resolved values — but for a login that config is the
         # widened copy above, and tool calls read their timeout from
@@ -2920,6 +3008,7 @@ class McpManager:
         self._disposed = False
         # Fresh accumulators for this round: the settled outcome is built from
         # these, not from the gate snapshot alone (see on_startup_settled).
+        self._diagnostics.clear()
         self._startup_failures = {}
         self._startup_network = set()
         self._startup_deferred = set()
@@ -2960,7 +3049,7 @@ class McpManager:
                 continue
             attempts[name] = _AttemptRecord()
             tasks[name] = asyncio.get_running_loop().create_task(
-                self._connect_server(name, cfg, attempt=attempts[name])
+                self._observed_connect(name, cfg, attempt=attempts[name])
             )
 
         if not tasks:
@@ -3199,6 +3288,8 @@ class McpManager:
         # it clears the breaker: the user asked for one more attempt, and the
         # attempt below either succeeds or re-blocks on a fresh marker.
         self._clear_auth_block(name)
+        self._clear_startup_failure(name)
+        self._diagnostics.pop(name, None)
         pending = self._pending_reconnects.pop(name, None)
         if pending is not None:
             pending.cancel()
@@ -3206,14 +3297,43 @@ class McpManager:
         cfg = self._configs.get(name)
         if cfg is None:
             return None
+        epoch = self._epoch
         try:
-            conn = await self._connect_server(name, cfg)
+            conn = await self._observed_connect(name, cfg)
         except (McpAuthRequiredError, McpAuthChallengeError) as exc:
             logger.info("Manual MCP reconnect needs authorization for %r", name)
+            # Keep the existing sign-in guidance in the snapshot, but only
+            # for the current refusal, not an unrelated old startup failure.
+            if epoch == self._epoch and name not in self._connections:
+                self._note_startup_failure(
+                    name,
+                    self._auth_failure_text(
+                        name,
+                        exc,
+                        store=self._effective_auth_store(),
+                        credential_hint=self._credential_hint(name),
+                    ),
+                )
             self._fire_auth_required(name, exc)
             return None
         except Exception as exc:
             logger.warning("Manual MCP reconnect failed for %r: %s", name, exc)
+            if epoch == self._epoch and name not in self._connections:
+                # Keep actionable local guidance, not arbitrary exception text:
+                # SDK errors can include a provider's reason phrase or RPC body.
+                failure = self.connection_failure(name)
+                network = failure is not None and failure.kind == "network"
+                if isinstance(exc, (McpSecretRefError, McpRefreshContendedError)) or (
+                    isinstance(cfg, MCPStdioServerConfig) and isinstance(exc, OSError)
+                ):
+                    message = self._auth_failure_text(name, exc)
+                elif failure is not None and failure.http_status is not None:
+                    message = f"HTTP {failure.http_status}"
+                elif network:
+                    message = self._auth_failure_text(name, exc, self._server_url(name))
+                else:
+                    message = type(exc).__name__
+                self._note_startup_failure(name, message, network=network)
             # Restore the retry state, never orphan: the reset above dropped
             # the probe and the ladder, and with the connection torn down no
             # transport close will ever reach ``_schedule_reconnect`` again, so
@@ -3245,6 +3365,8 @@ class McpManager:
 
     async def disconnect_server(self, name: str) -> None:
         """Tear down one server and drop its tools."""
+        self._diagnostics.pop(name, None)
+        self._clear_startup_failure(name)
         pending = self._pending_reconnects.pop(name, None)
         if pending is not None:
             pending.cancel()
@@ -3302,6 +3424,7 @@ class McpManager:
         """
         self._epoch += 1
         self._disposed = True
+        self._diagnostics.clear()
         for task in list(self._pending_reconnects.values()):
             task.cancel()
         self._pending_reconnects.clear()
@@ -3379,6 +3502,30 @@ class McpManager:
             self.auth_store = None
 
     # --- connection lifecycle ----------------------------------------------
+
+    def connection_failure(self, name: str) -> ConnectionFailure | None:
+        """Last settled failure, including while waiting on a retry timer."""
+        result = self._diagnostics.get(name)
+        return result if isinstance(result, ConnectionFailure) else None
+
+    async def _observed_connect(
+        self, name: str, cfg: MCPServerConfig, **kwargs: Any
+    ) -> ServerConnection:
+        observation = ConnectObservation(sse=isinstance(cfg, MCPSseServerConfig))
+        self._diagnostics[name] = observation
+        token = CONNECT_OBSERVATION.set(observation)
+        try:
+            return await self._connect_server(name, cfg, **kwargs)
+        except Exception as exc:
+            if self._diagnostics.get(name) is observation and name not in self._connections:
+                failure = _connection_failure(exc, observation, self._server_url(name))
+                if failure is not None:
+                    self._diagnostics[name] = failure
+            raise
+        finally:
+            CONNECT_OBSERVATION.reset(token)
+            if self._diagnostics.get(name) is observation:
+                self._diagnostics.pop(name)
 
     async def _connect_server(
         self,
@@ -3724,6 +3871,10 @@ class McpManager:
                 # a user needs to act. Falls back to "unreachable" when the
                 # group holds only the cancellation (an abandoned grant, a
                 # cancelled request): nothing there identifies a layer.
+                # The synthetic transport error below loses the sibling type.
+                # Preserve only bounded facts, never the exception or its text.
+                if close_exc is not None and url and (observation := CONNECT_OBSERVATION.get()):
+                    _observe_http_errors(_exception_leaves(close_exc), observation, url)
                 sibling = _transport_failure(close_exc, url) if close_exc is not None else None
                 detail = sibling[0] if sibling is not None else "unreachable"
                 # Converted and then FALLEN THROUGH to the shared tail below,
@@ -4990,6 +5141,7 @@ class McpManager:
                 with suppress(Exception):
                     asyncio.get_running_loop().create_task(old.stack.aclose())
         self._connections[conn.name] = conn
+        self._diagnostics.pop(conn.name, None)
         # A successful (re)connect clears the auth-toast latch, so a grant that
         # expires AGAIN later gets its own toast instead of staying silent.
         self._auth_toasted.discard(conn.name)
@@ -6086,7 +6238,7 @@ class McpManager:
             # retry itself started with rather than the one this tick healed on.
             attempt = _AttemptRecord()
             try:
-                conn = await self._connect_server(name, cfg, attempt=attempt)
+                conn = await self._observed_connect(name, cfg, attempt=attempt)
             except Exception as exc:  # noqa: BLE001 — any failure re-blocks
                 logger.info(
                     "MCP revalidation attempt for %r failed after its grant changed: %s",
@@ -6425,7 +6577,7 @@ class McpManager:
             self._connect_futures[name] = future
         attempt = _AttemptRecord()
         try:
-            conn = await self._connect_server(name, cfg, attempt=attempt)
+            conn = await self._observed_connect(name, cfg, attempt=attempt)
         except (McpAuthRequiredError, McpAuthChallengeError) as exc:
             # An expired grant will not heal by retrying: auto-reconnect is
             # non-interactive by design, so further attempts would only burn the
@@ -6538,7 +6690,7 @@ class McpManager:
         await self._teardown_connection(name)
         attempt = _AttemptRecord()
         try:
-            conn = await self._connect_server(name, cfg, attempt=attempt)
+            conn = await self._observed_connect(name, cfg, attempt=attempt)
         except (McpAuthRequiredError, McpAuthChallengeError) as exc:
             logger.info("MCP call-site reconnect needs authorization for %r", name)
             self._fire_auth_required(name, exc)

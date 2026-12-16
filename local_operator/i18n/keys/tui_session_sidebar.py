@@ -37,6 +37,10 @@ def section_active() -> Msg:
     return Msg("tui.session_sidebar.section.active", {})
 
 
+def section_needs_you() -> Msg:
+    return Msg("tui.session_sidebar.section.needs_you", {})
+
+
 def section_pinned() -> Msg:
     return Msg("tui.session_sidebar.section.pinned", {})
 

@@ -1084,3 +1084,48 @@ class TestTheCursorToken:
 
     def test_an_over_long_token_is_refused_before_it_is_decoded(self) -> None:
         assert decode_cursor("a" * (catalog.CURSOR_MAX_LENGTH + 1)) is None
+
+
+class TestNeedsYouHeadPageExtras:
+    """Off-page unseen direct errors and explicit `urgent_off_page` IDs ride page 1
+    so older conversations needing the user never fall off the first page."""
+
+    def test_running_status_codes_contract_is_unchanged(self) -> None:
+        assert catalog.RUNNING_STATUS_CODES == frozenset(
+            {"approval", "answer", "wedged", "waiting", "busy", "delegating"}
+        )
+
+    def test_urgent_off_page_and_unseen_direct_error_ride_page_one_only(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.session.attention import AttentionStore
+
+        for index in range(4):
+            _session(tmp_path, f"chat{index:05d}", created=5_000.0 + index)
+        urgent_id = "urg00000001"
+        err_id = "err00000001"
+        _session(tmp_path, urgent_id, created=1_000.0)
+        _session(tmp_path, err_id, created=900.0)
+        AttentionStore(tmp_path / "attention.db").publish(
+            f"session/{err_id}",
+            str(uuid.uuid4()),
+            "boom",
+            "error",
+            human_at_ms=1_500,
+        )
+
+        # Page 1 pulls off-page unseen direct error and urgent_off_page onto head page.
+        # Add 2 newer unseen completions so err_id is pushed past limit=2.
+        for index in (2, 3):
+            _unread(tmp_path, f"chat{index:05d}", kind="complete")
+        first = catalogue_page(tmp_path, limit=2, urgent_off_page=[urgent_id])
+        first_ids = [entry.id for entry in first.entries]
+        assert err_id in first_ids
+        assert urgent_id in first_ids
+        assert first.next_cursor is not None
+
+        # Continuation pages do NOT re-append extras.
+        second = catalogue_page(
+            tmp_path, cursor=first.next_cursor, limit=2, urgent_off_page=[urgent_id]
+        )
+        assert len(second.entries) <= 2

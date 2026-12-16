@@ -50,19 +50,23 @@ importable without side effects.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import io
 import json
 import os
+import re
 import reprlib
 import shlex
+import site
+import stat
 import subprocess
 import sys
 import threading
 import traceback
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 # The one mask policy, for the streaming frames. ``redaction_shapes`` is
@@ -92,6 +96,28 @@ from local_operator.session.variable_ops import (
 STREAM_CHAR_LIMIT = 1_000_000
 DISPLAY_CHAR_LIMIT = 256_000
 TRUNCATED_MARKER = "\n[…worker output truncated before protocol serialization]"
+
+#: Per-cell ``show_image()`` caps. Four images at 3 MiB raw each encode to
+#: 16 MiB base64; keeping the serialized ``images`` JSON under 16 MiB (with a
+#: 32 KiB margin for secret-scrubbing caption expansion) guarantees the total
+#: response stays comfortably inside the parent's 32 MiB ``_PROTOCOL_FRAME_LIMIT``
+#: even alongside worst-case JSON-escaped stdout/stderr/display payloads.
+IMAGE_MAX_COUNT = 4
+IMAGE_MAX_RAW_BYTES = 3 * 1024 * 1024
+IMAGE_SOURCE_MAX_BYTES = 16 * 1024 * 1024
+IMAGE_CAPTION_CHAR_LIMIT = 512
+IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
+#: Matches ``local_operator.imaging.IMAGE_MAX_PIXELS`` without eagerly
+#: importing ``imaging`` / Pillow in the worker.
+_IMAGE_SHRINK_MAX_PIXELS = 50_000_000
+#: Matches ``local_operator.imaging.IMAGE_INGEST_MAX_EDGE`` so worker-side
+#: downscaling when ``max_edge`` is omitted lands directly at the parent's
+#: 1024px ingest cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 1024
+#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` so explicit
+#: ``max_edge`` hints up to 1280px preserve full parent-side fidelity.
+_IMAGE_SHRINK_MAX_EDGE = 1280
+_IMAGE_SHRINK_MIN_EDGE = 256
 
 #: The protocol's own stdout, captured at import BEFORE any request can
 #: redirect ``sys.stdout``. Streaming frames are written through this handle so
@@ -889,6 +915,334 @@ class _DisplaySink:
         return self.items
 
 
+class _ImageSink:
+    """Per-cell bounded image channel for ``show_image()``.
+
+    Lifecycle matches :class:`_DisplaySink`: freshly instantiated per request in
+    ``_handle`` and closed in ``finally:`` so stale references or detached
+    threads from an earlier cell cannot leak images into a later response.
+    """
+
+    def __init__(
+        self,
+        max_count: int = IMAGE_MAX_COUNT,
+        max_raw_bytes: int = IMAGE_MAX_RAW_BYTES,
+        ipc_budget_bytes: int = IMAGE_IPC_BUDGET_BYTES,
+    ) -> None:
+        self.max_count = max_count
+        self.max_raw_bytes = max_raw_bytes
+        self.ipc_budget_bytes = ipc_budget_bytes
+        self.items: list[dict[str, Any]] = []
+        self._ipc_bytes = 2  # JSON array brackets "[]"
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def is_full(self) -> bool:
+        return len(self.items) >= self.max_count
+
+    def remaining_raw_budget(self, caption: str, max_edge: int | None) -> int:
+        """Largest raw byte length whose encoded JSON entry fits the IPC budget."""
+        # Exact overhead of the entry excluding base64 bytes (plus comma/space).
+        shell = {"data_b64": "", "caption": caption, "max_edge": max_edge}
+        overhead = len(json.dumps(shell).encode("utf-8")) + 2
+        remaining_b64 = self.ipc_budget_bytes - self._ipc_bytes - overhead
+        if remaining_b64 <= 0:
+            return 0
+        # Base64 encodes every 3 raw bytes into 4 ASCII bytes (rounded up).
+        return (remaining_b64 // 4) * 3
+
+    def add(self, raw: bytes, caption: str, max_edge: int | None) -> tuple[bool, int]:
+        """Append one captured image if within count and IPC budget.
+
+        Returns ``(accepted, slot_index_1_based)``.
+        """
+        if self._closed:
+            raise RuntimeError(
+                "show_image() reference expired; call show_image() directly in the current cell."
+            )
+        if len(self.items) >= self.max_count:
+            return False, len(self.items)
+        data_b64 = base64.b64encode(raw).decode("ascii")
+        entry: dict[str, Any] = {
+            "data_b64": data_b64,
+            "caption": caption,
+            "max_edge": max_edge,
+        }
+        entry_bytes = len(json.dumps(entry).encode("utf-8")) + (2 if self.items else 0)
+        if self._ipc_bytes + entry_bytes > self.ipc_budget_bytes:
+            return False, len(self.items)
+        self.items.append(entry)
+        self._ipc_bytes += entry_bytes
+        return True, len(self.items)
+
+    def close(self) -> None:
+        self._closed = True
+
+    def finish(self) -> list[dict[str, Any]]:
+        return list(self.items)
+
+
+def _shrink_image_for_ipc(
+    raw: bytes, target_bytes: int, *, max_edge_hint: int | None = None
+) -> bytes | None:
+    """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow.
+
+    Only called when a valid source exceeds ``target_bytes`` (never on the
+    normal ``<= 3 MiB`` path), so workers that never send oversized images pay
+    zero Pillow import cost and preserve original bytes verbatim for parent
+    ``source_sha256`` hashing.
+    """
+    if target_bytes <= 0:
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            width, height = opened.size
+            if width <= 0 or height <= 0 or width * height > _IMAGE_SHRINK_MAX_PIXELS:
+                return None
+            opened.load()
+            image = ImageOps.exif_transpose(opened)
+    except Exception:  # noqa: BLE001 — unreadable/corrupt bytes fall back to caller's error
+        return None
+
+    if max_edge_hint is None:
+        base_edge = _IMAGE_SHRINK_DEFAULT_EDGE
+    else:
+        base_edge = max(_IMAGE_SHRINK_MIN_EDGE, min(max_edge_hint, _IMAGE_SHRINK_MAX_EDGE))
+
+    edges: list[int] = [base_edge]
+    for fallback in (1024, 768, 512, 384, _IMAGE_SHRINK_MIN_EDGE):
+        if fallback < base_edge:
+            edges.append(fallback)
+
+    for edge in edges:
+        cur = image
+        long_edge = max(cur.size)
+        if long_edge > edge:
+            scale = edge / long_edge
+            new_size = (max(1, round(cur.width * scale)), max(1, round(cur.height * scale)))
+            cur = cur.resize(new_size, Image.Resampling.LANCZOS)
+
+        has_alpha = cur.mode in ("RGBA", "LA", "PA", "RGBa") or (
+            cur.mode == "P" and "transparency" in cur.info
+        )
+
+        # Try lossless PNG first at the top edge so charts/diagrams stay crisp.
+        if edge == base_edge:
+            if cur.mode in ("L", "LA", "RGB", "RGBA"):
+                png_img = cur
+            elif has_alpha:
+                png_img = cur.convert("RGBA")
+            else:
+                png_img = cur.convert("RGB")
+            buf = io.BytesIO()
+            try:
+                png_img.save(buf, format="PNG", optimize=True)
+                encoded = buf.getvalue()
+                if len(encoded) <= target_bytes:
+                    return encoded
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Fall back to JPEG (compositing alpha onto white so transparent plots
+        # never render onto black).
+        if has_alpha:
+            rgba = cur.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.getchannel("A"))
+            jpeg_img = flat
+        elif cur.mode not in ("L", "RGB"):
+            jpeg_img = cur.convert("RGB")
+        else:
+            jpeg_img = cur
+
+        for quality in (85, 75, 60):
+            buf = io.BytesIO()
+            try:
+                jpeg_img.save(buf, format="JPEG", quality=quality, optimize=True)
+                encoded = buf.getvalue()
+                if len(encoded) <= target_bytes:
+                    return encoded
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
+def _capture_image_bytes(source: Any) -> bytes:
+    """Capture raw image bytes from ``source`` immediately at call time.
+
+    Reading files, snapshotting buffers, and encoding PIL/matplotlib objects
+    inside ``show_image()`` ensures temporary files deleted or objects mutated
+    before cell exit still deliver intact images to the parent.
+    """
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        path_label = os.fsdecode(path)
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"show_image: file not found: {path_label}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"show_image: path is not a regular file: {path_label}")
+        if st.st_size > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: file too large ({st.st_size:,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes): {path_label}"
+            )
+        with open(path, "rb") as handle:
+            raw = handle.read(IMAGE_SOURCE_MAX_BYTES + 1)
+        if not raw:
+            raise ValueError(f"show_image: file is empty: {path_label}")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: file too large (>{IMAGE_SOURCE_MAX_BYTES:,} bytes): {path_label}"
+            )
+        return raw
+
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        nbytes = source.nbytes if isinstance(source, memoryview) else len(source)
+        if nbytes == 0:
+            raise ValueError("show_image: image bytes are empty")
+        if nbytes > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: image bytes too large ({nbytes:,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes)"
+            )
+        return bytes(source)
+
+    # Duck-typed matplotlib.figure.Figure — checked without importing matplotlib.
+    savefig = getattr(source, "savefig", None)
+    if callable(savefig):
+        buf = io.BytesIO()
+        savefig(buf, format="png", bbox_inches="tight", dpi=150)
+        raw = buf.getvalue()
+        if not raw:
+            raise ValueError("show_image: figure savefig() produced empty output")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: rendered figure too large ({len(raw):,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes)"
+            )
+        return raw
+
+    # Duck-typed PIL.Image.Image — checked without eagerly importing PIL.
+    save = getattr(source, "save", None)
+    if callable(save) and hasattr(source, "size"):
+        buf = io.BytesIO()
+        try:
+            save(buf, format="PNG")
+        except (OSError, ValueError):
+            convert = getattr(source, "convert", None)
+            if not callable(convert):
+                raise
+            buf = io.BytesIO()
+            converted: Any = convert("RGB")
+            converted.save(buf, format="PNG")
+        raw = buf.getvalue()
+        if not raw:
+            raise ValueError("show_image: image save() produced empty output")
+        if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+            raise ValueError(
+                f"show_image: encoded image too large ({len(raw):,} bytes; "
+                f"limit {IMAGE_SOURCE_MAX_BYTES:,} bytes)"
+            )
+        return raw
+
+    raise TypeError(
+        f"show_image: unsupported source type {type(source).__name__}; "
+        "expected a file path, bytes/bytearray/memoryview, PIL Image, or matplotlib Figure"
+    )
+
+
+def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
+    """Per-request ``show_image`` builtin queuing model-visible images in ``sink``.
+
+    Rebound on every request alongside ``display`` and ``tool`` so images from
+    cell N never leak into cell N+1 and stale aliases fail loudly once the cell
+    finishes.
+    """
+
+    def show_image(source: Any, caption: str = "", *, max_edge: int | None = None) -> str:
+        """Attach an image to this eval call's result for the model to inspect."""
+        if threading.get_ident() != _EXECUTION_THREAD:
+            raise RuntimeError("show_image() requires the foreground eval execution thread.")
+        if _BACKGROUND_CELL:
+            raise RuntimeError(
+                "show_image() is unavailable in this eval context: a background kernel "
+                "cannot attach images to a turn. Run this cell in the foreground, or save "
+                "the image to a file and inspect it with read."
+            )
+        if sink.closed:
+            raise RuntimeError(
+                "show_image() reference expired; call show_image() directly in the current cell."
+            )
+        if max_edge is not None:
+            if isinstance(max_edge, bool) or not isinstance(max_edge, int):
+                raise TypeError(
+                    f"show_image: max_edge must be a positive int or None, "
+                    f"not {type(max_edge).__name__}"
+                )
+            if max_edge <= 0:
+                raise ValueError(f"show_image: max_edge must be a positive int, got {max_edge}")
+
+        if caption is None:
+            clean_caption = ""
+        else:
+            # Scrub BEFORE newline-collapsing and slicing so a multi-line secret
+            # (whose '\n' would become ' ') or a secret straddling the 512-char
+            # boundary is redacted whole rather than altered or half-sliced past
+            # the scrubber (S-1 / S-6). `_handle()` re-scrubs as defense-in-depth.
+            scrubbed_caption = _scrub_secrets(str(caption))
+            clean_caption = " ".join(scrubbed_caption.splitlines()).strip()
+            if len(clean_caption) > IMAGE_CAPTION_CHAR_LIMIT:
+                clean_caption = clean_caption[: IMAGE_CAPTION_CHAR_LIMIT - 1].rstrip() + "…"
+
+        if sink.is_full():
+            return (
+                f"Image limit reached ({sink.max_count} images per eval call); "
+                "skipped extra image. Combine visuals or inspect remaining images "
+                "in a follow-up call."
+            )
+
+        raw = _capture_image_bytes(source)
+        ipc_raw_cap = sink.remaining_raw_budget(clean_caption, max_edge)
+        effective_cap = min(sink.max_raw_bytes, ipc_raw_cap)
+
+        if len(raw) > effective_cap:
+            shrunk = _shrink_image_for_ipc(raw, effective_cap, max_edge_hint=max_edge)
+            if shrunk is not None and len(shrunk) <= effective_cap:
+                raw = shrunk
+            elif len(raw) > sink.max_raw_bytes:
+                raise ValueError(
+                    f"show_image: image is {len(raw):,} bytes, exceeding the "
+                    f"{sink.max_raw_bytes:,}-byte per-image limit and could not be "
+                    "downscaled to fit"
+                )
+            else:
+                return (
+                    "Image IPC payload limit reached for this eval call; "
+                    "skipped image to stay within protocol frame bounds."
+                )
+
+        accepted, slot = sink.add(raw, clean_caption, max_edge)
+        if not accepted:
+            return (
+                f"Image limit reached ({sink.max_count} images per eval call); "
+                "skipped extra image."
+            )
+        suffix = f": {clean_caption}" if clean_caption else ""
+        return f"Queued image {slot}/{sink.max_count} ({len(raw)} bytes){suffix}"
+
+    return show_image
+
+
 #: Filename stamped into compiled code so tracebacks name the tool's cell
 #: instead of a real path the model never wrote (or worse, one it did).
 _FILENAME = "<eval>"
@@ -904,11 +1258,16 @@ call are still present in the next. The kernel runs in the session's working
 directory. Use display(value) to show a value to the USER only — it is never
 added to the model's context.
 
+Use show_image(source, caption='', *, max_edge=None) in foreground calls to
+return up to 4 images per call directly to the model's context. Accepts a file
+path, bytes/bytearray/memoryview, PIL Image, or matplotlib Figure; max_edge
+clamps to 256..1280px (default 1024px).
+
 secrets["NAME"] retrieves a stored secret from the encrypted long-term store
 (`lop secret list` names them). The value stays in this process: it is scrubbed
-out of stdout, stderr, display and the cell's result, so use it directly in the
-call that needs it and never print it. `import secrets` still gets the stdlib
-module, as usual.
+out of stdout, stderr, display, show_image captions and the cell's result, so
+use it directly in the call that needs it and never print it. `import secrets`
+still gets the stdlib module, as usual.
 """
 
 
@@ -1230,8 +1589,10 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
     # and the mark only chooses which refusal ``tool()`` gives.
     _BACKGROUND_CELL = bool(request.get("background"))
     display_sink = _DisplaySink(DISPLAY_CHAR_LIMIT)
-    # Rebound per request (see _make_display).
+    image_sink = _ImageSink(IMAGE_MAX_COUNT, IMAGE_MAX_RAW_BYTES)
+    # Rebound per request (see _make_display / _make_show_image).
     namespace["display"] = _make_display(display_sink)
+    namespace["show_image"] = _make_show_image(image_sink)
     namespace["tool"] = _call_tool
     global _ACTIVE_BRIDGE
     _ACTIVE_BRIDGE = (str(request.get("id", "")), bool(request.get("tool_bridge")))
@@ -1295,6 +1656,7 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         # tool calls between cells using an expired turn's authority.
         _ACTIVE_BRIDGE = ("", False)
         _CELL_STDOUT = None
+        image_sink.close()
         if bound_secrets is not None:
             bound_secrets._clear_overlay()
     # RELEASE WHAT THE WINDOW HELD BACK, before the response is assembled. A
@@ -1323,6 +1685,14 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         "error": _scrub_secrets(error) if error is not None else None,
         "result": _scrub_secrets(result) if result is not None else None,
         "display": [_scrub_secrets(item) for item in display_sink.finish()],
+        "images": [
+            {
+                "data_b64": item["data_b64"],
+                "caption": _scrub_secrets(item["caption"]),
+                "max_edge": item["max_edge"],
+            }
+            for item in image_sink.finish()
+        ],
         # The failed ``tool()`` calls this cell made, for the parent's result
         # text. Structured (not pre-rendered) so the parent owns the wording
         # and the tests can assert on the data, not on prose. Scrubbed at the
@@ -1566,6 +1936,243 @@ def _variables_delete(request_id: Any, namespace: dict[str, Any], key: str) -> d
     return {"id": request_id, "ok": True}
 
 
+#: Opt-out environment variable disabling tail discovery of workspace/host
+#: ``site-packages`` directories in ``eval`` cells (for strict-isolation tests).
+_DISABLE_EXTRA_SITE_PACKAGES_ENV = "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES"
+
+
+def _safe_realpath(path: str) -> str:
+    """Resolve ``path`` canonically without raising on broken links or OS errors."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+_MAJOR_MINOR_RE = re.compile(r"^(\d+)\.(\d+)")
+
+
+def _parse_major_minor(raw: str) -> tuple[int, int] | None:
+    """Parse leading ``(major, minor)`` integers from a Python version string."""
+    match = _MAJOR_MINOR_RE.match(raw.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _pyvenv_cfg_major_minor(venv_dir: str) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` from ``<venv_dir>/pyvenv.cfg`` when present.
+
+    Checks ``version`` (stdlib ``venv``) and ``version_info`` (``uv`` /
+    ``virtualenv``). Returns ``None`` when ``pyvenv.cfg`` is absent or
+    unparseable so bare directory fixtures still resolve.
+    """
+    cfg_path = os.path.join(venv_dir, "pyvenv.cfg")
+    try:
+        if not os.path.isfile(cfg_path):
+            return None
+        with open(cfg_path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(8192)
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        if key.strip().lower() in {"version", "version_info"}:
+            parsed = _parse_major_minor(val)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _venv_site_packages(venv_dir: str, py_xy: str, *, is_windows: bool) -> str:
+    """Return the exact-ABI ``site-packages`` path inside ``venv_dir`` (or ``""`` on mismatch)."""
+    if is_windows:
+        expected_xy = (
+            _parse_major_minor(py_xy[6:])
+            if py_xy.startswith("python")
+            else (sys.version_info[0], sys.version_info[1])
+        )
+        cfg_xy = _pyvenv_cfg_major_minor(venv_dir)
+        if cfg_xy is not None and expected_xy is not None and cfg_xy != expected_xy:
+            return ""
+        return os.path.join(venv_dir, "Lib", "site-packages")
+    return os.path.join(venv_dir, "lib", py_xy, "site-packages")
+
+
+_SYSTEM_PYTHON3_PATH = "/usr/bin/python3"
+_DEBIAN_PYTHON3_DIST_PACKAGES = "/usr/lib/python3/dist-packages"
+
+
+def _debian_python3_abi_matches(
+    py_xy: str,
+    *,
+    system_python3: str = _SYSTEM_PYTHON3_PATH,
+) -> bool:
+    """Return True iff Debian/Ubuntu's ``system_python3`` resolves to ``py_xy``.
+
+    Debian/Ubuntu's unversioned ``/usr/lib/python3/dist-packages`` holds
+    packages built for the distro's default ``python3`` ABI (e.g.
+    ``python3.10`` on Ubuntu 22.04). Appending it to a newer interpreter
+    (e.g. Python 3.12) exposes mismatched C-extension packages
+    (``numpy/__init__.py`` without ``.cpython-312-*.so``), producing
+    ``ModuleNotFoundError: No module named 'numpy.core._multiarray_umath'``.
+    """
+    if not system_python3:
+        return False
+    try:
+        resolved = os.path.realpath(system_python3)
+        if not os.path.isfile(resolved):
+            return False
+    except OSError:
+        return False
+    return os.path.basename(resolved) == py_xy
+
+
+def _discover_extra_site_packages(
+    *,
+    cwd: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    version_info: tuple[int, int] | None = None,
+    prefix: str | None = None,
+    base_prefix: str | None = None,
+    is_windows: bool | None = None,
+    user_site: str | None = None,
+    existing_sys_path: Sequence[str] | None = None,
+    system_python3: str = _SYSTEM_PYTHON3_PATH,
+    debian_dist_packages: str = _DEBIAN_PYTHON3_DIST_PACKAGES,
+) -> list[str]:
+    """Discover existing workspace/host ``site-packages`` matching this Python X.Y ABI.
+
+    Returns deduplicated existing directories not already present in
+    ``existing_sys_path``, strictly ordered for tail-appending to ``sys.path``
+    so ``lop``'s own stdlib, protocol, and venv packages always win precedence:
+
+    1. Active ``VIRTUAL_ENV`` (when different from ``sys.prefix``).
+    2. Workspace venv (``<cwd>/.venv`` and ``<cwd>/venv``, when different from ``sys.prefix``).
+    3. Host user & system ``pythonX.Y`` site/dist-packages (plus Debian/Ubuntu's
+       unversioned ``/usr/lib/python3/dist-packages`` ONLY when
+       ``/usr/bin/python3`` resolves to ``pythonX.Y``) when running inside a
+       virtualenv (``sys.prefix != sys.base_prefix``).
+    """
+    env = os.environ if environ is None else environ
+    if str(env.get(_DISABLE_EXTRA_SITE_PACKAGES_ENV, "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return []
+
+    major, minor = (
+        (sys.version_info[0], sys.version_info[1]) if version_info is None else version_info
+    )
+    py_xy = f"python{major}.{minor}"
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    cur_prefix = sys.prefix if prefix is None else prefix
+    cur_base_prefix = sys.base_prefix if base_prefix is None else base_prefix
+    real_prefix = _safe_realpath(cur_prefix) if cur_prefix else ""
+    real_base_prefix = _safe_realpath(cur_base_prefix) if cur_base_prefix else ""
+
+    if cwd is None:
+        try:
+            work_cwd = os.getcwd()
+        except OSError:
+            work_cwd = ""
+    else:
+        work_cwd = cwd
+
+    candidates: list[str] = []
+
+    # 1. Active VIRTUAL_ENV (if set and distinct from this worker's sys.prefix).
+    env_venv = str(env.get("VIRTUAL_ENV") or "").strip()
+    if env_venv and _safe_realpath(env_venv) != real_prefix:
+        candidates.append(_venv_site_packages(env_venv, py_xy, is_windows=win))
+
+    # 2. Workspace venvs (<cwd>/.venv, <cwd>/venv) distinct from sys.prefix.
+    if work_cwd:
+        for venv_name in (".venv", "venv"):
+            venv_dir = os.path.join(work_cwd, venv_name)
+            if _safe_realpath(venv_dir) != real_prefix:
+                candidates.append(_venv_site_packages(venv_dir, py_xy, is_windows=win))
+
+    # 3. Host user & system X.Y site/dist-packages when running in a virtualenv.
+    if real_prefix and real_base_prefix and real_prefix != real_base_prefix:
+        resolved_user_site = user_site
+        if resolved_user_site is None and (major, minor) == (
+            sys.version_info[0],
+            sys.version_info[1],
+        ):
+            try:
+                resolved_user_site = site.getusersitepackages()
+            except Exception:  # noqa: BLE001 — best-effort host discovery
+                resolved_user_site = ""
+        if resolved_user_site:
+            candidates.append(resolved_user_site)
+        if not win:
+            try:
+                home_dir = os.path.expanduser("~")
+            except Exception:  # noqa: BLE001
+                home_dir = ""
+            if home_dir and home_dir != "~":
+                candidates.append(os.path.join(home_dir, ".local", "lib", py_xy, "site-packages"))
+            candidates.extend(
+                [
+                    f"/usr/local/lib/{py_xy}/dist-packages",
+                    f"/usr/local/lib/{py_xy}/site-packages",
+                    f"/usr/lib/{py_xy}/dist-packages",
+                    f"/usr/lib/{py_xy}/site-packages",
+                ]
+            )
+            abi_py_xy = f"{py_xy}{getattr(sys, 'abiflags', '')}" if version_info is None else py_xy
+            if debian_dist_packages and _debian_python3_abi_matches(
+                abi_py_xy, system_python3=system_python3
+            ):
+                candidates.append(debian_dist_packages)
+            candidates.append(os.path.join(cur_base_prefix, "lib", py_xy, "site-packages"))
+        else:
+            candidates.append(os.path.join(cur_base_prefix, "Lib", "site-packages"))
+
+    seen_real: set[str] = set()
+    for existing in sys.path if existing_sys_path is None else existing_sys_path:
+        if existing:
+            seen_real.add(_safe_realpath(existing))
+
+    discovered: list[str] = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            if not os.path.isdir(candidate):
+                continue
+        except OSError:
+            continue
+        real_cand = _safe_realpath(candidate)
+        if real_cand in seen_real:
+            continue
+        seen_real.add(real_cand)
+        discovered.append(candidate)
+    return discovered
+
+
+def _enable_extra_site_packages() -> None:
+    """Append discovered workspace/host ``site-packages`` to the tail of ``sys.path``.
+
+    Called ONCE during kernel startup AFTER all ``local_operator`` protocol
+    imports have completed and ``_enable_cwd_imports()`` has run. Tail-appending
+    guarantees ``lop``'s own stdlib, protocol, and venv packages always win
+    precedence and can never be shadowed, while letting user ``eval`` cells
+    import packages installed in a workspace ``.venv`` or the host system Python.
+    """
+    try:
+        extras = _discover_extra_site_packages()
+    except Exception:  # noqa: BLE001 — discovery must never break kernel startup
+        return
+    for entry in extras:
+        if entry not in sys.path:
+            sys.path.append(entry)
+
+
 def _enable_cwd_imports() -> None:
     """Put the worker's cwd back on ``sys.path`` for USER code.
 
@@ -1732,6 +2339,7 @@ def main() -> None:
     the process. Either ending is normal from this side: the tool owns the
     lifecycle (idle reaping, LRU eviction, timeout kill)."""
     _enable_cwd_imports()
+    _enable_extra_site_packages()
     _install_scrub_channel()
     namespace: dict[str, Any] = {
         "__name__": "__eval__",

@@ -8,8 +8,9 @@ generated ``shipped.json`` keeping ``fr`` eligible: a missing or stale ledger ro
 un-ships the locale and every verdict silently falls back to English.
 
 So this test uses the REAL shipped catalogue tree (no synthetic locale), drives
-each of the five keys through its real consumer — the key-check verdicts via
-``classify``/``check_api_key``/``invalid_characters_reason`` and the router name
+each of the six keys through its real consumer — the key-check verdicts via
+``classify``/``check_api_key``/``invalid_characters_reason``, the rejected-key
+login CTA via ``google.login`` (``create_api_key_login``), and the router name
 via ``suggested_model_for`` — and compares against the shipped fr file itself.
 The negative control renders the same calls under ``en`` and requires every one
 to differ, so an fr assertion that passed on English fallback cannot pass.
@@ -20,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -29,6 +31,7 @@ from local_operator.config import ConfigManager
 from local_operator.i18n import resolve, text
 from local_operator.model import defaults
 from local_operator.providers import key_check
+from local_operator.providers.oauth.callback_server import LoginCallbacks, LoginError
 from local_operator.providers.registry import get_provider_definition
 
 NS = "wire.providers.connect"
@@ -75,6 +78,8 @@ def _render_every_key() -> dict[str, str]:
     """Each key through the code path a user actually reaches."""
     google = get_provider_definition("google")
     assert google is not None
+    login = google.login
+    assert login is not None
 
     def unreachable(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("offline", request=request)
@@ -83,11 +88,24 @@ def _render_every_key() -> dict[str, str]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(unreachable)) as client:
             return await key_check.check_api_key("google", "sk-synthetic", client=client)
 
+    async def rejected_login_cta() -> str:
+        async def rejected(_provider: str, _key: str, **_kwargs: object) -> key_check.KeyCheck:
+            # Generic 401 verdict so create_api_key_login renders key_rejected_cta.
+            return key_check.classify(google, 401, "")
+
+        with patch.object(key_check, "check_api_key", rejected):
+            try:
+                await login(LoginCallbacks(on_manual_code_input=lambda: "sk-synthetic"))
+            except LoginError as exc:
+                return str(exc)
+        raise AssertionError("expected LoginError for definitively rejected API key")
+
     radient = defaults.suggested_model_for("radient")
     assert radient is not None
     return {
         f"{NS}.key_invalid_characters": key_check.invalid_characters_reason(),
         f"{NS}.key_rejected": key_check.classify(google, 401, "").reason or "",
+        f"{NS}.key_rejected_cta": asyncio.run(rejected_login_cta()),
         f"{NS}.key_unverified": key_check.classify(google, 429, "").reason or "",
         f"{NS}.key_unreachable": asyncio.run(offline()).reason or "",
         f"{NS}.suggested_automatic": radient.name,
@@ -99,6 +117,10 @@ def test_shipped_fr_renders_every_provider_connect_key(shipped_locale) -> None:
     fr = _shipped("fr")
     params = {
         f"{NS}.key_rejected": {"label": "Google"},
+        f"{NS}.key_rejected_cta": {
+            "label": "Google AI Studio",
+            "command": "lop login google",
+        },
         f"{NS}.key_unverified": {"label": "Google", "status": "429"},
         f"{NS}.key_unreachable": {"label": "Google"},
     }

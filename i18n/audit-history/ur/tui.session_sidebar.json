@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "tui.session_sidebar",
-  "history_sha256": "423138d7b7f9e9cef01324695d43181a9f83b394823c7a8445c1c1889dbdda96",
+  "history_sha256": "5fc16b91fb7cc9bdac68e85897b70db4f1e8377f789a29b4aafc87b41ce47943",
   "entries": [
     {
       "locale": "ur",
@@ -67,6 +67,40 @@
       "evidence": "i18n/audits/evidence/ur/tui.session_sidebar/attention-sections-7ddc6c79066c/record.json",
       "target_sha256": "5b6394194dfb259be1a029bb92684cabb1f86c541ac9bc9afed03da2c60821d1",
       "context_sha256": "12d8ba4b0e629d737730976c5e72e02636723719be0101991d0916a132daf749"
+    },
+    {
+      "locale": "ur",
+      "namespace": "tui.session_sidebar",
+      "source_sha256": "4c84ef00a3fe157c54cae75eeea84b9315f3a275f46da75e665f51f68a80ea01",
+      "context_sha256": "ace128daf2b2228f47538f0c3d2e865d2805e366dedc70d6a555bfd9418a4644",
+      "target_sha256": "d9aacf87bbd582b42022a5bc1c247788ee2cfca06f42c06e48920216f6955992",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "commit": "1d8823239e32ad34ff65408d78b8deab75e84988",
+        "provenance_note": "Commit 1d8823239e32 carried no embedded translator session/model; manager to fill actual translator agent/session/model before ledger.py append.",
+        "session": "5203925e-f520-440c-bfb5-8321721b6ca9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (Antigravity independent translation auditor subagent)",
+        "session": "b8639823-668f-452f-915a-cc61bd82146d",
+        "model": "google/gemini",
+        "date": "2026-12-14",
+        "fallback": "none observed in this session",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R1 independent delta audit (2026-12-14, auditor b8639823-668f-452f-915a-cc61bd82146d): 1 new key(s), 25 at parity; 0 blocker/major/minor/nit. Head 1d8823239e32; max cell_len 12 <= maxCells; check.py & ICU render pass."
     }
   ]
 }

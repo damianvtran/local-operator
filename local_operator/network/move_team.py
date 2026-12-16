@@ -1513,6 +1513,7 @@ def _compare_local_restore(
             snapshot,
             actual,
             agents,
+            live=live,
             contracted_root=contracted,
             consented=consented,
             approved_at=approved_at,
@@ -1641,8 +1642,9 @@ def _compare_local_restore_exact(
 # * live role and team key sets are subsets of the recorded ones (a removed
 #   slot is fine, an added one refuses), each surviving entry keeps its id and
 #   kind, and every ``_ceiling`` permission rule holds (no new pins unless the
-#   recorded role was unrestricted, no unrestricted_tools / may_delegate gain,
-#   no lost read-only shell); ``max_depth`` no higher;
+#   recorded role was unrestricted or the launch floor already granted them,
+#   no unrestricted_tools / may_delegate gain, no lost read-only shell);
+#   ``max_depth`` no higher;
 # * every surviving team keeps its recorded ``structure`` digest. That digest
 #   excludes briefs (instructions/project/description), so prose never moves
 #   it, and it is the ONLY attestation of the team-row authority fields: the
@@ -1698,19 +1700,27 @@ _UNRECORDED_ROLE_FLOORS: tuple[tuple[str, Any, str], ...] = (
 
 
 #: The one pin the confined-role shell floor already grants; see
-#: :func:`_floor_shell_pin_only`.
+#: :func:`_launch_floor_pins`.
 _FLOOR_SHELL_PIN = "bash"
 
 
-def _floor_shell_pin_only(
+def _launch_floor_pins(
     allowed: Any,
     actual: dict[str, Any],
-    profile: Any,
+    profile: AgentProfile | None,
     *,
-    root: Path | None = None,
-    agents: Any = None,
-) -> bool:
-    """Whether ``actual``'s ONLY pin beyond ``allowed`` is the floor's confined shell.
+    root: Path | None,
+    agents: Any,
+    delegated: bool = False,
+) -> set[str]:
+    """Return the entire pin gain if already granted at launch, else nothing.
+
+    A DELEGATED role with a nonempty allowlist gets every enabled tool in
+    ``READ_ONLY_NETWORK_TOOLS`` whether pinned or not. ``_build_child_session``
+    includes them in construction and ``_with_network_floor`` re-admits them
+    after filtering, including on resume. A disabled tool stays absent either
+    way. This is NOT the root manager's path: there pins affect the existing
+    session, so no network pin can be excused there.
 
     WHY THIS IS NOT A WIDENING. A write-confined role (``READ_ONLY_SHELL_ROLES``,
     today the scout) gets a kernel-sandboxed, write-confined ``bash`` at EVERY
@@ -1728,12 +1738,12 @@ def _floor_shell_pin_only(
 
     Exempt ONLY when all hold, else the pin is a widening as before:
 
-    - the recorded AND the live entry are ``readonly_shell`` (the recorded
-      ceiling already included that confined shell);
-    - the role is confined by the floor's own predicate
+    - for a shell pin, BOTH entries are ``readonly_shell`` (the recorded
+      ceiling already included that confined shell) and the role is confined
+      by the floor's own predicate
       (``is_readonly_shell_role``, the first arm of ``_readonly_shell_root``),
       not by name lists copied here;
-    - nothing else is added and neither side is unrestricted;
+    - no pin falls outside the applicable floors and neither side is unrestricted;
     - the live role is an UNEDITED published seed revision
       (:func:`_unedited_seed_role`): no ambiguous, shadowed or locally edited
       definition is normalised, even though the shell would be the same.
@@ -1751,25 +1761,37 @@ def _floor_shell_pin_only(
     unconfined role never counts a confined row's ``bash`` toward its
     ceiling, :func:`_added_role_beyond_record`).
     """
+    from local_operator.agent_profiles import READ_ONLY_NETWORK_TOOLS
     from local_operator.harness.subagent import is_readonly_shell_role
 
     if (
         profile is None
-        or not isinstance(allowed, dict)
-        or allowed.get("readonly_shell") is not True
-        or actual.get("readonly_shell") is not True
-        or allowed.get("unrestricted_tools") is not False
-        or actual.get("unrestricted_tools")
-        or not isinstance(allowed.get("pins"), list)
+        or not _role_record_shape(allowed)
+        or allowed["unrestricted_tools"]
+        or actual["unrestricted_tools"]
+        or allowed["id"] != actual["id"]
+        or allowed["kind"] != actual["kind"]
+        or allowed["name"] != actual["name"]
     ):
-        return False
-    if set(actual["pins"]) - set(allowed["pins"]) != {_FLOOR_SHELL_PIN}:
-        return False
-    if allowed.get("id") != actual.get("id") or allowed.get("kind") != actual.get("kind"):
-        return False
-    if not is_readonly_shell_role(actual["name"], getattr(profile, "name", None)):
-        return False
-    return _unedited_seed_role(root, agents, actual, profile)
+        return set()
+    added = set(actual["pins"]) - set(allowed["pins"])
+    if not added:
+        return set()
+    if _FLOOR_SHELL_PIN in added and not (
+        allowed["readonly_shell"]
+        and actual["readonly_shell"]
+        and is_readonly_shell_role(actual["name"], profile.name)
+    ):
+        return set()
+    network = added - {_FLOOR_SHELL_PIN}
+    if network and not (
+        delegated
+        and allowed["pins"]
+        and profile.tools
+        and network.issubset(READ_ONLY_NETWORK_TOOLS)
+    ):
+        return set()
+    return added if _unedited_seed_role(root, agents, actual, profile) else set()
 
 
 def _unedited_seed_role(root: Path | None, agents: Any, meta: dict[str, Any], profile: Any) -> bool:
@@ -1817,14 +1839,13 @@ def _unedited_seed_role(root: Path | None, agents: Any, meta: dict[str, Any], pr
 
 
 def _role_widening(
-    team: str, role: str, allowed: Any, actual: dict[str, Any], *, floor_shell: bool = False
+    team: str, role: str, allowed: Any, actual: dict[str, Any], *, floor_pins: set[str]
 ) -> str | None:
     """What ``actual`` grants beyond the recorded ``allowed`` role, or None.
 
     The same rules as :func:`_ceiling` minus the digest equality, phrased per
     role for the user. A missing local definition raises the pending wait.
-    ``floor_shell`` (:func:`_floor_shell_pin_only`, decided by the caller)
-    excuses exactly the confined shell pin the launch floor already grants.
+    ``floor_pins`` excuses only the exact gain proved by :func:`_launch_floor_pins`.
     """
     if (
         not isinstance(allowed, dict)
@@ -1846,11 +1867,9 @@ def _role_widening(
         return f"role {role!r} gained an unrestricted shell"
     if actual["unrestricted_tools"] and not allowed["unrestricted_tools"]:
         return f"role {role!r} gained unrestricted tools"
-    added = sorted(set(actual["pins"]) - set(allowed["pins"]))
-    if floor_shell and added == [_FLOOR_SHELL_PIN]:
-        added = []
-    if added and not allowed["unrestricted_tools"]:
-        return f"role {role!r} gained tool pins: {', '.join(added)}"
+    added = set(actual["pins"]) - set(allowed["pins"])
+    if added and added != floor_pins and not allowed["unrestricted_tools"]:
+        return f"role {role!r} gained tool pins: {', '.join(sorted(added))}"
     if actual["may_delegate"] and not allowed["may_delegate"]:
         return f"role {role!r} gained delegation"
     return None
@@ -2359,6 +2378,7 @@ _CHECK_ADDED = "added roles unchanged since approval and no wider than the recor
 _CHECK_FLOOR_SHELL = (
     "a bash pin only on a confined role whose read-only shell the launch floor already grants"
 )
+_CHECK_FLOOR_NETWORK = "read-only network pins already covered by the delegated role's launch floor"
 _CHECK_HUB = "roster changes applied from an actively subscribed hub link"
 
 
@@ -2497,6 +2517,40 @@ def _added_role_unchanged(
     return f"{changed}: {elsewhere}" if elsewhere else None
 
 
+# Only on local binding rows, never on the snapshot or move record. A floor pin
+# must make the next exact restore match without becoming evidence that the
+# operator explicitly pinned that tool for a subsequent roster addition.
+_LOCAL_NETWORK_FLOOR_PINS = "local_network_floor_pins"
+
+
+def _explicit_pins(row: dict[str, Any]) -> set[str]:
+    implicit = row.get(_LOCAL_NETWORK_FLOOR_PINS, [])
+    if not isinstance(implicit, list) or not all(isinstance(pin, str) for pin in implicit):
+        return set()  # Unreadable provenance cannot vouch for an added role.
+    return set(row["pins"]) - set(implicit)
+
+
+def _with_local_floor_pins(expected: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """Carry only still-present implicit pins, even across exact restores.
+
+    On a previously restricted role, a network gain passed the launch-floor
+    proof. New roles and fresh attaches instead record their own explicit pins.
+    """
+    from local_operator.agent_profiles import READ_ONLY_NETWORK_TOOLS
+
+    old = expected["delegation"]["roles"]
+    delegation = record["delegation"]
+    roles = dict(delegation["roles"])
+    for slot, row in roles.items():
+        before = old.get(slot)
+        if before is None or before["unrestricted_tools"]:
+            continue
+        implicit = set(row["pins"]).intersection(READ_ONLY_NETWORK_TOOLS) - _explicit_pins(before)
+        if implicit:
+            roles[slot] = {**row, _LOCAL_NETWORK_FLOOR_PINS: sorted(implicit)}
+    return {**record, "delegation": {**delegation, "roles": roles}}
+
+
 def _added_role_beyond_record(
     meta: dict[str, Any], recorded: list[Any], *, from_hub: bool = False
 ) -> str | None:
@@ -2509,7 +2563,7 @@ def _added_role_beyond_record(
     left out of the pin union, and its unrestricted tools license every tool
     BUT ``bash`` (unrestricted tools include the shell). Without this, a
     scout row recording ``bash`` (seed 1.3.0, or a 1.2.0 binding normalised
-    by :func:`_floor_shell_pin_only`) lifted the added-role cap to an
+    by :func:`_launch_floor_pins`) lifted the added-role cap to an
     exec-tier host shell (PR #5126 security round 1, S-1). A confined added
     role can count any valid row: its own shell is confined by the same floor.
 
@@ -2538,7 +2592,7 @@ def _added_role_beyond_record(
     pins = {
         pin
         for row in rows
-        for pin in row["pins"]
+        for pin in _explicit_pins(row)
         if pin != _FLOOR_SHELL_PIN or vouches_for_shell(row)
     }
     extra = sorted(set(meta["pins"]) - pins)
@@ -2572,6 +2626,7 @@ def _rederivation_widening(
     actual: dict[str, Any],
     agents: Any = None,
     *,
+    live: TeamAuthority | None = None,
     contracted_root: bool = False,
     consented: dict[str, list[str]] | None = None,
     approved_at: ApprovedAt | None = None,
@@ -2609,12 +2664,13 @@ def _rederivation_widening(
         live_manager["name"],
     ):
         return f"team {name!r} has a different manager role", []
-    floor_shell = _floor_shell_pin_only(
+    floor_pins_used = _launch_floor_pins(
         manager, live_manager, snapshot.manager[1], root=root, agents=agents
     )
-    floor_shell_used = floor_shell
     reasons = [
-        _role_widening(name, live_manager["name"], manager, live_manager, floor_shell=floor_shell)
+        _role_widening(
+            name, live_manager["name"], manager, live_manager, floor_pins=floor_pins_used
+        )
     ]
     old, new = expected["delegation"], actual["delegation"]
     depth = old.get("max_depth")
@@ -2642,18 +2698,19 @@ def _rederivation_widening(
         for slot in sorted(set(new[key]) & set(allowed)):
             entry, candidate = allowed[slot], new[key][slot]
             if key == "roles":
-                live_role = snapshot.roles.get(slot)
-                floor_shell = _floor_shell_pin_only(
+                # Substituting recorded effort must not make an edited profile
+                # look like a published seed. Check the actual registry revision.
+                live_role = (live or snapshot).roles.get(slot)
+                floor_pins = _launch_floor_pins(
                     entry,
                     candidate,
                     live_role[1] if live_role is not None else None,
                     root=root,
                     agents=agents,
+                    delegated=True,
                 )
-                floor_shell_used = floor_shell_used or floor_shell
-                reasons.append(
-                    _role_widening(name, slot, entry, candidate, floor_shell=floor_shell)
-                )
+                floor_pins_used.update(floor_pins)
+                reasons.append(_role_widening(name, slot, entry, candidate, floor_pins=floor_pins))
                 continue
             if candidate == _ABSENT_TEAM and isinstance(entry, dict) and entry != _ABSENT_TEAM:
                 raise _DefinitionNotLoaded(name, f"delegated team {slot!r}")
@@ -2762,7 +2819,9 @@ def _rederivation_widening(
         return "; ".join(dict.fromkeys(found)), []
     # Named only when the exemption actually excused a pin, so the notice never
     # claims a check that did not run.
-    shell = [_CHECK_FLOOR_SHELL] if floor_shell_used else []
+    floor_checks = [_CHECK_FLOOR_SHELL] if _FLOOR_SHELL_PIN in floor_pins_used else []
+    if floor_pins_used - {_FLOOR_SHELL_PIN}:
+        floor_checks.append(_CHECK_FLOOR_NETWORK)
     if consented:
         # Name only the kinds of consent the chains actually used.
         hub_edits = {source["edit"] for source in hub.sources} if hub is not None else set()
@@ -2777,7 +2836,7 @@ def _rederivation_widening(
                 for link in sorted(hub_role_links)
             ),
             _CHECK_CEILING,
-            *shell,
+            *floor_checks,
             _CHECK_DEPTH,
             _CHECK_FLOORS,
         ]
@@ -2786,7 +2845,7 @@ def _rederivation_widening(
         _CHECK_ROSTER,
         _CHECK_SLOTS,
         _CHECK_CEILING,
-        *shell,
+        *floor_checks,
         _CHECK_DEPTH,
         _CHECK_FLOORS,
     ]
@@ -2804,54 +2863,27 @@ def _ceiling_fields(role: Any) -> tuple[Any, ...]:
     )
 
 
-#: ``ceiling`` of a journal role row whose only permission change is the
-#: confined shell pin the launch floor already granted (:func:`_floor_shell_pin_only`).
+#: Only :func:`_launch_floor_pins` can admit a gain on a previously restricted
+#: role. Keep the exact names in the journal, including simultaneous floors.
 CEILING_FLOOR_SHELL = "floor-shell"
-
-
-def _floor_shell_pin_change(before: Any, after: dict[str, Any]) -> bool:
-    """Whether an ACCEPTED re-derivation changed this role's ceiling only by
-    the floor-shell pin.
-
-    Read off the two records alone: a row reaches the journal only after
-    :func:`_rederivation_widening` held, and that check excuses an added
-    ``bash`` pin on a recorded-restricted, both-sides-confined role only via
-    :func:`_floor_shell_pin_only`. Every other ceiling field must be equal.
-    Pins REMOVED alongside are allowed (``_floor_shell_pin_only`` excuses
-    them too); the caller names them as a narrowing, so a pin dropped in the
-    same edit neither hides the bash pin nor refuses for want of a row.
-    """
-    if not isinstance(before, dict) or before.get("unrestricted_tools") is not False:
-        return False
-    if before.get("readonly_shell") is not True or after.get("readonly_shell") is not True:
-        return False
-    if (before.get("may_delegate"), before.get("unrestricted_tools")) != (
-        after.get("may_delegate"),
-        after.get("unrestricted_tools"),
-    ):
-        return False
-    old = set(before.get("pins") or ())
-    return set(after["pins"]) - old == {_FLOOR_SHELL_PIN}
+CEILING_FLOOR_NETWORK = "floor-network"
+CEILING_FLOOR_BOTH = "floor-shell-network"
 
 
 def _role_change_class(change: Any) -> str | None:
     """``same``/``narrowed`` for a journal role row's definition clause, else None.
 
-    A floor-shell row (:data:`CEILING_FLOOR_SHELL`) gets its own "no new
-    capability" clause, but that clause covers ONLY the bash pin: a pin the
-    same edit removed still reads as a narrowing, and a prose change (the
-    role digest moved; pins are outside it) still reads as "definition
-    changed ... (same permissions)", so neither is hidden behind the bash
-    clause (PR #5126 review round 1, minors 1 and 2).
+    A launch-floor clause covers only the added pins. A concurrent narrowing
+    or prose edit must still be disclosed (pins are outside the digest).
     """
     if not isinstance(change, dict) or change.get("what") != "role":
         return None
     ceiling = change.get("ceiling")
     if ceiling in ("same", "narrowed"):
         return str(ceiling)
-    if ceiling != CEILING_FLOOR_SHELL:
+    if ceiling not in (CEILING_FLOOR_SHELL, CEILING_FLOOR_NETWORK, CEILING_FLOOR_BOTH):
         return None
-    if change.get("pins_removed"):
+    if change.get("pins_removed") or change.get("authority_narrowed"):
         return "narrowed"
     return "same" if change.get("old_digest") != change.get("new_digest") else None
 
@@ -2905,20 +2937,27 @@ def _rederivation_record(
                 }
             )
             continue
-        floor_shell = _floor_shell_pin_change(before, after)
-        if (before.get("digest") == after["digest"] and not floor_shell) or after["name"] in seen:
-            # A pin is not part of the digest, so the floor-shell pin alone is
+        # Only previously restricted rows needed a launch-floor proof. Moving
+        # from unrestricted to an allowlist is an ordinary narrowing instead.
+        added = set() if before["unrestricted_tools"] else set(after["pins"]) - set(before["pins"])
+        if (before.get("digest") == after["digest"] and not added) or after["name"] in seen:
+            # A pin is not part of the digest, so a floor pin alone is
             # still named: without its row the re-derivation would adopt it
             # silently (or, with nothing else changed, refuse for want of a row).
             continue
         seen.add(after["name"])
         floor_extra: dict[str, Any] = {}
-        if floor_shell:
-            ceiling = CEILING_FLOOR_SHELL
-            floor_extra["pins_added"] = [_FLOOR_SHELL_PIN]
-            removed_pins = sorted(set(before.get("pins") or ()) - set(after["pins"]))
+        if added:
+            if _FLOOR_SHELL_PIN not in added:
+                ceiling = CEILING_FLOOR_NETWORK
+            else:
+                ceiling = CEILING_FLOOR_SHELL if len(added) == 1 else CEILING_FLOOR_BOTH
+            floor_extra["pins_added"] = sorted(added)
+            removed_pins = sorted(set(before["pins"]) - set(after["pins"]))
             if removed_pins:
                 floor_extra["pins_removed"] = removed_pins
+            if any(before[k] != after[k] for k in ("may_delegate", "readonly_shell")):
+                floor_extra["authority_narrowed"] = True
         elif _ceiling_fields(before) == _ceiling_fields(after):
             ceiling = "same"
         else:
@@ -2966,8 +3005,11 @@ def _rederivation_record(
     kinds = []
     if any(_role_change_class(c) == "same" for c in changes):
         kinds.append("role definitions, same permissions")
-    if any(c["what"] == "role" and c["ceiling"] == CEILING_FLOOR_SHELL for c in changes):
+    ceilings = {c["ceiling"] for c in changes if c["what"] == "role"}
+    if ceilings & {CEILING_FLOOR_SHELL, CEILING_FLOOR_BOTH}:
         kinds.append("bash pin matches an existing read-only shell, no new capability")
+    if ceilings & {CEILING_FLOOR_NETWORK, CEILING_FLOOR_BOTH}:
+        kinds.append("read-only network pins covered at launch, no new capability")
     if any(_role_change_class(c) == "narrowed" for c in changes):
         kinds.append("role permissions narrowed")
     hub_sources = list(hub_sources or ())
@@ -3070,7 +3112,7 @@ def rederivation_notice(record: dict[str, Any]) -> str:
     floor_shell = [
         c["name"]
         for c in changes
-        if c.get("what") == "role" and c.get("ceiling") == CEILING_FLOOR_SHELL
+        if c.get("what") == "role" and c.get("ceiling") in (CEILING_FLOOR_SHELL, CEILING_FLOOR_BOTH)
     ]
     hub_sources = record.get("hub") if record.get("source") == "hub" else None
     hub_edits = {source.get("edit") for source in hub_sources or () if isinstance(source, dict)}
@@ -3095,6 +3137,12 @@ def rederivation_notice(record: dict[str, Any]) -> str:
         f"{name}'s bash pin matches its existing read-only shell; no new capability"
         for name in floor_shell
     )
+    for change in changes:
+        if change.get("ceiling") in (CEILING_FLOOR_NETWORK, CEILING_FLOOR_BOTH):
+            pins = [p for p in change.get("pins_added", ()) if p != _FLOOR_SHELL_PIN]
+            parts.append(
+                f"{change['name']}: {', '.join(pins)} already covered at launch; no new capability"
+            )
     if removed:
         parts.append(f"removed {', '.join(removed)}")
     detail = "; ".join(parts) or "definition changed"
@@ -4042,6 +4090,8 @@ def bind_runtime_authority(
                 provenance[_PROSE_OWNER_SESSION_ID] = None
             elif legacy_migration is None:
                 provenance[_PROSE_OWNER_SESSION_ID] = directory.name
+        if restoring and explicit_local and isinstance(expected, dict):
+            record = _with_local_floor_pins(expected, record)
         # Tightening must survive reopen and the next hop. In particular, an
         # intermediate owner's reopened brief is not pinned to an old digest.
         _write_local_binding(

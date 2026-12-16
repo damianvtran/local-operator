@@ -361,6 +361,10 @@ def test_provider_aware_wire_bytes_headroom_and_explicit_user_overrides():
     openai_device = types.SimpleNamespace(provider="openai-device", model_id="gpt-6.2-sol")
     openai_key = types.SimpleNamespace(provider="openai-api-key", model_id="gpt-6.2-sol")
     openrouter_sol = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+    openrouter_4o = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-4o")
+    openrouter_anthropic = types.SimpleNamespace(
+        provider="openrouter", model_id="anthropic/claude-sonnet-5-5"
+    )
 
     default_settings = CompactionSettings()
     assert wire_bytes_settings_are_default(default_settings) is True
@@ -373,7 +377,7 @@ def test_provider_aware_wire_bytes_headroom_and_explicit_user_overrides():
     for model, window, ratio in (
         (anthropic_1m, 1_000_000, 0.08),
         (gemini_1m, 1_048_576, 0.05),
-        (openrouter_sol, 1_050_000, 0.10),
+        (openrouter_anthropic, 1_000_000, 0.08),
     ):
         assert (
             resolve_wire_bytes_budget(
@@ -435,8 +439,9 @@ def test_provider_aware_wire_bytes_headroom_and_explicit_user_overrides():
             is True
         )
 
-    # Large-window first-party OpenAI (>=400k, ratio <= 0.10): budget 36 MB, trigger 28 MB.
-    for model in (openai_sol, openai_device, openai_key):
+    # Large-window OpenAI routes (direct or aggregator openai/*, >=400k, ratio <= 0.10):
+    # budget 36 MB, trigger 28 MB.
+    for model in (openai_sol, openai_device, openai_key, openrouter_sol):
         for window in (400_000, 872_000, 1_050_000):
             assert (
                 resolve_wire_bytes_budget(
@@ -483,7 +488,11 @@ def test_provider_aware_wire_bytes_headroom_and_explicit_user_overrides():
     for model, window, ratio in (
         (anthropic_1m, 200_000, 0.08),
         (anthropic_1m, 872_000, 0.08),
-        (openrouter_sol, 872_000, 0.05),
+        (openrouter_anthropic, 872_000, 0.05),
+        (openrouter_4o, 128_000, 0.04),
+        (openrouter_sol, 399_999, 0.04),
+        (openrouter_sol, 1_050_000, None),
+        (openrouter_sol, 1_050_000, 0.25),
         (openai_sol, 399_999, 0.05),
         (openai_sol, 872_000, None),
         (openai_sol, 872_000, 0.0),

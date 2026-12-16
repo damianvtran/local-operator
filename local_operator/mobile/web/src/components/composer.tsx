@@ -61,6 +61,7 @@ import {
 	withdrawPendingEcho,
 } from "../pending-echo";
 import { Sheet } from "./ui/sheet";
+import { useComposerReplies } from "./inline-replies";
 import { UsageSheet } from "./usage-sheet";
 import { SessionStatus, meterFacts } from "./session-status";
 import { WorkingDirectoryChip } from "./directory-sheet";
@@ -960,6 +961,24 @@ export function Composer({
 	onFitLevel?: (level: number) => void;
 }) {
 	const [text, setText] = useDraft(pid);
+	// A reply borrows the field, not the user's persisted draft, attachments,
+	// command parser or skill-expansion path. Keep those on `text` throughout.
+	const replies = useComposerReplies();
+	const reply = replies?.reply;
+	const editingField = reply?.target.mode === "text";
+	const reviewing = reply?.target.mode === "review";
+	// A preemption has one layout pass to release focus before the host
+	// clears the target. Don't put the ordinary draft in the focused field.
+	const displayText = replies?.preempted ? "" : reply?.text ?? text;
+	const displayRef = useRef(displayText);
+	displayRef.current = displayText;
+	const replyDelivery = useRef<{ id: string; accepted: () => void } | null>(null);
+	function acceptReply(id: string) {
+		if (replyDelivery.current?.id !== id) return false;
+		replyDelivery.current.accepted();
+		replyDelivery.current = null;
+		return true;
+	}
 	/* Whether the draft counts as a gesture for the picker at all. `null` means
 	   "the field has not reported a caret since this draft was restored", and
 	   the parse treats it as CLOSED rather than as end-of-text: a restored `$ux`
@@ -1035,7 +1054,7 @@ export function Composer({
 	   sheet, while a fresh `/x` still opens it. */
 	const [slashDismissed, setSlashDismissed] = useState(false);
 	const [usageOpen, setUsageOpen] = useState(false);
-	const slashOpen = slashTokenOnly(text) && !slashDismissed;
+	const slashOpen = !reply && slashTokenOnly(text) && !slashDismissed;
 	const [sending, setSending] = useState(false);
 	const [retryEnvelope, setRetryEnvelope] = useState(() => getPendingContinuation(pid));
 	/* The cold prompt answered `waking` and not yet settled by the stream. A ref,
@@ -1157,7 +1176,7 @@ export function Composer({
 		alive: projection.streaming,
 		stopping,
 		sending,
-		hasPayload: text.trim() !== "" || images.length > 0,
+		hasPayload: !!reply || text.trim() !== "" || images.length > 0,
 		dictation,
 		sendRecording,
 	});
@@ -1174,6 +1193,13 @@ export function Composer({
 	const onActionFocus = (focused: boolean) => { slotFocusedRef.current = focused; };
 	useLayoutEffect(() => {
 		arrivalRef.current = trackArrival(arrivalRef.current, role, performance.now());
+		// The field will return to an unrelated draft, where Return sends.
+		// Release the keyboard before paint; don't redirect it to the draft or gate.
+		if (replies?.preempted) {
+			slotFocusedRef.current = false;
+			textareaRef.current?.blur();
+			return;
+		}
 		/* A focused action that unmounted drops focus to <body>. Hand it to the
 		   field so keyboard users keep their place. A finger tap does not focus
 		   a button on iOS, so this does not raise the soft keyboard for touch. */
@@ -1181,7 +1207,7 @@ export function Composer({
 			textareaRef.current?.focus();
 			slotFocusedRef.current = false;
 		}
-	}, [role, showSecondaryStop]);
+	}, [role, showSecondaryStop, replies?.preempted]);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	/* The composer's own wrapper, which holds the tray AND the card: the arrow
 	   keys are routed here so the tray stays a pure list (see `trayRows`). */
@@ -1303,7 +1329,9 @@ export function Composer({
 	const revealAppendRef = useRef(false);
 	/* The send window's provenance (see lib/dictation.ts). A ref, not state: it
 	   changes with every keystroke and renders nothing itself. */
-	const provenanceRef = useRef<DictationProvenance>(emptyProvenance());
+	const draftProvenance = useRef<DictationProvenance>(emptyProvenance());
+	const replyProvenance = useRef<DictationProvenance>(emptyProvenance());
+	const provenanceRef = reply ? replyProvenance : draftProvenance;
 
 	/* U1: what the retry button is about to resend.
 	 *
@@ -1337,8 +1365,8 @@ export function Composer({
 	   menu) is the one action: it
 	   is the path that respawns the session, and one act must not read as two
 	   different controls. */
-	const showResume = projection.stop_reason === "aborted" && !ended;
-	const placeholder = composerPlaceholder(projection.streaming);
+	const showResume = !reply && projection.stop_reason === "aborted" && !ended;
+	const placeholder = reply?.placeholder ?? composerPlaceholder(projection.streaming);
 
 	/* WHICH word, when it does, follows the verdict the notice above it states.
 	   `aborted` covers a deliberate stop and a harness cut-off alike, and the
@@ -1363,7 +1391,7 @@ export function Composer({
 			revealAppendRef.current = false;
 			el.scrollTop = el.scrollHeight;
 		}
-	}, [text]);
+	}, [displayText]);
 
 	/* A tray pick must leave the caret where `_skill_span_replacement`'s
 	   arithmetic put it — one cell past the separator — not wherever React's
@@ -1398,7 +1426,7 @@ export function Composer({
 	   composed word is a partially typed word, which is exactly when a prefix
 	   list SHOULD narrow. `compositionend` re-reads it once more so a browser
 	   that only reports the final position still lands here. */
-	const skillDraft = skillCapability && !isSlashDraft(text, images.length);
+	const skillDraft = !reply && skillCapability && !isSlashDraft(text, images.length);
 	const activeSkillToken =
 		skillDraft && caret !== null && !skillDismissed ? skillToken(text, caret) : null;
 	const skillLeading =
@@ -1754,6 +1782,7 @@ export function Composer({
 			waking?.commandId ?? null,
 		);
 		if (outcome === "delivered") {
+			const deliveredReply = waking && acceptReply(waking.commandId);
 			wakingCommand.current = null;
 			forgetFailedWake(pid);
 			/* A row the tail no longer carries is never retired by the projection
@@ -1794,7 +1823,7 @@ export function Composer({
 				);
 				/* Only the draft THIS failure handed back, untouched since: anything
 				   the user typed over it is theirs. */
-				if (textRef.current.trim() === waking.text.trim()) clearDraft();
+				if (!deliveredReply && textRef.current.trim() === waking.text.trim()) clearDraft();
 			}
 		} else if (outcome === "failed" && waking && (wakeFailed || unconfirmed)) {
 			waking.failed = true;
@@ -1805,8 +1834,8 @@ export function Composer({
 				startedAt: waking.startedAt,
 				tailId: waking.tailId,
 			});
-			if (textRef.current.trim() === "") {
-				provenanceRef.current = emptyProvenance();
+			if (replyDelivery.current?.id !== waking.commandId && textRef.current.trim() === "") {
+				draftProvenance.current = emptyProvenance();
 				setText(waking.text);
 				setCaret(null);
 			}
@@ -1869,12 +1898,13 @@ export function Composer({
 			   carrying the row is what makes it a twin, so its own filter is left to it. */
 			withdrawPendingEcho(pid, envelope.command_id);
 		}
+		const deliveredReply = acceptReply(pendingId);
 		if (failure !== null) {
 			setFailedSend(null);
 			setErrorOccurrence((current) =>
 				current === failure.occurrence ? { message: "" } : current,
 			);
-			if (textRef.current.trim() === failure.text.trim()) clearDraft();
+			if (!deliveredReply && textRef.current.trim() === failure.text.trim()) clearDraft();
 		}
 	}, [pid, projection.transcript, retryEnvelope, failedSend]);
 
@@ -2139,7 +2169,7 @@ export function Composer({
 		/* The take is spent: the words are in the box, so there is nothing left
 		   for a Retry to resend. */
 		lastTakeRef.current = null;
-		const previous = textRef.current;
+		const previous = displayRef.current;
 		const joined = joinDraft(previous, result.text);
 		const cleaned = result.text.trim();
 		/* A "Send recording" press sends ONLY when the box is still what the press
@@ -2160,7 +2190,8 @@ export function Composer({
 			/* U1: the [text] layout effect reveals the appended span after React
 			   commits it — scroll, never focus. */
 			revealAppendRef.current = true;
-			setText(joined);
+			if (reply) reply.change(joined);
+			else setText(joined);
 			setCaret(null);
 			if (dictatedSend && pressed) {
 				pressed.expected = joined;
@@ -2231,7 +2262,7 @@ export function Composer({
 
 	/** Clear the draft AND its provenance window: a fresh message starts clean. */
 	const clearDraft = () => {
-		provenanceRef.current = emptyProvenance();
+		draftProvenance.current = emptyProvenance();
 		setText("");
 		setCaret(null);
 	};
@@ -2239,7 +2270,7 @@ export function Composer({
 	/** Classify one USER-driven draft change (typing, a slash fill): sticky
 	    `sawTyping`, spans trimmed, reset when the draft empties. */
 	const applyUserEdit = (value: string) => {
-		const edit = computeEdit(textRef.current, value);
+		const edit = computeEdit(displayRef.current, value);
 		if (edit) provenanceRef.current = applyEdit(provenanceRef.current, edit);
 		if (value.trim() === "") provenanceRef.current = emptyProvenance();
 	};
@@ -2251,7 +2282,24 @@ export function Composer({
 		// eslint-disable-next-line react-hooks/exhaustive-deps -- refs + stable setters only
 	}, [pid]);
 
+	// A microphone permission prompt or a late transcript belongs only to the
+	// exact target that began it, even across dismissal and immediate reopening.
+	const destination = reply?.target;
+	useLayoutEffect(() => {
+		if (dictationActiveRef.current || lastTakeRef.current) cancelDictation();
+		if (destination?.mode === "text") textareaRef.current?.focus({ preventScroll: true });
+	}, [destination]);
+	useLayoutEffect(() => { replyProvenance.current = emptyProvenance(); }, [destination?.key]);
+	useEffect(() => {
+		replies?.setBusy(sending || retryPending || !!wakingCommand.current || dictation !== "idle" ||
+			sendRecording !== "idle" || !!dictationFailure);
+	});
+
 	const send = async (raw: string, op?: "prompt" | "steer") => {
+		const retryingReply = !!retryEnvelope && replyDelivery.current?.id === retryEnvelope.command_id;
+		const inline = !!reply || retryingReply;
+		if (inline && (editingField || replies?.blocked || dictation !== "idle" ||
+			(!retryingReply && getPendingContinuation(pid)))) return;
 		/* SEND CANCELS AN IN-FLIGHT DICTATION: tracks released and a result still
 		   in the air discarded (aborted, U5). A transcript landing after this
 		   message left the composer is a clobber by another name — the
@@ -2265,7 +2313,7 @@ export function Composer({
 			setDictationNotice(DICTATION_DISCARDED);
 		}
 		const trimmed = raw.trim();
-		if ((!trimmed && images.length === 0 && !retryPending) || sending || disabled) return;
+		if ((!trimmed && (inline || images.length === 0) && !retryPending) || sending || disabled) return;
 		setSending(true);
 		setError("");
 		setNotice("");
@@ -2279,7 +2327,7 @@ export function Composer({
 		const submitted: { echo: { commandId: string; text: string } | null } = { echo: null };
 		/* A refused COMMAND and a failed CONTINUATION need different words: the first
 		   carries the runtime's own refusal sentence, the second is the retry copy. */
-		const isSlash = isSlashDraft(raw, images.length);
+		const isSlash = !inline && isSlashDraft(raw, images.length);
 		try {
 			/* Slash input routes to the slash op rather than prompt — and only
 			   when there is no attachment, since a "/…" caption with an image
@@ -2325,7 +2373,7 @@ export function Composer({
 			} else {
 				const chosen =
 					op ?? (projection.streaming ? "steer" : "prompt");
-				const payloadImages = images.length
+				const payloadImages = !inline && images.length
 					? images.map(({ data_b64, mime_type }) => ({ data_b64, mime_type }))
 					: undefined;
 				/* A retry's operation belongs to the immutable envelope. Streaming may
@@ -2359,6 +2407,7 @@ export function Composer({
 					   because that id is also the id the session will write the real row
 					   under, which is what reconciles the two. */
 					(envelope) => {
+						if (reply) replyDelivery.current = { id: envelope.command_id, accepted: reply.accepted };
 						/* A retry of an envelope the session already wrote paints nothing:
 						   the projection owns that row and a second one under the same id is
 						   the duplicate this reconciliation exists to prevent. Defensive
@@ -2382,7 +2431,7 @@ export function Composer({
 						   for — and clearing the composer there would discard that draft, the
 						   loss `action_stop` forbids. */
 						if (
-							envelope.text === trimmed &&
+							!inline && envelope.text === trimmed &&
 							JSON.stringify(envelope.images) === JSON.stringify(payloadImages)
 						) {
 							clearDraft();
@@ -2392,7 +2441,7 @@ export function Composer({
 					   replays the stored body's own flag). Gated on the capability
 					   AND on a `$`: a message without one asks the relay for nothing,
 					   and an older relay never sees a flag it would drop. */
-					skillCapability && trimmed.includes("$"),
+					!inline && skillCapability && trimmed.includes("$"),
 				);
 				setRetryEnvelope(null);
 				if (receipt.waking) {
@@ -2438,6 +2487,10 @@ export function Composer({
 					/* A NEW draft that rode along (R2-2): the send replayed the retained
 					   earlier instruction, which is still waking, and the composer kept
 					   what the user just typed. Say so — the tap otherwise looked dead. */
+					if (inline) {
+						reply?.close();
+						return;
+					}
 					const draft = textRef.current.trim();
 					if (draft !== "" && draft !== receipt.envelope.text.trim()) {
 						setNoticeTone("neutral");
@@ -2449,6 +2502,7 @@ export function Composer({
 				   what lets the row stop saying it is still going out. A no-op when the
 				   projection already answered the echo, or when none was painted. */
 				markPendingEchoAccepted(pid, receipt.envelope.command_id);
+				if (acceptReply(receipt.envelope.command_id)) return;
 				const currentPayloadImages = imagesRef.current.length
 					? imagesRef.current.map(({ data_b64, mime_type }) => ({ data_b64, mime_type }))
 					: undefined;
@@ -2532,7 +2586,7 @@ export function Composer({
 			/* Only into an empty composer, on the same reading the acknowledgement
 			   uses: text the user has typed since is theirs, and the retained envelope
 			   behind the retry button still carries the body this submit sent. */
-			if (submitted.echo && textRef.current.trim() === "") {
+			if (!inline && submitted.echo && textRef.current.trim() === "") {
 				/* A restored draft opens a FRESH provenance window: the retained
 				   envelope behind the retry button still carries the failed send's own
 				   annotation, which is what a retry replays. */
@@ -2540,7 +2594,10 @@ export function Composer({
 				setText(submitted.echo.text);
 				setCaret(null);
 			}
-			setRetryEnvelope(getPendingContinuation(pid));
+			const retained = getPendingContinuation(pid);
+			if (inline && retained) reply?.close();
+			if (inline && !retained) replyDelivery.current = null;
+			setRetryEnvelope(retained);
 			const message =
 				/* A 400 that names the delivery modes is a REFUSAL with a remedy,
 				   rendered verbatim rather than swallowed as a generic retry line:
@@ -2630,6 +2687,11 @@ export function Composer({
 
 	const onChange = (value: string, caretAt: number | null) => {
 		applyUserEdit(value);
+		if (reply) {
+			reply.change(value);
+			setDictationNotice("");
+			return;
+		}
 		setText(value);
 		/* Every keystroke re-decides the tray, composing or not: `selectionStart`
 		   is the caret the user sees, which is the caret the parse needs (M1). */
@@ -2757,7 +2819,7 @@ export function Composer({
 			if (dictationRef.current === "recording") stopDictation();
 			else if (dictationRef.current === "idle") void startDictation();
 		}}
-		disabled={dictation === "transcribing"}
+		disabled={dictation === "transcribing" || reviewing || (!!reply && sending)}
 		aria-label={
 			dictation === "recording"
 				? "stop and transcribe"
@@ -2900,7 +2962,7 @@ export function Composer({
 				</div>
 			) : null}
 
-			{images.length > 0 ? (
+			{!reply && images.length > 0 ? (
 				<div className="flex flex-wrap gap-1.5">
 					{images.map((img) => (
 						<button
@@ -3048,17 +3110,27 @@ export function Composer({
 				</div>
 			) : null}
 
+			{reply && <div className="flex min-w-0 items-center gap-2 border-b border-hairline text-body-sm" data-reply-mode={reply.target.mode}>
+				<span role="status" className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-accent">{reply.title}</span>
+				{editingField && <button type="button" onClick={reply.review} disabled={!reply.canReview || replies?.busy}
+					className="min-h-11 max-w-1/2 rounded-sm px-2 wrap-anywhere text-ink disabled:text-ink-dim focus-visible:outline-accent">
+					{messageRuntime.t("relay.composer.inline_reply.review")}
+				</button>}
+				<button type="button" onClick={reply.close} disabled={sending}
+					aria-label={messageRuntime.t("relay.composer.inline_reply.close")}
+					className="size-11 shrink-0 rounded-sm text-ink-muted active:bg-elevated focus-visible:outline-accent">×</button>
+			</div>}
 			<div
 				className={COMPOSER_INPUT_ROW}
 				onDragOver={(e) => {
 					e.preventDefault();
-					if (!disabled) setDragOver(true);
+					if (!disabled && !reply) setDragOver(true);
 				}}
 				onDragLeave={() => setDragOver(false)}
 				onDrop={(e) => {
 					e.preventDefault();
 					setDragOver(false);
-					if (!disabled) void addFiles(e.dataTransfer.files);
+					if (!disabled && !reply) void addFiles(e.dataTransfer.files);
 				}}
 			>
 				<input
@@ -3072,7 +3144,7 @@ export function Composer({
 				<button
 					type="button"
 					onClick={() => fileInputRef.current?.click()}
-					disabled={disabled}
+					disabled={disabled || !!reply}
 					aria-label="attach image"
 					className={cn(
 						COMPOSER_ROUND,
@@ -3090,12 +3162,16 @@ export function Composer({
 				>
 					<textarea
 						ref={textareaRef}
-						value={text}
+						value={displayText}
+						/* Keep the field inert but blur-able for the preemption layout
+						   pass. A disabled control can ignore blur and retain focus. */
+						readOnly={replies?.preempted || reviewing || (!!reply && sending)}
 						onChange={(e) => onChange(e.target.value, e.target.selectionStart)}
 						/* The caret the `$` parse reads. `onSelect` also covers a tap
 						   that moves it without a change; `onChange` alone would leave a
 						   stale position after any selection move. */
 						onSelect={(e) => {
+							if (reply) return;
 							/* Also covers a tap that moves the caret without a change, and
 							   re-opens a tray the user dismissed (U1) — but only for a
 							   parse that differs from the one the dismissal recorded. The
@@ -3143,16 +3219,22 @@ export function Composer({
 							const files = Array.from(e.clipboardData.files);
 							if (files.length > 0) {
 								e.preventDefault();
-								void addFiles(files);
+								if (!reply) void addFiles(files);
 							}
 						}}
 						placeholder={placeholder}
-						aria-label={messageRuntime.t("relay.chrome.composer.label")}
-						dir={textDirection(text || placeholder)}
+						aria-label={reply?.title ?? messageRuntime.t("relay.chrome.composer.label")}
+						dir={textDirection(displayText || placeholder)}
 						disabled={disabled}
 						rows={1}
-						enterKeyHint="send"
+						enterKeyHint={reply ? "enter" : "send"}
 						onKeyDown={(e) => {
+							// Return stays a newline while editing a suggestion or field.
+							// Only the primary button can submit a generated reply.
+							if (reply) {
+								if (e.key === "Escape" && !e.nativeEvent.isComposing && !sending && dictation === "idle") reply.close();
+								return;
+							}
 							/* Hardware keyboards: Enter sends, Shift+Enter
 							   newline. Touch keyboards use the button. Escape closes the
 							   `$skill` tray without touching the draft (U1); with the tray
@@ -3287,18 +3369,19 @@ export function Composer({
 					) : null}
 					{micButton}
 					<PrimaryButton
-						key={role}
+						key={`${role}:${reply?.target.mode ?? "draft"}`}
 						role={role}
 						arrivedAt={() => arrivalRef.current?.arrivedAt ?? 0}
 						canSend={
-							role === "send-recording"
+							reply ? !editingField && !sending && !retryPending && !disabled && dictation === "idle" && !!displayText.trim()
+							: role === "send-recording"
 								? !retryPending && !sending && !disabled
 								: /* A plain Send or Steer is inert while the take is being transcribed:
 								     a press would abort the request and send the OLD draft, the same
 								     discard `send` makes of a live take. */
 									!retryPending && dictation !== "transcribing" && (text.trim() !== "" || images.length > 0) && !disabled
 						}
-						onSend={() => (role === "send-recording" ? sendRecordingPress() : void send(text))}
+						onSend={() => (role === "send-recording" ? sendRecordingPress() : void send(displayText))}
 						onStop={() => void abort()}
 						onFocusChange={onActionFocus}
 					/>

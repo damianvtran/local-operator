@@ -1815,6 +1815,11 @@ def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict) or data.get("schema") != INDEX_SCHEMA:
         logger.debug("ask index: skipping entry %s with unknown schema", path)
         return None
+    # A damaged queue is not an empty queue: letting it reach the TTL sweep
+    # would turn a failed read into a permanent, apparently successful clear.
+    asks = data.get("asks")
+    if not isinstance(asks, list) or any(not isinstance(ask, dict) for ask in asks):
+        return None
     return data
 
 
@@ -1829,10 +1834,16 @@ def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None
 
 
 def read_index(
-    config_dir: Path | str, *, now: int | None = None, include_orphans: bool = False
+    config_dir: Path | str,
+    *,
+    now: int | None = None,
+    include_orphans: bool = False,
+    unreadable: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every readable entry keyed by session id, with the TTL sweep applied.
 
+    Attention readers supply ``unreadable`` to collect failed session IDs and
+    opt into scan errors. Other consumers still get every readable entry.
     A missing directory is an empty index — the ordinary state of a machine
     that has no queued asks. The sweep (see :func:`entry_is_stale`) unlinks a
     stale entry best-effort; a failure to unlink is not reported, because
@@ -1853,6 +1864,7 @@ def read_index(
     directory = asks_dir(root)
     stamp = now if now is not None else now_ms()
     cache = _dir_cache()
+    skipped: set[str] | None = set() if unreadable is not None else None
     try:
         scanned = cache.scan_entries(
             directory,
@@ -1860,10 +1872,15 @@ def read_index(
             suffix=".json",
             skip_dotfiles=True,
             raise_on_error=True,
+            skipped=skipped,
         )
     except OSError:
+        if unreadable is not None:
+            raise
         logger.warning("ask index: cannot list %s", directory, exc_info=True)
         return {}
+    if unreadable is not None and skipped:
+        unreadable.update(name.removesuffix(".json") for name in skipped)
     index: dict[str, dict[str, Any]] = {}
     for name, entry in scanned:
         session_id = name[: -len(".json")]
@@ -1896,6 +1913,7 @@ def index_asks(
     now: int | None = None,
     lapsed_visible_ms: int = DEFAULT_LAPSED_VISIBLE_MS,
     include_orphans: bool = False,
+    unreadable: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Every ask worth showing across sessions, newest-first within each status.
 
@@ -1929,7 +1947,10 @@ def index_asks(
     #: into a push, add the cap here (newest first, open-first) rather than in
     #: each caller.
     rows: list[dict[str, Any]] = []
-    index = read_index(config_dir, now=stamp, include_orphans=include_orphans) or {}
+    index = (
+        read_index(config_dir, now=stamp, include_orphans=include_orphans, unreadable=unreadable)
+        or {}
+    )
     for session_id, entry in index.items():
         rows.extend(_shown_rows(session_id, entry, stamp, lapsed_visible_ms))
     rows.sort(key=lambda row: (row.get("status") != STATUS_OPEN, -int(row.get("created_at") or 0)))

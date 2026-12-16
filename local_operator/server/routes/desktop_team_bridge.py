@@ -1881,9 +1881,20 @@ class ScheduledCreateIn(_Strict):
     #: one cannot drift apart. Without it a scheduled thread reply was simply
     #: impossible: ``_Strict`` rejected the field, so callers could not ask.
     thread_root_id: str | None = Field(default=None, pattern=CONVERSATION_REPLY_ROOT_PATTERN)
+    #: Local dispatch receipt, never part of the hub's strict schedule body.
+    expected_account_id: str | None = Field(
+        default=None, min_length=1, max_length=128, exclude=True
+    )
 
     @model_validator(mode="after")
     def _date(self) -> "ScheduledCreateIn":
+        # Scheduling a reply is a thread write just like ConversationSendIn.
+        # Only legacy top-level schedules may omit the captured owner.
+        if self.thread_root_id is not None or self.expected_account_id is not None:
+            if self.expected_account_id is None or not self.expected_account_id.strip():
+                raise ValueError("a threaded reply needs expected_account_id")
+            if not self.tenant_id.strip():
+                raise ValueError("a guarded mutation needs an explicit tenant_id")
         _validate_schedule_time(self.send_at)
         _validate_attachment_ids(self.attachment_ids)
         if self.vault_items is not None:
@@ -2002,7 +2013,8 @@ async def scheduled_create(
                 # ``exclude_none`` too (review R1-04): an explicit
                 # ``attachment_ids: null`` is "no images", and an old hub
                 # refuses the unknown key even when its value is null.
-                {"body": body.body, **body.model_dump(exclude_unset=True, exclude_none=True)}
+                {"body": body.body, **body.model_dump(exclude_unset=True, exclude_none=True)},
+                expected_account_id=body.expected_account_id,
             )
         )
     )

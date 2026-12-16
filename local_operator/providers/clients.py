@@ -61,6 +61,7 @@ from local_operator.harness.types import (
     ModelSpec,
     StreamEndEvent,
     StreamEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -2335,6 +2336,34 @@ def _inline_ui_hint_tokens(request: ChatRequest) -> int:
     return (len(hint) + 3) // 4 if hint is not None else 0
 
 
+def _fold_radient_inline_ui_hint(messages: list[dict[str, Any]], hint: str) -> None:
+    """Fold ``hint`` into the leading system message for Radient Chat Completions.
+
+    Preserves strict ``system -> user`` role alternation (no trailing user row,
+    no mid-thread developer role) and leaves ``cache_control`` markers on
+    earlier cached system blocks intact. Combined with
+    :func:`inline_ui_hint_binds_head`, the system prefix stays byte-stable
+    across turns for upstream Anthropic prompt caching and signed thinking.
+    """
+    last_system_idx = -1
+    for idx, entry in enumerate(messages):
+        if entry.get("role") == "system":
+            last_system_idx = idx
+        else:
+            break
+    if last_system_idx < 0:
+        messages.insert(0, {"role": "system", "content": hint})
+        return
+    target = messages[last_system_idx]
+    content = target.get("content")
+    if isinstance(content, list):
+        target["content"] = [*content, {"type": "text", "text": f"\n\n{hint}"}]
+    elif isinstance(content, str) and content:
+        target["content"] = f"{content}\n\n{hint}"
+    else:
+        target["content"] = hint
+
+
 def thinking_binds_prefix(model: ModelSpec) -> bool:
     """Whether a request for ``model`` turns thinking on (signed blocks follow).
 
@@ -2350,14 +2379,22 @@ def thinking_binds_prefix(model: ModelSpec) -> bool:
 def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
     """Whether the inline-UI hint must ride a FIXED head row for ``model``.
 
-    True on the Anthropic Messages body (first party and Bedrock invoke) with
-    thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
-    ``messages[0]``, and every signed thinking block is bound to all content
-    before it, so the head row is part of each signature's prefix. The session
-    therefore latches the hint per conversation for these models
+    True on:
+    - the Anthropic Messages body (first party and Bedrock invoke) with
+      thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
+      ``messages[0]``, and every signed thinking block is bound to all content
+      before it, so the head row is part of each signature's prefix.
+    - Radient (``model.provider == "radient"``): ``OpenAICompatClient`` folds
+      the hint into the initial system message so strict chat templates keep
+      ``["system", "user", ...]`` alternation and upstream prompt caches and
+      Anthropic signed thinking stay byte-stable across turns.
+
+    The session therefore latches the hint per conversation for these models
     (``Session._inline_ui_head_hint``). Bedrock Converse never encodes the hint
     (``bedrock/converse.py``), so a latched hint reaching it is inert.
     """
+    if model.provider == "radient":
+        return True
     from local_operator.providers.registry import (
         get_provider_definition,
         is_anthropic_messages_wire,
@@ -4785,6 +4822,16 @@ class OpenAICompatClient:
         )
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
+        # Radient routes over Chat Completions; folding the latched inline-UI
+        # discovery hint into the leading system block preserves strict
+        # ``system -> user`` alternation and leaves existing ``cache_control``
+        # markers on earlier system blocks untouched. Non-Radient Chat
+        # Completions gateways keep their wire body unchanged.
+        radient_inline_ui = (
+            request.model.provider == "radient" and request.inline_ui_hint is not None
+        )
+        if radient_inline_ui and request.inline_ui_hint is not None:
+            _fold_radient_inline_ui_hint(messages, request.inline_ui_hint)
         wire_messages = request.wire_messages()
         renderable_messages = _without_unrenderable_tool_calls(wire_messages)
 
@@ -4977,7 +5024,8 @@ class OpenAICompatClient:
             _estimate_slope(request.model),
             extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
             + google_boundary_tokens
-            + (_continuation_tokens() if relay_continuation else 0),
+            + (_continuation_tokens() if relay_continuation else 0)
+            + (_inline_ui_hint_tokens(request) if radient_inline_ui else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
@@ -5849,6 +5897,11 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
+                record_inline_ui_wire_receipt(
+                    1
+                    if (request.model.provider == "radient" and request.inline_ui_hint is not None)
+                    else None
+                )
                 if is_radient_provider:
                     if response.status_code != 200:
                         meta_header_invalid = True
@@ -6597,6 +6650,10 @@ class OpenAICompatClient:
         # transcript must not read as if the model replied normally.
         refusal_parts: list[str] = []
         streamed_text = False
+        # Unlike streamed_text (ever sent, for terminal reconciliation), this
+        # latch re-arms for each burst of prose in the same Responses call.
+        prose_open = False
+        prose_item_id: str | None = None
         # Output item/call ids -> normalized tool-call index.
         call_indexes: dict[str, int] = {}
         output_items: dict[int, dict[str, Any]] = {}
@@ -6777,10 +6834,18 @@ class OpenAICompatClient:
                         delta = payload.get("delta")
                         if delta:
                             envelope.charge(delta)
+                            # Some compatible streams omit the item opener. Only
+                            # the edge crosses this seam, never the reasoning.
+                            if prose_open:
+                                prose_open = False
+                                yield StreamProseEndEvent()
                     continue
                 if event_type == "response.output_item.added":
                     item = payload.get("item") or {}
                     if item.get("type") == "reasoning":
+                        if prose_open:
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         continue
                     for event in reconcile_item(
                         item, int(payload.get("output_index", tool_call_count))
@@ -6797,6 +6862,17 @@ class OpenAICompatClient:
                             )
                         )
                         output_items[index] = item
+                        # Only commentary promises a mid-call handoff. A final
+                        # answer (or an unphased item) must not flash thinking
+                        # while the provider sends its terminal metadata.
+                        if (
+                            prose_open
+                            and item.get("type") == "message"
+                            and item.get("phase") == "commentary"
+                            and (not prose_item_id or item.get("id") in (None, prose_item_id))
+                        ):
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         for event in reconcile_item(item, index, final=True):
                             yield event
                 elif event_type == "response.function_call_arguments.done":
@@ -6826,6 +6902,8 @@ class OpenAICompatClient:
                     if delta:
                         envelope.charge(delta)
                         streamed_text = True
+                        prose_open = True
+                        prose_item_id = payload.get("item_id")
                         yield StreamTextDelta(delta=delta)
                 elif event_type == "response.refusal.delta":
                     delta = payload.get("delta")
@@ -8047,10 +8125,35 @@ class AnthropicClient:
         Uses the message's content blocks (never ``message.text``) so
         image-only results survive; an empty result is backfilled because
         Anthropic 400s on empty ``tool_result`` content.
+
+        When ``message.is_error`` is true, Anthropic's ``/v1/messages`` schema
+        strictly requires EVERY block in ``tool_result.content`` to have
+        ``type == "text"`` (HTTP 400: ``all content must be type 'text' if
+        'is_error' is true``). Defense-in-depth guard: disable native PDF
+        promotion (preserving extracted text without consuming document budget)
+        and coerce any remaining non-text blocks (e.g. ``image`` or ``document``)
+        into a concise text note so no tool can ever trigger this 400, while
+        leaving ``is_error=False`` multimodal results untouched.
         """
+        effective_doc_form = None if message.is_error else document_form_
+        effective_doc_budget = None if message.is_error else document_budget_
         blocks = AnthropicClient._message_blocks(
-            message, document_form_, document_budget_, document_text_cap_
+            message, effective_doc_form, effective_doc_budget, document_text_cap_
         )
+        if message.is_error:
+            sanitized: list[dict[str, Any]] = []
+            omitted_non_text = 0
+            for block in blocks:
+                if block.get("type") == "text":
+                    if str(block.get("text") or "").strip():
+                        sanitized.append(block)
+                else:
+                    omitted_non_text += 1
+            if omitted_non_text:
+                noun = "block" if omitted_non_text == 1 else "blocks"
+                note = f"[omitted {omitted_non_text} non-text {noun} on error tool_result]"
+                sanitized.append({"type": "text", "text": note})
+            blocks = sanitized
         if not blocks:
             return [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
         return blocks

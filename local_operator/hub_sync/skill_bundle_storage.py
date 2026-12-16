@@ -257,8 +257,17 @@ class ManagedBundleStorage:
                 "baseline-unknown", "skill integration baseline fingerprint is invalid"
             )
         manager = self._manager()
+        # A newly imported private link must never be visible with a kind's
+        # default policy, even if the process stops between these two writes.
+        if identity.visibility == "org":
+            materialize_policy(
+                manager, identity, legacy_subscribe_hint=restored.legacy_subscribe_hint
+            )
         write_baseline(self.config_dir, restored)
-        materialize_policy(manager, identity, legacy_subscribe_hint=restored.legacy_subscribe_hint)
+        if identity.visibility != "org":
+            materialize_policy(
+                manager, identity, legacy_subscribe_hint=restored.legacy_subscribe_hint
+            )
         self.journal.transition(transaction, "complete")
 
     def apply(
@@ -273,6 +282,7 @@ class ManagedBundleStorage:
         expected_policy_revision: str | None = None,
         automatic: bool = False,
         basis: str = "integrated-baseline",
+        commit_admit: Callable[[], bool] | None = None,
         checkpoint: Callable[[str], None] | None = None,
     ) -> LocalTransaction:
         """Install one already-downloaded archive as the alias's whole content.
@@ -316,7 +326,19 @@ class ManagedBundleStorage:
                 raise LinkError(
                     "origin-conflict", "managed alias belongs to another local skill origin"
                 )
-            if current is not None and (
+            if basis == "adopt-identical":
+                # No alias bypass for a replace: before == after forces the
+                # no-swap arm below, and is verified again after staging.
+                if (
+                    identity.visibility != "org"
+                    or owner is not None
+                    or current_record is not None
+                    or current != manifest.fingerprint
+                ):
+                    raise LinkError(
+                        "local-concurrent-edit", "the local bundle changed before adoption"
+                    )
+            elif current is not None and (
                 current_record is None
                 or current_record.local_alias != alias
                 or current_record.identity != identity
@@ -382,6 +404,11 @@ class ManagedBundleStorage:
                 if values is None and (self.config_dir / "config.yml").exists():
                     raise LinkError("invalid-link-policy", "configuration is unreadable")
                 fresh_policy = read_policy(values or {}, identity)
+                if commit_admit is not None and not commit_admit():
+                    self.journal.transition(
+                        transaction, "aborted", error_class="policy-revision-changed"
+                    )
+                    raise PermissionError("the signed-in Team account or subscription changed")
                 if fresh_policy.revision != transaction.payload["policy_revision"]:
                     self.journal.transition(
                         transaction, "aborted", error_class="policy-revision-changed"
@@ -475,6 +502,11 @@ class ManagedBundleStorage:
 
     def _recover_one(self, transaction: LocalTransaction) -> None:
         if transaction.phase == "blocked":
+            return
+        if transaction.basis == "adopt-identical" and transaction.phase == "prepared":
+            # Here before == after by design. The existing directory is not
+            # evidence that archive verification or commit admission ran.
+            self.journal.transition(transaction, "aborted")
             return
         # The payload copies are written once with the record; a mismatch means a
         # hand-edited journal, which must never choose the restore target.

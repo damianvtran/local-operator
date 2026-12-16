@@ -74,6 +74,8 @@ export interface TranscriptEntryDetails {
 	   tool-row.tsx) — treating them as strings and calling .split() throws,
 	   which unmounts the whole tree and reads as "tap → blank screen". */
 	args?: string | Record<string, unknown>;
+	/** Capped audit preview rather than an exact todo selector. */
+	todo_phase_truncated?: boolean;
 	output?: string;
 	diff?: string | string[];
 	partial?: string;
@@ -84,8 +86,28 @@ export interface TranscriptEntryDetails {
 	/* Validated display receipt projected onto an inbound `team_bridge_message`
 	   notice (`projected_display_receipt`). */
 	bridge_receipt?: BridgeDisplayReceipt;
-	/* Material family discriminator (e.g. `"music"` on music job receipts). */
+	/* Material family discriminator (e.g. `"music"` / `"video"` on media job receipts). */
 	material?: string;
+	/* Bounded job_result and detached media job facts. */
+	job_status?: "completed" | "failed" | "cancelled" | "paused";
+	media_result?: boolean;
+	job_held?: boolean;
+	job?: string;
+	content_type?: string;
+	stage?: string;
+	state?: string;
+	watcher_job_id?: string;
+	digest?: string;
+	digests?: string[];
+	duration_s?: number;
+	cost_usd?: number;
+	estimated_cost_usd?: number;
+	billing_basis?: string;
+	__fault?: string;
+	tracks?: unknown[];
+	/* Monitor lifecycle alert kind (`"disabled" | "stalled" | "blind"`) and display name. */
+	kind?: string;
+	name?: string;
 	/* Optional hub receipt facts. A requested agent reply is not operator
 	   attention and cannot establish an outstanding-reply state. */
 	body?: string;
@@ -207,6 +229,8 @@ export interface TranscriptEntry {
 	id: string;
 	kind: EntryKind;
 	text: string;
+	/** True only on the first visible user message unique to this fork. */
+	fork_point?: boolean;
 	/* tool rows */
 	tool_call_id: string;
 	tool_name: string;
@@ -222,8 +246,8 @@ export interface TranscriptEntry {
 	elapsed_s: number;
 	error: string;
 	details: TranscriptEntryDetails;
-	/** Image attachments on a user turn, as lightweight references (never the
-	    bytes): each is `{index, mime_type}`. The pixels are fetched lazily from
+	/** Image attachments on a transcript row, as lightweight references (never the
+	    bytes): each is `{index, mime_type, name?}`. The pixels are fetched lazily from
 	    the image endpoint — see `imageUrl` in api.ts. */
 	images?: TranscriptImageRef[];
 	/** Video artifact refs — the parallel family to `images`, its own index
@@ -258,12 +282,14 @@ export interface TranscriptEntry {
 	invocation_start?: boolean;
 }
 
-/** A reference to one image block on a user turn. The bytes live in the
+/** A reference to one image block on a transcript row. The bytes live in the
     on-disk transcript and are served on demand, keyed by the entry id plus
     this image-only index. */
 export interface TranscriptImageRef {
 	index: number;
 	mime_type: string;
+	/** The public link label on a cited answer photo, not a filename. */
+	name?: string;
 }
 
 /** A reference to one video artifact on a tool row — the parallel family to
@@ -282,6 +308,8 @@ export interface TodoItem {
 	text: string;
 	status: TodoStatus;
 	reason: string;
+	/** Explicit work selection, omitted for inactive and non-pending items. */
+	active?: boolean;
 }
 
 /** One named group of todos. The server stores todos phased; a single
@@ -865,6 +893,8 @@ export interface SessionSummary {
 	/** Independent of broad unread. Absent on older relays, null if read. */
 	human_unread?: HumanUnread | null;
 	agent_unread_at_ms?: number;
+	/** Latest unread high-priority explicit agent notify timestamp (epoch ms). */
+	agent_urgent_at_ms?: number;
 	ask_opened_at_ms?: number;
 	pending_kind: "approval" | "ask" | "" | null;
 	/** Outstanding queued asks on this row (design §4/§5.0), from the runtime's
@@ -895,6 +925,9 @@ export interface SessionSummary {
 	    The string `degraded` is the daemon's own name for the state
 	    (`types.py`); the row renders it as the word the reader needs. */
 	degraded?: boolean;
+	/** Runtime liveness token (`"wedged" | "busy" | "attached" | "idle" | ""`),
+	    emitted on both local and remote rows so clients detect wedged sessions. */
+	live_state?: string;
 	/** The categories assigned to this conversation, in ASSIGNMENT order, and
 	    the one the row marks as primary. A relay that serves the routes always
 	    sends both — untagged is `[]` and `null`, not an absence check. An OLDER
@@ -947,6 +980,12 @@ export interface SessionSummary {
 	last_user_at?: number | null;
 	/** Latest outcome; only unseen non-streaming outcomes affect list priority. */
 	completion_kind?: string;
+	/** Mesh locality fields published on remote rows (`mobile/mesh.py`). */
+	locality?: "local" | "remote";
+	owner_device?: string;
+	owner_device_name?: string;
+	reachable?: boolean;
+	unreachable_reason?: string;
 }
 
 export interface SlashCommand {

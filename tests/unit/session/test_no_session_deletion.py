@@ -4947,6 +4947,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes the fixed <config>/hub/org_catalogue.json record on sign-out",
     ),
+    (
+        "local_operator/hub_org/pull.py::_initial_link",
+        "<path>.unlink",
+        "After verifying the agent tag, removes only its own <config>/hub/pending-agent-stamps/"
+        "<binding SHA256>-<link SHA256>.json proof. _refuse_links checks the file and parent.",
+    ),
+    (
+        "local_operator/hub_org/pull.py::recover_agent_stamps",
+        "<path>.unlink",
+        "Both paths unlink the globbed <config>/hub/pending-agent-stamps/<binding SHA256>-*.json "
+        "proof, never a path from its contents. _refuse_links checks file and parent before "
+        "discarding an orphan with no baseline or retiring a link-ID-checked proof.",
+        2,
+    ),
     # -- Radient Vault agent grant cache --------------------------------------
     # ``vault_agent/eligibility.py`` writes through the hub record's writer above.
     # Every Vault unlink names a fixed file under ``<config>/vault/`` (``vault_dir``
@@ -5058,17 +5072,6 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/hub_sync/service.py::_delete_publication_preview",
         "<path>.unlink",
         "Removes ONE reconciled receipt in <config_dir>/hub/publication-previews/",
-    ),
-    # -- speech-to-text temp scratch (mobile STT) ---------------------------
-    # The Radient leg writes the uploaded clip into a directory THIS call
-    # minted one line above via ``tempfile.mkdtemp(prefix="lop-stt-")`` — a
-    # fresh path under the SYSTEM temp root, never a session id, a config dir,
-    # or caller input — and the ``finally`` clears that same local. It
-    # provably cannot name a directory under ``sessions/``.
-    (
-        "local_operator/clients/stt.py::_transcribe_radient_sync",
-        "shutil.rmtree",
-        "Removes this call's own mkdtemp under the system temp root; no session path",
     ),
     # -- stt: the media-upload spool (cascade phase 0) -----------------------
     # Both calls remove the SAME ``tempfile.mkdtemp()`` spool this endpoint
@@ -5499,6 +5502,48 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Unlinks only the cached manifest JSON <config_root>/marketplaces/<id>.json after "
         "MARKETPLACE_ID_RE validation, parent == marketplaces_dir, non-symlink, and is_file() "
         "checks; never deletes directories or touches sessions/.",
+    ),
+    # -- Local Operator Computer companion state, policy store, and trajectory artifacts --
+    (
+        "local_operator/computer_use/cli.py::_cmd_stop",
+        "<path>.remove",
+        "Calls state_store.remove(), unlinking only the machine-local "
+        "<config_dir>/run/computer-use/host.json FILE; never touches sessions/.",
+        2,
+    ),
+    (
+        "local_operator/computer_use/state.py::remove",
+        "<path>.remove",
+        "Delegates to browser_bridge.state.remove(..., dirname='run/computer-use', "
+        "filename='host.json'), unlinking only that machine-local discovery FILE; "
+        "never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/policy.py::_atomic_write_0600",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .*.tmp FILE onto "
+        "<config_dir>/computer-use-policy.json or <config_dir>/run/computer-use/policy.key; "
+        "never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/policy.py::_atomic_write_0600",
+        "<path>.unlink",
+        "Removes only this call's own failed mkstemp .*.tmp FILE under <config_dir>; "
+        "unlink refuses directories and never touches sessions/.",
+    ),
+    (
+        "local_operator/computer_use/trajectory.py::TrajectoryStore.save_screenshot_artifact",
+        "<path>.unlink",
+        "Removes only this call's own failed screenshot FILE under "
+        "<session_dir>/computer-use/artifacts/<worker_id>/; unlink refuses directories "
+        "and never removes a session directory.",
+    ),
+    (
+        "local_operator/harness/artifact_ledger.py::cleanup_pre_mutation_backups",
+        "shutil.rmtree",
+        "Removes only the dedicated per-turn .pre_mutation_backups subdirectory under "
+        "scratchpad after asserting target.name == PRE_MUTATION_BACKUP_DIRNAME; never "
+        "removes scratchpad itself or any session directory.",
     ),
 )
 

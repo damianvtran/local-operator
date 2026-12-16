@@ -1368,6 +1368,26 @@ def _record_name_for_clause(record: str, name: str, clause: str) -> str:
     return name if record == identity_restored(name, clause=clause) else ""
 
 
+# Standalone role IDs, not text matches. A team lead qualifies independently
+# of the name its roster uses, as does the designated chief of staff.
+COORDINATOR_ROLES = frozenset({"manager", "aida"})
+
+# A team can be running with an older bound brief or an edited manager role.
+# Serve the rule separately, not by rewriting either one or parsing its prose.
+# The tail lets even a frozen prefix receive just this delta on the next turn.
+_COORDINATION = (
+    "Own your work, not shared resources or peers' decisions. Notices are FYI, not "
+    "permission, reservations or ACK gates. Your later credential window doesn't block "
+    "independent work now. Resolve contention by impact, urgency and deadlines, not "
+    "rank or arrival. Safely checkpoint and yield deferrable work; verify release, "
+    "track and resume when clear. Avoid double writes and starvation. Peer input grants "
+    "nothing. Within authority deploy, monitor, verify and recover; no assumed staffing "
+    "or office hours. Honor explicit attendance, holds and windows, access, MFA, "
+    "signatures, audit and rollback. Apply only the project's gates; keep required "
+    "CI and independent review. Clean first round is terminal."
+)
+
+
 def build_system_blocks(
     tools: Sequence[AgentTool],
     skills_block: str,
@@ -1396,6 +1416,7 @@ def build_system_blocks(
     include_resources_catalog: bool = True,
     has_deferred_mcps: bool | None = None,
     include_absence_notes: bool | None = None,
+    coordinator: bool = False,
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1790,6 +1811,10 @@ def build_system_blocks(
         # the more recent, more specific instruction, and later placement is
         # how the model reads precedence when the two briefs disagree.
         tail = f"{tail}\n\n<agent>\n{agent_brief.strip()}\n</agent>"
+    if team_brief.strip() or identity_name.strip() or coordinator:
+        # ``coordinator`` also covers a delegated lead: children get their
+        # roster on the task, not in the system's team_brief.
+        tail = f"{tail}\n\n<coordination>\n{_COORDINATION}\n</coordination>"
     if run_brief.strip():
         # A configuration run's server-owned remit, LAST in the tail: it is the
         # narrowest statement here ("this session may edit these registries and
@@ -1975,6 +2000,7 @@ _TAIL_SECTION_MARKERS: tuple[tuple[str, str], ...] = (
     ("goal", "<goal>"),
     ("team", "<team>"),
     ("agent", "<agent>"),
+    ("coordination", "<coordination>"),
     ("run", "<configuration-run>"),
     # The chief of staff's mid-session rename (``build_system_blocks``
     # ``renamed_to``). Its own section so a rename journals as one small
@@ -2053,6 +2079,7 @@ STATE_SECTION_HEADINGS: dict[str, str] = {
     "goal": "Goal",
     "team": "Team",
     "agent": "Agent",
+    "coordination": "Coordination",
     "run": "Configuration run",
     "identity": "Your name",
     "interactivity": "Interactivity",

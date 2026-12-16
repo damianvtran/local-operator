@@ -174,8 +174,11 @@ from local_operator.harness.types import (
     TextContent,
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
+    ToolGate,
     ToolResult,
     Usage,
+    invoke_tool_gate,
+    tool_gate_accepts_call_info,
 )
 from local_operator.harness.wip_checkpoint import WipCheckpointer, restore_hint
 from local_operator.mcp.config import server_own_turn_only
@@ -1321,6 +1324,12 @@ def _with_network_floor(
 READ_ONLY_SHELL_ROLES = frozenset({"scout"})
 
 
+#: Supported ``ChildSurface.tool_gate`` call shapes: legacy 0-arg request-cap
+#: gates (``() -> str | None``) and call-aware gates that inspect the pending
+#: tool name and arguments (``(tool_name, args) -> str | None``).
+ChildToolGate = ToolGate
+
+
 @dataclass(frozen=True)
 class ChildSurface:
     """A HARNESS-chosen bound on one child's tools, beyond its role allowlist.
@@ -1371,7 +1380,17 @@ class ChildSurface:
     host_tools: tuple["AgentTool", ...] = ()
     readonly_shell: bool = False
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None
-    tool_gate: Callable[[], str | None] | None = None
+    #: Optional synchronous tool-result observer called from the child's relay
+    #: on every ``ToolExecutionEndEvent`` with ``(tool_name, args, content, is_error)``.
+    #: Used by the Gen 13 Independent Finisher to track reads, image blocks, and
+    #: mutations in real time without parsing transcripts.
+    on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None
+    tool_gate: ChildToolGate | None = None
+    #: Host tool names explicitly exempted from BOTH :attr:`tool_gate` and the
+    #: child loop's scoped ``LoopConfig.tool_gate`` (e.g. Critic v5's terminal
+    #: ``submit_verdict`` tool, which must always be callable on the final answer
+    #: turn even when request budget caps are reached).
+    ungated_host_tools: frozenset[str] = frozenset()
     # Harness evidence is real multimodal content, not base64 embedded in prose.
     # Empty by default so ordinary delegated turns retain their existing path.
     initial_images: tuple[ImageContent, ...] = ()
@@ -1382,6 +1401,15 @@ class ChildSurface:
     #: ``user_instructions``/``repo_guidance``). Used by harness-launched
     #: internal checks such as ``Session.verify_completion``.
     minimal_system_prompt: bool = False
+    #: Optional 1-shot warm follow-up producer invoked inside the SAME child
+    #: session right after the initial prompt completes cleanly (returning a
+    #: non-empty follow-up message or ``None``). Used by Critic v2.1 to nudge an
+    #: ``INCONCLUSIVE`` verifier child once while budgets remain.
+    follow_up_prompt: Callable[[str], str | None] | None = None
+    #: Optional loop-termination predicate polled after tool execution so a
+    #: terminal host tool (such as Critic v5's ``submit_verdict``) can end the
+    #: child turn cleanly without spending an extra follow-up model request.
+    stop_when: Callable[[], bool] | None = None
 
     @property
     def host_tool_names(self) -> frozenset[str]:
@@ -1507,16 +1535,37 @@ def readonly_shell_floor_names(
     return floored
 
 
-def _gated_tool(tool: "AgentTool", gate: Callable[[], str | None]) -> "AgentTool":
-    """``tool`` refusing (``is_error``, the gate's text) whenever ``gate()``
-    returns a string; see :attr:`ChildSurface.tool_gate`."""
+#: Attribute stamped on ``_gated_tool`` wrapper callables holding the bound gate
+#: identity so MCP tools wrapped inside :func:`_child_mcp_wiring` are never
+#: double-wrapped during child construction.
+_SURFACE_TOOL_GATE_ATTR = "_lop_surface_tool_gate"
+
+_tool_gate_accepts_call_info = tool_gate_accepts_call_info
+
+
+def _gated_tool(tool: "AgentTool", gate: ChildToolGate) -> "AgentTool":
+    """``tool`` refusing (``is_error``, the gate's text) whenever ``gate``
+    returns a string; see :attr:`ChildSurface.tool_gate`.
+
+    Idempotent for the same ``gate`` callable so MCP tools wrapped inside
+    :func:`_child_mcp_wiring` (initial selection, deferred fallback resolution,
+    and over-cap activation) are never double-wrapped during child setup.
+    """
+    if getattr(tool.execute, _SURFACE_TOOL_GATE_ATTR, None) is gate:
+        return tool
 
     inner = tool.execute
+    accepts_call_info = _tool_gate_accepts_call_info(gate)
 
     async def execute(  # type: ignore[no-untyped-def]
         tool_call_id, args, signal=None, on_update=None, context: Any = None
     ):
-        refusal = gate()
+        refusal = invoke_tool_gate(
+            gate,
+            tool.name,
+            args,
+            accepts_call_info=accepts_call_info,
+        )
         if refusal is not None:
             return ToolResult(
                 tool_call_id=tool_call_id,
@@ -1526,6 +1575,7 @@ def _gated_tool(tool: "AgentTool", gate: Callable[[], str | None]) -> "AgentTool
             )
         return await inner(tool_call_id, args, signal, on_update, context)
 
+    setattr(execute, _SURFACE_TOOL_GATE_ATTR, gate)
     return tool.model_copy(update={"execute": execute})
 
 
@@ -1649,8 +1699,7 @@ def _resolve_role(agent: str, parent_session: "Session") -> "AgentProfile | None
         from local_operator.agent_profiles import resolve_profile, with_delivery_pointer
 
         profile = resolve_profile(agent, registry=getattr(parent_session, "agent_registry", None))
-        # Child construction is the one boundary where a stale registered
-        # engineering role gets the delivery pointer; see with_delivery_pointer.
+        # Same delivery pointer as top-level attach, never persisted.
         return with_delivery_pointer(profile) if profile is not None else None
     except Exception:  # noqa: BLE001 - role guidance is enrichment, not a gate
         logger.warning("could not resolve agent role %r; launching a full child", agent)
@@ -3364,6 +3413,7 @@ def _make_runner(
                     on_assistant_message=(
                         surface.on_assistant_message if surface is not None else None
                     ),
+                    on_tool_result=(surface.on_tool_result if surface is not None else None),
                 )
             )
             bridge = asyncio.create_task(_abort_bridge(signal, child))
@@ -3405,6 +3455,26 @@ def _make_runner(
                         effective_resume + effective_prompt,
                         message_id=f"subagent-launch:{job_id}",
                     )
+                surface_stopped = False
+                if surface is not None and surface.stop_when is not None:
+                    with contextlib.suppress(Exception):
+                        surface_stopped = bool(surface.stop_when())
+                if (
+                    surface is not None
+                    and surface.follow_up_prompt is not None
+                    and not surface_stopped
+                    and not final["error"]
+                    and not getattr(signal, "aborted", False)
+                    and _first_exhausted_scoped_budget(child) is None
+                ):
+                    follow_up_text: str | None = None
+                    with contextlib.suppress(Exception):
+                        follow_up_text = surface.follow_up_prompt(final["text"])
+                    if follow_up_text:
+                        followup_id = f"subagent-followup:{job_id}"
+                        if callable(announce):
+                            announce(followup_id, delegated_input_from(parent_session))
+                        await child.prompt(follow_up_text, message_id=followup_id)
             finally:
                 bridge.cancel()
                 with contextlib.suppress(BaseException):
@@ -4201,6 +4271,7 @@ def _make_relay(
     comms: Any = None,
     on_tool_end: Callable[[str, str, bool], Awaitable[None]] | None = None,
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None,
+    on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None,
 ) -> Callable[[AgentEvent], Awaitable[None]]:
     """The child-stream handler: trajectory + throttled parent relay.
 
@@ -4318,6 +4389,7 @@ def _make_relay(
                 notify()
 
     completed_intents: dict[str, str] = {}
+    started_args: dict[str, dict[str, Any]] = {}
 
     async def relay(event: AgentEvent) -> None:
         nonlocal streaming
@@ -4355,9 +4427,21 @@ def _make_relay(
         if isinstance(event, ToolExecutionStartEvent):
             streaming = False
             completed_intents[event.tool_call_id] = event.intent or ""
+            started_args[event.tool_call_id] = dict(event.args or {})
             running[event.tool_call_id] = tool_activity(event.tool_name, event.intent)
             progress = batch_activity(list(running.values()))
         elif isinstance(event, ToolExecutionEndEvent):
+            tool_args = started_args.pop(event.tool_call_id, {})
+            if on_tool_result is not None:
+                # A launcher's observer (``ChildSurface``) must not break the
+                # relay that settles the job it is observing.
+                with contextlib.suppress(Exception):
+                    on_tool_result(
+                        event.tool_name,
+                        tool_args,
+                        list(event.result.content),
+                        bool(event.is_error or event.result.is_error),
+                    )
             if on_tool_end is not None:
                 await on_tool_end(
                     event.tool_name, completed_intents.pop(event.tool_call_id, ""), event.is_error
@@ -4794,6 +4878,7 @@ def _child_mcp_wiring(
     *,
     restricted: bool = False,
     include_tool_intent: bool = True,
+    tool_gate: ChildToolGate | None = None,
 ) -> _ChildMcp | None:
     """Give the child the PARENT's MCP surface, on the parent's live manager.
 
@@ -4891,6 +4976,16 @@ def _child_mcp_wiring(
     deferred: set[tuple[str, str]] = set(getattr(parent_session, "_mcp_deferred_origins", ()))
     child: Session | None = None
 
+    def _prepare_tool(tool: AgentTool) -> AgentTool:
+        prepared = _with_intent_mode(tool, include_intent=include_tool_intent)
+        if tool_gate is not None:
+            # Wrap here — not only at construction time — so deferred fallback
+            # resolutions and over-cap dynamic activations (which rebuild the
+            # child's MCP list from fresh ``manager.get_tools()`` objects) stay
+            # bound by ``ChildSurface.tool_gate``.
+            prepared = _gated_tool(prepared, tool_gate)
+        return prepared
+
     def selected(source: list[AgentTool]) -> list[AgentTool]:
         def included(tool: AgentTool) -> bool:
             found = origin(tool)
@@ -4900,11 +4995,7 @@ def _child_mcp_wiring(
             # neither inherits their tools nor can activate them back in.
             return not server_own_turn_only(manager.get_server_config(found[0]))
 
-        return [
-            _with_intent_mode(tool, include_intent=include_tool_intent)
-            for tool in source
-            if included(tool)
-        ]
+        return [_prepare_tool(tool) for tool in source if included(tool)]
 
     def base() -> list[AgentTool]:
         # Derived from the LIVE inventory on every activation rather than
@@ -4960,7 +5051,7 @@ def _child_mcp_wiring(
                 # activates on this side).
                 if server_own_turn_only(manager.get_server_config(found[0])):
                     continue
-                return _with_intent_mode(tool, include_intent=include_tool_intent)
+                return _prepare_tool(tool)
             return prior(name) if prior is not None else None
 
         setattr(session, "_mcp_deferred_origins", deferred)
@@ -5315,6 +5406,7 @@ async def _construct_child_session(
     from local_operator.i18n.resolve import preferred_language_line
     from local_operator.prompts_api import (
         CHANNEL_HUB,
+        COORDINATOR_ROLES,
         STABLE_HEAD_BLOCK_COUNT,
         build_system_blocks,
         render_tool_inventory_block,
@@ -5459,6 +5551,7 @@ async def _construct_child_session(
         parent_session,
         restricted=restricted,
         include_tool_intent=effective_include_intent,
+        tool_gate=surface.tool_gate if surface is not None else None,
     )
     parent_resolver = parent_session._skill_resolver
 
@@ -5594,13 +5687,29 @@ async def _construct_child_session(
                 builtin_names.append(name)
         if "hub" not in builtin_names:
             builtin_names.append("hub")
+        if surface is not None and surface.ceiling is not None:
+            builtin_names = [name for name in builtin_names if name in surface.ceiling]
         tools = create_tools(tool_context, enabled=builtin_names, **intent_kwargs)
     elif inherited_names is not None:
         # Rebuilding default tools is not inheritance when the parent actually
         # has a different inventory. Carry only the reach it currently holds.
+        enabled_names = (
+            [n for n in DEFAULT_TOOL_NAMES if n in inherited_names and n in surface.ceiling]
+            if surface is not None and surface.ceiling is not None
+            else [n for n in DEFAULT_TOOL_NAMES if n in inherited_names]
+        )
         tools = create_tools(
             tool_context,
-            enabled=[n for n in DEFAULT_TOOL_NAMES if n in inherited_names],
+            enabled=enabled_names,
+            **intent_kwargs,
+        )
+    elif surface is not None and surface.ceiling is not None:
+        # Harness-bounded child (e.g. Independent Finisher): build only the
+        # builtin tools permitted by ``surface.ceiling`` up front so excluded
+        # tool schemas and ``createIf`` builders never run needlessly.
+        tools = create_tools(
+            tool_context,
+            enabled=[n for n in DEFAULT_TOOL_NAMES if n in surface.ceiling],
             **intent_kwargs,
         )
     else:
@@ -5659,6 +5768,7 @@ async def _construct_child_session(
     # resolver refuses to activate anything new.
     if mcp is not None:
         tools = tools + mcp.tools
+    attached_host_tool_names: frozenset[str] = frozenset()
     if surface is not None and surface.host_tools:
         # Last, after every allowlist and spare above: these are the embedder's
         # own tools for this one child (see ``ChildSurface``), and the declaration
@@ -5669,13 +5779,24 @@ async def _construct_child_session(
             for t in surface.host_tools
             if t.name not in present_names
         ]
+        attached_host_tool_names = frozenset(t.name for t in host_tools)
         tools = list(tools) + host_tools
+    # Structurally restrict ``ungated_host_tools`` to actually-attached host
+    # tools (subset of ``surface.host_tool_names``) so no caller can accidentally
+    # ungate a child's non-host local tools (e.g. ``bash`` or ``read``).
+    ungated_host_tools = (
+        frozenset(surface.ungated_host_tools) & surface.host_tool_names & attached_host_tool_names
+        if surface is not None and surface.ungated_host_tools
+        else frozenset()
+    )
     if surface is not None and surface.tool_gate is not None:
-        # After every addition above, so no own tool escapes the gate; the
-        # host tools are skipped because their wrapper already asks it.
-        host_names = surface.host_tool_names
+        # After every addition above, so no own tool escapes the gate; host
+        # tools gate themselves (via ``counted_host_tools``) and any explicitly
+        # ungated host tools (such as Critic v5's terminal ``submit_verdict``)
+        # must never be refused on the final answer turn.
+        exempt_names = attached_host_tool_names | ungated_host_tools
         tools = [
-            tool if tool.name in host_names else _gated_tool(tool, surface.tool_gate)
+            tool if tool.name in exempt_names else _gated_tool(tool, surface.tool_gate)
             for tool in tools
         ]
 
@@ -5874,6 +5995,10 @@ async def _construct_child_session(
                     else parent_session.interactivity()
                 ),
                 channel=CHANNEL_HUB,
+                coordinator=bool(
+                    (target and target.is_team_launch)
+                    or (profile and profile.name.casefold() in COORDINATOR_ROLES)
+                ),
                 host_has_browser=host_has_browser,
                 host_has_console=host_has_console,
                 include_absence_notes=effective_include_absence_notes,
@@ -6360,6 +6485,16 @@ async def _construct_child_session(
     except Exception:  # noqa: BLE001 — a child must build without the watcher
         logger.warning("config watcher could not be attached to the child", exc_info=True)
     child._saver_agent_pin_value = agent_pin
+    if surface is not None and surface.stop_when is not None:
+        child._loop_stop_when = surface.stop_when
+    if surface is not None and surface.tool_gate is not None:
+        # Stashed alongside ``_loop_stop_when`` / ``_loop_ungated_tools`` so
+        # ``Session`` can compose ``ChildSurface.tool_gate`` into pre-execution
+        # ``LoopConfig.tool_gate`` (running BEFORE approvals/guardrails/hooks),
+        # while ``_gated_tool`` remains defense-in-depth on every tool wrapper.
+        setattr(child, "_loop_surface_tool_gate", surface.tool_gate)
+    if ungated_host_tools:
+        child._loop_ungated_tools = ungated_host_tools
     if subagent_budget is not None:
         child._subagent_request_budget = subagent_budget
     if uninstall_subagent_budget is not None:

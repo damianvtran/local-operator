@@ -1459,6 +1459,9 @@ class Prompt(Input):
     # ``input_mode``/``input_path``) and the consequence is the same for all
     # of them.
     audio: list[Audio] = Field(default_factory=list, max_length=1)
+    # Opaque capabilities only. Kept off the model/attach frame, but part
+    # of a dictated send's retry identity just like the recording itself.
+    stt_receipt_ids: list[str] = Field(default_factory=list)
     mode: Literal["prompt", "steer"] = "prompt"
     # SILENT INPUT METADATA (see ``harness.types.Message.input_mode``): how the
     # user produced this send, and the route slot beside it. The enum is
@@ -1502,6 +1505,8 @@ class Prompt(Input):
         #   dump: it is part of the retry identity, like ``input_mode``.
         data = handler(self)
         if isinstance(data, dict):
+            if not data.get("stt_receipt_ids"):
+                data.pop("stt_receipt_ids", None)
             if data.get("delivery") is None:
                 data.pop("delivery", None)
             if data.get("inline_ui") is False:
@@ -3239,14 +3244,12 @@ async def search_sessions(
 ):
     """Past conversations matching ``q`` by name, id, or what was SAID in them.
 
-    The same search the CLI's ``/resume`` picker runs, through the one
-    implementation the picker and the phone daemon share
-    (``session_search.search_store``): name and id as exact case-insensitive
-    substrings over the haystack the row is RENDERED with, plus the cached body
-    digest index for an exact conversation match, plus a bounded soft tier
-    (prefix, word-order, edit distance <= 2 on words of 4+ characters) when the
-    query is not already precisely answered. Results come back best-first with
-    the tier and the reason attached.
+    ``session_search.search_store`` ranks the whole visible store before
+    applying ``limit``. It searches titles, ids, past names and conversation
+    text, including related word forms, reordered terms and conservative typo
+    matches. Indexed later turns supplement the opening digest as background
+    indexing catches up. Results come back best-first; the coarse match tier
+    and body marker explain each hit rather than defining a client-side sort.
 
     **Declared BEFORE ``/v1/desktop/sessions/{session_id}``** and that order is
     load-bearing: FastAPI matches routes in declaration order, so a parent route
@@ -3254,10 +3257,8 @@ async def search_sessions(
     snapshot of a session literally named "search" (a 404, in practice) instead
     of an answer.
 
-    The scan and the index build run off the event loop — they read every
-    session directory's head and one cache file — while ``q`` is bounded at 256
-    characters because the query is only ever a user's typing, and an unbounded
-    one would be projected into every digest comparison.
+    The scan and index lookup run off the event loop. ``q`` is bounded at 256
+    characters because the query is projected into every digest comparison.
 
     ``include_archived`` defaults FALSE and the default is the contract: an
     archived conversation is not a search result, which is why the archive had
@@ -5380,6 +5381,23 @@ async def supplement_document(session_id: str, digest: AttachmentDigest, request
     )
 
 
+async def _claim_stt(
+    request: Request, session_id: str, body: Prompt, *, replay: bool = False
+) -> None:
+    # Run only AFTER the local owner accepted the turn. The receipt store binds
+    # once; failed bookkeeping can never turn an accepted send into a refusal.
+    try:
+        await run_interactive(
+            request.app,
+            receipts(request).claim_stt,
+            session_id,
+            body.stt_receipt_ids,
+            replay=replay,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("could not bind desktop transcription receipt", exc_info=True)
+
+
 @router.post(
     "/v1/desktop/sessions/{session_id}/messages", response_model=CRUDResponse[MessageAdmission]
 )
@@ -5532,6 +5550,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             **inline_ui_opt_in(inline_ui),
                         )
                         admitted = True
+                        if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
+                            await _claim_stt(request, session_id, body)
                         # Admission can bind a cold viewer while an event
                         # subscription is already open. Apply its still-live
                         # lease in the background so HTTP 200 never stalls up
@@ -5547,13 +5567,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             "detail": detail,
                         }
 
-                    return reply(
-                        await receipts(request).run_prompt(
-                            session_id + ":" + body.request_id,
-                            body.model_dump(),
-                            admit,
-                        )
+                    result = await receipts(request).run_prompt(
+                        session_id + ":" + body.request_id,
+                        body.model_dump(),
+                        admit,
                     )
+                    # A cached admission (including a prior busy spool) skips
+                    # the callback. Repair only its unfinished local handoff.
+                    if (
+                        result.get("replayed")
+                        and body.stt_receipt_ids
+                        and getattr(bridge, "remote_row", None) is None
+                    ):
+                        await _claim_stt(request, session_id, body, replay=True)
+                    return reply(result)
             except ConnectionError as error:
                 # THE OWNER IS ALIVE AND DID NOT ACKNOWLEDGE IN TIME: QUEUE, NEVER
                 # REFUSE. Both busy arms land here -- ``RuntimeUnresponsiveError``
@@ -5570,12 +5597,16 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 busy_error = error
 
                 async def spool(inline_ui: bool) -> dict[str, Any]:
-                    return await _queue_or_refuse(
+                    result = await _queue_or_refuse(
                         request,
                         session_id,
                         body.model_copy(update={"inline_ui": inline_ui}),
                         busy_error,
                     )
+                    # Only a live LOCAL inbox can return a queued receipt.
+                    if body.stt_receipt_ids:
+                        await _claim_stt(request, session_id, body)
+                    return result
 
                 queued = await receipts(request).run_prompt(
                     session_id + ":" + body.request_id, body.model_dump(), spool
@@ -5584,6 +5615,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                if (
+                    queued.get("replayed")
+                    and queued.get("status") == "queued"
+                    and body.stt_receipt_ids
+                ):
+                    await _claim_stt(request, session_id, body, replay=True)
                 _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:

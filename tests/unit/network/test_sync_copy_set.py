@@ -407,6 +407,18 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "own journal (which already travels), so nothing under this name is a session "
         "entry to copy or exclude.",
     ),
+    "local_operator/harness/verifier_evidence.py": (
+        1,
+        "``SUBMIT_VERDICT_TOOL_NAME`` ('submit_verdict') is a registered host tool "
+        "identifier for the Critic v5 completion verifier, not a file or "
+        "session-directory entry.",
+    ),
+    "local_operator/harness/finisher.py": (
+        1,
+        "``FINISH_QA_TOOL_NAME`` ('finish_qa') is a registered host tool "
+        "identifier for the Gen 13 Independent Finisher, not a file or "
+        "session-directory entry.",
+    ),
     "local_operator/vault_agent/eligibility.py": (
         7,
         "``ELIGIBILITY_NAME`` ('eligibility.json'), ``GRANT_NAME`` ('agent_access.json'), "
@@ -1671,6 +1683,19 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         2,
         "``run/ui-browser`` and its host record ``host.json``",
     ),
+    "local_operator/computer_use/state.py": (
+        2,
+        "``run/computer-use`` and its host record ``host.json`` — machine-local native "
+        "companion discovery state under ``<config_dir>/run/computer-use/host.json`` "
+        "(mirrors ``ui_browser/state.py``), never entries of a session directory",
+    ),
+    "local_operator/computer_use/policy.py": (
+        1,
+        "``POLICY_FILENAME`` (``computer-use-policy.json``) lives at the config root "
+        "``<config_dir>/computer-use-policy.json`` and carries machine-local signed per-app "
+        "approvals bound to this device's policy key / operator anchor; never an entry of a "
+        "session directory",
+    ),
     "local_operator/ui_browser/backend.py": (
         1,
         "``HEALTH_FAILURE_LOG_NAME`` ('browser-health.log') is the per-DEVICE record of "
@@ -1901,6 +1926,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``LOCAL_OPERATOR_`` prefixes an environment variable name",
     ),
     "local_operator/wakes/patience.py": (1, "``patience-`` prefixes a wake id"),
+    "local_operator/harness/artifact_ledger.py": (
+        1,
+        "``.pre_mutation_backups`` is an ephemeral per-turn subdirectory inside "
+        "``scratchpad/`` (cleaned on turn end, ``ledger.clear()``, and session close), "
+        "never a top-level entry of a session directory",
+    ),
 }
 
 

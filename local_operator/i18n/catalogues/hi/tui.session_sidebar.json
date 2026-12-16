@@ -5,6 +5,7 @@
   "tui.session_sidebar.footer.refresh_failed": "रीफ़्रेश विफल",
   "tui.session_sidebar.pinned_overflow": "{count, plural, one {+{shown} और पिन किया — स्क्रॉल करें} other {+{shown} और पिन किए — स्क्रॉल करें}}",
   "tui.session_sidebar.row.untitled": "बिना नाम की बातचीत",
+  "tui.session_sidebar.section.needs_you": "आपका ध्यान चाहिए",
   "tui.session_sidebar.section.unread": "अपठित",
   "tui.session_sidebar.section.running": "चल रहे",
   "tui.session_sidebar.section.week": "इस हफ़्ते",

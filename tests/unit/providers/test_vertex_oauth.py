@@ -904,6 +904,15 @@ async def test_vertex_project_field_cancel_does_not_return_partial_credentials(
             await flow.exchange_token("synthetic-code", "state", "http://127.0.0.1:8085/")
 
 
-def test_cli_required_field_hook_does_not_enable_local_server_setup() -> None:
-    """Adding post-OAuth fields must not change endpoint setup's host support."""
-    assert _cli_prompt("openai-compatible").on_setup_input is None
+def test_cli_required_field_hook_uses_dedicated_local_server_setup_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local-server CLI login uses its own defaulting prompt, not Vertex's post-OAuth hook."""
+    import asyncio
+
+    callbacks = _cli_prompt("openai-compatible")
+    assert callbacks.on_setup_input is not None
+    # Empty input falls back to the offered default (post-OAuth prompts return None on blank).
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    result = asyncio.run(callbacks.on_setup_input("Base URL", "http://127.0.0.1:8000/v1", False))
+    assert result == "http://127.0.0.1:8000/v1"

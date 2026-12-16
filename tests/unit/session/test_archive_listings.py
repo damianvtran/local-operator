@@ -39,6 +39,7 @@ import pytest
 
 from local_operator.resume import (
     ORIGIN_SUBAGENT,
+    SearchScan,
     is_user_session,
     mark_session_origin,
     recent_session_rows,
@@ -48,6 +49,7 @@ from local_operator.resume import (
 from local_operator.session import session_search
 from local_operator.session.archived import set_archived
 from local_operator.session.catalog import cached_session_rows, load_catalog
+from local_operator.session.deep_search import SearchSources
 from local_operator.session.search_index import build_index
 
 A = "a" * 12
@@ -306,9 +308,15 @@ def test_an_archived_id_is_never_handed_to_the_search_index(
     seen: list[list[str]] = []
     real = build_index
 
-    def spy(config_dir: Path, session_ids: list[str]) -> dict[str, str]:
+    def spy(
+        config_dir: Path,
+        session_ids: list[str],
+        *,
+        scan: SearchScan,
+        sources: SearchSources,
+    ) -> dict[str, str]:
         seen.append(list(session_ids))
-        return real(config_dir, session_ids)
+        return real(config_dir, session_ids, scan=scan, sources=sources)
 
     monkeypatch.setattr(session_search, "build_index", spy)
     session_search.search_store(tmp_path, "about")

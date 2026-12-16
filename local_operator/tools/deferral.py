@@ -167,6 +167,9 @@ DEFERRED_TOOLS: frozenset[str] = frozenset(
         "guard",
         # One-time account setup; the explicit setup advisory points to it.
         "plugins",
+        # Native desktop companion (createIf-gated on host.json); deferred so
+        # sessions without desktop GUI tasks pay only the purpose phrase.
+        "computer",
     }
 )
 
@@ -213,6 +216,7 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     "integrations": "Team apps/tokens",
     "guard": "query Guard Q1-Q4 insights/diagnostics, draft reports, or open Console",
     "plugins": "connect Gmail or Outlook; guide://plugins first",
+    "computer": "drive native desktop apps; guide://computer first",
 }
 
 #: ``tools.defer`` — the kill switch. On by default; off publishes every

@@ -89,6 +89,44 @@ from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
 # keeps this module's import closure clean for a runner.
 from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
 
+#: ``provider_payload`` marker stamped on a synthetic terminal assistant update
+#: emitted by the Independent Finisher at the yield boundary. On Turn 2+,
+#: :func:`_default_convert_to_llm` merges it into an immediately preceding
+#: tool-less assistant message so strict role-alternating providers (Anthropic,
+#: OpenAI Responses, Bedrock Converse, Gemini) never receive consecutive
+#: assistant turns.
+QA_FINISHER_UPDATE_PAYLOAD_KEY = "lop_qa_finisher_update"
+
+
+def _is_qa_finisher_update(message: Message) -> bool:
+    return (
+        message.role == "assistant"
+        and not message.tool_calls
+        and isinstance(message.provider_payload, Mapping)
+        and bool(message.provider_payload.get(QA_FINISHER_UPDATE_PAYLOAD_KEY))
+    )
+
+
+def _merge_assistant_finisher_update(prev: Message, update: Message) -> Message:
+    """Return a copy of ``prev`` with ``update``'s text appended cleanly.
+
+    Never mutates ``prev`` in place (the transcript keeps both rows intact for
+    UI display and auditability). Clears ``provider_payload`` on the merged
+    copy so stale provider-native replay payloads bound to ``prev``'s original
+    text can never shadow the merged update on Turn 2+. A blank update leaves
+    ``prev`` (including its ``provider_payload``) completely untouched.
+    """
+    update_text = update.text
+    if not update_text.strip():
+        return prev
+    prev_text = prev.text
+    merged_text = (
+        f"{prev_text}\n\n{update_text}" if prev_text and update_text else (prev_text or update_text)
+    )
+    non_text = [block for block in prev.content if not isinstance(block, TextContent)]
+    merged_content = [TextContent(text=merged_text), *non_text] if merged_text else non_text
+    return prev.model_copy(update={"content": merged_content, "provider_payload": None})
+
 
 def _injected_user_message(
     text: str, entry_id: str, images: list[ImageContent] | None = None
@@ -241,7 +279,15 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             break
     for index, message in enumerate(messages):
         if isinstance(message, Message):
-            out.append(message)
+            if (
+                _is_qa_finisher_update(message)
+                and out
+                and out[-1].role == "assistant"
+                and not out[-1].tool_calls
+            ):
+                out[-1] = _merge_assistant_finisher_update(out[-1], message)
+            else:
+                out.append(message)
         elif message.custom_type == "compaction_summary":
             # Pass the ORIGINAL entry id through the render: the transcript
             # persists custom entries with their CustomMessage.id, so a

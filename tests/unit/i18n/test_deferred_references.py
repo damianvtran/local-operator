@@ -263,6 +263,67 @@ def test_hub_pull_and_team_subscription_consent_render_without_the_eager_bundle(
         text.set_active_locale(previous_locale)
 
 
+def test_providers_connect_renders_without_the_eager_bundle(monkeypatch) -> None:
+    """Deferred ``wire.providers.connect`` renders in-process with no bundle entry."""
+    from local_operator.i18n import resolve
+    from local_operator.model import defaults
+    from local_operator.providers import key_check
+    from local_operator.providers.registry import get_provider_definition
+
+    namespace = "wire.providers.connect"
+    assert namespace in catalogues.DEFERRED_NAMESPACES
+    google = get_provider_definition("google")
+    assert google is not None
+
+    for locale in ("en", "hi"):
+        monkeypatch.setattr(resolve, "resolve_language", lambda loc=locale: loc)
+        bundle = catalogues.wire_bundle(locale)
+        assert namespace not in bundle["namespaces"]
+        assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+        messages = catalogues.load_catalogue(locale, namespace)
+        verdict = key_check.classify(google, 401, "")
+        assert verdict.reason == messages[f"{namespace}.key_rejected"].replace("{label}", "Google")
+        assert namespace not in (verdict.reason or "")
+        suggestion = defaults.suggested_model_for("radient")
+        assert suggestion is not None
+        assert suggestion.name == messages[f"{namespace}.suggested_automatic"]
+        assert namespace not in suggestion.name
+
+
+def test_voice_lock_renders_without_the_eager_bundle() -> None:
+    """Deferred ``wire.voice_lock`` renders in-process via settings_io._t with no bundle entry."""
+    from local_operator import settings_io
+    from local_operator.i18n import text
+    from local_operator.i18n.keys import wire_voice_lock
+
+    namespace = "wire.voice_lock"
+    assert namespace in catalogues.DEFERRED_NAMESPACES
+
+    previous_locale = text.active_locale()
+    try:
+        for locale in ("en", "hi"):
+            text.set_active_locale(locale)
+            bundle = catalogues.wire_bundle(locale)
+            assert namespace not in bundle["namespaces"]
+            assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+            assert not any(key.startswith(f"{namespace}.") for key in bundle["messages"])
+            messages = catalogues.load_catalogue(locale, namespace)
+            assert (
+                settings_io._t(wire_voice_lock.section_title())
+                == messages[f"{namespace}.section.title"]
+            )
+            assert (
+                settings_io._t(wire_voice_lock.mode_label()) == messages[f"{namespace}.mode.label"]
+            )
+            mode_setting = settings_io.BY_KEY["stt.voice_lock.mode"]
+            assert mode_setting.label == messages[f"{namespace}.mode.label"]
+            assert mode_setting.help == messages[f"{namespace}.mode.help"]
+            assert namespace not in mode_setting.label
+            assert namespace not in mode_setting.help
+    finally:
+        text.set_active_locale(previous_locale)
+
+
 def test_the_census_catches_one_added_reference(
     i18n_deferred_watch: ModuleType, tmp_path: Path
 ) -> None:

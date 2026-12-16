@@ -86,6 +86,11 @@ export interface ProjectionSlot {
 
 
 let sessions: SessionSummary[] = [];
+/* O(1) index of the current list frame, backed by structural row reuse
+   (`reuseSessions`). Unchanged rows keep their exact object reference across
+   30 Hz list frames so `useSessionSummary(id)` never re-renders unrelated
+   inline session-mention pills. */
+let sessionsById = new Map<string, SessionSummary>();
 let sessionsConnected = false;
 /* Monotonic count of ACCEPTED list frames. Consumers that need "has a newer
    authoritative frame arrived?" read this, never the `sessions` array's
@@ -254,6 +259,53 @@ export function useSessions(): {
 	const connected = useSyncExternalStore(subscribe, () => sessionsConnected);
 	const revision = useSyncExternalStore(subscribe, () => sessionsRevision);
 	return { sessions: list, connected, revision };
+}
+
+/** Bounded structural equality for `SessionSummary` rows (primitives plus
+    small nested objects/arrays such as `human_unread`, `tags`, `temporary`). */
+function sessionFieldEqual(a: unknown, b: unknown, depth = 0): boolean {
+	if (Object.is(a, b)) return true;
+	if (depth >= 3 || a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+		return false;
+	}
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (!sessionFieldEqual(a[i], b[i], depth + 1)) return false;
+		}
+		return true;
+	}
+	const left = a as Record<string, unknown>;
+	const right = b as Record<string, unknown>;
+	const keys = Object.keys(left);
+	if (keys.length !== Object.keys(right).length) return false;
+	for (const key of keys) {
+		if (!Object.hasOwn(right, key)) return false;
+		if (!sessionFieldEqual(left[key], right[key], depth + 1)) return false;
+	}
+	return true;
+}
+
+/** Reuse unchanged `SessionSummary` object references across list frames so
+    per-session subscribers (`useSessionSummary`) stay referentially stable. */
+export function reuseSessions(
+	incoming: SessionSummary[],
+	previous: ReadonlyMap<string, SessionSummary>,
+): { list: SessionSummary[]; byId: Map<string, SessionSummary> } {
+	const byId = new Map<string, SessionSummary>();
+	const list = incoming.map((row) => {
+		const prior = previous.get(row.session_id);
+		const kept = prior !== undefined && sessionFieldEqual(prior, row) ? prior : row;
+		byId.set(kept.session_id, kept);
+		return kept;
+	});
+	return { list, byId };
+}
+
+/** O(1) live summary for one session id. Unchanged rows retain their exact
+    object identity across list ticks so unrelated mention pills never re-render. */
+export function useSessionSummary(sessionId: string): SessionSummary | undefined {
+	return useSyncExternalStore(subscribe, () => sessionsById.get(sessionId));
 }
 
 /** The pins the user has asked for and the daemon has not confirmed yet, keyed
@@ -765,7 +817,9 @@ function openSessionListStream(): () => void {
 						notifications?: unknown;
 					};
 					if (!Array.isArray(payload.sessions)) return false;
-					sessions = payload.sessions;
+					const reused = reuseSessions(payload.sessions, sessionsById);
+					sessions = reused.list;
+					sessionsById = reused.byId;
 					sessionsRevision++;
 					capabilities = payload.capabilities ?? null;
 					notificationsBlock = readNotificationsBlock(payload.notifications);
@@ -1275,11 +1329,13 @@ export function retainProjectionStream(sessionId: string): () => void {
     POST fails, that repaint simply restores the mark, which is the honest
     state. */
 export function clearSessionUnseen(sessionId: string): void {
-	const target = sessions.find((s) => s.session_id === sessionId);
+	const target = sessionsById.get(sessionId);
 	if (!target || !target.unseen) return;
-	sessions = sessions.map((s) =>
-		s.session_id === sessionId ? { ...s, unseen: false } : s,
-	);
+	const updated: SessionSummary = { ...target, unseen: false };
+	sessions = sessions.map((s) => (s.session_id === sessionId ? updated : s));
+	const nextById = new Map(sessionsById);
+	nextById.set(sessionId, updated);
+	sessionsById = nextById;
 	emit();
 }
 

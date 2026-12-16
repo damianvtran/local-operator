@@ -33,7 +33,20 @@ type Spreadsheet = {
 	columns: string[];
 	rows: (string | number | null)[][];
 };
+export type ReplyField = { id: string; label: string } & (
+	| { kind: "text"; placeholder?: string; default?: string }
+	| { kind: "single"; options: string[]; default?: string }
+	| { kind: "multi"; options: string[]; default?: string[] }
+);
+export type ReplyAction = { label: string; description?: string } & (
+	| { prompt: string } | { target: string }
+);
+export type ReplyCard = { title: string; description?: string } & (
+	| { type: "actions"; items: ReplyAction[] }
+	| { type: "preferences"; fields: ReplyField[]; submitLabel?: string }
+);
 export type InlineUi =
+	| ReplyCard
 	| CategoryChart
 	| Scatter
 	| Table
@@ -54,12 +67,77 @@ const isNumber = (value: unknown): value is number =>
 	typeof value === "number" && Number.isFinite(value) &&
 	Math.abs(value) <= Number.MAX_SAFE_INTEGER;
 
+// Mirror the owner's closed v1 schema (session/inline_ui_text.py). Desktop
+// destinations are descriptive only here, never routes, URLs or commands.
+const desktopTargets = new Set([
+	"agents", "agent-hub", "schedules", "projects", "browser", "library", "notifications", "team-bridge",
+	"settings:general", "settings:models", "settings:integrations", "settings:imports", "settings:instructions",
+	"settings:notifications", "settings:appearance", "settings:voice", "settings:shortcuts", "settings:account", "settings:privacy",
+]);
+const closed = (obj: Record<string, unknown>, keys: string[]) => Object.keys(obj).every(key => keys.includes(key));
+const shortLabel = (value: unknown): value is string => isLabel(value) && value.length <= 64;
+
+function isAction(value: unknown): value is ReplyAction {
+	const item = record(value);
+	if (!item || !isLabel(item.label) || ("description" in item && !isText(item.description))) return false;
+	return "prompt" in item
+		? closed(item, ["label", "description", "prompt"]) && isLabel(item.prompt)
+		: closed(item, ["label", "description", "target"]) && typeof item.target === "string" && desktopTargets.has(item.target);
+}
+
+function isField(value: unknown): value is ReplyField {
+	const field = record(value);
+	if (!field || !shortLabel(field.id) || !isLabel(field.label)) return false;
+	const id = field.id.trim();
+	if (Object.hasOwn(Object.prototype, id) || id === "prototype") return false;
+	const { kind, options, default: initial } = field;
+	if (kind === "text") {
+		return closed(field, ["id", "label", "kind", "placeholder", "default"]) &&
+			(!("placeholder" in field) || isText(field.placeholder)) && (!("default" in field) || isText(initial));
+	}
+	if ((kind !== "single" && kind !== "multi") || !closed(field, ["id", "label", "kind", "options", "default"]) ||
+		!Array.isArray(options) || options.length < 2 || options.length > 10 || !options.every(isLabel) ||
+		new Set(options.map(option => option.trim())).size !== options.length) return false;
+	if (!("default" in field)) return true;
+	return kind === "single" ? typeof initial === "string" && options.includes(initial)
+		: Array.isArray(initial) && initial.length <= options.length && new Set(initial).size === initial.length &&
+			initial.every(option => options.includes(option));
+}
+
+function decodeReply(card: Record<string, unknown>): ReplyCard | null {
+	const { type, title, description, items, fields, submitLabel } = card;
+	if (!isLabel(title) || ("description" in card && !isText(description))) return null;
+	const heading = { title, ...(isText(description) && { description }) };
+	if (type === "actions" && closed(card, ["type", "title", "description", "items"]) &&
+		Array.isArray(items) && items.length > 0 && items.length <= 8 && items.every(isAction)) {
+		return { ...heading, type, items };
+	}
+	if (type === "preferences" && closed(card, ["type", "title", "description", "fields", "submitLabel"]) &&
+		(!("submitLabel" in card) || shortLabel(submitLabel)) && Array.isArray(fields) &&
+		fields.length > 0 && fields.length <= 6 && fields.every(isField) &&
+		new Set(fields.map(field => field.id.trim())).size === fields.length) {
+		return { ...heading, type, fields, ...(isLabel(submitLabel) && { submitLabel }) };
+	}
+	return null;
+}
+
+// Match session/inline_ui_text.py::_plain_reply on the bounded, decoded card,
+// not on arbitrary wire objects. In Unicode mode a valid surrogate pair is a
+// single code point outside the surrogate range. Never rewrite what we'd send.
+function plainReply(value: unknown): boolean {
+	if (typeof value === "string") {
+		return !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(value);
+	}
+	return !value || typeof value !== "object" || Object.values(value).every(plainReply);
+}
+
 function decodePayload(value: unknown): InlineUi | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const record = value as Record<string, unknown>;
 	const { type, title, unit, data, columns, rows, rowLabels, xLabel, yLabel } =
 		record;
 	if (type === "series") return decodeInlineSeries(record);
+	if (type === "actions" || type === "preferences") return decodeReply(record);
 	if (!isLabel(title)) return null;
 	if (
 		type === "bar" ||
@@ -166,19 +244,25 @@ function readOverlay(value: unknown): AssistantPart[] | undefined {
 	const { text, widgets } = envelope;
 	const parts: AssistantPart[] = [];
 	let cursor = 0;
+	let previousOffset = 0;
 	for (const candidate of widgets) {
 		const widget = record(candidate);
 		const offset = widget?.offset;
 		// Slice the envelope's exact UTF-16 text, not the legacy row. A broken
 		// placement invalidates this row's overlay, never the projection.
 		if (typeof offset !== "number" || !Number.isInteger(offset) ||
-			offset < cursor || offset > text.length || splitsSurrogate(text, offset)) return;
+			offset < previousOffset || offset > text.length || splitsSurrogate(text, offset)) return;
+		previousOffset = offset;
 		const payload = decodePayload(widget?.payload);
 		if (!payload) return;
+		// A well-formed but unsafe reply must not suppress sibling charts or
+		// split a Markdown run. Still validate every placement in wire order.
+		if ((payload.type === "actions" || payload.type === "preferences") && !plainReply(payload)) continue;
 		if (offset > cursor) parts.push({ kind: "markdown", text: text.slice(cursor, offset) });
 		parts.push({ kind: "ui", value: payload });
 		cursor = offset;
 	}
+	if (!parts.length) return; // No usable widgets: retain the owner's fallback prose.
 	if (cursor < text.length) parts.push({ kind: "markdown", text: text.slice(cursor) });
 	return parts;
 }

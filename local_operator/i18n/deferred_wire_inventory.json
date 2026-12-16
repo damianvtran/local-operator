@@ -187,6 +187,19 @@
         "settings_io.py": 4
       }
     },
+    "wire.voice_lock": {
+      "reason": "Radient Voice Lock settings section, row labels, help text, and choice labels/descriptions rendered in-process by settings_io._t as plain strings; no envelope identity uses this namespace",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "Radient Voice Lock section title/description and stt.voice_lock.* row labels, help text, and choice labels/descriptions merged into the settings registry as plain strings; /v1/settings carries finished strings, never message IDs"
+        }
+      ],
+      "references": {
+        "settings_io.py": 28
+      }
+    },
     "wire.exec": {
       "reason": "exec CLI/TUI copy printed by exec_mode.py and exec_session.py (_t = tr(\"wire.exec\") at module level); the sentence is printed",
       "render_points": [
@@ -623,6 +636,31 @@
         "providers/bedrock/sso_login.py": 1,
         "server/utils/desktop_auth.py": 1,
         "tui/app.py": 1
+      }
+    },
+    "wire.providers.connect": {
+      "reason": "provider-connect API-key check verdicts, rejected-key login CTA, and router suggestion display name rendered in-process by providers/key_check.py (_text = render_resolved), providers/registry.py (_t = tr(\"wire.providers.connect\")), and model/defaults.py (_keyed_name = render_resolved); all consumers carry finished strings, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/providers/key_check.py",
+          "symbol": "_text / invalid_characters_reason / classify / _unverified / check_api_key",
+          "note": "render_resolved finishes every verdict sentence in-process; KeyCheck.reason carries finished prose (painted inside refusal text or printed by CLI/TUI), never a catalogue key"
+        },
+        {
+          "path": "local_operator/providers/registry.py",
+          "symbol": "create_api_key_login (_t)",
+          "note": "_t = _tr(\"wire.providers.connect\") renders key_rejected (for comparison) and key_rejected_cta (raised as LoginError finished text), never an envelope identity"
+        },
+        {
+          "path": "local_operator/model/defaults.py",
+          "symbol": "_keyed_name",
+          "note": "render_resolved finishes the Radient router suggestion display name in-process; SuggestedModel.name carries the plain display string, never a catalogue key"
+        }
+      ],
+      "references": {
+        "model/defaults.py": 2,
+        "providers/key_check.py": 2,
+        "providers/registry.py": 2
       }
     },
     "wire.providers.reauth": {

@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "Ngắt ngay công cụ đang chạy",
   "relay.composer.delivery.queue_hint": "Chờ; không ngắt công cụ",
   "relay.composer.delivery.both_hint": "Chờ, rồi định hướng nếu chậm",
-  "relay.composer.delivery.both_chip": "chờ→ngắt"
+  "relay.composer.delivery.both_chip": "chờ→ngắt",
+  "relay.composer.inline_reply.cards": "Thẻ trả lời · {count, number}",
+  "relay.composer.inline_reply.replying_to": "Đang trả lời: {label}",
+  "relay.composer.inline_reply.close": "Đóng phần trả lời",
+  "relay.composer.inline_reply.review": "Xem lại câu trả lời",
+  "relay.composer.inline_reply.optional": "Thêm nội dung (tùy chọn)",
+  "relay.composer.inline_reply.choose_one": "Chọn một mục",
+  "relay.composer.inline_reply.desktop": "Chỉ trên máy tính",
+  "relay.composer.inline_reply.sent": "Đã gửi"
 }

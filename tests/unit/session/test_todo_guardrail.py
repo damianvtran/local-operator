@@ -166,6 +166,44 @@ async def test_phased_unchanged_list_is_nudged_exactly_once(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_todo_start_keeps_work_open_without_rearming_the_latch(tmp_path) -> None:
+    # Legacy flat input, fresh activity both before and after the reminder.
+    builtin.restore_todos(SESSION_ID, [{"text": t, "status": "pending"} for t in ("api", "ui")])
+    stream = ScriptedStream(
+        [
+            _tool_events("c1", "todo", {"op": "start", "items": ["api", "ui"]}),
+            _prose_events("In progress."),
+            _tool_events("c2", "todo", {"op": "start", "items": ["ui"]}),
+            _prose_events("Focusing on UI."),
+        ]
+    )
+    ctx = ToolContext(cwd=str(tmp_path), session_id=SESSION_ID)
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=create_tools(ctx, ["todo"]),
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION_ID,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    try:
+        await session.prompt("work on both")
+        assert len(stream.requests) == 4  # one reminder, not zero or two
+        assert len(reminders(session._context.messages)) == 1
+        assert session._todo_pending_seen == {(("Todos", "api", 1), ("Todos", "ui", 1))}
+        wire = json.loads(session.frontend_state.model_dump_json(exclude_none=True))["todos"]
+        assert wire == builtin.todo_snapshot(SESSION_ID)
+        assert wire[0]["items"] == [
+            {"text": "api", "status": "pending"},
+            {"text": "ui", "status": "pending", "active": True},
+        ]
+        assert wire[0]["items"][1]["active"] is True  # JSON boolean, not 1 or "true"
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_progress_earns_another_nudge(tmp_path) -> None:
     """Movement re-arms the guardrail: the latch is about a STUCK model, not a
     cap on how many times a working one may be reminded."""

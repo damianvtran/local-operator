@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 from local_operator.mobile.command_reservation import CommandReservations
 from local_operator.mobile.projection import (
     ProjectionFold,
+    bind_owner_fork_point,
     bind_owner_identity,
     effective_owner_identity,
 )
@@ -1386,6 +1387,7 @@ class ServingSessionHandle(SessionHandle):
         self._session = session
         self._goal_loop: Any = None
         self._loop_command_id: str | None = None
+        self._loop_reservation_generation: int | None = None
         #: The edge-triggered goal judge (see ``_goal_judge_driver``), built on
         #: first use. Typed ``Any`` for the same reason ``_goal_loop`` is: the
         #: driver's module is imported lazily so this module stays importable
@@ -1398,6 +1400,7 @@ class ServingSessionHandle(SessionHandle):
         self._goal_recovery_queued = False
         self._aida_trigger_drain_queued = False
         self._aida_trigger_seen_stat: tuple[int, int, int] | None = None
+        self._aida_onboarding_seen_stat: tuple[int, int, int] | None = None
         self._active_prompt_command_id: str | None = None
         self._desktop_mcp: Any = None
         self._desktop_cwd = cwd
@@ -4759,11 +4762,13 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, self._session, self._notify, self._loop
         )
+        unsubscribe_fork = bind_owner_fork_point(self._fold, self._session, on_projection)
         unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_fork()
             unsubscribe_identity()
             unsubscribe_events()
 
@@ -5333,6 +5338,54 @@ class ServingSessionHandle(SessionHandle):
             return f"prompt queued ({position})"
         return "prompt admitted"
 
+    def _bind_session_control(self) -> None:
+        """Only a persistent owner can promise work beyond the requesting turn."""
+        from local_operator.session.goal_judge import owns_the_session
+
+        bind = getattr(self._session, "set_session_control", None)
+        if not callable(bind) or not owns_the_session(self._session):
+            return
+
+        def loop(
+            action: str,
+            prompt: str | None,
+            iterations: int | None,
+            after_turn: Callable[[], Awaitable[bool]],
+        ) -> dict[str, Any]:
+            driver = self._loop_driver()
+            if action == "start":
+                if self._goal_judge is not None and self._goal_judge.in_flight:
+                    raise ValueError("The standing goal judge is still active.")
+                # A count is attached to this goal's life, not just its words.
+                # Completing it retains the token; re-arming it mints a new one.
+                identity = self._session.goal_token, self._session.goal_status
+                state = driver.start(
+                    str(iterations) if iterations is not None else "",
+                    self._session.goal,
+                    goal_override=prompt,
+                    after_turn=after_turn,
+                    current=lambda: self._goal_context_available()
+                    and (
+                        iterations is None
+                        or identity == (self._session.goal_token, self._session.goal_status)
+                    ),
+                )
+                # The reservation owns this turn's verdict even if /loop --stop
+                # cancels its task before AgentEnd. Never fall back to a paid
+                # standing-goal continuation on the very turn the user stopped.
+                self._loop_reservation_generation = self._session.goal_turn_serial
+                return state
+            if action == "stop":
+                driver.request_stop()
+            return dict(driver.state)
+
+        bind(
+            available=lambda: self._goal_context_available() and self._goal_continuations_open,
+            loop_revision=lambda: self._loop_driver().revision,
+            loop=loop,
+            notify=self._notify,
+        )
+
     def _loop_driver(self):
         from local_operator.session.goal_loop import GoalLoop
 
@@ -5597,6 +5650,8 @@ class ServingSessionHandle(SessionHandle):
         try:
             if quiet_completion_accepted(event) or not owns_the_session(self._session):
                 return
+            if event.generation and event.generation == self._loop_reservation_generation:
+                return
             driver = self._goal_judge_driver()
             if driver is None:
                 return
@@ -5739,16 +5794,51 @@ class ServingSessionHandle(SessionHandle):
         )
         if root is None or not session_id:
             return
+        from local_operator.aida import onboarding as aida_onboarding
+        from local_operator.aida import state as aida_state
         from local_operator.wakes import triggers
 
-        path = triggers.pending_path(Path(root), session_id)
+        root_path = Path(root)
+        path = triggers.pending_path(root_path, session_id)
         try:
             st = path.stat()
+            trigger_stat_key: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             self._aida_trigger_seen_stat = None
-            return
-        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
-        if stat_key == self._aida_trigger_seen_stat:
+            trigger_stat_key = None
+
+        onboarding_path = aida_state.onboarding_path(root_path)
+        try:
+            ob_st = onboarding_path.stat()
+            onboarding_stat_key: tuple[int, int, int] | None = (
+                ob_st.st_mtime_ns,
+                ob_st.st_size,
+                ob_st.st_ino,
+            )
+        except OSError:
+            self._aida_onboarding_seen_stat = None
+            onboarding_stat_key = None
+
+        trigger_changed = (
+            trigger_stat_key is not None and trigger_stat_key != self._aida_trigger_seen_stat
+        )
+        onboarding_changed = (
+            onboarding_stat_key is not None
+            and onboarding_stat_key != self._aida_onboarding_seen_stat
+        )
+        onboarding_armable_now = False
+        if onboarding_stat_key is not None:
+            attended_fn = getattr(session, "_aida_greeting_may_land", None)
+            may_check = onboarding_changed or (callable(attended_fn) and attended_fn())
+            if may_check:
+                try:
+                    onboarding_armable_now = aida_onboarding.greeting_armable(root_path)
+                except Exception:  # noqa: BLE001
+                    onboarding_armable_now = False
+
+        if not (trigger_changed or onboarding_armable_now):
+            if onboarding_changed and onboarding_stat_key is not None:
+                self._aida_onboarding_seen_stat = onboarding_stat_key
             return
         reconcile: Callable[[], Awaitable[Any]] | None = getattr(
             session, "_aida_reconcile_now", None
@@ -5769,13 +5859,24 @@ class ServingSessionHandle(SessionHandle):
                 result = await reconcile()
                 if result is False:
                     return
-                try:
-                    post = path.stat()
-                except OSError:
-                    self._aida_trigger_seen_stat = None
-                else:
-                    post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
-                    self._aida_trigger_seen_stat = stat_key if post_key == stat_key else None
+                if trigger_stat_key is not None:
+                    try:
+                        post = path.stat()
+                    except OSError:
+                        self._aida_trigger_seen_stat = None
+                    else:
+                        post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
+                        self._aida_trigger_seen_stat = (
+                            trigger_stat_key if post_key == trigger_stat_key else None
+                        )
+                if onboarding_stat_key is not None:
+                    try:
+                        ob_post = onboarding_path.stat()
+                    except OSError:
+                        self._aida_onboarding_seen_stat = None
+                    else:
+                        ob_post_key = (ob_post.st_mtime_ns, ob_post.st_size, ob_post.st_ino)
+                        self._aida_onboarding_seen_stat = ob_post_key
             except Exception:  # noqa: BLE001 — trigger drain must never break serving
                 logger.debug("aida trigger heartbeat drain failed", exc_info=True)
             finally:
@@ -6337,6 +6438,18 @@ class ServingSessionHandle(SessionHandle):
                     # ``wait_for_turn=False`` existed. A streaming turn still takes
                     # the immediate refusal and the steer path.
                     await self._await_turn_lock_free()
+                # An iteration can already be queued behind a user turn that
+                # stops it. Withdraw only that unadmitted iteration, never the
+                # user's turn or the queue drain that owns them both.
+                if (
+                    command.command_id == self._loop_command_id
+                    and self._goal_loop is not None
+                    and self._goal_loop.should_stop()
+                ):
+                    self._command_reservations.reject(command.command_id)
+                    if not command.admitted.done():
+                        command.admitted.set_exception(RuntimeError("loop no longer current"))
+                    continue
                 if command.goal_context is not None and not self._goal_prompt_current(
                     command.goal_context
                 ):
@@ -6356,6 +6469,13 @@ class ServingSessionHandle(SessionHandle):
                         # keyword's whole job is to stamp a marker those hosts
                         # never read.
                         fields["harness_injected"] = command.harness_injected
+                    # The queue can also contain human turns and unrelated
+                    # harness continuations while an iteration waits its turn.
+                    if (
+                        command.command_id == self._loop_command_id
+                        and "_loop_iteration" in parameters
+                    ):
+                        fields["_loop_iteration"] = True
                     if "_file_capture" in parameters:
                         fields["_file_capture"] = command._file_capture
                     if "owner_typed" in parameters and not command.owner_typed:
@@ -8712,6 +8832,7 @@ class ServingSessionHandle(SessionHandle):
         # which the operator named as places the greeting must NOT land.
         try:
             self._session._aida_attended_probe = lambda: bool(self._attended_surfaces())
+            self._session._aida_inline_ui_probe = self._attended_inline_ui_surface
         except Exception:  # noqa: BLE001 — a session without the slot keeps its default
             logger.debug("could not install the attended probe", exc_info=True)
         # R2-2: the item ladder's rung-4 stand-down reads the same surface table,
@@ -8784,6 +8905,38 @@ class ServingSessionHandle(SessionHandle):
         except Exception:  # noqa: BLE001 — unreadable means "cannot tell"
             logger.debug("could not read the attended surfaces", exc_info=True)
             return frozenset()
+
+    def _attended_inline_ui_surface(self) -> tuple[str, bool] | None:
+        """Attended surface and inline-UI capability for Aida's first-run wake."""
+        reader = getattr(self._registrant, "attended_inline_ui_surface", None)
+        if not callable(reader):
+            return None
+        try:
+            return cast("tuple[str, bool] | None", reader())
+        except Exception:  # noqa: BLE001
+            logger.debug("could not read attended inline-UI surface", exc_info=True)
+            return None
+
+    def aida_onboarding_needs_nudge(self) -> bool:
+        """Cheap stat check for desktop lease beats: True when onboarding.json changed
+        or holds an armable greeting request for Aida's live runtime."""
+        session = self._session
+        if not getattr(session, "_aida_duty", False) or self._disposing:
+            return False
+        root = self._config_dir or getattr(session, "_config_dir", None)
+        if root is None:
+            return False
+        try:
+            from local_operator.aida import onboarding as aida_onboarding
+            from local_operator.aida import state as aida_state
+
+            root_path = Path(root)
+            ob_path = aida_state.onboarding_path(root_path)
+            if not ob_path.exists():
+                return False
+            return aida_onboarding.greeting_armable(root_path)
+        except Exception:  # noqa: BLE001
+            return False
 
     def aida_attended(self) -> None:
         """A local human surface arrived: let a withheld greeting re-arm now.
@@ -14607,6 +14760,9 @@ async def spawn_owned_session(
         # wiring ungated (see ``create_session``).
         mcp_publication_gate=mcp_publication_gate,
     )
+    # Not in the handle constructor: one-shot exec --control shares that
+    # transport, but cannot keep driving a loop after its command exits.
+    handle._bind_session_control()
     attach_gate_config_watch(handle, config_directory)
     attach_display_config_watch(config_directory)
     attach_language_config_watch(config_directory)

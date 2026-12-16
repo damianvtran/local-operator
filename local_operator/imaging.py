@@ -88,6 +88,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
@@ -1383,6 +1384,28 @@ _PERCEPTUAL_THUMB_CACHE_MAX_ENTRIES = 2048
 _CLOCK_MASKED_DIGEST_CACHE: OrderedDict[tuple[str, float, float], str] = OrderedDict()
 _CLOCK_MASKED_DIGEST_CACHE_MAX_ENTRIES = 2048
 
+#: Bounded LRU cache for :func:`is_clock_only_screen_diff` keyed on
+#: ``(sha256(raw_a), sha256(raw_b), max_clock_w, max_clock_h, top_frac,
+#: bottom_frac, max_changed_pixels)``.
+#: Stores only booleans so consecutive screenshot renders resolve in O(1) after
+#: the first full-resolution RGB diff without retaining decoded pixel buffers.
+_CLOCK_ONLY_DIFF_CACHE: OrderedDict[tuple[str, str, int, int, float, float, int], bool] = (
+    OrderedDict()
+)
+_CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES = 256
+
+#: Minimum full-desktop geometry required by :func:`is_clock_only_screen_diff`.
+#: Cropped subregions, thumbnails, square charts, and vertical plots fail closed.
+_CLOCK_DIFF_MIN_DESKTOP_WIDTH = 800
+_CLOCK_DIFF_MIN_DESKTOP_HEIGHT = 450
+_CLOCK_DIFF_MIN_DESKTOP_ASPECT = 1.25
+#: Horizontal zone fractions for OS clock regions (GNOME/XFCE center, macOS/XFCE
+#: top-right, Windows/KDE/LXQt bottom-right). Top-left titlebars, dirty ``*``
+#: indicators, browser tabs, and bottom-left/center sheet tabs are never matched.
+_CLOCK_TOP_CENTER_MIN_X_FRAC = 0.40
+_CLOCK_TOP_CENTER_MAX_X_FRAC = 0.60
+_CLOCK_RIGHT_MIN_X_FRAC = 0.85
+
 
 def _crop_vertical_bounds(src_h: int, top_frac: float, bottom_frac: float) -> tuple[int, int]:
     """Compute ``(top, bottom)`` pixel bounds masking OS top/bottom bars."""
@@ -1557,6 +1580,170 @@ def clock_masked_screen_digest(
         if len(_CLOCK_MASKED_DIGEST_CACHE) > _CLOCK_MASKED_DIGEST_CACHE_MAX_ENTRIES:
             _CLOCK_MASKED_DIGEST_CACHE.popitem(last=False)
     return digest
+
+
+def _count_nonzero_rgb_pixels(diff_img: Any, bbox: tuple[int, int, int, int]) -> int:
+    """Count exact pixels in ``diff_img.crop(bbox)`` where any RGB channel is non-zero."""
+    from PIL import ImageChops
+
+    crop_diff = diff_img.crop(bbox)
+    r_ch: Any = None
+    g_ch: Any = None
+    b_ch: Any = None
+    rg_max: Any = None
+    rgb_max: Any = None
+    try:
+        r_ch, g_ch, b_ch = crop_diff.split()
+        rg_max = ImageChops.lighter(r_ch, g_ch)
+        rgb_max = ImageChops.lighter(rg_max, b_ch)
+        total_pixels = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+        zero_pixels = int(rgb_max.histogram()[0])
+        return total_pixels - zero_pixels
+    finally:
+        for obj in (rgb_max, rg_max, r_ch, g_ch, b_ch, crop_diff):
+            if obj is not None:
+                obj.close()
+
+
+def is_clock_only_screen_diff(
+    raw_a: bytes,
+    raw_b: bytes,
+    *,
+    max_clock_w: int = 120,
+    max_clock_h: int = 24,
+    top_frac: float = 0.028,
+    bottom_frac: float = 0.035,
+    max_changed_pixels: int = 900,
+) -> bool:
+    """Return ``True`` iff two full-desktop screenshots differ ONLY inside an OS clock zone.
+
+    Strict zone-locked, zero-threshold alternative to full-strip bar cropping:
+
+    1. **Full-desktop geometry guard:** decodes both PNG/JPEG payloads to RGB
+       and fails closed (``False``) on decode error, Pillow absence, pixel
+       budget overflow, mismatched dimensions, invalid parameters, or non-desktop
+       geometry (requires ``width >= 800``, ``height >= 450``, and
+       ``width / height >= 1.25`` so crops, subregions, thumbnails, and vertical
+       plots never elide).
+    2. **Exact zero-threshold diff:** computes ``ImageChops.difference(rgb_a, rgb_b).getbbox()``.
+       Pixel-identical full-desktop captures (``bbox is None``) return ``True``.
+    3. **Tight bounding box + changed-pixel cap:** requires
+       ``(x2 - x1) <= max_clock_w`` (default ``120``),
+       ``(y2 - y1) <= max_clock_h`` (default ``24``), and actual non-zero RGB
+       diff pixel count ``<= max_changed_pixels`` (default ``900``), rejecting
+       solid filled banners, toasts, and icon swaps.
+    4. **Strict horizontal & vertical OS clock zones:** the entire diff bbox
+       must lie inside ONE of the three OS clock positions:
+       - Top-panel center clock (GNOME / XFCE): ``y2 <= int(height * top_frac)``
+         and ``int(width * 0.40) <= x1`` and ``x2 <= int(width * 0.60)``.
+       - Top-panel right clock (macOS / XFCE): ``y2 <= int(height * top_frac)``
+         and ``x1 >= int(width * 0.85)``.
+       - Bottom-panel right clock (Windows / KDE / LXQt):
+         ``y1 >= height - int(height * bottom_frac)`` and
+         ``x1 >= int(width * 0.85)``.
+
+    Any changed pixel in the workspace, top-left/left-half window titlebar,
+    dirty ``*`` save indicator, browser tab, or bottom-left/center Calc/WPS
+    sheet tab returns ``False``.
+    """
+    if not raw_a or not raw_b:
+        return False
+    if max_clock_w < 0 or max_clock_h < 0 or max_changed_pixels < 0:
+        return False
+    top_f = float(top_frac)
+    bottom_f = float(bottom_frac)
+    if (
+        not math.isfinite(top_f)
+        or not math.isfinite(bottom_f)
+        or top_f < 0.0
+        or bottom_f < 0.0
+        or top_f + bottom_f >= 1.0
+    ):
+        return False
+    image_module = _resolve_pillow_image_module()
+    if image_module is None:
+        return False
+
+    cache_key: tuple[str, str, int, int, float, float, int] | None = None
+    if pillow_image_module is _ORIGINAL_PILLOW_IMAGE_MODULE:
+        cache_key = (
+            hashlib.sha256(raw_a).hexdigest(),
+            hashlib.sha256(raw_b).hexdigest(),
+            max_clock_w,
+            max_clock_h,
+            top_f,
+            bottom_f,
+            max_changed_pixels,
+        )
+        cached = _CLOCK_ONLY_DIFF_CACHE.get(cache_key)
+        if cached is not None:
+            _CLOCK_ONLY_DIFF_CACHE.move_to_end(cache_key)
+            return cached
+
+    result = False
+    try:
+        from PIL import ImageChops
+
+        with (
+            image_module.open(io.BytesIO(raw_a)) as img_a,
+            image_module.open(io.BytesIO(raw_b)) as img_b,
+        ):
+            w_a, h_a = img_a.size
+            if (
+                (w_a, h_a) != img_b.size
+                or w_a < _CLOCK_DIFF_MIN_DESKTOP_WIDTH
+                or h_a < _CLOCK_DIFF_MIN_DESKTOP_HEIGHT
+                or (w_a / h_a) < _CLOCK_DIFF_MIN_DESKTOP_ASPECT
+                or w_a * h_a > IMAGE_MAX_PIXELS
+            ):
+                return False
+            rgb_a: Any = None
+            rgb_b: Any = None
+            diff_img: Any = None
+            try:
+                rgb_a = img_a if img_a.mode == "RGB" else img_a.convert("RGB")
+                rgb_b = img_b if img_b.mode == "RGB" else img_b.convert("RGB")
+                diff_img = ImageChops.difference(rgb_a, rgb_b)
+                bbox = diff_img.getbbox()
+                if bbox is None:
+                    result = True
+                else:
+                    x1, y1, x2, y2 = bbox
+                    top_limit = int(h_a * top_f)
+                    bottom_start = h_a - int(h_a * bottom_f)
+                    top_center_min_x = int(w_a * _CLOCK_TOP_CENTER_MIN_X_FRAC)
+                    top_center_max_x = int(w_a * _CLOCK_TOP_CENTER_MAX_X_FRAC)
+                    right_min_x = int(w_a * _CLOCK_RIGHT_MIN_X_FRAC)
+
+                    in_top_center = (
+                        y2 <= top_limit and x1 >= top_center_min_x and x2 <= top_center_max_x
+                    )
+                    in_top_right = y2 <= top_limit and x1 >= right_min_x
+                    in_bottom_right = y1 >= bottom_start and x1 >= right_min_x
+
+                    if (
+                        (x2 - x1) <= max_clock_w
+                        and (y2 - y1) <= max_clock_h
+                        and (in_top_center or in_top_right or in_bottom_right)
+                    ):
+                        result = _count_nonzero_rgb_pixels(diff_img, bbox) <= max_changed_pixels
+                    else:
+                        result = False
+            finally:
+                if diff_img is not None:
+                    diff_img.close()
+                if rgb_a is not None and rgb_a is not img_a:
+                    rgb_a.close()
+                if rgb_b is not None and rgb_b is not img_b:
+                    rgb_b.close()
+    except Exception:  # noqa: BLE001 — fail closed so corrupt or undecodable bytes never elide
+        return False
+
+    if cache_key is not None:
+        _CLOCK_ONLY_DIFF_CACHE[cache_key] = result
+        while len(_CLOCK_ONLY_DIFF_CACHE) > _CLOCK_ONLY_DIFF_CACHE_MAX_ENTRIES:
+            _CLOCK_ONLY_DIFF_CACHE.popitem(last=False)
+    return result
 
 
 def perceptual_frames_similar(

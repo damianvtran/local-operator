@@ -220,6 +220,9 @@ def _force_browser_available(monkeypatch):
     from local_operator.tools import guard_tool
 
     monkeypatch.setattr(guard_tool, "_gate", lambda: (True, False))
+    from local_operator.computer_use import state as computer_state
+
+    monkeypatch.setattr(computer_state, "advertisable", lambda *a, **k: True)
 
 
 def test_default_set_builds_all_builtin_tools() -> None:
@@ -384,6 +387,7 @@ def test_the_newest_appends_stay_last_in_both_tables() -> None:
         "guard",
         "plugins",
         "upload_music_reference",
+        "computer",
     ]
     assert list(TOOL_BUILDERS)[-len(tail) :] == tail
     assert DEFAULT_TOOL_NAMES[-len(tail) :] == tail

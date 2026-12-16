@@ -1,4 +1,4 @@
-"""Take a desktop open's paint hold before the middleware stack runs.
+"""Protect desktop opens and condensed backscroll before the middleware stack runs.
 
 WHY THIS EXISTS (conversation-first-paint, residual tail R1, 2026-10-27). The
 ``/events`` route takes ``transcript_index.hold_paint`` as its first statement,
@@ -24,6 +24,13 @@ stream (up to ``_PAINT_HOLD_CEILING_S``). The release here is idempotent, so the
 ``finally`` below is a no-op after a handoff and the real release on every path
 that never reaches the route: a client gone mid-stack, an exception in a layer,
 a 404 that refuses before ``hold_paint``... every exit of this coroutine.
+
+BACKSCROLL. The first ``before_id`` page races the index scan just released
+by the snapshot. On a cold 6.66 MB journal this page took a median 234 ms
+through ``serve`` vs 14 ms for its streaming reader without competing scans.
+That reader never waits for the index, so let the same background work yield
+until the finite HTTP response exits. No SSE handoff, no new pause budget, and
+no priority over another interactive open.
 
 WHO MAY TAKE IT. Only a request that already passes ``require_desktop`` -- the
 very dependency the desktop sessions router enforces (posture, Origin rule,
@@ -68,12 +75,12 @@ from local_operator.session import open_trace, transcript_index
 SCOPE_KEY = "local_operator.early_paint_hold"
 TRACE_SCOPE_KEY = "local_operator.desktop_events_ingress_trace"
 
-#: ``/v1/desktop/sessions/<id>/events`` -- the only route that takes a paint
-#: hold. Any id shape: an id the route rejects is held for one request only.
+#: Only desktop transcript paints. Any id shape: an id the route rejects is
+#: held for one request only.
 #: The captured id is used only as a key into the hold tables, never as a path
 #: component; the route resolves it (``pool.session``, whose lookup answers an
 #: unknown id with 404) only after this layer has run.
-_EVENTS = re.compile(r"^/v1/desktop/sessions/([^/]{1,128})/events$")
+_PAINT_PATH = re.compile(r"^/v1/desktop/sessions/([^/]{1,128})/(events|history)$")
 _OPEN_TRACE_HEADER = b"x-lop-open-trace"
 _CLIENT_STREAM = re.compile(rb"[0-9a-f]{32}")
 
@@ -94,13 +101,15 @@ def _client_stream_id(scope: Scope) -> str | None:
     return value.decode("ascii") if value is not None and _CLIENT_STREAM.fullmatch(value) else None
 
 
-def _is_first_paint(query: bytes) -> bool:
-    """``open_frame=1`` or ``condensed=1`` in the query, the desktop's first-paint open.
-
-    A reconnect (``after_seq``, neither flag) also takes the route's hold,
-    but has no snapshot budget at stake; it keeps today's timing.
-    """
-    return any(part in (b"open_frame=1", b"condensed=1") for part in query.split(b"&"))
+def _needs_paint_hold(route: str, query: bytes) -> bool:
+    parts = query.split(b"&")
+    if route == "history":
+        # Don't promote background tail reconciliation or legacy raw reads.
+        return b"condensed=1" in parts and any(
+            part.startswith(b"before_id=") and part != b"before_id=" for part in parts
+        )
+    # A reconnect without a first-paint flag still takes the route's own hold.
+    return b"open_frame=1" in parts or b"condensed=1" in parts
 
 
 def _root(app: Any) -> Any:
@@ -124,7 +133,7 @@ def hand_off(scope: Scope | None) -> None:
 
 
 class EarlyPaintHoldMiddleware:
-    """Hold the paint for an authenticated first-paint ``/events`` open."""
+    """Let background scans yield to authenticated desktop transcript paints."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -137,8 +146,8 @@ class EarlyPaintHoldMiddleware:
         # HTTP parsing. Sample before matching/auth, but retain nothing on the
         # request until the same auth check that guards the hold succeeds.
         entry = (time.monotonic(), time.time() * 1000) if open_trace.enabled() else None
-        match = _EVENTS.match(scope.get("path", ""))
-        if match is None or not _is_first_paint(scope.get("query_string") or b""):
+        match = _PAINT_PATH.match(scope.get("path", ""))
+        if match is None or not _needs_paint_hold(match.group(2), scope.get("query_string") or b""):
             await self.app(scope, receive, send)
             return
         root = _root(scope.get("app"))
@@ -155,7 +164,7 @@ class EarlyPaintHoldMiddleware:
         release = transcript_index.hold_paint(root, match.group(1))
         scope[SCOPE_KEY] = release
         try:
-            if entry is None:
+            if entry is None or match.group(2) != "events":
                 await self.app(scope, receive, send)
                 return
 

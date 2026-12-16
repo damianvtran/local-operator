@@ -103,6 +103,11 @@ class LoopInteraction:
     running: bool = False
     cancelled: bool = False
     goal: str = ""
+    # A stop (even when idle) invalidates a pending tool request, but must
+    # not change the worker identity used to release queued turn callbacks.
+    revision: int = 0
+    state: dict[str, Any] | None = None
+    suppress_judge: bool = False
     suppress_completion: bool = False
     worker: Any = None
     operation: int = 0
@@ -333,6 +338,8 @@ class SessionInteraction:
     controller: Any = None
     retired: bool = False
     presentation_revision: int = 0
+    # The anchor may be outside the mounted window; retain identity, not a widget.
+    fork_point_id: str | None = None
     restored_goal_notice: str = ""
     aside_open: bool = False
     aside_generation: int = 0

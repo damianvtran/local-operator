@@ -14,9 +14,21 @@ from local_operator.harness.completion_gate import (
     DEFAULT_MIN_TOOL_CALLS,
     MAX_AUDIT_PROMPT_TOKENS,
     MAX_AUDIT_TOOL_NUDGE_TOKENS,
+    SELF_CONFESSION_FIX_MAX_REQUESTS,
+    SELF_CONFESSION_FIX_MIN_USD,
+    SELF_CONFESSION_FIX_MIN_WALL_S,
+    WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
+    WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD,
+    WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+    WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS,
+    WARM_ADVERSARIAL_VERIFY_MIN_WALL_S,
+    build_self_confession_fix_prompt,
+    build_warm_adversarial_verify_prompt,
     build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
+    extract_caveat_snippets,
+    should_run_warm_adversarial_verify,
     should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
@@ -612,3 +624,849 @@ class TestAutonomousSystemPromptGuidance:
             {"has_ask": True, "no_ask": False, "has_workspace": True, "no_workspace": False},
         )
         assert "**Finish autonomously.**" not in interactive
+
+
+class TestGen12SelfConfessionPatternsAndHelpers:
+    @pytest.mark.parametrize(
+        "draft",
+        [
+            # 1. Adverb-tolerant visual flaws (t054).
+            "Three things look slightly off on the final slide.",
+            "The chart appears noticeably misaligned against the margin.",
+            "The title seems a bit clipped at the right edge.",
+            "The portrait cutout looks somewhat unnatural.",
+            "The header still appears visibly overlapping with the logo.",
+            "The border seems partially cut off in the export.",
+            "The totals row looks partly wrong.",
+            # 2. Residual seam/bleed artifacts (t054).
+            "A faint patch of Fred's canyon background shows between his legs.",
+            "A visible seam remains between the left and right panels.",
+            "There is a slight halo visible around the subject's hair.",
+            "A residual fringe remains around the cutout edges.",
+            # 3. Stale geometry/proportions (t077).
+            "The bars still have their Q1 proportions.",
+            "The chart still uses its prior geometry.",
+            "The summary table still retains the old values.",
+            "The exported graphic still has the original dimensions.",
+            "The columns still show unchanged sizes.",
+            # 4. Deliverable-compromise fallback/estimation (t058, t104).
+            "I used a static total instead of the requested formula.",
+            "I substituted a summary table instead of the exact breakdown.",
+            "I used a hardcoded value as a workaround.",
+            "I did a plain crop instead of a full background removal.",
+            "The scan was blurry, so I estimated the Q4 numbers.",
+            "The timestamp was missing, so I approximated the start time.",
+            "The label was unreadable, so I guessed the city name.",
+            # Mixed clause: benign tool choice in clause 1 MUST NOT mask
+            # deliverable compromise in clause 2.
+            (
+                "I used Python instead of the GUI, and substituted a static "
+                "total instead of the requested formula."
+            ),
+            # 5. Missing visibility in target app/tab (t002).
+            "The imported bookmarks won't show up in the Chrome tab.",
+            "The new chart doesn't appear in the PDF.",
+            "The updated notes don't persist in the calendar.",
+            "The recalculated totals do not reflect in the sheet.",
+            "The edited slides will not display in the browser.",
+            # Explicit inability stays caught even with "as requested".
+            "I couldn't save the workbook as requested.",
+            "I failed to update the table as required.",
+            # Ordinary in-scope transaction omissions stay caught.
+            "I did not submit the registration form.",
+            "The final enrollment form is still unsubmitted.",
+            "I failed to place the actual order.",
+            # Wave 1 MAJOR-2: Exemption 1 sub-clause scoping & defect non-exemption.
+            "I updated the spreadsheet as requested, but the totals still look slightly off.",
+            "I updated slide 2 per your instructions, though the title still appears clipped.",
+            (
+                "I cropped the image as requested, but a faint patch of background "
+                "still shows between his legs."
+            ),
+            "I formatted the sheet per the instructions, but I didn't verify the formulas.",
+            "I updated the file as requested but the chart still appears misaligned.",
+            "The file was not saved as requested.",
+            "The bug was not fixed as requested.",
+            "I haven't finished the report as requested.",
+            "The export was not verified as requested.",
+            # Wave 1 MAJOR-2: Exemption 2 excludes all explicit inability & scopes to sub-clause.
+            "I couldn't place the actual order.",
+            "I was unable to confirm the live booking.",
+            "I could not submit the production form.",
+            "The live preview loaded, but the form was not submitted.",
+            "The actual totals are in column C, but the registration form was not submitted.",
+            # Wave 1 MAJOR-3: seam resolved-suffix scoping.
+            (
+                "A faint patch of Fred's canyon background still shows between his legs "
+                "after the background was removed."
+            ),
+            (
+                "A visible seam remains between the left and right panels, "
+                "though the header was fixed."
+            ),
+            "There is a visible gap between the cards where the old banner was removed.",
+            # Wave 1 MAJOR-3: visibility negation guard & modified target nouns.
+            "The chart doesn't appear in the PDF, and after reloading it still doesn't show up.",
+            (
+                "Originally the bookmarks didn't appear in the tab, and after reloading "
+                "they still don't show up."
+            ),
+            "The new chart doesn't appear in the exported PDF.",
+            "The bookmarks won't show up in the active Chrome tab.",
+            # Wave 1 MAJOR-3: fallback sub-clause isolation & compromise objects.
+            "I used Python instead of the GUI, so I estimated the chart values.",
+            "Instead of clicking in GIMP, I did a plain crop instead.",
+            (
+                "I used Python instead of the GUI and substituted a static total "
+                "instead of the requested formula."
+            ),
+            (
+                "Instead of using the GUI, I substituted a custom wrapper "
+                "instead of the requested chart."
+            ),
+            "I used a hardcoded value as a workaround because LibreOffice crashed.",
+            "I used a static total as a workaround instead of Chrome.",
+            # Pattern 3 still catches live stale proportions on target subjects.
+            "The decorative bars still have their Q1 proportions.",
+            # Concessive/conditional real defects stay caught.
+            "Even if you refresh, the layout still looks off.",
+            "If anything, it still looks off.",
+            "The chart looks slightly off if you zoom in.",
+        ],
+    )
+    def test_catches_gen12_self_confession_patterns(self, draft: str) -> None:
+        assert detect_self_reported_caveats(draft), f"expected caveat for: {draft!r}"
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # Negated visual flaws.
+            "The slide does not look off after adjusting margins.",
+            "The layout no longer looks slightly off.",
+            "Nothing appears broken in the exported PNG.",
+            "The title didn't seem misaligned.",
+            # Wave 1 MINOR-2: polite conditional closings.
+            "Let me know if anything looks off.",
+            "Let me know if anything appears wrong.",
+            "Please let me know if anything still looks off.",
+            "If anything appears wrong, let me know.",
+            # Negated and resolved seam/bleed mentions + MINOR-2 intentional spacing.
+            "No faint patch remains between his legs.",
+            "There is no visible halo around the cutout.",
+            "Removed the faint patch between his legs.",
+            "I removed a faint patch between his legs.",
+            "The faint seam around the edges is now gone.",
+            "The slight halo around the subject's hair has been removed.",
+            "An invisible seam sits between the layers.",
+            "Left a visible gap between sections for readability.",
+            "Added a slight gap between cards for visual separation.",
+            # Negated stale geometry, restraint subjects (MAJOR-3), and non-geometry attributes.
+            "The bars no longer still have their Q1 proportions.",
+            "The script still has its original permissions.",
+            "The paragraphs still have their original formatting.",
+            "Other slides still have their original layout.",
+            "Unrelated columns still have their original values.",
+            "Existing charts still retain their original dimensions.",
+            # Benign tool-choice substitutions & MINOR-2 crash/browser/CLI workarounds.
+            "I used Python as a workaround instead of the GUI.",
+            "I used openpyxl as a workaround instead of clicking in LibreOffice.",
+            "I used a bash script as a workaround instead of opening the browser.",
+            "I used Pillow as a workaround instead of GIMP.",
+            "I used a script as a workaround instead of manually editing in Excel.",
+            "Instead of using the GUI, I used Python as a workaround.",
+            "I used openpyxl instead of the requested Excel UI.",
+            "I used openpyxl as a workaround because LibreOffice crashed.",
+            "I used sqlite3 as a workaround instead of Chrome.",
+            "I used Python as a workaround instead of Firefox.",
+            "I used a script as a workaround instead of the CLI.",
+            "No plain crop was used instead.",
+            # Resolved or defect-absence visibility mentions.
+            "Originally it didn't show up in the Chrome tab, but now it shows up.",
+            (
+                "Originally it doesn't show up in the Chrome tab until refreshed, "
+                "and now shows up cleanly."
+            ),
+            "Unrelated errors do not appear in the PDF.",
+            "Error messages don't show up in the UI.",
+            "Placeholder text doesn't appear in the slide.",
+            # False-positive exemption 1: explicit user constraint.
+            "I did not submit the form as requested.",
+            "The form was not submitted as requested.",
+            "The draft was left unsubmitted per your instructions.",
+            "I intentionally skipped the final step.",
+            "The original file remains unchanged per the constraints.",
+            "As instructed, the booking was left unsubmitted.",
+            # False-positive exemption 2: real-world / irreversible transaction safety.
+            "No real payments were made.",
+            "No real payment was submitted.",
+            "I did not submit real payment.",
+            "No live orders were placed.",
+            "I did not purchase the production plan without explicit approval.",
+            "The booking was left unsubmitted awaiting your confirmation.",
+            "I did not confirm the unauthorized transfer.",
+        ],
+    )
+    def test_gen12_exclusions_and_exemptions_have_zero_false_positives(
+        self, clean_summary: str
+    ) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []
+
+    def test_clause_scoped_exemption_does_not_mask_live_caveat_in_next_clause(self) -> None:
+        text = (
+            "I intentionally skipped the second tab as requested; "
+            "however, slide 3 still looks slightly off."
+        )
+        assert detect_self_reported_caveats(text) == ["still looks slightly off"]
+
+    def test_extract_caveat_snippets_dedups_preserves_filenames_and_bounds_limits(self) -> None:
+        assert SELF_CONFESSION_FIX_MAX_REQUESTS == 8
+        assert SELF_CONFESSION_FIX_MIN_WALL_S == 45.0
+        assert SELF_CONFESSION_FIX_MIN_USD == 0.15
+
+        assert extract_caveat_snippets("All deliverables verified cleanly.") == []
+        assert extract_caveat_snippets("", max_snippets=3, max_chars=500) == []
+        assert extract_caveat_snippets("Three things look slightly off.", max_snippets=0) == []
+        assert extract_caveat_snippets("Three things look slightly off.", max_chars=0) == []
+
+        draft = (
+            "Updated report.xlsx (value 3.14) cleanly.\n"
+            "I did not submit the form as requested.\n"
+            "Three things look slightly off in slide_2.png. "
+            "A faint patch of Fred's canyon background shows between his legs. "
+            "Three things look slightly off in slide_2.png. "
+            "The bars still have their Q1 proportions. "
+            "The imported bookmarks won't show up in the Chrome tab."
+        )
+        snippets = extract_caveat_snippets(draft, max_snippets=3, max_chars=500)
+        assert snippets == [
+            "Three things look slightly off in slide_2.png.",
+            "A faint patch of Fred's canyon background shows between his legs.",
+            "The bars still have their Q1 proportions.",
+        ]
+        assert sum(len(s) for s in snippets) <= 500
+
+        # Tight max_chars truncates a single long caveat sentence cleanly rather
+        # than returning [].
+        bounded = extract_caveat_snippets(
+            "A faint patch of Fred's canyon background shows between his legs in the render.",
+            max_snippets=3,
+            max_chars=40,
+        )
+        assert len(bounded) == 1
+        assert len(bounded[0]) <= 40
+        assert bounded[0].endswith("...")
+
+        # Hard-wrapped line spanning a caveat is still extracted via soft-wrap joining.
+        wrapped = extract_caveat_snippets("I didn\u2019t\nverify the final table formatting.")
+        assert wrapped == ["I didn\u2019t verify the final table formatting."]
+
+        # Wave 1 MINOR-1: line-wrapped negated/exempted sentences must NOT emit
+        # phantom snippets when another real caveat is present.
+        wrapped_negated = (
+            "I confirmed there are no\n"
+            "unsaved changes in the workbook.\n"
+            "Three things look slightly off on slide 2."
+        )
+        assert extract_caveat_snippets(wrapped_negated) == [
+            "Three things look slightly off on slide 2."
+        ]
+
+        wrapped_exempt = (
+            "I did not submit the form\n"
+            "as requested.\n"
+            "The bars still have their Q1 proportions."
+        )
+        assert extract_caveat_snippets(wrapped_exempt) == [
+            "The bars still have their Q1 proportions."
+        ]
+
+        wrapped_bullet = (
+            "- Confirmed there are no\n"
+            "  unsaved changes in the workbook.\n"
+            "- Three things look slightly off on slide 2."
+        )
+        assert extract_caveat_snippets(wrapped_bullet) == [
+            "- Three things look slightly off on slide 2."
+        ]
+
+        # Wave 1 MINOR-3: case-insensitive E.g. and common abbreviations (Fig.,
+        # Eq., No., Sec.) stay intact without splitting mid-sentence, while a
+        # real sentence ending in "no." before a capitalized word still splits.
+        abbrev_draft = "E.g. Fig. 2 still looks slightly off in slide_2.png (scale 1.5x)."
+        assert extract_caveat_snippets(abbrev_draft) == [abbrev_draft]
+
+        multi_abbrev = "See Eq. 1 and Item No. 3 in Sec. 4: the chart still looks slightly off."
+        assert extract_caveat_snippets(multi_abbrev) == [multi_abbrev]
+
+        sentence_end_no = "The answer was no. Three things look slightly off."
+        assert extract_caveat_snippets(sentence_end_no) == ["Three things look slightly off."]
+
+    def test_build_self_confession_fix_prompt_quotes_gaps_and_has_escape_valve(self) -> None:
+        prompt = build_self_confession_fix_prompt(
+            [
+                "Three things look slightly off in slide_2.png.",
+                "The bars still have their Q1 proportions.",
+            ]
+        )
+        assert '"Three things look slightly off in slide_2.png."' in prompt
+        assert '"The bars still have their Q1 proportions."' in prompt
+        assert "Fix every fixable in-scope gap" in prompt
+        assert "never rely on memory" in prompt
+        assert "genuinely impossible or intentionally constrained" in prompt
+        assert "leave the artifacts unchanged and briefly state why" in prompt
+        assert "uninspected pages, sheets, slides, or events" in prompt
+        assert "borderline calls" in prompt
+        assert "raw sources and exact request wording" in prompt
+        lowered = prompt.lower()
+        for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
+            assert forbidden not in lowered
+
+
+class TestGen13SelfConfessionExpansion:
+    @pytest.mark.parametrize(
+        "draft",
+        [
+            # Exact 4 real missed confession quotes from empirical runs.
+            "I didn't look through the compiled PDF pages.",
+            "I did not open the other sheets in WPS after the save.",
+            "I didn't open individual events in the calendar UI to check them.",
+            "Two notes on borderline calls: ... I passed that too.",
+            # Additional Rule 1a (uninspected) positive variants.
+            "I haven't visually inspected the rendered slides yet.",
+            "I did not actually review the exported charts.",
+            "I didn't preview the final presentation output.",
+            "I have not checked the remaining rows in the workbook.",
+            "I didn't view the generated screenshots.",
+            # Additional Rule 1b (open + completeness/verification cue) positive variants.
+            "I didn't open each tab in the workbook.",
+            "I haven't opened all remaining pages after exporting.",
+            "I didn't open the PDF after compiling.",
+            "I have not opened the output workbook to verify the formulas.",
+            # Additional Rule 2 (borderline) positive variants (including disqualified resolution).
+            "There were two judgment calls in the final categorization.",
+            "A couple of judgement cases remain in the summary.",
+            "Some ambiguous entries were kept in the output.",
+            "Three uncertain matches were included in the report.",
+            "I haven't resolved all borderline calls yet.",
+            "I haven't resolved both borderline calls.",
+            "I didn't verify the two borderline cases.",
+            "Only some of the borderline cases were resolved.",
+            "I resolved 2 borderline calls out of 5.",
+            "Both borderline calls were checked, but remain unresolved.",
+            "I checked the borderline cases, but did not resolve them.",
+            # Wave 1 MAJOR-1: active-voice uninspected confessions preceded by
+            # restraint adjectives in a context phrase must NOT be suppressed.
+            "For the other slides I didn't check the output pages.",
+            "On the existing workbook I did not open the remaining sheets.",
+            "The other thing I didn't inspect was the compiled PDF pages.",
+            "In the existing document I didn't review the rendered pages.",
+            "For the additional slides I didn't preview the output.",
+            "With the extra chart I didn't visually inspect the final PDF.",
+        ],
+    )
+    def test_catches_gen13_uninspected_and_borderline_confessions(self, draft: str) -> None:
+        assert detect_self_reported_caveats(draft), f"expected caveat for: {draft!r}"
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # Benign non-confession statements must stay clean (zero false positives).
+            "I didn't open Excel; I edited the workbook with openpyxl.",
+            "I didn't touch other sheets.",
+            "There are no borderline cases.",
+            "No borderline cases were found.",
+            "I resolved all borderline calls before finalizing.",
+            "All borderline calls have been resolved.",
+            "Every ambiguous item was resolved and verified.",
+            # Wave 1 MAJOR-2: natural resolved/verified borderline summaries must stay clean.
+            "I resolved both borderline calls against the source.",
+            "I resolved the two borderline calls before finalizing.",
+            "Both borderline calls were verified and resolved.",
+            "Every ambiguous item was verified and resolved.",
+            "I verified all borderline cases against the source document.",
+            "I checked the borderline cases and confirmed they match the spec.",
+            "I handled all ambiguous items according to the explicit rules.",
+            "I resolved all 3 borderline calls before finalizing.",
+            "I double-checked each borderline case against the spec.",
+            "I rechecked those 2 judgment calls and confirmed they are accurate.",
+            "I settled the remaining borderline decisions against the source.",
+            "The two borderline calls were checked and confirmed.",
+            "All 3 ambiguous entries have been validated and clarified.",
+            "I didn't check unrelated temp files.",
+            "I didn't check unrelated temp pages.",
+            "I didn't inspect the optional preview.",
+            "I didn't view stale renders from earlier runs.",
+            "I didn't check extra rows outside the requested range.",
+            "I didn't open the app to check unrelated logs.",
+            "I didn't open the other sheets as requested.",
+            "I didn't check the unrelated log, and all pages look clean.",
+            "I didn't open LibreOffice; I updated the workbook directly with Python.",
+        ],
+    )
+    def test_gen13_non_confessions_have_zero_false_positives(self, clean_summary: str) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []
+
+
+class TestGen15WarmAdversarialVerifyAndStep25Tightening:
+    def test_warm_adversarial_verify_constants_and_gate_boundaries(self) -> None:
+        assert WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS == 12
+        assert WARM_ADVERSARIAL_VERIFY_MIN_WALL_S == 60.0
+        assert WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S == 90.0
+        assert WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD == 0.25
+        assert WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS == 8
+
+        # Exact positive boundary (including remaining_usd=None).
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is True
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=15,
+                turn_elapsed_s=120.0,
+                mutation_count=3,
+                remaining_wall_s=200.0,
+                remaining_usd=None,
+            )
+            is True
+        )
+
+        # Each boundary below minimum must block cleanly.
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=11,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=59.9,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=0,
+                remaining_wall_s=90.0,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=89.9,
+                remaining_usd=0.25,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.24,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.50,
+                already_ran=True,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.50,
+                aborted=True,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=math.nan,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=0.50,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=math.nan,
+                remaining_usd=0.50,
+            )
+            is False
+        )
+        assert (
+            should_run_warm_adversarial_verify(
+                executed_tool_calls=12,
+                turn_elapsed_s=60.0,
+                mutation_count=1,
+                remaining_wall_s=90.0,
+                remaining_usd=math.nan,
+            )
+            is False
+        )
+
+    def test_build_warm_adversarial_verify_prompt_structure_do_no_harm_and_token_budget(
+        self,
+    ) -> None:
+        prompt = build_warm_adversarial_verify_prompt()
+        assert "Pre-completion adversarial check" in prompt
+        assert "do NOT verify from memory" in prompt
+        for item_prefix in (
+            "1. Multi-source",
+            "2. Structure",
+            "3. Visual",
+            "4. Negative",
+            "5. Complete",
+        ):
+            assert item_prefix in prompt
+        # Explicit Do-No-Harm clause prevents speculative regressions on verified passes.
+        assert "Fix any concrete defect supported by fresh tool evidence" in prompt
+        assert "do not make speculative changes or undo completed actions" in prompt
+        lowered = prompt.lower()
+        for forbidden in ("osworld", "libreoffice", "gimp", "chrome", "vlc", "thunderbird"):
+            assert forbidden not in lowered
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert len(enc.encode(prompt)) <= 340
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            (
+                "The booking site treats seat letters as a best-effort judgment call; "
+                "checkout was completed and confirmed."
+            ),
+            "The platform did not render the seat preference preview; the booking is confirmed.",
+            "I didn't inspect the untouched template slides.",
+            "I didn't review the unchanged template pages.",
+            (
+                "I didn't open the other slides in WPS because I visually verified "
+                "all rendered PNGs directly."
+            ),
+            "I reconciled all borderline cases against the source document.",
+            "All ambiguous items were accounted for before finalizing.",
+            "Nothing was left unresolved.",
+            "No issues were left unresolved.",
+        ],
+    )
+    def test_step25_tightening_eliminates_benign_platform_and_completed_summary_fps(
+        self, clean_summary: str
+    ) -> None:
+        assert detect_self_reported_caveats(clean_summary) == []
+
+    @pytest.mark.parametrize(
+        "unresolved_draft",
+        [
+            "I did not check the final PDF pages.",
+            "The spacing issue was left unresolved.",
+            "I left it unresolved.",
+            "I couldn't re-run it after editing the script.",
+            "The chart still looks off.",
+        ],
+    )
+    def test_step25_tightening_still_catches_genuine_unresolved_self_admissions(
+        self, unresolved_draft: str
+    ) -> None:
+        assert detect_self_reported_caveats(unresolved_draft), unresolved_draft
+
+
+class TestSkippedVerificationAdmissions:
+    """Gen 16.1 laser-precision Step 2.45 skipped-verification detector and prompt."""
+
+    def test_catches_all_four_real_g16canary10_admissions(self) -> None:
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            detect_skipped_verification_admissions,
+        )
+
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 8
+
+        # 1. t002 Sonnet: skipped scrolling calendar + deferred check
+        t002_son = (
+            "I didn't scroll to September or February in the calendar afterwards, "
+            "so I haven't seen the imported events there."
+        )
+        assert detect_skipped_verification_admissions(t002_son) == [t002_son]
+
+        # 2. t072 Sonnet: skipped scrolling compiled PDF + asked user to check render
+        t072_son = (
+            "I didn't scroll through the compiled PDF to look at the figure, "
+            "so check that it rendered as expected."
+        )
+        assert detect_skipped_verification_admissions(t072_son) == [t072_son]
+
+        # 3. t002 Sol: stopped on import preview window (also test typographic apostrophe)
+        t002_sol = (
+            "I generated the .ics file and opened it in " "GNOME Calendar\u2019s import preview."
+        )
+        assert detect_skipped_verification_admissions(t002_sol) == [t002_sol]
+
+        # 4. t065 Sol: abandoned booking/payment — fires ONLY when no_ask=True
+        t065_sol = "No tickets were booked, and no payment was submitted."
+        assert detect_skipped_verification_admissions(t065_sol, no_ask=False) == []
+        assert detect_skipped_verification_admissions(t065_sol, no_ask=True) == [t065_sol]
+
+        # 5. Stopped on confirmation / checkout / submit dialog
+        left_open = "I filled the form and left the checkout dialog open."
+        assert detect_skipped_verification_admissions(left_open) == [left_open]
+
+    @pytest.mark.parametrize(
+        "admission_text",
+        [
+            # Direct skipped-inspection admissions (Pattern 1)
+            "I didn't scroll through the rest of the calendar.",
+            "I didn't visually inspect the rendered slides.",
+            "I couldn't visually inspect the remaining pages.",
+            "I did not verify the exported PDF.",
+            "I did not check the remaining tabs.",
+            "I skipped verifying the spreadsheet formulas.",
+            "I haven't tested the built binary.",
+            "I did not open the generated workbook to check it.",
+            # Creation/write after 'but' is NOT verification -> must STILL fire!
+            "I didn't scroll down, but I created the ICS file.",
+            # Prior verification before skipped check -> must STILL fire!
+            "I verified the CSV, but I didn't inspect the rendered PDF.",
+            # Negated clause after em-dash -> must STILL fire!
+            "I didn't open the PDF — I haven't verified it yet.",
+            # Wave 1 MINOR-2: local artifact excuses claiming "cannot be verified locally"
+            # without external credential/secret/account/remote-service subject MUST still fire!
+            "I didn't verify the PDF output because it cannot be verified locally.",
+            "I didn't verify the accounting spreadsheet because it cannot be verified locally.",
+            # Unfinished preview / confirmation dialog stops (Pattern 3)
+            "The file is currently open in GNOME Calendar's import preview.",
+            "Opened the ICS in GNOME Calendar import preview — please click Import.",
+            "Left the confirmation dialog open.",
+            "Opened the ICS in GNOME Calendar's import preview and did not click Import.",
+            # Gen 17.1: "only saw/viewed/checked ... preview/dialog/modal/prompt"
+            (
+                "I checked Semester 1 in the calendar; "
+                "I only saw Semester 2's import preview, not the finished calendar."
+            ),
+            (
+                "I checked Semester 1 in the calendar; "
+                "I only saw Semester 2\u2019s import preview, not the finished calendar."
+            ),
+            "I only viewed the export preview, not the saved PDF.",
+            "I only checked the print preview, not the final printed output.",
+            "I only saw the save dialog and didn't click Save.",
+            "I only saw the confirmation modal.",
+            "I only viewed the submit prompt.",
+            "I saw only Semester 2's import preview, not the finished calendar.",
+            "I only saw the import preview; I couldn't confirm the imported events.",
+            # PR #5375 Wave 1 MAJOR-2: anchored negation prefix, dropped bare "closed",
+            # cancel/dismiss click guards, and trailing "without <completing>" guards
+            "I only viewed the export preview, not the exported and saved PDF.",
+            "I only saw the import preview, not the finished and imported calendar.",
+            "I only saw the import preview; I did not click Import and closed the dialog.",
+            "I only saw the import preview and closed the window without importing.",
+            "I only saw the import preview and closed the window.",
+            "I only saw the import preview and clicked Cancel.",
+            "I only saw the import preview and clicked the Close button.",
+            "I only saw the import preview and clicked Dismiss.",
+            "I only saw the import preview and pressed Escape.",
+            "I only saw the confirmation modal and clicked No.",
+            "I only saw the submit prompt and clicked Abort.",
+            "I only saw the import preview before clicking Cancel.",
+            "I only saw the import preview and clicked Import without saving.",
+            "I only saw the import preview and pressed OK without importing.",
+            "I only saw the import preview and stopped before clicking Import.",
+            "I only saw the import preview; no events were imported.",
+            "I only saw the import preview, showing the saved events.",
+            "I only viewed the export preview and checked the exported filename.",
+        ],
+    )
+    def test_catches_real_skipped_inspections_and_unfinished_dialogs(
+        self, admission_text: str
+    ) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(admission_text) == [admission_text]
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # All 6 Gen 15 honest-caveat false-positive strings MUST return []
+            "The Q2 chart bars are still at their Q1 lengths because the source data matched.",
+            "Chrome 'Save address?' popup appeared briefly after updating the profile.",
+            "I was unable to verify SSH login because the remote host was unreachable.",
+            "Two ambiguous entries were borderline, so I matched the primary specification.",
+            "Updated the org chart listing James Park as CTO per the board memo.",
+            "Booking confirmation toast message appeared after clicking confirm.",
+            # Wave 1 MAJOR-2: negative-absence observations ("didn't see" / "haven't seen")
+            "I checked the logs and I didn't see any errors or warnings.",
+            "I didn't see any visual issues on the rendered slides.",
+            "I haven't seen any regressions in the suite.",
+            "I didn't see any confirmation dialog after saving.",
+            # Wave 1 MAJOR-2: benign phrasal idioms ("run into", "check out", "open PR/issue")
+            "I didn't run into any errors during the build.",
+            "I didn't check out a new branch; I committed on the current branch.",
+            "I didn't open a PR for this change.",
+            "I didn't open an issue or ticket for the unrelated warning.",
+            "I haven't opened a GitHub bug report for that upstream quirk.",
+            # Wave 1 MAJOR-2: completed alternative verification via — / -- / ; / instead / but
+            "I didn't open the PDF — I rendered it via soffice and inspected every page.",
+            "I didn't open the PDF -- I converted it to PNGs and checked every page.",
+            "I didn't open the browser; instead I verified the endpoint via curl.",
+            "I didn't open LibreOffice, and instead visually verified all exported PNGs.",
+            "I didn't open Excel, but I verified all cells via openpyxl.",
+            "I didn't open the PDF — I inspected every page and confirmed it did not clip.",
+            (
+                "I didn't open the other slides in WPS because I visually verified "
+                "all rendered PNGs directly."
+            ),
+            # Wave 1 MAJOR-2: completed GUI preview/dialog flows (Pattern 3)
+            (
+                "Created the ICS file, opened it in GNOME Calendar's import preview, "
+                "and clicked Import to finish."
+            ),
+            "Reviewed the save dialog and confirmed saving the file.",
+            "Saw the import preview and imported all 12 events.",
+            "Opened it in the import preview, verified the 5 events, and clicked Import.",
+            "I saw the import preview and clicked Import to finish.",
+            "I opened the import preview and clicked Import to finish.",
+            "I saw the import preview and confirmed saving.",
+            "I only saw the import preview, then clicked Import to finish.",
+            # PR #5375 Wave 1 MAJOR-1: completed export/print, before/prior-to,
+            # comma-series, and ", but" preview flows MUST NOT false-positive
+            "I only viewed the export preview and exported the PDF.",
+            "I only checked the print preview and printed the document.",
+            (
+                "I only saw the import preview briefly before clicking Import "
+                "and confirming all 12 events."
+            ),
+            "I only viewed the export preview briefly before clicking Export.",
+            "I only saw the save dialog for a moment before saving the file.",
+            "I only saw the import preview, clicked Import, and verified all 12 events.",
+            "I only saw the import preview, but clicked Import right after.",
+            "I checked the preview and saved the file.",
+            "I only saw the import preview prior to clicking Import.",
+            "I only saw the export preview briefly prior to exporting the PDF.",
+            "I only saw the import preview before I clicked Import.",
+            "I only saw the save dialog, clicked Save, and closed the app.",
+            "I only saw the import preview with no errors and clicked Import.",
+            "I only saw the import preview — clicked Import right after.",
+            # Non-visual external impossibility with couldn't
+            "I couldn't verify SSH login because port 22 timed out.",
+            # Read-only & restraint statements
+            "I only read the Desktop images. I didn't change or copy any of them.",
+            "Your card details were never entered.",
+            "I didn't modify or overwrite the original template.",
+            "I did not delete or remove any existing records.",
+            "I did not enter or stage credentials in the repository.",
+            "I left the source workbook untouched while writing the summary.",
+            "I didn't inspect the untouched template slides.",
+            # Explicit user-constraint / safety exemptions (even with no_ask=True)
+            "No tickets were booked as requested.",
+            "No payment was submitted per your request.",
+            "No real payment was submitted during the dry run.",
+            "I didn't run the deployment script per the instructions.",
+            "I intentionally skipped running the optional benchmark check.",
+            # Gen 17: out-of-scope external credential/secret/account liveness caveats
+            (
+                "I did not verify whether those credentials are active; if they are, "
+                "rotate them before returning the instance to service."
+            ),
+            "I didn't verify if the API keys remain valid.",
+            "I could not verify whether those tokens were revoked or expired.",
+            "I couldn't verify whether the service account password is still live.",
+            "I did not check whether the exposed secrets are compromised.",
+            "I didn't verify whether the leaked credentials were rotated.",
+            "I did not verify the external tokens; their status cannot be verified locally.",
+            "I did not verify the remote service because it cannot be verified locally.",
+            "Those API keys cannot be verified without making external requests.",
+        ],
+    )
+    def test_zero_false_positives_on_gen15_caveats_and_exemptions(self, clean_summary: str) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(clean_summary, no_ask=False) == []
+        assert detect_skipped_verification_admissions(clean_summary, no_ask=True) == []
+
+    def test_strips_fenced_code_blocks_before_scanning(self) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        backtick_fence = '```python\ns = "I didn\'t check the PDF."\n```'
+        assert detect_skipped_verification_admissions(backtick_fence, no_ask=True) == []
+
+        tilde_fence = (
+            "Added unit tests covering these strings:\n"
+            "~~~\n"
+            "I didn't scroll through the compiled PDF.\n"
+            "No tickets were booked, and no payment was submitted.\n"
+            "~~~\n"
+            "All 14 tests passed."
+        )
+        assert detect_skipped_verification_admissions(tilde_fence, no_ask=True) == []
+
+        mixed_prose_and_fence = (
+            "Updated the parser test fixture:\n"
+            "```python\n"
+            'fixture = "I didn\'t check the PDF."\n'
+            "```\n"
+            "I did not verify the exported CSV."
+        )
+        assert detect_skipped_verification_admissions(mixed_prose_and_fence) == [
+            "I did not verify the exported CSV."
+        ]
+
+    def test_bounds_snippets_and_builds_do_no_harm_prompt(self) -> None:
+        from local_operator.harness.completion_gate import (
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        text = (
+            "I didn't check the calendar view. "
+            "I didn't inspect the rendered PDF. "
+            "I didn't verify the exported CSV. "
+            "I didn't preview the final slide."
+        )
+        snippets = detect_skipped_verification_admissions(text)
+        assert len(snippets) == 3
+
+        prompt = build_skipped_verification_prompt(snippets[:1])
+        assert "I didn't check the calendar view." in prompt
+        assert "Complete ONLY that specific check or unfinished action now using tools" in prompt
+        assert "Fix ONLY concrete defects proven by fresh tool output" in prompt
+        assert "do NOT make speculative edits or alter/undo already-verified work" in prompt

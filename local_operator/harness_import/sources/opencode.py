@@ -16,7 +16,9 @@ import math
 import os
 import re
 import stat
+import threading
 from collections.abc import Callable, Iterator, Sequence, Set
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -26,13 +28,21 @@ from local_operator.harness_import.mapping import MAX_IMAGE_BYTES
 from local_operator.harness_import.redact import redact_value
 from local_operator.harness_import.sources.base import (
     ArchiveScan,
+    decode_cursor,
     json_list,
     json_object,
+    paginate_sessions,
+)
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
 )
 from local_operator.harness_import.types import (
     CompactionInfo,
     ImportWarning,
     MemoryRecord,
+    SessionPage,
     SourceEvent,
     SourceInfo,
     SourceSession,
@@ -223,6 +233,14 @@ def _session(path: Path, digest: str, document: dict[str, Any]) -> SourceSession
     except _ExportError as exc:
         _unsupported(session, str(exc))
         return session
+    # Use the post-revert timeline, and only the prompt itself. Skills and
+    # attachments can also be replayed in a user event but are not requests.
+    if not usable_title(session.title, sid):
+        for row in active:
+            if row.get("type") == "user":
+                session.topic = topic_title(_text(row.get("text")), sid)
+                if session.topic:
+                    break
     session.message_count = sum(
         row.get("type") in ("user", "assistant", "synthetic", "skill", "shell") for row in active
     )
@@ -261,12 +279,217 @@ def _validate_parent_links(sessions: dict[str, SourceSession]) -> None:
             _unsupported(session, "opencode_parent_export_unavailable")
 
 
+def _file_stamp(meta: os.stat_result) -> tuple[int, ...]:
+    return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+def _cache_entry_bytes(name: str, entry: SourceSession | str) -> int:
+    if isinstance(entry, str):
+        return len(name) + len(entry) + 96
+    return (
+        len(name)
+        + len(entry.source_id)
+        + len(str(entry.title or "").encode("utf-8", errors="ignore"))
+        + len(entry.topic.encode("utf-8"))
+        + sum(len(str(w)) for w in entry.warnings)
+        + 256
+    )
+
+
 class OpenCodeAdapter:
     source = "opencode"
+    label = SOURCE_LABELS["opencode"]
 
     def __init__(self, config: Path):
         self.config = Path(config)
         self.root = self.config.joinpath(*_INBOX)
+        self._browse_lock = threading.Lock()
+        self._file_cache: dict[str, tuple[tuple[int, ...], str, SourceSession | str]] = {}
+        self._file_cache_bytes = 0
+
+    def _scan_is_patched(self) -> bool:
+        return "scan" in self.__dict__ or type(self).scan is not OpenCodeAdapter.scan
+
+    def _cache_put(
+        self, name: str, stamp: tuple[int, ...], digest: str, value: SourceSession | str
+    ) -> None:
+        size = _cache_entry_bytes(name, value)
+        if size > store.MAX_LINE_BYTES:
+            return
+        old = self._file_cache.pop(name, None)
+        if old is not None:
+            self._file_cache_bytes = max(
+                0, self._file_cache_bytes - _cache_entry_bytes(name, old[2])
+            )
+        while self._file_cache and self._file_cache_bytes + size > store.MAX_LINE_BYTES:
+            evicted = next(iter(self._file_cache))
+            evicted_val = self._file_cache.pop(evicted)
+            self._file_cache_bytes = max(
+                0, self._file_cache_bytes - _cache_entry_bytes(evicted, evicted_val[2])
+            )
+        stored = (
+            replace(value, warnings=list(value.warnings))
+            if isinstance(value, SourceSession)
+            else value
+        )
+        self._file_cache[name] = (stamp, digest, stored)
+        self._file_cache_bytes += size
+
+    def _browse_scan(self) -> ArchiveScan:
+        if self._scan_is_patched():
+            return self.scan(snapshot_ids=set())
+        sessions: dict[str, SourceSession] = {}
+        warnings: list[ImportWarning] = []
+        detected = False
+        with self._browse_lock:
+            try:
+                with self._directory() as directory:
+                    detected = True
+                    names = sorted(n for n in os.listdir(directory) if n.lower().endswith(".json"))
+                    present = set(names)
+                    for stale in [k for k in self._file_cache if k not in present]:
+                        old = self._file_cache.pop(stale)
+                        self._file_cache_bytes = max(
+                            0, self._file_cache_bytes - _cache_entry_bytes(stale, old[2])
+                        )
+                    for name in names:
+                        if not _FILENAME.fullmatch(name):
+                            code = "opencode_unsafe_filename"
+                            warnings.append(ImportWarning(self.source, "", code, code))
+                            continue
+                        cached_hit: SourceSession | str | None = None
+                        stamp: tuple[int, ...] | None = None
+                        try:
+                            meta = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                            if (
+                                stat.S_ISREG(meta.st_mode)
+                                and meta.st_nlink == 1
+                                and meta.st_size <= _EXPORT_BYTES
+                            ):
+                                stamp = _file_stamp(meta)
+                                saved = self._file_cache.get(name)
+                                if saved is not None and saved[0] == stamp:
+                                    cached_hit = (
+                                        replace(saved[2], warnings=list(saved[2].warnings))
+                                        if isinstance(saved[2], SourceSession)
+                                        else saved[2]
+                                    )
+                            else:
+                                old = self._file_cache.pop(name, None)
+                                if old is not None:
+                                    self._file_cache_bytes = max(
+                                        0,
+                                        self._file_cache_bytes - _cache_entry_bytes(name, old[2]),
+                                    )
+                        except OSError:
+                            pass
+
+                        if isinstance(cached_hit, str):
+                            warnings.append(ImportWarning(self.source, "", cached_hit, cached_hit))
+                            continue
+                        if isinstance(cached_hit, SourceSession):
+                            row = cached_hit
+                        else:
+                            try:
+                                raw = _read_file(directory, name)
+                                digest = hashlib.sha256(raw).hexdigest()
+                                row = _session(self.root / name, digest, _document(raw))
+                                if stamp is not None:
+                                    after = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                                    if (
+                                        stat.S_ISREG(after.st_mode)
+                                        and after.st_nlink == 1
+                                        and _file_stamp(after) == stamp
+                                    ):
+                                        self._cache_put(name, stamp, digest, row)
+                            except OSError:
+                                code = "opencode_export_unreadable"
+                                warnings.append(ImportWarning(self.source, "", code, code))
+                                continue
+                            except _ExportError as exc:
+                                code = str(exc)
+                                warnings.append(ImportWarning(self.source, "", code, code))
+                                if stamp is not None:
+                                    self._cache_put(name, stamp, "", code)
+                                continue
+
+                        original = sessions.get(row.source_id)
+                        if original is None:
+                            sessions[row.source_id] = row
+                        elif original.snapshot_digest != row.snapshot_digest:
+                            _unsupported(original, "opencode_conflicting_exports_for_id")
+                        elif "opencode_duplicate_export_skipped" not in original.warnings:
+                            original.warnings.append("opencode_duplicate_export_skipped")
+            except FileNotFoundError:
+                self._file_cache.clear()
+                self._file_cache_bytes = 0
+            except OSError:
+                code = "opencode_inbox_unreadable"
+                warnings.append(ImportWarning(self.source, "", code, code))
+
+        _validate_parent_links(sessions)
+        rows: list[SourceSession] = sorted(
+            sessions.values(), key=lambda row: (-row.updated_ts, row.source_id)
+        )
+        full = any(row.availability == "full" for row in rows)
+        info = SourceInfo(
+            source="opencode",
+            label=self.label,
+            root=self.root,
+            detected=detected,
+            session_count=len(rows),
+            availability="full" if full else "unsupported",
+        )
+        return ArchiveScan(info, rows, warnings)
+
+    def browse_page(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+    ) -> SessionPage:
+        if cursor is not None:
+            decode_cursor(cursor)
+        scan = self._browse_scan()
+        complete = not any(not w.session_id for w in scan.warnings)
+        if status is not None and not complete:
+            status.complete = False
+        sessions = (
+            scan.sessions
+            if include_subagents
+            else [s for s in scan.sessions if s.kind != "subagent"]
+        )
+        return paginate_sessions(
+            sessions,
+            limit=limit,
+            cursor=cursor,
+            query=query,
+            complete=complete,
+            total_if_unfiltered=len(sessions),
+        )
+
+    def resolve_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+        full_validation: bool = False,
+    ) -> list[SourceSession]:
+        wanted = set(session_ids)
+        if not wanted:
+            return []
+        scan = self.scan(snapshot_ids=set()) if full_validation else self._browse_scan()
+        if status is not None and any(not w.session_id for w in scan.warnings):
+            status.complete = False
+        return [
+            s
+            for s in scan.sessions
+            if s.source_id in wanted and (include_subagents or s.kind != "subagent")
+        ]
 
     @contextlib.contextmanager
     def _directory(self) -> Iterator[int]:
@@ -331,7 +554,7 @@ class OpenCodeAdapter:
         full = any(row.availability == "full" for row in rows)
         info = SourceInfo(
             source="opencode",
-            label="OpenCode",
+            label=self.label,
             root=self.root,
             detected=detected,
             session_count=len(rows),

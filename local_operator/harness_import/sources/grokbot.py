@@ -1,8 +1,8 @@
 """Grok Bot desktop v1 transcript replicas, not an export of cloud history.
 
 See the pinned synthetic replicas and independent examples in the import guide.
-One key is a sliding window on one Bot in one account. Never consult the roster,
-account selector, journal, drafts or daemon, even to resolve a missing field.
+One key is a sliding window on one Bot in one account. Only its exact sibling
+roster may supply a name; never consult an account selector, journal or drafts.
 """
 
 from __future__ import annotations
@@ -16,24 +16,35 @@ import os
 import re
 import stat
 import sys
+import threading
 from collections.abc import Callable, Iterator, Sequence, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
 from local_operator.ansi import strip_control_sequences
 from local_operator.harness_import import store
-from local_operator.harness_import.redact import redact_text
 from local_operator.harness_import.sources.base import (
     ArchiveScan,
     UnsupportedBody,
+    cursor_tie_breaker,
+    decode_cursor,
+    encode_cursor,
     json_object,
+    matches_query,
+    paginate_sessions,
+)
+from local_operator.harness_import.titles import (
+    SOURCE_LABELS,
+    topic_title,
+    usable_title,
 )
 from local_operator.harness_import.types import (
     ImportDiagnostic,
     ImportWarning,
     MemoryRecord,
+    SessionPage,
     SourceEvent,
     SourceInfo,
     SourceSession,
@@ -41,12 +52,13 @@ from local_operator.harness_import.types import (
 from local_operator.i18n.keys import wire_harness_import_detail as _copy
 from local_operator.redaction_shapes import REDACTION_MARKER
 
-_LABEL = "Grok Bot"
+_LABEL = SOURCE_LABELS["grokbot"]
 _INBOX = ("imports", "inbox", "grokbot")
 _NATIVE = (_LABEL, "sand-client-persistence")
+_BOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _KEY = re.compile(
     rb"sand\.client\.slice\.account\.(?:grok|google-oauth2)%7Cuser_[A-Za-z0-9_-]+"
-    rb"\.transcript\.replicas\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    rb"\.transcript\.replicas\." + _BOT_ID.pattern.encode("ascii")
 )
 _TOKEN = re.compile(r"[a-zA-Z0-9_-]+(?:[.:][a-zA-Z0-9_-]+)*")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -74,12 +86,11 @@ _MAX_INT = 2**53 - 1  # Exact integer range of the Electron writer.
 
 
 def snapshot_label(sid: str) -> str:
-    # Only the digest is public. Use the same short handle in listings and
-    # diagnostics, even if the snapshot has no trustworthy human title.
+    # Only the digest is public. Never include the account or filename in diagnostics.
     return f"{_LABEL} · {sid[:8]}"
 
 
-def _identity(name: str) -> str | None:
+def _transcript_key(name: str) -> bytes | None:
     # Decode the directory entry, never the file. Even a different spelling of
     # the same key (unused bits in the final quintet) is not a second authority.
     match = re.fullmatch(r"([a-z2-7]+)\.blob", name)
@@ -91,6 +102,13 @@ def _identity(name: str) -> str | None:
     except ValueError:
         return None
     if base64.b32encode(key).rstrip(b"=") != stem or not _KEY.fullmatch(key):
+        return None
+    return key
+
+
+def _identity(name: str) -> str | None:
+    key = _transcript_key(name)
+    if key is None:
         return None
     # The complete key includes both the account slot and Bot UUID. Neither the
     # slot nor its reversible filename belongs in paths, titles or manifests.
@@ -114,6 +132,10 @@ def _stamp(meta: os.stat_result) -> tuple[int, ...]:
 def _read(directory: int, name: str, sid: str) -> bytes:
     if not sid or _identity(name) != sid:
         raise OSError
+    return _read_blob(directory, name)
+
+
+def _read_blob(directory: int, name: str) -> bytes:
     # Check the named file, opened inode and final directory entry. A live
     # client can replace a window by rename as well as rewriting it in place.
     before = _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
@@ -377,6 +399,63 @@ def _document(raw: bytes) -> dict[str, Any]:
     )
 
 
+def _blob_name(key: bytes) -> str:
+    return base64.b32encode(key).rstrip(b"=").decode("ascii").lower() + ".blob"
+
+
+class _RosterTitles:
+    """One optional read per encountered account, outside the transcript cache."""
+
+    def __init__(self, directory: int):
+        self.directory = directory
+        self.entries = frozenset(os.listdir(directory))
+        self._titles: dict[bytes, dict[str, str]] = {}
+
+    def enrich(self, row: _Replica) -> None:
+        if row.availability == "unsupported" or not (key := _transcript_key(row.filename)):
+            return
+        account, bot = key.split(b".transcript.replicas.")
+        if account not in self._titles:
+            self._titles[account] = self._load(account)
+        if title := self._titles[account].get(bot.decode("ascii")):
+            row.sidebar_title = title
+
+    def _load(self, account: bytes) -> dict[str, str]:
+        name = _blob_name(account + b".roster.last-roster")
+        # Even on a case-insensitive volume require the exact canonical spelling.
+        if name not in self.entries:
+            return {}
+        try:
+            document = _document(_read_blob(self.directory, name))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return {}
+        version = document.get("schemaVersion")
+        rows = json_object(document.get("value")).get("rows")
+        if type(version) is not int or version != 1 or not isinstance(rows, list):
+            return {}
+        titles: dict[str, str] = {}
+        for item in rows:
+            record = json_object(item)
+            bot = record.get("id")
+            if not isinstance(bot, str) or not _BOT_ID.fullmatch(bot):
+                continue
+            key = account + b".transcript.replicas." + bot.encode("ascii")
+            if _blob_name(key) not in self.entries:
+                continue
+            if bot in titles:  # No file-order tie breaking for ambiguous IDs.
+                titles[bot] = ""
+                continue
+            titles[bot] = ""
+            for field_name in ("name", "title"):
+                text = _chat_text(record.get(field_name))
+                if not text or _BOT_ID.search(text.lower()):
+                    continue
+                if title := usable_title(text, hashlib.sha256(key).hexdigest()):
+                    titles[bot] = title
+                    break
+        return titles
+
+
 def _timestamp(value: Any) -> TypeGuard[int]:
     return _number(value) and 0 < value < 253402300800000  # UTC through year 9999
 
@@ -428,11 +507,250 @@ def _snapshot(document: dict[str, Any]) -> tuple[list[_Entry], bool, dict[str, A
     return entries, incomplete, hints
 
 
+def _unreadable_diagnostic(file: str) -> ImportDiagnostic:
+    return ImportDiagnostic.from_message(partial(_copy.chatgpt_archive_unreadable, file=file))
+
+
+def _cache_bytes(name: str, row: _Replica, warnings: Sequence[ImportWarning]) -> int:
+    return (
+        len(name)
+        + len(row.source_id)
+        + len(str(row.title or "").encode("utf-8", errors="ignore"))
+        + sum(len(str(w)) for w in row.warnings)
+        + sum(len(str(w.message)) for w in warnings)
+        + 256
+    )
+
+
 class GrokBotAdapter:
     source = "grokbot"
+    label = _LABEL
 
     def __init__(self, config: Path):
         self.config = config
+        self._browse_lock = threading.Lock()
+        self._file_cache: dict[
+            tuple[tuple[int, int], str],
+            tuple[tuple[int, ...], _Replica, list[ImportWarning]],
+        ] = {}
+        self._file_cache_bytes = 0
+
+    def _scan_is_patched(self) -> bool:
+        return "scan" in self.__dict__ or type(self).scan is not GrokBotAdapter.scan
+
+    def _cache_put(
+        self,
+        key: tuple[tuple[int, int], str],
+        stamp: tuple[int, ...],
+        row: _Replica,
+        warnings: list[ImportWarning],
+    ) -> None:
+        size = _cache_bytes(key[1], row, warnings)
+        if size > store.MAX_LINE_BYTES:
+            return
+        stored_row = replace(row, warnings=list(row.warnings))
+        stored_warnings = list(warnings)
+        with self._browse_lock:
+            old = self._file_cache.pop(key, None)
+            if old is not None:
+                self._file_cache_bytes = max(
+                    0, self._file_cache_bytes - _cache_bytes(key[1], old[1], old[2])
+                )
+            while self._file_cache and self._file_cache_bytes + size > store.MAX_LINE_BYTES:
+                evicted = next(iter(self._file_cache))
+                evicted_val = self._file_cache.pop(evicted)
+                self._file_cache_bytes = max(
+                    0,
+                    self._file_cache_bytes
+                    - _cache_bytes(evicted[1], evicted_val[1], evicted_val[2]),
+                )
+            self._file_cache[key] = (stamp, stored_row, stored_warnings)
+            self._file_cache_bytes += size
+
+    def _inspect_one(
+        self,
+        directory: int,
+        dir_id: tuple[int, int],
+        name: str,
+        sid: str,
+        *,
+        full_validation: bool,
+    ) -> tuple[_Replica, list[ImportWarning]]:
+        key = (dir_id, name)
+        before_stamp: tuple[int, ...] | None = None
+        if not full_validation:
+            try:
+                before_stamp = _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            except (OSError, OverflowError):
+                before_stamp = None
+            if before_stamp is not None:
+                with self._browse_lock:
+                    cached = self._file_cache.get(key)
+                    if cached is not None and cached[0] == before_stamp:
+                        return replace(cached[1], warnings=list(cached[1].warnings)), list(
+                            cached[2]
+                        )
+        row = _Replica(
+            "grokbot",
+            sid,
+            Path(sid),
+            filename=name,
+            snapshot_digest="",
+            directory_id=dir_id,
+        )
+        row_warnings: list[ImportWarning] = []
+        self._inspect(directory, row, row_warnings)
+        if not full_validation and before_stamp is not None and row.snapshot_digest:
+            try:
+                after_stamp = _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
+                if after_stamp == before_stamp:
+                    self._cache_put(key, after_stamp, row, row_warnings)
+            except (OSError, OverflowError):
+                pass
+        return row, row_warnings
+
+    def browse_page(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        query: str | None = None,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+    ) -> SessionPage:
+        del include_subagents
+        cursor_key: tuple[int, str] | None = None
+        if cursor is not None:
+            ck, cid = decode_cursor(cursor)
+            cursor_key = (-ck, cid)
+        needle = (query or "").strip().lower()
+        status = status or store.BrowseStatus()
+
+        if self._scan_is_patched():
+            scan = self.scan(snapshot_ids=set())
+            complete = not any(not w.session_id for w in scan.warnings)
+            if not complete:
+                status.complete = False
+            return paginate_sessions(
+                scan.sessions,
+                limit=limit,
+                cursor=cursor,
+                query=query,
+                complete=complete,
+                total_if_unfiltered=len(scan.sessions),
+            )
+
+        matched: list[tuple[int, str, SourceSession]] = []
+        total_unfiltered = 0
+        try:
+            with self._directory() as (directory, _detail):
+                parent = os.fstat(directory)
+                dir_id = (parent.st_dev, parent.st_ino)
+                candidates: list[tuple[int, str, str, str]] = []
+                rosters = _RosterTitles(directory)
+                for name in sorted(rosters.entries):
+                    sid = _identity(name)
+                    if sid is None:
+                        continue
+                    try:
+                        meta = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        rank_key = meta.st_mtime_ns
+                    except OSError:
+                        rank_key = 0
+                    candidates.append((rank_key, cursor_tie_breaker(sid), sid, name))
+                candidates.sort(key=lambda item: (-item[0], item[1]))
+                total_unfiltered = len(candidates)
+
+                need = limit + 1 if limit is not None else None
+                for rank_key, cid, sid, name in candidates:
+                    if cursor_key is not None and (-rank_key, cid) <= cursor_key:
+                        continue
+                    row, _ = self._inspect_one(directory, dir_id, name, sid, full_validation=False)
+                    rosters.enrich(row)
+                    if needle and not matches_query(row, needle):
+                        continue
+                    matched.append((rank_key, cid, row))
+                    if need is not None and len(matched) >= need:
+                        break
+        except FileNotFoundError:
+            return SessionPage(
+                [],
+                complete=status.complete,
+                total_count=0 if (not needle and cursor is None) else None,
+            )
+        except OSError:
+            status.complete = False
+            return SessionPage([], complete=False)
+
+        has_more = False
+        next_cursor: str | None = None
+        if limit is not None and len(matched) > limit:
+            has_more = True
+            page_items = matched[:limit]
+            next_cursor = encode_cursor(page_items[-1][0], page_items[-1][1])
+        else:
+            page_items = matched
+
+        return SessionPage(
+            sessions=[row for _, _, row in page_items],
+            complete=status.complete,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            total_count=total_unfiltered if not needle else None,
+        )
+
+    def resolve_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        include_subagents: bool = False,
+        status: store.BrowseStatus | None = None,
+        full_validation: bool = True,
+        warnings_out: list[ImportWarning] | None = None,
+    ) -> list[SourceSession]:
+        del include_subagents
+        wanted = set(session_ids)
+        if not wanted:
+            return []
+        if self._scan_is_patched():
+            scan = self.scan(snapshot_ids=wanted if full_validation else set())
+            if status is not None and any(not w.session_id for w in scan.warnings):
+                status.complete = False
+            if warnings_out is not None:
+                warnings_out.extend(scan.warnings)
+            return [s for s in scan.sessions if s.source_id in wanted]
+
+        rows: list[SourceSession] = []
+        try:
+            with self._directory() as (directory, _detail):
+                parent = os.fstat(directory)
+                dir_id = (parent.st_dev, parent.st_ino)
+                rosters = _RosterTitles(directory)
+                for name in sorted(rosters.entries):
+                    sid = _identity(name)
+                    if sid is None or sid not in wanted:
+                        continue
+                    row, row_warnings = self._inspect_one(
+                        directory, dir_id, name, sid, full_validation=full_validation
+                    )
+                    rosters.enrich(row)
+                    rows.append(row)
+                    if warnings_out is not None:
+                        warnings_out.extend(row_warnings)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            if status is not None:
+                status.complete = False
+            if warnings_out is not None:
+                warnings_out.append(
+                    ImportWarning(
+                        self.source, "", "grokbot_unreadable", _unreadable_diagnostic(_LABEL)
+                    )
+                )
+            return []
+        rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
+        return rows
 
     @contextlib.contextmanager
     def _directory(self) -> Iterator[tuple[int, str]]:
@@ -492,7 +810,8 @@ class GrokBotAdapter:
         try:
             with self._directory() as (directory, detail):
                 parent = os.fstat(directory)
-                for name in sorted(os.listdir(directory)):
+                rosters = _RosterTitles(directory)
+                for name in sorted(rosters.entries):
                     sid = _identity(name)
                     if sid is None:
                         continue
@@ -501,20 +820,19 @@ class GrokBotAdapter:
                         "grokbot",
                         sid,
                         Path(sid),
-                        title=snapshot_label(sid),
                         filename=name,
                         snapshot_digest="",
                         directory_id=(parent.st_dev, parent.st_ino),
                     )
                     self._inspect(directory, row, warnings)
+                    rosters.enrich(row)
                     sessions.append(row)
         except FileNotFoundError:
             pass
         except OSError:
-            message = ImportDiagnostic.from_message(
-                partial(_copy.chatgpt_archive_unreadable, file=_LABEL)
+            warnings.append(
+                ImportWarning(self.source, "", "grokbot_unreadable", _unreadable_diagnostic(_LABEL))
             )
-            warnings.append(ImportWarning(self.source, "", "grokbot_unreadable", message))
         sessions.sort(key=lambda row: (-row.updated_ts, row.source_id))
         info = SourceInfo(
             "grokbot",
@@ -558,7 +876,7 @@ class GrokBotAdapter:
         except OSError:
             report(
                 "grokbot_unreadable",
-                diagnostic(partial(_copy.chatgpt_archive_unreadable, file=snapshot_label(sid))),
+                _unreadable_diagnostic(snapshot_label(sid)),
             )
             return
         except OverflowError:
@@ -583,12 +901,11 @@ class GrokBotAdapter:
         # surface its counts, but don't write an empty completed chat.
         row.availability = "full" if replay else "metadata_only"
         row.message_count = replay
-        # There is no title in the replica. Use only actual human chat, never
-        # a roster, handoff or background task. Redact before folding lines.
-        from local_operator.harness_import.service import normalise_title
-
-        first = next((entry.text for entry in entries if entry.role == "user"), "")
-        row.title = normalise_title(redact_text(first)[0]) or row.title
+        # Never use handoffs, drafts, notices or Bot output as a human topic.
+        for entry in entries:
+            if entry.role == "user" and (heading := topic_title(entry.text, sid)):
+                row.title = heading
+                break
         if not replay:
             report("grokbot_no_chat", diagnostic(_copy.grokbot_no_chat))
         report("grokbot_snapshot", diagnostic(_copy.grokbot_snapshot))

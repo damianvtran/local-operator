@@ -23,13 +23,18 @@ safe to call from any thread that serializes calls per session.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from local_operator.ansi import sanitize_prompt_line
 from local_operator.compaction.cutpoint import is_preserved_replay
@@ -146,6 +151,7 @@ from local_operator.mobile.types import (
     TranscriptEntry,
     ask_mirror_request,
 )
+from local_operator.monitors.spec import MONITOR_PROMPT_MESSAGE_TYPE
 
 # The PHASE WORDS the working line is dated by, imported rather than restated:
 # the fold below matches its own phase against the one the producer folded
@@ -169,6 +175,7 @@ from local_operator.team_bridge.display_receipt import projected_display_receipt
 
 if TYPE_CHECKING:
     from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+    from local_operator.session.transcript import Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -216,11 +223,52 @@ TOOL_ARGS_CHARS = 4_000
 LIVE_IMAGE_DETAIL_KEYS: tuple[str, ...] = (
     "tool_name",
     "stage",
+    "job_id",
+    "estimated_cost_usd",
     "queue_position",
     "progress_fraction",
     "log_lines",
     "error",
     "error_type",
+)
+
+#: Monitor lifecycle alert kinds that pin visible across collapsed turns (#2354).
+_MONITOR_ALERT_KINDS: frozenset[str] = frozenset({"disabled", "stalled", "blind"})
+
+_MEDIA_JOB_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]+\Z")
+_VIDEO_CONTENT_TYPE_RE = re.compile(r"\Avideo/[a-z0-9.+-]+\Z", re.IGNORECASE)
+_VIDEO_DIGEST_RE = re.compile(r"\A[a-f0-9]{32}\Z")
+
+_TIER3_JOB_RESULT_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "job_status",
+        "label",
+        "media_result",
+        "job_held",
+        "severity",
+        "job",
+        "job_id",
+        "content_type",
+        "material",
+    }
+)
+_TIER3_MEDIA_TOOLS: frozenset[str] = frozenset(
+    {
+        "generate_video",
+        "video_status",
+        "generate_music",
+        "modify_music",
+    }
+)
+_TIER3_MEDIA_TOOL_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "job_id",
+        "stage",
+        "material",
+        "state",
+        "content_type",
+        "__fault",
+    }
 )
 
 #: How much of a subagent's launch prompt the roster row carries on the wire.
@@ -574,6 +622,25 @@ def _bridge_summary(
     return _compact(line, 80)
 
 
+def _settled_tool_summary(
+    tool_name: str, args: Mapping[str, Any], details: object, *, summary: str, failed: bool
+) -> str | None:
+    """A result-derived summary, or None to keep the row's existing one."""
+    # An end-only row starts blank; empty args replay as the bare tool name.
+    # Match Desktop's native wire names, not MCP suffixes. The phone reads
+    # summary, so use its existing budget rather than duplicating path in details.
+    if (
+        not args
+        and summary in ("", tool_name)
+        and tool_name.strip().lower() in {"read", "write", "edit"}
+        and isinstance(details, Mapping)
+        and isinstance(path := details.get("path"), str)
+        and path.strip()
+    ):
+        return _compact(path, 80)
+    return _settled_bridge_summary(tool_name, args, details, failed=failed)
+
+
 def _settled_bridge_summary(
     tool_name: str, args: Mapping[str, Any], details: object, *, failed: bool
 ) -> str | None:
@@ -682,7 +749,7 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name == "bridge":
         # Replaces the `op=… channel_id=bcv_…` dump the generic tail painted.
         # At call start the running verb; the settle arms below repaint it
-        # from the result's details (`_settled_bridge_summary`).
+        # from the result's details (`_settled_tool_summary`).
         return _bridge_summary(args, None) or tool_name
     if tool_name == "ask":
         return _ask_tool_question(args) or tool_name
@@ -732,8 +799,170 @@ def _compact(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _media_job_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _MEDIA_JOB_ID_RE.match(value) else None
+
+
+def _video_digest(source: Mapping[str, Any]) -> str | None:
+    digest = source.get("digest")
+    if isinstance(digest, str) and _VIDEO_DIGEST_RE.match(digest):
+        return digest
+    digests = source.get("digests")
+    if isinstance(digests, list):
+        for item in digests:
+            if isinstance(item, str) and _VIDEO_DIGEST_RE.match(item):
+                return item
+    return None
+
+
+def _has_progress_details_discriminator(details: Any) -> bool:
+    """Port of Desktop ``tool-row-model.ts::progressDetailsFrom`` discriminator gate."""
+    if not isinstance(details, Mapping):
+        return False
+    if any(
+        key in details for key in ("stage", "error_type", "billing_basis", "settled", "artifacts")
+    ):
+        return True
+    total = details.get("total")
+    item = details.get("item")
+    return (
+        isinstance(total, (int, float))
+        and not isinstance(total, bool)
+        and isinstance(item, (int, float))
+        and not isinstance(item, bool)
+    )
+
+
+def _is_music_receipt_details(source: Any) -> bool:
+    return (
+        isinstance(source, Mapping)
+        and source.get("material") == "music"
+        and isinstance(source.get("tracks"), list)
+    )
+
+
+def _is_video_receipt_details(source: Any) -> bool:
+    """Exact Desktop ``transcript-reducer.ts::videoReceiptOf`` structural gate."""
+    if not isinstance(source, Mapping):
+        return False
+    raw_job = source.get("job")
+    job = _media_job_id(raw_job if raw_job is not None else source.get("job_id"))
+    if (
+        not job
+        or not _media_job_id(source.get("job_id"))
+        or not isinstance(source.get("content_type"), str)
+        or not _VIDEO_CONTENT_TYPE_RE.match(source["content_type"])
+        or (source.get("media_result") is not True and _media_job_id(raw_job) is None)
+        or ("material" in source and source["material"] != "video")
+    ):
+        return False
+    return True
+
+
+def _has_media_job_result_receipt(source: Mapping[str, Any] | None) -> bool:
+    return _is_music_receipt_details(source) or _is_video_receipt_details(source)
+
+
+def _job_result_display(
+    details: Any, *, projected: bool = False
+) -> Literal["hidden", "warning", "result"]:
+    """Only media and pauses need their payload. Never parse a report preview.
+
+    An older runtime may already have reduced a hold to a severity or validated
+    a music receipt and discarded its track list.
+    """
+    if isinstance(details, Mapping):
+        if (
+            details.get("job_status") == "paused"
+            or details.get("media_result") is True
+            or _has_media_job_result_receipt(details)
+            or (projected and details.get("material") == "music")
+        ):
+            return "result"
+        if details.get("held") is True or (
+            projected and (details.get("job_held") is True or details.get("severity") == "warning")
+        ):
+            return "warning"
+    return "hidden"
+
+
+def _held_job_warning() -> tuple[str, dict[str, Any]]:
+    # Ask the shared formatter for its marker and severity alone. Neither the
+    # report nor its label (often the command itself) belongs on the phone.
+    warning = held_delivery_notice({"held": True})
+    assert warning is not None
+    return warning[0], {"severity": warning[1], "job_held": True}
+
+
+def _video_status_result_details(raw: Any) -> dict[str, Any] | None:
+    """Bounded allowlist matching Desktop ``tool-result-details.ts::videoStatusDetails``.
+
+    Never retains signed URLs, provider payloads, or arbitrary logs.
+    """
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("__fault")
+        or ("material" in raw and raw["material"] != "video")
+    ):
+        return None
+    direct = raw.get("state") is None and raw.get("job_id") is None
+    job = _media_job_id(raw.get("job") if direct else raw.get("job_id"))
+    if not job or (raw.get("job") is not None and raw.get("job") != job):
+        return None
+    state = raw.get("state")
+    if state == "running":
+        out: dict[str, Any] = {"job_id": job, "state": "running"}
+        watcher = _media_job_id(raw.get("watcher_job_id"))
+        if watcher and watcher != job:
+            out["watcher_job_id"] = watcher
+        return out
+    if state in ("failed", "cancelled"):
+        return {"job_id": job, "state": state}
+    if not direct and state != "completed":
+        return None
+    ct = raw.get("content_type")
+    if not isinstance(ct, str) or not _VIDEO_CONTENT_TYPE_RE.match(ct):
+        return None
+    out = {
+        "job_id": job,
+        "state": "completed",
+        "content_type": ct,
+    }
+    digest = _video_digest(raw)
+    if digest is not None:
+        out["digest"] = digest
+    dur = raw.get("duration_s")
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(dur):
+        out["duration_s"] = dur
+    cost = raw.get("cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost):
+        out["cost_usd"] = cost
+    basis = raw.get("billing_basis")
+    if basis in ("billed", "estimated"):
+        out["billing_basis"] = basis
+    return out
+
+
+def _monitor_prompt_details(source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project only producer-typed monitor alert kind and sanitized monitor name."""
+    if not isinstance(source, Mapping):
+        return {}
+    details: dict[str, Any] = {}
+    kind = source.get("kind")
+    if isinstance(kind, str) and kind in _MONITOR_ALERT_KINDS:
+        details["kind"] = kind
+    name = source.get("name")
+    if isinstance(name, str):
+        safe_name = sanitize_prompt_line(name, limit=_NOTICE_CHARS)
+        if safe_name:
+            details["name"] = safe_name
+    return details
+
+
 def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Project only the display facts the producer stamped, never parse the preview."""
+    if _job_result_display(source) == "warning":
+        return _held_job_warning()
     details: dict[str, Any] = {}
     status = source.get("job_status")
     if isinstance(status, str) and status in JOB_RESULT_STATUSES:
@@ -745,6 +974,18 @@ def _job_result_notice(text: str, source: dict[str, Any]) -> tuple[str, dict[str
                 details["label"] = safe_label
     if source.get("media_result") is True:
         details["media_result"] = True
+    if _is_music_receipt_details(source):
+        details["material"] = "music"
+    elif _is_video_receipt_details(source):
+        job = _media_job_id(source.get("job"))
+        if job is not None:
+            details["job"] = job
+        job_id = _media_job_id(source.get("job_id"))
+        if job_id is not None:
+            details["job_id"] = job_id
+        details["content_type"] = source["content_type"]
+        if source.get("material") == "video":
+            details["material"] = "video"
     # Reserve room for the existing held marker before the preview cap.
     held = held_delivery_notice(source, report_budget=_NOTICE_CHARS)
     if held is not None:
@@ -794,10 +1035,33 @@ def _image_refs(message: AgentMessage) -> list[dict[str, Any]]:
     image index onto the wrong bytes.
     """
     content = getattr(message, "content", None)
-    return _image_refs_for_content(content if isinstance(content, list) else None)
+    return _image_refs_for_content(
+        content if isinstance(content, list) else None,
+        answer=isinstance(message, Message) and message.role == "assistant",
+    )
 
 
-def _image_refs_for_content(content: list[Any] | None) -> list[dict[str, Any]]:
+def _answer_image_refs(message: Message, transcript: Any) -> list[dict[str, Any]]:
+    # A fresh owner attach seeds from Session.history(), whose in-memory tail
+    # can be ahead of disk. The bound owner's journal has an O(1) committed-ID
+    # check. Cold replay reads the journal itself and needs no second lookup.
+    # Tool-calling narration is not an answer. Keep ordinary inline images
+    # and their original endpoint indices, but withhold the citation gallery.
+    refs = (
+        _image_refs_for_content(message.content, inline_only=True)
+        if message.tool_calls
+        else _image_refs(message)
+    )
+    if refs:
+        has_entry = getattr(transcript, "has_entry", None)
+        if has_entry is not None and not has_entry(message.id):
+            return []
+    return refs
+
+
+def _image_refs_for_content(
+    content: list[Any] | None, *, answer: bool = False, inline_only: bool = False
+) -> list[dict[str, Any]]:
     """The walk both carriers share — a message's blocks or a result's blocks.
 
     Split out because a LIVE ``ToolExecutionEndEvent`` hands this fold a
@@ -816,7 +1080,14 @@ def _image_refs_for_content(content: list[Any] | None) -> list[dict[str, Any]]:
             refs.append({"index": image_index, "mime_type": block.mime_type or "image/png"})
             image_index += 1
         elif isinstance(block, AttachmentContent) and block.kind == "image":
+            if inline_only:
+                image_index += 1
+                continue
             refs.append({"index": image_index, "mime_type": block.content_type or "image/png"})
+            # Only answer artifacts carry public citation labels; never expose
+            # user or tool filenames as a side effect of naming photos.
+            if answer and block.name:
+                refs[-1]["name"] = block.name
             image_index += 1
     return refs
 
@@ -911,6 +1182,30 @@ def _tool_row_details(
     details: dict[str, Any] = {}
     if args:
         details["args"] = {k: _compact(str(v), TOOL_ARGS_CHARS) for k, v in args.items()}
+        if tool_name == "todo":
+            # Phase selectors are exact, including surrounding whitespace. A
+            # clipped selector might itself name another group, so explicitly
+            # distinguish the audit preview from a replayable phase name.
+            phase = args.get("phase")
+            if isinstance(phase, str):
+                if len(phase) > TOOL_ARGS_CHARS:
+                    phase = phase[: TOOL_ARGS_CHARS - 1] + "…"
+                    details["todo_phase_truncated"] = True
+                details["args"]["phase"] = phase
+            # Keep the args map string-valued for older readers, but use JSON
+            # rather than Python repr for replayable lists. Exact title matching
+            # needs internal whitespace; a cut JSON value is deliberately invalid.
+            for key in ("items", "phases"):
+                value = args.get(key)
+                if isinstance(value, list):
+                    encoded = json.dumps(
+                        value, ensure_ascii=False, separators=(",", ":"), default=str
+                    )
+                    details["args"][key] = (
+                        encoded
+                        if len(encoded) <= TOOL_ARGS_CHARS
+                        else encoded[: TOOL_ARGS_CHARS - 1] + "…"
+                    )
         if tool_name == "bridge":
             # The phone renders a bridge message's body as MARKDOWN, and
             # ``_compact`` flattens every newline - a list or a paragraph break
@@ -951,9 +1246,30 @@ def _tool_row_details(
         # which also keeps live and replayed rows identical: updates are
         # live-only, so a replayed row could never reproduce a retained live
         # value.
-        for key in LIVE_IMAGE_DETAIL_KEYS:
-            if key in result_details:
-                details[key] = result_details[key]
+        if tool_name == "video_status":
+            vs = _video_status_result_details(result_details)
+            if vs:
+                details.update(vs)
+        elif tool_name in ("generate_image", "generate_video") and result_details.get("__fault"):
+            # Match Desktop `tool-result-details.ts::preferToolResultDetails` and
+            # `videoJobIdOf`: a faulted generation call must never forward a stale
+            # queued `stage`/`job_id` without its `__fault` marker; keep only a
+            # bounded string `__fault` so detached-job checks stay closed.
+            fault = result_details.get("__fault")
+            if isinstance(fault, str):
+                details["__fault"] = _compact(fault, _NOTICE_CHARS)
+        else:
+            is_music_tool = tool_name in ("generate_music", "modify_music")
+            music_has_progress = (
+                _has_progress_details_discriminator(result_details) if is_music_tool else True
+            )
+            for key in LIVE_IMAGE_DETAIL_KEYS:
+                if key == "job_id" and is_music_tool and not music_has_progress:
+                    continue
+                if key in result_details:
+                    details[key] = result_details[key]
+            if is_music_tool and music_has_progress and result_details.get("material") == "music":
+                details["material"] = "music"
     if tool_name == "bridge":
         # The Team Bridge row's FACTS, decided once in ``harness/rows.py`` so
         # the phone, desktop and TUI agree on what a call did. The generic
@@ -1418,10 +1734,9 @@ def steer_journal_order_frame(frame: dict[str, Any], *, declared: bool) -> dict[
     rows: list[dict[str, Any]] = list(out.get("transcript") or [])
     present = {row.get("id") for row in rows}
     delivered = {sid for sid in order if sid in present}
-    # A row moves only to an anchor that is in this frame and is not itself
-    # moving: the fold never anchors a steer to another delivered steer (it
-    # resolves to that steer's anchor), so this only guards a hand-built map
-    # against a cycle that would drop rows.
+    # Membership settles the kind even without a durable anchor. A self-id
+    # means keep the painted slot; excluding delivered targets also guards
+    # against cycles in a hand-built map that would otherwise drop rows.
     movers = {
         sid: order[sid]
         for sid in delivered
@@ -2065,18 +2380,59 @@ def cap_projection_frame(
         if fits():
             return data, True
 
-    # Tier 3: drop expand payloads. A job's bounded display facts still decide
-    # grouping and held styling, so losing them here could change the verdict.
+    # Tier 3: drop expand payloads. Bounded display/condense facts for job
+    # results, monitor alerts, and detached media tools still decide visibility
+    # and grouping, so losing them here could change the verdict.
     for entry in data.get("transcript") or []:
-        entry["details"] = (
-            {
-                key: value
-                for key, value in (entry.get("details") or {}).items()
-                if key in ("job_status", "label", "media_result", "job_held", "severity")
-            }
-            if entry.get("custom_type") == JOB_RESULT_MESSAGE_TYPE
-            else {}
+        raw_details = entry.get("details")
+        if not isinstance(raw_details, dict):
+            raw_details = {}
+        entry_custom_type = entry.get("custom_type")
+        legacy_custom_kind = (
+            raw_details.get("custom_kind")
+            if not entry_custom_type and isinstance(raw_details.get("custom_kind"), str)
+            else ""
         )
+        custom_type = entry_custom_type or legacy_custom_kind
+        if custom_type == JOB_RESULT_MESSAGE_TYPE:
+            preserved = {
+                key: value
+                for key, value in raw_details.items()
+                if key in _TIER3_JOB_RESULT_DETAIL_KEYS
+            }
+            if legacy_custom_kind:
+                preserved["custom_kind"] = legacy_custom_kind
+            entry["details"] = preserved
+        elif custom_type == MONITOR_PROMPT_MESSAGE_TYPE:
+            preserved = {
+                key: value
+                for key, value in raw_details.items()
+                if (key == "kind" and isinstance(value, str) and value in _MONITOR_ALERT_KINDS)
+                or key == "name"
+            }
+            if legacy_custom_kind:
+                preserved["custom_kind"] = legacy_custom_kind
+            entry["details"] = preserved
+        elif entry.get("kind") == "tool" and entry.get("tool_name") == "todo":
+            # Even when the audit payload cannot fit, distinguish the last
+            # successful writer of the session list from a later read. Keep
+            # only the operation, never item titles or arbitrary arguments.
+            args = raw_details.get("args")
+            op = args.get("op") if isinstance(args, dict) else None
+            entry["details"] = (
+                {"args": {"op": op}}
+                if entry.get("tool_state") == "done"
+                and op in ("init", "add", "start", "done", "block", "drop")
+                else {}
+            )
+        elif entry.get("kind") == "tool" and entry.get("tool_name") in _TIER3_MEDIA_TOOLS:
+            entry["details"] = {
+                key: value
+                for key, value in raw_details.items()
+                if key in _TIER3_MEDIA_TOOL_DETAIL_KEYS
+            }
+        else:
+            entry["details"] = {}
     dirty.add("transcript")
     if fits():
         return data, True
@@ -2309,27 +2665,23 @@ def _is_mobile_invocation_start_candidate(entry: TranscriptEntry) -> bool:
 
 
 def _stamp_preceding_mobile_job_result(
-    entries: list[TranscriptEntry], *, max_back: int = 1
+    entries: list[TranscriptEntry], inputs: Sequence[AgentMessage]
 ) -> bool:
-    """Stamp the earliest contiguous preceding ``job_result`` notice (bounded by ``max_back``)."""
-    limit = max(1, max_back)
+    """Count raw inputs, not rows: a hidden result must not claim an older receipt."""
     idx = len(entries) - 1
-    target: int | None = None
-    steps = 0
-    while idx >= 0 and steps < limit:
-        row = entries[idx]
-        if (
-            row.kind != "notice"
-            or (row.custom_type or str(row.details.get("custom_kind") or "")) != "job_result"
-            or row.invocation_start
-        ):
+    target: TranscriptEntry | None = None
+    for message in reversed(inputs):
+        if not isinstance(message, CustomMessage) or message.custom_type != JOB_RESULT_MESSAGE_TYPE:
             break
-        target = idx
+        if idx < 0 or entries[idx].id != message.id:
+            continue  # No visible receipt for this input.
+        if entries[idx].invocation_start:
+            break
+        target = entries[idx]
         idx -= 1
-        steps += 1
     if target is None:
         return False
-    entries[target].invocation_start = True
+    target.invocation_start = True
     return True
 
 
@@ -2413,7 +2765,7 @@ def fold_messages_to_entries(
             pending_invocation_start = False
         entries.append(row)
 
-    for message in history:
+    for index, message in enumerate(history):
         if is_preserved_replay(message):
             # A COMPACTION'S CARRIED COPY, not a transcript row (operator report
             # 2026-11-23). The newest marker's ``preserved_user_turns`` — and the
@@ -2454,7 +2806,7 @@ def fold_messages_to_entries(
                     else 1
                 )
                 if opener == "job_result" and _stamp_preceding_mobile_job_result(
-                    entries, max_back=count
+                    entries, history[max(0, index - count) : index]
                 ):
                     pending_invocation_start = False
                 else:
@@ -2692,11 +3044,13 @@ def fold_messages_to_entries(
                 )
                 continue
             if message.custom_type == JOB_RESULT_MESSAGE_TYPE:
-                # A result is journaled even for live delivery. This fold serves
-                # both the live history tail and replay, so both use the producer's
-                # verdict, never the notice preview (its cap can cut the verdict).
-                text, details = _job_result_notice(_message_text(message), message.details or {})
-                if text:
+                # Do this AFTER arming any journal invocation boundary: the
+                # first visible work row inherits the hidden opener's stamp.
+                source = message.details or {}
+                if _job_result_display(source) == "hidden":
+                    continue
+                text, details = _job_result_notice(_message_text(message), source)
+                if text.strip() or _has_media_job_result_receipt(source):
                     _emit(
                         TranscriptEntry(
                             id=message.id,
@@ -2729,7 +3083,11 @@ def fold_messages_to_entries(
                         details=(
                             projected_display_receipt(message.details or {})
                             if message.custom_type == "team_bridge_message"
-                            else {}
+                            else (
+                                _monitor_prompt_details(message.details)
+                                if message.custom_type == MONITOR_PROMPT_MESSAGE_TYPE
+                                else {}
+                            )
                         ),
                         # A session incident ENDS the turn. The relay paints no
                         # separate row for a ``completion_attention`` marker,
@@ -2857,6 +3215,7 @@ def fold_messages_to_entries(
                         id=message.id,
                         kind="assistant",
                         text=assistant_text,
+                        images=_answer_image_refs(message, proof_transcript),
                         _inline_ui_source=source,
                         # The condensation facts (types.TranscriptEntry): the
                         # provider's phase declaration and whether this row
@@ -2994,10 +3353,11 @@ def fold_messages_to_entries(
                 # harness's vocabulary for this condition instead, from the arm
                 # marker on the result. EVERY other tool message keeps its text
                 # untouched — this is keyed on the marker, never on the wording.
-                settled_summary = _settled_bridge_summary(
+                settled_summary = _settled_tool_summary(
                     entry.tool_name or "",
                     tool_args.get(message.tool_call_id or "", {}),
                     result_details,
+                    summary=entry.summary,
                     failed=entry.tool_state == "failed",
                 )
                 if settled_summary is not None:
@@ -3113,6 +3473,100 @@ def effective_owner_identity(session: Any) -> dict[str, str] | None:
     return {key: identity[key] for key in keys}
 
 
+def bind_owner_fork_point(
+    fold: ProjectionFold, session: Any, notify: Callable[[], None]
+) -> Callable[[], None]:
+    """Bind the owner, never the viewing peer, to the first committed prompt.
+
+    An optimistic echo can precede its durable ID, or never commit at all.
+    Retry an empty lookup on user commits, not on every streaming token. The
+    commit observer runs on the fold's loop; only that loop changes live rows.
+    """
+    transcript: Transcript | None = getattr(session, "transcript", None)
+    if transcript is None or not callable(getattr(transcript, "subscribe_commits", None)):
+        return lambda: None
+    directory = getattr(transcript, "directory", None)
+    sid = fold.projection.session_id
+    if not isinstance(directory, Path) or directory.name != sid:
+        return lambda: None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return lambda: None
+
+    from local_operator.session.fork_point import fork_point_id
+
+    # A synchronous unsubscribe may be the loop's last action, or come from
+    # another thread after it stopped. Don't park a Task awaiting a worker:
+    # even Task.cancel() needs another loop turn. Only the loop touches the
+    # future; detach revokes publication synchronously, including queued results.
+    lifetime = threading.RLock()
+    pending = False
+    dirty = False
+
+    def lookup() -> str | None:
+        # Observe failures here: the loop could close between copying an
+        # exception to its Future and running the Future's done callback.
+        try:
+            return fork_point_id(directory)
+        except Exception as error:
+            logger.warning("Fork point lookup failed (%s)", type(error).__name__)
+            return None
+
+    def request() -> None:
+        nonlocal pending, dirty
+        if pending:
+            dirty = True
+            return
+        future = loop.run_in_executor(None, lookup)
+        pending = True
+        dirty = False
+        future.add_done_callback(resolved)
+
+    def apply(anchor: str | None) -> None:
+        if fold.projection.session_id != sid or session.transcript is not transcript:
+            return
+        if fold.fork_point_id is not None:
+            return
+        if anchor is not None:
+            if fold.set_fork_point(anchor):
+                notify()
+        elif dirty:
+            request()
+
+    # Drop the owner's references on detach even if disk I/O is still blocked.
+    publish: Callable[[str | None], None] | None = apply
+
+    def resolved(future: asyncio.Future[str | None]) -> None:
+        nonlocal pending
+        pending = False
+        if future.cancelled():
+            return
+        anchor = future.result()
+        with lifetime:
+            if publish is not None:
+                publish(anchor)
+
+    def committed(rows: tuple[Any, ...], _source: tuple[int, int, float]) -> None:
+        if fold.fork_point_id is not None:
+            return
+        if any(row.type == "message" and row.payload.get("role") == "user" for row in rows):
+            with lifetime:
+                if publish is not None:
+                    request()
+
+    request()
+    detach = transcript.subscribe_commits(committed)
+
+    def unsubscribe() -> None:
+        nonlocal publish
+        with lifetime:
+            publish = None
+        detach()
+
+    return unsubscribe
+
+
 def bind_owner_identity(
     fold: ProjectionFold, session: Any, notify: Callable[[], None]
 ) -> Callable[[], None]:
@@ -3133,11 +3587,109 @@ def bind_owner_identity(
     return cast(Callable[[], None], subscribe(on_update, internal=True))
 
 
+def _projected_notice_type(kind: Any, custom_type: Any, details: Any) -> str | None:
+    if kind != "notice":
+        return None
+    if not custom_type and isinstance(details, dict):
+        custom_type = details.get("custom_kind")
+    return custom_type if isinstance(custom_type, str) else None
+
+
 def is_internal_projected_notice(kind: Any, custom_type: Any, details: Any) -> bool:
     """Recognize an internal notice on both current and legacy relay frames."""
-    return kind == "notice" and is_internal_transcript_notice(
-        custom_type or (details.get("custom_kind") if isinstance(details, dict) else None)
+    notice = _projected_notice_type(kind, custom_type, details)
+    if notice == JOB_RESULT_MESSAGE_TYPE:
+        return _job_result_display(details, projected=True) == "hidden"
+    return notice is not None and is_internal_transcript_notice(notice)
+
+
+def projected_job_result(row: dict[str, Any]) -> bool:
+    return (
+        _projected_notice_type(row.get("kind"), row.get("custom_type"), row.get("details"))
+        == JOB_RESULT_MESSAGE_TYPE
     )
+
+
+def _visible_invocation_action(fields: dict[str, Any]) -> Literal["clear", "stamp"] | None:
+    # Interpret only the fields used by the journal's rules. Unknown fields on
+    # a forwarded row must survive version skew.
+    details = fields.get("details")
+    entry = TranscriptEntry(
+        id="",
+        kind=fields.get("kind", "notice"),
+        custom_type=fields.get("custom_type") or "",
+        details=details if isinstance(details, dict) else {},
+        text=str(fields.get("text") or ""),
+        terminal=fields.get("terminal") is True,
+    )
+    if _is_mobile_invocation_user_clear(entry):
+        return "clear"
+    if _is_mobile_invocation_start_candidate(entry):
+        return "clear" if fields.get("invocation_start") is True else "stamp"
+    return None
+
+
+def projected_invocation_edge(rows: Iterable[Any]) -> Literal["open", "clear", "stamp"] | None:
+    """First row that can arm or consume an invocation, in traversal order."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if is_internal_projected_notice(
+            row.get("kind"), row.get("custom_type"), row.get("details")
+        ):
+            if row.get("invocation_start") is True and projected_job_result(row):
+                return "open"
+        elif action := _visible_invocation_action(row):
+            return action
+    return None
+
+
+def visible_projected_rows(rows: Sequence[Any], *, pending: bool = False) -> list[Any]:
+    """Filter old runtime entries and serialized owner pages before budgeting.
+
+    Unlike bookkeeping, a hidden job report can open an invocation. Carry its
+    boundary to visible work just as the journal fold does, without changing
+    the upstream frame other viewers still hold.
+    """
+    visible = []
+    for row in rows:
+        fields = vars(row) if isinstance(row, TranscriptEntry) else row
+        if not isinstance(fields, dict):
+            visible.append(row)
+            continue
+        kind, details = fields.get("kind"), fields.get("details")
+        custom_type = fields.get("custom_type")
+        if is_internal_projected_notice(kind, custom_type, details):
+            if fields.get("invocation_start") is True and projected_job_result(fields):
+                pending = True
+            continue
+        if (
+            projected_job_result(fields)
+            and _job_result_display(details, projected=True) == "warning"
+        ):
+            # Old frames may have clipped the marker off a report, or carried
+            # the command separately in details.label. Rebuild from typed facts.
+            text, warning = _held_job_warning()
+            clean = TranscriptEntry(
+                id=fields.get("id", ""),
+                kind="notice",
+                text=text,
+                details=warning,
+                custom_type=JOB_RESULT_MESSAGE_TYPE,
+                invocation_start=fields.get("invocation_start") is True,
+            )
+            row = clean if isinstance(row, TranscriptEntry) else clean.to_json()
+            fields = vars(clean)
+        if pending and (action := _visible_invocation_action(fields)):
+            if action == "stamp":
+                row = (
+                    replace(row, invocation_start=True)
+                    if isinstance(row, TranscriptEntry)
+                    else {**row, "invocation_start": True}
+                )
+            pending = False
+        visible.append(row)
+    return visible
 
 
 _EPHEMERAL_NESTED_TOOL_CALL_RE = re.compile(r"^(.+):([0-9a-f]{32})\Z")
@@ -3162,6 +3714,7 @@ class ProjectionFold:
 
     def __init__(self, projection: SessionProjection, *, queued_engine: bool = False) -> None:
         self.projection = projection
+        self.fork_point_id: str | None = None
         # Created only when a marked response actually streams. Normal turns
         # continue to append provider deltas without parsing Markdown.
         self._inline_ui_events: InlineUiEvents | None = None
@@ -3237,6 +3790,10 @@ class ProjectionFold:
         # line without restarting a number the producer never restarted either.
         self._activity_started_at: float | None = None
         self._activity_phase: str = ""
+        # Without message_start (mid-reply attach), there is no open row, but
+        # the first delta still identifies the reply. None means not yet known;
+        # an observed end closes that window until a new start.
+        self._attached_message_id: str | None = None
         # The producer's folded PHASE at attach, and its instant when one was
         # stated. The name alone answers a question the fold cannot answer from
         # its own events — "was this phase already running when I arrived?" —
@@ -3272,7 +3829,10 @@ class ProjectionFold:
         # `fold_history` rebuild — the rows it described are gone and the
         # rebuilt tail carries the persisted messages instead, so a surviving
         # entry would point at a row no longer in the transcript.
-        self._pending_user_echoes: dict[str, TranscriptEntry] = {}
+        # Message IDs are strings. For a legacy handle with no ID, use the
+        # row's object identity (an int), never its synthetic wire ID. Only
+        # these still-pending rows are eligible for a text match in the tail.
+        self._pending_user_echoes: dict[str | int, TranscriptEntry] = {}
         # Live execution-invocation boundary tracking: armed on ``AgentStartEvent``
         # unless an idle receipt or idle user prompt already opened the turn
         # immediately beforehand, and consumed by the first newly-appended
@@ -3282,6 +3842,17 @@ class ProjectionFold:
         self._idle_user_opener_pending: bool = False
 
     # -- history -----------------------------------------------------------
+
+    def set_fork_point(self, anchor: str) -> bool:
+        # A commit may land before its message event OR after a painted echo.
+        # Keep the exact ID even if its row is not in this bounded tail yet.
+        self.fork_point_id = anchor
+        row = self._find(anchor)
+        if row is None or row.kind != "user" or row.fork_point:
+            return False
+        row.fork_point = True
+        self._bump()
+        return True
 
     def fold_history(
         self,
@@ -3357,6 +3928,7 @@ class ProjectionFold:
         # replaced wholesale, and the persisted history already carries any
         # message that was really delivered.
         self._open_message_id = None
+        self._attached_message_id = None
         self._pending_user_echoes.clear()
         self._ephemeral_nested_calls.clear()
         self._tool_action_notice_ids.clear()
@@ -3371,6 +3943,8 @@ class ProjectionFold:
         self.projection.transcript_opener_absent = False
         self.projection.transcript_has_older = False
         self.projection.transcript = self._cap_tail(entries)
+        if self.fork_point_id is not None:
+            self.set_fork_point(self.fork_point_id)
         from local_operator.mobile.peer_cycles import retained_peer_graphs
 
         self._peer_retained = retained_peer_graphs(
@@ -3513,7 +4087,12 @@ class ProjectionFold:
         # Typed context metadata is invisible, including to the peer grouping
         # state machine. In particular it must not reset a pending peer cycle.
         if isinstance(event, PeerMessageDeliveredEvent) and (
-            event.custom_type == "session_state" or is_internal_transcript_notice(event.custom_type)
+            event.custom_type == "session_state"
+            or is_internal_transcript_notice(event.custom_type)
+            or (
+                event.custom_type == JOB_RESULT_MESSAGE_TYPE
+                and _job_result_display(event.details) == "hidden"
+            )
         ):
             return
         self._fold_event(event)
@@ -3578,6 +4157,7 @@ class ProjectionFold:
         if isinstance(event, AgentStartEvent):
             p.streaming = True
             self._streaming_ended = False
+            self._attached_message_id = None
             # Mirror Desktop #2318 and ``AgentEndEvent``: if a prior turn never
             # delivered ``AgentEndEvent`` before the next run starts, clear any
             # lingering turn-scoped waiting notices and ephemeral nested eval
@@ -3622,6 +4202,16 @@ class ProjectionFold:
             # `stop_reason` value: the affordance is gated on `=== "aborted"`,
             # so a new token would strip it from every bundle not yet updated.
             p.cut_off = cut_off
+            # MessageEnd precedes the journal append. Only a successful AgentEnd
+            # is held by Session until commit; publishing earlier can latch a
+            # 404 in the phone's immutable image viewer for the entire visit.
+            if not (event.aborted or cut_off or event.error):
+                for message in event.messages:
+                    if isinstance(message, Message) and message.role == "assistant":
+                        if refs := _answer_image_refs(message, self._peer_transcript):
+                            row = self._find(message.id)
+                            if row is not None and row.kind == "assistant":
+                                row.images = refs
             # A turn cut off mid-think ends with a reasoning row still open and
             # no ``message_end`` coming; sealing it here keeps the row from
             # absorbing the NEXT call's fragments ("closes the row" is about
@@ -3678,15 +4268,25 @@ class ProjectionFold:
             elif isinstance(event.message, Message) and event.message.role == "user":
                 self.absorb_user_event(event.message)
         elif isinstance(event, MessageUpdateEvent):
-            if self._open_message_id and event.message.id == self._open_message_id:
+            # Apply the same ownership check to the text and the activity
+            # edge. A late delta must not restart prose on a different reply.
+            if not isinstance(event.message, Message) or event.message.role != "assistant":
+                return
+            owner = self._open_message_id or self._attached_message_id
+            if not event.message.id or (owner is not None and event.message.id != owner):
+                return
+            if owner is None and (event.delta or event.prose_ended):
+                # A seeded history row is already closed. Check once when
+                # binding a startless stream, not on every incoming token.
+                if self._find(event.message.id) is not None:
+                    return
+                self._attached_message_id = event.message.id
+            if event.delta and self._open_message_id:
                 row = self._find(self._open_message_id)
                 if row is not None:
                     # Append the delta; never re-read the whole message — the
                     # delta contract is what makes 30 Hz streaming cheap.
-                    if (
-                        isinstance(event.message, Message)
-                        and event.message._inline_ui_source_version == 1
-                    ):
+                    if event.message._inline_ui_source_version == 1:
                         if self._inline_ui_events is None:
                             from local_operator.session.runtime import inline_ui_egress
 
@@ -3733,6 +4333,8 @@ class ProjectionFold:
             self._inline_ui_events = None
             self._close_reasoning_row()
             self._open_message_id = None
+            if isinstance(event.message, Message) and event.message.role == "assistant":
+                self._attached_message_id = ""  # Closed, not an unknown attach.
         elif isinstance(event, ToolCallComposeEvent):
             # Same rekey the TUI does: the call's real id has arrived for a row
             # opened under an index-derived placeholder, so move the existing
@@ -3972,8 +4574,8 @@ class ProjectionFold:
             # visibly changed on reconnect and gate-on and gate-off renders
             # differed on the summary cell. The stashed args ARE the start
             # frame's args (the stash is written beside the suppression), so
-            # the three paints cannot drift; a fold that attached mid-call has
-            # no stash and keeps the documented no-summary residual.
+            # the three paints cannot drift. With no stash a native file call
+            # can still recover its target from the result below.
             stashed_args = self._tool_args.get(event.tool_call_id)
             if stashed_args is not None:
                 _set_tool_summary(row, event.tool_name, stashed_args)
@@ -4013,10 +4615,11 @@ class ProjectionFold:
             # The live settle twin of the fold's arm above: same args (the
             # stash is still held here — `_tool_details` pops it below), same
             # details, so a watched call and its replay paint one summary.
-            settled_summary = _settled_bridge_summary(
+            settled_summary = _settled_tool_summary(
                 event.tool_name,
                 self._tool_args.get(event.tool_call_id, {}),
                 result.details,
+                summary=row.summary,
                 failed=row.tool_state == "failed",
             )
             if settled_summary is not None:
@@ -4245,8 +4848,7 @@ class ProjectionFold:
         self._append(entry)
         if not self.projection.streaming and not steer:
             self._idle_user_opener_pending = True
-        if message_id:
-            self._pending_user_echoes[message_id] = entry
+        self._pending_user_echoes[message_id or id(entry)] = entry
         self._bump()
 
     def note_nonpeer_delivery(
@@ -4278,6 +4880,10 @@ class ProjectionFold:
         if (
             custom_type == "session_state"
             or is_internal_transcript_notice(custom_type)
+            or (
+                custom_type == JOB_RESULT_MESSAGE_TYPE
+                and _job_result_display(display_details) == "hidden"
+            )
             or cross_session_hidden()
         ):
             return
@@ -4303,8 +4909,13 @@ class ProjectionFold:
             # history fold builds the same line, so live and replay agree.
             text = _bridge_receipt_line(display_details)
         elif custom_type == JOB_RESULT_MESSAGE_TYPE:
-            text, result_details = _job_result_notice(text, display_details or {})
+            source = display_details or {}
+            text, result_details = _job_result_notice(text, source)
+            if not text.strip() and not _has_media_job_result_receipt(source):
+                return
             details.update(result_details)
+        elif custom_type == MONITOR_PROMPT_MESSAGE_TYPE:
+            details.update(_monitor_prompt_details(display_details))
         if custom_type:
             details["custom_kind"] = _compact(custom_type, _NOTICE_CHARS)
         entry = TranscriptEntry(
@@ -4404,13 +5015,6 @@ class ProjectionFold:
         # the registry/tail-scan rules.
         entry = self._pending_user_echoes.pop(message.id, None)
         if entry is None:
-            # No registered echo: either this message came from ANOTHER surface
-            # (the TUI→phone direction this method exists to paint), or the
-            # handle had no id to register. Fall back to the historical tail
-            # scan ONLY for rows the registry does not own, so a legacy handle
-            # keeps its de-dup while a row with an exact event still coming is
-            # never consumed by a colliding neighbour's words.
-            owned = {held.id for held in self._pending_user_echoes.values()}
             # REDELIVERY IS A NO-OP. A row already carrying this message id was
             # reconciled by an earlier delivery of the same event (a relayed
             # stream, a replayed seed); appending it again painted the message
@@ -4419,16 +5023,14 @@ class ProjectionFold:
             # distinct message with the same words is never swallowed.
             if any(row.id == message.id for row in self.projection.transcript):
                 return False
+            # Legacy handles have only the displayed text to match. Consume
+            # their echo once; a repeated prompt from another surface must
+            # never re-key a committed row (including inherited fork history).
             for candidate in reversed(self.projection.transcript[-3:]):
-                if (
-                    candidate.kind in ("user", "steer")
-                    # Stripped text on BOTH sides: the echo row holds what the
-                    # surface paints, the event holds the persisted payload.
-                    and candidate.text == row_text
-                    and candidate.id not in owned
-                ):
-                    entry = candidate
-                    break
+                if candidate.kind in ("user", "steer") and candidate.text == row_text:
+                    entry = self._pending_user_echoes.pop(id(candidate), None)
+                    if entry is not None:
+                        break
         marker = hub_receipt_marker(message)
         marker_body: str | None = None
         marker_facts: dict[str, Any] | None = None
@@ -4449,6 +5051,7 @@ class ProjectionFold:
             # command id (or a synthetic one), and the message id is what later
             # history folds and the web client's list reconciliation agree on.
             entry.id = message.id
+            entry.fork_point = entry.kind == "user" and entry.id == self.fork_point_id
             if entry.kind == "steer":
                 self._note_steer_delivery(entry)
             if marker_body is not None and marker_facts is not None:
@@ -4811,6 +5414,15 @@ class ProjectionFold:
             if isinstance(event.message, Message) and event.message.role == "assistant":
                 self._set_activity(ACTIVITY_PHASE_THINKING, phase=ACTIVITY_PHASE_THINKING)
         elif isinstance(event, MessageUpdateEvent):
+            # The delta has already been appended. A coalesced boundary wins
+            # over it, but can only end this reply's active prose span. Check
+            # the phase, not a tool's freely chosen intent label.
+            if event.prose_ended:
+                if (self._activity_phase or self._attach_phase) == ACTIVITY_PHASE_RESPONDING:
+                    self._set_activity(
+                        ACTIVITY_PHASE_THINKING, phase=ACTIVITY_PHASE_THINKING, restart_clock=True
+                    )
+                return
             # The first text delta is the transition to prose. Only from the
             # model-wait: a running tool's intent outranks narration arriving
             # beside it, and once "responding" it stays until the phase ends.
@@ -4822,7 +5434,7 @@ class ProjectionFold:
             # delta after such an attach is the middle of a phase, not its
             # beginning, and dating it from the attach is the fabricated zero
             # this whole path exists to remove.
-            if event.delta and p.activity in (ACTIVITY_PHASE_THINKING, ""):
+            if event.delta and self._activity_phase in (ACTIVITY_PHASE_THINKING, ""):
                 self._set_activity(
                     ACTIVITY_PHASE_RESPONDING,
                     phase=ACTIVITY_PHASE_RESPONDING,
@@ -4848,7 +5460,7 @@ class ProjectionFold:
             if (
                 isinstance(event.message, Message)
                 and event.message.role == "assistant"
-                and p.activity == ACTIVITY_PHASE_RESPONDING
+                and self._activity_phase == ACTIVITY_PHASE_RESPONDING
             ):
                 self._set_activity(
                     ACTIVITY_PHASE_THINKING, phase=ACTIVITY_PHASE_THINKING, restart_clock=True
@@ -5121,6 +5733,8 @@ class ProjectionFold:
                         text=item.get("text", ""),
                         status=item.get("status", "pending"),  # type: ignore[arg-type]
                         reason=item.get("reason", ""),
+                        active=item.get("active") is True
+                        and item.get("status", "pending") == "pending",
                     )
                     for item in phase.get("items", [])
                 ],
@@ -5662,6 +6276,20 @@ class ProjectionFold:
         self._tool_started_at.pop(tool_call_id, None)
         entry_id = self._tool_rows.pop(tool_call_id, None)
         if entry_id:
+            # A mixed-build ask can look durable at delivery and only reveal
+            # its divert at settle. Never move its steers past later arrivals.
+            order = self.projection.steer_journal_order
+            order.pop(entry_id, None)
+            if entry_id in order.values():
+                replacement = self._steer_anchor(before=entry_id)
+                # Losing a slot cannot undo delivery. Keep live steers in
+                # place by their own id if no durable predecessor survives.
+                live = {row.id for row in self.projection.transcript}
+                self.projection.steer_journal_order = {
+                    sid: (replacement or sid) if anchor == entry_id else anchor
+                    for sid, anchor in order.items()
+                    if sid in live
+                }
             self.projection.transcript = [
                 row for row in self.projection.transcript if row.id != entry_id
             ]
@@ -5683,6 +6311,8 @@ class ProjectionFold:
         return _tool_row_details(args, output, result_details, tool_name=tool_name)
 
     def _append(self, entry: TranscriptEntry) -> None:
+        if entry.kind == "user" and entry.id == self.fork_point_id:
+            entry.fork_point = True
         if _is_mobile_invocation_user_clear(entry):
             self._pending_invocation_start = False
             self._idle_invocation_receipt_pending = False
@@ -5699,11 +6329,9 @@ class ProjectionFold:
             # sit in the dict for the life of the session. A trimmed row's
             # event now paints at the tail, which is the honest rendering — the
             # row it would have upgraded is gone.
-            live = {row.id for row in self.projection.transcript}
+            live = {id(row) for row in self.projection.transcript}
             self._pending_user_echoes = {
-                message_id: row
-                for message_id, row in self._pending_user_echoes.items()
-                if row.id in live
+                key: row for key, row in self._pending_user_echoes.items() if id(row) in live
             }
 
     def _cap_tail(self, entries: list[TranscriptEntry]) -> list[TranscriptEntry]:
@@ -5766,6 +6394,40 @@ class ProjectionFold:
         self.projection.transcript_head_pinned = False
         return tail
 
+    def _is_transient_steer_anchor(self, row: TranscriptEntry) -> bool:
+        if row.kind == "reasoning":
+            return True
+        if row.kind == "notice":
+            return row.details.get("attention") == "user_action"
+        if row.kind == "tool":
+            # Use the retirement registry, not the spelling alone: a certified
+            # peer cycle can restore a durable send with the same nested ID.
+            outer = _outer_eval_call_id(row.tool_call_id)
+            return outer is not None and row.tool_call_id in self._ephemeral_nested_calls.get(
+                outer, ()
+            )
+        return False
+
+    def _steer_anchor(
+        self, *, entry: TranscriptEntry | None = None, before: str | None = None
+    ) -> str | None:
+        rows = reversed(self.projection.transcript)
+        if before is not None:
+            for row in rows:
+                if row.id == before:
+                    break
+        pending = {id(row) for row in self._pending_user_echoes.values()}
+        order = self.projection.steer_journal_order
+        for row in rows:
+            # A delivered steer moves with its anchor. Walk past such echoes
+            # to the durable row itself, never chaining through a moving ID
+            # (including the very steers whose anchor is being removed).
+            if row is entry or id(row) in pending or row.id in order:
+                continue
+            if not self._is_transient_steer_anchor(row):
+                return row.id
+        return None
+
     def _note_steer_delivery(self, entry: TranscriptEntry) -> None:
         """Record where a send-time steer row belongs in JOURNAL order.
 
@@ -5780,29 +6442,18 @@ class ProjectionFold:
         neighbour: undelivered echoes are skipped (they are not in the journal
         yet), and an earlier delivered steer resolves to ITS anchor, so steers
         drained at one boundary share it and keep their send order instead of
-        chaining through each other. First delivery wins (``setdefault``): a
+        chaining through each other. With no durable neighbour a self-id
+        records delivery without moving the row. First delivery wins: a
         replayed event must not re-anchor the row past rows that came since.
         """
         order = self.projection.steer_journal_order
         if entry.id in order:
             return
-        pending = {id(row) for row in self._pending_user_echoes.values()}
-        anchor: str | None = None
-        for row in reversed(self.projection.transcript):
-            if row is entry or id(row) in pending:
-                continue
-            anchor = order.get(row.id, row.id)
-            break
-        if anchor is None:
-            return
+        order[entry.id] = self._steer_anchor(entry=entry) or entry.id
         # Bound the map to rows still in the tail: a trimmed steer can no longer
-        # be moved, so its slot is dead weight. Pruned only here (a delivery is
-        # rare) rather than on every append.
+        # be moved, so prune on delivery rather than on every append.
         live = {row.id for row in self.projection.transcript}
-        self.projection.steer_journal_order = {
-            **{k: v for k, v in order.items() if k in live},
-            entry.id: anchor,
-        }
+        self.projection.steer_journal_order = {k: v for k, v in order.items() if k in live}
 
     def _find(self, entry_id: str | None) -> TranscriptEntry | None:
         if not entry_id:

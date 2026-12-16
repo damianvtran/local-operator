@@ -1,3 +1,12 @@
 {
-  "wire.push_alert.attention_count": "{total, plural, other {{count} cuộc trò chuyện đang chờ bạn}}"
+  "wire.push_alert.attention_count": "{total, plural, other {{count} cuộc trò chuyện đang chờ bạn}}",
+  "wire.push_alert.body_approval_detail": "Cần phê duyệt: {detail}",
+  "wire.push_alert.body_approval_empty": "Cần phê duyệt. Mở để xem xét và cho phép.",
+  "wire.push_alert.body_ask_detail": "Câu hỏi đang chờ: {detail}",
+  "wire.push_alert.body_ask_empty": "Có câu hỏi đang chờ. Mở để trả lời.",
+  "wire.push_alert.body_error_detail": "Lỗi: {detail}",
+  "wire.push_alert.body_error_empty": "Đã dừng do lỗi. Mở để kiểm tra hoặc thử lại.",
+  "wire.push_alert.body_urgent_detail": "Khẩn cấp: {detail}",
+  "wire.push_alert.body_urgent_empty": "Cập nhật khẩn cấp. Mở để xem.",
+  "wire.push_alert.body_urgent_private": "Cập nhật khẩn cấp từ một tác nhân"
 }

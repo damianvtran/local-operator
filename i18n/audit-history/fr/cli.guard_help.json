@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "cli.guard_help",
+  "history_sha256": "cb13d946bccac8f6e8089a0d9e821f7ae7a38669d0ec159e591ec385e8ddb8b9",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "cli.guard_help",
+      "source_sha256": "ee15807776b8335ab03c87e10b1cf4613fd6fc605f72c93715d0f13e220cf917",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (7/7 keys at 14cbac1634c5): infinitive CLI help, U+2019 apostrophes, glossary (dépôt/équipe/agent/compétence/approbation) and verbatim Radient Guard/JSON/ranges verified; 0 findings. Target fr/cli.guard_help.json sha256 c49459553932704dd4fd1e9168926a59b4dae12986ec1ebe447ed184f6002da4."
+    }
+  ]
+}

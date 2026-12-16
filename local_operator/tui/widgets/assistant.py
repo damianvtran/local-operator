@@ -55,6 +55,7 @@ from local_operator.tui.link_markup import autolink_bare_urls
 from local_operator.tui.markdown_theme import brand_markdown_theme
 from local_operator.tui.settings import settings_get
 from local_operator.tui.widgets import _copy_markdown
+from local_operator.tui.widgets.inline_replies import ReplySheet
 from local_operator.tui.widgets.transcript import SPINE_INDENT, TranscriptBlock
 
 #: Reference-link definition line: ``[label]: target`` (TUI-010 refusal).
@@ -479,6 +480,7 @@ class AssistantBlock(TranscriptBlock):
     def __init__(self) -> None:
         super().__init__()
         self.add_class("assistant-block")
+        self.replies: tuple[ReplySheet, ...] = ()
         self._full_text: str = ""
         self.tasks: dict[int, checklist.Marker] = {}
         self.checked: dict[int, bool] = {}
@@ -894,11 +896,14 @@ class AssistantBlock(TranscriptBlock):
         if self._frozen_flat is None or self._frozen_width != width:
             self._frozen_rendered = self._rendered(self._frozen_text)
             self._frozen_flat = flatten(self._frozen_rendered, width, console)
+            self._paint_session_mentions(self._frozen_flat)
             self._frozen_width = width
         tail = self._full_text[len(self._frozen_text) :]
+        tail_flat = flatten(self._rendered(tail), width, console)
+        self._paint_session_mentions(tail_flat)
         rows = self._frozen_flat.copy()
         rows.append("\n")
-        rows.append_text(flatten(self._rendered(tail), width, console))
+        rows.append_text(tail_flat)
         self._paint_ask_marks(rows)
         return rows
 
@@ -1093,6 +1098,7 @@ class AssistantBlock(TranscriptBlock):
             return Text("")
         lane = width if width is not None else self._flat_width()
         rows = flatten(self._rendered(self._full_text), lane, self._flat_console())
+        self._paint_session_mentions(rows)
         self._paint_ask_marks(rows)
         return rows
 
@@ -1127,6 +1133,22 @@ class AssistantBlock(TranscriptBlock):
         from local_operator.tui.ask_ink import style_marks
 
         style_marks(rows, action=self._ask_action)
+
+    def _paint_session_mentions(self, rows: Text) -> None:
+        """Highlight ``[Label](session://<id>)`` spans and strip raw ``session:`` links.
+
+        Runs on flattened rows before concatenation/painting so every valid
+        mention gets contrast-safe syntax highlighting + ``@click`` meta and no
+        raw OSC-8 ``session://`` hyperlink ever leaves the block.
+        """
+        from local_operator.tui.session_ink import style_session_mentions
+
+        style_session_mentions(rows, action=self._session_mention_action)
+
+    @staticmethod
+    def _session_mention_action(session_id: str) -> str | None:
+        """Textual ``@click`` action for a cited session (never Rich ``link=``)."""
+        return f"app.open_session_mention({session_id!r})"
 
     @staticmethod
     def _ask_action(ask_id: str) -> str | None:

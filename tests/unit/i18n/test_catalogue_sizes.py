@@ -71,10 +71,23 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: put hi at 78,277 B, 453 B over; the card is rendered in-process into plain
 #: strings, so the namespace was deferred instead, returning hi to 74,472 B.
 #:
-#: NOT raised for wire.credential_delete (PR #5095): deferring the finished
-#: approval and terminal copy removes 960 B in hi, bringing 78,726 B down
-#: to 77,766 B.
-EAGER_TOTAL_MAX_BYTES = 76 * 1024
+#: Raised 76 -> 80 KiB (81,920 B) on 2026-12-14 (PR #5255): origin/main already
+#: sat at 77,819 B in hi (5 B headroom). Actionable onboarding CTAs grew eager
+#: envelope-identity namespaces wire.errors.auth (+1,123 B in hi) and
+#: wire.errors.desktop (+282 B in hi), which cannot be deferred. Plain-string
+#: wire.providers.connect (1,601 B in hi) was deferred first, leaving hi at
+#: 78,088 B (264 B over 76 KiB) with 3,832 B headroom under 80 KiB.
+#:
+#: NOT raised for wire.voice_lock (PR #5347): its 26 settings-only keys
+#: (5,345 B in hi) put hi at 86,903 B, 4,983 B over 80 KiB. Every key is
+#: rendered in-process by settings_io._t into plain strings for /settings and
+#: /v1/settings with zero envelope-identity consumers, so it was deferred
+#: alongside wire.settings, returning hi to 81,558 B (362 B headroom).
+#:
+#: NOT raised for wire.credential_delete or wire.errors.approval (PR #5095):
+#: both carry in-process rendered strings rather than startup envelope keys, so
+#: they stay deferred and keep hi at its existing eager total.
+EAGER_TOTAL_MAX_BYTES = 80 * 1024
 
 
 def _eager_namespaces(locale: str) -> tuple[str, ...]:
@@ -111,6 +124,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.settings.transcript_display",
         "wire.language_receipts",
         "wire.voice_availability",
+        "wire.voice_lock",
         "wire.harness_import_detail",
         "wire.wakes_supervisor",
         "wire.session_status",
@@ -135,6 +149,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.github",
         "wire.errors.bedrock",
         "wire.login.bedrock",
+        "wire.providers.connect",
         "wire.providers.reauth",
         "wire.errors.sdk_spec",
         "wire.team_integrations",

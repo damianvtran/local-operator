@@ -27,7 +27,9 @@ import { flushSync } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { HttpError, setSessionPin, setSessionTemporary, startSession } from "../api";
 import { AskDock } from "../components/ask-dock";
+import { ReplyDock, ReplyHost } from "../components/inline-replies";
 import { AskChipHostProvider } from "../components/ask-id";
+import { SessionMentionProvider } from "../components/session-mention-pill";
 import { askChipFacts } from "../lib/ask-chip";
 import { AsksSheet } from "../components/asks-sheet";
 import { ModelSheet } from "../components/model-sheet";
@@ -751,6 +753,11 @@ export function SessionScreen({
 	   storage, so it is intact when the sheet closes). Vetoing on it would hide the
 	   sheet from every returning user who ever left a half-written message, which
 	   is the discoverability failure this feature exists to remove. */
+	// A queued Ask preempts a focused inline reply in the composer's layout
+	// effect. Remember who held the keyboard when this frame arrived: by the
+	// passive policy check, that safety blur is not permission to open a modal.
+	const typingOnArrival = answerableAsks.length > 0 && askOpenPolicy.awaiting(sessionId) &&
+		typeof document !== "undefined" && aTextFieldHoldsTheKeyboard();
 	useEffect(() => {
 		if (jobId || !projection || !connected) return;
 		if (!askOpenPolicy.awaiting(sessionId)) return;
@@ -761,7 +768,7 @@ export function SessionScreen({
 			{
 				nowMs: Date.now(),
 				occupied:
-					blocking !== null || aTextFieldHoldsTheKeyboard() || anotherSheetIsOpen(),
+					blocking !== null || typingOnArrival || aTextFieldHoldsTheKeyboard() || anotherSheetIsOpen(),
 				surfaceOpen: asksOpen,
 				outstandingIds: namesEveryOutstanding(projection.asks_open, ids.length) ? ids : null,
 			},
@@ -1005,7 +1012,7 @@ export function SessionScreen({
 					projection={projection}
 					connected={connected}
 				/>
-			) : <>
+			) : <ReplyHost key={sessionId} blocked={!connected || !!blocking || asksOpen || answerableAsks.length > 0}>
 			<Header projection={projection} sessionId={sessionId} connected={connected} ended={ended} gateOpen={gateOpen} setGateOpen={setGateOpen} onOpenSpend={() => setSpendOpen(true)} fitLevel={fitLevel} />
 			{showEmptyState ? (
 				/* A just-started session has no messages yet. An empty scroll
@@ -1022,10 +1029,12 @@ export function SessionScreen({
 					</p>
 				</div>
 			) : (
+				<SessionMentionProvider currentSessionId={sessionId}>
 				<AskChipHostProvider value={chipHost}>
 					<Transcript
 						pid={sessionId}
 						entries={projection.transcript}
+						todos={projection.todos}
 						inlineUi={projection.inline_ui}
 						peerCycles={projection.peer_cycles === 1}
 						headPinned={projection.transcript_head_pinned}
@@ -1053,6 +1062,7 @@ export function SessionScreen({
 						/* The transcript presents inline intent; the composer owns the fixed Stop. */
 					/>
 				</AskChipHostProvider>
+				</SessionMentionProvider>
 			)}
 
 			{/* EVERYTHING BETWEEN THE TRANSCRIPT AND THE COMPOSER sits in ONE slot
@@ -1133,6 +1143,7 @@ export function SessionScreen({
 					{agentsFailed === 0 ? agentsChip : null}
 				</div> : null}
 			</AboveComposerStack>
+			<ReplyDock />
 			<Sheet open={tasksOpen} onClose={() => setTasksOpen(false)} title={messageRuntime.t("relay.chrome.session.tasks_title")}>
 				<TodosPanel todos={projection.todos} sheet />
 			</Sheet>
@@ -1181,7 +1192,7 @@ export function SessionScreen({
 				currentSessionId={sessionId}
 				jumpAsk={askJump}
 			/>
-			</>}
+			</ReplyHost>}
 		</div>
 	);
 }

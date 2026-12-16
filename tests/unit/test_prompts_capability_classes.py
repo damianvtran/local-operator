@@ -162,8 +162,15 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
-    # Verify results warm-context end-of-task check stays gated on workspace.
-    assert "End multi-step tasks with one fast warm-context check" in flat
+    # Verify results reconciliation check stays workspace-gated and lean.
+    assert (
+        "Claim success only when observable; otherwise state the uncertainty. "
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
+    ) in flat
+    assert "On selection/optimization, compare all viable candidates" not in flat
     assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
     assert "keep sequential or single-target work in warm context" in flat
     for marker in _CLASS_GATED_MARKERS:
@@ -837,3 +844,63 @@ async def test_headless_sdk_subagent_reconcile_never_reinjects_absence_notes(
         assert "When the `console` tool is NOT in your tool list" not in child_system
     finally:
         await parent.dispose()
+
+
+def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_1() -> None:
+    """Gen 9 PR 1 invariant: an MCP-only ``automation_pipeline`` session
+    (``no_workspace=True``, ``has_todo=False``, ``no_ask=True``) receives ZERO
+    bytes from the upfront ``todo`` activation or the workspace irreversible-verb
+    discipline sentence, while workspace sessions receive both cleanly."""
+    auto_tools = ["mcp__catalog_search", "mcp__catalog_fetch"]
+    head, inventory, _env, _tail = _blocks(
+        auto_tools,
+        skills_block="",
+        interactive=False,
+        host_has_browser=False,
+        host_has_console=False,
+    )
+    for absent in (
+        'initialize `todo` (`op="init"',
+        "for requests with 3+ distinct requirements",
+        "6+ items or multi-stage work",
+        "Inspect rendered visuals.",
+        "End multi-step tasks with one fast check",
+        "Before finishing multi-step work",
+        "compare all viable candidates before committing",
+        "fully diff saved deliverables against raw sources",
+        "Before destructive actions (`delete`/`terminate`)",
+        "Before irreversible actions (terminate/delete/submit/pay)",
+        "`stop` vs `terminate`",
+    ):
+        assert absent not in head, absent
+        assert absent not in inventory, absent
+    assert inventory == "## Available tools\n\n- mcp__catalog_search\n- mcp__catalog_fetch"
+    assert _seam_faults(head.split("## Session state updates")[0]) == []
+
+    # Positive control: autonomous workspace session with todo gets BOTH cleanly.
+    ws_head = " ".join(
+        _blocks(
+            ["read", "write", "edit", "bash", "todo"],
+            skills_block="",
+            interactive=False,
+            host_has_browser=False,
+            host_has_console=False,
+        )[0].split()
+    )
+    assert (
+        "use `todo` only for 6+ items or multi-stage work, and always batch `todo` calls "
+        "in the same turn as real tool work (never a solo `todo` turn)."
+    ) in ws_head
+    assert "for requests with 3+ distinct requirements" not in ws_head
+    assert (
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
+    ) in ws_head
+    assert "On selection/optimization, compare all viable candidates" not in ws_head
+    assert (
+        "Before destructive actions (`delete`/`terminate`), verify the exact verb "
+        "(`stop` vs `terminate`) against the request."
+    ) in ws_head
+    assert "submit/pay" not in ws_head

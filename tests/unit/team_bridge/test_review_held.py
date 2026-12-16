@@ -724,13 +724,18 @@ def _burst_id(i: int) -> str:
 
 
 def _review_burst(config_dir, store, owner) -> None:
-    """``BURST`` review holds through the screener and the connector's notice hook."""
+    """``BURST`` review holds through the screener and the connector's notice hook.
+
+    Each burst message uses a distinct sender so the burst exercises the
+    inbox-flood / review-notice retirement path without hitting the S-10
+    per-sender 24h ``model_hold`` click-fatigue budget (2 for ``new`` senders).
+    """
 
     from local_operator.team_bridge.connector import conversation as conv
 
     for i in range(BURST):
         mid = _burst_id(i)
-        item = _item(message_id=mid, body=f"ask {i}")
+        item = _item(message_id=mid, body=f"ask {i}", sender=f"acc_burst_{i}")
         held = _screen(config_dir, owner, Runner(DOUBT), item=item)
         assert held.hold_code == "model_hold"
         asyncio.run(

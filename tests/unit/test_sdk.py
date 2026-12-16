@@ -1009,6 +1009,10 @@ async def test_spawn_resume_skips_the_warm_step(
         {"respect_tool_deferral": True},
         {"include_tool_intent": False},
         {"include_resources_catalog": False},
+        {"completion_verification": "auto"},
+        {"completion_verification_strategy": "finisher"},
+        {"completion_verification_effort": "high"},
+        {"completion_screenshot_provider": lambda: None},
         {"approvals": ApprovalPolicy.auto()},
         {"yolo": True, "approvals": ApprovalPolicy.auto()},
         {"mcp_ready_timeout_s": None},
@@ -1345,6 +1349,38 @@ async def test_attach_returns_the_viewer_and_cold_ids_get_a_remedy(
     with pytest.raises(SessionSpecError, match="include_resources_catalog"):
         async with sdk.open_session(
             SessionSpec(include_resources_catalog=False).with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="completion_verification"):
+        async with sdk.open_session(
+            SessionSpec(completion_verification="auto").with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="completion_verification_strategy"):
+        async with sdk.open_session(
+            SessionSpec(completion_verification_strategy="finisher").with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="completion_verification_effort"):
+        async with sdk.open_session(
+            SessionSpec(completion_verification_effort="high").with_resume("abc"),
+            roots=scratch,
+            mode="attach",
+        ):
+            pass
+
+    with pytest.raises(SessionSpecError, match="completion_screenshot_provider"):
+        async with sdk.open_session(
+            SessionSpec(completion_screenshot_provider=lambda: None).with_resume("abc"),
             roots=scratch,
             mode="attach",
         ):

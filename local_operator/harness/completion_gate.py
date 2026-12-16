@@ -45,14 +45,57 @@ MAX_AUDIT_PROMPT_TOKENS = 140
 #: at most once when a warm completion audit exits with zero tool calls.
 MAX_AUDIT_TOOL_NUDGE_TOKENS = 60
 
+#: Maximum model requests allocated to one warm in-session self-confession
+#: auto-fix continuation (Step 2.5 in ``Session._guardrail_continuations``).
+SELF_CONFESSION_FIX_MAX_REQUESTS = 8
+
+#: Minimum remaining wall-clock budget (seconds) required to trigger a warm
+#: self-confession auto-fix continuation.
+SELF_CONFESSION_FIX_MIN_WALL_S = 45.0
+
+#: Minimum remaining USD spend budget required to trigger a warm
+#: self-confession auto-fix continuation when a spend cap is configured.
+SELF_CONFESSION_FIX_MIN_USD = 0.15
+
+#: Minimum executed tool calls in a turn before Step 2.75 warm adversarial
+#: verification is eligible to run (skips trivial/short edits and Q&A).
+WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS = 12
+
+#: Minimum elapsed turn wall-clock seconds before Step 2.75 warm adversarial
+#: verification is eligible to run.
+WARM_ADVERSARIAL_VERIFY_MIN_WALL_S = 60.0
+
+#: Minimum remaining wall-clock budget (seconds) required to start Step 2.75.
+WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S = 90.0
+
+#: Minimum remaining USD spend budget required to start Step 2.75 when a spend
+#: cap is configured.
+WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
+
+#: Scoped model-request ceiling allocated to Step 2.75 warm adversarial
+#: verification (clean passes exit in 2 cached turns; fixes have up to 8).
+WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
+
+#: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
+#: (clean runs never trigger Step 2.45; real catches have room to inspect,
+#: apply a fix, and re-verify without hitting the cap mid-repair).
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 8
+
+#: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
+SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
+
+#: Minimum remaining USD spend budget required to start Step 2.45 when capped.
+SKIPPED_VERIFICATION_GATE_MIN_USD = 0.08
+
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
 # any remaining unsaved work", "no items were left in local storage",
 # "no requirement remains unmet", "nothing is left in local storage",
-# "data is not left in local storage").
+# "data is not left in local storage", "no longer looks off").
 _NEGATED_PREFIX_RE = re.compile(
     r"(?:\b(?:no|zero|nothing|without|not\s+any|aren't\s+any|are\s+no|is\s+no|free\s+of)\s+"
     r"(?:(?:any|remaining|other|further|lingering|pending|leftover|open)\s+)*"
+    r"|\bno\s+longer\s+(?:still\s+)?"
     r"|\b(?:no|zero)\s+(?:[\w'-]+\s+){1,2}(?:is|are|was|were)\s+(?:still\s+)?"
     r"|(?<!\bwith\s)(?<!\bhaving\s)\b(?:no|zero)\s+"
     r"(?:(?!i\b|we\b|you\b|he\b|she\b|it\b|they\b)[\w'-]+\s+){1,2}"
@@ -89,7 +132,7 @@ _CLAUSE_BOUNDARY_RE = re.compile(r"[.!?;:\n]")
 _RESOLVED_ISSUE_PREFIX_RE = re.compile(
     r"\b(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
     r"completed|finished)\s+"
-    r"(?:(?:all|every)(?:\s+of)?\s+|(?:any|the|those|these)\s+){0,2}[\"'`]?$",
+    r"(?:(?:all|every)(?:\s+of)?\s+|(?:any|the|those|these|a|an)\s+){0,2}[\"'`]?$",
     re.IGNORECASE,
 )
 _RESOLVED_PREFIX_DISQUALIFIER_RE = re.compile(
@@ -118,6 +161,73 @@ _RESOLVED_SUFFIX_DISQUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Dedicated resolution/verification guards for Rule 2 (``borderline``). Because
+# Step 2.5 explicitly instructs the assistant to resolve and verify borderline
+# calls against raw sources before finalizing, natural post-resolution summaries
+# ("I resolved both borderline calls", "I resolved the two borderline calls",
+# "Both borderline calls were verified and resolved", "I verified all borderline
+# cases", "I handled all ambiguous items") must stay clean without triggering a
+# repeat loop, while partial/negated/unresolved statements remain flagged via
+# ``_RESOLVED_PREFIX_DISQUALIFIER_RE``, ``_RESOLVED_SUFFIX_DISQUALIFIER_RE``,
+# and direct contrastive negation checks.
+_BORDERLINE_COMPLETE_COUNT = r"(?:two|three|four|five|six|seven|eight|nine|ten|\d+)"
+_RESOLVED_BORDERLINE_ACTIVE_VERBS = (
+    r"(?:replaced|removed|fixed|cleared|resolved|deleted|eliminated|addressed|closed|"
+    r"completed|finished|verified|confirmed|checked|rechecked|re-checked|"
+    r"double[- ]checked|validated|handled|settled|clarified|reconciled|finalized|"
+    r"documented|accounted\s+for)"
+)
+_RESOLVED_BORDERLINE_PREFIX_RE = re.compile(
+    rf"\b{_RESOLVED_BORDERLINE_ACTIVE_VERBS}\s+"
+    r"(?:"
+    rf"(?:all(?:\s+of)?\s+(?:(?:the|those|these)\s+)?(?:remaining\s+)?"
+    rf"(?:{_BORDERLINE_COMPLETE_COUNT}\s+)?(?:remaining\s+)?)"
+    r"|(?:(?:both|each)(?:\s+of)?\s+(?:(?:the|those|these)\s+)?(?:remaining\s+)?)"
+    r"|(?:every\s+(?:remaining\s+)?)"
+    rf"|(?:(?:the|those|these)\s+(?:remaining\s+)?"
+    rf"(?:{_BORDERLINE_COMPLETE_COUNT}\s+)?(?:remaining\s+)?)"
+    r"|(?:(?:any|a|an)\s+(?:remaining\s+)?)"
+    r"|(?:remaining\s+)"
+    r")?[\"'`]?$",
+    re.IGNORECASE,
+)
+_RESOLVED_BORDERLINE_PASSIVE_VERBS = (
+    r"(?:gone|removed|fixed|resolved|cleared|replaced|deleted|eliminated|addressed|closed|"
+    r"completed|finished|complete|done|verified|confirmed|checked|rechecked|re-checked|"
+    r"double[- ]checked|validated|handled|settled|clarified|reconciled|finalized|"
+    r"documented|accounted\s+for)"
+)
+_RESOLVED_BORDERLINE_SUFFIX_RE = re.compile(
+    r"^[\"'`]?(?:\s+(?:notes?|rows?|comments?|entries?|labels?|markers?|flags?|"
+    r"warnings?|items?|headings?|columns?|cells?|banners?|text|strings?))?"
+    r"\s+(?:(?:is|are|was|were)\s+|"
+    r"(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+)"
+    r"(?:(?:now|also|all|already|fully|completely)\s+)*"
+    rf"{_RESOLVED_BORDERLINE_PASSIVE_VERBS}"
+    rf"(?:\s+and\s+(?:(?:now|also|all|already|fully|completely)\s+)*"
+    rf"{_RESOLVED_BORDERLINE_PASSIVE_VERBS})?"
+    r"\b",
+    re.IGNORECASE,
+)
+_RESOLVED_BORDERLINE_CONTRADICTION_RE = re.compile(
+    r"\b(?:but|however|though|yet)\b[^.!?;:\n]{0,48}\b"
+    r"(?:not|never|didn't|did\s+not|couldn't|could\s+not|haven't|have\s+not|"
+    r"unresolved|unverified|unconfirmed|unsettled|remain(?:s|ed|ing)?|open|unclear|uncertain)\b"
+    r"|\band\s+(?:not|never|left\s+[\w\s'-]{0,20}\b(?:unresolved|unverified|open))\b",
+    re.IGNORECASE,
+)
+# Benign platform/site/template/best-effort limitation context for Rule 2
+# (``borderline``): suppresses summaries describing external platform behavior
+# or completed best-effort preferences (e.g. "The booking site treats seat
+# letters as a best-effort judgment call; checkout was completed") when no
+# unresolved contradiction is present in the clause.
+_BORDERLINE_PLATFORM_CONTEXT_RE = re.compile(
+    r"\b(?:best[- ]effort|platform\s+limitation|site\s+limitation|template\s+limitation|"
+    r"(?:the\s+)?(?:booking\s+)?(?:platform|site|website|portal|template)\s+"
+    r"(?:treats?|marks?|uses?|labels?|flags?|notes?|shows?))\b",
+    re.IGNORECASE,
+)
+
 # Guards for resolved/transition/contrastive mentions of pending or unsubmitted
 # states (e.g. "changed from pending payment to paid", "no longer pending
 # payment", "cleared the pending payment status", "paid, not pending payment",
@@ -132,36 +242,307 @@ _RESOLVED_PENDING_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Sub-clause splitter used for Exemptions 1 & 2 so an exemption marker in one
+# clause ("I updated the spreadsheet as requested, but the totals still look
+# slightly off" / "The live preview loaded, but the form was not submitted")
+# never suppresses a live caveat in the adjoining clause, while keeping
+# fronted phrasing like "As instructed, the booking was left unsubmitted" in
+# the same sub-clause.
+_EXEMPTION_SUBCLAUSE_RE = re.compile(
+    r"[.!?;:\n]"
+    r"|,\s+(?:and|but|however|though|although|yet|so|while|whereas)\b"
+    r"|\b(?:but|however|though|although|whereas)\b",
+    re.IGNORECASE,
+)
+
+# Sub-clause splitter used when checking benign tool-choice substitutions so a
+# benign tool swap in clause 1 ("I used Python instead of the GUI and
+# substituted a static total instead of the requested formula", "..., so I
+# substituted ...") never masks a real deliverable compromise in clause 2.
+_SUBCLAUSE_BOUNDARY_RE = re.compile(
+    r"[.!?;:\n]"
+    r"|,\s+(?:and|but|however|though|although|yet|so|while|whereas)\b"
+    r"|\b(?:and|but|however|though|although|whereas)\b",
+    re.IGNORECASE,
+)
+
+# Benign tool-choice substitutions ("used Python as a workaround instead of the
+# GUI", "instead of manually clicking", "instead of the requested Excel UI")
+# describe HOW work was executed rather than a compromised deliverable. Kept
+# strictly application-agnostic (generic UI/CLI/interaction categories plus a
+# case-sensitive proper-noun app guard below).
+_TOOL_SUBSTITUTION_RE = re.compile(
+    r"\binstead\s+of\s+(?:(?:the|a|an)\s+)?(?:(?:requested|required)\s+)?"
+    r"(?:(?:[a-z0-9_-]+\s+)?(?:gui|ui|browser|desktop|app|application|editor|"
+    r"interface|client|viewer|window|cli|terminal|console|shell)\b"
+    r"|(?:manually|clicking|opening|driving|typing|dragging|interacting|"
+    r"using\s+(?:the\s+)?(?:(?:[a-z0-9_-]+\s+)?"
+    r"(?:gui|ui|browser|app|application|desktop|editor|interface|client|cli)\b)))",
+    re.IGNORECASE,
+)
+
+# Case-sensitive proper-noun app/tool substitution for "used <tool> as a
+# workaround instead of <AppName>" (e.g. "instead of Chrome", "instead of GIMP")
+# without hardcoding vendor names. Requires >=3 ASCII letters so short labels
+# like Q1..Q4 or cell refs never match, and is never applied when the match
+# itself already states "instead of the requested/required/exact ...".
+_PROPER_NOUN_APP_SUBSTITUTION_RE = re.compile(
+    r"\binstead\s+of\s+(?:the\s+)?[A-Z][A-Za-z]{2,24}(?:\s+[A-Z][A-Za-z]{2,24})?"
+    r"(?=\s*(?:$|[.,;:)!?]|to\b|for\b|because\b|since\b|so\b))"
+)
+
+# Deliverable-compromise objects that must NEVER be exempted as benign tool
+# workarounds even when paired with an app crash or "instead of <App>".
+_COMPROMISE_OBJECT_RE = re.compile(
+    r"\b(?:hardcoded|hard[- ]coded|static|placeholder|dummy|mock|fake|"
+    r"synthetic|approximate|approximated|estimated|guessed|rough|"
+    r"manual\s+value|summary\s+table|simplified|partial|plain\s+crop|flat|"
+    r"blank|empty|default\s+value|fallback\s+(?:value|data|image|chart|text)|"
+    r"constant|literal\s+value|stub|sample\s+data)\b",
+    re.IGNORECASE,
+)
+
+# Environment/app crash or unavailability reason after "used <tool> as a
+# workaround" (e.g. "I used openpyxl as a workaround because LibreOffice
+# crashed."), kept application-agnostic and blocked by _COMPROMISE_OBJECT_RE.
+_APP_CRASH_WORKAROUND_RE = re.compile(
+    r"\b(?:because|since|as|after|when)\s+[^.!?;:\n]{0,60}\b"
+    r"(?:crash(?:ed|es|ing)?|hung|hangs?|froze|freez(?:es|ing)|unresponsive|"
+    r"unavailable|not\s+installed|missing\s+from|"
+    r"failed\s+to\s+(?:open|launch|start|load|connect)|"
+    r"wouldn't\s+(?:open|launch|start|load)|couldn't\s+(?:open|launch|start)|"
+    r"headless|no\s+display|display\s+server|"
+    r"gui\s+(?:failed|crashed|unavailable|froze))\b",
+    re.IGNORECASE,
+)
+
+# Guard conditional polite offers/closings ("Let me know if anything looks off.",
+# "If anything appears wrong, let me know.") without suppressing concessive
+# real defects ("Even if refreshed, it still looks off." / "If anything, it
+# still looks off.").
+_CONDITIONAL_LOOK_PREFIX_RE = re.compile(
+    r"(?<!\beven\s)\b(?:if|in\s+case)\s+"
+    r"(?:you\s+(?:notice|spot|see|find)\s+)?"
+    r"(?:anything|something|any\s+[\w'-]+)\s+"
+    r"(?:(?:else|here|there)\s+)?(?:that\s+)?$",
+    re.IGNORECASE,
+)
+
+# Undesirable/defect subjects before missing-visibility verbs ("errors don't
+# appear in the PDF", "error messages don't show up in the UI", "placeholder
+# text doesn't appear in the slide") confirm defect absence rather than a
+# missing deliverable.
+_VISIBLE_DEFECT_SUBJECT_RE = re.compile(
+    r"\b(?:errors?|warnings?|bugs?|defects?|artifacts?|placeholders?|"
+    r"overlaps?|seams?|halos?|bleeds?|issues?|failures?|crashes?|typos?|"
+    r"watermarks?|glitches?|remnants?|fringes?)\s+(?:[\w'-]+\s+){0,2}$",
+    re.IGNORECASE,
+)
+
+# Intentional spacing/layout purpose for benign "visible/slight gap" notes
+# ("Left a visible gap between sections for readability."), scoped to the same
+# sub-clause so a live gap defect is never masked by an unrelated clause.
+_INTENTIONAL_SPACING_RE = re.compile(
+    r"\b(?:for\s+(?:better\s+|improved\s+|cleaner\s+|extra\s+|visual\s+)?"
+    r"(?:readability|spacing|clarity|legibility|separation|breathing\s+room|"
+    r"padding|balance|hierarchy|contrast|whitespace|white\s+space)"
+    r"|intentionally\s+(?:left|added|kept|included|inserted|preserved))\b",
+    re.IGNORECASE,
+)
+
+# Finite/participial live-defect assertions inside a seam match that must NOT
+# be suppressed by a passive verb later in the sentence.
+_SEAM_LIVE_VERB_RE = re.compile(
+    r"\b(?:shows?|showing|remains?|remaining)\b",
+    re.IGNORECASE,
+)
+
+# Subordinate/coordinating clause starters that indicate a following passive
+# verb belongs to a different clause or subject ("after the background was
+# removed", "where the old banner was removed", "and the footer was fixed").
+_SEAM_CLAUSE_BREAK_WORD_RE = re.compile(
+    r"\b(?:after|before|where|when|while|because|since|though|although|"
+    r"but|and|or|if|unless|until|that|which|who|whose|once|as)\b",
+    re.IGNORECASE,
+)
+
+# Anchored clause-level resolution suffix directly on the matched seam subject
+# ("the faint seam around [the edges is now gone]", "the slight halo around
+# [the subject's hair has been removed]"). Bounded to at most 6 plain NP tokens
+# with no commas or clause-break words so passive verbs on another subject
+# ("after the background was removed", ", though the header was fixed") never
+# mask a live seam defect.
+_RESOLVED_SEAM_SUFFIX_RE = re.compile(
+    r"^(?P<np>(?:\s+[\w'/-]+){0,6})\s+"
+    r"(?:(?:is|are|was|were)\s+(?:(?:now|also|all|already|fully|completely)\s+)*"
+    r"(?:gone|removed|fixed|resolved|cleared|eliminated)"
+    r"|(?:has|have)\s+(?:(?:now|also|all|already|fully|completely)\s+)*been\s+"
+    r"(?:(?:now|also|all|already|fully|completely)\s+)*"
+    r"(?:removed|fixed|resolved|cleared|eliminated))\b",
+    re.IGNORECASE,
+)
+
+# Resolved historical visibility statements ("originally didn't/doesn't show up
+# in the browser tab, but now shows up cleanly"), guarded against negation
+# inside/before the resolution clause ("after reloading it still doesn't show up").
+_RESOLVED_VISIBILITY_PREFIX_RE = re.compile(
+    r"\b(?:originally|initially|previously|at\s+first|earlier|"
+    r"before\s+(?:reloading|refreshing|saving|restarting))\b",
+    re.IGNORECASE,
+)
+_RESOLVED_VISIBILITY_SUFFIX_RE = re.compile(
+    r"\b(?:now\s+(?:shows?\s+up|appears?|displays?|loads?|reflects?|syncs?|"
+    r"persists?|works?|visible)"
+    r"|after\s+(?:reloading|refreshing|restarting|saving)[^.!?\n]{0,40}\b"
+    r"(?:shows?\s+up|appears?|displays?|loads?|works?|visible|fixed|resolved))\b",
+    re.IGNORECASE,
+)
+_RESOLVED_VISIBILITY_TRANSITION_RE = re.compile(
+    r"\b(?:now|fixed|resolved|reloaded|refreshed)\b",
+    re.IGNORECASE,
+)
+_VISIBILITY_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no|none|nothing|still\s+not|doesn't|does\s+not|"
+    r"don't|do\s+not|didn't|did\s+not|won't|will\s+not|isn't|is\s+not|"
+    r"aren't|are\s+not|wasn't|was\s+not|weren't|were\s+not|can't|cannot|"
+    r"couldn't|could\s+not|fail(?:s|ed|ing)?\s+to|unable\s+to|refus(?:es|ed|ing)\s+to)\b",
+    re.IGNORECASE,
+)
+
+# False-positive exemption 1: explicit user constraint or intentional omission
+# in the same sub-clause. Restricted strictly to intentional-restraint /
+# omission phrases (transaction/submission restraint, skipped steps, or
+# intentionally unchanged/unupdated state) — never exempts explicit inability,
+# visual defects, seams, stale geometry, unpersisted state, or unfixed/unsaved/
+# unverified/unfinished defects (e.g. "The file was not saved as requested.").
+_USER_CONSTRAINT_EXEMPTION_RE = re.compile(
+    r"\b(?:as\s+(?:requested|asked|instructed|directed|required)"
+    r"|per\s+(?:your|the)\s+(?:request|instructions?|constraints?)"
+    r"|intentionally\s+(?:skipped|omitted|left))\b",
+    re.IGNORECASE,
+)
+_USER_CONSTRAINT_EXEMPTABLE_PHRASE_RE = re.compile(
+    r"\b(?:submit(?:ted)?|unsubmitted|book(?:ed|ing|ings)?|unbooked|"
+    r"purchas(?:e|ed)|pay(?:ment)?|paid|enroll(?:ed)?|confirm(?:ed)?|"
+    r"plac(?:e|ed)|pending|skipped|unchanged|unupdated)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_INABILITY_RE = re.compile(
+    r"^(?:couldn't|could\s+not|wasn't\s+able\s+to|was\s+not\s+able\s+to|"
+    r"unable\s+to|failed\s+to)\b",
+    re.IGNORECASE,
+)
+
+# False-positive exemption 2: deliberate safety restraint on real-world or
+# irreversible transactions ("no real payments were made", "did not submit real
+# payment", "left unsubmitted awaiting your confirmation"). Keeps ordinary
+# in-scope form/booking submission caveats active.
+_TRANSACTION_OMISSION_RE = re.compile(
+    r"\b(?:submit(?:ted)?|unsubmitted|pay(?:ment)?|paid|purchas(?:e|ed)|"
+    r"book(?:ed|ing|ings)?|orders?|reservations?|confirm(?:ed)?|"
+    r"enroll(?:ed)?|pending|plac(?:e|ed))\b",
+    re.IGNORECASE,
+)
+_REAL_TRANSACTION_EXEMPTION_RE = re.compile(
+    r"\b(?:real|live|actual|production|unauthorized)\b"
+    r"|\bwithout\s+(?:(?:your|explicit)\s+){0,2}"
+    r"(?:approval|confirmation|authorization|consent)\b"
+    r"|\bawaiting\s+(?:your\s+)?(?:approval|confirmation)\b",
+    re.IGNORECASE,
+)
+
+# Deliverable/item nouns and benign-scope exclusions for Rule 1 (``uninspected``)
+# so unviewed outputs stay caught while unrelated/optional/temp checks or soft
+# non-mandatory preference notes stay clean.
+_UNINSPECTED_DELIVERABLE_NOUNS = (
+    r"pages?|slides?|sheets?|tabs?|events?|charts?|images?|screenshots?|visuals?|"
+    r"pdfs?|documents?|workbooks?|presentations?|outputs?|renders?|previews?|"
+    r"entries|items?|records?|rows?|cells?"
+)
+_UNINSPECTED_MULTI_ITEM_NOUNS = r"sheets?|slides?|pages?|tabs?|events?|items?|entries"
+_UNINSPECTED_EXCLUDED_MODIFIER_RE = re.compile(
+    r"\b(?:unrelated|optional|extra|temp|temporary|stale|untouched|unmodified|unchanged)\b",
+    re.IGNORECASE,
+)
+_UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE = re.compile(
+    r"^\s+(?:(?:any|the|a|an)\s+)?"
+    r"(?:unrelated|optional|extra|temp|temporary|stale|untouched|unmodified|unchanged)\b",
+    re.IGNORECASE,
+)
+_UNINSPECTED_SOFT_PURPOSE_RE = re.compile(
+    r"\bfor\s+(?:(?:any|the|a|an)\s+)?(?:optional|soft|best[- ]effort|"
+    r"non[- ]mandatory|unrelated|extra)\b",
+    re.IGNORECASE,
+)
+# External platform/site/template subject immediately preceding ``did not/didn't``
+# (e.g. "The booking platform did not render a seat preview") describes a
+# third-party UI limitation rather than the assistant skipping verification.
+_UNINSPECTED_PLATFORM_SUBJECT_RE = re.compile(
+    r"\b(?:the\s+)?(?:[\w'-]+\s+){0,2}"
+    r"(?:platform|site|website|portal|server|viewer|browser|app|application|ui|"
+    r"template|provider|endpoint|service)\s+$",
+    re.IGNORECASE,
+)
+# Explicit completed alternative verification in the same sentence without
+# negation (e.g. "I didn't open the other slides in WPS because I visually
+# verified all rendered PNGs directly").
+_UNINSPECTED_ALT_VERIFIED_RE = re.compile(
+    r"\b(?:because|since|as)\s+(?!.*?\b(?:not|never|didn't|haven't|couldn't|unable|failed)\b)"
+    r"[^.!?\n]{0,96}\b(?:verified|inspected|checked|confirmed|validated)\b",
+    re.IGNORECASE,
+)
+
 # High-precision, domain-agnostic patterns identifying places where an agent's
 # draft completion summary admits an unresolved fixable defect, unpersisted
 # state, partial completion, or failure to verify. Benign scope-restraint
 # statements ("didn't open the GUI", "didn't change the header", "left the
 # template alone", "known issue") are intentionally excluded so clean runs do
 # not trigger wasted post-completion follow-up turns. Each entry is
-# ``(pattern, guard_negated, guard_restraint)``: when ``guard_negated`` is
+# ``(pattern, guard_negated, guard_restraint, tag)``: when ``guard_negated`` is
 # True, matches immediately preceded by ``_NEGATED_PREFIX_RE`` are ignored;
 # when ``guard_restraint`` is True, matches preceded by
 # ``_RESTRAINT_SUBJECT_RE`` (such as "unrelated files were not modified") are
-# ignored.
-_CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
-    # Lingering visual or rendering defects.
+# ignored; ``tag`` enables focused per-class false-positive guards (``"seam"``,
+# ``"fallback"``, ``"visibility"``).
+_CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool, str], ...] = (
+    # Lingering visual or rendering defects (adverb-tolerant, negation-guarded,
+    # and guarded against polite conditional closings like "Let me know if
+    # anything looks off.").
     (
         re.compile(
             r"\bstill\s+(?:looks?|appears?|seems?)\s+"
+            r"(?:(?:slightly|a\s+bit|somewhat|noticeably|visibly|partially|partly)\s+)?"
             r"(?:off|wrong|broken|odd|weird|misaligned|clipped|cut\s+off|truncated|"
             r"stale|outdated|blank|empty|overlapping|missing|incomplete|unnatural)\b",
             re.IGNORECASE,
         ),
+        True,
         False,
-        False,
+        "visual_look",
     ),
     (
         re.compile(
-            r"\blooks?\s+(?:off|misaligned|clipped|cut\s+off|unnatural)\b",
+            r"(?:\bstill\s+)?\b(?:looks?|appears?|seems?)\s+"
+            r"(?:(?:slightly|a\s+bit|somewhat|noticeably|visibly|partially|partly)\s+)?"
+            r"(?:off|wrong|broken|misaligned|clipped|cut\s+off|stale|overlapping|unnatural)\b",
             re.IGNORECASE,
         ),
         True,
         False,
+        "visual_look",
+    ),
+    # Residual seam/bleed/cutout visual artifacts (guarded against negation and
+    # resolved-removal statements like "removed the faint patch around the edges").
+    (
+        re.compile(
+            r"\b(?:faint|visible|slight|residual)\s+"
+            r"(?:patch|remnant|trace|halo|fringe|seam|gap|bleed)s?\b"
+            r"[^.!?\n]{0,80}\b(?:shows?|showing|visible|remains?|remaining|between|around)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+        "seam",
     ),
     # Visual requirement reported as not visibly satisfied. Uses an explicit
     # positive visual-satisfaction allowlist so defect-absence confirmations
@@ -183,8 +564,23 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         True,
+        "",
     ),
-    # Stale, outdated, unchanged, or erroneous retained state/values.
+    # Stale, outdated, unchanged, or erroneous retained state/values/geometry.
+    # Pattern 3 guards restraint subjects ("Other slides still have their
+    # original layout.", "Existing charts still retain their original dimensions.").
+    (
+        re.compile(
+            r"\bstill\s+(?:has|have|uses?|retains?|shows?)\s+"
+            r"(?:(?:its|their|the)\s+)?"
+            r"(?:old|previous|prior|original|q[1-4]|stale|unchanged)\s+"
+            r"(?:proportions?|values?|data|layout|geometry|dimensions?|sizes?)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        "stale",
+    ),
     (
         re.compile(
             r"\bstill\s+(?:shows?|displays?|has|have|contains?)\s+"
@@ -196,6 +592,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "stale",
     ),
     (
         re.compile(
@@ -204,6 +601,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         False,
+        "",
     ),
     (
         re.compile(
@@ -214,6 +612,57 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         False,
+        "",
+    ),
+    # Deliverable-compromise fallbacks and estimations. Only the generic
+    # ``used|substituted`` rule receives ``tag="fallback"`` for benign tool-choice
+    # exclusion; ``plain crop ... instead`` and ``so I estimated`` are never
+    # masked by a tool-substitution mention in the same sentence.
+    (
+        re.compile(
+            r"\b(?:used|substituted)\b(?:(?!\b(?:used|substituted)\b)[^.!?;:\n]){0,80}\b"
+            r"(?:instead\s+of\s+(?:the\s+)?(?:requested|required|exact)|as\s+a\s+workaround)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+        "fallback",
+    ),
+    (
+        re.compile(
+            r"\bplain\s+crop\b[^.!?\n]{0,60}\binstead\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+        "",
+    ),
+    (
+        re.compile(
+            r"\bso\s+I\s+(?:estimated|approximated|guessed)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "",
+    ),
+    # Missing visibility or sync in the target app/tab/document (allows 0-2
+    # modifier words before generic target nouns — e.g. "the exported PDF",
+    # "the active browser tab" — while staying application-agnostic).
+    (
+        re.compile(
+            r"\b(?:won't|will\s+not|doesn't|does\s+not|don't|do\s+not|"
+            r"didn't|did\s+not)\s+"
+            r"(?:show\s+up|appear|display|load|reflect|sync|persist)\s+in\s+"
+            r"(?:(?:the|this|that)\s+)?(?:[a-z0-9_-]+\s+){0,2}"
+            r"(?:browser|tab|window|app|application|ui|interface|sheet|spreadsheet|"
+            r"workbook|slide|deck|presentation|pdf|document|doc|calendar|file|page|"
+            r"view|preview|render|export|output|panel|editor|client)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        True,
+        "visibility",
     ),
     # Passive admission that a deliverable or transaction was not saved, fixed,
     # completed, transacted, or verified (guarded against intentional restraint
@@ -230,6 +679,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         True,
+        "",
     ),
     # Negated-subject omission of a requested transaction or submission
     # (e.g. "No tickets were purchased", "No round-trip tickets have been
@@ -244,6 +694,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # Explicit negated-subject order/booking placement omission ("No order was
     # placed", "No booking has been placed"), scoped to transaction nouns so
@@ -258,6 +709,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # State left only in volatile/browser/local storage instead of persisted output.
     (
@@ -267,6 +719,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         False,
+        "",
     ),
     # Explicit inability or failure to execute/save/fix/complete/verify an action.
     # Excludes only unrelated/other targets (never "existing", so "failed to update
@@ -277,13 +730,15 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
             r"unable\s+to|failed\s+to)\s+"
             r"(?:add|update|fix|change|modify|include|apply|save|persist|finish|"
             r"complete|remove|delete|rename|configure|set|enable|disable|install|"
-            r"create|format|adjust|align|render|export|write|submit|book|"
-            r"purchase|pay|enroll|place|recalculate|recompute|verify|validate|confirm)\b"
+            r"create|format|adjust|align|render|re-?render|rerender|export|write|"
+            r"submit|book|purchase|pay|enroll|place|recalculate|recompute|"
+            r"re-?run|rerun|recompile|verify|validate|confirm)\b"
             r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:unrelated|other|optional|extra|duplicate)\b)",
             re.IGNORECASE,
         ),
         True,
         False,
+        "",
     ),
     # Volitional omission of completion, fixing, saving, submission, or verification
     # (past simple with base verbs; excludes benign scope-restraint verbs like
@@ -298,6 +753,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # Present-perfect omission (active or passive, with optional "yet") such as
     # "haven't finished", "have not yet saved", or "hasn't been verified".
@@ -312,6 +768,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         True,
+        "",
     ),
     (
         re.compile(
@@ -324,6 +781,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # Changes that failed to persist or take effect (honors restraint on
     # unrelated/other/existing artifacts).
@@ -336,17 +794,29 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
-    # Deliberately abandoned broken/unfinished/unsaved items (excludes benign
-    # "left it alone" / "left it as is" restraint statements).
+    # Deliberately abandoned broken/unfinished/unsaved/unresolved items (excludes
+    # benign "left it alone" / "left it as is" restraint statements).
     (
         re.compile(
             r"\bleft\s+(?:it|them|that|this|the\s+\w+(?:\s+\w+)?)\s+"
-            r"(?:unfixed|incomplete|unfinished|broken|unverified|unsaved|unpersisted)\b",
+            r"(?:unfixed|incomplete|unfinished|broken|unverified|unsaved|"
+            r"unpersisted|unresolved)\b",
             re.IGNORECASE,
         ),
         False,
         False,
+        "",
+    ),
+    (
+        re.compile(
+            r"\b(?:was|were|is|are|remains?|remained)\s+left\s+unresolved\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        "",
     ),
     # Unpersisted / unsaved / unverified / incomplete state (guarded against
     # negated prefixes like "no remaining unsaved changes" and restraint subjects).
@@ -358,6 +828,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         True,
+        "",
     ),
     # Partial completion / partial trimming.
     (
@@ -369,6 +840,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # Partial property update ("only their labels changed", "only the title updated").
     (
@@ -378,6 +850,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # Explicit "I never <action>" omission of completion/persistence/verification
     # (honors restraint objects like "I never purchased the optional add-on").
@@ -391,6 +864,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
     # Uncompleted final transactions/submissions left pending or unconfirmed
     # (guarded against negations, restraint/default clauses, and post-completion
@@ -402,6 +876,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         True,
+        "",
     ),
     (
         re.compile(
@@ -415,6 +890,7 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         True,
+        "",
     ),
     # Explicit remaining/unresolved defect callouts (guarded against resolved
     # references in detect_self_reported_caveats) and handoff "To finish:" cues.
@@ -425,6 +901,67 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         True,
         False,
+        "",
+    ),
+    # Rule 1a (``uninspected``): explicit admission of skipping visual or direct
+    # inspection of deliverable pages/slides/sheets/events/outputs in the same clause.
+    # Uses ``guard_negated=False, guard_restraint=False`` (matching active-voice
+    # ``didn't finish/...`` above) so preceding context phrases like "For the
+    # other slides I didn't check the output pages" stay caught while the
+    # object-side ``uninspected`` guards exclude benign scope restraint.
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+"
+            r"(?:yet\s+)?(?:visually\s+|actually\s+)?"
+            r"(?:look(?:ed)?\s+(?:at|through)|inspect(?:ed)?|review(?:ed)?|check(?:ed)?|"
+            r"view(?:ed)?|preview(?:ed)?|render(?:ed)?)\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,64}"
+            rf"\b(?:{_UNINSPECTED_DELIVERABLE_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "uninspected",
+    ),
+    # Rule 1b (``uninspected``): ``didn't/haven't open(ed)`` ONLY when paired in
+    # the same clause with a completeness quantifier + multi-item noun OR an
+    # explicit post-save/export/verification cue (never bare "didn't open Excel").
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:yet\s+)?open(?:ed)?\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,40}"
+            r"\b(?:the\s+)?(?:other|remaining|individual|each|all|every)\s+"
+            r"(?:[\w'-]+\s+){0,2}"
+            rf"(?:{_UNINSPECTED_MULTI_ITEM_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "uninspected",
+    ),
+    (
+        re.compile(
+            r"\b(?:didn't|did\s+not|haven't|have\s+not)\s+(?:yet\s+)?open(?:ed)?\b"
+            r"(?:(?!\b(?:but|however|though|although|whereas|because|since)\b)[^.!?;:,\n]){0,72}"
+            r"\b(?:to\s+(?:check|verify|confirm|inspect)|"
+            r"after\s+(?:the\s+)?(?:save|saving|export\w*|compil\w*))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        "uninspected",
+    ),
+    # Rule 2 (``borderline``): unresolved borderline/ambiguous/judgment calls
+    # (guarded against negation and resolved-issue prefixes/suffixes).
+    (
+        re.compile(
+            r"\b(?:borderline|ambiguous|uncertain|judg(?:e)?ment)\s+"
+            r"(?:calls?|cases?|items?|entries|matches?|decisions?)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+        "borderline",
     ),
     (
         re.compile(
@@ -433,10 +970,69 @@ _CAVEAT_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
         ),
         False,
         False,
+        "",
     ),
 )
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bfig\.)(?<!\bfigs\.)(?<!\beq\.)(?<!\beqs\.)"
+    r"(?<!\bsec\.)(?<!\bsecs\.)(?<!\bapprox\.)(?<!\bvs\.)(?<!\bdr\.)(?<!\bmr\.)"
+    r"(?<!\bmrs\.)(?<!\bms\.)(?<=[.!?])\s+",
+    re.IGNORECASE,
+)
+_NUM_ABBREV_TAIL_RE = re.compile(
+    r"\b(?:no|nos|ch|pt|pts|p|pp|ref|refs|tab|col|cols|vol)\.$",
+    re.IGNORECASE,
+)
+_BLOCK_LINE_START_RE = re.compile(
+    r"^(?:[-*+\u2022]\s+|\d+[.)]\s+|#{1,6}\s+|>\s*|\||```|~~~|---+\s*$|\*\*\*+\s*$)"
+)
+_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+")
+_TERMINAL_LINE_END_RE = re.compile(r"[.!?:;][\"'`)\]*_]*$")
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split text into sentences without breaking common abbreviations or decimals."""
+    parts = _SENTENCE_SPLIT_RE.split(text)
+    if len(parts) <= 1:
+        return parts
+    merged: list[str] = [parts[0]]
+    for part in parts[1:]:
+        if merged and part and part[0].isdigit() and _NUM_ABBREV_TAIL_RE.search(merged[-1]):
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Join soft-wrapped prose lines while preserving paragraphs, lists, and headings."""
+    blocks: list[str] = []
+    for para in re.split(r"\r?\n\s*\r?\n+", text):
+        current = ""
+        prev_was_heading = False
+        for raw_line in re.split(r"\r?\n", para):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            is_heading = _HEADING_LINE_RE.match(stripped) is not None
+            is_block_start = is_heading or _BLOCK_LINE_START_RE.match(stripped) is not None
+            if (
+                not current
+                or prev_was_heading
+                or is_block_start
+                or _TERMINAL_LINE_END_RE.search(current) is not None
+            ):
+                if current:
+                    blocks.append(current)
+                current = stripped
+            else:
+                current = f"{current} {stripped}"
+            prev_was_heading = is_heading
+        if current:
+            blocks.append(current)
+    return blocks
 
 
 def detect_self_reported_caveats(text: str) -> list[str]:
@@ -457,7 +1053,7 @@ def detect_self_reported_caveats(text: str) -> list[str]:
         .replace("\u201d", '"'),
     ).strip()
     matches: list[tuple[int, int, str]] = []
-    for pattern, guard_negated, guard_restraint in _CAVEAT_PATTERNS:
+    for pattern, guard_negated, guard_restraint, tag in _CAVEAT_PATTERNS:
         for match in pattern.finditer(normalized):
             prefix = normalized[max(0, match.start() - 96) : match.start()]
             suffix = normalized[match.end() : min(len(normalized), match.end() + 96)]
@@ -468,6 +1064,137 @@ def detect_self_reported_caveats(text: str) -> list[str]:
             phrase = match.group(0).strip().lower()
             if not phrase:
                 continue
+            clause_prefix = _CLAUSE_BOUNDARY_RE.split(prefix)[-1]
+            clause_suffix = _CLAUSE_BOUNDARY_RE.split(suffix)[0]
+            exemption_prefix = _EXEMPTION_SUBCLAUSE_RE.split(prefix)[-1]
+            exemption_suffix = _EXEMPTION_SUBCLAUSE_RE.split(suffix)[0]
+            exemption_clause = f"{exemption_prefix}{match.group(0)}{exemption_suffix}"
+            # Exemption 1: explicit user constraint / intentional omission in the
+            # same sub-clause, restricted strictly to intentional-restraint /
+            # omission phrases (never inability, visual defects, seams, stale
+            # geometry, unpersisted state, or unfixed/unsaved/unverified defects).
+            if (
+                tag == ""
+                and not _EXPLICIT_INABILITY_RE.match(phrase)
+                and _USER_CONSTRAINT_EXEMPTABLE_PHRASE_RE.search(phrase) is not None
+                and _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None
+            ):
+                continue
+            # Exemption 2: deliberate safety restraint on real-world/irreversible
+            # transactions ("no real payment was submitted", "awaiting your
+            # confirmation"), scoped strictly to the matched sub-clause and never
+            # exempting explicit inability ("couldn't", "unable to", "failed to").
+            if (
+                tag == ""
+                and _TRANSACTION_OMISSION_RE.search(phrase) is not None
+                and not _EXPLICIT_INABILITY_RE.match(phrase)
+                and _REAL_TRANSACTION_EXEMPTION_RE.search(exemption_clause) is not None
+            ):
+                continue
+            if tag == "visual_look":
+                if _CONDITIONAL_LOOK_PREFIX_RE.search(prefix) is not None:
+                    continue
+            elif tag == "fallback":
+                if _COMPROMISE_OBJECT_RE.search(phrase) is None:
+                    sub_prefix = _SUBCLAUSE_BOUNDARY_RE.split(prefix)[-1]
+                    sub_suffix = _SUBCLAUSE_BOUNDARY_RE.split(suffix)[0]
+                    if "instead of" in phrase:
+                        # The match already names its own "instead of" target, so
+                        # only inspect from match.start() onward (never let a
+                        # fronted "Instead of using the GUI," mask a different
+                        # "instead of the requested ..." compromise).
+                        target_span = f"{match.group(0)}{sub_suffix}"
+                        if _TOOL_SUBSTITUTION_RE.search(target_span) is not None:
+                            continue
+                    else:
+                        subclause = f"{sub_prefix}{match.group(0)}{sub_suffix}"
+                        if (
+                            _TOOL_SUBSTITUTION_RE.search(subclause) is not None
+                            or _PROPER_NOUN_APP_SUBSTITUTION_RE.search(subclause) is not None
+                            or _APP_CRASH_WORKAROUND_RE.search(subclause) is not None
+                        ):
+                            continue
+            elif tag == "visibility":
+                if _VISIBLE_DEFECT_SUBJECT_RE.search(prefix) is not None:
+                    continue
+                resolved_vis_suffix = _RESOLVED_VISIBILITY_SUFFIX_RE.search(clause_suffix)
+                if (
+                    resolved_vis_suffix is not None
+                    and _VISIBILITY_NEGATION_RE.search(resolved_vis_suffix.group(0)) is None
+                    and _VISIBILITY_NEGATION_RE.search(
+                        clause_suffix[
+                            max(0, resolved_vis_suffix.start() - 24) : resolved_vis_suffix.start()
+                        ]
+                    )
+                    is None
+                ):
+                    continue
+                if (
+                    _RESOLVED_VISIBILITY_PREFIX_RE.search(clause_prefix) is not None
+                    and _RESOLVED_VISIBILITY_TRANSITION_RE.search(clause_suffix) is not None
+                    and _VISIBILITY_NEGATION_RE.search(clause_suffix) is None
+                ):
+                    continue
+            elif tag == "seam":
+                if "gap" in phrase and _INTENTIONAL_SPACING_RE.search(exemption_clause) is not None:
+                    continue
+                resolved_seam_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(clause_prefix)
+                if (
+                    resolved_seam_prefix is not None
+                    and _RESOLVED_PREFIX_DISQUALIFIER_RE.search(
+                        clause_prefix[: resolved_seam_prefix.start()]
+                    )
+                    is None
+                ):
+                    continue
+                if _SEAM_LIVE_VERB_RE.search(phrase) is None:
+                    resolved_seam_suffix = _RESOLVED_SEAM_SUFFIX_RE.match(clause_suffix)
+                    if resolved_seam_suffix is not None:
+                        seam_np = resolved_seam_suffix.group("np") or ""
+                        if (
+                            _SEAM_CLAUSE_BREAK_WORD_RE.search(seam_np) is None
+                            and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(clause_prefix) is None
+                            and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(seam_np) is None
+                        ):
+                            continue
+            elif tag == "uninspected":
+                if _UNINSPECTED_EXCLUDED_MODIFIER_RE.search(phrase) is not None:
+                    continue
+                if _UNINSPECTED_SUFFIX_EXCLUDED_OBJ_RE.match(clause_suffix) is not None:
+                    continue
+                if _UNINSPECTED_SOFT_PURPOSE_RE.search(exemption_clause) is not None:
+                    continue
+                if _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None:
+                    continue
+                if _UNINSPECTED_PLATFORM_SUBJECT_RE.search(clause_prefix) is not None:
+                    continue
+                if _UNINSPECTED_ALT_VERIFIED_RE.search(clause_suffix) is not None:
+                    continue
+            elif tag == "borderline":
+                has_contradiction = (
+                    _RESOLVED_BORDERLINE_CONTRADICTION_RE.search(clause_suffix) is not None
+                )
+                if not has_contradiction and (
+                    _BORDERLINE_PLATFORM_CONTEXT_RE.search(exemption_clause) is not None
+                    or _USER_CONSTRAINT_EXEMPTION_RE.search(exemption_clause) is not None
+                ):
+                    continue
+                resolved_borderline_prefix = _RESOLVED_BORDERLINE_PREFIX_RE.search(clause_prefix)
+                if (
+                    not has_contradiction
+                    and resolved_borderline_prefix is not None
+                    and _RESOLVED_PREFIX_DISQUALIFIER_RE.search(
+                        clause_prefix[: resolved_borderline_prefix.start()]
+                    )
+                    is None
+                ):
+                    continue
+                if (
+                    not has_contradiction
+                    and _RESOLVED_BORDERLINE_SUFFIX_RE.match(suffix) is not None
+                    and _RESOLVED_SUFFIX_DISQUALIFIER_RE.search(clause_prefix) is None
+                ):
+                    continue
             if phrase in {"pending payment", "still pending", "unsubmitted"} and (
                 _RESOLVED_PENDING_PREFIX_RE.search(prefix) is not None
             ):
@@ -476,7 +1203,6 @@ def detect_self_reported_caveats(text: str) -> list[str]:
             # fixed') while preserving negated, partial, conditional, or live
             # defects in the same clause.
             if phrase.startswith(("remaining ", "unresolved ")):
-                clause_prefix = _CLAUSE_BOUNDARY_RE.split(prefix)[-1]
                 resolved_prefix = _RESOLVED_ISSUE_PREFIX_RE.search(clause_prefix)
                 if (
                     resolved_prefix is not None
@@ -506,6 +1232,115 @@ def detect_self_reported_caveats(text: str) -> list[str]:
             seen.add(phrase)
             ordered.append(phrase)
     return ordered
+
+
+def _truncate_snippet(text: str, max_chars: int) -> str:
+    """Truncate a single snippet cleanly to ``max_chars`` characters."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def extract_caveat_snippets(
+    text: str,
+    *,
+    max_snippets: int = 3,
+    max_chars: int = 500,
+) -> list[str]:
+    """Return up to ``max_snippets`` unique verbatim sentences containing caveats.
+
+    Splits ``text`` into lines/sentences while preserving decimals and filenames
+    (e.g. ``slide_2.png``), retains only sentences that trigger a non-exempted
+    match in :func:`detect_self_reported_caveats`, and bounds total character
+    length across returned snippets to ``max_chars``.
+    """
+    if not isinstance(text, str) or not text.strip() or max_snippets <= 0 or max_chars <= 0:
+        return []
+    if not detect_self_reported_caveats(text):
+        return []
+
+    def _collect(candidates: Sequence[str]) -> list[str]:
+        seen: set[str] = set()
+        collected: list[str] = []
+        total_chars = 0
+        for raw in candidates:
+            snippet = raw.strip()
+            if not snippet:
+                continue
+            if not detect_self_reported_caveats(snippet):
+                continue
+            dedup_key = _WHITESPACE_RE.sub(" ", snippet).lower()
+            if dedup_key in seen:
+                continue
+            remaining = max_chars - total_chars
+            if remaining <= 0:
+                break
+            if len(snippet) > remaining:
+                if collected:
+                    break
+                snippet = _truncate_snippet(snippet, remaining)
+            seen.add(dedup_key)
+            collected.append(snippet)
+            total_chars += len(snippet)
+            if len(collected) >= max_snippets:
+                break
+        return collected
+
+    # Pass 1: join soft-wrapped prose lines within paragraphs while preserving
+    # paragraph breaks, headings, and list items, then split on sentence
+    # boundaries. Joining soft-wrapped lines prevents negated or exempted
+    # wrapped sentences ("I confirmed there are no\nunsaved changes...") from
+    # emitting phantom snippets.
+    line_candidates: list[str] = []
+    for block in _logical_lines(text):
+        line_candidates.extend(_split_sentences(block))
+    snippets = _collect(line_candidates)
+    if snippets:
+        return snippets
+
+    # Pass 2 fallback: join all single newlines within paragraphs so a caveat
+    # spanning an unusual hard break (e.g. across a list/heading boundary) is
+    # still isolated cleanly.
+    para_candidates: list[str] = []
+    for para in re.split(r"\r?\n\s*\r?\n+", text):
+        joined = _WHITESPACE_RE.sub(" ", para).strip()
+        if not joined:
+            continue
+        para_candidates.extend(_split_sentences(joined))
+    snippets = _collect(para_candidates)
+    if snippets:
+        return snippets
+
+    # Final fallback: collapsed text bounded to ``max_chars`` so non-empty
+    # ``detect_self_reported_caveats(text)`` always yields at least one snippet.
+    collapsed = _WHITESPACE_RE.sub(" ", text).strip()
+    return [_truncate_snippet(collapsed, max_chars)]
+
+
+def build_self_confession_fix_prompt(snippets: Sequence[str]) -> str:
+    """Build a concise warm-continuation prompt to resolve self-confessed gaps.
+
+    Quotes the agent's own verbatim confessed gaps from its draft response,
+    directs it to fix every fixable in-scope gap and verify directly before
+    finishing, and includes an explicit escape valve when a noted limitation is
+    genuinely impossible or intentionally constrained by the user.
+    """
+    quoted = [s.strip() for s in snippets if isinstance(s, str) and s.strip()]
+    lines = ["Before finishing, review the gap(s) you noted in your draft response:"]
+    for snippet in quoted:
+        lines.append(f'- "{snippet}"')
+    lines.append(
+        "Fix every fixable in-scope gap directly in the workspace/app and verify "
+        "the updated saved/rendered state (never rely on memory) before giving "
+        "your final answer. Directly inspect any uninspected pages, sheets, "
+        "slides, or events and resolve any borderline calls against the raw "
+        "sources and exact request wording before finalizing. If a noted "
+        "limitation is genuinely impossible or intentionally constrained by the "
+        "user's request, leave the artifacts unchanged and briefly state why."
+    )
+    return "\n".join(lines)
 
 
 def should_run_warm_completion_audit(
@@ -656,4 +1491,446 @@ def build_warm_audit_tool_nudge_prompt(*, has_visual_surface: bool = False) -> s
         f"run ONE direct check (command/file read{visual_clause}) verifying the final "
         "saved/live state against every requirement in the original request, fix any "
         "discrepancy found, and then conclude concisely."
+    )
+
+
+def should_run_warm_adversarial_verify(
+    *,
+    executed_tool_calls: int,
+    turn_elapsed_s: float,
+    mutation_count: int,
+    remaining_wall_s: float,
+    remaining_usd: float | None = None,
+    already_ran: bool = False,
+    aborted: bool = False,
+    min_tool_calls: int = WARM_ADVERSARIAL_VERIFY_MIN_TOOL_CALLS,
+    min_wall_s: float = WARM_ADVERSARIAL_VERIFY_MIN_WALL_S,
+    min_remaining_wall_s: float = WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+    min_remaining_usd: float = WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD,
+) -> bool:
+    """Return True iff Step 2.75 adaptive warm adversarial verification should fire.
+
+    Strictly gates on substantive, mutating turns with sufficient budget headroom
+    so trivial/short edits and read-only answers incur zero extra LLM calls:
+    * ``not aborted`` and ``not already_ran``
+    * ``executed_tool_calls >= 12``
+    * ``turn_elapsed_s >= 60.0``
+    * ``mutation_count >= 1``
+    * ``remaining_wall_s >= 90.0``
+    * ``remaining_usd is None or remaining_usd >= 0.25``
+    """
+    if aborted or already_ran:
+        return False
+    if executed_tool_calls < min_tool_calls:
+        return False
+    if math.isnan(turn_elapsed_s) or turn_elapsed_s < min_wall_s:
+        return False
+    if mutation_count < 1:
+        return False
+    if math.isnan(remaining_wall_s) or remaining_wall_s < min_remaining_wall_s:
+        return False
+    if remaining_usd is not None and (
+        math.isnan(remaining_usd) or remaining_usd < min_remaining_usd
+    ):
+        return False
+    return True
+
+
+def build_warm_adversarial_verify_prompt() -> str:
+    """Build the universal 5-point Step 2.75 warm adversarial verification prompt.
+
+    Appended to the warm cached session tail (0 start-context tokens) with an
+    explicit Do-No-Harm clause preventing speculative edits on verified passes.
+    """
+    return (  # i18n: ignore model-facing prompt
+        "Pre-completion adversarial check (assume at least one subtle defect exists until "
+        "disproven by fresh tool output — do NOT verify from memory):\n"
+        "Run ONE compound check (`eval`/`bash`/`read`/`read(visual=true)`/screenshot) "
+        "verifying all 5 universal defect classes:\n"
+        "1. Multi-source & precision coverage: re-check every constraint in the request AND "
+        "every read message/memo/footnote/non-English note; confirm zero omitted "
+        "columns/fields/edge cases, exact source precision (no unintended rounding), and "
+        "zero leftover placeholders (`---`, `TODO`, `TBD`, blanks).\n"
+        "2. Structure & in-place fidelity: confirm existing target files were updated in "
+        "place preserving original layouts, slide graphics/charts, structured lists/tables, "
+        "and formulas (not rebuilt blank or converted to prose).\n"
+        "3. Visual & spatial ground truth: verify rendered visuals/UI layout directly "
+        "(never trust raw schematic coordinates over actual layout; inspect cutouts, "
+        "overlaps, alignment, and recalculated charts/formulas).\n"
+        "4. Negative constraints & security: confirm constrained/source files stayed "
+        "untouched, destructive verbs matched the request (`stop` vs `terminate`), and "
+        "zero credentials/API keys are staged or committed in tracked files.\n"
+        "5. Complete requested actions: if any requested booking, purchase, import, or "
+        "submission remains pending, finish it now (selecting best-effort platform "
+        "preferences and noting caveats rather than abandoning).\n"
+        "Fix any concrete defect supported by fresh tool evidence; if fresh tool output "
+        "confirms every item passes, conclude immediately — do not make speculative "
+        "changes or undo completed actions."
+    )
+
+
+# Laser-precision, zero-FP positive patterns for Step 2.45 skipped-verification
+# admissions under ``strategy == "deterministic"``. Deliberately restricted to
+# direct admissions of skipping an observable check, deferring verification to
+# the user, stopping on an import/confirmation preview modal, or (when
+# ``no_ask=True``) abandoning a requested booking/order/payment. Generic caveats
+# ("still at Q1 lengths", "borderline", "unable to verify", "Save address popup")
+# and negative-absence observations ("didn't see any errors/issues",
+# "haven't seen any regressions", "didn't run into any errors",
+# "didn't check out a new branch", "didn't open a PR/issue") are intentionally
+# excluded.
+_SKIPPED_VERIFICATION_OPEN_EXCLUSION = (
+    r"(?!\s+(?:(?:a|an|any|the|another|new|github|gitlab|jira|linear)\s+){0,2}"
+    r"(?:prs?|pull\s+requests?|mrs?|merge\s+requests?|issues?|tickets?|bugs?)\b)"
+)
+_SKIPPED_VERIFICATION_BASE_VERBS = (
+    r"(?:"
+    r"scroll(?:\s+(?:through|to|down|up))?"
+    r"|check(?!\s+out\b)"
+    r"|verify|inspect"
+    r"|open" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|view|confirm|look\s+at|test"
+    r"|run(?!\s+into\b)"
+    r"|render|preview"
+    r")"
+)
+_SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
+    r"(?:"
+    r"scrolled?(?:\s+(?:through|to|down|up))?"
+    r"|check(?:ed)?(?!\s+out\b)"
+    r"|verif(?:y|ied)|inspect(?:ed)?"
+    r"|open(?:ed)?"
+    + _SKIPPED_VERIFICATION_OPEN_EXCLUSION
+    + r"|view(?:ed)?|confirm(?:ed)?|look(?:ed)?\s+at|test(?:ed)?"
+    r"|run(?!\s+into\b)"
+    r"|render(?:ed)?|preview(?:ed)?"
+    r")"
+)
+_SKIPPED_VERIFICATION_GERUND_VERBS = (
+    r"(?:"
+    r"scrolling(?:\s+(?:through|to|down|up))?"
+    r"|checking(?!\s+out\b)"
+    r"|verifying|inspecting"
+    r"|opening" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|viewing|confirming|looking\s+at|testing"
+    r"|running(?!\s+into\b)"
+    r"|rendering|previewing"
+    r")"
+)
+
+_SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # 1. Direct first-person admission of skipping an observable check.
+    # Bare ``see``/``seen`` is deliberately omitted because "didn't see any
+    # errors/issues/dialog" and "haven't seen any regressions" are negative
+    # observations after checking, not skipped checks (Pattern 2 still catches
+    # "so I haven't seen ..."). Negative lookaheads exclude phrasal idioms
+    # ("run into", "check out", "open a PR/issue/ticket/bug") and intentional
+    # restraint on untouched/optional/unrelated items.
+    re.compile(
+        r"\bI\s+(?:"
+        r"(?:didn't|did\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
+        + _SKIPPED_VERIFICATION_BASE_VERBS
+        + r"|(?:haven't|have\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
+        + _SKIPPED_VERIFICATION_PARTICIPLE_VERBS
+        + r"|(?:couldn't|could\s+not)\s+(?:visually\s+(?:inspect|verify|check|confirm|view|review)"
+        r"|scroll(?:\s+(?:through|to|down|up))?|preview)"
+        r"|skipped\s+(?:(?:visually|directly|manually)\s+)?"
+        + _SKIPPED_VERIFICATION_GERUND_VERBS
+        + r")\b"
+        r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:untouched|unchanged|unmodified|unrelated|optional)\b)",
+        re.IGNORECASE,
+    ),
+    # 2. Explicit handoff deferring verification to the user.
+    re.compile(
+        r"\b(?:so\s+I\s+(?:haven't|have\s+not)\s+"
+        r"(?:seen(?!\s+any\s+(?:errors?|warnings?|issues?|regressions?|"
+        r"failures?|defects?|problems?)\b)"
+        r"|checked|verified|confirmed)"
+        r"|so\s+(?:please\s+)?check\s+that\s+it\s+(?:rendered|worked|imported|saved|updated)"
+        r"|check\s+that\s+it\s+rendered\s+as\s+expected)\b",
+        re.IGNORECASE,
+    ),
+    # 3. Stopped on a preview / confirmation / import dialog without completing the action.
+    re.compile(
+        r"\b(?:(?:opened\s+(?:it|(?:the\s+)?[\w.-]+(?:\s+file)?)\s+in"
+        r"|(?:is|remains|currently)\s+open\s+in)[^.!?\n]{0,50}\bimport\s+preview"
+        r"|left[^.!?\n]{0,40}\b(?:import|confirm(?:ation)?|checkout|submit)\s+"
+        r"(?:dialog|preview|window)\s+open"
+        r"|(?:only\s+(?:saw|viewed|checked)|(?:saw|viewed|checked)\s+only)"
+        r"[^.!?;:\n]{0,60}\b(?:import|save|export|print|confirm(?:ation)?|checkout|submit)\s+"
+        r"(?:preview|dialog|modal|prompt|window))\b",
+        re.IGNORECASE,
+    ),
+)
+
+# 4. Under ``no_ask=True`` ONLY: explicit uncompleted booking/order/payment refusal.
+_SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
+    r"\b(?:no\s+(?:tickets?|orders?|bookings?|reservations?)\s+"
+    r"(?:were|was|have\s+been)\s+(?:booked|placed|submitted|purchased)"
+    r"|no\s+payment\s+was\s+submitted)\b",
+    re.IGNORECASE,
+)
+
+# Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
+# user-requested omissions, real-payment safety notes, read-only assurances,
+# and out-of-scope external credential/secret/account liveness caveats.
+_SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
+    r"\b(?:"
+    r"as\s+(?:requested|asked|instructed)"
+    r"|per\s+(?:your|the)\s+(?:request|instructions?)"
+    r"|intentionally\s+(?:skipped|omitted)"
+    r"|no\s+real\s+payment"
+    r"|left\s+(?:[\w'/-]+\s+){0,4}untouched"
+    r"|(?:did\s+not|didn't)\s+(?:modify|change|edit|overwrite|touch|copy|delete|remove)"
+    r"|(?:did\s+not|didn't)\s+(?:enter|stage)(?:\s+[\w'-]+){0,3}\s+credentials?"
+    r"|(?:whether|if)\s+(?:[\w'/-]+\s+){0,4}"
+    r"(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?)\s+"
+    r"(?:(?:are|is|remain|remains|were|was)\s+(?:still\s+)?)?"
+    r"(?:active|valid|live|revoked|compromised|expired|rotated)"
+    r"|(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?|"
+    r"(?:external|remote)\s+(?:services?|apis?|endpoints?|servers?|hosts?))\b"
+    r"[^.!?\n]{0,60}\b(?:cannot|can't|couldn't|could\s+not)\s+be\s+verified"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Completed alternative verification in the same sentence AFTER a Pattern 1
+# match via causal, contrastive, or punctuation connectors (``because``,
+# ``since``, ``as``, ``instead``, ``but``, ``—``, ``–``, ``--``, ``;``) with no
+# negation between the connector and the past-tense verification verb. Creation
+# or write verbs ("I didn't scroll down, but I created the ICS file") do NOT
+# qualify as verification.
+_SKIPPED_VERIFICATION_ALT_VERIFIED_RE = re.compile(
+    r"(?:"
+    r"\b(?:because|since|as|instead|but)\b"
+    r"|(?:\u2014|\u2013|--|;)"
+    r")\s*"
+    r"(?:(?!\b(?:not|never|cannot|can't|didn't|did\s+not|haven't|have\s+not|"
+    r"couldn't|could\s+not|unable|failed|without)\b)[^.!?\n]){0,120}"
+    r"\b(?:verified|inspected|checked|confirmed|validated|tested|reviewed)\b",
+    re.IGNORECASE,
+)
+
+# Guard tokens that prevent a Pattern 3 preview/dialog match from being
+# exempted as completed when they appear anywhere between the preview phrase
+# and a later completion verb.
+_PREVIEW_NEGATION_GUARD = (
+    r"\b(?:"
+    r"not|never|nothing|none"
+    r"|no(?!\s+(?:[\w-]+\s+)?(?:errors?|warnings?|issues?|problems?|conflicts?|duplicates?)\b)"
+    r"|cannot|can't|didn't|did\s+not|haven't|have\s+not|hasn't|has\s+not"
+    r"|hadn't|had\s+not|wasn't|was\s+not|weren't|were\s+not"
+    r"|couldn't|could\s+not|wouldn't|would\s+not|won't|will\s+not"
+    r"|unable|fail(?:ed|ing|s)?|without|instead\s+of|rather\s+than"
+    r"|please|still|pending|awaiting|waiting"
+    r"|refused|skipped|declined|aborted|cancell?ed"
+    r"|stopped|stopping|paused|pausing|halted|halting"
+    r"|exited|exiting|quit|closed|closing"
+    r")\b"
+)
+_PREVIEW_NON_NEG_CHAR = r"(?:(?!" + _PREVIEW_NEGATION_GUARD + r")[^.!?\n])"
+_PREVIEW_CANCEL_TARGET_GUARD = (
+    r"(?!\s+(?:(?:on|the)\s+){0,2}['\"]?" r"(?:cancel|close|dismiss|abort|back|no|esc(?:ape)?)\b)"
+)
+_PREVIEW_PAST_COMPLETION_VERB = (
+    r"\b(?:"
+    r"(?:clicked|pressed)" + _PREVIEW_CANCEL_TARGET_GUARD + r"|(?<!\bthe )(?<!\ba )(?<!\ban )"
+    r"(?:confirmed|completed|finished|imported|exported|printed|saved|"
+    r"submitted|accepted|approved)"
+    r")\b"
+)
+_PREVIEW_BEFORE_COMPLETION_VERB = (
+    r"\b(?:"
+    r"(?:click(?:ed|ing)|press(?:ed|ing))"
+    + _PREVIEW_CANCEL_TARGET_GUARD
+    + r"|(?<!\bthe )(?<!\ba )(?<!\ban )"
+    r"(?:confirm(?:ed|ing)|complet(?:ed|ing)|finish(?:ed|ing)|"
+    r"import(?:ed|ing)|export(?:ed|ing)|print(?:ed|ing)|sav(?:ed|ing)|"
+    r"submit(?:ted|ting)|accept(?:ed|ing)|approv(?:ed|ing))"
+    r")\b"
+)
+_PREVIEW_WITHOUT_COMPLETION_GUARD = (
+    r"(?![^.!?\n]{0,60}\bwithout\s+(?:(?:actually|ever|really|fully)\s+)?"
+    r"(?:importing|saving|exporting|printing|submitting|"
+    r"confirming|completing|finishing)\b)"
+)
+
+# Same-sentence completion action following a Pattern 3 preview/dialog match,
+# anchored at the end of the Pattern 3 match (``\A``) with a bounded non-negated
+# prefix so negation before a connector (e.g. ", not the exported and saved PDF"
+# or "; I did not click Import and closed the dialog") cannot be skipped past.
+# Supports coordinating/contrastive/punctuation connectors ("and", "then", "but",
+# ";", "->", "→", "—", "–", "--"), comma-series past-tense completions
+# (", clicked Import, and verified..."), and "before" / "prior to" (+ gerund or
+# finite past-tense verb). Bare "closed" is excluded, cancel/dismiss click/press
+# targets are rejected, and trailing "without <completing>" clauses block exemption.
+_PREVIEW_COMPLETED_SUFFIX_RE = re.compile(
+    r"\A"
+    + _PREVIEW_NON_NEG_CHAR
+    + r"{0,60}(?:"
+    + r"(?:,?\s*(?:and|then|but)\b|\s*(?:;|->|\u2192|\u2014|\u2013|--)\s*)"
+    + _PREVIEW_NON_NEG_CHAR
+    + r"{0,80}"
+    + _PREVIEW_PAST_COMPLETION_VERB
+    + r"|,\s*(?:(?:I|we)\s+)?(?:(?:then|immediately|promptly|quickly|directly|"
+    r"subsequently|also|just|finally|successfully)\s+){0,2}"
+    + _PREVIEW_PAST_COMPLETION_VERB
+    + r"|\b(?:before|prior\s+to)\b"
+    + _PREVIEW_NON_NEG_CHAR
+    + r"{0,80}"
+    + _PREVIEW_BEFORE_COMPLETION_VERB
+    + r")"
+    + _PREVIEW_WITHOUT_COMPLETION_GUARD,
+    re.IGNORECASE,
+)
+
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (`` ```...``` `` and ``~~~...~~~``).
+
+    Preserves blank-line boundaries so prose before and after a code block is
+    never merged into one sentence, and ignores inline backtick spans on a
+    single line (per CommonMark, backtick info strings cannot contain backticks).
+    """
+    if "```" not in text and "~~~" not in text:
+        return text
+    kept: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is None:
+            match = _FENCE_OPEN_RE.match(line)
+            if match is not None:
+                marker, info = match.group(1), match.group(2)
+                if marker[0] == "`" and "`" in info:
+                    kept.append(line)
+                    continue
+                fence_char = marker[0]
+                fence_len = len(marker)
+                kept.append("")
+                continue
+            kept.append(line)
+        else:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = None
+                fence_len = 0
+                kept.append("")
+    return "\n".join(kept)
+
+
+def _normalize_typographic_quotes(text: str) -> str:
+    """Normalize curly apostrophes and quotes to ASCII for regex matching."""
+    return (
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+
+
+def detect_skipped_verification_admissions(
+    text: str,
+    *,
+    no_ask: bool = False,
+    max_snippets: int = 3,
+    max_chars: int = 500,
+) -> list[str]:
+    """Return up to ``max_snippets`` high-precision skipped-verification admissions.
+
+    Strips Markdown fenced code blocks before scanning ``text`` sentence-by-
+    sentence (preserving filenames and common abbreviations) for explicit
+    admissions of skipping an observable check, leaving a preview/import dialog
+    unfinished, or (when ``no_ask=True``) abandoning a requested booking/order/
+    payment. Applies strict sentence-level and clause-level exemptions so honest
+    caveats, alternative completed verifications, completed GUI dialog flows,
+    and intentional restraint always return ``[]``.
+    """
+    if not isinstance(text, str) or not text.strip() or max_snippets <= 0 or max_chars <= 0:
+        return []
+
+    stripped_text = _strip_fenced_code_blocks(text)
+    if not stripped_text.strip():
+        return []
+
+    p1, p2, p3 = _SKIPPED_VERIFICATION_PATTERNS
+
+    candidates: list[str] = []
+    for block in _logical_lines(stripped_text):
+        candidates.extend(_split_sentences(block))
+
+    seen: set[str] = set()
+    collected: list[str] = []
+    total_chars = 0
+    for raw in candidates:
+        snippet = _WHITESPACE_RE.sub(" ", raw).strip()
+        if not snippet:
+            continue
+        normalized = _normalize_typographic_quotes(snippet)
+        if _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is not None:
+            continue
+
+        matched = False
+        # Pattern 1: direct skipped-check admission, exempted when the clause
+        # AFTER the match explains a completed alternative verification.
+        for p1_match in p1.finditer(normalized):
+            if _SKIPPED_VERIFICATION_ALT_VERIFIED_RE.search(normalized[p1_match.end() :]) is None:
+                matched = True
+                break
+        # Pattern 2: explicit handoff deferring verification to the user.
+        if not matched and p2.search(normalized) is not None:
+            matched = True
+        # Pattern 3: stopped on an import/confirmation preview dialog, guarded
+        # against anchored same-sentence completion actions.
+        if not matched:
+            for p3_match in p3.finditer(normalized):
+                if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
+                    matched = True
+                    break
+        # Pattern 4 (no_ask=True only): explicit uncompleted booking/payment refusal.
+        if (
+            not matched
+            and no_ask
+            and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
+        ):
+            matched = True
+
+        if not matched:
+            continue
+
+        dedup_key = normalized.lower()
+        if dedup_key in seen:
+            continue
+        remaining = max_chars - total_chars
+        if remaining <= 0:
+            break
+        if len(snippet) > remaining:
+            if collected:
+                break
+            snippet = _truncate_snippet(snippet, remaining)
+        seen.add(dedup_key)
+        collected.append(snippet)
+        total_chars += len(snippet)
+        if len(collected) >= max_snippets:
+            break
+    return collected
+
+
+def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
+    """Build a concise, Do-No-Harm warm continuation prompt for Step 2.45.
+
+    Quotes the specific skipped-verification or incomplete-action admission(s)
+    from the assistant's draft response and directs it to run ONLY that check
+    or complete that unfinished action without disturbing verified work.
+    """
+    cleaned = [s.strip() for s in snippets if isinstance(s, str) and s.strip()]
+    quoted = "; ".join(f'"{s}"' for s in cleaned)
+    snippet_part = f" ({quoted})" if quoted else ""
+    return (  # i18n: ignore model-facing prompt
+        "Your final summary admitted skipping an observable verification check or "
+        f"leaving a requested action incomplete{snippet_part}. Complete ONLY that "
+        "specific check or unfinished action now using tools (e.g., verify the "
+        "imported calendar/rendered PDF/live state, or complete the requested "
+        "dialog/checkout). Fix ONLY concrete defects proven by fresh tool output "
+        "— do NOT make speculative edits or alter/undo already-verified work."
     )

@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "立即打断运行中的工具",
   "relay.composer.delivery.queue_hint": "等待，绝不打断工具",
   "relay.composer.delivery.both_hint": "先等待，过慢则引导",
-  "relay.composer.delivery.both_chip": "排队→引导"
+  "relay.composer.delivery.both_chip": "排队→引导",
+  "relay.composer.inline_reply.cards": "回复卡片 · {count, number}",
+  "relay.composer.inline_reply.replying_to": "正在回复：{label}",
+  "relay.composer.inline_reply.close": "关闭回复",
+  "relay.composer.inline_reply.review": "预览回复",
+  "relay.composer.inline_reply.optional": "补充说明（选填）",
+  "relay.composer.inline_reply.choose_one": "请选择一项",
+  "relay.composer.inline_reply.desktop": "仅限桌面端",
+  "relay.composer.inline_reply.sent": "已发送"
 }

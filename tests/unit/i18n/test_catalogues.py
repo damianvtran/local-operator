@@ -72,6 +72,10 @@ def test_shipped_wire_namespaces_exist() -> None:
         # The phone access settings section (`tunnel.auto_setup_after_login`):
         # the post-sign-in no-spend reconnect's reversible switch.
         "wire.phone_access",
+        # Radient Guard work-safety standing policy settings section
+        # (`guard.work_safety.standing_policy_v1`): local-only defaults; own child
+        # namespace so `wire.settings`' audited source hash stays untouched.
+        "wire.guard_work_safety",
         # The owned "hosting is not configured" cause clause, composed INTO the
         # startup refusals above: without its own key a locale that translates
         # the frame still inherits that one English sentence mid-sentence.
@@ -117,6 +121,10 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.session_status",
         "wire.language_receipts",
         "wire.voice_availability",
+        # Radient Voice Lock Stage A speaker-isolated dictation settings section
+        # (`stt.voice_lock.*`): dedicated child namespace so `wire.settings`
+        # stays byte-identical.
+        "wire.voice_lock",
         "wire.harness_import_detail",
         "wire.wakes_supervisor",
         "wire.settings",

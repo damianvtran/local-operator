@@ -21,7 +21,9 @@ import { isolateTechnicalRuns } from "../lib/bidi";
 import { diagramKey, shouldDrawDiagram } from "../lib/diagram-fence";
 import { DiagramBlock } from "./diagram-block";
 import { AskIdChip } from "./ask-id";
+import { SessionMentionPill } from "./session-mention-pill";
 import { askIdSegments, isAskId } from "../lib/ask-chip";
+import { isSessionScheme, parseSessionHref } from "../lib/session-mentions";
 import { allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
 
 /* ------------------------------------------------------------------ */
@@ -132,7 +134,12 @@ const Prose = memo(function Prose({ text, from }: { text: string; from?: number 
 	</SelectionGuard>;
 });
 
-function renderInline(text: string, from?: number, askChips = false): ReactNode[] {
+function renderInline(
+	text: string,
+	from?: number,
+	askChips = false,
+	sessionChips = false,
+): ReactNode[] {
 	const out: ReactNode[] = [];
 	let last = 0;
 	const prose = (start: number, end: number, isolate: boolean) => {
@@ -188,8 +195,20 @@ function renderInline(text: string, from?: number, askChips = false): ReactNode[
 				</code>,
 			);
 		} else if (linkText !== undefined && href !== undefined) {
-			const safe = /^https?:\/\//i.test(href);
-			if (safe) {
+			const sessionId = sessionChips ? parseSessionHref(href) : null;
+			if (sessionId !== null) {
+				out.push(
+					<SessionMentionPill
+						key={idx}
+						sessionId={sessionId}
+						fallbackLabel={linkText}
+					/>,
+				);
+			} else if (isSessionScheme(href)) {
+				/* Malformed session: target, or sessionChips disabled on an untrusted
+				   surface: render visible label text and drop the target. */
+				out.push(<span key={idx} ref={ref}>{linkText}</span>);
+			} else if (/^https?:\/\//i.test(href)) {
 				out.push(
 					<a
 						key={idx} ref={ref}
@@ -208,7 +227,7 @@ function renderInline(text: string, from?: number, askChips = false): ReactNode[
 		} else if (bold1 !== undefined || bold2 !== undefined) {
 			out.push(
 				<strong key={idx} ref={ref} className="font-semibold">
-					{renderInline(bold1 ?? bold2 ?? "", undefined, askChips)}
+					{renderInline(bold1 ?? bold2 ?? "", undefined, askChips, sessionChips)}
 				</strong>,
 			);
 		} else if (strike !== undefined) {
@@ -224,7 +243,9 @@ function renderInline(text: string, from?: number, askChips = false): ReactNode[
 			   behaviour change this feature has no business making (review m3). */
 			out.push(
 				<em key={idx} ref={ref}>
-					{askChips ? renderInline(italic1 ?? italic2 ?? "", undefined, askChips) : (italic1 ?? italic2)}
+					{askChips || sessionChips
+						? renderInline(italic1 ?? italic2 ?? "", undefined, askChips, sessionChips)
+						: (italic1 ?? italic2)}
 				</em>,
 			);
 		} else {
@@ -519,7 +540,15 @@ export function tableFitsIn(widths: readonly number[], available: number): boole
  * the data is still a table to assistive tech even when the phone shows it as
  * `header: value` lines.
  */
-function MarkdownTable({ lines, askChips = false }: { lines: readonly string[]; askChips?: boolean }) {
+function MarkdownTable({
+	lines,
+	askChips = false,
+	sessionChips = false,
+}: {
+	lines: readonly string[];
+	askChips?: boolean;
+	sessionChips?: boolean;
+}) {
 	const [header, ...rest] = lines;
 	const head = splitTableRow(header ?? "");
 	const rows = rest.map((row) => splitTableRow(row));
@@ -638,7 +667,7 @@ function MarkdownTable({ lines, askChips = false }: { lines: readonly string[]; 
 								{/* `break-words` splits ONLY a token too long to fit a line by
 								    itself (a URL, a hash). An ordinary word always fits, so it
 								    is never cut mid-word. */}
-								<span className="min-w-0 break-words text-ink">{renderInline(row[column] ?? "", undefined, askChips)}</span>
+								<span className="min-w-0 break-words text-ink">{renderInline(row[column] ?? "", undefined, askChips, sessionChips)}</span>
 							</div>
 						))}
 					</div>
@@ -657,7 +686,7 @@ function MarkdownTable({ lines, askChips = false }: { lines: readonly string[]; 
 								key={column}
 								className="border-b border-hairline px-2 py-1 text-start font-semibold text-ink"
 							>
-								{renderInline(head[column] ?? "", undefined, askChips)}
+								{renderInline(head[column] ?? "", undefined, askChips, sessionChips)}
 							</th>
 						))}
 					</tr>
@@ -670,7 +699,7 @@ function MarkdownTable({ lines, askChips = false }: { lines: readonly string[]; 
 									key={column}
 									className="border-b border-hairline px-2 py-1 align-top text-ink-muted last:border-b-0"
 								>
-									{renderInline(row[column] ?? "", undefined, askChips)}
+									{renderInline(row[column] ?? "", undefined, askChips, sessionChips)}
 								</td>
 							))}
 						</tr>
@@ -723,16 +752,16 @@ function TaskItem({ task, children }: { task: ChecklistMarker; children: ReactNo
 	</>;
 }
 
-const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = false, tasks, start = 0, source }: ChecklistProps & {
+const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = false, sessionChips = false, tasks, start = 0, source }: ChecklistProps & {
 	source?: string;
-	block: Block; from?: number; askChips?: boolean;
+	block: Block; from?: number; askChips?: boolean; sessionChips?: boolean;
 }) {
 	const line = (index: number) => renderInline(b.lines[index], from === undefined || index !== b.lines.length - 1
-		? undefined : Math.max(0, from - b.lineStarts[index]), askChips);
+		? undefined : Math.max(0, from - b.lineStarts[index]), askChips, sessionChips);
 	const ref = from !== undefined && b.start >= from ? revealText : undefined;
 	// A new block already fades as a unit; only append inside old blocks needs
 	// an inline effect. A diagram keys itself by source, not its fence position.
-	const inline = (index: number) => ref ? renderInline(b.lines[index], undefined, askChips) : line(index);
+	const inline = (index: number) => ref ? renderInline(b.lines[index], undefined, askChips, sessionChips) : line(index);
 	switch (b.kind) {
 		case "code": {
 			const source = b.lines.join("\n");
@@ -760,7 +789,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = f
 					const task = tasks?.get(start + offset);
 					const indent = source?.slice(source.lastIndexOf("\n", offset - 1) + 1, offset).match(/^[ \t]*/)?.[0].replace(/\t/g, "    ").length ?? 0;
 					return <li key={offset} style={mixed ? {marginInlineStart: `${indent * 0.75 + (task ? 0 : 2.875)}rem`} : undefined} className={task ? "list-none" : undefined}>
-						{task ? <TaskItem task={task}>{renderInline(line.slice(3).trimStart(), undefined, askChips)}</TaskItem> : inline(i)}
+						{task ? <TaskItem task={task}>{renderInline(line.slice(3).trimStart(), undefined, askChips, sessionChips)}</TaskItem> : inline(i)}
 					</li>;
 				})}
 			</List>;
@@ -770,7 +799,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = f
 				{b.lines.map((_, i) => <div key={b.lineStarts[i]}>{inline(i)}</div>)}
 			</div>;
 		case "table":
-			return <MarkdownTable lines={b.lines} askChips={askChips} />;
+			return <MarkdownTable lines={b.lines} askChips={askChips} sessionChips={sessionChips} />;
 		default:
 			return <p ref={ref}>
 				{b.lines.map((_, i) => <span key={b.lineStarts[i]}>
@@ -831,7 +860,7 @@ function diagramOwner(block: Block) {
  * `live` enables opacity effects on an append; the parser (not a clock) handles
  * incomplete Markdown. A final render starts no new effects, and Transcript
  * decides whether the ones already running survived the snapshot boundary. */
-export const Markdown = memo(function Markdown({ text, live = false, askChips = false, tasks, start }: ChecklistProps & { text: string; live?: boolean; askChips?: boolean }) {
+export const Markdown = memo(function Markdown({ text, live = false, askChips = false, sessionChips = false, tasks, start }: ChecklistProps & { text: string; live?: boolean; askChips?: boolean; sessionChips?: boolean }) {
 	const root = useRef<HTMLDivElement>(null);
 	const committed = useRef<ParsedMarkdown | null>(null);
 	const previous = committed.current;
@@ -863,7 +892,7 @@ export const Markdown = memo(function Markdown({ text, live = false, askChips = 
 					diagramSeen.set(owner.source, occurrence + 1);
 					key = owner.keys[occurrence] ??= diagramKey(owner.source, occurrence);
 				}
-				return <MarkdownBlock key={key} block={block} askChips={askChips} tasks={tasks} start={start} source={tasks ? text : undefined}
+				return <MarkdownBlock key={key} block={block} askChips={askChips} sessionChips={sessionChips} tasks={tasks} start={start} source={tasks ? text : undefined}
 					from={i === blocks.length - 1 && block !== previous?.blocks[i] ? from : undefined} />;
 			})}
 		</SelectionGuard>

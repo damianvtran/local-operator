@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "relay.fork_point",
+  "history_sha256": "710a8f2cb810eb09214fb01b7aa02992db24ab274bf67b26c34fa4e4d57a77fd",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "relay.fork_point",
+      "source_sha256": "20ac023136ef76c32eefad97df09667bf2aa6de29bc717ac0e607355ae6432cf",
+      "target_sha256": "925f9b445ba5538d1f9bc639efdd68ae1ab73819271e60f536a550abbe5ee45d",
+      "context_sha256": "97905eaeb5d6254a267969855e35084184d2c616661ea426504d976d7ec6689e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "aded610f75dc",
+        "job": "4a4f7492a49a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "provenance": "Session, job and actual model from the manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "b6bf24964100",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.fork_point.label"
+      ],
+      "note": "R1: 1 new status label. यहाँ से marks the origin. फ़ोर्क keeps the nukta; किया गया is completed passive rather than a polite imperative. Evidence: i18n/audits/evidence/hi/relay.fork_point/fork-point-b6bf24964100/record.json"
+    }
+  ]
+}

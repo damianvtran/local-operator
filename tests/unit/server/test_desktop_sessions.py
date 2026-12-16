@@ -12021,3 +12021,34 @@ async def test_a_cold_snapshot_carries_the_stored_title(tmp_path):
     frontend = snapshot["payload"]["frontend"]["snapshot"]
     assert frontend["conversation_title"] == "Quarterly invoices"
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_session_reader_keeps_older_urgent_notify_on_head_page(tmp_path):
+    """Unscoped DesktopSessions.list() passes high-priority notification sessions as
+    `urgent_off_page` so older conversations needing the user never fall off page 1."""
+    from local_operator.notifications.store import NotificationStore
+
+    sessions_dir = tmp_path / "sessions"
+    urgent_sid = "a00000000001"
+    for index, sid in enumerate((urgent_sid, "b00000000002", "c00000000003", "d00000000004")):
+        folder = sessions_dir / sid
+        folder.mkdir(parents=True, exist_ok=True)
+        ts = 1_000.0 + index * 100.0
+        (folder / "transcript.jsonl").write_text(
+            json.dumps({"role": "user", "content": f"hello {sid}", "timestamp": ts}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(folder / "transcript.jsonl", (ts, ts))
+        os.utime(folder, (ts, ts))
+
+    NotificationStore(tmp_path).notify(
+        urgent_sid, title="Disk full", body_md="Clean up", priority="high"
+    )
+    pool = DesktopSessions(tmp_path)
+    try:
+        page = await pool.list(limit=2)
+    finally:
+        await pool.close()
+    ids = [row["id"] for row in (*page.rows, *page.off_page)]
+    assert urgent_sid in ids, ids

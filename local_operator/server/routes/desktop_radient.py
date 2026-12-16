@@ -239,6 +239,14 @@ def status_ids(body: RadientRequest) -> list[str]:
     return ids
 
 
+_ORG_PREFERENCES = {
+    "org_team_subscription.get",
+    "org_team_subscription.set",
+    "org_auto_sync.get",
+    "org_auto_sync.set",
+}
+
+
 class RadientRequest(Input):
     operation: Literal[
         "account",
@@ -315,6 +323,8 @@ class RadientRequest(Input):
         # A local subscription to new Team publications, not a tenant or link mutation.
         "org_team_subscription.get",
         "org_team_subscription.set",
+        "org_auto_sync.get",
+        "org_auto_sync.set",
         # Ask Radient to email a fresh signup-credit claim link to the account's
         # OWN address (`POST /auth/signup/resend`). ADDITIVE like the org ops: an
         # older server refuses the unknown operation at validation, so the
@@ -477,6 +487,21 @@ class RadientRequest(Input):
             # desktop app by construction, so `_operation_payload` pins it, the
             # same way `visibility=org` is pinned for the org list.
             allowed = {"terms_version", "terms_accepted", "org_name"}
+        elif self.operation == "org_auto_sync.set":
+            from local_operator.hub_org.settings import AUTO_SYNC_FIELDS
+
+            allowed = {*AUTO_SYNC_FIELDS, "expected"}
+            expected = self.payload.get("expected")
+            if (
+                not isinstance(expected, dict)
+                or expected.keys() != set(AUTO_SYNC_FIELDS)
+                or not all(
+                    isinstance(snapshot.get(key), bool)
+                    for snapshot in (self.payload, expected)
+                    for key in AUTO_SYNC_FIELDS
+                )
+            ):
+                raise ValueError("The selection and its prior values require all boolean fields")
         elif self.operation == "org_team_subscription.set":
             allowed = {"enabled"}
             if not isinstance(self.payload.get("enabled"), bool):
@@ -587,7 +612,7 @@ def endpoint(body: RadientRequest) -> tuple[str, str]:
         # `visibility=org` is pinned by `_operation_params` below rather than
         # demanded of every caller's query.
         return "GET", f"/tenants/{body.tenant_id}/agents"
-    if op in {"org_team_subscription.get", "org_team_subscription.set"}:
+    if op in _ORG_PREFERENCES:
         if not body.tenant_id:
             raise ValueError("Choose an organization")
         if not body.account_id:
@@ -1476,13 +1501,18 @@ async def _org_team_subscription(
         membership_active,
         membership_entitles,
     )
-    from local_operator.hub_org.settings import TeamSubscription
+    from local_operator.hub_org.settings import (
+        AUTO_SYNC_FIELDS,
+        SelectionChanged,
+        TeamSubscription,
+    )
     from local_operator.providers.radient_credentials import (
-        resolve_radient_oauth_access,
+        org_oauth_destination_allowed,
+        resolve_desktop_org_access,
     )
 
-    root, hub = config_manager.config_dir, base_url()
-    access = await resolve_radient_oauth_access(root, hub, store=auth.store)
+    root, hub, store = config_manager.config_dir, base_url(), auth.store
+    access = await resolve_desktop_org_access(root, hub, store)
     if access is None or not access.account_id:
         raise _failure(409, "radient_no_credential", NO_CREDENTIAL_MESSAGE)
     # The displayed person is a precondition, not a credential selector. Two
@@ -1505,28 +1535,76 @@ async def _org_team_subscription(
         raise _failure(403, "team_plan_required", _ORG_REFUSAL_MESSAGES["team_plan_required"])
     assert body.tenant_id is not None  # endpoint validation
     pref = TeamSubscription(hub, access.account_id, body.tenant_id)
+
+    def still_signed_in() -> bool:
+        # A second anonymous resolve would rotate to a healthy sibling. Recheck
+        # the original row against live selection, also at the locked replace.
+        row = store.current_local_oauth_credential("radient")
+        return (
+            auth.store is store
+            and base_url() == hub
+            and org_oauth_destination_allowed(hub)
+            and row is not None
+            and (row.id, row.created_at) == (access.credential_id, access.account_created_at)
+            and row.data.get("account_id") == pref.account_id
+        )
+
     if body.operation.endswith(".get"):
-        return {"enabled": await asyncio.to_thread(pref.enabled, root)}
+        selection = await asyncio.to_thread(pref.selection, root)
+        if not still_signed_in():
+            raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
+        return (
+            selection if body.operation == "org_auto_sync.get" else {"enabled": selection["team"]}
+        )
+    if not still_signed_in():
+        raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
 
     async def apply() -> dict[str, Any]:
-        enabled = body.payload["enabled"]
-        if await asyncio.to_thread(pref.set_enabled, root, enabled):
+        changes = (
+            {key: body.payload[key] for key in AUTO_SYNC_FIELDS}
+            if body.operation == "org_auto_sync.set"
+            else {"team": body.payload["enabled"]}
+        )
+
+        try:
+            wake = await asyncio.to_thread(
+                pref.set_selection,
+                root,
+                changes,
+                expected=body.payload.get("expected"),
+                admit=still_signed_in,
+            )
+        except SelectionChanged:
+            # A known no-write is terminal too. Finish the receipt before
+            # rendering the 409 so a lost response can never reapply this edit.
+            return {"conflict": "org_auto_sync_changed"}
+        except PermissionError as error:
+            raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE) from error
+        if wake:
             runner = getattr(request.app.state, "hub_sync", None)
             if runner is not None:
                 runner.wake_org_teams(pref)
             else:
                 from local_operator.hub_org.enrol import prompt_team_sync
 
-                prompt_team_sync(root, refresh=pref)
-        return {"enabled": enabled}
+                prompt_team_sync(root, refresh=pref, desktop_store=store)
+        return changes if body.operation == "org_auto_sync.set" else body.payload
 
     # Re-check membership even on replay and bind the receipt to the account
     # and serving hub, so a recycled request id can't return another login's choice.
-    return await receipts(request).run(
+    result = await receipts(request).run(
         "radient:" + str(body.request_id),
         {**body.model_dump(), "hub": hub, "person": access.account_id},
         apply,
     )
+    if result.get("replayed") and not still_signed_in():
+        raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
+    if body.operation == "org_auto_sync.set":
+        if result.get("conflict") == "org_auto_sync_changed":
+            raise _failure(409, "org_auto_sync_changed", REFUSAL_MESSAGE)
+        # The selection itself is the strict payload, even on receipt replay.
+        return {key: result[key] for key in AUTO_SYNC_FIELDS}
+    return result
 
 
 @router.post("/v1/desktop/radient", response_model=CRUDResponse[Result])
@@ -1543,7 +1621,7 @@ async def radient(
         async with errors(request):
             return reply(await agent_statuses(body, auth))
 
-    if body.operation in {"org_team_subscription.get", "org_team_subscription.set"}:
+    if body.operation in _ORG_PREFERENCES:
         async with errors(request):
             data = await _org_team_subscription(body, request, auth, config_manager)
             return reply({"data": data})
@@ -1620,6 +1698,13 @@ async def radient(
                 "Radient is unavailable or returned an invalid response",
                 cause=type(error).__name__,
             ) from error
+        # Only the successful account read can tell the private Hub which
+        # person the desktop displayed. Other proxy calls may freely rotate.
+        if body.operation == "account" and isinstance(value, dict):
+            result = value.get("result")
+            account = result.get("account") if isinstance(result, dict) else None
+            if isinstance(account, dict) and isinstance(account.get("id"), str):
+                auth.store.observe_desktop_login("radient", token, account["id"])
         stored_key = ""
         if body.operation in {"provision", "application.create"}:
             result = value.get("result", {})

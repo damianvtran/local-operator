@@ -680,6 +680,24 @@ class SkillIndex:
             if not skill.hide and (eligible is None or eligible(skill))
         ]
 
+    async def select_local(
+        self, query: str, *, k: int, eligible: Callable[[Skill], bool]
+    ) -> list[Skill]:
+        """Offline-only advice, even when the primary index is remote or still cold.
+
+        Share the local fallback matrix, not ``select``'s degradation ladder:
+        an untrusted input must neither reach the primary nor force a static
+        listing on failure. Only paths in the task itself can match globs.
+        """
+        if self._local_fallback is None:
+            self._local_fallback = LocalEmbedder()
+        return (
+            await self._select_with_backend(
+                self._local_fallback, query, k, None, use_fallback_matrix=True, eligible=eligible
+            )
+            or []
+        )
+
     @staticmethod
     def _query_embed_kwargs(backend: EmbeddingBackend) -> dict[str, Any]:
         """Interactive timeout/retry kwargs accepted by ``backend.embed``."""

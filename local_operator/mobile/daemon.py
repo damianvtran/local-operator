@@ -629,6 +629,13 @@ def _query_flag(request: Request, name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _StatusAsks:
+    # Only the last successful index reading since THIS full projection. A
+    # replacement frame (even a zero) must retire the old fallback atomically.
+    latest: tuple[int, int] | None = None
+
+
 class SessionEntry:
     """One phone-visible session: its latest projection plus the dial state.
 
@@ -638,7 +645,8 @@ class SessionEntry:
 
     def __init__(self, record: SessionRecord) -> None:
         self.record = record
-        self.projection: SessionProjection | None = None
+        self._projection: SessionProjection | None = None
+        self.status_asks: _StatusAsks | None = None
         # Runtime frames carry row deltas, not replacement snapshots. Keep
         # them beside the projection: a row and its sidecar can arrive in either
         # order, and neither changes the installed-client transcript shape.
@@ -673,6 +681,17 @@ class SessionEntry:
         # ``_connect_phone``, so pure token streaming never calls
         # ``notify_list_changed()``.
         self._last_list_sig: tuple[Any, ...] | None = None
+
+    @property
+    def projection(self) -> SessionProjection | None:
+        return self._projection
+
+    @projection.setter
+    def projection(self, projection: SessionProjection | None) -> None:
+        # Either full-frame source restores authoritative counts, including 0.
+        # Lightweight status updates mutate the existing projection in place.
+        self._projection = projection
+        self.status_asks = None
 
     def live_inline_ui(self) -> dict[str, LiveInlineUiEnvelope]:
         from local_operator.mobile.projection import project_live_inline_ui
@@ -755,6 +774,27 @@ class SessionEntry:
         return self._req_seq
 
 
+def _live_state_of(entry: SessionEntry | None, *, provisional: bool = False) -> str:
+    """Resolve the catalogue ``live_state`` token for a local session entry."""
+    if entry is not None:
+        record = entry.record
+        # The catalogue's own mapping, so the two surfaces cannot disagree about
+        # what a record means. ``wedged`` first: a stopped owner outranks the
+        # busy flag, which may be a stale True from before the beat went quiet.
+        heartbeat = float(getattr(record, "heartbeat_at", 0.0) or 0.0)
+        if heartbeat > 0.0 and time.time() - heartbeat > registry.HEARTBEAT_TIMEOUT_S:
+            return "wedged"
+        if getattr(record, "busy", False):
+            return "busy"
+        if not getattr(record, "detached", False):
+            return "attached"
+        return "idle"
+    if provisional:
+        # The phone-woken window: ranked as the live idle row it is becoming.
+        return "idle"
+    return ""
+
+
 def _rank_row(
     session_id: str,
     *,
@@ -832,26 +872,10 @@ def _rank_row(
     from local_operator.resume import SessionRow
     from local_operator.session.catalog import entry_for
 
-    live_state = ""
-    pending: str | None = None
-    if entry is not None:
-        record = entry.record
-        # The catalogue's own mapping, so the two surfaces cannot disagree about
-        # what a record means. ``wedged`` first: a stopped owner outranks the
-        # busy flag, which may be a stale True from before the beat went quiet.
-        heartbeat = float(getattr(record, "heartbeat_at", 0.0) or 0.0)
-        if heartbeat > 0.0 and time.time() - heartbeat > registry.HEARTBEAT_TIMEOUT_S:
-            live_state = "wedged"
-        elif getattr(record, "busy", False):
-            live_state = "busy"
-        elif not getattr(record, "detached", False):
-            live_state = "attached"
-        else:
-            live_state = "idle"
-        pending = getattr(record, "pending", None) or None
-    if entry is None and provisional:
-        # The phone-woken window: ranked as the live idle row it is becoming.
-        live_state = "idle"
+    live_state = _live_state_of(entry, provisional=provisional)
+    pending: str | None = (
+        getattr(entry.record, "pending", None) or None if entry is not None else None
+    )
     if pending is None and pending_kind:
         # The record has not carried the gate yet (the live projection saw it
         # first). Same vocabulary the catalogue ranks on, so the row is ranked
@@ -1919,6 +1943,8 @@ class SessionTable:
             )
             mtime = row.mtime if row else entry.record.started_at if entry else 0
             background = _advertisable_background(entry)
+            provisional = session_id in self.provisional_active
+            live_state = _live_state_of(entry, provisional=provisional)
             rank, is_active, running = _rank_row(
                 session_id,
                 entry=entry,
@@ -1931,7 +1957,7 @@ class SessionTable:
                 # accepted but has not yet seen register a record. Ranking it as a
                 # live row is what makes it land in Active at once instead of
                 # flashing under Previous until the runtime publishes.
-                provisional=session_id in self.provisional_active,
+                provisional=provisional,
             )
             ranks[session_id] = (rank, is_active)
             out.append(
@@ -2024,6 +2050,9 @@ class SessionTable:
                     ),
                     "ended": ended,
                     "degraded": degraded,
+                    # Additive local liveness state (matching remote summaries)
+                    # so Relay Web and Mobile App detect wedged local sessions.
+                    "live_state": live_state,
                     # WHO opened this conversation, when an agent did — the
                     # frozen three-key object the desktop wire publishes
                     # (``resume.OPENED_BY_KEYS``), or None on every ordinary
@@ -2103,6 +2132,9 @@ class SessionTable:
                     # can keep working through rather than a run held hostage.
                     "asks_open": (p.asks_open if p is not None else None),
                     **({"ask_opened_at_ms": opened} if opened else {}),
+                    # Cache-only provenance, removed by _list_frame. Tie it to
+                    # THIS row, not a later poll or a namesake generation.
+                    **({"_status_only": entry.status_asks} if entry and entry.status_asks else {}),
                 }
             )
         # THE SHARED RANK, straight from ``_rank_row`` — not a key re-derived
@@ -3041,6 +3073,7 @@ def _durable_projection(
             state.capped_has_older = projection.transcript_has_older
             state.capped_head_pinned = projection.transcript_head_pinned
             state.capped_opener_absent = projection.transcript_opener_absent
+    _mark_local_fork_point(directory, projection.transcript)
     #: Turn supplements (memo §3.1 row 18): the durable rows are CUSTOM entries,
     #: which fold_history (messages only) never sees, so the sibling map is
     #: copied from the durable fold's own per-anchor collection. Old app builds
@@ -3368,7 +3401,9 @@ def _lapsed_window(config_dir: Path) -> int:
     return lapsed_visible_ms(config_dir, poll_now=True)
 
 
-def _notifications_block(sessions: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+def _notifications_block(
+    sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
+) -> dict[str, Any] | None:
     """The list payload's ``notifications`` block: the inbox badge, one read.
 
     A SIBLING of ``unread`` on the list payload, for that block's own reason: a
@@ -3391,20 +3426,32 @@ def _notifications_block(sessions: list[dict[str, Any]] | None = None) -> dict[s
 
     try:
         root = config_dir()
-        asks = inbox.open_asks(root)
+        unreadable: set[str] = set()
+        asks = inbox.open_asks(root, unreadable=unreadable)
         block = dict(inbox.counts(root, asks=asks))
         if sessions is not None:
             # Enrich the frame's copies, not the cached list or badge aggregate.
             # A lost notification decoration cannot suppress a valid badge.
             try:
-                counts, opened, notified = inbox.session_attention(root, asks)
+                counts, opened, notified, urgent = inbox.session_attention_with_urgent(root, asks)
                 for row in sessions:
                     if row.get("locality") == "remote":
                         continue
                     sid = row["session_id"]
                     if sid in notified:
                         row["agent_unread_at_ms"] = notified[sid]
-                    if sid in counts and row.get("asks_open") is None:
+                    if sid in urgent:
+                        row["agent_urgent_at_ms"] = urgent[sid]
+                    if sid in unreadable:
+                        continue
+                    if status_only and sid in status_only and "asks_open" in row:
+                        # The unwatched projection's tally and clock are frozen
+                        # at its last full frame. The same index read that feeds
+                        # the badge knows about arrivals, answers and deadlines.
+                        row["asks_open"] = counts.get(sid, 0)
+                        row.pop("ask_opened_at_ms", None)
+                        status_only[sid].latest = (row["asks_open"], opened.get(sid, 0))
+                    elif sid in counts and row.get("asks_open") is None:
                         # A cold conversation can still own a durable ask. Live
                         # counts (including zero) are authoritative when present.
                         row["asks_open"] = counts[sid]
@@ -3418,9 +3465,11 @@ def _notifications_block(sessions: list[dict[str, Any]] | None = None) -> dict[s
         return None
 
 
-def _notifications_frame(sessions: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+def _notifications_frame(
+    sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
+) -> dict[str, dict[str, Any]]:
     """The frame's inbox key, present only when the store could be read."""
-    block = _notifications_block(sessions)
+    block = _notifications_block(sessions, status_only)
     return {} if block is None else {"notifications": block}
 
 
@@ -3582,6 +3631,7 @@ def _entry_list_sig(entry: SessionEntry) -> tuple[Any, ...]:
         bool(p.pending),
         p.pending.kind if p.pending else "",
         p.pending_count,
+        entry.status_asks is not None,
         p.asks_open,
         _open_ask_time(p),
         bool(p.asks),
@@ -3814,6 +3864,8 @@ def _apply_status_meta(entry: Any, meta: Any) -> bool:
     if not isinstance(meta, dict) or entry.projection is None:
         return False
     entry.last_frame_at = time.monotonic()
+    if getattr(entry, "status_asks", None) is None:
+        entry.status_asks = _StatusAsks()
     proj = entry.projection
     proj.heartbeat_stale = False
     if "streaming" in meta:
@@ -3843,13 +3895,76 @@ def _apply_status_meta(entry: Any, meta: Any) -> bool:
 
 
 def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> SessionProjection:
-    """The daemon's rebuild seam: the shared wire-types rebuild, plus the
-    opening-user-message pin (a DAEMON-side repair for older sessions — see
-    :func:`_pin_opening_user_message`), which no other consumer wants."""
+    """Rebuild a local dial frame with daemon-only repairs for older senders."""
+    from local_operator.mobile.projection import (
+        projected_job_result,
+        visible_projected_rows,
+    )
     from local_operator.mobile.types import _projection_from_json as _rebuild
 
+    # Only the local dial's worker thread may reconcile with local history. An
+    # older runtime stripped receipt metadata from *all* job notices, including
+    # media. Match stable IDs in one cached display tail, never by position,
+    # preview text or a scan per notice. Keep live-only invocation stamps.
+    rows = data.get("transcript")
+    if (
+        data.get("session_id") == record.session_id
+        and isinstance(rows, list)
+        and any(projected_job_result(row) for row in rows)
+    ):
+        from local_operator.mobile.remote_sessions import (
+            _legacy_seed_anchor,
+            _seed_cursor,
+            _splice_seed_history,
+        )
+
+        facts = {"job_status", "job_held", "media_result", "material", "content_type"}
+        stripped = {
+            index: cursor
+            for index, row in enumerate(rows)
+            if projected_job_result(row)
+            and facts.isdisjoint(row.get("details") or {})
+            and (cursor := _seed_cursor(row))
+        }
+        if stripped:
+            tail, _ = _history_page(
+                record.session_id, None, PROJECTION_TRANSCRIPT_LIMIT, durable_only=False
+            )
+            receipts = {entry.id: entry for entry in tail if projected_job_result(vars(entry))}
+            rows = list(rows)
+            for index, cursor in stripped.items():
+                if receipt := receipts.get(cursor):
+                    recovered = receipt.to_json()
+                    if rows[index].get("invocation_start") is True:
+                        recovered["invocation_start"] = True
+                    rows[index] = recovered
+
+        # A pin predates has_older and isn't itself a usable tail cursor. If
+        # filtering stranded it, page from the raw window, as on a mesh owner.
+        visible = visible_projected_rows(rows)
+        data = {**data, "transcript": visible}
+        pinned = data.get("transcript_head_pinned")
+        anchor = _legacy_seed_anchor(rows, visible, head_pinned=pinned)
+        if anchor is not None and (pinned or data.get("transcript_has_older")):
+            page, more = _history_page(
+                record.session_id, anchor.before, anchor.limit, durable_only=False
+            )
+            if page:
+                data = _splice_seed_history(
+                    data,
+                    _history_response(page, more),
+                    pinned=anchor.pinned,
+                    limit=anchor.limit,
+                )
     projection = _rebuild(data, record)
     _pin_opening_user_message(projection, record)
+    # A still-running older owner has no stamp. Repair only the LOCAL dial,
+    # after pinning; mesh frames share the serializer but not our provenance.
+    sid = record.session_id
+    if projection.session_id == sid and sid not in ("", ".", "..") and Path(sid).name == sid:
+        from local_operator.paths import config_dir
+
+        _mark_local_fork_point(config_dir() / "sessions" / sid, projection.transcript)
     return projection
 
 
@@ -3951,6 +4066,25 @@ def _pin_opening_user_message(projection: SessionProjection, record: SessionReco
         return
 
 
+def _mark_local_fork_point(directory: Path, rows: list[Any]) -> None:
+    """Apply owner evidence on a worker, before capping, digesting or diffing.
+
+    The list belongs to this response, but its entries can be shared with the
+    durable fold. Replace only changed rows, retaining verified page cuts.
+    """
+    from dataclasses import replace
+
+    from local_operator.session.fork_point import fork_point_id
+
+    if not rows:
+        return
+    anchor = fork_point_id(directory)
+    for index, row in enumerate(rows):
+        marked = anchor is not None and row.kind == "user" and row.id == anchor
+        if row.fork_point is not marked:
+            rows[index] = replace(row, fork_point=marked)
+
+
 def _transcript_entry_json(entry: Any) -> dict[str, Any]:
     """Serialize one mobile TranscriptEntry for the history payload."""
     return entry.to_json()
@@ -3970,7 +4104,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     from local_operator.harness.rows import completion_notice, retained_failure_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
-        is_internal_projected_notice,
+        visible_projected_rows,
     )
     from local_operator.mobile.types import TranscriptEntry, advance_received_age
 
@@ -3988,15 +4122,9 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     # existed. Put the same display filter on its way out, before frame budgeting
     # and SSE digesting, without changing the retained upstream projection.
     historical = None if projection.streaming else retained_failure_notice(projection.attention)
-    visible = []
-    for row in projection.transcript:
-        if is_internal_projected_notice(row.kind, row.custom_type, row.details):
-            continue
-        visible.append(row)
-        # Deduplicate on the existing frame pass. A live row with this identity
-        # already represents the failure; never search durable history for it.
-        if historical is not None and row.id == historical[0]:
-            historical = None
+    visible = visible_projected_rows(projection.transcript)
+    if historical is not None and any(row.id == historical[0] for row in visible):
+        historical = None
     if historical is not None:
         earlier_anchor, label = historical
         visible.append(
@@ -4004,7 +4132,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
                 id=earlier_anchor, kind="notice", text=label, details={"severity": "error"}
             )
         )
-    if historical is not None or len(visible) != len(projection.transcript):
+    if visible != projection.transcript:
         projection = copy.copy(projection)
         projection.transcript = visible
     data, degraded = cap_projection_frame(projection)
@@ -5077,7 +5205,10 @@ def _history_page(
             from local_operator.mobile.durable import journal_rows_page
 
             canonical = journal_rows_page(directory, before_id=before, limit=limit)
-            return canonical if canonical is not None else (_ResetPage("cursor not found"), False)
+            if canonical is None:
+                return _ResetPage("cursor not found"), False
+            _mark_local_fork_point(directory, canonical[0])
+            return canonical
         state = _durable_fold_cache().load(directory)
     except compression.ArchiveError as exc:
         # NOT AN EMPTY CONVERSATION: the transcript exists, it just could not be
@@ -5099,15 +5230,20 @@ def _history_page(
 
     if after:
         forward = _forward_page(state, after, limit)
-        return forward if forward is not None else (_ResetPage("cursor not found"), False)
-    if before:
+        if forward is None:
+            return _ResetPage("cursor not found"), False
+        page, more = forward
+    elif before:
         # Every cursor page comes from the journal: the render's order is not the
         # journal's, and its head re-serves rows whose originals sit below the
         # cut. See this function's docstring for the measurement.
-        return _journal_page(directory, state, before=before, limit=limit)
-    entries = state.render
-    page = entries[-limit:] if len(entries) > limit else list(entries)
-    return page, len(entries) > len(page)
+        page, more = _journal_page(directory, state, before=before, limit=limit)
+    else:
+        entries = state.render
+        page = entries[-limit:] if len(entries) > limit else list(entries)
+        more = len(entries) > len(page)
+    _mark_local_fork_point(directory, page)
+    return page, more
 
 
 def _image_bytes(record: SessionRecord, entry_id: str, index: int) -> tuple[bytes, str] | None:
@@ -8601,6 +8737,19 @@ def build_app(daemon: MobileDaemon):
         # A copy: ``summaries()`` hands out the cache, and the appends below are
         # this request's answer, not the table's state.
         sessions = [dict(row) for row in await daemon.table.summaries()]
+        # Strip the internal marker before peer merging or any fallible enrichment.
+        status_only = {}
+        for row in sessions:
+            state = row.pop("_status_only", None)
+            if state is not None:
+                status_only[row["session_id"]] = state
+                # A failed read must not clear a new question or resurrect an
+                # old one by reverting to the unwatched, frozen projection.
+                if state.latest is not None:
+                    row["asks_open"], opened = state.latest
+                    row.pop("ask_opened_at_ms", None)
+                    if opened:
+                        row["ask_opened_at_ms"] = opened
         # TEMPORARY CHATS only for a client that asked (``include_temporary``,
         # gated on ``features.temporary_chats``): both transports take the flag,
         # for the reason ``include_peers`` does — the home screen reads the SSE
@@ -8626,7 +8775,7 @@ def build_app(daemon: MobileDaemon):
             if row.get("pinned") and row["session_id"] in pin_order:
                 row["pin_order"] = pin_order[row["session_id"]]
         notifications_frame, feature_flags = await asyncio.to_thread(
-            lambda: (_notifications_frame(sessions), _feature_flags())
+            lambda: (_notifications_frame(sessions, status_only), _feature_flags())
         )
         return {
             "sessions": sessions,
@@ -10684,17 +10833,12 @@ def build_app(daemon: MobileDaemon):
 
         The projection carries only lightweight image REFERENCES (entry id +
         block index + mime) so a per-token repaint stays small; the pixels are
-        served here on demand. The cached replay handles the tail; on a row
-        miss, the retained journal can still resolve images that cursor pages
-        expose from before compaction.
+        served here on demand. Live sessions use the cached replay for the
+        tail. The retained journal resolves older rows from before compaction
+        and all rows of ended conversations, without resuming a runtime.
 
-        Cacheable and immutable: the true content key is the ``entry`` id — a
-        globally-unique message uuid — plus the image-only ``i``. The ``pid``
-        in the path only routes to a live session; pids recycle, but a
-        recycled pid maps to a DIFFERENT session whose transcript does not
-        contain this message uuid, so it 404s rather than serving another
-        session's cached bytes. The uuid content key is what makes ``immutable``
-        safe despite the mutable pid in the URL.
+        The session id, transcript row id and image-only index address the
+        same image across runtime generations, so the response is immutable.
         """
         denied = gate(request)
         if denied is not None:
@@ -10708,7 +10852,13 @@ def build_app(daemon: MobileDaemon):
                     return await remote_media_response(request, owner_row, "image")
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
-            return JSONResponse({"error": "unknown session"}, status_code=404)
+            # No remote owner can mean either a local conversation or an
+            # unknown id. Apply history's user-session guard before parsing.
+            directory = await asyncio.to_thread(
+                _durable_user_session_dir, session_id, root=relay_root
+            )
+            if directory is None:
+                return JSONResponse({"error": "unknown session"}, status_code=404)
         entry_id = request.query_params.get("entry", "")
         try:
             index = int(request.query_params.get("i", "0"))
@@ -10716,7 +10866,12 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse({"error": "bad image index"}, status_code=400)
         if not entry_id:
             return JSONResponse({"error": "entry id is required"}, status_code=400)
-        found = await asyncio.to_thread(_image_bytes, entry.record, entry_id, index)
+        if entry is None:
+            found = await asyncio.to_thread(
+                _retained_image_bytes, relay_root, session_id, entry_id, index
+            )
+        else:
+            found = await asyncio.to_thread(_image_bytes, entry.record, entry_id, index)
         if found is None:
             return JSONResponse({"error": "no such image"}, status_code=404)
         data, mime_type = found
@@ -13667,6 +13822,11 @@ def build_app(daemon: MobileDaemon):
         )
         from local_operator.paths import config_dir
         from local_operator.stt.cleanup import configured_cleanup
+        from local_operator.stt.voice_lock import (
+            VoiceLockRejection,
+            configured_voice_lock,
+            resolve_voice_lock_config,
+        )
 
         # The /settings key supplies the mode when the request names none; the
         # request field wins, so the YAML read is skipped entirely when one is
@@ -13677,21 +13837,56 @@ def build_app(daemon: MobileDaemon):
             if requested_cleanup is not None
             else await asyncio.to_thread(configured_cleanup, config_dir())
         )
+        base_voice_lock = await asyncio.to_thread(configured_voice_lock, config_dir())
+        try:
+            effective_voice_lock = resolve_voice_lock_config(
+                base_voice_lock,
+                mode=_optional_field("speaker_isolation"),
+                profile_id=_optional_field("voice_profile_id"),
+                sensitivity=_optional_field("isolation_sensitivity"),
+                fail_mode=_optional_field("isolation_fail_mode"),
+            )
+        except ValueError as exc:
+            return refusal(
+                422,
+                "stt_invalid_request",
+                {"error": str(exc)},
+                upstream=type(exc).__name__,
+            )
 
         # Read availability HERE and hand it to the dispatch, so the answer the
         # provider label and the dispatch both use is the SAME read (the module
         # caches anyway; passing it makes the route's view internally coherent).
         answer = await stt_availability()
-        provider = path_provider_label(answer.get("path"))
+        provider = path_provider_label(
+            "provider_stt_radient"
+            if effective_voice_lock.mode == "voiceprint"
+            else answer.get("path")
+        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": _optional_field("language"),
+            "prompt": _optional_field("prompt"),
+            "model": _optional_field("model"),
+            "cleanup": requested_cleanup or default_cleanup,
+            "availability": answer,
+            "radient_transport": getattr(request.state, "radient_stt", None),
+        }
+        if effective_voice_lock.mode != "off":
+            transcribe_kwargs["voice_lock"] = effective_voice_lock
+            # `/api/transcribe` serves the attended mobile composer mic button.
+            transcribe_kwargs["attended_composer"] = True
         try:
             outcome = await transcribe_audio(
                 payload,
                 media_type,
-                language=_optional_field("language"),
-                prompt=_optional_field("prompt"),
-                model=_optional_field("model"),
-                cleanup=requested_cleanup or default_cleanup,
-                availability=answer,
+                **transcribe_kwargs,
+            )
+        except VoiceLockRejection as exc:
+            return refusal(
+                exc.status_code,
+                exc.code,
+                {"error": exc.detail, "code": exc.code},
+                upstream=type(exc).__name__,
             )
         except SttBackendUnavailable as exc:
             # Defence in depth: availability said available a moment ago (or the
@@ -13707,7 +13902,11 @@ def build_app(daemon: MobileDaemon):
                 upstream=type(exc).__name__,
             )
         except APIError as exc:
-            status, body = describe_stt_failure(exc, provider=provider)
+            status, body = (
+                describe_stt_failure(exc, provider=provider, voiceprint=True)
+                if effective_voice_lock.mode == "voiceprint"
+                else describe_stt_failure(exc, provider=provider)
+            )
             # A transport failure (no status) never reached the upstream: its own
             # sentence is the diagnostic and carries no body. A statused refusal
             # is named by the NUMBER only — its body can carry an account name.
@@ -13746,27 +13945,29 @@ def build_app(daemon: MobileDaemon):
                 {"error": "Voice input failed unexpectedly."},
                 upstream=type(exc).__name__,
             )
-        return JSONResponse(
-            {
-                "text": outcome.text,
-                "provider": outcome.provider,
-                "model": outcome.model,
-                "path": outcome.path,
-                "cleanup": outcome.cleanup,
-                "raw_text": outcome.raw_text,
-                "raw_unavailable": outcome.raw_unavailable,
-                "language": outcome.language,
-                "removed": [
-                    {
-                        "start": span.start,
-                        "end": span.end,
-                        "kind": span.kind,
-                        "token": span.token,
-                    }
-                    for span in outcome.removed
-                ],
-            }
-        )
+        response_body: dict[str, Any] = {
+            "text": outcome.text,
+            "provider": outcome.provider,
+            "model": outcome.model,
+            "path": outcome.path,
+            "cleanup": outcome.cleanup,
+            "raw_text": outcome.raw_text,
+            "raw_unavailable": outcome.raw_unavailable,
+            "language": outcome.language,
+            "removed": [
+                {
+                    "start": span.start,
+                    "end": span.end,
+                    "kind": span.kind,
+                    "token": span.token,
+                }
+                for span in outcome.removed
+            ],
+        }
+        speaker_isolation = getattr(outcome, "speaker_isolation", None)
+        if speaker_isolation is not None:
+            response_body["speaker_isolation"] = speaker_isolation.to_dict()
+        return JSONResponse(response_body)
 
     # --- projects ---------------------------------------------------------
     #
@@ -14998,6 +15199,8 @@ def build_app(daemon: MobileDaemon):
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
+        from local_operator.clients.stt import RadientSttTransport
+
         # The temporary-chat sweeper (``session.cleanup``), hosted by the phone
         # daemon too so a chat started from the phone still expires when no
         # session process is left. Idempotent per process; never fails startup.
@@ -15012,7 +15215,8 @@ def build_app(daemon: MobileDaemon):
         except Exception:  # noqa: BLE001 — housekeeping never fails the daemon
             logger.debug("temporary sweeper could not start", exc_info=True)
         try:
-            yield
+            with contextlib.closing(RadientSttTransport()) as transport:
+                yield {"radient_stt": transport}
         finally:
             if sweeper:
                 from local_operator.session.cleanup import stop_temporary_sweeper

@@ -64,6 +64,7 @@ from pydantic import AnyUrl
 
 from local_operator.ansi import strip_control_sequences
 from local_operator.callback_page import callback_response
+from local_operator.mcp.connection_failure import CONNECT_OBSERVATION, ConnectionFailure
 from local_operator.procstate import O_BINARY
 
 if TYPE_CHECKING:
@@ -466,6 +467,26 @@ _DETACHED_REFRESH_PERSIST: (
 #: exactly the behaviour every boot had BEFORE this marker existed. So the
 #: expiry can only degrade to the status quo ante, never to something worse.
 UNCONFIRMED_SEND_TTL_S = 3600.0
+
+# Diagnostics never change the durable marker. A later refusal only knows why
+# the original POST failed if THIS process saw that exact send (timestamp and
+# token fingerprint, already on the marker). An ambiguous marker alone proves
+# nothing about the provider; a replacement grant or new send cannot inherit it.
+_SendKey = tuple[float, str, int]
+_UNCONFIRMED_FAILURES: dict[_SendKey, ConnectionFailure] = {}
+
+
+def _observe_refresh(failure: ConnectionFailure | None, sent: _SendKey | None = None) -> None:
+    observation = CONNECT_OBSERVATION.get()
+    if observation is not None:
+        observation.refresh = failure
+    if sent is not None and failure is not None:
+        now = time.time()
+        for key in tuple(_UNCONFIRMED_FAILURES):
+            if not 0 <= now - key[0] <= UNCONFIRMED_SEND_TTL_S:
+                _UNCONFIRMED_FAILURES.pop(key, None)
+        _UNCONFIRMED_FAILURES[sent] = failure
+
 
 #: The WIRE CONTRACT by which an issuer asserts that a failed refresh did not
 #: consume the presented token. Value on the wire is
@@ -1560,7 +1581,7 @@ class McpTokenStorage:
             return False
         return True
 
-    def mark_send_unconfirmed(self, presented_refresh_token: str) -> None:
+    def mark_send_unconfirmed(self, presented_refresh_token: str) -> _SendKey | None:
         """Arm the write-ahead marker for a token an exchange is about to present.
 
         Called BEFORE the POST is written, while the refresh lock is held: that
@@ -1589,13 +1610,13 @@ class McpTokenStorage:
                 "[writer: McpTokenStorage.mark_send_unconfirmed]",
                 self.server_url,
             )
-            return
+            return None
         creds = self._read() or {}
-        creds[GRANT_UNCONFIRMED_SEND_KEY] = {
-            "digest": _refresh_token_digest(presented_refresh_token),
-            "at": time.time(),
-        }
+        digest, at = _refresh_token_digest(presented_refresh_token), time.time()
+        creds[GRANT_UNCONFIRMED_SEND_KEY] = {"digest": digest, "at": at}
         self._write(creds)
+        # Partition the in-memory lookup by server without retaining its URL.
+        return at, digest, hash(self.server_url)
 
     def clear_send_unconfirmed(self) -> None:
         """Resolve the send marker: the exchange reached a DEFINITIVE answer.
@@ -1654,6 +1675,8 @@ class McpTokenStorage:
             stored = creds.get("tokens")
             target = stored.get("refresh_token") if isinstance(stored, dict) else None
         if _live_unconfirmed_send(marker, target):
+            key = marker["at"], marker["digest"], hash(self.server_url)
+            _observe_refresh(_UNCONFIRMED_FAILURES.get(key))
             return True
         self.clear_send_unconfirmed()
         return False
@@ -4308,8 +4331,8 @@ def _refresh_user_agent() -> str:
         return "local-operator"
 
 
-def _is_invalid_grant(body: bytes) -> bool:
-    """True when an OAuth error response body is an ``invalid_grant`` (RFC 6749).
+def _oauth_error_code(body: bytes) -> str | None:
+    """Read the structured OAuth error code, never the provider's prose (RFC 6749).
 
     A revoked or reused refresh token comes back as HTTP 400 with a JSON body
     ``{\"error\": \"invalid_grant\", ...}``. Distinguishing it from a generic
@@ -4322,8 +4345,9 @@ def _is_invalid_grant(body: bytes) -> bool:
     try:
         payload = json.loads(body)
     except (ValueError, TypeError):
-        return False
-    return isinstance(payload, dict) and payload.get("error") == "invalid_grant"
+        return None
+    code = payload.get("error") if isinstance(payload, dict) else None
+    return code if isinstance(code, str) else None
 
 
 def _non_consumption_assertion(
@@ -5047,8 +5071,14 @@ async def _perform_refresh_exchange(
         # there, and a closure does not inherit that narrowing.
         presented_refresh_token = tokens.refresh_token
 
+        # A subsequent in-flight exchange supersedes a best-effort proactive
+        # one, even if this new attempt fails locally before sending anything.
+        _observe_refresh(None)
+        sent: _SendKey | None = None
+
         async def _arm_send_marker(request: httpx.Request) -> None:
-            storage.mark_send_unconfirmed(presented_refresh_token)
+            nonlocal sent
+            sent = storage.mark_send_unconfirmed(presented_refresh_token)
             send_state.send_started = True
 
         try:
@@ -5069,7 +5099,20 @@ async def _perform_refresh_exchange(
             # is the difference between "no harm done" and "this token may be
             # gone" (see :func:`_refresh_request_never_sent`): guessing either
             # way is guessing about the family.
-            if _refresh_request_never_sent(exc):
+            never_sent = _refresh_request_never_sent(exc)
+            # A local protocol error or a wait for a pool slot isn't evidence
+            # that the provider was unreachable.
+            if isinstance(
+                exc,
+                (
+                    httpx.NetworkError,
+                    httpx.RemoteProtocolError,
+                    httpx.TimeoutException,
+                    TimeoutError,
+                ),
+            ) and not isinstance(exc, httpx.PoolTimeout):
+                _observe_refresh(ConnectionFailure("network"), None if never_sent else sent)
+            if never_sent:
                 storage.clear_send_unconfirmed()
                 logger.info(
                     "MCP token refresh for %s could not reach the authorization server "
@@ -5114,7 +5157,13 @@ async def _perform_refresh_exchange(
             # the reuse-detection POST that revokes the family this whole
             # mechanism exists to protect. See :func:`_answer_resolves_send_marker`
             # and :func:`_non_consumption_assertion`.
-            invalid_grant = response.status_code == 400 and _is_invalid_grant(response.content)
+            code = _oauth_error_code(response.content) if response.status_code == 400 else None
+            invalid_grant = code == "invalid_grant"
+            failure = (
+                ConnectionFailure("provider")
+                if code == "temporarily_unavailable"
+                else ConnectionFailure.from_http(response.status_code)
+            )
             rotation_not_committed = _non_consumption_assertion(
                 response,
                 endpoint_url=token_endpoint,
@@ -5127,7 +5176,9 @@ async def _perform_refresh_exchange(
                 rotation_not_committed=rotation_not_committed,
             ):
                 storage.clear_send_unconfirmed()
+                _observe_refresh(failure)
             else:
+                _observe_refresh(failure, sent)
                 logger.info(
                     "MCP token refresh for %s got HTTP %s, which does not prove the "
                     "presented refresh token was not consumed; the token will not be "
@@ -6266,6 +6317,15 @@ def _make_refresh_coordinating_provider(
             self._strip_in_memory_refresh_token(self.context)
             if outcome == "unacknowledged":
                 self._refuse_unconfirmed_exchange(self.context)
+            # Only this locked exchange's failure explains a 401 falling through
+            # to sign-in. A best-effort proactive refresh is not such evidence.
+            observation = CONNECT_OBSERVATION.get()
+            if (
+                outcome in ("failed", "unreachable")
+                and observation is not None
+                and observation.tracks(original_request)
+            ):
+                observation.recovery = observation.refresh
             return None
 
         @staticmethod

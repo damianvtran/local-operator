@@ -2824,3 +2824,186 @@ async def test_an_unreadable_store_still_answers_with_the_provider_sentence(
     response = await _door(rig, door)
     assert response.status_code == 429, response.text
     assert sentence in response.json()["detail"]["text"]
+
+
+# -- Voice Lock speaker_isolation metadata & quiet filtering on /utterance -----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome_name", "expected_code"),
+    [
+        ("no_target_speech", "voice_lock_filtered"),
+        ("insufficient_audio", "voice_lock_insufficient_audio"),
+    ],
+)
+async def test_utterance_voice_lock_silent_filter_returns_distinct_422_without_admitting(
+    rig: Any,
+    cascades: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome_name: str,
+    expected_code: str,
+) -> None:
+    """Bystander-only or too-short clips filtered by Voice Lock return a distinct
+    422 machine code + ``speaker_isolation`` metadata on the existing
+    ``empty_transcript`` envelope and admit zero messages."""
+    from local_operator.stt import AudioPath, SpeakerIsolationResult, SttOutcome
+
+    iso = SpeakerIsolationResult(
+        applied=True,
+        mode="voiceprint",
+        outcome=outcome_name,
+        degraded=False,
+        profile_id="vp_0123456789abcdef01234567",
+        sensitivity="standard",
+        speakers_detected=1,
+        background_words_filtered=14 if outcome_name == "no_target_speech" else 0,
+    )
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        seen_kwargs.append(kwargs)
+        return SttOutcome(
+            text="",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+            speaker_isolation=iso,
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+
+    response = await _recording(rig)
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == expected_code
+    assert detail["text"] == "Nothing was heard, so nothing was sent."
+    assert detail["speaker_isolation"]["applied"] is True
+    assert detail["speaker_isolation"]["mode"] == "voiceprint"
+    assert detail["speaker_isolation"]["outcome"] == outcome_name
+    assert detail["speaker_isolation"]["profile_id"] == "vp_0123456789abcdef01234567"
+    assert seen_kwargs[-1]["attended_composer"] is False
+    assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+async def test_utterance_voice_lock_matched_returns_200_with_speaker_isolation(
+    rig: Any,
+    cascades: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Voice Lock matches the target speaker, ``200`` carries ``text``,
+    ``admission``, and serialized ``speaker_isolation`` metadata."""
+    from local_operator.stt import AudioPath, SpeakerIsolationResult, SttOutcome
+
+    iso = SpeakerIsolationResult(
+        applied=True,
+        mode="voiceprint",
+        outcome="matched",
+        degraded=False,
+        profile_id="vp_0123456789abcdef01234567",
+        sensitivity="strict",
+        speakers_detected=2,
+        target_speakers_kept=("speaker_0",),
+        matched_speakers=("speaker_0",),
+        rejected_speakers=("speaker_1",),
+        target_confidence=0.91,
+        background_words_filtered=9,
+    )
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        seen_kwargs.append(kwargs)
+        return SttOutcome(
+            text="open the deployment checklist",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+            speaker_isolation=iso,
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+
+    response = await _recording(rig)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["text"] == "open the deployment checklist"
+    assert result["path"] == "provider_stt_radient"
+    assert result["admission"] is not None
+    assert result["speaker_isolation"]["applied"] is True
+    assert result["speaker_isolation"]["outcome"] == "matched"
+    assert result["speaker_isolation"]["matched_speakers"] == ["speaker_0"]
+    assert result["speaker_isolation"]["rejected_speakers"] == ["speaker_1"]
+    assert result["speaker_isolation"]["background_words_filtered"] == 9
+    assert seen_kwargs[-1]["attended_composer"] is False
+    assert len(rig.pool.remote.admissions) == 1
+
+
+@pytest.mark.asyncio
+async def test_utterance_voice_lock_off_empty_transcript_stays_empty_transcript_422(
+    rig: Any,
+    cascades: SimpleNamespace,
+) -> None:
+    """Regression check: Voice Lock OFF + empty recording still returns 422
+    ``empty_transcript`` with no ``speaker_isolation`` field and zero admissions,
+    and a normal recording returns ``speaker_isolation: None``."""
+    await _enable(rig, SESSION_A)
+
+    ok_resp = await _recording(rig)
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["result"]["speaker_isolation"] is None
+
+    cascades.text = "   "
+    response = await _recording(rig)
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "empty_transcript"
+    assert "speaker_isolation" not in detail
+    assert len(rig.pool.remote.admissions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "error_code"),
+    [
+        (404, "voice_profile_not_found"),
+        (503, "isolation_unavailable"),
+    ],
+)
+async def test_utterance_voice_lock_fail_closed_preserves_exact_status_and_code(
+    rig: Any,
+    cascades: SimpleNamespace,
+    status_code: int,
+    error_code: str,
+) -> None:
+    """Fail-closed Voice Lock rejections propagate their exact HTTP status and
+    machine code with ``attended_composer=False`` strictly enforced."""
+    from local_operator.stt import AudioPath, AudioPathResolution, SttAttempt
+    from local_operator.stt.cascade import SttUnavailable
+
+    cascades.stt_error = SttUnavailable(
+        f"Voice Lock refused: {error_code}",
+        resolution=AudioPathResolution(
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            reason="ok",
+            rungs=(),
+            model_audio_capable=False,
+        ),
+        attempts=(SttAttempt(path=AudioPath.PROVIDER_STT_RADIENT, outcome="failed"),),
+        status_code=status_code,
+        detail=f"Voice Lock refused: {error_code}",
+        code=error_code,
+    )
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+
+    response = await _recording(rig)
+    assert response.status_code == status_code, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == error_code
+    assert cascades.stt[-1][1]["attended_composer"] is False
+    assert rig.pool.remote.admissions == []

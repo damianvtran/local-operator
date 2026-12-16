@@ -28,7 +28,7 @@ import json
 import random
 import socket
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
@@ -1116,6 +1116,7 @@ class WebFetchService:
         raw: bool = False,
         max_bytes: int | None = None,
         timeout_seconds: float | None = None,
+        capture: Callable[[FetchBytes], None] | None = None,
     ) -> FetchResult:
         """Fetch one URL, with optional enrichment, through the SSRF-guarded loop.
 
@@ -1130,7 +1131,7 @@ class WebFetchService:
 
         owner = self.io or WebReadIO()
         try:
-            return await self._fetch_owned(owner, normalized, ceiling, timeout, raw)
+            return await self._fetch_owned(owner, normalized, ceiling, timeout, raw, capture)
         finally:
             if self.io is None:
                 await owner.aclose()
@@ -1141,6 +1142,7 @@ class WebFetchService:
         *,
         max_bytes: int | None = None,
         timeout_seconds: float | None = None,
+        https_only: bool = False,
     ) -> FetchBytes:
         """Fetch one URL and hand back the RAW body plus the final hop's headers.
 
@@ -1186,6 +1188,7 @@ class WebFetchService:
                 _Telemetry(),
                 max_attempts=budget.max_attempts,
                 allow_escalation=True,
+                https_only=https_only,
             )
             return FetchBytes(
                 url=normalized,
@@ -1200,7 +1203,13 @@ class WebFetchService:
                 await owner.aclose()
 
     async def _fetch_owned(
-        self, owner: WebReadIO, normalized: str, ceiling: int, timeout: float, raw: bool
+        self,
+        owner: WebReadIO,
+        normalized: str,
+        ceiling: int,
+        timeout: float,
+        raw: bool,
+        capture: Callable[[FetchBytes], None] | None = None,
     ) -> FetchResult:
         # The whole call gets ONE deadline, computed here and never extended.
         # This is the hard invariant retries rest on: ``timeout`` used to be the
@@ -1222,7 +1231,7 @@ class WebFetchService:
         # use it; otherwise fall through to the plain page. Gated by the
         # ``enrich`` switch and skipped for ``raw`` (the caller asked for the
         # source verbatim, not a cleaner rendition).
-        if self.settings.enrich and not raw:
+        if self.settings.enrich and not raw and capture is None:
             # The primary URL's string-only refusals run BEFORE the probes
             # (security S-7): a probe is a different, buildable URL (``/p.md`` for
             # ``/p#x\x00``), so it was looked up and fetched for a target the
@@ -1244,6 +1253,10 @@ class WebFetchService:
             max_attempts=budget.max_attempts,
             allow_escalation=True,
         )
+        # Metadata readers need the original document, not an enriched sibling or
+        # a second fetch that could describe a different variant of the page.
+        if capture is not None:
+            capture(FetchBytes(normalized, final_url, status, headers, body, complete))
         return self._render(
             normalized, final_url, status, headers, body, complete, raw, telemetry=telemetry
         )
@@ -1258,6 +1271,7 @@ class WebFetchService:
         *,
         max_attempts: int,
         allow_escalation: bool,
+        https_only: bool = False,
     ) -> tuple[str, int, dict[str, str], bytes, bool]:
         """Drive the manual, re-validating redirect loop and return the final hop.
 
@@ -1274,6 +1288,8 @@ class WebFetchService:
         """
         current = start_url
         for _hop in range(self.settings.max_redirects + 1):
+            if https_only and urlparse(current).scheme != "https":
+                raise PolicyRefusal("image requires HTTPS on every hop", reason="scheme")
             status, headers, body, complete = await self._attempt_with_retries(
                 owner,
                 current,

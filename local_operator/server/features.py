@@ -78,6 +78,7 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "image_refs",
         # Team auto-import is a local preference on the desktop Radient route.
         "org_team_subscription",
+        "org_auto_sync",
     }
 )
 
@@ -112,6 +113,7 @@ def static_feature_flags() -> dict[str, Any]:
     return {
         "auth": 1,
         "org_team_subscription": 1,
+        "org_auto_sync": 1,
         # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
         # paired with digest-only `PromptImage` references on `POST /messages`.
         "image_refs": 1,
@@ -1311,6 +1313,9 @@ def static_feature_flags() -> dict[str, Any]:
         # transcription route is untouched by all of this and remains the
         # ungated path for a client that has it.
         "stt": 1,
+        # Opt-in composer takes can transfer opaque receipts via Prompt.
+        # Do not bump stt: existing clients parse the generic rung list strictly.
+        "stt_receipts": 1,
         # THE VOICING SURFACE: `GET /v1/tts/paths` (the synthesis availability
         # report) and the `voice_descriptor` block the speak-aloud route sends
         # to the hub. A SEPARATE key from `stt` rather than a bump of it: the

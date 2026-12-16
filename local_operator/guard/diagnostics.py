@@ -822,6 +822,27 @@ def _classify_usage_billing_basis(raw_basis: Any, provider: str, receipt: float 
     return "unknown"
 
 
+def _trace_prompt_tokens(provider: str, input_tokens: int, cached: int) -> int:
+    """Match Guard's TracePromptTokens before a mixed trace loses its provider label."""
+    if not cached:
+        return input_tokens
+
+    from local_operator.providers.registry import (
+        get_provider_definition,
+        is_anthropic_messages_wire,
+    )
+
+    definition = get_provider_definition(provider)
+    if definition is not None:
+        exclusive = is_anthropic_messages_wire(definition.wire)
+    else:
+        # Guard also accepts older Claude/Bedrock wire aliases outside the registry.
+        exclusive = bool(
+            re.match(r"(?:anthropic|claude|bedrock)(?:[-_]|$)|(?:aws|amazon)-bedrock", provider)
+        )
+    return input_tokens + cached if exclusive else max(input_tokens, cached)
+
+
 def extract_turn_telemetry(
     *,
     session: Any = None,
@@ -846,6 +867,7 @@ def extract_turn_telemetry(
 
     raw: dict[str, Any] = {}
     in_tok = 0
+    prompt_tokens = 0
     out_tok = 0
     cache_read = 0
     cache_write = 0
@@ -858,13 +880,14 @@ def extract_turn_telemetry(
     has_sub_cost = False
     seen_billing_modes: set[str] = set()
     usage_turns = 0
-    provider = ""
-    model_id = ""
+    providers: set[str] = set()
+    models: set[str] = set()
     merged_cache_breaks: dict[str, int] = {}
     merged_cache_missed = 0
 
     eff_model = None
     session_provider = ""
+    session_model = ""
     if session is not None:
         try:
             eff_model = getattr(session, "effective_model", None) or getattr(
@@ -874,30 +897,42 @@ def extract_turn_telemetry(
             eff_model = getattr(session, "_model", None)
     if eff_model is not None:
         m_prov = getattr(eff_model, "provider", None)
-        if isinstance(m_prov, str) and m_prov.strip():
-            session_provider = m_prov.strip()
+        if isinstance(m_prov, str):
+            session_provider = m_prov.strip().lower()
+        m_id = getattr(eff_model, "model_id", None)
+        if isinstance(m_id, str):
+            session_model = m_id.strip()
 
     for msg in new_messages:
         usage = getattr(msg, "usage", None)
         if usage is None:
             continue
         usage_turns += 1
-        in_tok += max(0, int(getattr(usage, "input_tokens", 0) or 0))
-        out_tok += max(0, int(getattr(usage, "output_tokens", 0) or 0))
-        cache_read += max(0, int(getattr(usage, "cache_read_tokens", 0) or 0))
-        cache_write += max(0, int(getattr(usage, "cache_write_tokens", 0) or 0))
-        reasoning += max(0, int(getattr(usage, "reasoning_tokens", 0) or 0))
-
         u_prov = getattr(usage, "provider", None)
         u_model = getattr(usage, "model_id", None)
-        if isinstance(u_prov, str) and u_prov.strip():
-            provider = u_prov.strip()
-        if isinstance(u_model, str) and u_model.strip():
-            model_id = u_model.strip()
-
         msg_provider = (
-            u_prov.strip() if isinstance(u_prov, str) and u_prov.strip() else session_provider
+            u_prov.strip().lower()
+            if isinstance(u_prov, str) and u_prov.strip()
+            else session_provider
         )
+        msg_model = u_model.strip() if isinstance(u_model, str) else ""
+        if not msg_model and msg_provider == session_provider:
+            msg_model = session_model
+        # An unreported provider alongside a known one is not evidence that both
+        # calls used the same route. Keep the empty value in the consensus check.
+        providers.add(msg_provider)
+        models.add(msg_model)
+
+        msg_input = max(0, int(getattr(usage, "input_tokens", 0) or 0))
+        msg_read = max(0, int(getattr(usage, "cache_read_tokens", 0) or 0))
+        msg_write = max(0, int(getattr(usage, "cache_write_tokens", 0) or 0))
+        in_tok += msg_input
+        prompt_tokens += _trace_prompt_tokens(msg_provider, msg_input, msg_read + msg_write)
+        out_tok += max(0, int(getattr(usage, "output_tokens", 0) or 0))
+        cache_read += msg_read
+        cache_write += msg_write
+        reasoning += max(0, int(getattr(usage, "reasoning_tokens", 0) or 0))
+
         receipt = _usage_amount(usage, "usd_cost")
         estimate = _usage_amount(usage, "estimated_usd_cost")
         msg_basis = _classify_usage_billing_basis(
@@ -933,12 +968,6 @@ def extract_turn_telemetry(
                 merged_cache_missed += missed_toks
 
     if eff_model is not None:
-        if not provider and session_provider:
-            provider = session_provider
-        if not model_id:
-            m_id = getattr(eff_model, "model_id", None)
-            if isinstance(m_id, str) and m_id.strip():
-                model_id = m_id.strip()
         raw_effort = getattr(eff_model, "reasoning_effort", None) or getattr(
             eff_model, "reasoning_default_effort", None
         )
@@ -946,12 +975,17 @@ def extract_turn_telemetry(
         if effort:
             raw["effort"] = effort
 
-    if provider:
-        raw["provider"] = provider
-    if model_id:
-        raw["model_id"] = model_id
+    # Guard applies a named provider's billing rules to the WHOLE trace. Only
+    # claim a route shared by every call; the session is not a tie-breaker.
+    mixed_providers = len(providers) > 1
+    if not mixed_providers:
+        raw["provider"] = next(iter(providers), session_provider)
+        if len(models) <= 1:
+            raw["model_id"] = next(iter(models), session_model)
     if usage_turns > 0:
-        raw["input_tokens"] = in_tok
+        # Without a provider the server expects cache-inclusive input. Preserve
+        # the original wire counts for single-provider traces.
+        raw["input_tokens"] = prompt_tokens if mixed_providers else in_tok
         raw["output_tokens"] = out_tok
         raw["cache_read_tokens"] = cache_read
         raw["cache_write_tokens"] = cache_write

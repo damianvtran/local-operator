@@ -1049,7 +1049,7 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
         vpn_deferral["maximum"],
         vpn_deferral["unit"],
     ) == ("int", 0, 600, "seconds")
-    assert vpn_deferral["default"] == 20
+    assert vpn_deferral["value"] == vpn_deferral["default"] == 3
     assert vpn_deferral["gated_by"] == "vpn.enabled"
     unit_rows = {
         hours["key"],

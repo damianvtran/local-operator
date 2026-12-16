@@ -147,6 +147,12 @@
     "maxCells": 20,
     "note": "Owned relay SPA chrome for the borderless redesign (docs/design/mobile-relay-redesign.md). Replaces 'Mark all read' while the request is in flight. The ellipsis is U+2026."
   },
+  "relay.chrome.list.section.needs_you": {
+    "role": "list section heading",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "Owned relay SPA chrome for the borderless redesign. Heading of the top section above Pinned holding conversations actively needing the operator (blocking gates, open questions, urgent agent notices, unread errors, or non-answering sessions). A separate count sits at the end of the heading row."
+  },
   "relay.chrome.list.section.pinned": {
     "role": "list section heading",
     "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
@@ -176,6 +182,24 @@
     "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
     "maxCells": 20,
     "note": "Conversations outside the past seven local calendar days, including ones without a date."
+  },
+  "relay.chrome.row.approval": {
+    "role": "inline status label",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 16,
+    "note": "Short inline reason label on a conversation row parked on a blocking tool approval gate inside Needs you. Single word or very short phrase so the conversation title keeps its width."
+  },
+  "relay.chrome.row.question": {
+    "role": "inline status label",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 16,
+    "note": "Short inline reason label on a conversation row parked on a blocking question gate inside Needs you. Single word or very short phrase matching Approval and Urgent."
+  },
+  "relay.chrome.row.urgent": {
+    "role": "inline status label",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 16,
+    "note": "Short inline reason label beside a high-priority agent notice mark on a conversation row inside Needs you. Matches Approval, Question and Error."
   },
   "relay.chrome.row.error": {
     "role": "accessible status",

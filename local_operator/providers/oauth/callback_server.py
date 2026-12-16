@@ -196,7 +196,16 @@ def _describe_port_holders(ports: tuple[int, ...]) -> str:
 
 
 class LoginError(Exception):
-    """Base error for interactive login failures."""
+    """Base error for interactive login failures.
+
+    Set ``has_cta=True`` when the error message already carries a complete,
+    surface-accurate recovery/retry command so outer CLI/TUI handlers render
+    it once instead of wrapping it with a second retry instruction.
+    """
+
+    def __init__(self, message: str = "", *, has_cta: bool = False) -> None:
+        super().__init__(message)
+        self.has_cta = has_cta
 
 
 class LoginDeniedError(LoginError):

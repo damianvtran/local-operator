@@ -175,6 +175,9 @@ class DecisionRequest:
 
     state: str | dict[str, Any]
     questions: tuple[Question, ...]
+    # Local routing intent, never serialized. Typed callers can ask the exact
+    # same questions as the recommender without opting into a different model.
+    radient_suggestions: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -221,6 +224,10 @@ class DecisionResponse:
     #: constructors keep working unchanged.
     cost_model: str | None = None
     latency_s: float = 0.0
+    #: Radient receipt provenance, distinct from the client attempt id. A
+    #: missing receipt says nothing about whether a POST was charged.
+    usage_record_id: str = ""
+    price_version: str = ""
 
 
 @runtime_checkable

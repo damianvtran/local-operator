@@ -32,6 +32,14 @@ function reveal(node: HTMLElement | null, fade: { from: number; duration: number
 export const revealText = (node: HTMLElement | null, settled?: () => void) => reveal(node, TEXT_FADE, settled);
 export const revealRow = (node: HTMLElement | null) => reveal(node, ROW_FADE);
 
+/** A material update to the same row, not a new React identity. Keep focus,
+ * disclosure state and any unrelated child animations on the existing node. */
+export function revealRowUpdate(node: HTMLElement) {
+	settleReveals(node, { subtree: false });
+	revealed.delete(node);
+	revealRow(node);
+}
+
 /** No persistent opt-out marker: only the continuous stream-end commit may
  * spare known suffixes. Hard resets must still cancel those same effects. */
 export function settleReveals(root: Element | null, { subtree = true, keep }: {

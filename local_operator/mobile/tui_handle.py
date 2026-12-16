@@ -53,6 +53,7 @@ from local_operator.asks.surfaces import UNVERIFIED as UNVERIFIED_SURFACE
 from local_operator.mobile.command_reservation import CommandReservations
 from local_operator.mobile.projection import (
     ProjectionFold,
+    bind_owner_fork_point,
     bind_owner_identity,
     effective_owner_identity,
 )
@@ -491,6 +492,7 @@ class TuiSessionHandle(SessionHandle):
         unsubscribe_peer_source = bind_owner_peer_cycles(
             self._fold, session, on_projection, getattr(self._app, "_loop", None)
         )
+        unsubscribe_fork = bind_owner_fork_point(self._fold, session, on_projection)
         unsubscribe_identity = bind_owner_identity(self._fold, session, on_projection)
         unsubscribe_events = session.subscribe(handler)
 
@@ -498,6 +500,7 @@ class TuiSessionHandle(SessionHandle):
 
         def unsubscribe() -> None:
             unsubscribe_peer_source()
+            unsubscribe_fork()
             unsubscribe_identity()
             unsubscribe_events()
             if unsubscribe_details is not None:

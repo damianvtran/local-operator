@@ -94,6 +94,7 @@ from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
 from local_operator.session.spend import (
     SessionSpend,
     has_reported_tokens,
+    owns_total,
     serving_identity,
     usage_prices_known,
 )
@@ -1078,7 +1079,35 @@ def _live_model_updates(
     return updates
 
 
-def _inherited_identity_fixups(state: Any, session_id: str) -> dict[str, Any]:
+def _fresh_usage() -> dict[str, Any]:
+    """Reset the whole accounting snapshot, not the conversation's occupancy.
+
+    In particular a last receipt or child ledger can re-seed a cleared scalar
+    on refresh. A copied live timer must not run until the fork's first end.
+    """
+    return {
+        "last_usage": None,
+        "usage_components": [],
+        "cumulative_parent_cost": None,
+        "cost_knowledge": CostKnowledge.UNKNOWN,
+        "child_costs": {},
+        "subagent_cost": None,
+        "subagent_cost_knowledge": None,
+        "subagent_basis_micro": None,
+        "subagent_funding_micro": None,
+        "spend_channels": None,
+        "active_duration_s": 0.0,
+        "current_turn_accrued_cost": 0.0,
+        "activity_started_at": None,
+        "activity_phase": "",
+        "activity_phase_started_at": None,
+        "live_tool_started_at": {},
+    }
+
+
+def _inherited_identity_fixups(
+    state: Any, session_id: str, *, reset_usage: bool = False
+) -> dict[str, Any]:
     """Fields a restored checkpoint must NOT be allowed to carry across a fork.
 
     A fork copies ``transcript.jsonl`` verbatim (``fork.py``), and every
@@ -1094,9 +1123,9 @@ def _inherited_identity_fixups(state: Any, session_id: str) -> dict[str, Any]:
     state install, so ``/model`` appeared to do nothing and the band never
     painted its context (#573).
 
-    ``session_id`` is always re-stamped. The other two are corrected only when
-    the checkpoint is provably someone else's — a same-session resume keeps
-    them, because they are then this session's own history:
+    ``session_id`` is always re-stamped. For someone else's checkpoint, clear
+    its receipts and clocks as well as the two identity-bearing fields. This
+    applies even on the first saved preview, before a runtime has opened:
 
     * ``checkpoint_id`` names the parent's last status row. It self-heals on
       the fork's first turn end, but until then a reconciling reader would
@@ -1111,6 +1140,9 @@ def _inherited_identity_fixups(state: Any, session_id: str) -> dict[str, Any]:
     if inherited and inherited != session_id:
         fixups["checkpoint_id"] = None
         fixups["jobs"] = []
+        reset_usage = True
+    if reset_usage:
+        fixups.update(_fresh_usage())
     return fixups
 
 
@@ -1128,9 +1160,6 @@ _FRONTEND_LOCAL_SLASHES = {
     "keys",
     "exit",
     "clear",
-    # The terminal schedules source-bound iterations and owns sidebar focus;
-    # each iteration still submits through that conversation's runtime.
-    "loop",
     "sidebar",
     # The clipboard is the machine the USER IS SITTING AT, and every part of
     # this command is already here: the transcript it reads is painted by this
@@ -9124,6 +9153,22 @@ class FrontendStateStore:
         partial) where ``None`` used to sit.
         """
         state = cls._restored_state(session)
+        # A fork can already have a local ledger but only an inherited status
+        # row (e.g. restart before checkpointing, or a legacy rebuild). A
+        # compaction may have removed the last receipt's eligibility as well.
+        spend = getattr(session, "spend", None)
+        if (
+            state.cumulative_parent_cost is None
+            and getattr(session, "_spend_recorded", False)
+            and isinstance(spend, SessionSpend)
+            and (spend.has_money or spend.unknown_money)
+        ):
+            state = state.model_copy(
+                update={
+                    "cumulative_parent_cost": spend.published_usd(),
+                    "cost_knowledge": spend.knowledge(),
+                }
+            )
         ledger = {
             "subagent_cost": state.subagent_cost,
             "subagent_cost_knowledge": state.subagent_cost_knowledge,
@@ -9205,6 +9250,16 @@ class FrontendStateStore:
         # FIRST frame a runtime publishes and every frame after it agree.
         session_cwd = str(getattr(session, "cwd", "") or getattr(session, "_cwd", "") or "")
         state = restored or FrontendSessionState(session_id=session_id, epoch=epoch)
+        reset = not owns_total(checkpoint, session_id, getattr(transcript, "spend_boundary", None))
+        inherited = getattr(session, "_inherited_usage", None)
+        # No status checkpoint is required to inherit a real occupancy reading.
+        # Apply it before clearing the old receipt so equal readings still
+        # respect a settled post-compaction estimate.
+        occupancy = (
+            _replayed_context_change(state, inherited.context_tokens)
+            if isinstance(inherited, Usage)
+            else {}
+        )
         # A new runtime epoch invalidates stale wire updates while preserving the
         # durable checkpoint identity used to reconcile takeover without addition.
         #
@@ -9245,7 +9300,7 @@ class FrontendStateStore:
                     if state.loop and state.loop.get("status") in {"running", "judging"}
                     else state.loop
                 ),
-                **_inherited_identity_fixups(state, session_id),
+                **_inherited_identity_fixups(state, session_id, reset_usage=reset),
                 # WHAT THIS RUNTIME RUNS IS NOT THE CHECKPOINT'S TO DECIDE
                 # either, and this pair is the field the rule above was still
                 # missing: the row names the model the previous runtime ran, and
@@ -9256,6 +9311,7 @@ class FrontendStateStore:
                 # still-serving model's reading whenever a fallback had been in
                 # force when the row was written (QA round 2, Q3).
                 **_live_model_updates(session, state.effective_model or state.selected_model),
+                **occupancy,
             }
         )
 
@@ -9779,6 +9835,14 @@ class FrontendStateStore:
             # can hold channel money, and adopt is the only seam it is
             # guaranteed to pass (QA round 1, Q1).
             change = self._channels_change(session)
+            # Spend survives a compaction even when its context seed does not.
+            spend = self._spend_of(session)
+            if getattr(session, "_spend_recorded", False) and (
+                spend.has_money or spend.unknown_money
+            ):
+                change.update(
+                    cumulative_parent_cost=spend.published_usd(), cost_knowledge=spend.knowledge()
+                )
             return self.mutate(**change) if change else None
         state = self._state
         changes: dict[str, Any] = {
@@ -10211,6 +10275,10 @@ class FrontendStateStore:
                 return into(ACTIVITY_PHASE_THINKING)
             return {}
         if isinstance(event, MessageUpdateEvent):
+            # The newest edge wins even if a queue merged the last text into
+            # it. Neither repeated boundaries nor a tool in flight reset a clock.
+            if event.prose_ended and getattr(event.message, "role", None) == "assistant":
+                return into(ACTIVITY_PHASE_THINKING) if phase == ACTIVITY_PHASE_RESPONDING else {}
             if event.delta and phase == ACTIVITY_PHASE_THINKING:
                 return into(ACTIVITY_PHASE_RESPONDING)
             return {}
@@ -10703,9 +10771,12 @@ class FrontendStateStore:
                 ],
             }
         )
+        details = {"checkpoint_id": checkpoint_id, "state": durable.model_dump(mode="json")}
+        if getattr(transcript, "spend_boundary", None) is not None:
+            details["spend_session_id"] = state.session_id
         await transcript.append_custom(
             FRONTEND_CHECKPOINT_CUSTOM_TYPE,
-            {"checkpoint_id": checkpoint_id, "state": durable.model_dump(mode="json")},
+            details,
             preserve_mtime=preserve_mtime,
         )
 

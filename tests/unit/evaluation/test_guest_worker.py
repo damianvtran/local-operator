@@ -21,6 +21,8 @@ from pydantic import ValidationError
 from local_operator.atomic_files import unique_temp
 from local_operator.evaluation.desktop_mcp import SERVER_NAME as DESKTOP_SERVER_NAME
 from local_operator.evaluation.guest_worker import (
+    _CONVERGENCE_STEER_PROMPT,
+    CONVERGENCE_STEER_LEAD_S,
     GUEST_WORKER_NATIVE_TOOLS,
     MAX_ARTIFACT_ERROR_MESSAGE_CHARS,
     MAX_RECOVERABLE_ERROR_RETRIES,
@@ -257,10 +259,15 @@ class TestConfigAndSurface:
         assert loaded.provider == "openai"
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
-        assert loaded.verifier_wall_s == 300.0
-        assert loaded.verifier_max_commands == 3
+        assert loaded.verifier_wall_s == 135.0
+        assert loaded.verifier_max_commands == 5
         assert loaded.verifier_challenge_on_inconclusive is False
-        assert loaded.verifier_reasoning_effort is None
+        assert loaded.verifier_reasoning_effort == "adaptive"
+        assert loaded.verifier_rounds == 2
+        assert loaded.warm_audit_rounds == 0
+        # Explicit verifier_rounds > 0 without explicit completion_verification
+        # disables core completion_verification to avoid double verification.
+        assert loaded.completion_verification == "off"
         assert loaded.verifier_repair_max_requests == 18
         assert loaded.subagent_max_requests == 20
         assert loaded.compaction_threshold_tokens is None
@@ -281,7 +288,9 @@ class TestConfigAndSurface:
             encoding="utf-8",
         )
         loaded_inc = load_config(cfg_inc)
-        assert loaded_inc.verifier_rounds == 1
+        assert loaded_inc.verifier_rounds == 0
+        assert loaded_inc.warm_audit_rounds == 0
+        assert loaded_inc.completion_verification == "auto"
         assert loaded_inc.verifier_challenge_on_inconclusive is True
 
         with_threshold = _base_config(tmp_path, compaction_threshold_tokens=150_000)
@@ -321,9 +330,8 @@ class TestConfigAndSurface:
             "grep",
             "bash",
             "eval",
-            "todo",
         )
-        assert "todo" in GUEST_WORKER_NATIVE_TOOLS
+        assert "todo" not in GUEST_WORKER_NATIVE_TOOLS
         for tool_name in GUEST_WORKER_NATIVE_TOOLS:
             assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
 
@@ -343,6 +351,7 @@ class TestConfigAndSurface:
             "agent",
             "hub",
             "team",
+            "todo",
             "web_search",
             "web_fetch",
             "browser",
@@ -415,7 +424,7 @@ class TestConfigAndSurface:
         assert "Current date: 2026-12-02" in prompt
         assert "Sort rows in data.csv" in prompt
         assert "task, jobs, wait" not in prompt
-        assert "todo" in prompt.lower()
+        assert "todo" not in prompt.lower()
 
 
 class TestGuestWorkerExecution:
@@ -3025,7 +3034,8 @@ class TestMatchedEvaluationHooks:
             seen_specs.append(spec)
             yield fake
 
-        # Omit verifier_* overrides to exercise true GuestWorkerConfig defaults!
+        # Explicit outer verifier_rounds=1 disables core completion_verification
+        # automatically so legacy ablation runs never double-verify.
         cfg = GuestWorkerConfig.model_validate(
             {
                 "instruction": "Create report.txt with required footer",
@@ -3036,10 +3046,13 @@ class TestMatchedEvaluationHooks:
                 "output_dir": str(tmp_path / "out"),
                 "config_dir": str(tmp_path / "cfg"),
                 "wall_s": 600.0,
+                "verifier_rounds": 1,
+                "verifier_reasoning_effort": "inherit",
             }
         )
         assert cfg.verifier_rounds == 1
-        assert cfg.verifier_max_commands == 3
+        assert cfg.completion_verification == "off"
+        assert cfg.verifier_max_commands == 5
         assert cfg.verifier_challenge_on_inconclusive is False
         assert cfg.verifier_reasoning_effort is None
         assert cfg.verifier_repair_max_requests == 18
@@ -3059,9 +3072,10 @@ class TestMatchedEvaluationHooks:
         assert fake._subagent_max_requests == 20
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
-        assert call["limits"].max_commands == 3
+        assert call["limits"].max_commands == 5
         assert call["limits"].local_tool_allowance == 0
-        assert call["limits"].max_requests == 5
+        assert call["limits"].max_requests == 7
+        assert call["limits"].wall_s == 135.0
         assert call["reasoning_effort"] is None
         # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
         assert len(fake.prompts) == 2
@@ -3262,6 +3276,8 @@ class TestMatchedEvaluationHooks:
         assert cfg_inherit.verifier_reasoning_effort is None
         cfg_medium = _base_config(tmp_path, verifier_reasoning_effort="medium")
         assert cfg_medium.verifier_reasoning_effort == "medium"
+        cfg_adaptive = _base_config(tmp_path, verifier_reasoning_effort=" ADAPTIVE ")
+        assert cfg_adaptive.verifier_reasoning_effort == "adaptive"
         kickoff = build_kickoff_prompt(cfg_inherit)
         assert "hub, jobs" not in kickoff
         assert "agent, team" not in kickoff
@@ -3513,7 +3529,12 @@ class TestMatchedEvaluationHooks:
                 "config_dir": str(tmp_path / "cfg_def"),
             }
         )
-        assert cfg_defaults.warm_audit_rounds == 1
+        assert cfg_defaults.warm_audit_rounds == 0
+        assert cfg_defaults.verifier_rounds == 0
+        assert cfg_defaults.completion_verification == "auto"
+        assert cfg_defaults.verifier_reasoning_effort == "adaptive"
+        assert cfg_defaults.verifier_max_commands == 5
+        assert cfg_defaults.verifier_wall_s == 135.0
         assert cfg_defaults.warm_audit_only_on_caveats is False
         assert cfg_defaults.warm_audit_require_tool_check is True
         assert cfg_defaults.warm_audit_max_requests == 14
@@ -3636,7 +3657,7 @@ class TestMatchedEvaluationHooks:
         assert (
             main(["--config", str(cfg_default_path), "--warm-audit-clean-max-requests", "99"]) == 2
         )
-        assert [c.warm_audit_rounds for c in seen_configs] == [1, 0, 0, 2]
+        assert [c.warm_audit_rounds for c in seen_configs] == [0, 0, 0, 2]
         assert [c.warm_audit_clean_max_requests for c in seen_configs] == [10, 10, 10, 3]
         assert [c.warm_audit_only_on_caveats for c in seen_configs] == [False, False, False, True]
         assert [c.warm_audit_require_tool_check for c in seen_configs] == [True, True, True, False]
@@ -4885,14 +4906,47 @@ class TestMatchedEvaluationHooks:
     def test_kickoff_prompt_keeps_lean_native_desktop_and_batching_guidance(
         self, tmp_path: Path
     ) -> None:
+        assert CONVERGENCE_STEER_LEAD_S == 360.0
+        assert (
+            "stop open-ended search or parameter-tuning loops now" not in _CONVERGENCE_STEER_PROMPT
+        )
+        assert "~6 min left" in _CONVERGENCE_STEER_PROMPT
+        assert len(GUEST_WORKER_NATIVE_TOOLS) == 7
+        for excluded in ("task", "wait", "jobs", "todo"):
+            assert excluded not in GUEST_WORKER_NATIVE_TOOLS
+
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
-        assert "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`" in kickoff
-        assert "Combine independent shell/Python checks into one call" in kickoff
-        assert "batch contiguous GUI steps in one `mcp__desktop_actions` call" not in kickoff
-        assert "verify every requirement on the final saved state" in kickoff
-        assert "save and update a script file via `write`/`edit`" not in kickoff
-        assert "Playwright/CDP" not in kickoff
+        assert (
+            "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
+            "`read`, `edit`) whenever faster or more reliable than GUI driving"
+        ) in kickoff
+        assert "calling local app HTTP/CDP APIs" in kickoff
+        assert "`pyautogui` click-loops inside `eval`" in kickoff
+        assert "never proxy a local app onto another port" in kickoff
+        assert "`visual=true`" in kickoff
+        assert "`eval` `show_image`" in kickoff
+        assert "update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
+        assert (
+            "preserving native charts, template layouts, filenames, and exact source precision"
+            in (kickoff)
+        )
+        assert "visually verify physical adjacency on the rendered map" in kickoff
+        assert "never assume consecutive seat numbers are adjacent" in kickoff
+        assert "never clear slide `spTree`" in kickoff
+        assert "Pre-finish cross-deliverable audit" in kickoff
+        assert "run one concise verification pass (1 script/turn)" in kickoff
+        assert "never re-verify items already confirmed clean" in kickoff
+        assert "Isolated multi-item checks" in kickoff
+        assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
+        assert "todo" not in kickoff.lower()
+        assert "Before irreversible commits" not in kickoff
+        assert "converge early" not in kickoff
+        assert "Avoid multi-minute brute-force" not in kickoff
+        rule_bullets = [line for line in kickoff.splitlines() if line.startswith("- **")]
+        assert len(rule_bullets) == 5
+        total_words = sum(len(line.split()) for line in rule_bullets)
+        assert 150 <= total_words <= 320
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -5422,11 +5476,11 @@ class TestMatchedEvaluationHooks:
         with_ask = build_kickoff_prompt(
             _base_config(tmp_path / "with_ask", ask_dir=str(tmp_path / "ask_dir"))
         )
-        assert "clarify instead of guessing" not in without_ask
-        assert "clarify instead of guessing" in with_ask
+        assert "active user-clarification channel" not in without_ask
         assert "active user-clarification channel" in with_ask
-        assert "abandoning the task incomplete" in with_ask
-        assert "contact-sheet grid" in without_ask
+        assert "via `mcp__desktop_ask_user` instead of guessing" in with_ask
+        assert "do not abandon orders over best-effort preference notices" in with_ask
+        assert "`visual=true`" in without_ask
         assert "in place" in without_ask
 
     @pytest.mark.asyncio
@@ -5834,3 +5888,1622 @@ class TestMatchedEvaluationHooks:
             capture_screen_fn=lambda: _png_bytes(64, 64),
         )
         assert out_ref["warm_audit_tool_calls"] == 2
+
+    def test_gen9_completion_verification_cli_flags_and_double_verify_guard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gen 9 CLI flags override defaults cleanly and ``--verifier-rounds > 0``
+        without explicit ``--completion-verification`` turns core verification off."""
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        parser = build_parser()
+        bare = parser.parse_args(["--config", "c.json"])
+        assert bare.verifier_rounds is None
+        assert bare.completion_verification is None
+        assert bare.verifier_reasoning_effort is None
+
+        parsed = parser.parse_args(
+            [
+                "--config",
+                "c.json",
+                "--verifier-rounds",
+                "1",
+                "--completion-verification",
+                "on",
+                "--verifier-reasoning-effort",
+                "high",
+            ]
+        )
+        assert parsed.verifier_rounds == 1
+        assert parsed.completion_verification == "on"
+        assert parsed.verifier_reasoning_effort == "high"
+
+        seen_configs: list[GuestWorkerConfig] = []
+
+        async def fake_run(config: GuestWorkerConfig) -> dict[str, Any]:
+            seen_configs.append(config)
+            return {"status": "completed"}
+
+        monkeypatch.setattr(gw_mod, "_run_with_sigterm", fake_run)
+
+        cfg_path = tmp_path / "gen9_defaults.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Build chart.png",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-5-5",
+                    "output_dir": str(tmp_path / "out_g9"),
+                    "config_dir": str(tmp_path / "cfg_g9"),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1) Pure defaults: warm_audit=0, verifier_rounds=0, core=auto, effort=medium.
+        assert main(["--config", str(cfg_path)]) == 0
+        # 2) Explicit --verifier-rounds 1 without --completion-verification -> core="off".
+        assert main(["--config", str(cfg_path), "--verifier-rounds", "1"]) == 0
+        # 3) Explicit --verifier-rounds 1 WITH --completion-verification on -> honors "on".
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--verifier-rounds",
+                    "1",
+                    "--completion-verification",
+                    "on",
+                    "--verifier-reasoning-effort",
+                    "high",
+                ]
+            )
+            == 0
+        )
+        # 4) Explicit --completion-verification off + --verifier-reasoning-effort inherit.
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--completion-verification",
+                    "off",
+                    "--verifier-reasoning-effort",
+                    "inherit",
+                ]
+            )
+            == 0
+        )
+        # 5) Explicit --warm-audit-rounds 1 without --completion-verification disables core.
+        assert main(["--config", str(cfg_path), "--warm-audit-rounds", "1"]) == 0
+        # 6) Explicit --warm-audit-rounds 1 WITH --completion-verification on honors opt-in.
+        assert (
+            main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--warm-audit-rounds",
+                    "1",
+                    "--completion-verification",
+                    "on",
+                ]
+            )
+            == 0
+        )
+
+        assert [c.verifier_rounds for c in seen_configs] == [0, 1, 1, 0, 0, 0]
+        assert [c.warm_audit_rounds for c in seen_configs] == [0, 0, 0, 0, 1, 1]
+        assert [c.completion_verification for c in seen_configs] == [
+            "auto",
+            "off",
+            "on",
+            "off",
+            "off",
+            "on",
+        ]
+        assert [c.verifier_reasoning_effort for c in seen_configs] == [
+            "adaptive",
+            "adaptive",
+            "high",
+            None,
+            "adaptive",
+            "adaptive",
+        ]
+
+        # Config-level model validator also guards warm_audit_rounds > 0 unless opted in.
+        cfg_warm = _base_config(tmp_path / "warm_guard", verifier_rounds=0, warm_audit_rounds=1)
+        assert cfg_warm.completion_verification == "off"
+        cfg_warm_optin = _base_config(
+            tmp_path / "warm_optin",
+            verifier_rounds=0,
+            warm_audit_rounds=1,
+            completion_verification="on",
+        )
+        assert cfg_warm_optin.completion_verification == "on"
+
+    @pytest.mark.asyncio
+    async def test_warm_audit_rounds_disables_core_verification_on_real_session(
+        self, tmp_path: Path
+    ) -> None:
+        """``GuestWorkerConfig(verifier_rounds=0, warm_audit_rounds=1)`` disables core
+        completion verification automatically so a real ``Session`` never double-verifies."""
+        from local_operator.harness.types import AgentTool
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_launch_subagent import MODEL
+        from tests.unit.session.test_verify_completion import (
+            is_verifier,
+            text_turn,
+            tool_turn,
+        )
+
+        workspace = tmp_path / "ws_warm_guard"
+        workspace.mkdir()
+        core_verify_calls = 0
+        parent_step = 0
+
+        async def write_exec(
+            tool_call_id: str, args: dict[str, Any], *_rest: Any, **_kw: Any
+        ) -> ToolResult:
+            target = workspace / str(args.get("path") or "a.txt")
+            target.write_text(str(args.get("content") or ""), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="ok")],
+                details={"path": str(target)},
+            )
+
+        ws_tool = AgentTool(
+            name="write",
+            label="Write",
+            description="Write a file.",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            },
+            approval_tier="read",
+            execute=write_exec,
+        )
+
+        from tests.unit.session.test_completion_verification_wiring import (
+            _ScopedTreeStream,
+        )
+
+        def reply(request: Any) -> list[Any]:
+            nonlocal core_verify_calls, parent_step
+            if is_verifier(request):
+                core_verify_calls += 1
+                return text_turn("Verdict: PASS")
+            parent_step += 1
+            if parent_step == 1:
+                return tool_turn("write", {"path": "a.txt", "content": "1"})
+            if parent_step == 2:
+                return tool_turn("write", {"path": "b.txt", "content": "2"})
+            if parent_step == 3:
+                return tool_turn("write", {"path": "c.txt", "content": "3"})
+            if parent_step == 4:
+                return text_turn("Completed all three files.")
+            return text_turn("Warm audit verified all three files.")
+
+        stream = _ScopedTreeStream(reply)
+        real_session = Session(
+            model=MODEL,
+            stream_fn=stream,
+            tools=[ws_tool],
+            transcript=Transcript(tmp_path / "sess_warm_guard"),
+            cwd=str(workspace),
+            system_blocks_provider=lambda: ["stable"],
+        )
+        seen_specs: list[SessionSpec] = []
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            real_session.set_completion_verification(
+                spec.completion_verification,
+                effort=spec.completion_verification_effort,
+                screenshot_provider=spec.completion_screenshot_provider,
+            )
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create a.txt, b.txt, and c.txt.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(workspace),
+                "output_dir": str(tmp_path / "out_warm_guard"),
+                "config_dir": str(tmp_path / "cfg_warm_guard"),
+                "wall_s": 600.0,
+                "verifier_rounds": 0,
+                "warm_audit_rounds": 1,
+            }
+        )
+        assert cfg.completion_verification == "off"
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        assert seen_specs[0].completion_verification == "off"
+        assert core_verify_calls == 0
+        assert outcome["completion_verification_mode"] == "off"
+        assert outcome["completion_verification_triggered"] is False
+        assert outcome["completion_verification_verdicts"] == []
+        assert outcome["warm_audit_rounds_completed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_gen9_defaults_wire_spec_screenshot_provider_and_outcome_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        """Default ``run_guest_worker`` wires core completion verification into
+        ``SessionSpec`` (auto + medium + lazy screenshot provider), shares wall/USD
+        budget context with ``Session``, and writes structured telemetry to
+        ``outcome.json``."""
+        seen_specs: list[SessionSpec] = []
+        captured_context: dict[str, Any] = {}
+        screen_captures = 0
+
+        def capture_screen() -> bytes:
+            nonlocal screen_captures
+            screen_captures += 1
+            return _png_bytes(320, 240)
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_event(
+                ToolExecutionEndEvent(
+                    tool_call_id="tc-todo-1",
+                    tool_name="todo",
+                    result=ToolResult(
+                        tool_call_id="tc-todo-1",
+                        tool_name="todo",
+                        content=[TextContent(text="ok")],
+                    ),
+                )
+            )
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail(
+                "outer verifier loop must not fire when verifier_rounds=0"
+            ),
+        )
+        fake.set_completion_verification_context = (  # type: ignore[attr-defined]
+            lambda **kw: captured_context.update(kw)
+        )
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "medium",
+            "triggered": True,
+            "verdicts": [
+                {
+                    "status": "FAIL",
+                    "summary": "UNMET: Missing chart title",
+                    "unmet_count": 1,
+                    "met_count": 2,
+                    "unverified_count": 0,
+                    "requests": 3,
+                    "commands": 2,
+                    "wall_s": 14.2,
+                    "repair_attempted": True,
+                    "repair_cache_read_share": 0.9412,
+                    "challenge_kind": "fail_repair",
+                    "critic_effort_resolved": "inherit",
+                    "unverified_check_attempted": False,
+                    "unverified_check_requests": 0,
+                    "ledger_mutation_count": 4,
+                    "todo_calls": 2,
+                }
+            ],
+            "repair_attempted": True,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": 0.9412,
+            "unverified_check_attempted": False,
+            "unverified_check_budget_hit": False,
+            "unverified_check_requests": 0,
+            "challenge_kinds": ["fail_repair"],
+            "critic_efforts": ["inherit"],
+            "artifact_ledger_mutation_count": 4,
+            "todo_calls": 2,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            yield fake
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create sales chart in chart.png",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_tel"),
+                "config_dir": str(tmp_path / "cfg_tel"),
+                "wall_s": 600.0,
+                "max_usd": 5.0,
+            }
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=capture_screen,
+        )
+        assert len(seen_specs) == 1
+        spec = seen_specs[0]
+        assert spec.completion_verification == "auto"
+        assert spec.completion_verification_effort == "adaptive"
+        assert callable(spec.completion_screenshot_provider)
+        assert callable(captured_context.get("remaining_wall_s_provider"))
+        assert callable(captured_context.get("remaining_usd_provider"))
+        assert captured_context["remaining_wall_s_provider"]() > 500.0
+        assert captured_context["remaining_usd_provider"]() == pytest.approx(5.0)
+        # Invoking the provider lazily captures a bounded ImageContent screenshot.
+        before_lazy = screen_captures
+        lazy_shot = await spec.completion_screenshot_provider()  # type: ignore[misc]
+        assert isinstance(lazy_shot, ImageContent)
+        assert screen_captures == before_lazy + 1
+
+        # Verify structured Gen 9 + Gen 10 telemetry persisted to outcome.json.
+        persisted = json.loads((tmp_path / "out_tel" / "outcome.json").read_text(encoding="utf-8"))
+        for target in (outcome, persisted):
+            assert target["completion_verification_mode"] == "auto"
+            assert target["completion_verification_triggered"] is True
+            assert len(target["completion_verification_verdicts"]) == 1
+            assert target["completion_verification_verdicts"][0]["status"] == "FAIL"
+            assert target["completion_verification_repair_attempted"] is True
+            assert target["completion_verification_repair_cache_read_share"] == pytest.approx(
+                0.9412
+            )
+            assert target["completion_verification_unverified_check_attempted"] is False
+            assert target["completion_verification_unverified_check_requests"] == 0
+            assert target["completion_verification_unverified_check_cache_read_share"] is None
+            assert target["completion_verification_challenge_kinds"] == ["fail_repair"]
+            assert target["completion_verification_critic_efforts"] == ["inherit"]
+            assert target["completion_verification_needs_visual_audit"] is False
+            assert target["completion_verification_repair_attached_unmet_images"] == 0
+            assert target["artifact_ledger_mutation_count"] == 4
+            assert target["todo_calls"] == 2
+            assert target["warm_audit_rounds_completed"] == 0
+            assert target["verifier_verdicts"] == []
+
+    @pytest.mark.asyncio
+    async def test_gen10_unverified_check_telemetry_and_budget_hit_in_outcome(
+        self, tmp_path: Path
+    ) -> None:
+        """Gen 10 unverified-check telemetry fields surface cleanly in ``outcome.json``
+        and ``unverified_check_budget_hit`` yields ``status='completed'`` with
+        ``terminal_reason='unverified-check-request-budget'``."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Stopped at unverified check cap.")],
+                stop_reason="budget_cap",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt)
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "adaptive",
+            "triggered": True,
+            "verdicts": [
+                {
+                    "round": 1,
+                    "status": "INCONCLUSIVE",
+                    "summary": "UNVERIFIED: Check Slack channel",
+                    "challenge_kind": "inconclusive_verify",
+                    "critic_effort_resolved": "medium",
+                    "repair_attempted": False,
+                    "unverified_check_attempted": True,
+                    "unverified_check_requests": 8,
+                    "unverified_check_budget_hit": True,
+                    "unverified_check_cache_read_share": 0.9615,
+                }
+            ],
+            "repair_attempted": False,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": None,
+            "unverified_check_attempted": True,
+            "unverified_check_budget_hit": True,
+            "unverified_check_requests": 8,
+            "unverified_check_cache_read_share": 0.9615,
+            "challenge_kinds": ["inconclusive_verify"],
+            "critic_efforts": ["medium"],
+            "artifact_ledger_mutation_count": 3,
+            "todo_calls": 0,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify Slack post",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g10_unv"),
+                "config_dir": str(tmp_path / "cfg_g10_unv"),
+                "wall_s": 600.0,
+            }
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        persisted = json.loads(
+            (tmp_path / "out_g10_unv" / "outcome.json").read_text(encoding="utf-8")
+        )
+        for target in (outcome, persisted):
+            assert target["status"] == "completed"
+            assert target["terminal_reason"] == "unverified-check-request-budget"
+            assert target["completion_verification_repair_attempted"] is False
+            assert target["completion_verification_repair_cache_read_share"] is None
+            assert target["completion_verification_unverified_check_attempted"] is True
+            assert target["completion_verification_unverified_check_requests"] == 8
+            assert target["completion_verification_unverified_check_cache_read_share"] == (
+                pytest.approx(0.9615)
+            )
+            assert target["completion_verification_challenge_kinds"] == ["inconclusive_verify"]
+            assert target["completion_verification_critic_efforts"] == ["medium"]
+            assert target["artifact_ledger_mutation_count"] == 3
+            assert target["todo_calls"] == 0
+
+    @pytest.mark.asyncio
+    async def test_wave1_minor1_legacy_verifier_rounds_resolves_adaptive_effort(
+        self, tmp_path: Path
+    ) -> None:
+        """Wave 1 MINOR-1 + Gen 10.1 regression: legacy ``verifier_rounds > 0``
+        resolves ``verifier_reasoning_effort='adaptive'`` to ``'medium'`` on both
+        simple and routine multi-step runs (high mutations/tool calls) and
+        escalates to ``None`` (inherit) on anomaly/caveated runs instead of
+        passing raw ``'adaptive'`` into ``session.verify_completion``."""
+        seen_efforts: list[str | None] = []
+
+        async def _run_case(
+            name: str,
+            final_reply: str,
+            *,
+            write_count: int = 0,
+            read_count: int = 0,
+        ) -> str | None:
+            def on_prompt(
+                sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+            ) -> None:
+                del text, images
+                for idx in range(write_count):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"w-{idx}",
+                            tool_name="write",
+                            result=ToolResult(
+                                tool_call_id=f"w-{idx}",
+                                tool_name="write",
+                                content=[TextContent(text="ok")],
+                                details={"path": str(tmp_path / f"{name}_{idx}.txt")},
+                            ),
+                        )
+                    )
+                for idx in range(read_count):
+                    sess.emit_event(
+                        ToolExecutionEndEvent(
+                            tool_call_id=f"r-{idx}",
+                            tool_name="read",
+                            result=ToolResult(
+                                tool_call_id=f"r-{idx}",
+                                tool_name="read",
+                                content=[TextContent(text="ok")],
+                            ),
+                        )
+                    )
+                msg = Message(
+                    role="assistant",
+                    content=[TextContent(text=final_reply)],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+
+            def on_verify(**_kwargs: Any) -> VerifierVerdict:
+                return VerifierVerdict(
+                    status="PASS",
+                    findings="MET: verified",
+                    ended_by="verdict",
+                    commands=1,
+                )
+
+            fake = FakeSession(on_prompt=on_prompt, on_verify=on_verify)
+
+            @asynccontextmanager
+            async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+                del spec, roots, mode
+                yield fake
+
+            cfg = GuestWorkerConfig.model_validate(
+                {
+                    "instruction": "Build report.txt",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-5-5",
+                    "cwd": str(tmp_path),
+                    "output_dir": str(tmp_path / f"out_legacy_eff_{name}"),
+                    "config_dir": str(tmp_path / f"cfg_legacy_eff_{name}"),
+                    "wall_s": 600.0,
+                    "verifier_rounds": 1,
+                    "verifier_reasoning_effort": "adaptive",
+                }
+            )
+            outcome = await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(64, 48),
+            )
+            assert outcome["status"] == "completed"
+            assert len(fake.verify_calls) == 1
+            effort = fake.verify_calls[0]["reasoning_effort"]
+            seen_efforts.append(effort)
+            return effort
+
+        # Simple run -> resolved to "medium" (never raw "adaptive").
+        assert await _run_case("simple", "Completed report.txt cleanly.") == "medium"
+        # Routine multi-step run (10 mutations, 30 tool calls, no caveats) -> stays "medium".
+        assert (
+            await _run_case(
+                "multistep",
+                "Completed all 10 report sections cleanly.",
+                write_count=10,
+                read_count=20,
+            )
+            == "medium"
+        )
+        # Caveated run -> escalated to None (inherit parent effort).
+        assert (
+            await _run_case(
+                "caveat",
+                "Wrote report.txt, though I could not verify the rendered layout.",
+            )
+            is None
+        )
+        assert "adaptive" not in seen_efforts
+
+    @pytest.mark.asyncio
+    async def test_gen11_critic_v4_defaults_overrides_and_outcome_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        """Gen 12 Critic v5 defaults (``DEFAULT_VERIFIER_MAX_COMMANDS=5``,
+        ``DEFAULT_VERIFIER_WALL_S=135.0``), explicit overrides, and outcome
+        summary telemetry (``needs_visual_audit``, ``repair_attached_unmet_images``,
+        ``critic_efforts``) persist cleanly into ``outcome.json``."""
+        from local_operator.evaluation.guest_worker import (
+            DEFAULT_VERIFIER_MAX_COMMANDS,
+            DEFAULT_VERIFIER_WALL_S,
+        )
+
+        assert DEFAULT_VERIFIER_MAX_COMMANDS == 5
+        assert DEFAULT_VERIFIER_WALL_S == 135.0
+
+        cfg_default = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Render report.pdf cleanly",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g11_def"),
+                "config_dir": str(tmp_path / "cfg_g11_def"),
+            }
+        )
+        assert cfg_default.verifier_max_commands == 5
+        assert cfg_default.verifier_wall_s == 135.0
+        assert cfg_default.verifier_reasoning_effort == "adaptive"
+        assert cfg_default.completion_verification == "auto"
+        assert cfg_default.warm_audit_rounds == 0
+        assert cfg_default.verifier_rounds == 0
+
+        # Explicit overrides remain honored.
+        cfg_override = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Render report.pdf cleanly",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g11_ovr"),
+                "config_dir": str(tmp_path / "cfg_g11_ovr"),
+                "verifier_max_commands": 6,
+                "verifier_wall_s": 180.0,
+            }
+        )
+        assert cfg_override.verifier_max_commands == 6
+        assert cfg_override.verifier_wall_s == 180.0
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Rendered and repaired report.pdf.")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        # Omit top-level summary keys to also verify per-verdict fallback derivation.
+        fake = FakeSession(on_prompt=on_prompt)
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "adaptive",
+            "triggered": True,
+            "verdicts": [
+                {
+                    "round": 1,
+                    "status": "FAIL",
+                    "summary": "UNMET: Page 1 chart overlaps header",
+                    "challenge_kind": "fail_repair",
+                    "critic_effort_resolved": "inherit",
+                    "needs_visual_audit": True,
+                    "repair_attempted": True,
+                    "repair_attached_unmet_images": 2,
+                },
+                {
+                    "round": 2,
+                    "status": "PASS",
+                    "summary": "MET: Page 1 chart fixed",
+                    "challenge_kind": None,
+                    "critic_effort_resolved": "medium",
+                    "needs_visual_audit": True,
+                    "repair_attempted": False,
+                    "repair_attached_unmet_images": 0,
+                },
+            ],
+            "repair_attempted": True,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": 0.94,
+            "artifact_ledger_mutation_count": 3,
+            "todo_calls": 0,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        outcome = await run_guest_worker(cfg_default, session_opener=opener)
+        persisted = json.loads(
+            (tmp_path / "out_g11_def" / "outcome.json").read_text(encoding="utf-8")
+        )
+        for target in (outcome, persisted):
+            assert target["completion_verification_needs_visual_audit"] is True
+            assert target["completion_verification_repair_attached_unmet_images"] == 2
+            assert target["completion_verification_critic_efforts"] == ["inherit", "medium"]
+            assert target["completion_verification_verdicts"][0]["needs_visual_audit"] is True
+            assert (
+                target["completion_verification_verdicts"][0]["repair_attached_unmet_images"] == 2
+            )
+
+        # Wave 1 MINOR-2: explicit top-level ``needs_visual_audit: None`` falls
+        # back to ``core_verdicts`` instead of coercing ``None`` to ``False``.
+        fake_none = FakeSession(on_prompt=on_prompt)
+        fake_none.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "effort": "adaptive",
+            "triggered": True,
+            "needs_visual_audit": None,
+            "verdicts": [
+                {
+                    "round": 1,
+                    "status": "PASS",
+                    "needs_visual_audit": True,
+                    "critic_effort_resolved": "inherit",
+                    "repair_attached_unmet_images": 0,
+                }
+            ],
+        }
+
+        @asynccontextmanager
+        async def opener_none(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_none
+
+        cfg_none = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Render report.pdf",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g11_none"),
+                "config_dir": str(tmp_path / "cfg_g11_none"),
+            }
+        )
+        outcome_none = await run_guest_worker(cfg_none, session_opener=opener_none)
+        assert outcome_none["completion_verification_needs_visual_audit"] is True
+
+    @pytest.mark.asyncio
+    async def test_gen13_finisher_config_cli_flags_and_outcome_telemetry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gen 13/14: ``GuestWorkerConfig`` defaults to ``strategy='deterministic'``,
+        CLI flags override strategy/limits (``deterministic``/``finisher``/``critic``),
+        ``set_completion_verification`` receives them, and Finisher + deterministic
+        gate telemetry + transcript dirs persist to ``outcome.json``."""
+        cfg_default = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify spreadsheet totals.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g13_def"),
+                "config_dir": str(tmp_path / "cfg_g13_def"),
+            }
+        )
+        assert cfg_default.completion_verification == "auto"
+        assert cfg_default.completion_verification_strategy == "deterministic"
+        assert cfg_default.finisher_max_requests == 12
+        assert cfg_default.finisher_wall_s == 180.0
+
+        cfg_finisher = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify spreadsheet totals.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_g13_def"),
+                "config_dir": str(tmp_path / "cfg_g13_def"),
+                "completion_verification_strategy": "finisher",
+            }
+        )
+        assert cfg_finisher.completion_verification_strategy == "finisher"
+
+        # CLI flag parsing + override validation.
+        parser = build_parser()
+        bare = parser.parse_args(["--config", str(tmp_path / "c.json")])
+        assert bare.completion_verification_strategy is None
+        assert bare.finisher_max_requests is None
+        assert bare.finisher_wall_s is None
+
+        parsed_verified = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "verified",
+            ]
+        )
+        assert parsed_verified.completion_verification_strategy == "verified"
+
+        parsed_det = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "deterministic",
+            ]
+        )
+        assert parsed_det.completion_verification_strategy == "deterministic"
+
+        parsed = parser.parse_args(
+            [
+                "--config",
+                str(tmp_path / "c.json"),
+                "--completion-verification-strategy",
+                "critic",
+                "--finisher-max-requests",
+                "8",
+                "--finisher-wall-s",
+                "120.5",
+            ]
+        )
+        assert parsed.completion_verification_strategy == "critic"
+        assert parsed.finisher_max_requests == 8
+        assert parsed.finisher_wall_s == pytest.approx(120.5)
+
+        cfg_path = tmp_path / "g13_cli_cfg.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do work.",
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-5-5",
+                    "cwd": str(tmp_path),
+                    "output_dir": str(tmp_path / "out_g13_cli"),
+                    "config_dir": str(tmp_path / "cfg_g13_cli"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        seen_configs: list[GuestWorkerConfig] = []
+
+        def fake_runner(cfg: GuestWorkerConfig, **_kw: Any) -> tuple[dict[str, Any], None, bool]:
+            seen_configs.append(cfg)
+            return ({"status": "completed"}, None, False)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._run_cli_with_bounded_loop_shutdown",
+            fake_runner,
+        )
+        rc = main(
+            [
+                "--config",
+                str(cfg_path),
+                "--completion-verification-strategy",
+                "critic",
+                "--finisher-max-requests",
+                "7",
+                "--finisher-wall-s",
+                "95.0",
+            ]
+        )
+        assert rc == 0
+        assert len(seen_configs) == 1
+        assert seen_configs[0].completion_verification_strategy == "critic"
+        assert seen_configs[0].finisher_max_requests == 7
+        assert seen_configs[0].finisher_wall_s == pytest.approx(95.0)
+
+        # Verify run_guest_worker forwards strategy/limits into session.set_completion_verification
+        # and persists Finisher telemetry + transcript copy into outcome.json.
+        finisher_tdir = tmp_path / "finisher_transcript_src"
+        finisher_tdir.mkdir()
+        (finisher_tdir / "transcript.jsonl").write_text(
+            '{"role":"assistant","text":"fixed"}\n', encoding="utf-8"
+        )
+        cv_calls: list[dict[str, Any]] = []
+
+        async def on_prompt(
+            _s: FakeSession, _text: str, _images: Sequence[ImageContent] | None = None
+        ) -> None:
+            return None
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        def record_set_cv(mode: str, **kwargs: Any) -> None:
+            cv_calls.append({"mode": mode, **kwargs})
+
+        fake.set_completion_verification = record_set_cv  # type: ignore[attr-defined]
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "strategy": "finisher",
+            "effort": "adaptive",
+            "triggered": True,
+            "verdicts": [],
+            "finisher_runs": [
+                {
+                    "outcome": "fixed",
+                    "mode": "verify_and_fix",
+                    "checks_run": ["Verified sheet totals"],
+                    "defects_fixed": ["Fixed cell B12 formula"],
+                    "unfixed_risks": [],
+                    "updated_final_response": "Corrected B12 formula.",
+                    "mutated": True,
+                    "ended_by": "finish_qa",
+                    "requests": 4,
+                    "tool_calls": 3,
+                    "mutating_tool_calls": 1,
+                    "saw_image": False,
+                    "effort": "medium",
+                    "wall_s": 12.5,
+                    "cost_usd": 0.042,
+                    "usage": None,
+                    "job_id": "fin-job-1",
+                    "transcript_dir": str(finisher_tdir),
+                    "model": "anthropic/claude-sonnet-5-5",
+                    "needs_visual_audit": False,
+                }
+            ],
+            "finisher_outcome": "fixed",
+            "finisher_mode": "verify_and_fix",
+            "finisher_mutated": True,
+            "finisher_defects_fixed": ["Fixed cell B12 formula"],
+            "finisher_unfixed_risks": [],
+            "finisher_effort": "medium",
+            "finisher_requests": 4,
+            "finisher_tool_calls": 3,
+            "finisher_mutating_tool_calls": 1,
+            "finisher_cost_usd": 0.042,
+            "finisher_ended_by": "finish_qa",
+            "critic_efforts": ["medium"],
+            "needs_visual_audit": False,
+            "integrity_gate_triggered_count": 1,
+            "integrity_gate_defects": ["XLSX_UNCACHED_FORMULAS [sheet.xlsx (B12)]: uncached"],
+            "integrity_gate_requests": 2,
+            "visual_gate_triggered_count": 1,
+            "visual_gate_paths": ["chart.png"],
+            "visual_gate_requests": 1,
+            "warm_verify_triggered": True,
+            "warm_verify_requests": 3,
+            "warm_verify_tool_calls": 2,
+            "warm_verify_nudge_sent": True,
+            "structural_diff_defects": 1,
+            "git_secret_leak_defects": 2,
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        outcome = await run_guest_worker(cfg_finisher, session_opener=opener)
+        persisted = json.loads(
+            (tmp_path / "out_g13_def" / "outcome.json").read_text(encoding="utf-8")
+        )
+        assert len(cv_calls) == 1
+        assert cv_calls[0]["mode"] == "auto"
+        assert cv_calls[0]["strategy"] == "finisher"
+        assert cv_calls[0]["finisher_max_requests"] == 12
+        assert cv_calls[0]["finisher_wall_s"] == 180.0
+
+        for target in (outcome, persisted):
+            assert target["completion_verification_strategy"] == "finisher"
+            assert target["completion_verification_triggered"] is True
+            assert len(target["completion_verification_finisher_runs"]) == 1
+            assert target["completion_verification_finisher_outcome"] == "fixed"
+            assert target["completion_verification_finisher_mode"] == "verify_and_fix"
+            assert target["completion_verification_finisher_mutated"] is True
+            assert target["completion_verification_finisher_defects_fixed"] == [
+                "Fixed cell B12 formula"
+            ]
+            assert target["completion_verification_finisher_effort"] == "medium"
+            assert target["completion_verification_finisher_requests"] == 4
+            assert target["completion_verification_finisher_tool_calls"] == 3
+            assert target["completion_verification_finisher_mutating_tool_calls"] == 1
+            assert target["completion_verification_finisher_cost_usd"] == pytest.approx(0.042)
+            assert target["completion_verification_finisher_ended_by"] == "finish_qa"
+            assert target["integrity_gate_triggered_count"] == 1
+            assert target["integrity_gate_defects"] == [
+                "XLSX_UNCACHED_FORMULAS [sheet.xlsx (B12)]: uncached"
+            ]
+            assert target["integrity_gate_requests"] == 2
+            assert target["visual_gate_triggered_count"] == 1
+            assert target["visual_gate_paths"] == ["chart.png"]
+            assert target["visual_gate_requests"] == 1
+            assert target["warm_verify_triggered"] is True
+            assert target["warm_verify_requests"] == 3
+            assert target["warm_verify_tool_calls"] == 2
+            assert target["warm_verify_nudge_sent"] is True
+            assert target["structural_diff_defects"] == 1
+            assert target["git_secret_leak_defects"] == 2
+            assert "fin-job-1" in target["verifier_transcripts"]
+            assert (
+                tmp_path / "out_g13_def" / target["verifier_transcripts"]["fin-job-1"]
+            ).is_file()
+
+    @pytest.mark.asyncio
+    async def test_gen13_finisher_rejects_bool_max_requests_and_derives_reduced_double_fallbacks(
+        self, tmp_path: Path
+    ) -> None:
+        """MINOR-1 & MINOR-4 regressions:
+        * ``finisher_max_requests`` rejects ``True``/``False`` instead of coercing to ``1``/``0``.
+        * Reduced test doubles omitting top-level ``challenge_kinds`` / ``critic_efforts`` /
+          ``needs_visual_audit`` still derive them from ``finisher_runs``.
+        """
+        for bad_val in (True, False):
+            with pytest.raises(ValidationError):
+                GuestWorkerConfig.model_validate(
+                    {
+                        "instruction": "Verify output.",
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-5-5",
+                        "cwd": str(tmp_path),
+                        "output_dir": str(tmp_path / "out_bool"),
+                        "config_dir": str(tmp_path / "cfg_bool"),
+                        "finisher_max_requests": bad_val,
+                    }
+                )
+
+        async def on_prompt(
+            _s: FakeSession, _text: str, _images: Sequence[ImageContent] | None = None
+        ) -> None:
+            return None
+
+        fake = FakeSession(on_prompt=on_prompt)
+        fake.completion_verification_telemetry = {  # type: ignore[attr-defined]
+            "mode": "auto",
+            "strategy": "finisher",
+            "verdicts": [],
+            "finisher_runs": [
+                {
+                    "outcome": "needs_fix",
+                    "mode": "audit_only",
+                    "effort": "high",
+                    "needs_visual_audit": True,
+                    "challenge_kind": "finisher_needs_fix",
+                    "requests": 2,
+                    "tool_calls": 1,
+                    "mutating_tool_calls": 0,
+                    "cost_usd": 0.01,
+                    "ended_by": "finish_qa",
+                }
+            ],
+        }
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Verify visual slide deck.",
+                "provider": "anthropic",
+                "model": "claude-sonnet-5-5",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out_reduced"),
+                "config_dir": str(tmp_path / "cfg_reduced"),
+            }
+        )
+        outcome = await run_guest_worker(cfg, session_opener=opener)
+        assert outcome["completion_verification_challenge_kinds"] == ["finisher_needs_fix"]
+        assert outcome["completion_verification_critic_efforts"] == ["high"]
+        assert outcome["completion_verification_needs_visual_audit"] is True
+
+    @pytest.mark.asyncio
+    async def test_step275_warm_verify_budget_exhaustion_completes_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #5328 MAJOR-3 end-to-end regression: exhausting Step 2.75's
+        ``ScopedRequestBudget(8, scope='warm-adversarial-verify')`` on a real
+        ``Session`` inside ``run_guest_worker`` emits the parent-turn refusal
+        cue (never ``Subagent request budget reached``), records
+        ``warm_verify_budget_hit=True``, and finishes with
+        ``status='completed', terminal_reason='warm-verify-request-budget'``
+        (never ``status='failed', terminal_reason='aborted'``)."""
+        import local_operator.session.session as session_mod
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "live_cfg_wv"))
+        ws = tmp_path / "ws_wv_budget"
+        ws.mkdir()
+        target_file = ws / "output.txt"
+        target_file.write_text("initial\n", encoding="utf-8")
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            p = ws / str(args.get("path", "output.txt"))
+            p.write_text(str(args.get("content", "updated\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text=target_file.read_text(encoding="utf-8"))],
+            )
+
+        tools = [
+            AgentTool(name="write", description="write", execute=do_write),
+            AgentTool(name="read", description="read", execute=do_read),
+        ]
+
+        # Advance monotonic clock past the 60s Step 2.75 threshold once the
+        # primary work finishes so Step 2.75 triggers deterministically.
+        base_mono = session_mod.time.monotonic()
+        mono_offset = {"s": 0.0}
+        monkeypatch.setattr(session_mod.time, "monotonic", lambda: base_mono + mono_offset["s"])
+
+        call_num = {"n": 0}
+        seen_tool_results: list[str] = []
+
+        def respond(request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            for msg in request.messages:
+                if getattr(msg, "role", None) == "tool":
+                    seen_tool_results.append(getattr(msg, "text", "") or "")
+            # Request 1: emit 12 tool calls (1 write + 11 reads) to qualify as a
+            # substantive mutating turn.
+            if call_num["n"] == 1:
+                events: list[Any] = [
+                    StreamToolCallDelta(
+                        index=0,
+                        id="w-0",
+                        name="write",
+                        argument_delta=json.dumps({"path": "output.txt", "content": "done\n"}),
+                    )
+                ]
+                for idx in range(1, 12):
+                    events.append(
+                        StreamToolCallDelta(
+                            index=idx,
+                            id=f"r-{idx}",
+                            name="read",
+                            argument_delta=json.dumps({"path": "output.txt"}),
+                        )
+                    )
+                events.append(StreamEndEvent(stop_reason="toolUse"))
+                return events
+            # Request 2: complete primary turn after >= 60s elapsed -> Step 2.75 fires!
+            if call_num["n"] == 2:
+                mono_offset["s"] = 90.0
+                return [
+                    StreamTextDelta(delta="Primary work complete."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+            # Requests 3..10 (Step 2.75 budget = 8): keep requesting tool calls so
+            # request 9 (7/8) hits the tool refusal cue and the 9th Step 2.75
+            # request (attempt #11) exhausts ScopedRequestBudget(8).
+            return [
+                StreamTextDelta(delta=f"Warm verify probe {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"wv-read-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": "output.txt"}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / "real_sess_wv_budget"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="verified")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / "wv_budget_run",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="verified",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # 2 primary requests + 8 Step 2.75 requests = 10 dispatched provider calls.
+        assert len(stream.requests) == 10
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "warm-verify-request-budget"
+        assert outcome["warm_verify_triggered"] is True
+        assert outcome["warm_verify_budget_hit"] is True
+        assert outcome["warm_verify_requests"] == 8
+        assert real_session.completion_verification_telemetry["warm_verify_budget_hit"] is True
+        assert stream._scoped_request_budgets == []
+        # Parent-turn refusal cue emitted on 7/8, never subagent wording.
+        assert any(
+            "Warm adversarial verification request budget reached (7 of 8 requests used)" in txt
+            for txt in seen_tool_results
+        )
+        assert not any("Subagent request budget reached" in txt for txt in seen_tool_results)
+
+    @pytest.mark.asyncio
+    async def test_failed_turn_populates_outcome_error_diagnostic(self, tmp_path: Path) -> None:
+        """Gen 16 telemetry fix (``t077`` Sonnet): when a turn terminates with
+        ``stop_reason='error'``, ``outcome['error']`` records the turn error rather
+        than ``None``."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            err_msg = Message(role="assistant", content=[], stop_reason="error")
+            sess.emit_event(MessageEndEvent(message=err_msg))
+            sess.emit_event(
+                AgentEndEvent(
+                    messages=[err_msg],
+                    error="invalid request (HTTP 400): bad tool_result payload",
+                )
+            )
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "failed_turn_err")
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "error"
+        assert outcome["error"] is not None
+        assert "HTTP 400" in outcome["error"]
+
+    def test_gen16_1_kickoff_includes_best_effort_checkout_and_dialog_completion(
+        self, tmp_path: Path
+    ) -> None:
+        """Gen 16.1 (`t065` & `t002` Sol): kickoff carries best-effort preference
+        checkout completion and GUI import/save/submit dialog completion even
+        when ``ask_dir`` is not configured."""
+        for ask_dir in (None, str(tmp_path / "ask_dir")):
+            prompt = build_kickoff_prompt(
+                _base_config(tmp_path / f"ko_{bool(ask_dir)}", ask_dir=ask_dir)
+            )
+            assert (
+                "complete requested bookings, purchases, and submissions even when a site" in prompt
+            )
+            assert "best-effort" in prompt
+            assert "rather than abandoning checkout" in prompt
+            assert (
+                "finish requested GUI import/save/submit dialogs rather than stopping "
+                "on a preview window" in prompt
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gate_kind", "expected_limit", "expected_reason", "expected_cue", "hit_key", "req_key"),
+        [
+            (
+                "integrity",
+                12,
+                "integrity-gate-request-budget",
+                "Artifact integrity repair request budget reached (11 of 12 requests used)",
+                "integrity_gate_budget_hit",
+                "integrity_gate_requests",
+            ),
+            (
+                "visual",
+                6,
+                "visual-gate-request-budget",
+                "Visual inspection request budget reached (5 of 6 requests used)",
+                "visual_gate_budget_hit",
+                "visual_gate_requests",
+            ),
+            (
+                "skipped_verification",
+                8,
+                "skipped-verification-request-budget",
+                "Skipped-verification check request budget reached (7 of 8 requests used)",
+                "skipped_verification_budget_hit",
+                "skipped_verification_requests",
+            ),
+        ],
+    )
+    async def test_gen16_1_gate_budget_caps_complete_cleanly_with_explicit_terminal_reasons(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        gate_kind: str,
+        expected_limit: int,
+        expected_reason: str,
+        expected_cue: str,
+        hit_key: str,
+        req_key: str,
+    ) -> None:
+        """Gen 16.1: exhausting Step 2.25 (12r), Step 2.30 (6r), or Step 2.45 (8r)
+        on a real ``Session`` inside ``run_guest_worker`` emits the parent-turn
+        refusal cue, sets ``*_budget_hit=True`` in ``outcome.json``, and finishes
+        with ``status='completed'`` and the explicit terminal reason (never
+        ``status='failed', terminal_reason='aborted'``)."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / f"cfg_{gate_kind}"))
+        ws = tmp_path / f"ws_{gate_kind}"
+        ws.mkdir()
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            name = str(args.get("path", "out.txt"))
+            p = ws / name
+            if name.endswith(".png"):
+                p.write_bytes(_png_bytes(40, 30))
+            else:
+                p.write_text(str(args.get("content", "ok\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text="read-ok")],
+            )
+
+        tools = [
+            AgentTool(name="write", description="write", execute=do_write),
+            AgentTool(name="read", description="read", execute=do_read),
+        ]
+
+        call_num = {"n": 0}
+        seen_tool_results: list[str] = []
+
+        def respond(request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            for msg in request.messages:
+                if getattr(msg, "role", None) == "tool":
+                    seen_tool_results.append(getattr(msg, "text", "") or "")
+            if call_num["n"] == 1:
+                if gate_kind == "integrity":
+                    arg = {"path": "broken.py", "content": "def bad(:\n"}
+                elif gate_kind == "visual":
+                    arg = {"path": "chart.png", "content": "png"}
+                else:
+                    arg = {"path": "summary.txt", "content": "done\n"}
+                return [
+                    StreamToolCallDelta(
+                        index=0, id="w-1", name="write", argument_delta=json.dumps(arg)
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            if call_num["n"] == 2:
+                draft = (
+                    "I didn't scroll through the compiled PDF to look at the figure, "
+                    "so check that it rendered as expected."
+                    if gate_kind == "skipped_verification"
+                    else "Primary task complete."
+                )
+                return [StreamTextDelta(delta=draft), StreamEndEvent(stop_reason="stop")]
+            # Keep calling read inside the gate until ScopedRequestBudgetExceeded trips!
+            return [
+                StreamTextDelta(delta=f"Gate probe {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"probe-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": "out.txt"}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / f"real_sess_{gate_kind}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="deterministic")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / f"run_{gate_kind}",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="deterministic",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # 2 primary requests + expected_limit gate requests dispatched before cap trips.
+        assert len(stream.requests) == 2 + expected_limit
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == expected_reason
+        assert outcome[hit_key] is True
+        assert outcome[req_key] == expected_limit
+        if gate_kind == "skipped_verification":
+            assert outcome["skipped_verification_triggered"] is True
+        assert real_session.completion_verification_telemetry[hit_key] is True
+        assert stream._scoped_request_budgets == []
+        assert any(expected_cue in txt for txt in seen_tool_results)
+        assert not any("Subagent request budget reached" in txt for txt in seen_tool_results)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gate_kind", "expected_limit", "hit_key"),
+        [
+            ("integrity", 12, "integrity_gate_budget_hit"),
+            ("visual", 6, "visual_gate_budget_hit"),
+            ("skipped_verification", 8, "skipped_verification_budget_hit"),
+        ],
+    )
+    async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        gate_kind: str,
+        expected_limit: int,
+        hit_key: str,
+    ) -> None:
+        """Gen 16.1 (MAJOR-3): when a scoped gate hits ``tool_refusal_message()``
+        on request ``limit - 1`` (setting ``*_budget_hit = True``) and the final
+        handoff request ``limit`` returns a terminal provider error
+        (``stop_reason='error'``), ``run_guest_worker`` MUST report
+        ``status='failed'`` with the provider error preserved (never masked as
+        ``status='completed'``)."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / f"cfg_err_{gate_kind}"))
+        ws = tmp_path / f"ws_err_{gate_kind}"
+        ws.mkdir()
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            name = str(args.get("path", "out.txt"))
+            p = ws / name
+            if name.endswith(".png"):
+                p.write_bytes(_png_bytes(40, 30))
+            else:
+                p.write_text(str(args.get("content", "ok\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text="read-ok")],
+            )
+
+        tools = [
+            AgentTool(name="write", description="write", execute=do_write),
+            AgentTool(name="read", description="read", execute=do_read),
+        ]
+
+        call_num = {"n": 0}
+        final_handoff_call = 2 + expected_limit
+
+        def respond(_request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            if call_num["n"] == 1:
+                if gate_kind == "integrity":
+                    arg = {"path": "broken.py", "content": "def bad(:\n"}
+                elif gate_kind == "visual":
+                    arg = {"path": "chart.png", "content": "png"}
+                else:
+                    arg = {"path": "summary.txt", "content": "done\n"}
+                return [
+                    StreamToolCallDelta(
+                        index=0, id="w-1", name="write", argument_delta=json.dumps(arg)
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            if call_num["n"] == 2:
+                draft = (
+                    "I didn't scroll through the compiled PDF to look at the figure, "
+                    "so check that it rendered as expected."
+                    if gate_kind == "skipped_verification"
+                    else "Primary task complete."
+                )
+                return [StreamTextDelta(delta=draft), StreamEndEvent(stop_reason="stop")]
+            if call_num["n"] == final_handoff_call:
+                return [
+                    StreamEndEvent(
+                        stop_reason="error",
+                        error="HTTP 400 Bad Request: invalid payload",
+                    )
+                ]
+            return [
+                StreamTextDelta(delta=f"Gate probe {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"probe-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": "out.txt"}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / f"real_sess_err_{gate_kind}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="deterministic")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / f"run_err_{gate_kind}",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="deterministic",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert len(stream.requests) == final_handoff_call
+        assert outcome[hit_key] is True
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "error"
+        assert outcome["error"] is not None
+        assert "HTTP 400 Bad Request: invalid payload" in outcome["error"]
+        assert stream._scoped_request_budgets == []

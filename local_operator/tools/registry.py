@@ -268,6 +268,10 @@ TOOL_BUILDERS: dict[str, Callable[[ToolContext], AgentTool | None]] = {
     # to preserve the existing provider cache prefix.
     "plugins": _build_plugins_tool,
     "upload_music_reference": build_upload_music_reference_tool,
+    # createIf: returns None unless Local Operator Computer publishes host.json
+    # (FRESH or STALE-alive). Deferred and appended at END so existing provider
+    # schema prefixes remain untouched.
+    "computer": lambda context: builtin.build_computer_tool(context),
 }
 
 #: Tool set used when the session does not restrict the names. Kept explicit
@@ -340,6 +344,7 @@ DEFAULT_TOOL_NAMES: list[str] = [
     "guard",
     "plugins",
     "upload_music_reference",
+    "computer",
 ]
 
 

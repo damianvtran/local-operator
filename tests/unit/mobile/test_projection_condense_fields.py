@@ -36,6 +36,7 @@ from typing import Any
 
 import pytest
 
+from local_operator.fork import FORK_BOUNDARY_INSTRUCTION
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentMessage,
@@ -121,6 +122,7 @@ def live_fold(messages: list[AgentMessage]) -> dict[str, TranscriptEntry]:
                 message.details.get("text", ""),
                 message_id=message.id,
                 custom_type=message.custom_type,
+                display_details=message.details,
             )
     fold.fold_event(AgentEndEvent(generation=1))
     return {entry.id: entry for entry in fold.projection.transcript}
@@ -153,7 +155,9 @@ def test_the_assistant_calls_fact_survives_both_arms() -> None:
 
 def test_a_custom_notice_carries_its_family_in_both_arms() -> None:
     """The receipt family is what a fold groups by, so it must not be arm-specific."""
-    messages: list[AgentMessage] = [custom(JOB_RESULT_TYPE, "c-job")]
+    receipt = custom(JOB_RESULT_TYPE, "c-job")
+    receipt.details["media_result"] = True
+    messages: list[AgentMessage] = [receipt]
     durable = history_fold(messages)
     live = live_fold(messages)
     assert durable["c-job"].custom_type == JOB_RESULT_TYPE
@@ -233,9 +237,9 @@ def test_a_bridge_delivery_carries_its_family_in_both_arms() -> None:
 def test_a_job_result_and_a_monitor_prompt_keep_their_family_in_the_history_arm() -> None:
     """ "Every family the fold groups by" is a READER of `custom_type`, and the
     history arm is where those rows are built."""
-    durable = history_fold(
-        [custom(JOB_RESULT_TYPE, "c-job"), custom(MONITOR_PROMPT_TYPE, "c-monitor")]
-    )
+    receipt = custom(JOB_RESULT_TYPE, "c-job")
+    receipt.details["held"] = True
+    durable = history_fold([receipt, custom(MONITOR_PROMPT_TYPE, "c-monitor")])
     assert durable["c-job"].custom_type == JOB_RESULT_TYPE
     assert durable["c-monitor"].custom_type == MONITOR_PROMPT_TYPE
     assert durable["c-job"].terminal is False
@@ -448,6 +452,8 @@ def test_the_account_change_notice_is_not_a_phone_row_in_either_arm() -> None:
         ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
         ("session_model_switch", "[model switch] You are now running as test/new."),
         ("team_rederivation_notice", "Team 'test' now uses its current local definition."),
+        pytest.param("fork_boundary", FORK_BOUNDARY_INSTRUCTION.replace("\n", " "), id="fork"),
+        (JOB_RESULT_TYPE, "background job 'bash: set …' completed: exit code: 1"),
     ],
 )
 def test_internal_notice_spends_no_phone_row_or_live_frame(marker: str, text: str) -> None:
@@ -463,6 +469,7 @@ def test_internal_notice_spends_no_phone_row_or_live_frame(marker: str, text: st
     fold.fold_history([quote, warning, incident])
     assert [row.id for row in fold.projection.transcript] == [quote.id, incident.id]
     assert fold.projection.transcript[0].kind == "user"
+    assert fold.projection.transcript[0].text == quote.text
     assert fold.projection.transcript[1].custom_type == SESSION_INCIDENT_TYPE
 
     before = fold.projection.to_json()
@@ -640,7 +647,10 @@ def test_mobile_invocation_start_sparse_wire_durable_and_live_projection(tmp_pat
             if e.invocation_start
         }
 
-    expected_stamps = {"w-1", "call:c-h2", "jr-3"}
+    # The journal still opens on jr-3; its first visible tool owns the wire stamp.
+    assert "jr-3" in tail_state.invocation_start_ids
+    assert all(row.id != "jr-3" for row in tail_state.render + fresh_state.render)
+    expected_stamps = {"w-1", "call:c-h2", "call:c-jr3"}
     assert stamped_keys(tail_state.render) == expected_stamps
     assert stamped_keys(fresh_state.render) == expected_stamps
 

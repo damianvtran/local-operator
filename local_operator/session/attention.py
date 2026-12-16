@@ -1319,10 +1319,11 @@ def _import_transcript_outcome(
         or getattr(final, "tool_calls", None)
     ):
         return None
-    from local_operator.session.transcript import entries_newest_first
+    from local_operator.session.transcript import newest_entry_by_id
 
-    # The final assistant row is the newest turn: found in the resident suffix.
-    entry = next((row for row in entries_newest_first(transcript) if row.id == final.id), None)
+    # A replayed id can be synthetic. Prove a match before publishing, but
+    # don't walk the bodies of an entire journal to establish a miss.
+    entry = newest_entry_by_id(transcript, final.id)
     if entry is None:
         return None
     seen = None

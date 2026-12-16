@@ -766,8 +766,13 @@ def _consumer_defaults() -> dict[str, object]:
 
     # The cleanup policy's own default, asked of the module the routes read.
     from local_operator.stt import cleanup as cleanup_policy
+    from local_operator.stt import voice_lock as voice_lock_policy
 
     consumers["speech.transcription.cleanup"] = cleanup_policy.DEFAULT_CLEANUP
+    consumers["stt.voice_lock.mode"] = voice_lock_policy.DEFAULT_VOICE_LOCK_MODE
+    consumers["stt.voice_lock.profile_id"] = voice_lock_policy.DEFAULT_VOICE_LOCK_PROFILE_ID
+    consumers["stt.voice_lock.sensitivity"] = voice_lock_policy.DEFAULT_VOICE_LOCK_SENSITIVITY
+    consumers["stt.voice_lock.fail_mode"] = voice_lock_policy.DEFAULT_VOICE_LOCK_FAIL_MODE
     # Voice mode's cap: the registry literal against ``/voice/text``'s own
     # fallback (``voice.speakable``), imported here for the same reason.
     from local_operator.voice import speakable as voice_speakable
@@ -778,6 +783,23 @@ def _consumer_defaults() -> dict[str, object]:
     from local_operator.voice import provider as voice_provider
 
     consumers["speech.provider"] = voice_provider.configured_provider(Path("/nonexistent"))
+    # Guard work-safety standing policy defaults (S-25.2 local-only): literals in
+    # settings_io pinned against the module-level defaults beside the reader.
+    from local_operator.guard.work_safety_approval import (
+        DEFAULT_STANDING_POLICY_CONTINUE_IN_SCOPE,
+        DEFAULT_STANDING_POLICY_DEPLOY_AUTONOMOUS,
+        DEFAULT_STANDING_POLICY_MERGE_AUTONOMOUS,
+    )
+
+    consumers["guard.work_safety.standing_policy_v1.merge_autonomous"] = (
+        DEFAULT_STANDING_POLICY_MERGE_AUTONOMOUS
+    )
+    consumers["guard.work_safety.standing_policy_v1.deploy_autonomous"] = (
+        DEFAULT_STANDING_POLICY_DEPLOY_AUTONOMOUS
+    )
+    consumers["guard.work_safety.standing_policy_v1.continue_in_scope"] = (
+        DEFAULT_STANDING_POLICY_CONTINUE_IN_SCOPE
+    )
     return consumers
 
 

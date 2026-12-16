@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "Interrumpe ya una herramienta",
   "relay.composer.delivery.queue_hint": "Espera; no interrumpe herramientas",
   "relay.composer.delivery.both_hint": "Espera y luego guía si tarda",
-  "relay.composer.delivery.both_chip": "cola→guiar"
+  "relay.composer.delivery.both_chip": "cola→guiar",
+  "relay.composer.inline_reply.cards": "Tarjetas de respuesta · {count, number}",
+  "relay.composer.inline_reply.replying_to": "En respuesta a {label}",
+  "relay.composer.inline_reply.close": "Cerrar respuesta",
+  "relay.composer.inline_reply.review": "Revisar respuesta",
+  "relay.composer.inline_reply.optional": "Añade texto (opcional)",
+  "relay.composer.inline_reply.choose_one": "Elige una opción",
+  "relay.composer.inline_reply.desktop": "Solo en la app de escritorio",
+  "relay.composer.inline_reply.sent": "Enviada"
 }

@@ -210,7 +210,7 @@ class HubSyncRunner:
             logger.debug("could not wake the hub update runner", exc_info=True)
 
     def wake_org_teams(self, refresh: TeamSubscription) -> None:
-        """Wake only the team summaries pass, not a full Hub update check."""
+        """Wake private agent, skill and team discovery, not a full Hub update check."""
         self._team_gate_refreshes[refresh] = time.monotonic()
         self._team_wake.set()
 
@@ -238,12 +238,15 @@ class HubSyncRunner:
                 # joins the other processes (sign-in, discovery, slow tick).
                 def check() -> tuple[float, set[TeamSubscription]]:
                     root = self._cm.config_dir
-                    retry = {ref for ref in pending if not enrol.refresh_team_gate(root, ref)}
-                    return enrol.sync_new_teams(root), retry
+                    # Resolve the live desktop login on the worker, not a
+                    # potentially different credential from the daemon's disk.
+                    with team_catalogue.desktop_login(self._org_store()):
+                        retry = {ref for ref in pending if not enrol.refresh_team_gate(root, ref)}
+                        return enrol.sync_new_teams(root), retry
 
                 delay, retry = await self._offload(check)
             except Exception:  # noqa: BLE001 - the loop must survive a bad local read
-                logger.debug("org team catalogue check failed", exc_info=True)
+                logger.debug("private Hub catalogue check failed", exc_info=True)
                 delay, retry = team_catalogue.POLL_SECONDS, pending
             # Reuse the existing poll floor for membership retries. A team list
             # due sooner (or a new tenant's enable) must not spin a failing GET.
@@ -374,12 +377,17 @@ class HubSyncRunner:
         self._last_check_started = self._clock()
         return await self._dispatch(lambda: self._tick_locked(reason))
 
-    @staticmethod
-    def _org_enrol(config_dir: Any) -> None:
-        try:
-            from local_operator.hub_org import enrol
+    def _org_store(self) -> Any | None:
+        # Both cadences must refresh and import as the same displayed person.
+        # A non-desktop runner has no store and retains the normal disk lookup.
+        return self._auth_store_provider() if self._auth_store_provider else self._auth_store
 
-            enrol.on_boundary(config_dir, "timer", background=False)
+    def _org_enrol(self, config_dir: Any) -> None:
+        try:
+            from local_operator.hub_org import enrol, team_catalogue
+
+            with team_catalogue.desktop_login(self._org_store()):
+                enrol.on_boundary(config_dir, "timer", background=False)
         except Exception:  # noqa: BLE001 - org enrol must never cost the update tick
             logger.debug("org hub enrol skipped", exc_info=True)
 
@@ -395,8 +403,8 @@ class HubSyncRunner:
         # The slow org enrol/eligibility boundary runs BEFORE the no-links
         # early return below: a machine that has linked nothing yet is
         # exactly the one that most needs its organization's catalogue. The
-        # call is gated (Radient Team members only), floored (6 h gate TTL, 60
-        # min per-org catalogue), single-flight and never raising; inline on a
+        # call is gated (Radient Team members only), floored (6 h gate TTL,
+        # per-kind catalogue deadlines), single-flight and never raising; inline on a
         # worker because this tick already holds the runner's lock.
         await self._offload(self._org_enrol, ctx.config_dir)
         links = await self._offload(list_links, ctx.agents(), ctx.teams())

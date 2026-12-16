@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "tui.composer",
-  "history_sha256": "092b267b40fc016179adf2d72f251e9b3cc1af1019949d87f6b920ab0d2c5c5b",
+  "history_sha256": "df64754c0c16031e88f92f43366a7043200be873d200c31174840772fb1aa5c9",
   "entries": [
     {
       "locale": "ru",
@@ -90,6 +90,60 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 1164aebe2e66934357cecbda131b79ce7d73064016b8f188c5e835fc0bd98be6 and target a791a3172f8e91670b21b51a56bde742926336e986290e56050c8fd75c848f1e recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/ru/tui.composer/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.composer",
+      "source_sha256": "6dbbde7eac7f07e43a8b9ae069593ffa281b4a366eabb0db8511bde8b44b754d",
+      "target_sha256": "0ac47cfa10a16885dad7b7c8a73105eeea447e0aab8cf2985617731193e24405",
+      "context_sha256": "ee7aaf7416b72de1b8121827323b66dd9bfec9d7deba0a5ec3a2e8020dd6f96a",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "31097182a148",
+        "job": "f5be15a76739",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "2f1e8b182135",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "R1: 8 inline_reply additions; prior values unchanged. ICU/meaning pass. At 40 cells review suffix may ellipsize; Enter/Esc intact (layout, not copy). Evidence: i18n/audits/evidence/ru/tui.composer/inline-replies-2f1e8b182135/record.json"
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.composer",
+      "source_sha256": "8fdd3852b59134eccbe79367d26edbd9f69456e1e93ef5fc74483b14694f2bf6",
+      "target_sha256": "806b94734a22076881883f912fd1d81f49b6c499254de3d91605e9b838193537",
+      "context_sha256": "94f6c7a4ac699c59e5626be2170b877f48a056da2bde34807a65c1248b34b8f1",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "31097182a148",
+        "job": "f5be15a76739",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "2f1e8b182135",
+        "model": "openai/gpt-6.3-astra",
+        "fallback": "none",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "D1: removed inline_reply.other only. All 9 retained entries byte-identical to prior pass; English, target and context checked. Evidence: i18n/audits/evidence/ru/tui.composer/inline-replies-delta-2f1e8b182135/record.json"
     }
   ]
 }

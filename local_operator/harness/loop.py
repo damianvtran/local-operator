@@ -111,6 +111,7 @@ from local_operator.harness.types import (
     AgentToolUpdate,
     ApprovalDescribeFn,
     Aside,
+    AttachmentContent,
     AudioContent,
     ChatRequest,
     ConsumerCut,
@@ -118,6 +119,7 @@ from local_operator.harness.types import (
     CustomMessage,
     DocumentContent,
     FinalResponseCheck,
+    FinalResponseGate,
     ImageContent,
     InvalidToolArgumentsError,
     LoopConfig,
@@ -139,6 +141,7 @@ from local_operator.harness.types import (
     StreamEndEvent,
     StreamEvent,
     StreamModelEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -155,6 +158,7 @@ from local_operator.harness.types import (
     TurnEndEvent,
     TurnStartEvent,
     Usage,
+    invoke_tool_gate,
     is_agent_forwarding_call,
     one_turn_container_has_secret,
     one_turn_public_text,
@@ -911,8 +915,145 @@ NO_PROGRESS_MAX_PERIOD = 3
 # run while leaving hard-abort limits conservative.
 VISUAL_STAGNATION_WARNING = 6
 MAX_VISUAL_STAGNATION_NUDGES = 2
+VISUAL_OSCILLATION_WINDOW = 10
+VISUAL_OSCILLATION_MAX_STATES = 2
+VISUAL_OSCILLATION_MIN_TRANSITIONS = 5
+MAX_VISUAL_OSCILLATION_NUDGES = 2
 SLEEP_POLL_WARNING = 4
+#: Threshold (seconds) above which consecutive compound ``sleep`` polling turns
+#: trigger an earlier pivot nudge (at :data:`LONG_SLEEP_POLL_WARNING` turns).
+LONG_SLEEP_POLL_MIN_SECONDS = 30.0
+LONG_SLEEP_POLL_WARNING = 3
 MAX_SLEEP_POLL_NUDGES = 2
+#: Step counts at which long autonomous turns receive a compact strategic
+#: checkpoint injection (appended as ``RENDERED_INJECTION_KEY`` user message;
+#: zero prefix wipe; zero fires on turns shorter than 65 steps).
+AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 120)
+#: Fraction of tool steps spent on GUI/browser driving at or above which an
+#: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
+AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
+#: Early pure-GUI runaway checkpoint step and minimum GUI-step count (28+/35).
+#: Fires at most once per run when ``config.autonomous_checkpoints`` is enabled
+#: and workspace/shell tools are available so click-heavy loops batch or pivot
+#: before burning 65 screenshots.
+AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP = 35
+AUTONOMOUS_GUI_EARLY_MIN_STEPS = 28
+#: Lowercase workspace/shell tool names that make a GUI-to-shell pivot viable.
+_WORKSPACE_OR_SHELL_TOOL_NAMES = frozenset(
+    {"bash", "shell", "eval", "read", "read_file", "write", "write_file", "edit", "edit_file"}
+)
+#: Lowercase file-read tool names whose ``ImageContent`` results (local PNGs,
+#: contact sheets, rendered previews) must never count as GUI clicks or feed
+#: visual oscillation/stagnation detectors.
+_FILE_READ_TOOL_NAMES = frozenset({"read", "read_file"})
+#: Lowercase non-GUI shell/file-write tool names whose execution between GUI
+#: frames signals real workspace progress and clears visual-oscillation history
+#: so legitimate A/B side-by-side comparisons never trigger false nudges.
+_VISUAL_OSCILLATION_RESET_TOOL_NAMES = frozenset(
+    {"bash", "shell", "eval", "write", "write_file", "edit", "edit_file"}
+)
+
+#: Lowercase non-GUI desktop MCP helpers excluded from GUI-step counting and
+#: GUI visual-oscillation/stagnation tracking.
+_NON_GUI_DESKTOP_TOOL_NAMES = frozenset(
+    {
+        "desktop_start_service",
+        "desktop_ask_user",
+        "desktop_inspect_region",
+        "desktop_ui_tree",
+    }
+)
+#: Lowercase non-GUI tool names (besides file readers and read-only desktop
+#: helpers) that can legitimately emit ``ImageContent`` blocks — notably
+#: ``eval`` cells calling inline ``show_image(...)`` — and must never increment
+#: ``gui_tool_steps`` or trigger GUI-runaway checkpoints.
+_NON_GUI_IMAGE_TOOL_NAMES = frozenset({"eval"})
+#: Exact lowercase tool names (after stripping any ``mcp__`` prefix) that drive
+#: a GUI or browser surface even when a call returns text rather than an image.
+_GUI_TOOL_EXACT_NAMES = frozenset({"browser", "computer", "gui_actions"})
+#: Lowercase tool name prefixes (after stripping any ``mcp__`` prefix) for GUI
+#: and browser driving tools.
+_GUI_TOOL_PREFIXES = ("desktop_", "browser_", "browser.")
+
+
+def _normalize_tool_name(name: str) -> str:
+    """Return lowercase tool name with any leading ``mcp__`` prefix stripped."""
+    lowered = name.strip().lower()
+    if lowered.startswith("mcp__"):
+        lowered = lowered[len("mcp__") :]
+    return lowered
+
+
+def _is_gui_tool_name(name: str) -> bool:
+    """Return True when ``name`` identifies a GUI or browser driving tool."""
+    lowered = _normalize_tool_name(name)
+    if not lowered:
+        return False
+    if lowered in _NON_GUI_DESKTOP_TOOL_NAMES:
+        return False
+    return lowered in _GUI_TOOL_EXACT_NAMES or lowered.startswith(_GUI_TOOL_PREFIXES)
+
+
+def _is_non_gui_image_tool(name: str) -> bool:
+    """Return True for tools whose ``ImageContent`` output is not a GUI-driving screen frame."""
+    lowered = _normalize_tool_name(name)
+    return (
+        lowered in _FILE_READ_TOOL_NAMES
+        or lowered in _NON_GUI_DESKTOP_TOOL_NAMES
+        or lowered in _NON_GUI_IMAGE_TOOL_NAMES
+    )
+
+
+def _is_gui_driving_visual_call(name: str) -> bool:
+    """Return True when an image-bearing call from ``name`` drives a GUI screen.
+
+    Excludes file-read tools (``read``, ``read_file``), read-only desktop MCP
+    helpers (``desktop_inspect_region``, ``desktop_ui_tree``,
+    ``desktop_start_service``, ``desktop_ask_user``), and non-GUI shell/file
+    tools (``bash``, ``shell``, ``eval``, ``write``, ``edit``) so reading PNGs
+    or zooming regions never feeds GUI stagnation or oscillation detectors while
+    third-party GUI MCP servers still qualify.
+    """
+    lowered = _normalize_tool_name(name)
+    if not lowered:
+        return False
+    if lowered in _FILE_READ_TOOL_NAMES or lowered in _NON_GUI_DESKTOP_TOOL_NAMES:
+        return False
+    if lowered in _VISUAL_OSCILLATION_RESET_TOOL_NAMES:
+        return False
+    return True
+
+
+def _is_gui_tool_step(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Classify a tool-call step as a GUI/browser step.
+
+    Counts steps whose tool call drives a GUI/browser surface (such as
+    ``desktop_actions``, ``mcp__desktop_actions``, or ``browser``) or whose
+    non-excluded result carries an ``ImageContent`` block (e.g. screenshots
+    returned by any third-party GUI MCP server). File-read tools (``read``,
+    ``read_file``), read-only desktop helpers (``desktop_inspect_region``,
+    ``desktop_ui_tree``, ``desktop_start_service``, ``desktop_ask_user``), and
+    ``eval`` (which returns inline plots/images via ``show_image(...)``) are
+    excluded from the ``ImageContent`` fallback so reading PNGs / contact
+    sheets, inspecting screen regions, or plotting inside ``eval`` never
+    increments ``gui_tool_steps``.
+    """
+    if any(_is_gui_tool_name(call.name) for call in calls):
+        return True
+    call_name_by_id = {call.id: call.name for call in calls}
+    for index, result in enumerate(results):
+        if not any(isinstance(block, ImageContent) for block in result.content):
+            continue
+        source_name = (
+            call_name_by_id.get(result.tool_call_id)
+            or result.tool_name
+            or (calls[index].name if index < len(calls) else "")
+        )
+        if _is_non_gui_image_tool(source_name):
+            continue
+        return True
+    return False
+
 
 VISUAL_STAGNATION_PIVOT_PROMPT = (
     "Screen state has not visibly changed across the last 6 steps. "
@@ -920,11 +1061,67 @@ VISUAL_STAGNATION_PIVOT_PROMPT = (
     "shell/accessibility tree, try a different mechanism, or switch "
     "to a direct programmatic approach."
 )
-SLEEP_POLL_PIVOT_PROMPT = (
-    "Detected repeated short sleep/poll turns. Wait cleanly in a single "
-    "bounded command or check whether the background process is "
-    "stuck/finished instead of polling turn-by-turn."
+VISUAL_OSCILLATION_PIVOT_PROMPT = (
+    f"Screen state is oscillating between the same 2 views across the last "
+    f"{VISUAL_OSCILLATION_WINDOW} steps. "
+    "Stop toggling this UI sequence; inspect the root blocker via shell or "
+    "accessibility/DOM tools, try a different mechanism, or switch to a direct "
+    "programmatic approach."
 )
+SLEEP_POLL_PIVOT_PROMPT = (
+    "Detected repeated sleep/poll turns. Wait cleanly in ONE synchronous "
+    "command (e.g. `bash(timeout=600)` or `wait <pid>`) or check whether the "
+    "background process is stuck/finished instead of polling turn-by-turn."
+)
+
+
+def _has_workspace_or_shell_tools(tools: Sequence[AgentTool]) -> bool:
+    """Return True when ``tools`` includes at least one shell or file workspace tool."""
+    return any(
+        (tool.name or "").strip().lower() in _WORKSPACE_OR_SHELL_TOOL_NAMES for tool in tools
+    )
+
+
+def autonomous_gui_early_checkpoint_prompt(
+    step: int = AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP,
+    *,
+    gui_steps: int = AUTONOMOUS_GUI_EARLY_MIN_STEPS,
+) -> str:
+    """Compact (~55-token) early GUI-runaway efficiency nudge injected at step 35."""
+    return (
+        f"GUI efficiency check (step {step}): {gui_steps}/{step} steps were GUI clicks. "
+        "Batch predictable UI actions per call instead of single-clicking turn-by-turn, "
+        "use direct shell/file/DOM/script inspection where faster "
+        "(respecting any task rule against programmatic/API/DOM bypasses), and focus "
+        "directly on remaining unmet requirements."
+    )
+
+
+def autonomous_checkpoint_prompt(step: int, *, gui_steps: int = 0) -> str:
+    """Compact (~50-65 token) strategic checkpoint for long autonomous runs.
+
+    When GUI/browser actions dominate (``>= 75%`` of steps), emits a specialized
+    GUI-pivot checkpoint citing the exact ``gui_steps/step`` ratio so runaway
+    click loops shift to direct shell/CLI/file/DOM/script inspection rather than
+    repeating stuck GUI clicks — while always respecting explicit GUI-only task
+    constraints.
+    """
+    if step > 0 and gui_steps >= AUTONOMOUS_GUI_CHECKPOINT_RATIO * step:
+        return (
+            f"Strategic checkpoint (step {step}): {gui_steps}/{step} steps have been "
+            "GUI/browser actions without finishing. Stop clicking step-by-step — "
+            "switch immediately to direct shell/CLI, file, DOM, or script inspection "
+            "(respecting any task rule against programmatic/API/DOM bypasses) "
+            "to diagnose state or apply remaining changes."
+        )
+    return (
+        f"Strategic checkpoint (step {step}): pause and assess progress against the "
+        "original request. If a UI or command loop is not converging, switch to a "
+        "direct scripted or programmatic path (respecting any task rule against "
+        "programmatic/API/DOM bypasses). Focus only on remaining unmet "
+        "requirements, verify deliverables, and finish cleanly."
+    )
+
 
 #: How many times ONE run re-asks the model after a tool call arrived with no
 #: NAME at all. ``_model_turn`` drops such calls before anything executes them
@@ -2062,8 +2259,13 @@ class _Observation:
     complete: bool = field(compare=False)
 
 
-_SLEEP_POLL_CMD_RE = re.compile(r"(?:^|[;&|(\n])\s*sleep\s+\d+(?:\.\d+)?[smhd]?(?=\s|[;&|)\n]|$)")
+_SLEEP_POLL_CMD_RE = re.compile(
+    r"(?:^|[;&|({\n]|\b(?:do|then|else)\s+)\s*sleep\s+"
+    r"(?P<dur>\d+(?:\.\d+)?)(?P<unit>[smhd])?(?=\s|[;&|)}\n]|$)"
+)
 _SLEEP_POLL_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?[smhd]?\b")
+_SLEEP_POLL_SEP_RE = re.compile(r"\s*(?:&&|;)\s*")
+_SLEEP_UNIT_SECONDS: dict[str, float] = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 _SHELL_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
 
 
@@ -2091,13 +2293,8 @@ def _decode_image_and_clock_masked_digest(block: ImageContent) -> tuple[str | No
     return digest, raw
 
 
-def _sleep_poll_signature(call: ToolCall) -> str | None:
-    """Structural signature for a shell sleep-polling call, or ``None``.
-
-    Normalizes whitespace and standalone numeric durations/counts so
-    consecutive ``sleep 2 && ps aux`` / ``sleep 5 && ps aux`` turns share one
-    signature while distinct scripts or non-sleep commands do not.
-    """
+def _sleep_poll_command_text(call: ToolCall) -> str | None:
+    """Extract the shell command string from a ``bash``/``shell`` tool call, or ``None``."""
     name = call.name.lower()
     if name not in _SHELL_POLL_TOOL_NAMES and not name.endswith("__bash"):
         return None
@@ -2109,10 +2306,41 @@ def _sleep_poll_signature(call: ToolCall) -> str | None:
         cmd = args.get("cmd")
     if not isinstance(cmd, str) or not cmd.strip():
         return None
-    if not _SLEEP_POLL_CMD_RE.search(cmd):
+    return cmd
+
+
+def _sleep_poll_duration_seconds(call: ToolCall) -> float | None:
+    """Return the longest ``sleep`` duration (seconds) in a shell call, or ``None``."""
+    cmd = _sleep_poll_command_text(call)
+    if cmd is None:
+        return None
+    max_s: float | None = None
+    for match in _SLEEP_POLL_CMD_RE.finditer(cmd):
+        try:
+            dur = float(match.group("dur"))
+        except (TypeError, ValueError):
+            continue
+        unit = (match.group("unit") or "s").lower()
+        seconds = dur * _SLEEP_UNIT_SECONDS.get(unit, 1.0)
+        if max_s is None or seconds > max_s:
+            max_s = seconds
+    return max_s
+
+
+def _sleep_poll_signature(call: ToolCall) -> str | None:
+    """Structural signature for a shell sleep-polling call, or ``None``.
+
+    Normalizes whitespace, compound ``;``/``&&`` separators, and standalone
+    numeric durations/counts so consecutive ``sleep 2 && ps aux``,
+    ``sleep 5 ; ps aux``, or ``sleep 100; wc`` / ``sleep 110 && wc`` turns share
+    one signature while distinct scripts or non-sleep commands do not.
+    """
+    cmd = _sleep_poll_command_text(call)
+    if cmd is None or not _SLEEP_POLL_CMD_RE.search(cmd):
         return None
     collapsed = re.sub(r"\s+", " ", cmd.strip())
-    return _SLEEP_POLL_NUM_RE.sub("<N>", collapsed)
+    normalized_seps = _SLEEP_POLL_SEP_RE.sub(" ; ", collapsed)
+    return _SLEEP_POLL_NUM_RE.sub("<N>", normalized_seps)
 
 
 @dataclass
@@ -2122,6 +2350,7 @@ class _BatchProgress:
     warn: bool = False
     limit: tuple[int, int] | None = None
     visual_stagnation_warn: bool = False
+    visual_oscillation_warn: bool = False
     sleep_poll_warn: bool = False
 
 
@@ -2143,8 +2372,17 @@ class _NoProgressGuard:
     last_visual_digest: str | None = None
     last_visual_raw: bytes | None = None
     visual_stagnation_streak: int = 0
+    _recent_visual_digests: deque[str] = field(
+        default_factory=lambda: deque(maxlen=VISUAL_OSCILLATION_WINDOW)
+    )
+    #: Bounded cache of up to ``VISUAL_OSCILLATION_MAX_STATES + 1`` unique
+    #: ``(canonical_digest, raw_bytes)`` frames seen in the current oscillation
+    #: window so A/B alternation with 1-px cursor or rendering jitter
+    #: deduplicates ``A1`` vs ``A2`` cleanly.
+    _recent_visual_states: list[tuple[str, bytes]] = field(default_factory=list)
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
+    long_sleep_poll_streak: int = 0
 
     def observe_batch(
         self,
@@ -2167,6 +2405,7 @@ class _NoProgressGuard:
         errors = hashlib.sha256() if all(r.is_error for r in results) else None
         had_abort_or_skip = False
         batch_visual: tuple[str, bytes] | None = None
+        had_non_gui_work_call = False
         for call, result, injected in zip(calls, results, injected_intents, strict=True):
             if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
                 self.reset()
@@ -2174,10 +2413,16 @@ class _NoProgressGuard:
                 errors = None
                 had_abort_or_skip = True
                 batch_visual = None
+                had_non_gui_work_call = False
                 continue
             action = _action_digest(call, injected)
             value, visual_sample = self._result_digest_and_visual_sample(result)
-            if visual_sample is not None:
+            if _normalize_tool_name(call.name) in _VISUAL_OSCILLATION_RESET_TOOL_NAMES:
+                had_non_gui_work_call = True
+            # Feed only GUI-driving tool frames into visual stagnation and
+            # oscillation tracking — never file reads (``read``/``read_file``)
+            # or read-only desktop helpers (``desktop_inspect_region``).
+            if visual_sample is not None and _is_gui_driving_visual_call(call.name):
                 batch_visual = visual_sample
             if errors is not None:
                 errors.update(action)
@@ -2209,6 +2454,12 @@ class _NoProgressGuard:
                 self.warned = True
                 batch.warn = True
         if not had_abort_or_skip:
+            # A non-GUI shell or file mutation (``bash``/``eval``/``write``/``edit``)
+            # between GUI frames marks real workspace progress; reset the oscillation
+            # window so legitimate A/B side-by-side comparisons never trip false nudges.
+            if had_non_gui_work_call:
+                self._recent_visual_digests.clear()
+                self._recent_visual_states.clear()
             if batch_visual is not None:
                 cur_digest, cur_raw = batch_visual
                 is_same_screen = False
@@ -2223,21 +2474,89 @@ class _NoProgressGuard:
                         )
                 if is_same_screen:
                     self.visual_stagnation_streak += 1
+                    canonical_digest = self.last_visual_digest or cur_digest
                 else:
                     self.last_visual_digest = cur_digest
                     self.last_visual_raw = cur_raw
                     self.visual_stagnation_streak = 1
+                    canonical_digest = cur_digest
                 if (
                     self.visual_stagnation_streak >= VISUAL_STAGNATION_WARNING
                     and self.visual_stagnation_streak % VISUAL_STAGNATION_WARNING == 0
                 ):
                     batch.visual_stagnation_warn = True
+                # Track recent clock-masked GUI-driving visual states to detect
+                # 2-state UI toggle/scroll oscillation (e.g. A/B/A/B) that resets
+                # ``visual_stagnation_streak`` every step. Require >=
+                # VISUAL_OSCILLATION_MIN_TRANSITIONS (5) state transitions over
+                # VISUAL_OSCILLATION_WINDOW (10) frames so one-way screen changes
+                # or short A/B checks never trigger a false positive, and let
+                # ``visual_stagnation_warn`` own pure 1-state freezes.
+                # Canonicalize against all unique states in the current
+                # oscillation window (bounded to <= 3 cached raw frames) so
+                # A/B oscillation with 1-px cursor/render jitter still collapses
+                # ``A1``/``A2`` and ``B1``/``B2`` into 2 distinct states.
+                osc_digest = canonical_digest
+                matched_cached = False
+                if self._recent_visual_states:
+                    from local_operator.imaging import (
+                        perceptual_screens_similar as _osc_similar,
+                    )
+
+                    for state_digest, state_raw in self._recent_visual_states:
+                        if osc_digest == state_digest:
+                            matched_cached = True
+                            break
+                        similar, _osc_mad = _osc_similar(state_raw, cur_raw)
+                        if similar:
+                            osc_digest = state_digest
+                            matched_cached = True
+                            break
+                if not matched_cached:
+                    self._recent_visual_states.append((osc_digest, cur_raw))
+                    if len(self._recent_visual_states) > VISUAL_OSCILLATION_MAX_STATES + 1:
+                        self._recent_visual_states.pop(0)
+                self._recent_visual_digests.append(osc_digest)
+                if len(self._recent_visual_digests) == VISUAL_OSCILLATION_WINDOW:
+                    unique_states = len(set(self._recent_visual_digests))
+                    if 1 < unique_states <= VISUAL_OSCILLATION_MAX_STATES:
+                        transitions = sum(
+                            1
+                            for prev, nxt in zip(
+                                self._recent_visual_digests,
+                                list(self._recent_visual_digests)[1:],
+                            )
+                            if prev != nxt
+                        )
+                        if transitions >= VISUAL_OSCILLATION_MIN_TRANSITIONS:
+                            batch.visual_oscillation_warn = True
+                            self._recent_visual_digests.clear()
+                            self._recent_visual_states.clear()
             sleep_sigs = [_sleep_poll_signature(call) for call in calls]
+            sleep_durs = [_sleep_poll_duration_seconds(call) for call in calls]
+            has_errors = any(r.is_error for r in results)
             if (
+                sleep_durs
+                and all(d is not None and d >= LONG_SLEEP_POLL_MIN_SECONDS for d in sleep_durs)
+                and not has_errors
+            ):
+                self.long_sleep_poll_streak += 1
+            else:
+                self.long_sleep_poll_streak = 0
+
+            if (
+                self.long_sleep_poll_streak >= LONG_SLEEP_POLL_WARNING
+                and self.long_sleep_poll_streak % LONG_SLEEP_POLL_WARNING == 0
+            ):
+                batch.sleep_poll_warn = True
+                # Reset short-streak counter so the very next turn does not double-nudge.
+                self.sleep_poll_streak = 0
+                self.last_sleep_poll_sig = None
+            elif (
                 sleep_sigs
                 and all(sig is not None for sig in sleep_sigs)
                 and len(set(sleep_sigs)) == 1
-                and not any(r.is_error for r in results)
+                and not has_errors
             ):
                 sig = sleep_sigs[0]
                 if sig == self.last_sleep_poll_sig:
@@ -2332,8 +2651,11 @@ class _NoProgressGuard:
         self.last_visual_digest = None
         self.last_visual_raw = None
         self.visual_stagnation_streak = 0
+        self._recent_visual_digests.clear()
+        self._recent_visual_states.clear()
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
+        self.long_sleep_poll_streak = 0
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
@@ -3104,6 +3426,34 @@ def _divergence_turn_index(messages: Sequence[AgentMessage]) -> int:
     return total
 
 
+@dataclass(slots=True)
+class _StreamProse:
+    """Accumulate one call's text, but announce boundaries only for published prose."""
+
+    assistant: Message
+    text_parts: list[str]
+    secret_active: bool
+    _open: bool = False
+
+    def feed(self, event: StreamEvent) -> MessageUpdateEvent | None:
+        if isinstance(event, StreamTextDelta):
+            self.text_parts.append(event.delta)
+            if self.secret_active:
+                return None
+            if event.delta:
+                self._open = True
+            return MessageUpdateEvent(message=self.assistant, delta=event.delta)
+        # Responses can report just the boundary. Other providers may switch
+        # to reasoning, or signal both; close each published burst only once.
+        if self._open and (
+            isinstance(event, StreamProseEndEvent)
+            or (isinstance(event, StreamReasoningDelta) and event.delta)
+        ):
+            self._open = False
+            return MessageUpdateEvent(message=self.assistant, prose_ended=True)
+        return None
+
+
 class _StreamCacheDiag:
     """Per-request cache-diagnosis accumulator (kept out of _model_turn for pyright CFG bounds)."""
 
@@ -3355,7 +3705,12 @@ class AgentLoop:
         contract_advised = False
         no_progress_recoveries = 0
         visual_stagnation_nudges = 0
+        visual_oscillation_nudges = 0
         sleep_poll_nudges = 0
+        tool_steps = 0
+        gui_tool_steps = 0
+        checkpoint_steps_fired: set[int] = set()
+        gui_early_checkpoint_fired = False
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -3365,10 +3720,14 @@ class AgentLoop:
 
         yield AgentStartEvent(generation=generation)
 
+        # An answer can span several tool waves and output-contract corrections.
+        # Fresh runs start empty; only a real follow-up resets this run's set.
+        source_photos: dict[str, AttachmentContent] = {}
         try:
             while True:
                 # ---- inner loop: model + tools until quiescent -----------
                 first_inner = True
+                photo_check: tuple[str, FinalResponseCheck] | None = None
                 while has_more_tool_calls or pending:
                     context.quiet_request_roots.clear()
                     context.quiet_request_failed = False
@@ -3466,6 +3825,7 @@ class AgentLoop:
                             else self._host_context_tokens_hint(config)
                         ),
                         recovery=recovery_for_call,
+                        source_photos=source_photos,
                     ):
                         if isinstance(event, _ModelTurnResult):
                             assistant, stop_reason, stream_error = (
@@ -3473,6 +3833,7 @@ class AgentLoop:
                                 event.stop_reason,
                                 event.error,
                             )
+                            photo_check = event.photo_check
                             turn_model = event.model
                             turn_connectivity_loss = event.connectivity_loss
                             turn_retryable_interruption = event.retryable_interruption
@@ -4778,6 +5139,10 @@ class AgentLoop:
                             has_more_tool_calls = True
                             continue
 
+                    for result in tool_results:
+                        if result.tool_name == "web_fetch" and result._source_photo is not None:
+                            source, photo = result._source_photo
+                            source_photos[source] = photo
                     public_turn_message = _scrub_history_arguments(assistant, None)
                     public_tool_results = tool_results
                     if context.one_turn_secret_leases:
@@ -4819,6 +5184,36 @@ class AgentLoop:
                         message=public_turn_message,
                         tool_results=public_tool_results,
                     )
+                    # Polled right after tool execution + result appending (and
+                    # TurnEndEvent settlement) so a terminal host tool such as
+                    # Critic v5's ``submit_verdict`` can end the turn cleanly
+                    # with zero extra post-verdict LLM request.
+                    if (
+                        assistant.tool_calls
+                        and stop_reason != "length"
+                        and config.stop_when is not None
+                    ):
+                        should_stop = False
+                        try:
+                            should_stop = bool(config.stop_when())
+                        except (
+                            Exception
+                        ):  # noqa: BLE001 — fail open so a broken predicate never breaks the loop
+                            logger.warning(
+                                "stop_when predicate raised; continuing loop", exc_info=True
+                            )
+                        if should_stop:
+                            yield AgentEndEvent(
+                                messages=new_messages,
+                                aborted=False,
+                                generation=generation,
+                            )
+                            self._discard_pending_custom(pending)
+                            return
+                    if assistant.tool_calls:
+                        tool_steps += 1
+                        if _is_gui_tool_step(assistant.tool_calls, tool_results):
+                            gui_tool_steps += 1
                     progress = no_progress.observe_batch(
                         assistant.tool_calls,
                         tool_results,
@@ -4911,6 +5306,23 @@ class AgentLoop:
                         new_messages.append(recovery)
                         yield MessageStartEvent(message=recovery)
                         yield MessageEndEvent(message=recovery)
+                    elif (
+                        progress.visual_oscillation_warn
+                        and visual_oscillation_nudges < MAX_VISUAL_OSCILLATION_NUDGES
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        visual_oscillation_nudges += 1
+                        recovery = Message.user(
+                            VISUAL_OSCILLATION_PIVOT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
                     elif progress.sleep_poll_warn and sleep_poll_nudges < MAX_SLEEP_POLL_NUDGES:
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,
@@ -4946,6 +5358,48 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if (
+                        has_more_tool_calls
+                        and config.autonomous_checkpoints
+                        and not gui_early_checkpoint_fired
+                        and tool_steps == AUTONOMOUS_GUI_EARLY_CHECKPOINT_STEP
+                        and gui_tool_steps >= AUTONOMOUS_GUI_EARLY_MIN_STEPS
+                        and _has_workspace_or_shell_tools(context.tools)
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        gui_early_checkpoint_fired = True
+                        early_checkpoint = Message.user(
+                            autonomous_gui_early_checkpoint_prompt(
+                                tool_steps, gui_steps=gui_tool_steps
+                            ),
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(early_checkpoint)
+                        new_messages.append(early_checkpoint)
+                        yield MessageStartEvent(message=early_checkpoint)
+                        yield MessageEndEvent(message=early_checkpoint)
+                    if (
+                        has_more_tool_calls
+                        and config.autonomous_checkpoints
+                        and tool_steps in AUTONOMOUS_CHECKPOINT_STEPS
+                        and tool_steps not in checkpoint_steps_fired
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        checkpoint_steps_fired.add(tool_steps)
+                        checkpoint = Message.user(
+                            autonomous_checkpoint_prompt(tool_steps, gui_steps=gui_tool_steps),
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(checkpoint)
+                        new_messages.append(checkpoint)
+                        yield MessageStartEvent(message=checkpoint)
+                        yield MessageEndEvent(message=checkpoint)
                     if has_more_tool_calls and progress.unchanged:
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,
@@ -5066,9 +5520,44 @@ class AgentLoop:
                             generation=generation,
                         )
                         return
+                    source_photos.clear()
                     pending = [m for _, m in late]
                     has_more_tool_calls = True
                     continue
+                if (
+                    config.get_terminal_assistant_message is not None
+                    and not (length_silent_cut_off or length_answer_cut_off)
+                    and not (signal is not None and signal.aborted)
+                ):
+                    # Polled once late follow-ups/continuations have settled on a
+                    # clean (non-aborted, non-output-limit) turn and BEFORE
+                    # ``final_response_gate`` so a harness-emitted terminal update
+                    # (e.g. from the Independent Finisher) enters context history,
+                    # emits paired message lifecycle events, and is validated
+                    # against any active output contract.
+                    terminal_producer = config.get_terminal_assistant_message
+                    terminal_message: AgentMessage | None = None
+                    try:
+                        produced = terminal_producer()
+                        if inspect.isawaitable(produced):
+                            produced = await produced
+                        terminal_message = produced
+                    except (
+                        Exception
+                    ):  # noqa: BLE001 — fail open so a broken producer never breaks the loop
+                        logger.warning(
+                            "get_terminal_assistant_message raised; ending turn normally",
+                            exc_info=True,
+                        )
+                    if terminal_message is not None:
+                        context.messages.append(terminal_message)
+                        new_messages.append(terminal_message)
+                        # A visible terminal assistant message supersedes any prior
+                        # ``no_reply`` quiet marker so ``AgentEndEvent.quiet_requested``
+                        # stays truthful.
+                        context.quiet_candidate = False
+                        yield MessageStartEvent(message=terminal_message)
+                        yield MessageEndEvent(message=terminal_message)
                 # The OUTPUT CONTRACT gate: the one seam where a turn ends
                 # CLEANLY, so it is the only place a final response exists to
                 # check. Every other exit (abort, stream error, continuation
@@ -5086,11 +5575,14 @@ class AgentLoop:
                     # None means no assistant message at all ("" is a value:
                     # an empty answer is a failing answer, not a missing one).
                     text = _last_assistant_text(context.messages)
-                    check = (
-                        FinalResponseCheck(ok=False, error="the turn produced no assistant message")
-                        if text is None
-                        else gate.check(text)
-                    )
+                    if text is None:
+                        check = FinalResponseCheck(
+                            ok=False, error="the turn produced no assistant message"
+                        )
+                    elif photo_check is not None and photo_check[0] == text:
+                        check = photo_check[1]
+                    else:
+                        check = gate.check(text)
                     yield OutputValidationEvent(
                         format=gate.label,
                         attempt=final_response_attempts,
@@ -5539,6 +6031,7 @@ class AgentLoop:
         context_tokens_hint: int | None = None,
         echo_fill_route: tuple[str, str] | None = None,
         recovery: "_InterruptedRecovery | None" = None,
+        source_photos: dict[str, AttachmentContent] | None = None,
     ) -> AsyncIterator[AgentEvent | _ModelTurnResult]:
         """One provider call: build the request, stream it, assemble the
         assistant message, emitting message_start/update/end events.
@@ -5743,12 +6236,15 @@ class AgentLoop:
             stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
 
+            prose = _StreamProse(assistant, text_parts, secret_active=secret_active)
             async for event in stream:
                 if secret_active:
                     # Failover already applies this boundary. Reapplying it here
                     # is idempotent and covers custom/direct streams and test
                     # hosts, so provider metadata cannot bypass this seam.
                     event = _one_turn_scrub_stream_event(request, event)
+                if update := prose.feed(event):
+                    yield update
                 if isinstance(event, StreamModelEvent):
                     model = event.model
                     yield ModelChangeEvent(
@@ -5774,10 +6270,6 @@ class AgentLoop:
                     # yielded from a placeholder before the request is even
                     # built, so it cannot carry that meaning.
                     yield _provider_turn_start(request, event, model)
-                elif isinstance(event, StreamTextDelta):
-                    text_parts.append(event.delta)
-                    if not secret_active:
-                        yield MessageUpdateEvent(message=assistant, delta=event.delta)
                 elif isinstance(event, StreamReasoningDelta):
                     # The model is THINKING, and the user can see it from here.
                     #
@@ -6379,11 +6871,24 @@ class AgentLoop:
                 assistant.tool_calls = retained.tool_calls
                 assistant.content = retained.content
                 assistant.provider_payload = retained.provider_payload
+        photo_check = None
+        if (
+            source_photos
+            and stop_reason == "stop"
+            and not assistant.tool_calls
+            and not nameless_call_drops
+            and assistant.text
+            and not (signal and signal.aborted)
+        ):
+            photo_check = await _attach_cited_photos(
+                assistant, executing, source_photos, config.final_response_gate
+            )
         if config.file_provenance is not None:
             await config.file_provenance("assistant", assistant, None)
         yield MessageEndEvent(message=assistant)
         yield _ModelTurnResult(
             message=executing,
+            photo_check=photo_check,
             stop_reason=stop_reason,
             error=error,
             connectivity_loss=connectivity_loss,
@@ -7197,8 +7702,8 @@ class AgentLoop:
         forwarding_refusal = self._one_turn_forwarding_refusal(item, context, config)
         if forwarding_refusal is not None:
             return forwarding_refusal
-        if config.tool_gate is not None:
-            gate_refusal = config.tool_gate()
+        if config.tool_gate is not None and tool.name not in config.ungated_tools:
+            gate_refusal = invoke_tool_gate(config.tool_gate, tool.name, call.arguments)
             if gate_refusal is not None:
                 # Refuse BEFORE approvals, guardrails, file_provenance, and
                 # post-tool hooks so a budget-gated call never prompts the user
@@ -7274,6 +7779,7 @@ class AgentLoop:
                             taint_raised=egress.taint_raised,
                             bridge_latched=egress.bridge_latched,
                         )
+                    _guard_rt.observe_tool_tier_approval(approved=bool(approved))
                 else:
                     approved = await ask_approval(
                         tool_context.request_approval,
@@ -7762,6 +8268,15 @@ class AgentLoop:
                 secret_active=bool(context.one_turn_secret_leases),
             )
             self._observe_divergence(config, context, item, tool.name)
+            if "local_operator.guard.work_runtime" in sys.modules:
+                _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+                if _guard_rt is not None:
+                    _guard_rt.observe_tool_milestone(
+                        tool.name,
+                        item.args,
+                        result=result,
+                        is_error=bool(result.is_error),
+                    )
             if (
                 real_quiet
                 and not result.is_error
@@ -8895,6 +9410,12 @@ class AgentLoop:
                     ancestors=tuple(getattr(tool_context, "ancestor_session_ids", ()) or ()),
                     cited=(item.intent or "", command if isinstance(command, str) else ""),
                 )
+            needs_guard_messages = tool.name in {
+                "bash",
+                "eval",
+                "browser",
+                "desktop_actions",
+            } or tool.name.endswith("__desktop_actions")
             ctx = guard_check.CallContext(
                 cwd=cwd,
                 env=env,
@@ -8903,7 +9424,7 @@ class AgentLoop:
                 user_request=guard_check.last_user_request(context.messages),
                 intent=item.intent or "",
                 operator=operator,
-                messages=context.messages if tool.name == "bash" else None,
+                messages=context.messages if needs_guard_messages else None,
                 eval_delete_paths=eval_delete_paths,
                 eval_cwd_unverified=eval_cwd_unverified,
                 removal_paths=item.removal_paths if tool.name == "bash" else None,
@@ -9718,6 +10239,33 @@ def _materialize_asides(asides: Sequence[Aside]) -> list[AgentMessage]:
     return out
 
 
+async def _attach_cited_photos(
+    assistant: Message,
+    executing: Message,
+    candidates: dict[str, AttachmentContent],
+    gate: FinalResponseGate | None,
+) -> tuple[str, FinalResponseCheck] | None:
+    """Settle public photos before MessageEnd, never on a rejected draft."""
+    from local_operator.harness.source_photos import cited_photos
+
+    text = assistant.text  # public, already scrubbed prose
+    try:
+        photos = await asyncio.to_thread(cited_photos, text, candidates)
+    except Exception:
+        logger.warning("could not match source photos", exc_info=True)
+        return None
+    if not photos:
+        return None
+    # Reuse this exact verdict at the retry boundary rather than invoking a
+    # host's validator twice. An event subscriber can snapshot the answer now;
+    # attaching later would make that snapshot disagree with the journal.
+    verdict = (text, gate.check(text)) if gate is not None else None
+    if verdict is None or verdict[1].ok:
+        assistant.content = [*assistant.content, *photos]
+        executing.content = assistant.content  # also cover the private execution copy
+    return verdict
+
+
 def _last_assistant_text(messages: Sequence[AgentMessage]) -> str | None:
     """The last assistant message's text, or ``None`` when there is none.
 
@@ -9833,6 +10381,7 @@ class _ModelTurnResult:
     message: Message
     stop_reason: str
     error: str | None = None
+    photo_check: tuple[str, FinalResponseCheck] | None = None
     #: The spec the provider call was actually built with, resolved per call.
     #: Carried out so the run loop can act on what it SENT rather than on the
     #: run's snapshot -- the two differ whenever a host resolver is in play, and

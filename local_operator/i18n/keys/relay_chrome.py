@@ -185,6 +185,10 @@ def list_section_active() -> Msg:
     return Msg("relay.chrome.list.section.active", {})
 
 
+def list_section_needs_you() -> Msg:
+    return Msg("relay.chrome.list.section.needs_you", {})
+
+
 def list_section_older() -> Msg:
     return Msg("relay.chrome.list.section.older", {})
 
@@ -221,6 +225,10 @@ def row_actions(*, name: str) -> Msg:
     return Msg("relay.chrome.row.actions", {"name": name})
 
 
+def row_approval() -> Msg:
+    return Msg("relay.chrome.row.approval", {})
+
+
 def row_error() -> Msg:
     return Msg("relay.chrome.row.error", {})
 
@@ -241,6 +249,10 @@ def row_pin() -> Msg:
     return Msg("relay.chrome.row.pin", {})
 
 
+def row_question() -> Msg:
+    return Msg("relay.chrome.row.question", {})
+
+
 def row_saving() -> Msg:
     return Msg("relay.chrome.row.saving", {})
 
@@ -259,6 +271,10 @@ def row_tags_none() -> Msg:
 
 def row_unpin() -> Msg:
     return Msg("relay.chrome.row.unpin", {})
+
+
+def row_urgent() -> Msg:
+    return Msg("relay.chrome.row.urgent", {})
 
 
 def section_temporary(*, count: int | float) -> Msg:
