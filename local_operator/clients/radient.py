@@ -3268,7 +3268,8 @@ class RadientClient:
             file_path (str): Path to the audio file, or just the multipart filename
                 when the caller already has the bytes.
             audio_bytes (bytes): Buffered mobile upload; no filesystem access.
-            post: Optional mobile transport for a buffered upload.
+            post: Optional HTTP POST callable (e.g. ``RadientSttTransport.post``)
+                for keep-alive connection pooling on file-path or buffered uploads.
             model (Optional[str]): Transcription model id. Defaults to None, which
                                    sends no `model` field and leaves the choice to
                                    the Radient agent-server's configured default.
@@ -3410,7 +3411,7 @@ class RadientClient:
                     files = {"file": (file_path, audio_file)}
                     # Refuse 3xx redirects so neither the personal OAuth bearer
                     # nor raw audio bytes are ever replayed (S-2 / RFC §5.1).
-                    response = requests.post(
+                    response = (post or requests.post)(
                         url,
                         headers=headers,
                         data=form_data,

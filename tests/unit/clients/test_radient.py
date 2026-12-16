@@ -2379,3 +2379,44 @@ def test_voice_profile_require_profile_id_rejects_dot_and_separators(
         with pytest.raises(ValueError, match="profile_id"):
             radient_client.delete_voice_profile(bad_id)
     mock_delete.assert_not_called()
+
+
+def test_create_transcription_file_path_uses_post_transport_and_refuses_redirect(
+    radient_client: RadientClient,
+    tmp_path: Path,
+    real_response: Callable[[int, bytes], requests.Response],
+) -> None:
+    """Passing ``post=`` on the file_path upload branch invokes that transport
+    instead of ``requests.post`` while keeping correlation headers and 3xx refusal."""
+    import json as _json
+
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"RIFFdata")
+    ok_body = _json.dumps(
+        {"result": {"text": "pooled", "provider": "radient", "status": "completed"}}
+    ).encode()
+    custom_post = MagicMock(return_value=real_response(200, ok_body))
+
+    with patch("requests.post") as module_post:
+        result = radient_client.create_transcription(
+            file_path=str(audio_file),
+            session_id="sess-1",
+            client_request_id="req-1",
+            post=custom_post,
+        )
+
+    module_post.assert_not_called()
+    assert result.text == "pooled"
+    assert custom_post.call_count == 1
+    assert custom_post.call_args.kwargs["allow_redirects"] is False
+    assert custom_post.call_args.kwargs["headers"]["X-Radient-Client-Session-Id"] == "sess-1"
+    assert custom_post.call_args.kwargs["headers"]["X-Radient-Client-Request-Id"] == "req-1"
+
+    # A 307 returned through the custom post transport is still refused.
+    redirect = real_response(307, b"")
+    redirect.headers["Location"] = "https://attacker.example/replay"
+    redirect_post = MagicMock(return_value=redirect)
+    with pytest.raises(APIError) as exc_info:
+        radient_client.create_transcription(file_path=str(audio_file), post=redirect_post)
+    assert exc_info.value.status_code == 307
+    assert exc_info.value.code == "unexpected_redirect"

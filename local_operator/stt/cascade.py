@@ -51,10 +51,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from local_operator.clients._http import APIError, scrub_secrets
 from local_operator.clients.radient import RadientClient
@@ -117,7 +118,38 @@ from local_operator.stt.voice_lock import (
     validate_voiceprint_response,
 )
 
+if TYPE_CHECKING:
+    from local_operator.clients.stt import RadientSttTransport
+
 logger = logging.getLogger(__name__)
+
+# Process-wide lazy keep-alive transport for Radient STT calls.
+# Pools ONLY the underlying requests ``HTTPAdapter`` TCP/TLS connection pool —
+# never a ``Session``, cookies, or ``Authorization`` headers — so rotating
+# personal OAuth tokens or different callers can never share credentials.
+_RADIENT_STT_TRANSPORT_LOCK = threading.Lock()
+_RADIENT_STT_TRANSPORT: RadientSttTransport | None = None
+
+
+def _get_radient_stt_transport() -> RadientSttTransport:
+    """Return the process-wide lazy ``RadientSttTransport`` for Radient STT."""
+    global _RADIENT_STT_TRANSPORT
+    with _RADIENT_STT_TRANSPORT_LOCK:
+        if _RADIENT_STT_TRANSPORT is None:
+            from local_operator.clients.stt import RadientSttTransport
+
+            _RADIENT_STT_TRANSPORT = RadientSttTransport()
+        return _RADIENT_STT_TRANSPORT
+
+
+def close_radient_stt_transport() -> None:
+    """Close and clear the shared Radient STT keep-alive transport, if created."""
+    global _RADIENT_STT_TRANSPORT
+    with _RADIENT_STT_TRANSPORT_LOCK:
+        transport, _RADIENT_STT_TRANSPORT = _RADIENT_STT_TRANSPORT, None
+    if transport is not None:
+        transport.close()
+
 
 # Availability reasons are DISPLAY text the desktop Settings page prints verbatim
 # (it never compares them), so they are keyed in the deferred
@@ -513,6 +545,7 @@ async def _run_radient_rung(
         provider=None,
         session_id=str(correlation_session_id or "") or None,
         client_request_id=new_correlation_id(),
+        post=_get_radient_stt_transport().post,
         **radient_cleanup_options(cleanup, prompt, language),
         **extra_kwargs,
     )
