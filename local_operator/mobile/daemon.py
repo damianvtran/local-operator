@@ -37,6 +37,7 @@ import hashlib
 import hmac
 import html
 import inspect
+import io
 import json
 import logging
 import math
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     # and `JSONResponse` for the rest of the module.
     from starlette.responses import JSONResponse, Response
 
+    from local_operator.clients._http import APIError
     from local_operator.mobile.attach_client import AttachClient
     from local_operator.mobile.projection import LiveInlineUiEnvelope
     from local_operator.mobile.push_transport import PushLane
@@ -428,6 +430,294 @@ STT_TOO_LARGE_ERROR = (
     f"Recording is too large — the limit is {STT_MAX_UPLOAD_BYTES // (1024 * 1024)} MB. "
     "Try a shorter clip."
 )
+
+#: Per-file RAM ceiling for mobile Voice Lock calibration samples (RFC §5.2 B4).
+#: Matches ``agent-server`` and ``server/routes/stt.py``'s 10 MiB cap; clips are
+#: parsed strictly in memory so biometric audio never spills to ``/tmp``.
+VOICE_PROFILE_MAX_FILE_BYTES = 10 * 1024 * 1024
+#: Multipart framing/field overhead slack above the per-file audio budget.
+VOICE_PROFILE_MULTIPART_SLACK = 256 * 1024
+#: Default max calibration samples per profile when Radient omits the ceiling.
+VOICE_PROFILE_DEFAULT_MAX_SAMPLES = 8
+#: Strict profile_id pattern preventing path traversal before calling Radient.
+VOICE_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+#: Upstream Radient statuses preserved verbatim so mobile clients can react to
+#: auth, profile state, quality rejections, rate limits, and outages.
+_VOICE_PROFILE_PASSTHROUGH_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422, 429, 503})
+_VOICE_PROFILE_DEFAULT_EXT_BY_MIME: dict[str, str] = {
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+}
+
+
+class _VoiceProfileBodyTooLarge(Exception):
+    """Raised when a voice-profile multipart upload exceeds the RAM ceiling."""
+
+
+class _BoundedMemoryFile(io.BytesIO):
+    """Strict in-memory buffer for voice-profile audio clips (RFC §5.2 B4).
+
+    Biometric calibration clips up to 10 MiB must never roll over to ``/tmp``.
+    Setting ``_rolled = False`` and ``_max_size = 0`` keeps Starlette's
+    ``UploadFile._in_memory`` true (zero temp files, zero threadpool rollover)
+    and aborts immediately if the uploaded audio crosses ``max_bytes``.
+    """
+
+    _rolled = False
+    _max_size = 0
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._limit = max_bytes
+
+    def write(self, b: Any) -> int:
+        with memoryview(b) as view:
+            nbytes = view.nbytes
+        if self.tell() + nbytes > self._limit:
+            raise _VoiceProfileBodyTooLarge
+        return super().write(b)
+
+
+def _upstream_voice_profile_error_message(exc: APIError) -> str:
+    """Extract a clean human error sentence from a Radient error response."""
+    if exc.body:
+        try:
+            parsed = json.loads(exc.body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("error", "msg", "message"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            detail = parsed.get("detail")
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()
+            if isinstance(detail, dict):
+                for key in ("message", "error", "detail"):
+                    val = detail.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return str(exc).strip() or "Voice profile request failed."
+
+
+def _voice_profile_api_error_response(exc: APIError) -> tuple[int, str, dict[str, Any]]:
+    """Map an upstream Radient voice-profile ``APIError`` onto ``(status, code, body)``.
+
+    Mirrors ``server/routes/stt.py::_raise_voice_profile_api_error`` so mobile
+    receives the exact promoted quality codes (``enrollment_too_short``,
+    ``enrollment_low_snr``, ``enrollment_clipped``,
+    ``enrollment_multi_speaker_detected``, ``sample_limit_reached``,
+    ``voice_profile_not_found``, ``personal_auth_required``,
+    ``isolation_unavailable``) and optional ``sample_index``.
+    """
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        extract_radient_enrollment_error,
+    )
+
+    code, sample_index = extract_radient_enrollment_error(exc)
+    raw_status = exc.status_code
+    if raw_status in _VOICE_PROFILE_PASSTHROUGH_STATUSES:
+        status_code = raw_status
+    elif raw_status is None or code == CODE_ISOLATION_UNAVAILABLE:
+        status_code = 503
+    else:
+        status_code = 502
+    effective_code = code or (
+        CODE_ISOLATION_UNAVAILABLE if status_code == 503 else "voice_profile_upstream"
+    )
+    body: dict[str, Any] = {
+        "error": _upstream_voice_profile_error_message(exc),
+        "code": effective_code,
+    }
+    if sample_index is not None:
+        body["sample_index"] = sample_index
+    return status_code, effective_code, body
+
+
+async def _mobile_voice_lock_radient_client(
+    cfg_dir: Path,
+) -> tuple[Any | None, tuple[int, str, dict[str, Any]] | None]:
+    """Resolve a strictly personal-OAuth ``RadientClient`` for mobile Voice Lock routes.
+
+    Enforces RFC §5.1 / B1: biometric voice-profile calls require a personal
+    Radient OAuth session and never fall back to org/tenant API keys or ambient
+    ``RADIENT_API_KEY``.
+    """
+    from pydantic import SecretStr
+
+    from local_operator.clients.radient import RadientClient
+    from local_operator.env import (
+        DEFAULT_RADIENT_API_BASE_URL,
+        resolve_radient_api_base_url,
+    )
+    from local_operator.providers.radient_credentials import (
+        org_destination_refused_sentence,
+        org_oauth_destination_allowed,
+        resolve_radient_oauth_access,
+    )
+    from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED
+
+    base_url = resolve_radient_api_base_url()
+    access = await resolve_radient_oauth_access(cfg_dir, base_url)
+    if access is None:
+        if not org_oauth_destination_allowed(base_url):
+            return None, (
+                400,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": org_destination_refused_sentence(
+                        base_url, DEFAULT_RADIENT_API_BASE_URL
+                    ),
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+        return None, (
+            403,
+            CODE_PERSONAL_AUTH_REQUIRED,
+            {
+                "error": (
+                    "Voice Lock requires a signed-in personal Radient account "
+                    "(organization API keys are not permitted). Run `lop login radient`."
+                ),
+                "code": CODE_PERSONAL_AUTH_REQUIRED,
+            },
+        )
+    return RadientClient(api_key=SecretStr(access.access_token), base_url=base_url), None
+
+
+async def _read_voice_profile_sample_upload(
+    request: Request,
+) -> tuple[tuple[str, bytes, str] | None, tuple[int, str, dict[str, Any]] | None]:
+    """Read one voice-profile calibration audio clip strictly in bounded RAM.
+
+    Enforces a two-layer 10 MiB hard ceiling (declared ``Content-Length``
+    pre-check + counted ``request.stream()`` + :class:`_BoundedMemoryFile`
+    replacing Starlette's ``SpooledTemporaryFile``) so biometric audio never
+    rolls over to ``/tmp`` (RFC §5.2 B4). Accepts multipart audio field
+    ``audio`` or ``file`` and validates normalized MIME type against
+    :data:`STT_MIME_ALLOWLIST`.
+    """
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    max_bytes = VOICE_PROFILE_MAX_FILE_BYTES
+    limit = max_bytes + VOICE_PROFILE_MULTIPART_SLACK
+
+    def _too_large() -> tuple[int, str, dict[str, Any]]:
+        msg = (
+            f"Audio file exceeds the {max_bytes // (1024 * 1024)} MiB limit."
+            if max_bytes >= 1024 * 1024
+            else f"Audio file exceeds the {max_bytes} byte limit."
+        )
+        return 413, "payload_too_large", {"error": msg, "code": "payload_too_large"}
+
+    declared = (request.headers.get("content-length") or "").strip()
+    if declared.isdigit() and int(declared) > limit:
+        return None, _too_large()
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": "Request Content-Type must be multipart/form-data.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    async def counted():  # type: ignore[no-untyped-def]
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise _VoiceProfileBodyTooLarge
+            yield chunk
+
+    class _InMemoryMultiPartParser(MultiPartParser):
+        spool_max_size = max_bytes + 1
+
+        def on_headers_finished(self) -> None:
+            super().on_headers_finished()
+            upload = self._current_part.file
+            if upload is not None:
+                old_file = upload.file
+                bounded = _BoundedMemoryFile(max_bytes)
+                upload.file = bounded  # type: ignore[assignment]
+                upload._max_mem_size = 0
+                if self._files_to_close_on_error and self._files_to_close_on_error[-1] is old_file:
+                    self._files_to_close_on_error[-1] = bounded  # type: ignore[assignment]
+                else:
+                    self._files_to_close_on_error.append(bounded)  # type: ignore[arg-type]
+                old_file.close()
+
+    parser = _InMemoryMultiPartParser(
+        request.headers,
+        counted(),
+        max_files=1,
+        max_fields=16,
+        max_part_size=65536,
+    )
+    try:
+        form = await parser.parse()
+    except _VoiceProfileBodyTooLarge:
+        for open_file in getattr(parser, "_files_to_close_on_error", ()):
+            with contextlib.suppress(Exception):
+                open_file.close()
+        return None, _too_large()
+    except MultiPartException as exc:
+        return None, (
+            422,
+            "invalid_multipart",
+            {
+                "error": str(exc) or "Malformed multipart upload.",
+                "code": "invalid_multipart",
+            },
+        )
+
+    try:
+        upload: StarletteUploadFile | None = None
+        for field_name in ("audio", "file"):
+            candidate = form.get(field_name)
+            if isinstance(candidate, StarletteUploadFile):
+                upload = candidate
+                break
+        if upload is None:
+            return None, (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+        payload = await upload.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            return None, _too_large()
+        if not payload:
+            return None, (
+                422,
+                "audio_empty",
+                {"error": "audio file is empty", "code": "audio_empty"},
+            )
+        media_type = str(upload.content_type or "").split(";", 1)[0].strip().lower()
+        if media_type not in STT_MIME_ALLOWLIST:
+            return None, (
+                422,
+                "unsupported_media_type",
+                {
+                    "error": f"Unsupported audio format: {media_type or 'unknown'}.",
+                    "code": "unsupported_media_type",
+                },
+            )
+        raw_name = os.path.basename((upload.filename or "").replace("\\", "/"))
+        default_name = f"sample{_VOICE_PROFILE_DEFAULT_EXT_BY_MIME.get(media_type, '.wav')}"
+        filename = raw_name if raw_name and raw_name not in (".", "..") else default_name
+        return (filename, payload, media_type), None
+    finally:
+        await form.close()
 
 #: The client classes the transcribe log line may name. The web client and the
 #: phone app declare themselves with a multipart ``client`` field; anything else
@@ -8800,6 +9090,11 @@ def build_app(daemon: MobileDaemon):
                 "human_unread": 1,
                 "i18n": {"catalogues": 1},
                 "stt": await stt_availability(),
+                # Relay capability advertising ``GET /api/voice-profiles`` and
+                # ``POST /api/voice-profiles/{profile_id}/samples`` so mobile
+                # clients can inspect Voice Lock profiles and upload phone
+                # microphone calibration samples without probing older relays.
+                "voice_profiles": 1,
                 # A RELAY capability, like ``i18n``: it says this build actually
                 # serves ``GET /api/tags`` and ``PUT /api/sessions/{id}/tags``,
                 # so a client may render assignment controls only when the
@@ -13969,6 +14264,192 @@ def build_app(daemon: MobileDaemon):
             response_body["speaker_isolation"] = speaker_isolation.to_dict()
         return JSONResponse(response_body)
 
+    async def api_voice_profiles_list(request: Request) -> Response:
+        """List enrolled Radient Voice Lock profiles alongside live ``stt.voice_lock.*`` state.
+
+        Strictly person-scoped (RFC §5.1 / B1): resolves a personal OAuth token
+        via :func:`_mobile_voice_lock_radient_client` and never accepts org API
+        keys. Mobile clients use this to check whether a profile exists, read
+        sample count/limits, and offer adding a phone-microphone sample.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt.voice_lock import (
+            CODE_PERSONAL_AUTH_REQUIRED,
+            configured_voice_lock,
+        )
+
+        cfg_dir = config_dir()
+        voice_lock = await asyncio.to_thread(configured_voice_lock, cfg_dir)
+        client, auth_refusal = await _mobile_voice_lock_radient_client(cfg_dir)
+        if auth_refusal is not None or client is None:
+            status, code, body = auth_refusal or (
+                403,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": "Personal Radient authentication is required.",
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profiles list refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status)
+
+        try:
+            result = await asyncio.to_thread(client.list_voice_profiles)
+        except APIError as exc:
+            status, code, body = _voice_profile_api_error_response(exc)
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profiles list upstream refusal: status=%s code=%s upstream=%s",
+                status,
+                code,
+                exc.status_code if exc.status_code is not None else type(exc).__name__,
+            )
+            return JSONResponse(body, status_code=status)
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile voice-profiles list failed unexpectedly")
+            note_reason(request.scope, "voice_profile_internal")
+            return JSONResponse(
+                {
+                    "error": "Failed to load voice profiles.",
+                    "code": "voice_profile_internal",
+                },
+                status_code=500,
+            )
+
+        raw_profiles = result.get("profiles") if isinstance(result, dict) else None
+        profiles = list(raw_profiles) if isinstance(raw_profiles, list) else []
+        raw_max = result.get("max_samples_per_profile") if isinstance(result, dict) else None
+        max_samples = (
+            raw_max
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+            else VOICE_PROFILE_DEFAULT_MAX_SAMPLES
+        )
+        return JSONResponse(
+            {
+                "profiles": profiles,
+                "voice_lock": {
+                    "mode": voice_lock.mode,
+                    "profile_id": voice_lock.profile_id,
+                    "sensitivity": voice_lock.sensitivity,
+                },
+                "max_samples_per_profile": max_samples,
+            }
+        )
+
+    async def api_voice_profile_add_sample(request: Request) -> Response:
+        """Append one phone-microphone calibration clip to a Radient Voice Lock profile.
+
+        Validates ``profile_id`` strictly (preventing path traversal), parses a
+        single audio part strictly in bounded RAM (10 MiB hard ceiling, zero
+        ``/tmp`` rollover per RFC §5.2 B4), verifies normalized MIME type against
+        :data:`STT_MIME_ALLOWLIST`, resolves personal OAuth (never org API keys),
+        and forwards to ``RadientClient.add_voice_profile_sample``.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+
+        profile_id = str(request.path_params.get("profile_id") or "")
+        if not VOICE_PROFILE_ID_RE.fullmatch(profile_id):
+            note_reason(request.scope, "invalid_profile_id")
+            return JSONResponse(
+                {
+                    "error": "Invalid voice profile identifier.",
+                    "code": "invalid_profile_id",
+                },
+                status_code=400,
+            )
+
+        upload_result, upload_refusal = await _read_voice_profile_sample_upload(request)
+        if upload_refusal is not None or upload_result is None:
+            status, code, body = upload_refusal or (
+                422,
+                "audio_missing",
+                {"error": "audio file is required", "code": "audio_missing"},
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample upload refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status)
+
+        filename, payload, media_type = upload_result
+
+        from local_operator.clients._http import APIError
+        from local_operator.paths import config_dir
+        from local_operator.stt.voice_lock import CODE_PERSONAL_AUTH_REQUIRED
+
+        cfg_dir = config_dir()
+        client, auth_refusal = await _mobile_voice_lock_radient_client(cfg_dir)
+        if auth_refusal is not None or client is None:
+            status, code, body = auth_refusal or (
+                403,
+                CODE_PERSONAL_AUTH_REQUIRED,
+                {
+                    "error": "Personal Radient authentication is required.",
+                    "code": CODE_PERSONAL_AUTH_REQUIRED,
+                },
+            )
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample auth refused: status=%s code=%s",
+                status,
+                code,
+            )
+            return JSONResponse(body, status_code=status)
+
+        try:
+            result = await asyncio.to_thread(
+                client.add_voice_profile_sample,
+                profile_id,
+                filename=filename,
+                audio_bytes=payload,
+                content_type=media_type,
+            )
+        except ValueError as exc:
+            note_reason(request.scope, "invalid_profile_id")
+            return JSONResponse(
+                {"error": str(exc), "code": "invalid_profile_id"},
+                status_code=400,
+            )
+        except APIError as exc:
+            status, code, body = _voice_profile_api_error_response(exc)
+            note_reason(request.scope, code)
+            logger.warning(
+                "mobile voice-profile sample upstream refusal: status=%s code=%s "
+                "upstream=%s bytes=%s media=%s",
+                status,
+                code,
+                exc.status_code if exc.status_code is not None else type(exc).__name__,
+                len(payload),
+                media_type,
+            )
+            return JSONResponse(body, status_code=status)
+        except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
+            logger.exception("mobile voice-profile sample upload failed unexpectedly")
+            note_reason(request.scope, "voice_profile_internal")
+            return JSONResponse(
+                {
+                    "error": "Failed to add voice profile sample.",
+                    "code": "voice_profile_internal",
+                },
+                status_code=500,
+            )
+
+        return JSONResponse({"profile": result})
+
     # --- projects ---------------------------------------------------------
     #
     # The phone's read-write surface over the project store
@@ -15051,6 +15532,12 @@ def build_app(daemon: MobileDaemon):
         Route("/api/settings/account-routing", api_account_routing, methods=["GET", "PATCH"]),
         Route("/api/settings/phone-away-after", api_phone_away_after, methods=["GET", "PATCH"]),
         Route("/api/transcribe", api_transcribe, methods=["POST"]),
+        Route("/api/voice-profiles", api_voice_profiles_list),
+        Route(
+            "/api/voice-profiles/{profile_id}/samples",
+            api_voice_profile_add_sample,
+            methods=["POST"],
+        ),
         Route("/api/projects", api_projects),
         Route("/api/projects", api_project_create, methods=["POST"]),
         Route("/api/projects/{key:str}", api_project),
