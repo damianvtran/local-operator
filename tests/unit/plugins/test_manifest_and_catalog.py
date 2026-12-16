@@ -399,8 +399,23 @@ class TestCuratedCatalog:
             "snowflake",
             "databricks",
             "amplitude",
+            "pergamon",
         ):
             assert get_curated_plugin(expected_id) is not None, f"missing {expected_id}"
+
+        pergamon = get_curated_plugin("pergamon")
+        assert pergamon is not None and pergamon.mcp is not None
+        assert pergamon.verified == "official"
+        assert pergamon.category == "data_analytics"
+        assert pergamon.featured is True
+        assert pergamon.auth_mode == "mcp_oauth"
+        assert pergamon.homepage == "https://www.pergamonhq.com"
+        assert pergamon.docs_url == "https://docs.pergamonhq.com/mcp"
+        assert pergamon.mcp.server_name == "pergamon"
+        assert pergamon.mcp.transport == "http"
+        assert pergamon.mcp.url == "https://mcp.pergamonhq.com/mcp"
+        assert pergamon.mcp.oauth is True
+        assert pergamon.match_hosts == ["mcp.pergamonhq.com"]
 
         paypal = get_curated_plugin("paypal")
         assert paypal is not None and paypal.mcp is not None
@@ -436,6 +451,9 @@ class TestCuratedCatalog:
         notion_hits = search_curated_catalog(query="notion")
         assert notion_hits and notion_hits[0].id == "notion"
 
+        pergamon_hits = search_curated_catalog(query="pergamon")
+        assert pergamon_hits and pergamon_hits[0].id == "pergamon"
+
         outlook_hits = search_curated_catalog(query="outlook")
         assert any(p.id == "microsoft-365" for p in outlook_hits)
 
@@ -469,6 +487,8 @@ class TestCuratedCatalog:
         assert sf is not None and sf.id == "snowflake"
         dbx = match_server_to_catalog(url="https://ws.cloud.databricks.com/api/2.0/mcp/sql")
         assert dbx is not None and dbx.id == "databricks"
+        pergamon = match_server_to_catalog(url="https://mcp.pergamonhq.com/mcp")
+        assert pergamon is not None and pergamon.id == "pergamon"
         assert match_server_to_catalog(name="totally-unknown-xyz") is None
 
     def test_gitlab_matches_its_mcp_endpoint_not_the_public_site(self) -> None:
@@ -534,6 +554,13 @@ class TestCuratedCatalog:
         assert minerva is not None
         assert minerva.description == (
             "Compliance operating system for AML and fraud risk detection and prevention."
+        )
+
+        pergamon = get_curated_plugin("pergamon")
+        assert pergamon is not None
+        assert _SETUP["pergamon"] == "oauth"
+        assert pergamon.description == (
+            "Query Pergamon datasets, releases, webhooks, applications, and API keys via MCP."
         )
 
     @pytest.mark.parametrize(
