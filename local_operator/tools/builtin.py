@@ -9193,6 +9193,19 @@ async def execute_read(
     # ``read <file>`` — the regression guard those three keep working is exactly
     # what this ordering protects. Imported lazily to avoid a module cycle
     # (web_fetch.tool imports helpers from this module).
+    #
+    # Guarded against sessions whose active tool inventory omits ``web_fetch``
+    # (e.g. ``--tools read,edit,write,grep,glob``): refusing before importing or
+    # invoking ``run_fetch`` guarantees no network request and no host cache
+    # hit can bypass the declared tool boundary.
+    if target.lower().startswith(("http://", "https://")):
+        if context is not None and not getattr(context, "allow_web_fetch", True):
+            return _error(
+                tool_call_id,
+                "read",
+                "Cannot fetch HTTP(S) URL via read: web_fetch is not enabled in this "
+                "session's active tool inventory.",
+            )
     if target.startswith(("http://", "https://")):
         from local_operator.web_fetch.tool import run_fetch
 

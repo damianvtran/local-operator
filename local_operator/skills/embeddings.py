@@ -435,8 +435,10 @@ def default_backend_from_env(
         )
     openrouter_key = get_credential("OPENROUTER_API_KEY")
     if openrouter_key:
+        from local_operator.env import resolve_openrouter_api_base
+
         return ApiEmbedder(
-            base_url=base_url or _OPENROUTER_BASE_URL,
+            base_url=base_url or resolve_openrouter_api_base(),
             api_key=openrouter_key,
         )
     return LocalEmbedder()

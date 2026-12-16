@@ -6685,6 +6685,10 @@ async def _prepare(
         # Declared inventory omits ``jobs``: build ``bash`` without its
         # ``background`` parameter right from construction.
         tool_context.allow_background_jobs = False
+    if construction_tools is not None and "web_fetch" not in construction_tools:
+        # Declared inventory omits ``web_fetch``: disallow ``read <url>`` sugar
+        # on the construction context as well as per-turn contexts.
+        tool_context.allow_web_fetch = False
     # Filter the usual build order, not the declaration order (wire/cache
     # identity). An MCP-only declaration builds zero builtins, not defaults.
     # Pass include_intent only when opted out so tests patching create_tools

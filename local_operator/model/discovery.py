@@ -2908,7 +2908,10 @@ def _available_models(
         account_id=account_id,
         host_scoped=bool(is_oauth and definition.oauth_base_url),
     )
-    if definition.local_setup:
+    if definition.local_setup or (
+        definition.id == "openrouter"
+        and resolved_base.rstrip("/") != (definition.base_url or "").rstrip("/")
+    ):
         from local_operator.providers.local import endpoint_cache_key
 
         key = endpoint_cache_key(key, resolved_base)
