@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -331,7 +332,9 @@ async def test_fresh_foreground_auto_still_reaches_hard_guard(tmp_path, monkeypa
             m for m in session._context.messages if isinstance(m, Message) and m.role == "tool"
         )
         assert result.tool_call_id == "inert-call"
-        assert result.text == "Synthetic hard refusal"
+        assert re.fullmatch(
+            r"Synthetic hard refusal\nLocal block selector: [0-9a-f]{32}", result.text
+        )
         assert (result.provider_payload or {})["details"]["__guardrail"] == "fixture-hard"
     finally:
         await handle.dispose()
