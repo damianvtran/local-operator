@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -3495,39 +3496,73 @@ def bind_owner_fork_point(
 
     from local_operator.session.fork_point import fork_point_id
 
-    closed = False
-    dirty = True
+    # A synchronous unsubscribe may be the loop's last action, or come from
+    # another thread after it stopped. Don't park a Task awaiting a worker:
+    # even Task.cancel() needs another loop turn. Only the loop touches the
+    # future; detach revokes publication synchronously, including queued results.
+    lifetime = threading.RLock()
+    pending = False
+    dirty = False
 
-    async def resolve() -> None:
-        nonlocal dirty
-        while dirty and not closed:
-            dirty = False
-            anchor = await asyncio.to_thread(fork_point_id, directory)
-            if closed or fold.projection.session_id != sid or session.transcript is not transcript:
-                return
-            if anchor is not None:
-                if fold.set_fork_point(anchor):
-                    notify()
-                return
+    def lookup() -> str | None:
+        # Observe failures here: the loop could close between copying an
+        # exception to its Future and running the Future's done callback.
+        try:
+            return fork_point_id(directory)
+        except Exception as error:
+            logger.warning("Fork point lookup failed (%s)", type(error).__name__)
+            return None
+
+    def request() -> None:
+        nonlocal pending, dirty
+        if pending:
+            dirty = True
+            return
+        future = loop.run_in_executor(None, lookup)
+        pending = True
+        dirty = False
+        future.add_done_callback(resolved)
+
+    def apply(anchor: str | None) -> None:
+        if fold.projection.session_id != sid or session.transcript is not transcript:
+            return
+        if fold.fork_point_id is not None:
+            return
+        if anchor is not None:
+            if fold.set_fork_point(anchor):
+                notify()
+        elif dirty:
+            request()
+
+    # Drop the owner's references on detach even if disk I/O is still blocked.
+    publish: Callable[[str | None], None] | None = apply
+
+    def resolved(future: asyncio.Future[str | None]) -> None:
+        nonlocal pending
+        pending = False
+        if future.cancelled():
+            return
+        anchor = future.result()
+        with lifetime:
+            if publish is not None:
+                publish(anchor)
 
     def committed(rows: tuple[Any, ...], _source: tuple[int, int, float]) -> None:
-        nonlocal task, dirty
-        if closed or fold.fork_point_id is not None:
+        if fold.fork_point_id is not None:
             return
         if any(row.type == "message" and row.payload.get("role") == "user" for row in rows):
-            dirty = True
-            if task.done():
-                task = loop.create_task(resolve())
+            with lifetime:
+                if publish is not None:
+                    request()
 
-    task = loop.create_task(resolve())
+    request()
     detach = transcript.subscribe_commits(committed)
 
     def unsubscribe() -> None:
-        nonlocal closed
-        closed = True
+        nonlocal publish
+        with lifetime:
+            publish = None
         detach()
-        if not task.done():
-            loop.call_soon_threadsafe(task.cancel)
 
     return unsubscribe
 

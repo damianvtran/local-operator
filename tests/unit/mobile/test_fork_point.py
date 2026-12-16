@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import gzip
 import json
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -253,8 +256,9 @@ def test_live_repeated_prompt_keeps_inherited_and_child_ids(source_text: str) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_initial", [False, True])
 async def test_live_correction_is_an_off_loop_upsert_on_the_committed_echo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_initial: bool
 ) -> None:
     parent = Transcript(tmp_path / "sessions" / "c0de00000005")
     old = Message.user("parent")
@@ -263,6 +267,7 @@ async def test_live_correction_is_an_off_loop_upsert_on_the_committed_echo(
     child = Transcript(parent.directory.parent / sid)
     fold = ProjectionFold(SessionProjection(session_id=sid, pid=0))
     ready, checked = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
     loop = asyncio.get_running_loop()
     owner = threading.get_ident()
     lookup = fork_point.fork_point_id
@@ -271,7 +276,11 @@ async def test_live_correction_is_an_off_loop_upsert_on_the_committed_echo(
     def observed(directory: Path) -> str | None:
         workers.append(threading.get_ident())
         result = lookup(directory)
-        loop.call_soon_threadsafe(checked.set)
+        if len(workers) == 1:
+            loop.call_soon_threadsafe(checked.set)
+            assert release.wait(_DEADLOCK_GUARD_S)
+            if fail_initial:
+                raise RuntimeError("first lookup failed")
         return result
 
     monkeypatch.setattr(fork_point, "fork_point_id", observed)
@@ -283,48 +292,99 @@ async def test_live_correction_is_an_off_loop_upsert_on_the_committed_echo(
         fold.note_user_message(prompt.text, message_id=prompt.id)
         before = daemon._projection_frame(fold.projection)
         assert not _marked(before["transcript"])
+        # Both commits overtake the initial empty read. Coalesce them into
+        # one retry, even if that first read failed instead of returning None.
         await child.append_message(prompt)
+        later = Message.user(prompt.text)
+        await child.append_message(later)
+        assert len(workers) == 1
+        release.set()
         await asyncio.wait_for(ready.wait(), _DEADLOCK_GUARD_S)
-        assert workers and owner not in workers
+        assert len(workers) == 2 and owner not in workers
         after = daemon._projection_frame(fold.projection)
         assert _marked(after["transcript"]) == [prompt.id]
         event = daemon._projection_delta_or_live_event(before, after, have="", delta=True)
         assert event.startswith("event: projection_delta\n")
         delta = json.loads(event.split("data: ")[1])
         assert delta["transcript_ops"] == [{"op": "upsert", "row": after["transcript"][-1]}]
-        fold.fold_history([old, prompt, Message.user("later")])
+        fold.fold_history([old, prompt, later])
         assert _marked(fold.projection.to_json()["transcript"]) == [prompt.id]
     finally:
+        release.set()
         detach()
 
 
-@pytest.mark.asyncio
-async def test_late_owner_lookup_cannot_decorate_a_rebound_projection(
+def test_stalled_owner_lookup_can_detach_without_another_loop_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = Transcript(tmp_path / "sessions" / "c0de00000011")
+    fold = ProjectionFold(SessionProjection(session_id=transcript.directory.name, pid=0))
+    loop = asyncio.new_event_loop()
+    errors: list[str] = []
+    loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+    started, release = asyncio.Event(), threading.Event()
+    notified = threading.Event()
+
+    def stalled(directory: Path) -> str:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(_DEADLOCK_GUARD_S)
+        return "late"
+
+    monkeypatch.setattr(fork_point, "fork_point_id", stalled)
+
+    async def bind() -> Callable[[], None]:
+        detach = bind_owner_fork_point(fold, SimpleNamespace(transcript=transcript), notified.set)
+        await asyncio.wait_for(started.wait(), _DEADLOCK_GUARD_S)
+        return detach
+
+    # Synchronous host teardown cannot pump the stopped loop to deliver a
+    # queued Task.cancel(). Join the worker before forcing the destructor.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        loop.set_default_executor(executor)
+        try:
+            detach = loop.run_until_complete(bind())
+            detach()
+            del detach
+        finally:
+            loop.close()
+            release.set()
+        pending = [repr(task) for task in asyncio.all_tasks(loop)]
+    gc.collect()
+    assert not errors and not pending, (errors, pending)
+    assert not notified.is_set() and fold.fork_point_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["session_id", "transcript", "detach", "other_thread"])
+async def test_late_owner_lookup_cannot_decorate_a_rebound_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     transcript = Transcript(tmp_path / "sessions" / "c0de00000007")
     projection = SessionProjection(session_id=transcript.directory.name, pid=0)
     fold = ProjectionFold(projection)
     session = SimpleNamespace(transcript=transcript)
-    notified = asyncio.Event()
-    # Suspend just the worker handoff, so the lookup finishes after the host
-    # has reused the projection object for a parent with the same row ID.
-    started = asyncio.get_running_loop().create_future()
-    release = asyncio.Event()
-
-    async def delayed(*args: Any) -> str:
-        started.set_result(asyncio.current_task())
-        await release.wait()
-        return "shared-id"
-
-    monkeypatch.setattr(asyncio, "to_thread", delayed)
+    notified, settled = asyncio.Event(), asyncio.Event()
+    # Queue the result but don't yield to its callback until the host has
+    # reused the projection object (even the row ID can be the same).
+    loop = asyncio.get_running_loop()
+    lookup: asyncio.Future[str | None] = loop.create_future()
+    monkeypatch.setattr(loop, "run_in_executor", lambda *args: lookup)
     detach = bind_owner_fork_point(fold, session, notified.set)
     try:
-        lookup = await asyncio.wait_for(started, _DEADLOCK_GUARD_S)
-        projection.session_id = "c0de00000008"
+        lookup.add_done_callback(lambda _: settled.set())
+        lookup.set_result("shared-id")
+        if change == "session_id":
+            projection.session_id = "c0de00000008"
+        elif change == "transcript":
+            session.transcript = Transcript(transcript.directory)
+        elif change == "other_thread":
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(detach).result(timeout=_DEADLOCK_GUARD_S)
+        else:
+            detach()
         projection.transcript = [TranscriptEntry(id="shared-id", kind="user")]
-        release.set()
-        await asyncio.wait_for(lookup, _DEADLOCK_GUARD_S)
-        assert not notified.is_set() and not _marked(projection.to_json()["transcript"])
+        await asyncio.wait_for(settled.wait(), _DEADLOCK_GUARD_S)
+        assert not notified.is_set() and fold.fork_point_id is None
+        assert not _marked(projection.to_json()["transcript"])
     finally:
         detach()
