@@ -1293,6 +1293,7 @@ def merge_item(
                         max_chars=max_chars,
                         max_items=max_items,
                         resolver=resolver,
+                        follow_remote_order=c.kind == "team",
                     ),
                 )
             )

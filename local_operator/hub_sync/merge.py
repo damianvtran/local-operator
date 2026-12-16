@@ -176,6 +176,8 @@ class MergeOptions:
     #: Roster cap (teams: 64 slots). Refusal text is the hub's own vocabulary.
     max_items: int | None = None
     resolver: Resolver | None = None
+    #: Team pulls follow the publisher's text order when this field is still at base.
+    follow_remote_order: bool = False
 
 
 @dataclass(frozen=True)
@@ -696,7 +698,7 @@ class _Ctx:
         self.subunits = 0
 
 
-def _regions_for(inp: FieldInput, opts: MergeOptions, ctx: _Ctx) -> list[_Region]:
+def _regions_for(inp: FieldInput, ctx: _Ctx, *, remote_only: bool) -> list[_Region]:
     has_base = inp.base is not None
     baseline_known = _baseline_known(inp)
     bsegs = seg.segment(inp.base if isinstance(inp.base, str) else "") if has_base else ()
@@ -708,6 +710,14 @@ def _regions_for(inp: FieldInput, opts: MergeOptions, ctx: _Ctx) -> list[_Region
 
     order = [r.key for r in lsegs]
     rkeys = [r.key for r in rsegs]
+    moved: set[str] = set()
+    if remote_only:
+        # Compare only surviving sections: adding/removing a neighbour isn't
+        # a move. Report in hub order, still appending removals below.
+        before = (key for key in order if key in rmap)
+        after = (key for key in rkeys if key in lmap)
+        moved = {new for old, new in zip(before, after) if new != old}
+        order, rkeys = rkeys, []
     for idx, key in enumerate(rkeys):
         if key in order:
             continue
@@ -729,6 +739,8 @@ def _regions_for(inp: FieldInput, opts: MergeOptions, ctx: _Ctx) -> list[_Region
         ctx.region_counter[0] += 1
         region.region_id = f"r{ctx.region_counter[0]}"
         region.heading = _heading_triple(b, l, r) if (l or r or b) and key != "" else None
+        if region.heading and key in moved:
+            region.heading.prov, region.heading.take = "taken-remote", "r"
         region.triples = _triples_for(
             b.atoms if b else (),
             l.atoms if l else (),
@@ -904,15 +916,22 @@ def _text_of(region: seg.Region | None) -> str | None:
 def _merge_text(inp: FieldInput, opts: MergeOptions) -> MergeResult:
     ctx = _Ctx(inp, opts)
     baseline_known = _baseline_known(inp)
-    regions = _regions_for(inp, opts, ctx)
     local_text = seg.norm(inp.local if isinstance(inp.local, str) else "")
     remote_text = seg.norm(inp.remote if isinstance(inp.remote, str) else "")
+    remote_only = (
+        opts.follow_remote_order
+        and isinstance(inp.base, str)
+        and inp.local == inp.base
+        and isinstance(inp.remote, str)
+        and remote_text != local_text
+    )
+    regions = _regions_for(inp, ctx, remote_only=remote_only)
     warnings: list[str] = []
     if not baseline_known:
         warnings.append("baseline-unknown")
 
     # 1) conflicts -> model/fallback; 2) leftovers -> prefer or unresolved.
-    provisional, _ = _assemble(regions)
+    provisional = remote_text if remote_only else _assemble(regions)[0]
     for region in regions:
         for t in region.triples:
             if t.is_conflict:
@@ -939,7 +958,14 @@ def _merge_text(inp: FieldInput, opts: MergeOptions) -> MergeResult:
             if opts.prefer != "none":
                 _apply_prefer(region.heading, opts.prefer)
 
-    merged, out_regions = _assemble(regions)
+    # Alignment explains edits and removals, but its local spine can put a
+    # moved sentence back in the wrong paragraph. With no local edit, use the
+    # canonical source itself, still subject to the normal reports and guards.
+    if remote_only:
+        merged = remote_text
+        out_regions = {r.region_id: r.r for r in regions if r.r is not None}
+    else:
+        merged, out_regions = _assemble(regions)
     unresolved = any(t.prov == "unresolved" for region in regions for t in region.triples) or any(
         region.heading is not None and region.heading.prov == "unresolved" for region in regions
     )
@@ -948,6 +974,9 @@ def _merge_text(inp: FieldInput, opts: MergeOptions) -> MergeResult:
     counts = _zero_counts()
     for region in regions:
         prov, removed_by = _region_rollup(region)
+        if remote_only and prov == "unchanged" and region.l != region.r:
+            # A move or new separator need not change any atom's words.
+            prov = "taken-remote"
         counts[prov] += 1
         atom_reports = tuple(
             AtomReport(
