@@ -134,6 +134,7 @@ from local_operator.session.frontend_state import (
     SnapshotWakeScheduler,
     WakeState,
     _fold_goal_status,
+    _fresh_usage,
     _reading_pair,
     effective_identity_for,
     freeze_new_store_state,
@@ -175,7 +176,12 @@ from local_operator.session.runtime.types import (
     JOURNAL_ORDER_EVENT,
     drain_phrase_for_frame,
 )
-from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE, SessionSpend
+from local_operator.session.spend import (
+    SESSION_SPEND_CUSTOM_TYPE,
+    SessionSpend,
+    owns_total,
+    spend_boundary,
+)
 from local_operator.session.transcript import (
     ATTACHMENT_KEY,
     ATTACHMENT_MISSING,
@@ -1805,6 +1811,8 @@ class AttachedSession:
         #: entries the suffix read already had; there is no second parse and no
         #: second read of a file that is 103 MB at the top end.
         self._cold_seed_usage: Usage | None = None
+        self._cold_seed_ts: float | None = None
+        self._cold_seed_inherited = False
         #: The durable per-session spend record, stashed during the SAME suffix
         #: read (the reader was widened to serve both custom types in one pass).
         #: This is the cold surface's money: without it the cold path prices one
@@ -2676,6 +2684,15 @@ class AttachedSession:
         """
         from local_operator.wakes.store import scheduled_rows
 
+        # Eager replay, deferred tail and cache hits converge here. A copied
+        # record/receipt must not seed the band even with NO checkpoint.
+        directory = self._config_dir / "sessions" / self._session_id
+        cut = await asyncio.to_thread(spend_boundary, directory)
+        self._cold_seed_inherited = cut is not None and not (
+            self._cold_seed_ts is not None and self._cold_seed_ts > cut
+        )
+        if not owns_total(self._cold_spend, self._session_id, cut):
+            self._cold_spend = None
         checkpoint = self._cold_checkpoint
         if checkpoint is None:
             return self._seed_cold_usage(self._restore_cold_subagents(state))
@@ -2791,10 +2808,9 @@ class AttachedSession:
                 # as the shared rule does. Carried like the two slots above:
                 # identity survives a fork, so ``inherited`` does not gate it.
                 "effective_identity": cold_identity,
-                # Spend and occupancy are the conversation's history, not this
-                # process's: a resumed session that already cost money must not
-                # open reading zero (the same argument as
-                # ``_restore_reported_usage`` on the old owner path).
+                # Resume this session's money, never the copied parent's. The
+                # usage reset below leaves the occupancy pair intact.
+                "active_duration_s": durable.active_duration_s,
                 "cumulative_parent_cost": durable.cumulative_parent_cost,
                 "child_costs": dict(durable.child_costs),
                 "subagent_cost": durable.subagent_cost,
@@ -2854,6 +2870,11 @@ class AttachedSession:
                     else {}
                 ),
                 **self._restored_model_specs(state, durable),
+                **(
+                    _fresh_usage()
+                    if inherited or not owns_total(checkpoint, self._session_id, cut)
+                    else {}
+                ),
             }
         )
 
@@ -2983,7 +3004,7 @@ class AttachedSession:
         # ONE attribution for both the numerator and the price, so a reading the
         # receipt cannot be attributed to gets neither.
         identity = reading_identity(seed, fallback=self._cold_selection)
-        if state.last_usage is None:
+        if state.last_usage is None and not self._cold_seed_inherited:
             # Through the wire form and back, as every other writer of this
             # field does: ``model_copy`` does not validate, so the receipt has
             # to be constructed as the FrontendUsage the field declares rather
@@ -3016,7 +3037,8 @@ class AttachedSession:
         if window is not None and state.context_window is None:
             changes["context_window"] = window
         if (
-            state.cumulative_parent_cost is None
+            not self._cold_seed_inherited
+            and state.cumulative_parent_cost is None
             and "cumulative_parent_cost" not in changes
             and identity is not None
         ):
@@ -8030,6 +8052,7 @@ class AttachedSession:
             self._cold_spend = replay.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
             self._cold_order = dict(replay.order)
             self._cold_seed_usage = replay.seed_usage
+            self._cold_seed_ts = replay.seed_ts
         # A LIST over the shared messages, never the tuple: the facade PREPENDS
         # older pages to ``self._history`` in place, and a shared list would
         # leak one viewer's scrollback into the next.
@@ -8114,6 +8137,7 @@ class AttachedSession:
         self._cold_spend = record.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
         self._cold_order = dict(record.order)
         self._cold_seed_usage = record.seed_usage
+        self._cold_seed_ts = record.seed_ts
         return _DeferredHistory(witness, record.selection)
 
     async def hydrate_deferred_history(self) -> None:

@@ -36,10 +36,12 @@ is shaped the way it is:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from local_operator.session.channel_spend import (
@@ -722,6 +724,26 @@ def _parse_identity_split(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def spend_boundary(directory: Path) -> float | None:
+    """Only real branches have a cut. A replica or move can also say 'fork'."""
+    from local_operator.fork import fork_instant
+
+    cut = fork_instant(directory)
+    return cut if cut is not None and math.isfinite(cut) and cut > 0 else None
+
+
+def owns_total(details: Any, session_id: str, boundary: float | None) -> bool:
+    """A legacy fork's *own* later snapshots still included the parent's money.
+
+    Only trust aggregates written under the new rule. Rebuild older forks from
+    their local call receipts instead of subtracting an unknown parent total.
+    No stamp is needed on an ordinary session or a move of the same history.
+    """
+    return boundary is None or (
+        isinstance(details, dict) and details.get("spend_session_id") == session_id
+    )
+
+
 def recall(transcript: Any) -> SessionSpend | None:
     """The durable accumulator this transcript carries, or ``None``.
 
@@ -734,6 +756,10 @@ def recall(transcript: Any) -> SessionSpend | None:
         return None
     try:
         details = transcript.latest_custom(SESSION_SPEND_CUSTOM_TYPE)
+        if getattr(transcript, "spend_boundary", None) is not None and not owns_total(
+            details, transcript.directory.name, transcript.spend_boundary
+        ):
+            return None
     except Exception:  # noqa: BLE001 — a missing index is "no record", not an error
         return None
     return SessionSpend.from_details(details)

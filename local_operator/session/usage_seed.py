@@ -26,10 +26,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from local_operator.harness.types import Usage
 from local_operator.session.model_selection import StoredModelSelection
+
+if TYPE_CHECKING:
+    from local_operator.session.transcript import TranscriptEntry
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +112,21 @@ def seed_reported_usage(payloads: Iterable[Mapping[str, Any]]) -> Usage | None:
     the sequence, which would silently seed from the OLDEST reading.
     """
     return last_reported_usage([parse_usage(payload) for payload in payloads])
+
+
+def journal_seed(entries: Sequence[TranscriptEntry]) -> tuple[Usage | None, float | None]:
+    """Keep the timestamp of the *same* usable receipt that seeded occupancy.
+
+    A fork still needs this reading for context, even when it must not seed
+    spend. A later malformed usage must not turn a parent reading into a bill.
+    """
+    from local_operator.session.transcript import usage_entries_since_newest_shrink
+
+    for entry in reversed(usage_entries_since_newest_shrink(entries)):
+        usage = parse_usage(entry.payload["usage"])
+        if usage is not None:
+            return usage, entry.ts
+    return None, None
 
 
 def reading_identity(

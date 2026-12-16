@@ -313,7 +313,10 @@ async def read_receipts(transcript: Any) -> list[AuxiliaryUsageReceipt]:
                 read_custom_entries, transcript.directory, RECEIPT_TYPE, strict=True
             )
         )
-    return fold_receipts(rows)
+    # The SDK exposes the owner's costs. Keep inherited evidence available to
+    # read_original, but do not surface its paid receipts as branch spending.
+    cut = getattr(transcript, "spend_boundary", None)
+    return fold_receipts(row for row in rows if cut is None or row.ts > cut)
 
 
 def fold_receipts(

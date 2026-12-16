@@ -104,7 +104,11 @@ from local_operator.session.runtime.engagement import (  # noqa: F401
     TRANSCRIPT_FILENAME,
     durable_conversation_path,
 )
-from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE, SessionSpend
+from local_operator.session.spend import (
+    SESSION_SPEND_CUSTOM_TYPE,
+    SessionSpend,
+    spend_boundary,
+)
 from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 
 if TYPE_CHECKING:
@@ -4294,6 +4298,9 @@ class Transcript:
         cwd: str | None = None,
     ) -> None:
         self.directory = Path(directory)
+        # Immutable provenance. Keep this out of replay: prompt and prefix-cache
+        # history belong to the conversation, only accounting starts at the cut.
+        self.spend_boundary = spend_boundary(self.directory)
         self._read_only = read_only
         # THE CREATOR'S WORKING DIRECTORY, recorded at birth beside the created-at
         # sidecar (``creation.CWD_RECORD_NAME``). Only the session factory knows it
@@ -6493,6 +6500,14 @@ class Transcript:
         """
         return usages_since_newest_shrink(self._entries)
 
+    def spend_projection(self) -> list[TranscriptEntry]:
+        """All local receipts, even pre-compaction. Use journal write time, not
+        provider clocks or a line count that a later journal rewrite can shift.
+        """
+        entries = self.history_projection()
+        cut = self.spend_boundary
+        return entries if cut is None else [entry for entry in entries if entry.ts > cut]
+
     def all_usage_rows(self) -> list[dict[str, Any]]:
         """Every message entry's ``usage``, oldest first, with NO boundary.
 
@@ -6519,7 +6534,7 @@ class Transcript:
         removing any money (see :func:`lost_money_rows`), so a marker is not a
         reason to claim ``≥``.
         """
-        return lost_money_rows(self.history_projection())
+        return lost_money_rows(self.spend_projection())
 
     def search_spend_rows(self) -> list[dict[str, Any]]:
         """Every ``web_search`` cost this conversation recorded, oldest first.
@@ -6548,7 +6563,7 @@ class Transcript:
         for ``Usage``.
         """
         rows: list[dict[str, Any]] = []
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_MESSAGE:
                 continue
             details = (entry.payload.get("provider_payload") or {}).get("details")
@@ -6599,7 +6614,7 @@ class Transcript:
         are dropped individually, so one bad line cannot hide the rest.
         """
         rows: list[dict[str, Any]] = []
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_CUSTOM:
                 continue
             payload = entry.payload
@@ -6622,7 +6637,7 @@ class Transcript:
         journal deliberately has rows but no marker — recovered history is
         partial by definition, and the combiner degrades it.
         """
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_CUSTOM:
                 continue
             payload = entry.payload
@@ -6667,7 +6682,7 @@ class Transcript:
           (QA round 1, Q6: ``$0.053   0 images`` was a fabricated zero).
         """
         rows: list[dict[str, Any]] = []
-        for entry in self.history_projection():
+        for entry in self.spend_projection():
             if entry.type != ENTRY_MESSAGE:
                 continue
             details = (entry.payload.get("provider_payload") or {}).get("details")
@@ -7315,6 +7330,11 @@ def usages_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[dict[
     the persistence layer and does not own the harness's models, and the caller
     is already parsing them.
     """
+    return [dict(entry.payload["usage"]) for entry in usage_entries_since_newest_shrink(entries)]
+
+
+def usage_entries_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[TranscriptEntry]:
+    """Keep the journal timestamp beside a seed; provider usage clocks are optional."""
     start = 0
     for index in range(len(entries) - 1, -1, -1):
         entry = entries[index]
@@ -7359,7 +7379,7 @@ def usages_since_newest_shrink(entries: Sequence[TranscriptEntry]) -> list[dict[
             start = index + 1
             break
     return [
-        dict(entry.payload["usage"])
+        entry
         for entry in entries[start:]
         if entry.type == ENTRY_MESSAGE and isinstance(entry.payload.get("usage"), dict)
     ]

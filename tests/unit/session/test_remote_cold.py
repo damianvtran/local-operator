@@ -1606,9 +1606,8 @@ async def test_a_cold_fork_does_not_list_its_parents_children(tmp_path: Path, mo
 
     ``fork.EXCLUDED_SIDECARS`` keeps the roster sidecar out of a fork precisely
     so it does not list children it cannot address, and the checkpoint was
-    smuggling equivalent rows past that exclusion. The rest of the durable
-    state — title, spend, occupancy — IS the conversation's and still restores,
-    and the identity the viewer reports is its own directory's.
+    smuggling equivalent rows past that exclusion. Title and occupancy belong
+    to the conversation, but spend and identity belong to the branch.
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     directory = _seed_transcript(tmp_path, SESSION_ID)
@@ -1644,7 +1643,7 @@ async def test_a_cold_fork_does_not_list_its_parents_children(tmp_path: Path, mo
         assert state.session_id == SESSION_ID
         assert state.jobs == ()
         assert state.conversation_title == "Parent's title"
-        assert state.cumulative_parent_cost == 4.5
+        assert state.cumulative_parent_cost is None
     finally:
         await viewer.dispose()
 

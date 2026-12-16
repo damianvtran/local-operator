@@ -381,6 +381,7 @@ from local_operator.session.spend import (
     SESSION_SPEND_CUSTOM_TYPE,
     SessionSpend,
     has_reported_tokens,
+    owns_total,
     price_call,
     price_rows,
 )
@@ -396,9 +397,10 @@ from local_operator.session.transcript import (
     INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
     PROFILE_TRUST_CUSTOM_TYPE,
     Transcript,
+    all_usage_rows,
     context_cut_index,
 )
-from local_operator.session.usage_seed import seed_reported_usage
+from local_operator.session.usage_seed import journal_seed, seed_reported_usage
 from local_operator.stt import AudioPath
 from local_operator.supplements.trigger import (
     TRIGGER_INJECTED,
@@ -1792,7 +1794,13 @@ def scan_and_price_spend(
     deliberately not it (review R1-4) — every writer that rewrites a row keeps
     its ``usage``, and the compaction boundary hides rows without removing them.
     """
-    rows = transcript.all_usage_rows()
+    # The history-wide reader also feeds cache TTL and context heuristics.
+    # Only the accounting reader is allowed to cut off the cloned prefix.
+    rows = (
+        all_usage_rows(transcript.spend_projection())
+        if getattr(transcript, "spend_boundary", None) is not None
+        else transcript.all_usage_rows()
+    )
     if not rows:
         return [], False, []
     return rows, transcript.lost_money_rows(), price_rows(rows)
@@ -7174,7 +7182,18 @@ class Session:
         # pass invalidated, and the replayed list deliberately loses that (see
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
-        self._last_usage: Usage | None = seed_reported_usage(transcript.usages_since_compaction())
+        self._inherited_usage: Usage | None = None
+        cut = getattr(transcript, "spend_boundary", None)
+        if cut is None:
+            self._last_usage: Usage | None = seed_reported_usage(
+                transcript.usages_since_compaction()
+            )
+        else:
+            self._last_usage, seed_ts = journal_seed(transcript.live_entries())
+            if seed_ts is not None and not seed_ts > cut:
+                # Keep the real reading for compaction/cache routing, but never
+                # give a status or legacy pricing fallback the parent's receipt.
+                self._inherited_usage = self._last_usage
         #: Exact ``Usage`` instance seeded from the persisted transcript on init,
         #: if any. Used to distinguish cold-resumed unstamped legacy receipts
         #: from live in-process responses before ``_idle_cache_route`` is set.
@@ -7218,7 +7237,7 @@ class Session:
         self._spend_tasks: set[asyncio.Task[None]] = set()
         self._spend_persist_task: asyncio.Task[None] | None = None
         self._spend_persist_dirty = False
-        self._spend_rebuild_started = False
+        self._spend_rebuild_task: asyncio.Task[None] | None = None
         #: True when the accumulator was started from a RESTORED receipt rather
         #: than from a durable record. In-memory only: see
         #: :meth:`seed_spend_floor` for why the seed must not reach the disk.
@@ -21522,7 +21541,12 @@ class Session:
         from local_operator.session.transcript import projection_entries
 
         # auxiliary_usage_v1 is a keep-set type: every row is in the projection.
-        receipts = fold_receipts(reversed(projection_entries(transcript)), strict=False)
+        entries = (
+            transcript.spend_projection()
+            if getattr(transcript, "spend_boundary", None) is not None
+            else projection_entries(transcript)
+        )
+        receipts = fold_receipts(reversed(entries), strict=False)
         changed = False
         for receipt in receipts:
             if receipt.request_id not in self._auxiliary_spend_ids:
@@ -23459,6 +23483,8 @@ class Session:
         Read-only and synchronous: it serves an already-parsed field off the
         replayed history, so a front end may call it on the paint path.
         """
+        if self._last_usage is getattr(self, "_inherited_usage", None):
+            return None
         return self._last_usage
 
     def restored_search_spend(self) -> tuple[dict[str, Any], ...]:
@@ -23659,6 +23685,8 @@ class Session:
         where a per-turn fat checkpoint was not.
         """
         details = self.spend.to_details()
+        if getattr(self._transcript, "spend_boundary", None) is not None:
+            details["spend_session_id"] = self.session_id
         if self._auxiliary_spend_ids:
             details["auxiliary_request_ids"] = sorted(self._auxiliary_spend_ids)
         previous = self._spend_persisted_micro
@@ -23722,6 +23750,10 @@ class Session:
             return False
         if not isinstance(checkpoint, Mapping):
             return False
+        if getattr(transcript, "spend_boundary", None) is not None and not owns_total(
+            checkpoint, transcript.directory.name, transcript.spend_boundary
+        ):
+            return False
         state = checkpoint.get("state")
         if not isinstance(state, Mapping):
             return False
@@ -23754,6 +23786,17 @@ class Session:
             transcript_prefix_flag,
         )
 
+        if getattr(transcript, "spend_boundary", None) is not None:
+            # The parent's start marker and pre-tracking activity are equally
+            # irrelevant. Even a fork of a legacy journal starts tracked.
+            return (
+                "legacy"
+                if any(
+                    Session._entry_counts_as_channel_activity(entry)
+                    for entry in transcript.spend_projection()
+                )
+                else "fresh"
+            )
         if transcript_prefix_flag(transcript, "has_channel_activity"):
             # Same predicate, evaluated on the dropped prefix at open.
             return "legacy"
@@ -24244,8 +24287,8 @@ class Session:
 
         - **never on the paint path**: this is called from the adopt seam the
           app already uses (``refresh_frontend_usage``), never from a renderer;
-        - **once per session per process**, by the ``_spend_rebuild_started``
-          flag, asserted by a call count rather than by timing;
+        - **once per session per process**, by the ``_spend_rebuild_task``
+          latch, asserted by a call count rather than by timing;
         - **never blocking the open**: the task is fire-and-forget and publishes
           through the frontend mutation path, so the band paints the pre-rebuild
           state (today's behaviour) until the correction lands;
@@ -24256,7 +24299,7 @@ class Session:
           loss check and price, and only the publish returns to the loop;
         - **never decreasing a persisted total**, checked again after the work.
         """
-        if self._spend_rebuild_started or self._spend_recorded:
+        if self._spend_rebuild_task is not None or self._spend_recorded:
             return
         # A SEEDED floor is not a reason to skip: it carries one restored
         # receipt, and the whole point of the rebuild is to replace it with the
@@ -24269,8 +24312,7 @@ class Session:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._spend_rebuild_started = True
-        task = loop.create_task(self._rebuild_spend())
+        task = self._spend_rebuild_task = loop.create_task(self._rebuild_spend())
         self._spend_tasks.add(task)
         task.add_done_callback(self._spend_tasks.discard)
 
@@ -29941,6 +29983,17 @@ class Session:
             # post-admission, so emit a terminal ``AgentEndEvent(error=...)`` before
             # propagating so desktop/TUI subscribers never hang indefinitely.
             try:
+                # An older fork may have local calls but no trustworthy total.
+                # Join adoption's off-loop rebuild (or start it headlessly)
+                # AFTER admission, before the first charge can supersede it.
+                # A cancelled prompt must not cancel the shared recovery.
+                if (
+                    getattr(self._transcript, "spend_boundary", None) is not None
+                    and not self._spend_recorded
+                ):
+                    self.rebuild_spend_if_needed()
+                    if self._spend_rebuild_task is not None:
+                        await asyncio.shield(self._spend_rebuild_task)
                 await self._hydrate_deferred_images(initial, strict=True)
                 for message in initial:
                     # Announce USER turns to every subscriber (exempting harness
@@ -49981,6 +50034,7 @@ class Session:
         from local_operator.session.frontend_state import (
             FRONTEND_CHECKPOINT_CUSTOM_TYPE,
             FrontendSessionState,
+            _fresh_usage,
             closing_state_overrides,
         )
         from local_operator.session.transcript import read_latest_custom_entry
@@ -50006,6 +50060,12 @@ class Session:
             if not isinstance(payload, dict):
                 return
             durable = FrontendSessionState.model_validate(payload)
+            # The closing merge takes the larger cumulative values. Without
+            # the same cut as restore it would reimport the parent on dispose.
+            if not owns_total(
+                details, self.session_id, getattr(transcript, "spend_boundary", None)
+            ):
+                durable = durable.model_copy(update=_fresh_usage())
             overrides = closing_state_overrides(store.state, durable)
             if overrides:
                 store.mutate(**overrides)

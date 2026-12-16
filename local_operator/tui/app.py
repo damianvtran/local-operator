@@ -69538,8 +69538,8 @@ def _read_stored_frontend_state(directory: Path, session_id: str) -> Any | None:
 
     THE FORK RULE IS THE RUNTIME'S, applied verbatim: a forked transcript
     carries the PARENT's rows, and the runtime's own restore keeps their
-    durable facts (model, cost, title, cwd …) while re-stamping identity and
-    dropping the parent's children (``_inherited_identity_fixups``). The bound
+    durable facts (model, title, cwd …) while re-stamping identity and
+    dropping the parent's children and charges (``_inherited_identity_fixups``). The bound
     frame therefore paints those same facts, so the last-known frame must too —
     rejecting the row would make the bind a reflow for unchanged data. Never
     raises: this is a first-frame nicety and must not be able to fail an open.
@@ -69550,16 +69550,21 @@ def _read_stored_frontend_state(directory: Path, session_id: str) -> Any | None:
             FrontendSessionState,
             _inherited_identity_fixups,
         )
+        from local_operator.session.spend import owns_total, spend_boundary
         from local_operator.session.transcript import find_row_for_custom_type
 
         located = find_row_for_custom_type(directory, FRONTEND_CHECKPOINT_CUSTOM_TYPE)
         if located is None:
             return None
-        payload = (located[1].payload.get("details") or {}).get("state")
+        details = located[1].payload.get("details") or {}
+        payload = details.get("state")
         if not isinstance(payload, dict):
             return None
         state = FrontendSessionState.model_validate(payload)
-        return state.model_copy(update=_inherited_identity_fixups(state, session_id))
+        reset = not owns_total(details, session_id, spend_boundary(directory))
+        return state.model_copy(
+            update=_inherited_identity_fixups(state, session_id, reset_usage=reset)
+        )
     except Exception:  # noqa: BLE001 — a cosmetic read must never fail an open
         logger.debug("stored frontend state unreadable for %s", session_id, exc_info=True)
         return None

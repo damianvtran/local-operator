@@ -785,15 +785,16 @@ the two is the double bill. Test: a turn with 3 calls across 2 models asserts on
 total, and a turn ending with a mid-turn compaction (the `remainder < 0` path)
 still floors rather than walking backwards.
 
-**R3 — fork / copy / archive.** A fork copies the transcript verbatim except
-excluded message ids (`fork.py:116-120`, `:228-241`), so the record is inherited.
-That is the **intended** semantics — the fork contains the parent's conversation
-and therefore its money — and it matches today's checkpoint inheritance
-(`frontend_state.py:703`: *"a same-session resume keeps"*). Two things to get
-right: `_inherited_identity_fixups` (`frontend_state.py:687-717`) must not strip
-it, and the fork's first turn must ADD to the inherited total, not restart it.
-Test: fork a session with spend, assert the fork's band = parent's total as
-`EXACT`, then one billed turn produces parent + delta.
+**R3 — fork / copy / archive (revised).** A fork inherits the conversation,
+not what the parent paid. `/fork` and durable `/btw` branches start at zero
+spend and active duration, even though the transcript retains the parent's
+receipts. Only calls made in the branch count, including the **full** first
+request (history, cache reads and writes, and the new message). The fork's
+own later checkpoints and spend records survive a resume. Legacy fork totals
+may include parent money: rebuild from receipts journalled after the fork,
+not by subtracting today's parent balance. Old combined active-duration
+snapshots cannot reliably be split; duration restarts at the first scoped
+checkpoint. A move is not a fork boundary.
 
 **R4 — two processes on one session dir.** See §6.3(iii). The protection is the
 existing attach protocol; the new `writer` stamp and the backwards-total log are
@@ -909,7 +910,7 @@ deselected from the default run — `AGENTS.md` §Environment)
   total that INCLUDES the pre-compaction spend — the assertion that pins §2.2
   against regression, using the real `28a800c6a783`-shaped fixture (9
   compactions, 18 prunes, 2,134 rows, $324.99 all-rows vs $36.99 survivors).
-- fork: `/fork` a session with spend and assert the inherited total (§R3).
+- fork: assert zero inherited spend, then the full first call exactly once (§R3).
 - cold viewer / attach: `test_viewer_attach_e2e.py` and
   `test_viewer_cold_semantics_e2e.py` neighbours — the cold band must show the
   record's total and knowledge, not FLOOR.

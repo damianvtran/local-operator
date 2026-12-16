@@ -105,9 +105,8 @@ from local_operator.session.transcript import (
     read_cold_tail,
     read_replay_suffix,
     replay_entries,
-    usages_since_newest_shrink,
 )
-from local_operator.session.usage_seed import parse_usage, seed_reported_usage
+from local_operator.session.usage_seed import journal_seed, parse_usage
 
 logger = logging.getLogger(__name__)
 
@@ -180,12 +179,13 @@ class ColdReplay:
     checkpoint: dict[str, Any] | None
     checkpoints: dict[str, dict[str, Any]]
     order: dict[str, int]
-    #: The cold accounting seed (``seed_reported_usage`` over the rows this same
+    #: The cold accounting seed (``journal_seed`` over the rows this same
     #: parse read), or ``None`` when the request does not seed one. Computed
     #: INSIDE the build so the entries it reads — the largest thing a cold read
     #: holds, 25,513 rows and 6.1 MB on the reference 35 MB journal — are never
     #: retained by the cache.
     seed_usage: Any = None
+    seed_ts: float | None = None
     #: Bytes of journal this result read (``ReplaySuffix.bytes_read``), for the
     #: caller's own evidence; not a contract.
     bytes_read: int = 0
@@ -399,10 +399,8 @@ def build_cold_replay(
     # window this viewer is not showing — and a second implementation of the cut
     # rule here is exactly the second-boundary defect the shared scan exists to
     # prevent.
-    seed_usage = (
-        seed_reported_usage(usages_since_newest_shrink(suffix.entries))
-        if want_checkpoint and cut is None
-        else None
+    seed_usage, seed_ts = (
+        journal_seed(suffix.entries) if want_checkpoint and cut is None else (None, None)
     )
     # Resolve externalized media against the store that OWNED this journal
     # (``<config>/attachments``), derived from the session directory rather than
@@ -419,6 +417,7 @@ def build_cold_replay(
         "checkpoints": suffix.checkpoints,
         "order": suffix.checkpoint_order,
         "seed_usage": seed_usage,
+        "seed_ts": seed_ts,
         "bytes_read": suffix.bytes_read,
     }
     if key is None:
@@ -745,11 +744,7 @@ def _cold_metadata_from_index(
     else:
         met_offsets.sort(key=lambda pair: pair[0], reverse=True)
         order = {name: rank for rank, (_, name, _) in enumerate(met_offsets, start=1)}
-    seed = (
-        seed_reported_usage(usages_since_newest_shrink([usage_entry]))
-        if usage_entry is not None
-        else None
-    )
+    seed, seed_ts = journal_seed([usage_entry]) if usage_entry is not None else (None, None)
 
     # Resolve model selection without rescanning ONLY when ``tail_facts`` proves
     # complete coverage of ``selected_model`` rows (so >32-switch journals or
@@ -812,6 +807,7 @@ def _cold_metadata_from_index(
         checkpoints=checkpoints,
         order=order,
         seed_usage=seed,
+        seed_ts=seed_ts,
         bytes_read=bytes_read,
         selection=selection,
     )
@@ -870,7 +866,7 @@ def build_cold_tail_metadata(
         stats["absence_scan_bytes"] = suffix.absence_scan_bytes if suffix is not None else None
     if suffix is None:
         return decline()
-    seed = seed_reported_usage(usages_since_newest_shrink(suffix.entries))
+    seed, seed_ts = journal_seed(suffix.entries)
     # ``None`` has two meanings. With usage PROVEN ABSENT from the whole journal
     # it is eager's own answer (no receipt anywhere to seed from). Otherwise it
     # means the tail met no parseable receipt, so eager might seed from an older
@@ -909,6 +905,7 @@ def build_cold_tail_metadata(
         checkpoints=suffix.checkpoints,
         order=suffix.checkpoint_order,
         seed_usage=seed,
+        seed_ts=seed_ts,
         bytes_read=suffix.bytes_read,
         selection=selection,
     )
@@ -974,6 +971,7 @@ def _record_cold_metadata(path: Path | None, key: "ReplayKey", values: dict[str,
             checkpoints=values.get("checkpoints") or {},
             order=values.get("order") or {},
             seed_usage=values.get("seed_usage"),
+            seed_ts=values.get("seed_ts"),
             bytes_read=int(values.get("bytes_read") or 0),
             selection=selection,
         ),
