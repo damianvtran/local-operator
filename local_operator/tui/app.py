@@ -13741,6 +13741,8 @@ class OperatorApp(App[None]):
         self._wire_mcp_status(session)
         if replay_history:
             self._render_resumed_history(session)
+        # Also covers a sidebar's already prepared, offscreen replay.
+        self._refresh_fork_point()
         # AFTER the replay, for the SAME load-bearing reason
         # ``_report_attachment_restore`` documents four lines below: a durable
         # failure row is a fact about THIS conversation's last runtime, so it
@@ -36656,7 +36658,11 @@ class OperatorApp(App[None]):
         # user_run: the row says WHO ran it (`you:` chip) and opens at settle,
         # because the user ran the command to read its output.
         card = ToolCard(call_id, "bash", {"command": command}, user_run=True)
-        self._append_block(UserBlock(f"! {command}"))
+        # Bang mode journals a user message without a UserMessageStart echo.
+        # Use shell_record_messages' stable id, still subject to journal proof.
+        prompt = UserBlock(f"! {command}")
+        prompt.navigation_anchor_id = f"shell:{call_id}:user"
+        self._append_block(prompt)
         self._append_block(card)
         signal = AbortSignal()
         self._shell_signal = signal
@@ -36735,6 +36741,9 @@ class OperatorApp(App[None]):
                 self._notice_for(
                     source, "Shell finished, but its receipt could not be saved", "error"
                 )
+            else:
+                if self._is_current(source) and not source.fork_point_id:
+                    self._refresh_fork_point()
 
         def _nonzero_exit(res: ToolResult) -> bool:
             # execute_bash reports a nonzero exit as a SUCCESSFUL tool result
@@ -45319,6 +45328,13 @@ class OperatorApp(App[None]):
                 block.navigation_anchor_id = self._projection_message_id
                 block.navigation_anchor_part = self._projection_part
             self._projection_part += 1
+        # Older/newer pages are collected before they mount. The window's
+        # first prompt is not necessarily the first one in the fork.
+        if (
+            isinstance(block, UserBlock)
+            and block.navigation_anchor_id == self._interaction.fork_point_id
+        ):
+            block.mark_fork_point()
         # Recorded on the BLOCK, not merely acted on here, because the sidebar
         # parks a transcript and comes back to it: the return leg has to ask the
         # same "has this conversation started" question this call is answering,
@@ -66311,6 +66327,8 @@ class OperatorApp(App[None]):
             # announcement is the successor running the message, which is the
             # end of the state the marker asserted (design round 1, D2).
             self._settle_queued_prompt(message.message_id)
+            # Only the durable echo can confirm the eagerly painted prompt.
+            self._refresh_fork_point(message.message_id)
             return  # our own echo — the row is already painted
         # HARNESS CHROME — the harness minted this row, no person typed it, and
         # the transcript records it while NO surface paints it. Placed after the
@@ -66334,6 +66352,7 @@ class OperatorApp(App[None]):
         block.navigation_anchor_id = message.message_id
         self._append_block(block)
         self._append_image_blocks(list(message.images))
+        self._refresh_fork_point(message.message_id)
 
     @staticmethod
     def _echo_message_id(prompt: Callable[..., Any]) -> str:
@@ -66689,6 +66708,8 @@ class OperatorApp(App[None]):
             # newest message every time the owner socket reconnected.
             following = self._transcript_view().is_following_tail
             self._project_settled_rows(message.messages, follow=following)
+        if not self._interaction.fork_point_id:
+            self._refresh_fork_point()
 
     def on_context_usage_reported(self, message: ContextUsageReported) -> None:
         """Move the context reading AND the cost DURING a turn, not only at its end.
@@ -67511,6 +67532,35 @@ class OperatorApp(App[None]):
             return []
         mine = set(source.turn.queued_prompts)
         return [row for row in rows if str(getattr(row, "command_id", "") or "") not in mine]
+
+    def _refresh_fork_point(self, message_id: str = "") -> None:
+        """Resolve a journal-backed divider without blocking paint or changing history."""
+        source = self._interaction
+        if getattr(source.session, "runtime_locality", "") == "another-machine":
+            return  # A local directory with the same id would not be this journal.
+        directory = self._session_directory(source)
+        if directory is None:
+            return
+
+        def mark(anchor: str) -> None:
+            block = self._user_block_for_message(anchor)
+            if block is not None:
+                block.mark_fork_point()
+
+        if source.fork_point_id:
+            if not message_id or message_id == source.fork_point_id:
+                mark(source.fork_point_id)
+            return
+
+        async def resolve() -> None:
+            from local_operator.session.fork_point import fork_point_id
+
+            anchor = await asyncio.to_thread(fork_point_id, directory)
+            if anchor and self._is_current(source):
+                source.fork_point_id = anchor
+                mark(anchor)
+
+        self.run_worker(resolve(), group="fork-point", exit_on_error=False)
 
     def _user_block_for_message(self, message_id: str) -> UserBlock | None:
         """The user row this surface painted for ``message_id``, if it is up.

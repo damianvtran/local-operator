@@ -3332,6 +3332,44 @@ def test_a_legacy_handle_without_an_id_keeps_the_tail_dedup() -> None:
     assert len([e for e in fold.projection.transcript if e.text == "no id supplied"]) == 1
 
 
+def test_legacy_echo_is_consumed_once_and_never_anchors_a_pending_steer() -> None:
+    fold = make_fold()
+    fold.absorb_user_event(Message.user("start", id="start"))
+    fold.note_user_message("again", steer=True, message_id="exact")
+    fold.note_user_message("again", steer=True)
+    assert not fold.absorb_user_event(Message.user("again", id="exact"))
+    assert fold.projection.steer_journal_order == {"exact": "start"}
+    legacy = Message.user("again", id="legacy")
+    assert not fold.absorb_user_event(legacy)
+    assert not fold.absorb_user_event(legacy)  # redelivery
+    assert fold.absorb_user_event(Message.user("again", id="fresh"))
+    assert [(row.id, row.kind) for row in fold.projection.transcript] == [
+        ("start", "user"),
+        ("exact", "steer"),
+        ("legacy", "steer"),
+        ("fresh", "user"),
+    ]
+
+
+def test_legacy_echo_retired_on_tail_trim_and_history_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("local_operator.mobile.projection.PROJECTION_TRANSCRIPT_LIMIT", 3)
+    fold = make_fold()
+    first = Message.user("inherited")
+    fold.fold_history([first])
+    fold.note_user_message("again", steer=True)
+    fold.absorb_user_event(Message.user("next"))
+    fold.absorb_user_event(Message.user("next again"))
+    assert not fold._pending_user_echoes
+    assert fold.absorb_user_event(Message.user("again"))
+
+    fold.note_user_message("again")
+    fold.fold_history([Message.user("again")])
+    assert not fold._pending_user_echoes
+    assert fold.absorb_user_event(Message.user("again"))
+
+
 # --- a $skill payload paints the typed line on the LIVE fold too ----------------
 
 

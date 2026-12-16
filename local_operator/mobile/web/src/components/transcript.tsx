@@ -297,6 +297,24 @@ function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
 	return jobId || null;
 }
 
+function ForkPoint() {
+	return (
+		<div data-fork-point="" className="mb-2 flex min-w-0 items-center gap-2 text-meta text-ink-dim select-none">
+			<span aria-hidden="true" className="flex-1 border-t border-hairline" />
+			<span className="flex min-w-0 items-center gap-1.5">
+				<svg aria-hidden="true" focusable="false" className="size-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+					<circle cx="5" cy="5" r="3" />
+					<circle cx="19" cy="5" r="3" />
+					<circle cx="12" cy="19" r="3" />
+					<path d="M5 8v1a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V8M12 12v4" />
+				</svg>
+				<span className="min-w-0 text-center [overflow-wrap:anywhere]">{messageRuntime.t("relay.fork_point.label")}</span>
+			</span>
+			<span aria-hidden="true" className="flex-1 border-t border-hairline" />
+		</div>
+	);
+}
+
 function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
 	entry: TranscriptEntry;
 	pid: string;
@@ -327,7 +345,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   wrapped lines; `UserText`). Opening the turn removes `condensed`, restoring
 			   the identical full bubble and attachments rather than a separately
 			   reconstructed row. */
-			return (
+			const bubble = (
 				<div className="flex min-w-0 justify-end">
 					<div className="flex max-w-[85%] flex-col gap-1.5 rounded-md border border-control bg-surface px-3 py-1.5">
 						{/* Attachments render inline like the TUI's image block: the
@@ -352,6 +370,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					</div>
 				</div>
 			);
+			// Keep the divider with its row through paging, but outside the
+			// selectable message and its fold. Pending echoes have no such fact.
+			return <>{entry.fork_point === true ? <ForkPoint /> : null}{bubble}</>;
 		}
 		case "steer":
 			return (

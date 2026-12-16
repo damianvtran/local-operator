@@ -1192,6 +1192,8 @@ def _legacy_projection_to_json(proj: SessionProjection) -> dict[str, Any]:
             d.pop("terminal", None)
         if not row.invocation_start:
             d.pop("invocation_start", None)
+        if row.kind != "user" or row.fork_point is not True:
+            d.pop("fork_point", None)
         if row.ask_caption_safe is None:
             d.pop("ask_caption_safe", None)
         return d
@@ -1264,6 +1266,7 @@ def test_session_projection_to_json_matches_legacy_asdict_byte_for_byte() -> Non
                 images=[{"index": 0, "mime_type": "image/png"}],
                 files=[{"index": 0, "name": "a.pdf"}],
                 invocation_start=True,
+                fork_point=True,
             ),
             TranscriptEntry(
                 id="a-1",
@@ -1271,6 +1274,7 @@ def test_session_projection_to_json_matches_legacy_asdict_byte_for_byte() -> Non
                 text="calling",
                 stop_reason="toolUse",
                 calls_tools=True,
+                fork_point=True,  # Even a stray flag must not reach the wire on a non-user row.
                 _inline_ui_source="marked",
             ),
             TranscriptEntry(
@@ -1290,6 +1294,7 @@ def test_session_projection_to_json_matches_legacy_asdict_byte_for_byte() -> Non
                 custom_type="session_incident",
                 terminal=True,
             ),
+            TranscriptEntry(id="u-2", kind="user", text="continue"),
         ],
         transcript_head_pinned=True,
         transcript_opener_absent=True,

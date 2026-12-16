@@ -229,6 +229,8 @@ export interface TranscriptEntry {
 	id: string;
 	kind: EntryKind;
 	text: string;
+	/** True only on the first visible user message unique to this fork. */
+	fork_point?: boolean;
 	/* tool rows */
 	tool_call_id: string;
 	tool_name: string;

@@ -331,6 +331,11 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
       "relay.diagram.view": "Diagram",
     },
   },
+  "relay.fork_point": {
+    "en": {
+      "relay.fork_point.label": "Forked here",
+    },
+  },
   "relay.health": {
     "en": {
       "relay.health.dropped_detail": "Your computer can't reach this session right now and keeps trying. Until it does, a send fails straight away and your text stays in the message box.",

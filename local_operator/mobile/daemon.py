@@ -3073,6 +3073,7 @@ def _durable_projection(
             state.capped_has_older = projection.transcript_has_older
             state.capped_head_pinned = projection.transcript_head_pinned
             state.capped_opener_absent = projection.transcript_opener_absent
+    _mark_local_fork_point(directory, projection.transcript)
     #: Turn supplements (memo §3.1 row 18): the durable rows are CUSTOM entries,
     #: which fold_history (messages only) never sees, so the sibling map is
     #: copied from the durable fold's own per-anchor collection. Old app builds
@@ -3957,6 +3958,13 @@ def _projection_from_json(data: dict[str, Any], record: SessionRecord) -> Sessio
                 )
     projection = _rebuild(data, record)
     _pin_opening_user_message(projection, record)
+    # A still-running older owner has no stamp. Repair only the LOCAL dial,
+    # after pinning; mesh frames share the serializer but not our provenance.
+    sid = record.session_id
+    if projection.session_id == sid and sid not in ("", ".", "..") and Path(sid).name == sid:
+        from local_operator.paths import config_dir
+
+        _mark_local_fork_point(config_dir() / "sessions" / sid, projection.transcript)
     return projection
 
 
@@ -4056,6 +4064,25 @@ def _pin_opening_user_message(projection: SessionProjection, record: SessionReco
         ]
     except Exception:  # noqa: BLE001 — a missing/odd transcript must never break a repaint
         return
+
+
+def _mark_local_fork_point(directory: Path, rows: list[Any]) -> None:
+    """Apply owner evidence on a worker, before capping, digesting or diffing.
+
+    The list belongs to this response, but its entries can be shared with the
+    durable fold. Replace only changed rows, retaining verified page cuts.
+    """
+    from dataclasses import replace
+
+    from local_operator.session.fork_point import fork_point_id
+
+    if not rows:
+        return
+    anchor = fork_point_id(directory)
+    for index, row in enumerate(rows):
+        marked = anchor is not None and row.kind == "user" and row.id == anchor
+        if row.fork_point is not marked:
+            rows[index] = replace(row, fork_point=marked)
 
 
 def _transcript_entry_json(entry: Any) -> dict[str, Any]:
@@ -5178,7 +5205,10 @@ def _history_page(
             from local_operator.mobile.durable import journal_rows_page
 
             canonical = journal_rows_page(directory, before_id=before, limit=limit)
-            return canonical if canonical is not None else (_ResetPage("cursor not found"), False)
+            if canonical is None:
+                return _ResetPage("cursor not found"), False
+            _mark_local_fork_point(directory, canonical[0])
+            return canonical
         state = _durable_fold_cache().load(directory)
     except compression.ArchiveError as exc:
         # NOT AN EMPTY CONVERSATION: the transcript exists, it just could not be
@@ -5200,15 +5230,20 @@ def _history_page(
 
     if after:
         forward = _forward_page(state, after, limit)
-        return forward if forward is not None else (_ResetPage("cursor not found"), False)
-    if before:
+        if forward is None:
+            return _ResetPage("cursor not found"), False
+        page, more = forward
+    elif before:
         # Every cursor page comes from the journal: the render's order is not the
         # journal's, and its head re-serves rows whose originals sit below the
         # cut. See this function's docstring for the measurement.
-        return _journal_page(directory, state, before=before, limit=limit)
-    entries = state.render
-    page = entries[-limit:] if len(entries) > limit else list(entries)
-    return page, len(entries) > len(page)
+        page, more = _journal_page(directory, state, before=before, limit=limit)
+    else:
+        entries = state.render
+        page = entries[-limit:] if len(entries) > limit else list(entries)
+        more = len(entries) > len(page)
+    _mark_local_fork_point(directory, page)
+    return page, more
 
 
 def _image_bytes(record: SessionRecord, entry_id: str, index: int) -> tuple[bytes, str] | None:

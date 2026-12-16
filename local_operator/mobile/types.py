@@ -1008,6 +1008,9 @@ class TranscriptEntry:
     # False opts out of question captions; absent means an older/unknown row.
     # Like summary, this must survive a frame cap dropping expansion details.
     ask_caption_safe: bool | None = None
+    # The branch's first own user row. Keep this out of details (dropped
+    # under frame pressure) and out of the prompt, which must copy verbatim.
+    fork_point: bool = False
     # Durable replay keeps the marked source beside the display row. It is
     # never an ordinary row field on the wire; only negotiated overlays use it.
     _inline_ui_source: str | None = field(default=None, repr=False, compare=False)
@@ -1053,6 +1056,8 @@ class TranscriptEntry:
             data["terminal"] = self.terminal
         if self.invocation_start:
             data["invocation_start"] = self.invocation_start
+        if self.kind == "user" and self.fork_point is True:
+            data["fork_point"] = True
         if self.ask_caption_safe is not None:
             data["ask_caption_safe"] = self.ask_caption_safe
         return data

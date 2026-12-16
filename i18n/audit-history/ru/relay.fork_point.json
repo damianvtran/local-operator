@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "relay.fork_point",
+  "history_sha256": "e1905792850d31995ae86b898c3facb46feeff509b4950eb9ab416c986812dbf",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "relay.fork_point",
+      "source_sha256": "20ac023136ef76c32eefad97df09667bf2aa6de29bc717ac0e607355ae6432cf",
+      "target_sha256": "25ad7d594065db77d98d9a9f3b81c15f1c13f396ca7b7cd5bf6cfd315430b933",
+      "context_sha256": "97905eaeb5d6254a267969855e35084184d2c616661ea426504d976d7ec6689e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "aded610f75dc",
+        "job": "4a4f7492a49a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "provenance": "Session, job and actual model from the manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "b6bf24964100",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.fork_point.label"
+      ],
+      "note": "R1: 1 new status label. The noun форк follows the Russian guide. Здесь создан marks the location and result, not an infinitive action. Evidence: i18n/audits/evidence/ru/relay.fork_point/fork-point-b6bf24964100/record.json"
+    }
+  ]
+}
