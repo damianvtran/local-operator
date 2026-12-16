@@ -467,6 +467,67 @@ def test_real_source_code_false_positive_regressions_pass_cleanly() -> None:
     assert scan_line_for_secret_shapes('SECRET_KEY = "k9XmP2vL8nQ4wR7zT5yB3cF6hJ1dG0sA"')
 
 
+_AUTH_LOOKUP = "vault_auth=" + 'cfg.get_object("vaultAuth") or {},'
+_FAKE_AUTH_VALUE = "a1b2c3d4e5f6" * 2
+
+
+def test_npmrc_auth_distinguishes_program_lookups_from_credentials() -> None:
+    shape = "npmrc-auth-token"
+    for code in (
+        _AUTH_LOOKUP,
+        "connect(proxy_auth=" + "opts.read('proxy.login'))",
+        "request_authToken=" + 'settings["request_token"],',
+    ):
+        assert scan_line_for_secret_shapes(code) == []
+
+    # A suffix on a longer identifier isn't enough to release a literal. Conversely,
+    # even a call-like value cannot exempt a standalone or scoped npm key.
+    bare = "_auth=" + _FAKE_AUTH_VALUE
+    scoped = "//registry.example.org/:_authToken=" + _FAKE_AUTH_VALUE
+    for entry in (
+        bare,
+        "    " + bare,
+        scoped,
+        f'content = "{scoped}"',
+        "_auth=" + 'cfg.read("name")',
+        "//registry.example.org/:_authToken=" + 'cfg.read("name")',
+        "vault_auth=" + f'"{_FAKE_AUTH_VALUE}"',
+        "client_auth=" + f'load("{_FAKE_AUTH_VALUE}")',
+        f"{_AUTH_LOOKUP} {bare}",
+        f"{scoped} {_AUTH_LOOKUP}",
+        "client_auth=" + f'cfg.read("user"),"{scoped}"',
+    ):
+        assert shape in scan_line_for_secret_shapes(entry)
+    mixed = f'{_AUTH_LOOKUP} api_key="{_FAKE_AUTH_VALUE}"'
+    assert scan_line_for_secret_shapes(mixed) == ["api-key-assignment"]
+
+
+@pytest.mark.parametrize("with_literal", [False, True])
+def test_explicit_commit_scans_unchanged_auth_line(tmp_path: Path, with_literal: bool) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    path = repo / "app.py"
+    entry = "//registry.example.org/:_authToken=" + _FAKE_AUTH_VALUE
+    line = f'content = "{entry}"' if with_literal else f"configure(\n    {_AUTH_LOOKUP}\n)"
+    tail = "# unchanged\n" * 20 + line + "\n"
+    path.write_text("mode = 1\n" + tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+    _git(repo, "commit", "-m", "test: seed configuration")
+    path.write_text("mode = 2\n" + tail, encoding="utf-8")
+    _git(repo, "add", path.name)
+
+    # Ordinary commits scan the staged delta. An explicit operand also scans the
+    # whole file, including real credentials outside that delta.
+    cmd = 'git commit -m "change mode"'
+    assert check_git_secret_leak(cmd, cwd=str(repo)) is None
+    hit = check_git_secret_leak(f"{cmd} -- {path.name}", cwd=str(repo))
+    if with_literal:
+        assert hit is not None
+        assert "app.py:22 (npmrc-auth-token)" in hit[0]
+        assert _FAKE_AUTH_VALUE not in hit[0]
+    else:
+        assert hit is None
+
+
 def test_chained_git_add_dir_glob_subdir_and_work_tree_bypasses_blocked(tmp_path: Path) -> None:
     """Regression for Wave 1 MAJOR-3: directory/glob operands, repo-wide
     ``git add -A`` from a subdirectory, ``--git-dir``/``--work-tree``, and

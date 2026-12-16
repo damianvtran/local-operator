@@ -503,6 +503,26 @@ def is_secret_filename(path: str) -> bool:
     return any(fnmatch.fnmatchcase(base, pattern) for pattern in _SECRET_BASENAME_GLOBS)
 
 
+# The shared masking shape also sees the suffix of longer identifiers. Only
+# discount a complete call/subscript with a single named key, not a literal or
+# a prefix of a run that might contain another npm entry without whitespace.
+_AUTH_LOOKUP_RE = re.compile(
+    r"""[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*(?:(?P<call>\()|\[)"""
+    r"""(?P<quote>['"])(?P<key>[a-zA-Z_][\w.-]*)(?P=quote)(?(call)\)|\])\)*,?"""
+)
+
+
+def _is_program_auth_lookup(match: re.Match[str], value: str) -> bool:
+    start = match.start()
+    if not start or not (match.string[start - 1].isalnum() or match.string[start - 1] == "_"):
+        return False  # Bare and registry-scoped keys remain authoritative.
+    lookup = _AUTH_LOOKUP_RE.fullmatch(value)
+    if not lookup:
+        return False
+    key = lookup.group("key")
+    return not (_STRONG_VALUE_PREFIX_RE.match(key) or _looks_like_secret_literal(key))
+
+
 def scan_line_for_secret_shapes(line: str) -> list[str]:
     """Return deduplicated secret shape names matched in ``line`` (never raw values)."""
     if not line or not line.strip():
@@ -530,6 +550,8 @@ def scan_line_for_secret_shapes(line: str) -> list[str]:
                 if not value:
                     continue
                 if redaction_shapes._reject_argument_shape_hit(shape.label, value, match):
+                    continue
+                if shape.label == "npmrc-auth-token" and _is_program_auth_lookup(match, value):
                     continue
                 if _is_placeholder_or_env_ref(value, line, strong_shape=True):
                     continue
