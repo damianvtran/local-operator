@@ -35,8 +35,12 @@ from local_operator.harness.secret_sinks import (
     _Body,
     _Op,
     _Word,
+    edits_in_place,
     is_respelling_expansion,
     is_secret_inspect_stage,
+    iter_expansions,
+    python_module_invocation,
+    sed_script_is_safe,
     stage_transforms,
     tokenize_shell,
 )
@@ -45,13 +49,13 @@ from local_operator.redaction_shapes import is_count_shaped, is_credential_name
 #: Built-in guardrail rule identifier surfaced in refusal messages and logs.
 SECRET_TRANSFORM_RULE = "secret-transform-leak"
 
-#: Fast prefilter so ordinary bash commands skip shell tokenization (~0 ms).
+#: Fast, strictly linear-time prefilter so ordinary bash commands skip shell
+#: tokenization (~0 ms). Uses a flat keyword alternation with zero nested
+#: quantifiers (no ReDoS, and never skips valid global flags before subcommands
+#: such as ``vault -address ... kv get``, ``security -v find-generic-password``,
+#: or ``op -v read``).
 _PREFILTER_RE = re.compile(
-    r"kubectl|\boc\b|secretsmanager|\bssm\b|gcloud|"
-    r"\bvault\s+(?:(?:-\S+\s+)*(?:kv\s+)?)?(?:get|read)\b|"
-    r"printenv|\benv\b|\bset\b|"
-    r"\bop\s+(?:(?:--\S+(?:=\S+|\s+\S+)?\s+)*)(?:read|item)\b|"
-    r"security\s+find-(?:generic|internet)-password|"
+    r"\b(?:kubectl|oc|secretsmanager|ssm|gcloud|vault|printenv|env|set|op|security)\b|"
     r"(?:lop|local-operator|local_operator(?:\.cli)?)\s+secret",
     re.IGNORECASE,
 )
@@ -62,8 +66,12 @@ _PREFIX_TOKENS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "u
 #: Variable assignment word ``NAME=...``, ``NAME+=...``, ``NAME[i]=...``.
 _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=")
 
-#: Variable references inside expandable shell pieces (excludes ``${#var}`` length).
-_VAR_REF_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))")
+#: Variable references inside expandable shell pieces (includes positional
+#: parameters ``$0``..``$9``, ``${10}``, ``$@``, ``$*``, while still excluding
+#: ``${#var}`` length expansions).
+_VAR_REF_RE = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])|([A-Za-z_][A-Za-z0-9_]*|[0-9]|[@*]))"
+)
 
 #: Precommand wrappers stepped over before classifying a stage.
 #: Maps command name -> (flags consuming next token, positional count consumed).
@@ -152,7 +160,9 @@ _LOP_PROGRAMS = frozenset({"lop", "lop.exe", "local-operator", "local-operator.e
 _VERSIONED_PYTHON_RE = re.compile(r"^python3?(?:\.\d+)*$")
 
 #: Inline interpreter printing detectors (aligned with ``secret_sinks.py``).
-_PYTHON_PRINT_RE = re.compile(r"\bprint\s*\(|\bsys\.std(?:out|err)\b")
+_PYTHON_PRINT_RE = re.compile(
+    r"\bprint\s*\(|\bsys\.std(?:out|err)\b|\bos\.write\s*\(|\blogging\.\w+\s*\("
+)
 _NODE_PRINT_RE = re.compile(
     r"\bconsole\.(?:log|info|warn|error|dir|debug)\b|\bprocess\.std(?:out|err)\b"
 )
@@ -308,8 +318,66 @@ _KEY_ONLY_AWK_BEGIN_ENV_RE = re.compile(
     r"^BEGIN\s*\{\s*FS\s*=\s*['\"]=['\"]\s*;?\s*\}\s*\{\s*print\s+\$1\s*;?\s*\}$"
 )
 
+#: ``jq``/``yq`` options consuming TWO following tokens (``--arg name value``).
+_JQ_TWO_ARG_FLAGS = frozenset({"--arg", "--argjson", "--rawfile", "--slurpfile", "--argfile"})
+
+#: ``jq``/``yq`` options consuming ONE following token.
+_JQ_ONE_ARG_FLAGS = frozenset(
+    {"--indent", "-o", "--output-format", "-p", "--input-format", "-L", "--library-path"}
+)
+
+#: ``xargs`` options consuming ONE following token when standalone.
+_XARGS_ONE_ARG_FLAGS = frozenset(
+    {
+        "-I",
+        "-J",
+        "-L",
+        "-n",
+        "-P",
+        "-s",
+        "-E",
+        "-d",
+        "-a",
+        "-R",
+        "-S",
+        "--max-lines",
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+        "--delimiter",
+        "--arg-file",
+        "--process-slot-var",
+    }
+)
+_XARGS_SHORT_ARG_CHARS = frozenset("IJLnPsEdaRS")
+
+#: Kubectl expressions referencing secret payload keys or root dynamic indexing
+#: (never exempted as metadata-only, even if ``.metadata`` or ``.type`` also appears).
+_KUBECTL_SECRET_EXPR_RE = re.compile(
+    r"(?<![a-z0-9_])(?:string)?data\b"
+    r"|base64decode"
+    r"|\bindex\s+\."
+    r"|\brange\b[^}]*:=\s*\.(?:\s|\}|$)"
+    r"|\brange\s+\.(?:\s|\}|$)"
+    r"|\{\{\s*-?\s*\.\s*-?\s*\}\}",
+    re.IGNORECASE,
+)
+
 #: Maximum recursion depth for nested substitutions / ``sh -c``.
 _MAX_DEPTH = 6
+
+
+@dataclass
+class _GroupStage:
+    """Compound shell group: subshell ``(...)``, brace group ``{ ...; }``, or loop."""
+
+    kind: str  # "(" | "{" | "loop"
+    inner_tokens: list[_Word | _Op | _Body]
+    redir_tokens: list[_Word | _Op | _Body]
+    loop_keyword: str = ""
+
+
+_StageOrGroup = list[_Word | _Op | _Body] | _GroupStage
 
 
 @dataclass(frozen=True)
@@ -369,29 +437,39 @@ def _is_key_only_jq_yq(args: Sequence[str], taint: _Taint) -> bool:
     else:
         return False
 
-    skip_next = False
+    skip_count = 0
+    after_dd = False
     program: str | None = None
     for arg in args:
-        if skip_next:
-            skip_next = False
+        if skip_count > 0:
+            skip_count -= 1
             continue
-        if arg in ("-f", "--from-file"):
-            # Program comes from an external file we cannot verify.
-            return False
-        if arg in ("--indent", "--arg", "--argjson", "--rawfile", "--slurpfile", "-o", "-p"):
-            skip_next = True
-            continue
-        if arg == "--":
-            continue
-        if arg.startswith("-") and arg != "-":
-            continue
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                continue
+            if (
+                arg in ("-f", "--from-file")
+                or arg.startswith("--from-file=")
+                or (arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:])
+            ):
+                # Program comes from an external file we cannot verify.
+                return False
+            if arg in _JQ_TWO_ARG_FLAGS:
+                skip_count = 2
+                continue
+            if arg in _JQ_ONE_ARG_FLAGS:
+                skip_count = 1
+                continue
+            if arg.startswith("-") and arg != "-":
+                continue
         if program is None:
             program = arg
         else:
             # Extra positional arguments are input files, not another filter.
             break
 
-    if program is None:
+    if skip_count > 0 or program is None:
         return False
     prog = program.strip()
     if "," in prog:
@@ -402,74 +480,96 @@ def _is_key_only_jq_yq(args: Sequence[str], taint: _Taint) -> bool:
 
 
 def _jq_program_text(args: Sequence[str]) -> str:
-    skip_next = False
+    skip_count = 0
+    after_dd = False
     for arg in args:
-        if skip_next:
-            skip_next = False
+        if skip_count > 0:
+            skip_count -= 1
             continue
-        if arg in ("--indent", "--arg", "--argjson", "--rawfile", "--slurpfile", "-o", "-p", "-f"):
-            skip_next = True
-            continue
-        if arg == "--" or (arg.startswith("-") and arg != "-"):
-            continue
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                continue
+            if arg in _JQ_TWO_ARG_FLAGS:
+                skip_count = 2
+                continue
+            if arg in _JQ_ONE_ARG_FLAGS or arg in ("-f", "--from-file"):
+                skip_count = 1
+                continue
+            if arg.startswith("-") and arg != "-":
+                continue
         return arg
     return ""
 
 
 def _is_key_only_env_extractor(command: str, args: Sequence[str]) -> bool:
-    """True when ``cut``/``awk``/``sed`` prints strictly ``KEY`` names from ``KEY=VALUE``."""
+    """True when ``cut``/``awk``/``sed`` prints strictly ``KEY`` names from stdin ``KEY=VALUE``.
+
+    Rejects any non-``-`` file operand because passing a file causes the tool to
+    ignore piped ``env`` stdin and read that file instead (e.g.
+    ``env | cut -d= -f1 /tmp/secret``).
+    """
     if command == "cut":
         delim: str | None = None
         fields: str | None = None
+        after_dd = False
         idx = 0
         while idx < len(args):
             arg = args[idx]
-            if arg in ("-s", "--only-delimited", "--"):
-                idx += 1
-                continue
-            if arg == "--complement" or arg.startswith(("-b", "-c", "--bytes", "--characters")):
-                return False
-            if arg == "-d":
-                if idx + 1 >= len(args):
+            if not after_dd:
+                if arg == "--":
+                    after_dd = True
+                    idx += 1
+                    continue
+                if arg in ("-s", "--only-delimited"):
+                    idx += 1
+                    continue
+                if arg == "--complement" or arg.startswith(("-b", "-c", "--bytes", "--characters")):
                     return False
-                delim = args[idx + 1]
-                idx += 2
-                continue
-            if arg.startswith("-d") and len(arg) > 2:
-                delim = arg[2:]
-                idx += 1
-                continue
-            if arg.startswith("--delimiter="):
-                delim = arg.split("=", 1)[1]
-                idx += 1
-                continue
-            if arg == "--delimiter":
-                if idx + 1 >= len(args):
+                if arg == "-d":
+                    if idx + 1 >= len(args):
+                        return False
+                    delim = args[idx + 1]
+                    idx += 2
+                    continue
+                if arg.startswith("-d") and len(arg) > 2:
+                    delim = arg[2:]
+                    idx += 1
+                    continue
+                if arg.startswith("--delimiter="):
+                    delim = arg.split("=", 1)[1]
+                    idx += 1
+                    continue
+                if arg == "--delimiter":
+                    if idx + 1 >= len(args):
+                        return False
+                    delim = args[idx + 1]
+                    idx += 2
+                    continue
+                if arg == "-f":
+                    if idx + 1 >= len(args):
+                        return False
+                    fields = args[idx + 1]
+                    idx += 2
+                    continue
+                if arg.startswith("-f") and len(arg) > 2:
+                    fields = arg[2:]
+                    idx += 1
+                    continue
+                if arg.startswith("--fields="):
+                    fields = arg.split("=", 1)[1]
+                    idx += 1
+                    continue
+                if arg == "--fields":
+                    if idx + 1 >= len(args):
+                        return False
+                    fields = args[idx + 1]
+                    idx += 2
+                    continue
+                if arg.startswith("-") and arg != "-":
                     return False
-                delim = args[idx + 1]
-                idx += 2
-                continue
-            if arg == "-f":
-                if idx + 1 >= len(args):
-                    return False
-                fields = args[idx + 1]
-                idx += 2
-                continue
-            if arg.startswith("-f") and len(arg) > 2:
-                fields = arg[2:]
-                idx += 1
-                continue
-            if arg.startswith("--fields="):
-                fields = arg.split("=", 1)[1]
-                idx += 1
-                continue
-            if arg == "--fields":
-                if idx + 1 >= len(args):
-                    return False
-                fields = args[idx + 1]
-                idx += 2
-                continue
-            if arg.startswith("-"):
+            if arg != "-":
+                # File operand bypasses piped `env` stdin.
                 return False
             idx += 1
         return delim == "=" and fields == "1"
@@ -477,37 +577,46 @@ def _is_key_only_env_extractor(command: str, args: Sequence[str]) -> bool:
     if command in ("awk", "gawk", "mawk", "nawk"):
         fs_eq = False
         program: str | None = None
+        after_dd = False
         idx = 0
         while idx < len(args):
             arg = args[idx]
-            if arg in ("-f", "--file"):
-                return False
-            if arg == "-F":
-                if idx + 1 >= len(args):
+            if not after_dd:
+                if arg == "--":
+                    after_dd = True
+                    idx += 1
+                    continue
+                if arg in ("-f", "--file") or arg.startswith(("--file=", "-f")):
                     return False
-                fs_eq = args[idx + 1] == "="
-                idx += 2
-                continue
-            if arg.startswith("-F") and len(arg) > 2:
-                fs_eq = arg[2:] == "="
-                idx += 1
-                continue
-            if arg == "-v":
-                if idx + 1 >= len(args):
+                if arg == "-F":
+                    if idx + 1 >= len(args):
+                        return False
+                    fs_eq = args[idx + 1] == "="
+                    idx += 2
+                    continue
+                if arg.startswith("-F") and len(arg) > 2:
+                    fs_eq = arg[2:] == "="
+                    idx += 1
+                    continue
+                if arg == "-v":
+                    if idx + 1 >= len(args):
+                        return False
+                    if args[idx + 1] == "FS==":
+                        fs_eq = True
+                    idx += 2
+                    continue
+                if arg.startswith("-v"):
+                    if arg[2:] == "FS==":
+                        fs_eq = True
+                    idx += 1
+                    continue
+                if arg.startswith("-") and arg != "-":
                     return False
-                if args[idx + 1] == "FS==":
-                    fs_eq = True
-                idx += 2
-                continue
-            if arg.startswith("-v"):
-                if arg[2:] == "FS==":
-                    fs_eq = True
-                idx += 1
-                continue
-            if arg.startswith("-"):
-                return False
             if program is None:
                 program = arg.strip()
+            elif arg != "-":
+                # File operand bypasses piped `env` stdin.
+                return False
             idx += 1
         if program is None:
             return False
@@ -517,26 +626,45 @@ def _is_key_only_env_extractor(command: str, args: Sequence[str]) -> bool:
 
     if command in ("sed", "gsed"):
         scripts: list[str] = []
+        after_dd = False
         idx = 0
         while idx < len(args):
             arg = args[idx]
-            if arg in ("-E", "-r", "--regexp-extended", "--"):
-                idx += 1
-                continue
-            if arg == "-e":
-                if idx + 1 >= len(args):
+            if not after_dd:
+                if arg == "--":
+                    after_dd = True
+                    idx += 1
+                    continue
+                if arg in ("-E", "-r", "--regexp-extended"):
+                    idx += 1
+                    continue
+                if arg == "-e":
+                    if idx + 1 >= len(args):
+                        return False
+                    scripts.append(args[idx + 1].strip())
+                    idx += 2
+                    continue
+                if arg.startswith("-e") and len(arg) > 2:
+                    scripts.append(arg[2:].strip())
+                    idx += 1
+                    continue
+                if arg.startswith("--expression="):
+                    scripts.append(arg.split("=", 1)[1].strip())
+                    idx += 1
+                    continue
+                if arg == "--expression":
+                    if idx + 1 >= len(args):
+                        return False
+                    scripts.append(args[idx + 1].strip())
+                    idx += 2
+                    continue
+                if arg.startswith("-") and arg != "-":
                     return False
-                scripts.append(args[idx + 1].strip())
-                idx += 2
-                continue
-            if arg.startswith("-e") and len(arg) > 2:
-                scripts.append(arg[2:].strip())
-                idx += 1
-                continue
-            if arg.startswith("-"):
-                return False
             if not scripts:
                 scripts.append(arg.strip())
+            elif arg != "-":
+                # File operand bypasses piped `env` stdin.
+                return False
             idx += 1
         return len(scripts) == 1 and bool(_KEY_ONLY_SED_ENV_RE.fullmatch(scripts[0]))
 
@@ -563,38 +691,162 @@ def _is_base64_decode(command: str, args: Sequence[str]) -> bool:
 
 
 def _is_in_place_sed(command: str, args: Sequence[str]) -> bool:
-    if command not in ("sed", "gsed"):
+    """True only when ``sed -i``/``gsed -i`` edits a real file in place and cannot print.
+
+    Reuses ``secret_sinks.py``'s ``edits_in_place`` and ``sed_script_is_safe``
+    (rejecting ``w``, ``W``, ``e``, ``p``, ``P``, ``=``, ``l``, ``F``, ``-f``)
+    and requires at least one non-stdin, non-stdout/stderr file operand so
+    ``sed -i '' 'w /dev/stdout' /tmp/x`` is never exempted.
+    """
+    if command not in ("sed", "gsed") or not edits_in_place(command, args):
         return False
-    return any(
-        arg == "-i"
-        or arg.startswith("--in-place")
-        or (arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:])
-        for arg in args
-    )
+
+    scripts: list[str] = []
+    operands: list[str] = []
+    skip_empty_suffix = False
+    after_dd = False
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if skip_empty_suffix:
+            skip_empty_suffix = False
+            if arg == "":
+                idx += 1
+                continue
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                idx += 1
+                continue
+            if arg in ("-e", "--expression"):
+                if idx + 1 >= len(args):
+                    return False
+                scripts.append(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--expression="):
+                scripts.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            if arg.startswith("-e") and len(arg) > 2:
+                scripts.append(arg[2:])
+                idx += 1
+                continue
+            if (
+                arg in ("-f", "--file")
+                or arg.startswith("--file=")
+                or (arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:])
+            ):
+                return False
+            if arg.startswith("--in-place"):
+                idx += 1
+                continue
+            if arg.startswith("-") and len(arg) > 1:
+                if not arg.startswith("--") and arg.endswith("i"):
+                    skip_empty_suffix = True
+                idx += 1
+                continue
+        operands.append(arg)
+        idx += 1
+
+    if not scripts:
+        if len(operands) < 2:
+            return False
+        scripts = [operands[0]]
+        file_operands = operands[1:]
+    else:
+        file_operands = operands
+
+    if not file_operands:
+        return False
+    for path in file_operands:
+        if path == "-" or _device_norm(path) in (_STDOUT_DEVICES | _STDERR_DEVICES):
+            return False
+    return all(sed_script_is_safe(script) for script in scripts)
+
+
+def _extract_shell_c_invocation(
+    arg_words: Sequence[_Word],
+) -> tuple[_Word, list[_Word]] | None:
+    """Extract ``(script_word, positional_words)`` from ``sh``/``bash -c`` args."""
+    idx = 0
+    n = len(arg_words)
+    while idx < n:
+        arg = _word_text(arg_words[idx]).strip()
+        if arg == "--":
+            break
+        if arg in ("-o", "+o") or (
+            len(arg) > 2 and arg[0] in "-+" and not arg.startswith("--") and arg.endswith("o")
+        ):
+            idx += 2
+            continue
+        if _SHELL_C_FLAG_RE.fullmatch(arg) and idx + 1 < n:
+            return arg_words[idx + 1], list(arg_words[idx + 2 :])
+        if not arg.startswith(("-", "+")) or arg in ("-", "+"):
+            break
+        idx += 1
+    return None
 
 
 def _extract_shell_c_script(args: Sequence[str]) -> str | None:
-    for idx, arg in enumerate(args):
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx]
         if arg == "--":
             break
-        if _SHELL_C_FLAG_RE.fullmatch(arg) and idx + 1 < len(args):
+        if arg in ("-o", "+o") or (
+            len(arg) > 2 and arg[0] in "-+" and not arg.startswith("--") and arg.endswith("o")
+        ):
+            idx += 2
+            continue
+        if _SHELL_C_FLAG_RE.fullmatch(arg) and idx + 1 < n:
             return args[idx + 1]
+        if not arg.startswith(("-", "+")) or arg in ("-", "+"):
+            break
+        idx += 1
     return None
 
 
 def _extract_inline_interpreter_code(command: str, args: Sequence[str]) -> tuple[str | None, bool]:
     """Return ``(inline_code, always_prints)`` for python/node/ruby/perl."""
     if command in ("python", "python3") or _VERSIONED_PYTHON_RE.fullmatch(command):
-        for idx, arg in enumerate(args):
+        idx = 0
+        n = len(args)
+        while idx < n:
+            arg = args[idx]
             if arg == "--":
                 break
-            if arg == "-c" and idx + 1 < len(args):
-                return args[idx + 1], False
-            if arg.startswith("-c") and len(arg) > 2:
-                return arg[2:], False
-            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                if idx + 1 < len(args):
-                    return args[idx + 1], False
+            if arg in ("-W", "-X"):
+                idx += 2
+                continue
+            if arg.startswith(("-W", "-X")) and len(arg) > 2:
+                idx += 1
+                continue
+            if arg == "-m" or arg.startswith("-m"):
+                break
+            if not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+                break
+            flags = arg[1:]
+            fidx = 0
+            skip_next = False
+            while fidx < len(flags):
+                ch = flags[fidx]
+                if ch in ("W", "X"):
+                    if fidx + 1 >= len(flags):
+                        skip_next = True
+                    break
+                if ch == "m":
+                    return None, False
+                if ch == "c":
+                    attached = flags[fidx + 1 :]
+                    if attached:
+                        return attached, False
+                    if idx + 1 < n:
+                        return args[idx + 1], False
+                    return None, False
+                fidx += 1
+            idx += 2 if skip_next else 1
         return None, False
 
     if command in ("node", "nodejs"):
@@ -727,7 +979,11 @@ def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
             if tok == "--":
                 probe += 1
                 break
-            if base == "env" and tok in ("-S", "--split-string"):
+            if base == "env" and (
+                tok in ("-S", "--split-string")
+                or tok.startswith("--split-string=")
+                or (tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:])
+            ):
                 env_split = True
                 break
             if base == "env" and _ASSIGNMENT_RE.match(tok):
@@ -751,6 +1007,249 @@ def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
         assignments.extend(extra_assigns)
         idx = probe
     return assignments, words[idx:]
+
+
+def _is_plain_word(item: _Word | _Op | _Body, values: frozenset[str]) -> bool:
+    """True when ``item`` is an unquoted single-piece keyword word in ``values``."""
+    return (
+        isinstance(item, _Word)
+        and len(item.pieces) == 1
+        and item.pieces[0].kind == "expand"
+        and not item.pieces[0].quoted
+        and item.pieces[0].text in values
+    )
+
+
+def _is_var_sliced(text: str, match: re.Match[str]) -> bool:
+    """True when ``match`` is a respelling/slicing expansion (incl. ``${arr[0]:0:8}``)."""
+    if is_respelling_expansion(text, match):
+        return True
+    if not match.group(0).startswith("${"):
+        return False
+    pos = match.end()
+    if pos < len(text) and text[pos] == "[":
+        close = text.find("]", pos + 1)
+        if close >= 0 and close + 1 < len(text):
+            rest = text[close + 1 : close + 3]
+            if rest[0] in "#%/^,@":
+                return True
+            if rest[0] == ":" and rest[1:2] not in ("-", "=", "?", "+"):
+                return True
+    return False
+
+
+def _collect_trailing_redirs(
+    tokens: Sequence[_Word | _Op | _Body], start: int
+) -> tuple[list[_Word | _Op | _Body], int]:
+    """Collect redirection tokens immediately following a compound group closer."""
+    redirs: list[_Word | _Op | _Body] = []
+    j = start
+    n = len(tokens)
+    while j < n:
+        cur = tokens[j]
+        if isinstance(cur, _Op) and cur.text in REDIRECTS:
+            redirs.append(cur)
+            if j + 1 < n and isinstance(tokens[j + 1], _Word):
+                redirs.append(tokens[j + 1])
+                j += 2
+            else:
+                j += 1
+            continue
+        if isinstance(cur, _Word) and j + 1 < n:
+            nxt = tokens[j + 1]
+            if isinstance(nxt, _Op) and nxt.text in REDIRECTS and cur.span[1] == nxt.span[0]:
+                txt = _word_text(cur).strip()
+                if txt.isdigit() or (txt.startswith("{") and txt.endswith("}")):
+                    redirs.append(cur)
+                    redirs.append(nxt)
+                    if j + 2 < n and isinstance(tokens[j + 2], _Word):
+                        redirs.append(tokens[j + 2])
+                        j += 3
+                    else:
+                        j += 2
+                    continue
+        break
+    return redirs, j
+
+
+def _find_matching_paren(tokens: Sequence[_Word | _Op | _Body], open_idx: int) -> int | None:
+    depth = 1
+    i = open_idx + 1
+    n = len(tokens)
+    while i < n:
+        item = tokens[i]
+        if isinstance(item, _Op):
+            if item.text == "(":
+                depth += 1
+            elif item.text == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return None
+
+
+_CMD_START_KEYWORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "{"})
+
+
+def _find_matching_brace(tokens: Sequence[_Word | _Op | _Body], open_idx: int) -> int | None:
+    depth = 1
+    at_cmd_start = True
+    i = open_idx + 1
+    n = len(tokens)
+    while i < n:
+        item = tokens[i]
+        if isinstance(item, _Op):
+            if item.text in STAGE_ENDS or item.text in ("|", "|&"):
+                at_cmd_start = True
+        elif isinstance(item, _Word):
+            if at_cmd_start and _is_plain_word(item, frozenset({"{"})):
+                depth += 1
+                at_cmd_start = True
+            elif at_cmd_start and _is_plain_word(item, frozenset({"}"})):
+                depth -= 1
+                if depth == 0:
+                    return i
+                at_cmd_start = True
+            elif at_cmd_start and _is_plain_word(item, _CMD_START_KEYWORDS):
+                at_cmd_start = True
+            else:
+                at_cmd_start = False
+        i += 1
+    return None
+
+
+def _find_matching_done(tokens: Sequence[_Word | _Op | _Body], open_idx: int) -> int | None:
+    depth = 1
+    first_tok = tokens[open_idx]
+    first_kw = _word_text(first_tok) if isinstance(first_tok, _Word) else ""
+    at_cmd_start = first_kw in ("while", "until")
+    i = open_idx + 1
+    n = len(tokens)
+    while i < n:
+        item = tokens[i]
+        if isinstance(item, _Op):
+            if item.text in STAGE_ENDS or item.text in ("|", "|&"):
+                at_cmd_start = True
+        elif isinstance(item, _Word):
+            if at_cmd_start and _is_plain_word(item, frozenset({"while", "until"})):
+                depth += 1
+                at_cmd_start = True
+            elif at_cmd_start and _is_plain_word(item, frozenset({"for"})):
+                depth += 1
+                at_cmd_start = False
+            elif at_cmd_start and _is_plain_word(item, frozenset({"done"})):
+                depth -= 1
+                if depth == 0:
+                    return i
+                at_cmd_start = True
+            elif at_cmd_start and _is_plain_word(item, _CMD_START_KEYWORDS):
+                at_cmd_start = True
+            else:
+                at_cmd_start = False
+        i += 1
+    return None
+
+
+def _stage_has_no_command(cur_stage: Sequence[_Word | _Op | _Body]) -> bool:
+    for item in cur_stage:
+        if isinstance(item, _Word):
+            if not _is_plain_word(item, _PREFIX_TOKENS):
+                return False
+    return True
+
+
+def _unfulfilled_heredoc_count(tokens: Sequence[_Word | _Op | _Body]) -> int:
+    count = 0
+    for item in tokens:
+        if isinstance(item, _Op) and item.text in ("<<", "<<-"):
+            count += 1
+        elif isinstance(item, _Body) and count > 0:
+            count -= 1
+    return count
+
+
+def _parse_pipelines(tokens: Sequence[_Word | _Op | _Body]) -> list[list[_StageOrGroup]]:
+    """Split shell tokens into sequential pipelines, preserving compound groups.
+
+    Recognizes subshells ``(...)``, brace groups ``{ ...; }``, and loops
+    ``while``/``until``/``for ... done`` (with their trailing redirections) as
+    compound pipeline stages so group outputs flow into downstream pipes and
+    trailing loop redirections (e.g. ``done < <(source)``) flow into the loop body.
+    """
+    pipelines: list[list[_StageOrGroup]] = []
+    cur_pipeline: list[_StageOrGroup] = []
+    cur_stage: list[_Word | _Op | _Body] = []
+    pending_heredocs: list[list[_Word | _Op | _Body]] = []
+
+    i = 0
+    n = len(tokens)
+    while i < n:
+        item = tokens[i]
+        if isinstance(item, _Body):
+            if pending_heredocs:
+                pending_heredocs.pop(0).append(item)
+            i += 1
+            continue
+
+        if _stage_has_no_command(cur_stage):
+            close_idx: int | None = None
+            group_kind = ""
+            loop_kw = ""
+            if isinstance(item, _Op) and item.text == "(":
+                close_idx = _find_matching_paren(tokens, i)
+                group_kind = "("
+            elif _is_plain_word(item, frozenset({"{"})):
+                close_idx = _find_matching_brace(tokens, i)
+                group_kind = "{"
+            elif isinstance(item, _Word) and _is_plain_word(
+                item, frozenset({"while", "until", "for"})
+            ):
+                close_idx = _find_matching_done(tokens, i)
+                group_kind = "loop"
+                loop_kw = _word_text(item)
+
+            if close_idx is not None:
+                inner = list(tokens[i + 1 : close_idx])
+                redirs, next_i = _collect_trailing_redirs(tokens, close_idx + 1)
+                group = _GroupStage(
+                    kind=group_kind,
+                    inner_tokens=inner,
+                    redir_tokens=redirs,
+                    loop_keyword=loop_kw,
+                )
+                for _ in range(_unfulfilled_heredoc_count(inner)):
+                    pending_heredocs.append(group.redir_tokens)
+                for tok in redirs:
+                    if isinstance(tok, _Op) and tok.text in ("<<", "<<-"):
+                        pending_heredocs.append(group.redir_tokens)
+                cur_stage = []
+                cur_pipeline.append(group)
+                i = next_i
+                continue
+
+        if isinstance(item, _Op) and item.text in STAGE_ENDS:
+            if cur_stage:
+                cur_pipeline.append(cur_stage)
+                cur_stage = []
+            if cur_pipeline:
+                pipelines.append(cur_pipeline)
+                cur_pipeline = []
+        elif isinstance(item, _Op) and item.text in ("|", "|&"):
+            if cur_stage:
+                cur_pipeline.append(cur_stage)
+                cur_stage = []
+        else:
+            cur_stage.append(item)
+            if isinstance(item, _Op) and item.text in ("<<", "<<-"):
+                pending_heredocs.append(cur_stage)
+        i += 1
+
+    if cur_stage:
+        cur_pipeline.append(cur_stage)
+    if cur_pipeline:
+        pipelines.append(cur_pipeline)
+    return pipelines
 
 
 class _Analyzer:
@@ -781,62 +1280,168 @@ class _Analyzer:
             tokens = tokenize_shell(text)
         except LexFault:
             return None
+        return self._analyze_tokens(
+            tokens,
+            in_subst=in_subst,
+            pipe_in=pipe_in,
+            inherited_stdin=None,
+            in_secret_run=in_secret_run,
+            in_container_exec=in_container_exec,
+            depth=depth,
+        )
 
-        # Split tokens into sequential pipelines of stages, attaching heredoc
-        # `_Body` tokens (emitted right after `\n`) back to the exact stage
-        # whose `<<` / `<<-` operator introduced them.
-        pipelines: list[list[list[_Word | _Op | _Body]]] = []
-        cur_pipeline: list[list[_Word | _Op | _Body]] = []
-        cur_stage: list[_Word | _Op | _Body] = []
-        pending_heredocs: list[list[_Word | _Op | _Body]] = []
-        for item in tokens:
-            if isinstance(item, _Body):
-                if pending_heredocs:
-                    pending_heredocs.pop(0).append(item)
-                continue
-            if isinstance(item, _Op) and item.text in STAGE_ENDS:
-                if cur_stage:
-                    cur_pipeline.append(cur_stage)
-                    cur_stage = []
-                if cur_pipeline:
-                    pipelines.append(cur_pipeline)
-                    cur_pipeline = []
-            elif isinstance(item, _Op) and item.text in ("|", "|&"):
-                if cur_stage:
-                    cur_pipeline.append(cur_stage)
-                    cur_stage = []
-            else:
-                cur_stage.append(item)
-                if isinstance(item, _Op) and item.text in ("<<", "<<-"):
-                    pending_heredocs.append(cur_stage)
-        if cur_stage:
-            cur_pipeline.append(cur_stage)
-        if cur_pipeline:
-            pipelines.append(cur_pipeline)
-
+    def _analyze_tokens(
+        self,
+        tokens: Sequence[_Word | _Op | _Body],
+        *,
+        in_subst: bool,
+        pipe_in: _Taint | None,
+        inherited_stdin: _Taint | None,
+        in_secret_run: bool,
+        in_container_exec: bool,
+        depth: int,
+    ) -> _Taint | None:
+        if depth > _MAX_DEPTH or self.hit is not None:
+            return None
+        pipelines = _parse_pipelines(tokens)
         last_output: _Taint | None = None
         for stages in pipelines:
             if self.hit is not None:
                 return None
-
             stage_in = pipe_in
             for idx, st in enumerate(stages):
                 if self.hit is not None:
                     return None
                 writes_to_pipe = idx < len(stages) - 1
-                stage_in = self._analyze_stage(
-                    st,
-                    pipe_in=stage_in,
-                    writes_to_pipe=writes_to_pipe,
-                    in_subst=in_subst,
-                    in_secret_run=in_secret_run,
-                    in_container_exec=in_container_exec,
-                    depth=depth,
-                )
+                stage_inherited = inherited_stdin if idx == 0 else None
+                if isinstance(st, _GroupStage):
+                    stage_in = self._analyze_group(
+                        st,
+                        pipe_in=stage_in,
+                        inherited_stdin=stage_inherited,
+                        writes_to_pipe=writes_to_pipe,
+                        in_subst=in_subst,
+                        in_secret_run=in_secret_run,
+                        in_container_exec=in_container_exec,
+                        depth=depth,
+                    )
+                else:
+                    stage_in = self._analyze_stage(
+                        st,
+                        pipe_in=stage_in,
+                        inherited_stdin=stage_inherited,
+                        writes_to_pipe=writes_to_pipe,
+                        in_subst=in_subst,
+                        in_secret_run=in_secret_run,
+                        in_container_exec=in_container_exec,
+                        depth=depth,
+                    )
             if stage_in is not None:
-                last_output = stage_in
+                last_output = _merge_taint(last_output, stage_in)
             pipe_in = None
         return last_output
+
+    def _analyze_group(
+        self,
+        group: _GroupStage,
+        *,
+        pipe_in: _Taint | None,
+        inherited_stdin: _Taint | None,
+        writes_to_pipe: bool,
+        in_subst: bool,
+        in_secret_run: bool,
+        in_container_exec: bool,
+        depth: int,
+    ) -> _Taint | None:
+        if depth > _MAX_DEPTH or self.hit is not None:
+            return None
+        (
+            _redir_indices,
+            stdout_discarded,
+            stdout_file,
+            to_stderr,
+            stdin_words,
+            stdin_paths,
+            bodies,
+        ) = self._extract_redirections(group.redir_tokens)
+
+        group_stdin = _merge_taint(pipe_in, inherited_stdin)
+        for sw in stdin_words:
+            wt, _ = self._eval_word_taint(sw, depth=depth)
+            if self.hit is not None:
+                return None
+            if wt is not None:
+                group_stdin = _merge_taint(group_stdin, wt)
+        for sp in stdin_paths:
+            norm = os.path.normpath(sp)
+            if norm in self.tainted_paths:
+                group_stdin = _merge_taint(group_stdin, self.tainted_paths[norm])
+        for body in bodies:
+            bt = self._eval_body_taint(body, depth=depth)
+            if self.hit is not None:
+                return None
+            if bt is not None:
+                group_stdin = _merge_taint(group_stdin, bt)
+
+        inner_captured = (
+            in_subst or writes_to_pipe or stdout_file is not None or stdout_discarded
+        ) and not to_stderr
+
+        inner_tokens = group.inner_tokens
+        saved_vars: dict[str, _Taint] | None = (
+            dict(self.tainted_vars) if group.kind == "(" else None
+        )
+        try:
+            # Handle `for VAR [in WORDS...]; do ... done` header binding.
+            if group.kind == "loop" and group.loop_keyword == "for":
+                sep_idx = next(
+                    (
+                        k
+                        for k, tok in enumerate(inner_tokens)
+                        if (isinstance(tok, _Op) and tok.text in (";", "\n"))
+                        or _is_plain_word(tok, frozenset({"do"}))
+                    ),
+                    len(inner_tokens),
+                )
+                header_words = [t for t in inner_tokens[:sep_idx] if isinstance(t, _Word)]
+                if header_words:
+                    loop_var = _word_text(header_words[0]).strip()
+                    if len(header_words) >= 2 and _word_text(header_words[1]).strip() == "in":
+                        val_taint, val_sliced = self._eval_args_taint(header_words[2:], depth=depth)
+                        if self.hit is not None:
+                            return None
+                        if val_taint is not None and val_taint.kind != "bare-env":
+                            if val_sliced and not val_taint.transformed_by:
+                                val_taint = replace(val_taint, transformed_by="parameter-slicing")
+                            self.tainted_vars[loop_var] = val_taint
+                        else:
+                            self.tainted_vars.pop(loop_var, None)
+                    elif len(header_words) == 1 and "@" in self.tainted_vars:
+                        self.tainted_vars[loop_var] = self.tainted_vars["@"]
+                inner_tokens = inner_tokens[sep_idx + 1 :]
+
+            out = self._analyze_tokens(
+                inner_tokens,
+                in_subst=inner_captured,
+                pipe_in=None,
+                inherited_stdin=group_stdin,
+                in_secret_run=in_secret_run,
+                in_container_exec=in_container_exec,
+                depth=depth + 1,
+            )
+        finally:
+            if saved_vars is not None:
+                self.tainted_vars = saved_vars
+
+        if self.hit is not None:
+            return None
+        if out is not None:
+            if stdout_file is not None:
+                self.tainted_paths[stdout_file] = out
+                return None
+            if stdout_discarded:
+                return None
+        return out
 
     def _extract_redirections(self, stage: Sequence[_Word | _Op | _Body]) -> tuple[
         set[int],
@@ -958,13 +1563,23 @@ class _Analyzer:
                     var_taint = (extra_vars or {}).get(var_name) or self.tainted_vars.get(var_name)
                     if var_taint is None:
                         continue
-                    if is_respelling_expansion(piece.text, match):
+                    if _is_var_sliced(piece.text, match):
                         sliced = True
                         var_taint = replace(
                             var_taint,
                             transformed_by=var_taint.transformed_by or "parameter-slicing",
                         )
                     found_taint = _merge_taint(found_taint, var_taint)
+                # Compound array assignments like ``arr=($(source))`` fold ``(...)``
+                # into a single ``expand`` piece in ``tokenize_shell``; scan any
+                # embedded ``$(...)`` or backticks inside it.
+                if "$(" in piece.text or "`" in piece.text:
+                    for inner, _span in iter_expansions(piece.text):
+                        sub_taint = self.analyze(inner, in_subst=True, depth=depth + 1)
+                        if self.hit is not None:
+                            return None, False
+                        if sub_taint is not None:
+                            found_taint = _merge_taint(found_taint, sub_taint)
         return found_taint, sliced
 
     def _eval_body_taint(self, body: _Body, *, depth: int) -> _Taint | None:
@@ -978,13 +1593,98 @@ class _Analyzer:
                 continue
             var_taint = self.tainted_vars.get(var_name)
             if var_taint is not None:
-                if is_respelling_expansion(piece.text, match):
+                if _is_var_sliced(piece.text, match):
                     var_taint = replace(
                         var_taint,
                         transformed_by=var_taint.transformed_by or "parameter-slicing",
                     )
                 found = _merge_taint(found, var_taint)
+        # Unquoted heredoc bodies also execute ``$(...)`` and backtick substitutions.
+        if "$(" in piece.text or "`" in piece.text:
+            for inner, _span in iter_expansions(piece.text):
+                sub_taint = self.analyze(inner, in_subst=True, depth=depth + 1)
+                if self.hit is not None:
+                    return None
+                if sub_taint is not None:
+                    found = _merge_taint(found, sub_taint)
         return found
+
+    def _materialize_script_word(
+        self,
+        word: _Word,
+        *,
+        depth: int,
+        extra_vars: dict[str, _Taint],
+        synth_vars: dict[str, _Taint],
+    ) -> str:
+        """Reconstruct a ``sh -c``/``eval`` script word while preserving outer-shell taint."""
+        out_parts: list[str] = []
+        in_sq = False
+
+        def _update_sq(segment: str) -> None:
+            nonlocal in_sq
+            idx = 0
+            while idx < len(segment):
+                ch = segment[idx]
+                if not in_sq and ch == "\\":
+                    idx += 2
+                    continue
+                if ch == "'":
+                    in_sq = not in_sq
+                idx += 1
+
+        for piece in word.pieces:
+            if piece.kind == "literal":
+                out_parts.append(piece.text)
+                _update_sq(piece.text)
+                continue
+            if piece.kind == "subst":
+                sub_taint = self.analyze(piece.text, in_subst=True, depth=depth + 1)
+                if self.hit is not None:
+                    return ""
+                if sub_taint is not None and sub_taint.kind != "bare-env":
+                    key = f"__lop_sub_{len(synth_vars)}"
+                    synth_vars[key] = sub_taint
+                    out_parts.append(f"'\"${{{key}}}\"'" if in_sq else f"${{{key}}}")
+                else:
+                    out_parts.append("" if in_sq else "''")
+                continue
+            text = piece.text
+            last = 0
+            for match in _VAR_REF_RE.finditer(text):
+                prefix = text[last : match.start()]
+                out_parts.append(prefix)
+                _update_sq(prefix)
+                var_name = match.group(1) or match.group(2)
+                var_taint = (
+                    extra_vars.get(var_name) or self.tainted_vars.get(var_name)
+                    if var_name
+                    else None
+                )
+                if var_taint is not None and var_taint.kind != "bare-env":
+                    if _is_var_sliced(text, match):
+                        var_taint = replace(
+                            var_taint,
+                            transformed_by=var_taint.transformed_by or "parameter-slicing",
+                        )
+                    key = f"__lop_var_{len(synth_vars)}"
+                    synth_vars[key] = var_taint
+                    end_pos = match.end()
+                    if match.group(0).startswith("${"):
+                        close = text.find("}", end_pos)
+                        if close >= 0:
+                            end_pos = close + 1
+                    out_parts.append(f"'\"${{{key}}}\"'" if in_sq else f"${{{key}}}")
+                    last = end_pos
+                else:
+                    seg = text[match.start() : match.end()]
+                    out_parts.append(seg)
+                    _update_sq(seg)
+                    last = match.end()
+            tail = text[last:]
+            out_parts.append(tail)
+            _update_sq(tail)
+        return "".join(out_parts)
 
     def _file_arg_taint(self, arg_texts: Sequence[str]) -> _Taint | None:
         for arg in arg_texts:
@@ -1016,11 +1716,15 @@ class _Analyzer:
         stage: list[_Word | _Op | _Body],
         *,
         pipe_in: _Taint | None,
+        inherited_stdin: _Taint | None = None,
         writes_to_pipe: bool,
         in_subst: bool,
         in_secret_run: bool,
         in_container_exec: bool,
         depth: int,
+        xargs_arg_taint: _Taint | None = None,
+        from_xargs: bool = False,
+        outer_stdout_override: tuple[bool, str | None, bool] | None = None,
     ) -> _Taint | None:
         (
             redir_indices,
@@ -1031,6 +1735,10 @@ class _Analyzer:
             stdin_paths,
             bodies,
         ) = self._extract_redirections(stage)
+        if outer_stdout_override is not None:
+            o_disc, o_file, o_stderr = outer_stdout_override
+            if not stdout_discarded and stdout_file is None and not to_stderr:
+                stdout_discarded, stdout_file, to_stderr = o_disc, o_file, o_stderr
 
         # Compute stdin taint from pipe, `< tainted_file`, `< <(source)`, `<<< "$raw"`, heredoc.
         stdin_taint: _Taint | None = pipe_in
@@ -1046,6 +1754,8 @@ class _Analyzer:
                 stdin_taint = _merge_taint(stdin_taint, self.tainted_paths[norm])
         for body in bodies:
             bt = self._eval_body_taint(body, depth=depth)
+            if self.hit is not None:
+                return None
             if bt is not None:
                 stdin_taint = _merge_taint(stdin_taint, bt)
 
@@ -1090,10 +1800,18 @@ class _Analyzer:
         command = cmd_raw.rsplit("/", 1)[-1].lower()
         arg_texts = [_word_text(w) for w in arg_words]
 
+        # Inherited group/loop stdin flows to commands that read stdin, never to
+        # `echo`/`printf` which only emit their operands.
+        if inherited_stdin is not None and command not in ("echo", "printf", "print"):
+            stdin_taint = _merge_taint(stdin_taint, inherited_stdin)
+
         # Reaches visible stdout/stderr?
         reaches_stdout = (
             not in_subst and not writes_to_pipe and not stdout_discarded and stdout_file is None
         ) or to_stderr
+        inner_captured = (
+            in_subst or writes_to_pipe or stdout_file is not None or stdout_discarded
+        ) and not to_stderr
 
         # --- 1. Binding builtins (`export raw="$(source)"`, `declare`, `local`, `readonly`) ---
         if command in _BINDING_BUILTINS:
@@ -1103,15 +1821,29 @@ class _Analyzer:
             )
             operands = [w for w, t in zip(arg_words, arg_texts) if not t.startswith("-")]
             if not operands or printing_flag:
-                # `declare -p raw` or bare `export -p` printing a tainted variable.
+                # `declare -p raw`, bare `declare -p`, bare `export -p`, bare `readonly -p`, etc.
+                found_var_taint: _Taint | None = None
                 if operands:
                     for op_w in operands:
                         vname = _word_text(op_w).split("=", 1)[0]
                         vt = transient_vars.get(vname) or self.tainted_vars.get(vname)
-                        if vt is not None and vt.kind not in ("bare-env", "lop-value"):
-                            if reaches_stdout:
-                                self._record_hit(vt.source_label, command)
-                            return vt
+                        if vt is not None and vt.kind != "bare-env":
+                            found_var_taint = _merge_taint(found_var_taint, vt)
+                else:
+                    for vt in (*transient_vars.values(), *self.tainted_vars.values()):
+                        if vt.kind != "bare-env":
+                            found_var_taint = _merge_taint(found_var_taint, vt)
+                if found_var_taint is not None:
+                    if found_var_taint.kind != "lop-value" or found_var_taint.transformed_by:
+                        if reaches_stdout:
+                            self._record_hit(found_var_taint.source_label, command)
+                            return None
+                    if stdout_file is not None:
+                        self.tainted_paths[stdout_file] = found_var_taint
+                        return None
+                    if stdout_discarded:
+                        return None
+                    return found_var_taint if (writes_to_pipe or in_subst) else None
                 return None
             for op_w in operands:
                 op_t = _word_text(op_w)
@@ -1150,6 +1882,7 @@ class _Analyzer:
         if is_secret_inspect_stage(stage):
             # Ensure no tainted secret entered `lop secret inspect`'s own argv.
             arg_taint, _ = self._eval_args_taint(arg_words, depth=depth, extra_vars=transient_vars)
+            arg_taint = _merge_taint(arg_taint, xargs_arg_taint)
             if self.hit is not None:
                 return None
             if arg_taint is not None and arg_taint.kind not in ("bare-env", "lop-value"):
@@ -1163,31 +1896,154 @@ class _Analyzer:
             self._eval_args_taint(arg_words, depth=depth, extra_vars=transient_vars)
             return None
 
-        if command in _JQ_YQ_COMMANDS and stdin_taint is not None:
-            if _is_key_only_jq_yq(arg_texts, stdin_taint):
+        file_taint = self._file_arg_taint(arg_texts)
+        if command in _JQ_YQ_COMMANDS:
+            jq_taint = file_taint if file_taint is not None else stdin_taint
+            if jq_taint is not None and _is_key_only_jq_yq(arg_texts, jq_taint):
                 return None
 
         if (
-            stdin_taint is not None
+            file_taint is None
+            and stdin_taint is not None
             and stdin_taint.kind in ("env-dump", "env-dump-filtered", "bare-env")
             and not stdin_taint.transformed_by
             and _is_key_only_env_extractor(command, arg_texts)
         ):
             return None
 
-        # --- 4. Shell sub-invocations (`sh -c '...'`, `bash -c '...'`) ---
-        if command in _SHELL_INTERPRETERS:
-            inner_script = _extract_shell_c_script(arg_texts)
-            if inner_script is not None:
-                saved = dict(self.tainted_vars)
+        # --- 4. Dynamic wrappers & sub-shells (`xargs`, `env -S`, `eval`, `sh -c`) ---
+        if command == "xargs":
+            return self._analyze_xargs(
+                arg_words,
+                arg_texts,
+                stdin_taint=stdin_taint,
+                writes_to_pipe=writes_to_pipe,
+                in_subst=in_subst,
+                stdout_discarded=stdout_discarded,
+                stdout_file=stdout_file,
+                to_stderr=to_stderr,
+                reaches_stdout=reaches_stdout,
+                in_secret_run=in_secret_run,
+                in_container_exec=in_container_exec,
+                transient_vars=transient_vars,
+                depth=depth,
+            )
+
+        if command == "env" and self._has_env_split_string(arg_texts):
+            return self._analyze_env_split(
+                arg_words,
+                arg_texts,
+                stdin_taint=stdin_taint,
+                writes_to_pipe=writes_to_pipe,
+                in_subst=in_subst,
+                stdout_discarded=stdout_discarded,
+                stdout_file=stdout_file,
+                to_stderr=to_stderr,
+                reaches_stdout=reaches_stdout,
+                in_secret_run=in_secret_run,
+                in_container_exec=in_container_exec,
+                transient_vars=transient_vars,
+                depth=depth,
+            )
+
+        if command == "eval":
+            eval_words = arg_words[1:] if arg_texts and arg_texts[0] == "--" else arg_words
+            if eval_words:
+                synth_vars: dict[str, _Taint] = {}
+                script_pieces: list[str] = []
+                for ew in eval_words:
+                    script_pieces.append(
+                        self._materialize_script_word(
+                            ew, depth=depth, extra_vars=transient_vars, synth_vars=synth_vars
+                        )
+                    )
+                    if self.hit is not None:
+                        return None
+                eval_script = " ".join(script_pieces)
+                saved_trans: dict[str, _Taint | None] = {
+                    k: self.tainted_vars.get(k) for k in transient_vars
+                }
                 self.tainted_vars.update(transient_vars)
+                self.tainted_vars.update(synth_vars)
+                try:
+                    out = self.analyze(
+                        eval_script,
+                        in_subst=inner_captured,
+                        pipe_in=stdin_taint,
+                        in_secret_run=in_secret_run,
+                        in_container_exec=in_container_exec,
+                        depth=depth + 1,
+                    )
+                finally:
+                    for k in synth_vars:
+                        self.tainted_vars.pop(k, None)
+                    for k, prev in saved_trans.items():
+                        if prev is None:
+                            if self.tainted_vars.get(k) == transient_vars.get(k):
+                                self.tainted_vars.pop(k, None)
+                        elif self.tainted_vars.get(k) == transient_vars.get(k):
+                            self.tainted_vars[k] = prev
+                if self.hit is not None:
+                    return None
+                if out is not None and stdout_file is not None:
+                    self.tainted_paths[stdout_file] = out
+                    return None
+                if stdout_discarded:
+                    return None
+                return out
+            return None
+
+        if command in _SHELL_INTERPRETERS:
+            inv = _extract_shell_c_invocation(arg_words)
+            if inv is not None:
+                script_word, positional_words = inv
+                synth_vars = {}
+                inner_script = self._materialize_script_word(
+                    script_word,
+                    depth=depth,
+                    extra_vars=transient_vars,
+                    synth_vars=synth_vars,
+                )
+                if self.hit is not None:
+                    return None
+                pos_taints: dict[str, _Taint] = {}
+                all_pos_taint: _Taint | None = None
+                for pos_idx, pw in enumerate(positional_words):
+                    pt, ps = self._eval_word_taint(pw, depth=depth, extra_vars=transient_vars)
+                    if self.hit is not None:
+                        return None
+                    if pt is not None and pt.kind != "bare-env":
+                        if ps and not pt.transformed_by:
+                            pt = replace(pt, transformed_by="parameter-slicing")
+                        pos_taints[str(pos_idx)] = pt
+                        if pos_idx >= 1:
+                            all_pos_taint = _merge_taint(all_pos_taint, pt)
+                if xargs_arg_taint is not None and xargs_arg_taint.kind != "bare-env":
+                    # `xargs` appends stdin items after explicit positional operands.
+                    if not positional_words:
+                        merged_zero = _merge_taint(pos_taints.get("0"), xargs_arg_taint)
+                        if merged_zero is not None:
+                            pos_taints["0"] = merged_zero
+                    merged_one = _merge_taint(pos_taints.get("1"), xargs_arg_taint)
+                    if merged_one is not None:
+                        pos_taints["1"] = merged_one
+                    all_pos_taint = _merge_taint(all_pos_taint, xargs_arg_taint)
+                if all_pos_taint is not None:
+                    pos_taints["@"] = all_pos_taint
+                    pos_taints["*"] = all_pos_taint
+
+                saved = dict(self.tainted_vars)
+                # Clear outer positional params so only this subshell's operands bind.
+                for k in list(self.tainted_vars):
+                    if k.isdigit() or k in ("@", "*"):
+                        self.tainted_vars.pop(k, None)
+                self.tainted_vars.update(transient_vars)
+                self.tainted_vars.update(synth_vars)
+                self.tainted_vars.update(pos_taints)
                 try:
                     out = self.analyze(
                         inner_script,
-                        in_subst=in_subst
-                        or writes_to_pipe
-                        or stdout_file is not None
-                        or stdout_discarded,
+                        in_subst=inner_captured,
                         pipe_in=stdin_taint,
                         in_secret_run=in_secret_run,
                         in_container_exec=in_container_exec,
@@ -1208,6 +2064,7 @@ class _Analyzer:
         arg_taint, arg_sliced = self._eval_args_taint(
             arg_words, depth=depth, extra_vars=transient_vars
         )
+        arg_taint = _merge_taint(arg_taint, xargs_arg_taint)
         if self.hit is not None:
             return None
 
@@ -1224,6 +2081,8 @@ class _Analyzer:
             stdout_discarded=stdout_discarded,
             stdout_file=stdout_file,
             to_stderr=to_stderr,
+            transient_vars=transient_vars,
+            from_xargs=from_xargs,
         )
         if self.hit is not None:
             return None
@@ -1453,6 +2312,235 @@ class _Analyzer:
         # --- 13. Real consumer (curl, psql, mongosh, docker login, lop secret set, ...) ---
         return None
 
+    @staticmethod
+    def _has_env_split_string(arg_texts: Sequence[str]) -> bool:
+        for arg in arg_texts:
+            if arg == "--":
+                return False
+            if (
+                arg in ("-S", "--split-string")
+                or arg.startswith("--split-string=")
+                or (arg.startswith("-") and not arg.startswith("--") and "S" in arg[1:])
+            ):
+                return True
+            if not arg.startswith("-") and not _ASSIGNMENT_RE.match(arg):
+                return False
+        return False
+
+    def _analyze_xargs(
+        self,
+        arg_words: Sequence[_Word],
+        arg_texts: Sequence[str],
+        *,
+        stdin_taint: _Taint | None,
+        writes_to_pipe: bool,
+        in_subst: bool,
+        stdout_discarded: bool,
+        stdout_file: str | None,
+        to_stderr: bool,
+        reaches_stdout: bool,
+        in_secret_run: bool,
+        in_container_exec: bool,
+        transient_vars: dict[str, _Taint],
+        depth: int,
+    ) -> _Taint | None:
+        if depth > _MAX_DEPTH or self.hit is not None:
+            return None
+        input_taint = stdin_taint
+        idx = 0
+        n = len(arg_words)
+        while idx < n:
+            tok = arg_texts[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if not tok.startswith("-") or tok == "-":
+                break
+            # Evaluate any substitutions embedded inside xargs flag tokens.
+            self._eval_word_taint(arg_words[idx], depth=depth, extra_vars=transient_vars)
+            if self.hit is not None:
+                return None
+            if tok in ("-a", "--arg-file") and idx + 1 < n:
+                arg_file_path = os.path.normpath(arg_texts[idx + 1])
+                if arg_file_path in self.tainted_paths:
+                    input_taint = _merge_taint(input_taint, self.tainted_paths[arg_file_path])
+                idx += 2
+                continue
+            if tok.startswith("--arg-file="):
+                arg_file_path = os.path.normpath(tok.split("=", 1)[1])
+                if arg_file_path in self.tainted_paths:
+                    input_taint = _merge_taint(input_taint, self.tainted_paths[arg_file_path])
+                idx += 1
+                continue
+            if tok.startswith("-a") and len(tok) > 2:
+                arg_file_path = os.path.normpath(tok[2:])
+                if arg_file_path in self.tainted_paths:
+                    input_taint = _merge_taint(input_taint, self.tainted_paths[arg_file_path])
+                idx += 1
+                continue
+            if tok in _XARGS_ONE_ARG_FLAGS:
+                if idx + 1 < n:
+                    self._eval_word_taint(
+                        arg_words[idx + 1], depth=depth, extra_vars=transient_vars
+                    )
+                    if self.hit is not None:
+                        return None
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if tok.startswith("--"):
+                idx += 1
+                continue
+            # Short option cluster (e.g. `-0n1`, `-0I {}`, `-I{}`).
+            flags = tok[1:]
+            consume_next = False
+            for fidx, ch in enumerate(flags):
+                if ch in _XARGS_SHORT_ARG_CHARS:
+                    if fidx + 1 >= len(flags):
+                        consume_next = True
+                    elif ch == "a":
+                        arg_file_path = os.path.normpath(flags[fidx + 1 :])
+                        if arg_file_path in self.tainted_paths:
+                            input_taint = _merge_taint(
+                                input_taint, self.tainted_paths[arg_file_path]
+                            )
+                    break
+            idx += 2 if consume_next and idx + 1 < n else 1
+
+        target_words: list[_Word | _Op | _Body] = list(arg_words[idx:])
+        if not target_words:
+            # Bare `xargs` defaults to `echo`, emitting tainted stdin to stdout.
+            if input_taint is None:
+                return None
+            if input_taint.kind == "bare-env":
+                return input_taint if writes_to_pipe else None
+            if reaches_stdout:
+                self._record_hit(input_taint.source_label, "xargs")
+                return None
+            if stdout_file is not None:
+                self.tainted_paths[stdout_file] = input_taint
+                return None
+            if stdout_discarded:
+                return None
+            return input_taint
+
+        return self._analyze_stage(
+            target_words,
+            pipe_in=None,
+            writes_to_pipe=writes_to_pipe,
+            in_subst=in_subst,
+            in_secret_run=in_secret_run,
+            in_container_exec=in_container_exec,
+            depth=depth + 1,
+            xargs_arg_taint=input_taint,
+            from_xargs=True,
+            outer_stdout_override=(stdout_discarded, stdout_file, to_stderr),
+        )
+
+    def _analyze_env_split(
+        self,
+        arg_words: Sequence[_Word],
+        arg_texts: Sequence[str],
+        *,
+        stdin_taint: _Taint | None,
+        writes_to_pipe: bool,
+        in_subst: bool,
+        stdout_discarded: bool,
+        stdout_file: str | None,
+        to_stderr: bool,
+        reaches_stdout: bool,
+        in_secret_run: bool,
+        in_container_exec: bool,
+        transient_vars: dict[str, _Taint],
+        depth: int,
+    ) -> _Taint | None:
+        if depth > _MAX_DEPTH or self.hit is not None:
+            return None
+        env_arg_flags = _WRAPPERS["env"][0]
+        payload_word: _Word | None = None
+        payload_inline: str | None = None
+        trailing_words: list[_Word] = []
+        extra_assigns: list[_Word] = []
+        idx = 0
+        n = len(arg_words)
+        while idx < n:
+            tok = arg_texts[idx]
+            if tok == "--":
+                trailing_words = list(arg_words[idx + 1 :])
+                break
+            if tok in ("-S", "--split-string"):
+                if idx + 1 < n:
+                    payload_word = arg_words[idx + 1]
+                    trailing_words = list(arg_words[idx + 2 :])
+                break
+            if tok.startswith("--split-string="):
+                payload_inline = tok.split("=", 1)[1]
+                trailing_words = list(arg_words[idx + 1 :])
+                break
+            if tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:]:
+                s_pos = tok.find("S", 1)
+                rest = tok[s_pos + 1 :]
+                if rest:
+                    payload_inline = rest
+                    trailing_words = list(arg_words[idx + 1 :])
+                elif idx + 1 < n:
+                    payload_word = arg_words[idx + 1]
+                    trailing_words = list(arg_words[idx + 2 :])
+                break
+            if tok in env_arg_flags and idx + 1 < n:
+                idx += 2
+                continue
+            if _ASSIGNMENT_RE.match(tok):
+                extra_assigns.append(arg_words[idx])
+                idx += 1
+                continue
+            idx += 1
+
+        synth_vars: dict[str, _Taint] = {}
+        if payload_word is not None:
+            split_text = self._materialize_script_word(
+                payload_word, depth=depth, extra_vars=transient_vars, synth_vars=synth_vars
+            )
+            if self.hit is not None:
+                return None
+        elif payload_inline is not None:
+            split_text = payload_inline
+        else:
+            return None
+
+        try:
+            split_tokens = tokenize_shell(split_text)
+        except LexFault:
+            if stdin_taint is not None and stdin_taint.kind != "bare-env" and reaches_stdout:
+                self._record_hit(stdin_taint.source_label, "env -S")
+            return None
+
+        stage_tokens: list[_Word | _Op | _Body] = [
+            *extra_assigns,
+            *[t for t in split_tokens if isinstance(t, _Word)],
+            *trailing_words,
+        ]
+        if not stage_tokens:
+            return None
+
+        saved = dict(self.tainted_vars)
+        self.tainted_vars.update(transient_vars)
+        self.tainted_vars.update(synth_vars)
+        try:
+            return self._analyze_stage(
+                stage_tokens,
+                pipe_in=stdin_taint,
+                writes_to_pipe=writes_to_pipe,
+                in_subst=in_subst,
+                in_secret_run=in_secret_run,
+                in_container_exec=in_container_exec,
+                depth=depth + 1,
+                outer_stdout_override=(stdout_discarded, stdout_file, to_stderr),
+            )
+        finally:
+            self.tainted_vars = saved
+
     def _eval_args_taint(
         self,
         arg_words: Sequence[_Word],
@@ -1486,6 +2574,8 @@ class _Analyzer:
         stdout_discarded: bool,
         stdout_file: str | None,
         to_stderr: bool,
+        transient_vars: dict[str, _Taint] | None = None,
+        from_xargs: bool = False,
     ) -> _Taint | None:
         # 1. Kubernetes (`kubectl` / `oc`)
         if command in ("kubectl", "oc"):
@@ -1538,6 +2628,7 @@ class _Analyzer:
             stdout_discarded=stdout_discarded,
             stdout_file=stdout_file,
             to_stderr=to_stderr,
+            from_xargs=from_xargs,
         )
         if lop_taint is not None or self.hit is not None:
             return lop_taint
@@ -1546,7 +2637,20 @@ class _Analyzer:
         if command == "printenv":
             vars_requested = [a for a in arg_texts if not a.startswith("-")]
             if vars_requested:
-                # Named `printenv VAR`: taint ONLY if VAR is credential-named (and not a count).
+                # Taint whenever VAR holds a tracked secret variable (even under a
+                # generic name like `raw`), OR when VAR is credential-named.
+                tainted_hit: _Taint | None = None
+                for v in vars_requested:
+                    vt = (transient_vars or {}).get(v) or self.tainted_vars.get(v)
+                    if vt is not None and vt.kind != "bare-env":
+                        tainted_hit = _merge_taint(tainted_hit, vt)
+                if tainted_hit is not None:
+                    return replace(
+                        tainted_hit,
+                        is_single_decoder=(
+                            tainted_hit.kind != "lop-value" or bool(tainted_hit.transformed_by)
+                        ),
+                    )
                 cred_vars = [
                     v for v in vars_requested if is_credential_name(v) and not is_count_shaped(v)
                 ]
@@ -1558,7 +2662,11 @@ class _Analyzer:
                     )
                 return None
             # Bare `printenv` (all env vars)
-            if in_secret_run or in_container_exec:
+            has_tainted_var = any(
+                vt.kind != "bare-env"
+                for vt in (*(transient_vars or {}).values(), *self.tainted_vars.values())
+            )
+            if in_secret_run or in_container_exec or has_tainted_var:
                 return _Taint(kind="env-dump", source_label="printenv")
             return _Taint(kind="bare-env", source_label="printenv")
 
@@ -1657,14 +2765,13 @@ class _Analyzer:
         if fmt_kind not in _KUBECTL_SECRET_OUTPUTS:
             return None
 
-        # Exclude metadata/type-only jsonpath / go-template / custom-columns expressions.
+        # Exclude strictly metadata/type-only jsonpath / go-template / custom-columns
+        # expressions. Never exempt expressions referencing `data`/`stringData`,
+        # dynamic root indexing (`index .`, `range .`), or root dumps (`{{.}}`).
         if fmt_kind in ("jsonpath", "go-template", "custom-columns"):
             lower_expr = expr.lower()
-            if (
-                ".data" not in lower_expr
-                and ".stringdata" not in lower_expr
-                and "base64decode" not in lower_expr
-                and (".metadata" in lower_expr or ".type" in lower_expr)
+            if not _KUBECTL_SECRET_EXPR_RE.search(lower_expr) and (
+                ".metadata" in lower_expr or ".type" in lower_expr
             ):
                 return None
 
@@ -1752,10 +2859,10 @@ class _Analyzer:
             if script is not None:
                 return self.analyze(
                     script,
-                    in_subst=in_subst
-                    or writes_to_pipe
-                    or stdout_file is not None
-                    or stdout_discarded,
+                    in_subst=(
+                        in_subst or writes_to_pipe or stdout_file is not None or stdout_discarded
+                    )
+                    and not to_stderr,
                     in_container_exec=True,
                     depth=depth + 1,
                 )
@@ -1913,7 +3020,23 @@ class _Analyzer:
                 has_field = True
                 idx += 2 if arg == "-field" and idx + 1 < n else 1
                 continue
-            if arg in ("-namespace", "-address", "-format", "-mount", "-version") and idx + 1 < n:
+            if (
+                arg
+                in (
+                    "-namespace",
+                    "-address",
+                    "-format",
+                    "-mount",
+                    "-version",
+                    "-ca-cert",
+                    "-ca-path",
+                    "-client-cert",
+                    "-client-key",
+                    "-tls-server-name",
+                    "-wrap-ttl",
+                )
+                and idx + 1 < n
+            ):
                 idx += 2
                 continue
             if arg.startswith("-"):
@@ -1947,7 +3070,17 @@ class _Analyzer:
                 idx += 1
                 continue
             if (
-                arg in ("--account", "--vault", "--fields", "--format", "--session", "-o")
+                arg
+                in (
+                    "--account",
+                    "--vault",
+                    "--fields",
+                    "--format",
+                    "--session",
+                    "--config",
+                    "--out-file",
+                    "-o",
+                )
                 and idx + 1 < n
             ):
                 idx += 2
@@ -1964,15 +3097,33 @@ class _Analyzer:
         return None
 
     def _classify_security(self, args: Sequence[str]) -> _Taint | None:
-        if not args:
+        # Skip global `security` flags before the subcommand (e.g. `security -v find-*`).
+        idx = 0
+        n = len(args)
+        while idx < n and args[idx].startswith("-"):
+            if args[idx] == "-p" and idx + 1 < n:
+                idx += 2
+            else:
+                idx += 1
+        if idx >= n:
             return None
-        sub = args[0].lower()
+        sub = args[idx].lower()
         if sub not in ("find-generic-password", "find-internet-password"):
             return None
-        has_w = any(
-            a == "-w" or (a.startswith("-") and not a.startswith("--") and "w" in a[1:])
-            for a in args[1:]
+        sub_arg_flags = frozenset(
+            {"-a", "-c", "-C", "-D", "-G", "-j", "-l", "-s", "-r", "-t", "-p", "-P"}
         )
+        has_w = False
+        j = idx + 1
+        while j < n:
+            arg = args[j]
+            if arg in sub_arg_flags and j + 1 < n:
+                j += 2
+                continue
+            if arg == "-w" or (arg.startswith("-") and not arg.startswith("--") and "w" in arg[1:]):
+                has_w = True
+                break
+            j += 1
         if has_w:
             return _Taint(kind="decoded-value", source_label=f"security {sub} -w")
         return None
@@ -1988,22 +3139,22 @@ class _Analyzer:
         stdout_discarded: bool,
         stdout_file: str | None,
         to_stderr: bool,
+        from_xargs: bool = False,
     ) -> _Taint | None:
         secret_args: list[str] | None = None
         if command in _LOP_PROGRAMS:
             if args and args[0] == "secret":
                 secret_args = list(args[1:])
         elif command in ("python", "python3") or _VERSIONED_PYTHON_RE.fullmatch(command):
-            pos = 0
-            while pos < len(args) and args[pos].startswith("-") and args[pos] != "-m":
-                pos += 1
-            if (
-                pos + 2 < len(args)
-                and args[pos] == "-m"
-                and args[pos + 1] in ("local_operator", "local_operator.cli")
-                and args[pos + 2] == "secret"
-            ):
-                secret_args = list(args[pos + 3 :])
+            inv = python_module_invocation(args)
+            if inv is not None:
+                module_name, mod_args = inv
+                if (
+                    module_name in ("local_operator", "local_operator.cli")
+                    and mod_args
+                    and mod_args[0] == "secret"
+                ):
+                    secret_args = mod_args[1:]
 
         if not secret_args:
             return None
@@ -2011,7 +3162,7 @@ class _Analyzer:
         rest = secret_args[1:]
         if verb == "get":
             name = next((a for a in rest if not a.startswith("-")), "")
-            if name:
+            if name or from_xargs:
                 return _Taint(kind="lop-value", source_label="lop secret get")
             return None
 
@@ -2041,10 +3192,13 @@ class _Analyzer:
                 if script is not None:
                     return self.analyze(
                         script,
-                        in_subst=in_subst
-                        or writes_to_pipe
-                        or stdout_file is not None
-                        or stdout_discarded,
+                        in_subst=(
+                            in_subst
+                            or writes_to_pipe
+                            or stdout_file is not None
+                            or stdout_discarded
+                        )
+                        and not to_stderr,
                         in_secret_run=True,
                         depth=depth + 1,
                     )

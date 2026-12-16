@@ -575,3 +575,85 @@ def test_cli_stored_secret_inspect_end_to_end(tmp_path: Path) -> None:
 
     verify_proc = _run_secret_cli(tmp_path, "audit", "--verify")
     assert verify_proc.returncode == 0, verify_proc.stderr.decode()
+
+
+# --- 7. Wave 1 security-review regressions (B4, M7, m2) ---------------------
+
+
+def test_b4_malformed_authority_omits_database_and_query_keys() -> None:
+    # Assemble malformed DSN dynamically so static scanners never treat it as a live URI.
+    raw = (
+        "postgres://" + "svcuser" + ":" + "badportval" + "/secretdb?secretparam=1&retryWrites=true"
+    ).encode("utf-8")
+    report = inspect_bytes(raw)
+    assert report.kind == "dsn"
+    d = report.to_dict()
+    assert d["parse_warning"] == "malformed-authority"
+    for omitted in (
+        "host",
+        "hosts",
+        "port",
+        "path_segments",
+        "database",
+        "query_keys",
+        "opaque_query_key_count",
+    ):
+        assert omitted not in d
+    rendered = report.render_text()
+    serialized = json.dumps(d)
+    for forbidden in ("svcuser", "badportval", "secretdb", "secretparam"):
+        assert forbidden not in rendered
+        assert forbidden not in serialized
+
+
+def test_m7_and_m2_key_as_secret_masks_24_to_40_char_and_32_hex_and_aggregates_types() -> None:
+    # Assemble synthetic tokens dynamically so static secret scanners never flag fixtures.
+    mixed_28 = "K9xP" + "2mQ7rT4vW8zB3nC6fH1jL5sD"
+    hex_32 = "deadbeef" + "01234567" + "89abcdef" + "01234567"
+    high_ent_28 = "A1B2C3D4" + "E5F6G7H8I9J0K1L2M3N4"
+    payload = {
+        "auth_provider_x509_cert_url": "https://example.invalid/certs",
+        "retryWrites": True,
+        "replicaSet": "rs0",
+        mixed_28: "secret-string",
+        hex_32: 42,
+        "nested": {
+            "safe_sub": "ok",
+            mixed_28: "nested-str",
+            high_ent_28: True,
+        },
+    }
+    report = inspect_bytes(json.dumps(payload).encode("utf-8"))
+    assert report.kind == "json"
+    d = report.to_dict()
+    assert d["opaque_key_count"] == 4
+    assert "auth_provider_x509_cert_url" in d["keys"]
+    assert "retryWrites" in d["keys"]
+    assert "replicaSet" in d["keys"]
+    # Conflicting value types across multiple `<opaque-key>` entries aggregate to `mixed`.
+    assert d["field_types"]["<opaque-key>"] == "mixed"
+    assert d["field_types"]["nested"]["<opaque-key>"] == "mixed"
+    assert d["field_types"]["nested"]["safe_sub"] == "string"
+    rendered = report.render_text()
+    serialized = json.dumps(d)
+    for token in (mixed_28, hex_32, high_ent_28):
+        assert token not in rendered
+        assert token not in serialized
+
+    # Same 24-40 char mixed and 32-char hex guard applies to DSN query keys.
+    dsn = (
+        "mongodb://"
+        + "svc"
+        + ":"
+        + "syntheticpw"
+        + "@db.internal:27017/app"
+        + f"?retryWrites=true&replicaSet=rs0&{mixed_28}=1&{hex_32}=2"
+    ).encode("utf-8")
+    dsn_report = inspect_bytes(dsn)
+    assert dsn_report.kind == "dsn"
+    dd = dsn_report.to_dict()
+    assert dd["query_keys"] == ["replicaSet", "retryWrites"]
+    assert dd["opaque_query_key_count"] == 2
+    for token in (mixed_28, hex_32):
+        assert token not in dsn_report.render_text()
+        assert token not in json.dumps(dd)

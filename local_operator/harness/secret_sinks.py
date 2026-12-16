@@ -4383,7 +4383,12 @@ class _ShellAnalyzer:
             )
 
         # -- the stage runs an inline program ---------------------------------
-        if command in _INTERPRETERS or command in _INLINE_PYTHON or command == "xargs":
+        if (
+            command in _INTERPRETERS
+            or command in _INLINE_PYTHON
+            or _VERSIONED_PYTHON_RE.match(command)
+            or command == "xargs"
+        ):
             self._interpreter(stage, command, flow_in, stdin, span, name, depth)
             return _Flow(value=flow_in.value, path=flow_in.path, name=name, span=span)
 
@@ -4495,11 +4500,20 @@ class _ShellAnalyzer:
         a literal region to the outer lexer). Both are the same leak, so both
         reach the refusal by the same rule.
         """
-        words = [item for item in stage if isinstance(item, _Word)]
+        redirects = self._redirect_words(stage)
+        words = [
+            item
+            for position, item in enumerate(stage)
+            if isinstance(item, _Word) and position not in redirects
+        ]
+        cmd_index = self._command_index(words)
+        if cmd_index is None:
+            return
+        cmd_args = words[cmd_index + 1 :]
         if command == "xargs":
             rest = [
                 self._word_text(word).strip()
-                for word in words[1:]
+                for word in cmd_args
                 if not self._word_text(word).strip().startswith("-")
             ]
             if (not rest or rest[0].rsplit("/", 1)[-1] in _EMITTERS) and (
@@ -4510,14 +4524,79 @@ class _ShellAnalyzer:
                 )
             return
         inline: _Word | None = None
-        for index, word in enumerate(words):
-            if self._word_text(word).strip() in ("-c", "--eval"):
-                if index + 1 < len(words):
-                    inline = words[index + 1]
+        inline_text: str | None = None
+        is_python = command in _INLINE_PYTHON or bool(_VERSIONED_PYTHON_RE.match(command))
+        index = 0
+        while index < len(cmd_args):
+            word = cmd_args[index]
+            wtext = self._word_text(word).strip()
+            if wtext == "--":
                 break
-        if inline is None:
+            if is_python:
+                if wtext in ("-W", "-X"):
+                    index += 2
+                    continue
+                if wtext.startswith(("-W", "-X")) and len(wtext) > 2:
+                    index += 1
+                    continue
+                if wtext == "-m" or wtext.startswith("-m"):
+                    break
+                if wtext.startswith("-") and not wtext.startswith("--"):
+                    flags = wtext[1:]
+                    fidx = 0
+                    matched_c = False
+                    skip_next = False
+                    stop_scan = False
+                    while fidx < len(flags):
+                        ch = flags[fidx]
+                        if ch in ("W", "X"):
+                            if fidx + 1 >= len(flags):
+                                skip_next = True
+                            break
+                        if ch == "m":
+                            stop_scan = True
+                            break
+                        if ch == "c":
+                            matched_c = True
+                            attached = flags[fidx + 1 :]
+                            if attached:
+                                inline = word
+                                inline_text = attached
+                            elif index + 1 < len(cmd_args):
+                                inline = cmd_args[index + 1]
+                                inline_text = "".join(
+                                    piece.text for piece in inline.pieces if piece.kind != "subst"
+                                )
+                            break
+                        fidx += 1
+                    if matched_c or stop_scan:
+                        break
+                    index += 2 if skip_next else 1
+                    continue
+                # First non-flag token is a script path; Python stops parsing interpreter flags.
+                break
+            if wtext in ("-c", "--eval"):
+                if index + 1 < len(cmd_args):
+                    inline = cmd_args[index + 1]
+                    inline_text = "".join(
+                        piece.text for piece in inline.pieces if piece.kind != "subst"
+                    )
+                break
+            if wtext.startswith("--eval="):
+                inline = word
+                inline_text = wtext.split("=", 1)[1]
+                break
+            if wtext.startswith("-") and not wtext.startswith("--") and "c" in wtext[1:]:
+                if index + 1 < len(cmd_args):
+                    inline = cmd_args[index + 1]
+                    inline_text = "".join(
+                        piece.text for piece in inline.pieces if piece.kind != "subst"
+                    )
+                break
+            index += 1
+        if inline is None or inline_text is None:
             return
-        literal = "".join(piece.text for piece in inline.pieces if piece.kind != "subst")
+        literal = inline_text
         static = _INLINE_PRINT_RE.search(literal)
         if (flow_in.value or stdin.value) and static:
             self._add(
@@ -5708,6 +5787,61 @@ def steer_text(result: ScanResult) -> str:
     )
 
 
+#: Explicit pre-``-m`` Python short flags allowed before ``-m local_operator[.cli]``.
+#: Excludes ``-c`` (inline code execution) and fails closed on any unknown flag.
+_PYTHON_NOARG_FLAGS = frozenset("uBEIOPSsvqdi")
+_PYTHON_ARG_FLAGS = frozenset("WX")
+
+
+def _python_module_invocation(args: Sequence[str]) -> tuple[str, list[str]] | None:
+    """Return ``(module, module_args)`` iff ``args`` invokes ``python -m <module> ...``.
+
+    Only steps over explicitly allowlisted pre-``-m`` Python flags (0-arg flags
+    in ``uBEIOPSsvqdi`` and 1-arg flags ``-W``/``-X``). Rejects ``-c``, any
+    clustered short option containing ``c`` (e.g. ``-uc``, ``-c'...'``), and any
+    unknown flag so ``python3 -c'...' -m local_operator.cli secret inspect`` can
+    never spoof a ``-m`` module invocation.
+    """
+    pos = 0
+    n = len(args)
+    while pos < n:
+        arg = args[pos]
+        if arg == "-m":
+            if pos + 1 >= n:
+                return None
+            return args[pos + 1], list(args[pos + 2 :])
+        if arg.startswith("-m") and len(arg) > 2:
+            return arg[2:], list(args[pos + 1 :])
+        if not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+            return None
+        flags = arg[1:]
+        fidx = 0
+        while fidx < len(flags):
+            ch = flags[fidx]
+            if ch in _PYTHON_NOARG_FLAGS:
+                fidx += 1
+                continue
+            if ch in _PYTHON_ARG_FLAGS:
+                # Attached value (``-Wignore``) consumes rest of token; standalone takes next.
+                if fidx + 1 < len(flags):
+                    break
+                if pos + 1 >= n:
+                    return None
+                pos += 1
+                break
+            if ch == "m":
+                attached_mod = flags[fidx + 1 :]
+                if attached_mod:
+                    return attached_mod, list(args[pos + 1 :])
+                if pos + 1 >= n:
+                    return None
+                return args[pos + 1], list(args[pos + 2 :])
+            # Reject `-c` and any unknown pre-`-m` flag (fail closed).
+            return None
+        pos += 1
+    return None
+
+
 def _is_secret_inspect_stage(stage: Sequence[_Word | _Op | _Body]) -> bool:
     """True when ``stage`` invokes ``lop secret inspect``.
 
@@ -5743,15 +5877,11 @@ def _is_secret_inspect_stage(stage: Sequence[_Word | _Op | _Body]) -> bool:
     if prog in _PROGRAM_NAMES:
         return len(args) >= 2 and args[0] == "secret" and args[1] == "inspect"
     if prog in _INLINE_PYTHON or _VERSIONED_PYTHON_RE.match(prog):
-        pos = 0
-        while pos < len(args) and args[pos].startswith("-") and args[pos] != "-m":
-            pos += 1
-        if (
-            pos + 3 < len(args)
-            and args[pos] == "-m"
-            and args[pos + 1] in ("local_operator", "local_operator.cli")
-        ):
-            return args[pos + 2] == "secret" and args[pos + 3] == "inspect"
+        inv = _python_module_invocation(args)
+        if inv is not None:
+            module_name, mod_args = inv
+            if module_name in ("local_operator", "local_operator.cli"):
+                return len(mod_args) >= 2 and mod_args[0] == "secret" and mod_args[1] == "inspect"
     return False
 
 
@@ -5760,6 +5890,10 @@ def _is_secret_inspect_stage(stage: Sequence[_Word | _Op | _Body]) -> bool:
 # table rather than drifting copies.
 LexFault = _LexFault
 tokenize_shell = _tokenize_shell
+iter_expansions = _iter_expansions
+sed_script_is_safe = _sed_script_is_safe
+edits_in_place = _edits_in_place
+python_module_invocation = _python_module_invocation
 EMITTERS = _EMITTERS
 TRANSFORMING_EMITTERS = _TRANSFORMING_EMITTERS
 LENGTH_ONLY = _LENGTH_ONLY

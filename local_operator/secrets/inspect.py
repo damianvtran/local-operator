@@ -125,49 +125,59 @@ def _looks_like_token(text: str, *, min_len: int = 24) -> bool:
     return _shannon_entropy(text) >= 3.8
 
 
+def _is_opaque_key_token(key: str, *, allow_delims: bool) -> bool:
+    """True when ``key`` looks like an embedded secret token rather than a schema key.
+
+    Shared by JSON object keys and DSN query parameter keys so both surfaces
+    enforce identical thresholds for vendor prefixes, 24+-char hex digests
+    (including 32-char MD5/hex tokens), 24+-char mixed upper+lower+digit
+    tokens, and high-entropy opaque strings while preserving ordinary
+    snake_case / camelCase / Kubernetes schema keys such as
+    ``auth_provider_x509_cert_url``, ``retryWrites``, and ``replicaSet``.
+    """
+    if len(key) >= 16 and _VENDOR_TOKEN_PREFIX_RE.match(key):
+        return True
+    has_upper = any("A" <= ch <= "Z" for ch in key)
+    has_lower = any("a" <= ch <= "z" for ch in key)
+    has_digit = any("0" <= ch <= "9" for ch in key)
+    has_alpha = has_upper or has_lower
+    if len(key) >= 24 and _HEX_RE.fullmatch(key) and has_digit and has_alpha:
+        return True
+    if len(key) >= 24:
+        if has_upper and has_lower and has_digit:
+            return True
+        has_word_delim = any(ch in "_./-" for ch in key)
+        if not has_word_delim:
+            entropy = _shannon_entropy(key)
+            if entropy >= 4.3:
+                return True
+            if has_digit and entropy >= 4.1:
+                return True
+    if len(key) > 40:
+        if allow_delims and any(ch in ":/" for ch in key):
+            return True
+        if _shannon_entropy(key) >= 3.6 and (has_digit or (has_upper and has_lower)):
+            return True
+    return False
+
+
 def _is_safe_json_key(key: str) -> bool:
     """Allow ordinary schema keys; mask token-like or non-identifier keys.
 
     Some secret stores map ``{ "<api_key>": "service-name" }`` or embed opaque
     tokens as object keys. Filtering keys through a strict allowlist plus a
-    long-token entropy/delimiter guard keeps those keys out of the report.
+    token/entropy guard keeps those keys out of the report.
     """
     if not _JSON_KEY_RE.fullmatch(key):
         return False
-    if len(key) >= 16 and _VENDOR_TOKEN_PREFIX_RE.match(key):
-        return False
-    if len(key) >= 32 and _HEX_RE.fullmatch(key):
-        has_digit = any("0" <= ch <= "9" for ch in key)
-        has_alpha = any(ch.isalpha() for ch in key)
-        if has_digit and has_alpha:
-            return False
-    if len(key) > 40:
-        has_upper = any("A" <= ch <= "Z" for ch in key)
-        has_lower = any("a" <= ch <= "z" for ch in key)
-        has_digit = any("0" <= ch <= "9" for ch in key)
-        has_secret_delim = any(ch in ":/" for ch in key)
-        if has_secret_delim:
-            return False
-        if has_upper and has_lower and has_digit:
-            return False
-        if _shannon_entropy(key) >= 3.6 and (has_digit or (has_upper and has_lower)):
-            return False
-    return True
+    return not _is_opaque_key_token(key, allow_delims=True)
 
 
 def _is_safe_query_key(key: str) -> bool:
     """Allow ordinary DSN query parameter names; reject token-like bare keys."""
     if not _QUERY_KEY_RE.fullmatch(key):
         return False
-    if len(key) >= 16 and _VENDOR_TOKEN_PREFIX_RE.match(key):
-        return False
-    if len(key) > 40:
-        has_upper = any("A" <= ch <= "Z" for ch in key)
-        has_lower = any("a" <= ch <= "z" for ch in key)
-        has_digit = any("0" <= ch <= "9" for ch in key)
-        if (has_upper and has_lower and has_digit) or _shannon_entropy(key) >= 3.6:
-            return False
-    return True
+    return not _is_opaque_key_token(key, allow_delims=False)
 
 
 def _json_scalar_or_container_type(value: Any) -> str:
@@ -355,6 +365,14 @@ def _parse_pem(text: str) -> dict[str, Any] | None:
     }
 
 
+def _record_field_type(mapping: dict[str, Any], key: str, val_type: str) -> None:
+    """Record a field type, collapsing conflicting ``<opaque-key>`` types to ``mixed``."""
+    if key in mapping and mapping[key] != val_type:
+        mapping[key] = "mixed"
+    else:
+        mapping[key] = val_type
+
+
 def _parse_json(text: str) -> dict[str, Any] | None:
     """Parse JSON object/array shape only; mask opaque keys, omit all scalar values."""
     stripped = text.strip()
@@ -388,10 +406,10 @@ def _parse_json(text: str) -> dict[str, Any] | None:
                     else:
                         safe_sub = "<opaque-key>"
                         opaque_key_count += 1
-                    nested[safe_sub] = _json_scalar_or_container_type(sub_val)
+                    _record_field_type(nested, safe_sub, _json_scalar_or_container_type(sub_val))
                 field_types[safe_key] = dict(sorted(nested.items()))
             else:
-                field_types[safe_key] = _json_scalar_or_container_type(raw_val)
+                _record_field_type(field_types, safe_key, _json_scalar_or_container_type(raw_val))
         return {
             "json_type": "object",
             "key_count": len(parsed),
@@ -536,7 +554,11 @@ def _parse_dsn(text: str) -> dict[str, Any] | None:
                     f"{host}:{port}" if port is not None else host for host, port in validated
                 ]
         else:
+            # Fail closed on malformed authority: omit path/database/query metadata
+            # because unparsed authority bytes (e.g. missing `@` in user:pass/db?k=v)
+            # can cause secret segments to land in `path` or `query`.
             details["parse_warning"] = "malformed-authority"
+            return details
 
     segments = [seg for seg in parsed.path.split("/") if seg]
     details["path_segments"] = len(segments)

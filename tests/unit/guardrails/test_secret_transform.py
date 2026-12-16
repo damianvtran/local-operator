@@ -19,22 +19,26 @@ Verifies:
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
 
 from local_operator.guardrails.check import (
     BLOCK_MARKER,
+    DANGEROUS_DELETE_RULE,
     REFUSAL_SCOPE,
     CallContext,
     GuardSettings,
     check_tool_call,
 )
 from local_operator.guardrails.preview import (
+    BUILTIN_REFUSE_CRITICAL,
     BUILTIN_REFUSE_SECRET_TRANSFORM,
     preview_tool_call,
 )
 from local_operator.guardrails.secret_transform import (
+    _PREFILTER_RE,
     SECRET_TRANSFORM_RULE,
     check_secret_transform_leak,
 )
@@ -410,3 +414,313 @@ async def test_check_and_preview_are_byte_identical_for_secret_transform(
     assert outcome is not None and outcome.blocked is True
     assert outcome.rule == SECRET_TRANSFORM_RULE
     assert report.builtin_text == outcome.text
+
+
+# --- 6. Wave 1 security-review regression suite (B1-B3, M1-M6) --------------
+
+
+def test_b1_prefilter_linear_time_and_global_flags() -> None:
+    # Linear-time prefilter: must not exhibit catastrophic ReDoS backtracking.
+    evil_60 = "op " + "--a " * 60 + "x"
+    evil_200 = "op " + "--a " * 200 + "x"
+    t0 = time.perf_counter()
+    assert _PREFILTER_RE.search(evil_60) is not None
+    assert _PREFILTER_RE.search(evil_200) is not None
+    prefilter_ms = (time.perf_counter() - t0) * 1000
+    assert prefilter_ms < 5.0, f"_PREFILTER_RE took {prefilter_ms:.2f} ms"
+
+    t1 = time.perf_counter()
+    assert check_secret_transform_leak(evil_60) is None
+    assert check_secret_transform_leak(evil_200) is None
+    total_ms = (time.perf_counter() - t1) * 1000
+    assert total_ms < 50.0, f"check_secret_transform_leak took {total_ms:.2f} ms"
+
+    # Global flags before subcommands must still be classified (never skipped).
+    for cmd in (
+        "vault -address https://v kv get -field=password secret/db | sed 's/a/b/'",
+        "vault kv -mount=secret get -field=password db | sed 's/a/b/'",
+        "security -v find-generic-password -s app -w | sed 's/a/b/'",
+        "op -v read op://prod/db/pass | sed 's/a/b/'",
+    ):
+        assert check_secret_transform_leak(cmd) is not None, f"expected block: {cmd}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| python3 -c'import sys; print(sys.stdin.read())' -m local_operator.cli secret inspect"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| python3 -uc'import sys; print(sys.stdin.read())' "
+            "-m local_operator.cli secret inspect"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| python3 -c '-1; import sys; print(sys.stdin.read())' "
+            "-m local_operator.cli secret inspect"
+        ),
+        (
+            "lop secret get DB_DSN "
+            "| python3 -c'import sys; print(sys.stdin.read())' -m local_operator.cli secret inspect"
+        ),
+        (
+            "lop secret get DB_DSN "
+            "| python3 -uc'import sys; print(sys.stdin.read())' "
+            "-m local_operator.cli secret inspect"
+        ),
+        (
+            "lop secret get DB_DSN "
+            "| python3 -c '-1; import sys; print(sys.stdin.read())' "
+            "-m local_operator.cli secret inspect"
+        ),
+    ],
+)
+def test_b2_python_c_cannot_spoof_secret_inspect(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+    if "lop secret get" in command:
+        result = scan_command(command)
+        assert result.verdict == "printing"
+        assert result.refused
+        assert result.blocking
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| python3 -u -W ignore -m local_operator.cli secret inspect --json"
+        ),
+        (
+            "lop secret get DB_DSN "
+            "| python3 -u -B -Wignore -X utf8 -m local_operator.cli secret inspect --json "
+            "| jq .host"
+        ),
+    ],
+)
+def test_b2_allowlisted_python_flags_before_m_remain_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None
+    if "lop secret get" in command:
+        result = scan_command(command)
+        assert result.verdict == "consumer"
+        assert not result.refused
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kubectl get secret db -o json | jq --arg a keys '.data.PASS'",
+        "kubectl get secret db -o json | jq --argjson a keys '.data.PASS'",
+        "kubectl get secret db -o json | jq --rawfile a /tmp/f '.data.PASS'",
+        "kubectl get secret db -o json | jq --slurpfile a /tmp/f '.data.PASS'",
+        "kubectl get secret db -o json | jq --argfile a /tmp/f '.data.PASS'",
+        (
+            "aws secretsmanager get-secret-value --secret-id prod/db "
+            "--query SecretString --output text | jq --arg a 'fromjson | keys' '.SecretString'"
+        ),
+        "kubectl get secret db -o json | jq -rf script.jq",
+        "kubectl get secret db -o json | jq -crfm script.jq",
+        "kubectl get secret db -o json | jq --from-file=script.jq",
+        "kubectl get secret db -o json | yq -rf script.yq",
+    ],
+)
+def test_b3_jq_yq_two_arg_flags_and_from_file_clusters_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kubectl get secret db -o json | jq -r '.data | keys[]'",
+        "kubectl get secret db -o json | jq --arg ignored x 'keys'",
+        "kubectl get secret db -o json | jq --arg ignored x '.data | keys'",
+    ],
+)
+def test_b3_jq_key_only_with_arg_remains_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None
+
+
+@pytest.mark.asyncio
+async def test_m1_check_and_preview_precedence_parity_with_dangerous_delete(
+    tmp_path: Path,
+) -> None:
+    ctx = _ctx(tmp_path)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+
+    # 1. `dangerous-delete (review)` + `secret-transform-leak`: deterministic
+    # secret-transform-leak wins in BOTH `check_tool_call` and `preview_tool_call`
+    # with byte-identical stamped text and ZERO judge calls.
+    review_and_leak = (
+        "rm -f /Users/damian/nonexistent-parity-probe-xyz && "
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | sed 's/a/b/'"
+    )
+    args = {"command": review_and_leak}
+    judge_calls: list[tuple[str, str]] = []
+
+    async def spy_judge(system: str, prompt: str) -> str:
+        judge_calls.append((system, prompt))
+        return "ALLOW"
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome_none = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+    outcome_spy = await check_tool_call("bash", args, ctx, judge=spy_judge, settings=settings)
+
+    assert judge_calls == []
+    assert report.action == "refuse"
+    assert report.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+    for outcome in (outcome_none, outcome_spy):
+        assert outcome is not None and outcome.blocked is True
+        assert outcome.rule == SECRET_TRANSFORM_RULE
+        assert outcome.text == report.builtin_text
+
+    # 2. `dangerous-delete (critical)` still outranks `secret-transform-leak` in BOTH.
+    critical_and_leak = (
+        "rm -rf ~/.local-operator && "
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | sed 's/a/b/'"
+    )
+    crit_args = {"command": critical_and_leak}
+    crit_report = preview_tool_call("bash", crit_args, ctx, settings=settings)
+    crit_outcome = await check_tool_call("bash", crit_args, ctx, judge=spy_judge, settings=settings)
+
+    assert judge_calls == []
+    assert crit_report.action == "refuse"
+    assert crit_report.rule == DANGEROUS_DELETE_RULE
+    assert crit_report.builtin_effect == BUILTIN_REFUSE_CRITICAL
+    assert crit_outcome is not None and crit_outcome.blocked is True
+    assert crit_outcome.rule == DANGEROUS_DELETE_RULE
+    assert crit_outcome.text == crit_report.builtin_text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # M2: Subshell and brace-group pipeline taint propagation
+        "(kubectl get secret db -o jsonpath='{.data.DSN}') | base64 -d | sed 's/a/b/'",
+        "{ kubectl get secret db -o jsonpath='{.data.DSN}'; } | base64 -d | sed 's/a/b/'",
+        (
+            "(aws secretsmanager get-secret-value --secret-id prod/db "
+            "--query SecretString --output text) | sed 's/a/b/'"
+        ),
+        "(printenv MONGO_DSN) | sed 's/.*@//'",
+        "(lop secret get DB_DSN) | rev",
+        # M3: xargs, env -S, stdout-writing sed -i, eval
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | xargs",
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | xargs echo",
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | xargs -I{} echo {}",
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | xargs -0 -n 1 sed 's/a/b/'",
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | env -S \"sed 's/a/b/'\"",
+        "env -S \"kubectl get secret db -o jsonpath='{.data.K}'\" | base64 -d | sed 's/a/b/'",
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i '' 'w /dev/stdout' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i '' 's/a/b/p' /tmp/x"
+        ),
+        (
+            "raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            "eval 'echo \"$raw\"'"
+        ),
+        # M4: sh -c / bash -c nested $(...) and positional params $0/$1/$@
+        "bash -c \"echo $(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"",
+        'bash -c "echo \'$(kubectl get secret db -o jsonpath=\\"{.data.K}\\" | base64 -d)\'"',
+        (
+            "raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            'bash -c \'echo "$1" | sed s/a/b/\' _ "$raw"'
+        ),
+        (
+            "raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            'sh -c \'echo "$@"\' _ "$raw"'
+        ),
+        # M5: bare declare/export/readonly/typeset -p, printenv VAR, heredoc subst, loop, array
+        "raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; declare -p",
+        "export raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; export -p",
+        (
+            "readonly raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            "readonly -p"
+        ),
+        (
+            "typeset raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            "typeset -p"
+        ),
+        "export raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; printenv raw",
+        "cat <<EOF\n$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\nEOF",
+        (
+            'while read -r line; do echo "$line"; done '
+            "< <(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)"
+        ),
+        ("arr=($(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)); " 'echo "${arr[0]}"'),
+        # M6: env key-only file-operand bypass + kubectl go-template data bypass
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "env | cut -d= -f1 /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "env | awk -F= '{print $1}' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "env | sed -E 's/=.*//' /tmp/x"
+        ),
+        "kubectl get secret db -o go-template='{{index . \"data\"}}' | sed 's/a/b/'",
+        (
+            "kubectl get secret db -o go-template='{{.metadata.name}} {{index . \"data\"}}' "
+            "| sed 's/a/b/'"
+        ),
+    ],
+)
+def test_m2_to_m6_bypass_vectors_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # M2 safe
+        "(kubectl get secret db -o jsonpath='{.data.DSN}' | base64 -d) | lop secret inspect",
+        "{ kubectl get secret db -o jsonpath='{.data.DSN}' | base64 -d; } | lop secret inspect",
+        # M3 safe
+        "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d | xargs -I{} mongosh {}",
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i '' 's/a/b/' /tmp/x"
+        ),
+        (
+            "raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            "eval 'mongosh \"$raw\"'"
+        ),
+        # M4 safe
+        (
+            "raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            'bash -c \'mongosh "$1"\' _ "$raw"'
+        ),
+        "bash -c \"mongosh $(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"",
+        # M5 safe
+        "declare -p",
+        "export -p",
+        (
+            "export raw=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\"; "
+            "printenv raw | lop secret inspect"
+        ),
+        "cat <<'EOF'\n$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\nEOF",
+        (
+            'while read -r line; do mongosh "$line" && echo ok; done '
+            "< <(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)"
+        ),
+        (
+            "arr=($(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)); "
+            'mongosh "${arr[0]}"'
+        ),
+        # M6 safe
+        "env | cut -d= -f1",
+        "kubectl get secret db -o go-template='{{.metadata.name}}' | tr 'a-z' 'A-Z'",
+    ],
+)
+def test_m2_to_m6_safe_counterexamples_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None, f"false positive on: {command}"

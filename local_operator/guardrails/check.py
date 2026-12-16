@@ -3138,6 +3138,20 @@ async def _decide_delete(
         return GuardOutcome(
             blocked=True, text=refusal, rule=DANGEROUS_DELETE_RULE, risk=risk_name, destructive=True
         )
+    # Deterministic secret-transform-leak refusal outranks the interactive
+    # `dangerous-delete` LLM review judge (matching `preview_tool_call`'s
+    # `effect not in _REFUSING` precedence) and avoids wasting a judge call.
+    if tool_name == "bash":
+        transform_hit = check_secret_transform_leak(command)
+        if transform_hit is not None:
+            refusal_text, transform_targets = transform_hit
+            _journal(SECRET_TRANSFORM_RULE, "high", "block", 0.0, transform_targets)
+            return GuardOutcome(
+                blocked=True,
+                text=refusal_text,
+                rule=SECRET_TRANSFORM_RULE,
+                risk="high",
+            )
     from local_operator.guardrails import provenance as prov
 
     forwarded = tool_name == "bash" and _forwarded_only(verdict, ctx)
