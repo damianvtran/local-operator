@@ -644,6 +644,12 @@ def static_feature_flags() -> dict[str, Any]:
         # desktop facing an older core keeps drawing the agent glyph instead of
         # 404-probing a route that does not exist.
         "team_bridge_endpoint_avatar": 1,
+        # `/v1/desktop/team-bridge/crossing/*` (RFC §5.1/§5.3): cross-tenant
+        # shared channel requests, channels, per-org agent governance policies,
+        # own-org member administration, disconnect, and human-only outbound /
+        # inbound approval queues. Its own key so a desktop facing an older
+        # core never 404-probes Crossing routes.
+        "team_bridge_crossing": 1,
         # Session code memory: GET/POST/PATCH/DELETE on
         # `/v1/desktop/sessions/{id}/variables`, reading and writing a
         # session's LIVE eval-kernel namespace by session id. Its OWN key

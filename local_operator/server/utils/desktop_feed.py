@@ -793,6 +793,14 @@ class DesktopFeed:
         self._approvals_pairing_seen: str | None = None
         self._approvals_pairing: str | None = None
         self._approvals_probed_at = float("-inf")
+        #: Metadata-only Team Bridge Crossing refresh hint written by the
+        #: connector on ``crossing_request_changed`` / ``crossing_approval_changed``
+        #: (polled on the existing 1 s ``_maybe_emit_approvals`` clock so quiet
+        #: 100 ms ticks keep their 8-stat budget).
+        self._crossing_hint_path = root / "team_bridge" / "crossing_hint.json"
+        self._crossing_hint_token: tuple[int, int, int] | None = None
+        self._crossing_hint_primed = False
+        self._crossing_revision = 0
         #: When the inbox read last warned, so a corrupt store reports once a
         #: minute instead of once per 100 ms tick.
         self._inbox_warned_at = 0.0
@@ -2573,6 +2581,42 @@ class DesktopFeed:
         """
         self._publish("team_bridge_authorize", dict(payload))
 
+    def publish_team_bridge_crossing(self, event_types: list[str] | tuple[str, ...]) -> None:
+        """Announce live Team Bridge Crossing refresh hints on the SSE feed.
+
+        Emits one LIVE-ONLY frame per allowed Crossing event type using the
+        canonical event name directly as ``frame_type``
+        (``"crossing_request_changed"`` / ``"crossing_approval_changed"``),
+        carrying ONLY a monotone revision (never bodies, emails, or PII) so
+        Electron main and renderer listeners refresh sidebar badges, the
+        Approvals panel, and Dock/Tray attention live.
+        """
+
+        allowed = {"crossing_request_changed", "crossing_approval_changed"}
+        events = sorted({str(item) for item in event_types if str(item) in allowed})
+        if not events:
+            return
+        for event_type in events:
+            self._crossing_revision += 1
+            self._publish(event_type, {"revision": self._crossing_revision})
+
+    def _crossing_hint_snapshot(self) -> tuple[tuple[int, int, int] | None, list[str]]:
+        try:
+            st = os.stat(self._crossing_hint_path)
+        except OSError:
+            return None, []
+        token = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if token == self._crossing_hint_token:
+            return token, []
+        try:
+            raw = json.loads(self._crossing_hint_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return token, []
+        events = raw.get("events") if isinstance(raw, dict) else None
+        if not isinstance(events, list):
+            return token, []
+        return token, [str(e) for e in events if isinstance(e, str)]
+
     def _avatar_probe(self) -> dict[str, str | None]:
         """``{agent_id: avatar sha256 | None}`` from the shared, stat-memoised index.
 
@@ -2814,6 +2858,20 @@ class DesktopFeed:
         self._approvals_expiry = expiry
         self._approvals_pair_request = pair_request
         self._approvals_pairing = pairing
+        # Piggyback Crossing refresh doorbell on the same 1 s approvals clock.
+        try:
+            crossing_token, crossing_events = await run_background(
+                self._executors, self._crossing_hint_snapshot
+            )
+        except Exception:  # noqa: BLE001 — optional hint never fails the feed
+            return
+        if not self._crossing_hint_primed:
+            self._crossing_hint_primed = True
+            self._crossing_hint_token = crossing_token
+        elif crossing_token is not None and crossing_token != self._crossing_hint_token:
+            self._crossing_hint_token = crossing_token
+            if crossing_events:
+                self.publish_team_bridge_crossing(crossing_events)
 
     def _notifications_state_or_none(self) -> tuple[int, int, int, int, int] | None:
         """The inbox counts, or ``None`` when the store cannot be read (CD1).

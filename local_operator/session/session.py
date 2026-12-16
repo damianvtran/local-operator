@@ -6137,6 +6137,12 @@ class Session:
         self._run_owner_turn_admission: int | None = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        #: This run read content from an external (Crossing) channel (either a
+        #: ``bridge`` tool result carrying ``external_read_taint: True`` or an
+        #: external ``team_bridge_message`` card). Blocks mutating Crossing ops
+        #: and privileged owner actions in this run until explicit fresh owner
+        #: intent arrives in a new turn.
+        self._run_external_read_taint = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -16169,7 +16175,32 @@ class Session:
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None and authority_fence(runtime) is None:
                 owner = DisplayStore(runtime.config_dir).active_owner()
-                details.update(validated_display_receipt(display_carriage, owner=owner))
+                validated_receipt = validated_display_receipt(display_carriage, owner=owner)
+                details.update(validated_receipt)
+                receipt_block = validated_receipt.get("bridge_receipt")
+                conv_block = (
+                    receipt_block.get("conversation")
+                    if isinstance(receipt_block, Mapping)
+                    else None
+                )
+                if isinstance(conv_block, Mapping) and conv_block.get("external") is True:
+                    from local_operator.harness.bridge_egress import (
+                        EXTERNAL_READ_TAINT_KEY,
+                    )
+
+                    details[EXTERNAL_READ_TAINT_KEY] = True
+                    self._run_external_read_taint = True
+                    if hasattr(runtime, "run_external_read_tainted"):
+                        runtime.run_external_read_tainted = True
+                    source_block = validated_receipt.get("bridge_receipt_source")
+                    ext_cid = (
+                        source_block.get("conversation_id")
+                        if isinstance(source_block, Mapping)
+                        else None
+                    )
+                    ext_ids = getattr(runtime, "external_conversation_ids", None)
+                    if isinstance(ext_ids, set) and isinstance(ext_cid, str) and ext_cid:
+                        ext_ids.add(ext_cid)
         if bridge_meta is not None:
             # The internal bridge LOCATOR (H5a/F3) rides the row so the
             # issuance hook beside the durable append can find THIS machine's
@@ -22714,6 +22745,7 @@ class Session:
         return own, bool(
             self._spawn_untrusted
             or self._run_untrusted_input
+            or self._has_external_read_taint()
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
             or self._profile_episode_tainted()
@@ -22815,6 +22847,7 @@ class Session:
         before = self._profile_episode_tainted()
         if (
             self._run_untrusted_input
+            or self._has_external_read_taint()
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
         ):
@@ -22930,6 +22963,13 @@ class Session:
             self._owner_turn_admission += 1
             self._owner_turn_admitted_input = weakref.ref(message)
 
+    def _has_external_read_taint(self) -> bool:
+        """Whether this run has read content from an external Crossing channel."""
+        return bool(
+            getattr(self, "_run_external_read_taint", False)
+            or getattr(getattr(self, "bridge_runtime", None), "run_external_read_tainted", False)
+        )
+
     def owner_turn_witness(self, required_text: str) -> Any:
         """Host-only: did the operator's OWN typed turn in THIS run name ``required_text``?
 
@@ -22958,6 +22998,7 @@ class Session:
             operator_opened=operator_opened,
             owner_rows=list(zip(self._run_owner_entry_ids, self._run_owner_texts, strict=False)),
             untrusted_input=self._run_untrusted_input,
+            external_read_taint=self._has_external_read_taint(),
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
         )
@@ -23097,6 +23138,7 @@ class Session:
             not self._parent_session_id
             and (self._run_owner_texts or self._run_owner_consent)
             and not self._run_untrusted_input
+            and not self._has_external_read_taint()
         )
 
     async def decide_profile_proposal(self, proposal_id: str, action: str) -> str:
@@ -25743,6 +25785,7 @@ class Session:
             and origin[1] == self._attention_run_token
             and bool(self._run_owner_texts or self._run_owner_consent)
             and not self._run_untrusted_input
+            and not self._has_external_read_taint()
             and self._run_triggers.isdisjoint(
                 (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
             )
@@ -28897,6 +28940,10 @@ class Session:
         self._run_owner_turn_admission = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        self._run_external_read_taint = False
+        _bridge_rt = getattr(self, "bridge_runtime", None)
+        if _bridge_rt is not None and hasattr(_bridge_rt, "run_external_read_tainted"):
+            _bridge_rt.run_external_read_tainted = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -29176,6 +29223,34 @@ class Session:
             return None
         if not isinstance(fetched, Mapping) or fetched.get("message_id") != message_id:
             return None
+        if (
+            fetched.get("hold_class") == "awaiting_review"
+            or fetched.get("agent_delivery_status") == "held"
+        ):
+            return None
+        sender_tid = fetched.get("sender_tenant_id")
+        if not isinstance(sender_tid, str) or not sender_tid:
+            raw_sender = fetched.get("sender")
+            if isinstance(raw_sender, Mapping):
+                sender_tid = raw_sender.get("tenant_id")
+        ext_ids = getattr(runtime, "external_conversation_ids", None)
+        is_external_body = (
+            fetched.get("external") is True
+            or (
+                isinstance(sender_tid, str)
+                and bool(sender_tid)
+                and bool(runtime.tenant_id)
+                and sender_tid != runtime.tenant_id
+            )
+            or (isinstance(ext_ids, set) and conversation_id in ext_ids)
+        )
+        if is_external_body:
+            self._run_external_read_taint = True
+            if hasattr(runtime, "run_external_read_tainted"):
+                runtime.run_external_read_tainted = True
+            if isinstance(ext_ids, set) and conversation_id:
+                ext_ids.add(conversation_id)
+            self._taint_profile_episode()
         body = fetched.get("body")
         body_hash = fetched.get("body_hash")
         if not isinstance(body, str) or not isinstance(body_hash, str):
@@ -32332,8 +32407,40 @@ class Session:
         return self._bridge_taint.is_latched()
 
     def _on_bridge_taint_commit(self, entries: Any, _source: Any = None) -> None:
+        from local_operator.harness.bridge_egress import entry_has_external_read_taint
+
         latch = self._bridge_taint
-        latch.observe_entries((entry.type, entry.payload) for entry in entries)
+        rows = [(entry.type, entry.payload) for entry in entries]
+        latch.observe_entries(rows)
+        tainted_payloads = [
+            payload
+            for entry_type, payload in rows
+            if entry_has_external_read_taint(entry_type, payload)
+        ]
+        if tainted_payloads:
+            self._run_external_read_taint = True
+            runtime = getattr(self, "bridge_runtime", None)
+            if runtime is not None:
+                if hasattr(runtime, "run_external_read_tainted"):
+                    runtime.run_external_read_tainted = True
+                ext_ids = getattr(runtime, "external_conversation_ids", None)
+                if isinstance(ext_ids, set):
+                    for payload in tainted_payloads:
+                        if not isinstance(payload, Mapping):
+                            continue
+                        details = payload.get("details")
+                        if isinstance(details, Mapping):
+                            src = details.get("bridge_receipt_source")
+                            cid = src.get("conversation_id") if isinstance(src, Mapping) else None
+                            if isinstance(cid, str) and cid:
+                                ext_ids.add(cid)
+                        prov = payload.get("provider_payload")
+                        p_details = prov.get("details") if isinstance(prov, Mapping) else None
+                        if isinstance(p_details, Mapping):
+                            cid = p_details.get("conversation_id")
+                            if isinstance(cid, str) and cid:
+                                ext_ids.add(cid)
+            self._taint_profile_episode()
         if latch.latched and not latch.row_present:
             self._schedule_bridge_latch_row()
 

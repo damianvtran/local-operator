@@ -114,6 +114,31 @@ def take_prior_hold(ref: ConversationFeedRef) -> tuple[float, bool] | None:
     return state.prior_holds.pop((ref.conversation_id, ref.message_id), None)
 
 
+def _is_external_ref(ref: ConversationFeedRef, owner: Any) -> bool:
+    """Whether ``ref`` is from an external Crossing channel or cross-tenant sender."""
+
+    if ref.external_channel:
+        return True
+    sender_tenant = ref.sender_tenant_id
+    return bool(sender_tenant) and sender_tenant != getattr(owner, "tenant_id", None)
+
+
+def _display_is_external(display: Mapping[str, Any], owner: Any) -> bool:
+    """Whether a classification read's ``display`` indicates an external channel/sender."""
+
+    if display.get("external") is True or display.get("external_channel") is True:
+        return True
+    sender = display.get("sender")
+    sender_tenant = display.get("sender_tenant_id") or (
+        sender.get("tenant_id") if isinstance(sender, Mapping) else None
+    )
+    return (
+        isinstance(sender_tenant, str)
+        and bool(sender_tenant)
+        and sender_tenant != getattr(owner, "tenant_id", None)
+    )
+
+
 def take_result(ref: ConversationFeedRef, body_hash: str) -> Any:
     """This pass's screen of ``ref`` for EXACTLY ``body_hash``, or None.
 
@@ -123,9 +148,10 @@ def take_result(ref: ConversationFeedRef, body_hash: str) -> Any:
     """
 
     state = _ACTIVE.get()
-    if state is None or ref.edit_of is not None:
-        # An edit is never batch-screened (``prescreen_conversation_refs`` skips
-        # it), so no batch verdict may ever stand in for its forced review.
+    if state is None or ref.edit_of is not None or ref.external_channel:
+        # An edit or external/cross-tenant Crossing message is NEVER
+        # batch-screened (``prescreen_conversation_refs`` skips it), so no
+        # batch verdict may ever stand in for its solo screen.
         return None
     entry = state.results.pop((ref.conversation_id, ref.message_id), None)
     if entry is None or entry[0] != body_hash:
@@ -247,6 +273,10 @@ async def prescreen_conversation_refs(
             # it may be forced into owner review, and a batch verdict commits a
             # receipt before the handler could apply that.
             continue
+        if _is_external_ref(ref, owner):
+            # External Crossing channels & cross-tenant senders ALWAYS screen
+            # solo (never batched with trusted org peers, RFC §5.3).
+            continue
         try:
             fetched = await _conversation._fetch_body(client, ref, owner, access)
         except Exception:  # noqa: BLE001 — the handler re-reads and decides
@@ -254,6 +284,11 @@ async def prescreen_conversation_refs(
         if fetched is None:
             continue
         state.fetched[(ref.conversation_id, ref.message_id)] = fetched
+        if _display_is_external(fetched.display, owner):
+            # Defence in depth: if the classification read marks the message
+            # external/cross-tenant, keep the cached fetch for the solo handler
+            # but never batch it.
+            continue
         if not fetched.body_only:
             # The batch renderer sees only bodies and can commit a write-once
             # receipt before the handler sees the attachment sets. Keep the

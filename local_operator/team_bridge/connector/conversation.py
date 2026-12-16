@@ -282,6 +282,12 @@ class ConversationCardMetadata:
     #: card's record stays byte-identical to an older build's.
     edit_of: str | None = None
     revision: int | None = None
+    #: Team Bridge Crossing external shared channel marker (RFC §3.1/§5.3).
+    #: Popped from ``_card_record`` when False for rollback safety.
+    external_channel: bool = False
+    #: Ephemeral external sender org name (display only; never persisted in
+    #: ``_card_record``).
+    sender_tenant_name: str | None = None
 
 
 #: Below this a hold is ordinary screening latency, not a delay worth a billed line.
@@ -429,19 +435,25 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
     label = _one_line(metadata.conversation_label) or metadata.conversation_id
     sender = _one_line(metadata.sender_label) or "unknown"
     kind = "Thread reply" if metadata.thread_root_id else "Channel message"
+    if metadata.external_channel:
+        from ..types import format_external_organization
+
+        tenant_label = format_external_organization(metadata.sender_tenant_name)
+    else:
+        tenant_label = "same tenant"
     # A 1:1 DM has no conversation NAME: printing the raw ``bcv_`` id as if it
     # were one reads like a channel (E2E round 1, Q-2). The live row's
     # conversation kind is the only thing that can say so; when the wire does not
     # carry it, the pre-existing label text is kept verbatim.
     if metadata.conversation_kind == "dm" and not metadata.thread_root_id:
-        header = f"Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"Direct message · from {sender} ({metadata.sender_kind}, {tenant_label})"
     elif metadata.conversation_kind == "dm":
         # A DM thread reply keeps the thread framing AND says it is a direct
         # message (round 6, n1): dropping the conversation entirely left nothing
         # in the header to distinguish it from a channel thread.
-        header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"{kind} · Direct message · from {sender} ({metadata.sender_kind}, {tenant_label})"
     else:
-        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, same tenant)"
+        header = f"{kind} · {label} · from {sender} ({metadata.sender_kind}, {tenant_label})"
     # ONE home for the untrusted clause: the shipped constant, verbatim.
     # Installed organization integration apps carry the dedicated app clause so
     # an alert/webhook is never mislabelled as a colleague's agent while
@@ -790,6 +802,49 @@ def screening_routing(ref: Any, display: Mapping[str, Any] | None) -> dict[str, 
     return routing
 
 
+def _external_screening_context(
+    ref: Any,
+    display: Mapping[str, Any] | None,
+    owner: Any,
+) -> tuple[bool, str, str]:
+    """Derive ``(external_channel, sender_tenant_id, sender_tenant_name)`` from
+    server-stated feed/body fields only (never body text).
+    """
+
+    from ..types import lookup_external_tenant_name
+
+    display = display or {}
+    sender_block = display.get("sender")
+    sender_map = sender_block if isinstance(sender_block, Mapping) else {}
+    raw_tenant_id = (
+        getattr(ref, "sender_tenant_id", None)
+        or display.get("sender_tenant_id")
+        or sender_map.get("tenant_id")
+        or ""
+    )
+    sender_tenant_id = raw_tenant_id if isinstance(raw_tenant_id, str) else ""
+    external_channel = (
+        bool(getattr(ref, "external_channel", False))
+        or display.get("external") is True
+        or display.get("external_channel") is True
+        or (bool(sender_tenant_id) and sender_tenant_id != getattr(owner, "tenant_id", None))
+    )
+    if not external_channel:
+        return False, "", ""
+    raw_org = (
+        display.get("sender_tenant_name")
+        or sender_map.get("tenant_name")
+        or lookup_external_tenant_name(
+            sender_tenant_id=sender_tenant_id or None,
+            conversation_id=getattr(ref, "conversation_id", None),
+            message_id=getattr(ref, "message_id", None),
+        )
+        or ""
+    )
+    sender_tenant_name = raw_org if isinstance(raw_org, str) else ""
+    return True, sender_tenant_id, sender_tenant_name
+
+
 def _screening_item(
     *,
     owner: Any,
@@ -803,6 +858,9 @@ def _screening_item(
     routing_stated: bool = False,
     sender_class: str = "",
     edit_review: bool = False,
+    external_channel: bool = False,
+    sender_tenant_id: str = "",
+    sender_tenant_name: str = "",
 ) -> dict[str, Any]:
     """The H3 envelope for a conversation message.
 
@@ -831,6 +889,8 @@ def _screening_item(
             "sender": {
                 "account_id": str(sender.get("account_id") or ""),
                 "kind": str(sender.get("kind") or ""),
+                **({"tenant_id": sender_tenant_id} if sender_tenant_id else {}),
+                **({"tenant_name": sender_tenant_name} if sender_tenant_name else {}),
             },
             "recipient": {
                 "account_id": owner.account_id,
@@ -840,8 +900,14 @@ def _screening_item(
         "sender": {
             "account_id": str(sender.get("account_id") or ""),
             "name": str(sender.get("display_label") or ""),
+            **({"tenant_id": sender_tenant_id} if sender_tenant_id else {}),
+            **({"tenant_name": sender_tenant_name} if sender_tenant_name else {}),
         },
-        "thread": {"id": conversation_id, "tenant_id": owner.tenant_id},
+        "thread": {
+            "id": conversation_id,
+            "tenant_id": owner.tenant_id,
+            **({"external": True} if external_channel else {}),
+        },
         # Closed values from :func:`screening_routing`; rendered only into a
         # template that carries the routing slots (prompt v5+).
         **({"addressed": addressed} if addressed else {}),
@@ -849,6 +915,9 @@ def _screening_item(
         **({"routing_stated": True} if routing_stated else {}),
         **({"sender_class": "integration"} if sender_class == "integration" else {}),
         **({"edit_review": True} if edit_review else {}),
+        **({"external_channel": True} if external_channel else {}),
+        **({"sender_tenant_id": sender_tenant_id} if sender_tenant_id else {}),
+        **({"sender_tenant_name": sender_tenant_name} if sender_tenant_name else {}),
     }
 
 
@@ -1035,8 +1104,22 @@ async def _fetch_body(
     except BridgeRefusal as failure:
         if failure.http_status in (404, 405):
             return None
+        if failure.http_status == 403 and failure.code in (
+            "awaiting_review",
+            "inbound_approval_required",
+            "message_held",
+        ):
+            # Server-enforced Crossing inbound manual-release hold (RFC §3.3):
+            # never bypass or leak a held body into screening or agent wakeups.
+            return None
         raise
     if not isinstance(fetched, Mapping) or fetched.get("message_id") != ref.message_id:
+        return None
+    if (
+        fetched.get("hold_class") == "awaiting_review"
+        or fetched.get("agent_delivery_status") == "held"
+    ):
+        # Defence in depth: refuse any body carrying an active awaiting_review hold.
         return None
     body = fetched.get("body")
     body_hash = fetched.get("body_hash")
@@ -1211,6 +1294,9 @@ def _card_metadata(
     conversation_kind = display.get("conversation_kind") or None
     if conversation_kind is not None and conversation_kind not in ("dm", "group", "channel"):
         raise ValueError("invalid conversation kind")
+    external_channel, _ext_tenant_id, ext_tenant_name = _external_screening_context(
+        ref, display, owner
+    )
     return ConversationCardMetadata(
         conversation_id=ref.conversation_id,
         tenant_id=owner.tenant_id,
@@ -1225,6 +1311,8 @@ def _card_metadata(
         conversation_kind=conversation_kind,
         edit_of=ref.edit_of,
         revision=ref.revision,
+        external_channel=external_channel,
+        sender_tenant_name=ext_tenant_name or None,
     )
 
 
@@ -2108,7 +2196,12 @@ async def _deliver_card(
 #: ``test_admission_records_exactly_one_contentless_reservation``, which scans
 #: every column for the conversation subject and sender label). A rebuilt card
 #: takes them from the live metadata of the members re-driven now instead.
-_CARD_RECORD_LABELS = ("conversation_label", "sender_label", "session_agent_display")
+_CARD_RECORD_LABELS = (
+    "conversation_label",
+    "sender_label",
+    "session_agent_display",
+    "sender_tenant_name",
+)
 #: The ROUTING fields (#4258) are not presentation of the original card but
 #: the current DELIVERY decision: the caller re-reads the stored route on every
 #: replay and passes the matching ``session_id`` (the routed target, or the
@@ -2152,6 +2245,9 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # Same rollback rule: only an edit card's record names its original.
         raw.pop("edit_of", None)
         raw.pop("revision", None)
+    if not metadata.external_channel:
+        # Rollback rule: omit external_channel on ordinary single-tenant cards.
+        raw.pop("external_channel", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2196,6 +2292,7 @@ def _card_from_record(
             conversation_label=live.conversation_label,
             sender_label=_SEVERAL_SENDERS if several else live.sender_label,
             session_agent_display=None if several else live.session_agent_display,
+            sender_tenant_name=None if several else live.sender_tenant_name,
             **{name: getattr(live, name) for name in _CARD_RECORD_LIVE},
         )
     except (KeyError, ValueError, TypeError) as exc:
@@ -2421,6 +2518,7 @@ async def _deliver_card_to(
                         if metadata.conversation_label
                         else {}
                     ),
+                    **({"external": True} if metadata.external_channel else {}),
                 },
                 "attachment_count": metadata.attachments,
             },
@@ -3255,11 +3353,27 @@ async def _resolve_v10_screening_context(
 
     sender_account_id = str(sender.get("account_id") or "")
     prompt_sender_kind = _prompt_sender_kind_from_read(sender, display)
-    trust_tier = store.compute_sender_trust_tier(
-        owner,
-        sender_account_id=sender_account_id,
-        prompt_sender_kind=prompt_sender_kind,
-    )
+    is_external, _ext_tid, _ext_org = _external_screening_context(ref, display, owner)
+    if is_external:
+        # External / cross-tenant senders ALWAYS classify as ``"untrusted"``
+        # regardless of same-org history (RFC §5.3).
+        trust_tier = "untrusted"
+    else:
+        trust_tier = store.compute_sender_trust_tier(
+            owner,
+            sender_account_id=sender_account_id,
+            prompt_sender_kind=prompt_sender_kind,
+        )
+    if is_external:
+        # Cross-tenant isolation (S-3/S-6): external Crossing messages are
+        # screened cold with zero same-org context backfill so external
+        # participants are never mislabeled teammate_*/recipient_owner_history,
+        # dual-org posts never trigger ongoing_bidirectional softening, and
+        # server-held external rows never enter DisplayBodyStore.
+        item["trust_tier"] = trust_tier
+        item["continuity"] = "cold_start"
+        item["screening_context_items"] = []
+        return
     owner_key = _owner_key(owner)
     display_store = DisplayBodyStore(config_dir)
     target_items = 5 if ref.thread_root_id else 4
@@ -3311,6 +3425,32 @@ async def _resolve_v10_screening_context(
                 if row.get("conversation_id", ref.conversation_id) != ref.conversation_id:
                     continue
                 if _hub_row_deleted(row):
+                    continue
+                # Defense-in-depth (S-3/S-6): never ingest held or cross-tenant
+                # rows into same-org v10 screening context.
+                row_body_state = row.get("body_state")
+                if (
+                    row.get("hold_class") == "awaiting_review"
+                    or row.get("agent_delivery_status") == "held"
+                    or (
+                        isinstance(row_body_state, Mapping)
+                        and row_body_state.get("state") == "held"
+                    )
+                    or row.get("external") is True
+                ):
+                    continue
+                raw_row_sender = row.get("sender")
+                row_sender_tid = (
+                    raw_row_sender.get("tenant_id")
+                    if isinstance(raw_row_sender, Mapping)
+                    and isinstance(raw_row_sender.get("tenant_id"), str)
+                    else row.get("sender_tenant_id")
+                )
+                if (
+                    isinstance(row_sender_tid, str)
+                    and row_sender_tid
+                    and row_sender_tid != owner.tenant_id
+                ):
                     continue
                 row_id = row.get("id")
                 row_body = row.get("body")
@@ -4805,6 +4945,9 @@ async def handle_conversation_available(
             return recovered_delivery.result
 
         failure_phase = "screening"
+        is_external, ext_tenant_id, ext_tenant_name = _external_screening_context(
+            ref, display, owner
+        )
         item = _screening_item(
             owner=owner,
             conversation_id=ref.conversation_id,
@@ -4813,6 +4956,9 @@ async def handle_conversation_available(
             body_hash=body_hash,
             sender=sender,
             edit_review=edit_review,
+            external_channel=is_external,
+            sender_tenant_id=ext_tenant_id,
+            sender_tenant_name=ext_tenant_name,
             **screening_routing(ref, display),
         )
         if screened_images is not None:

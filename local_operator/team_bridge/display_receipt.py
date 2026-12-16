@@ -83,7 +83,9 @@ def validated_display_receipt(carriage: dict[str, Any], *, owner: Any) -> dict[s
         # or the message. Reject this leaf only, preserving generic presentation.
         sender = {key: value for key, value in sender.items() if key != "agent_session"}
         session = None
-    if not isinstance(conversation, dict) or set(conversation) - {"kind", "label"}:
+    if not isinstance(conversation, dict) or set(conversation) - {"kind", "label", "external"}:
+        return {}
+    if "external" in conversation and not isinstance(conversation["external"], bool):
         return {}
     if any(not _label(sender[key], 240) for key in ("name", "organization") if key in sender):
         return {}

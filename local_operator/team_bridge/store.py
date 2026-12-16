@@ -1764,7 +1764,14 @@ OWNER_PRINCIPAL_SHA256 = hashlib.sha256(
 ).hexdigest()
 
 
-def is_owner_principal(owner: OwnerSnapshot, sender_account: str, sender_kind: str) -> bool:
+def is_owner_principal(
+    owner: OwnerSnapshot,
+    sender_account: str,
+    sender_kind: str,
+    *,
+    sender_tenant_id: str | None = None,
+    external: bool = False,
+) -> bool:
     """Is this HUB-STORED sender the receiver's own owner, posting as a person?
 
     Both values must come from the server's stored participant identity
@@ -1773,8 +1780,19 @@ def is_owner_principal(owner: OwnerSnapshot, sender_account: str, sender_kind: s
     any member can copy. ``kind == "human"`` is required: an AGENT under the same
     account (another endpoint of the owner's, or a pre-#327 server that states
     no class) is still screened, because an agent can relay a stranger's words.
+
+    Cross-tenant Crossing invariant (RFC §3.1/§5.3): a sender from another
+    organization (``sender_tenant_id != owner.tenant_id``) — or an external
+    channel message whose sender tenant is not proven to equal
+    ``owner.tenant_id`` — is NEVER the owner principal, even if a dual-org user
+    holds the same ``account_id`` in both organizations.
     """
 
+    if isinstance(sender_tenant_id, str) and sender_tenant_id:
+        if sender_tenant_id != owner.tenant_id:
+            return False
+    elif external:
+        return False
     return bool(
         sender_account
         and isinstance(owner.account_id, str)
@@ -1833,7 +1851,7 @@ def receipt_authority(
     receipt: Mapping[str, Any],
     *,
     release: Mapping[str, Any] | None = None,
-    principal: tuple[str, str] | None = None,
+    principal: tuple[str, str] | tuple[str, str, str, bool] | None = None,
     epoch_bound: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
     """The PURE authority checks a stored receipt must pass (S-RSA-3).
@@ -1898,12 +1916,23 @@ def receipt_authority(
         # A caller that cannot supply it (the write-side cache consumers, which
         # filter on the policy template and so never select this row) gets
         # DAMAGE, the fail-closed answer, exactly like an unverified release.
-        if not (
-            isinstance(principal, tuple)
-            and len(principal) == 2
-            and is_owner_principal(owner, str(principal[0]), str(principal[1]))
-            and receipt.get("verdict") == "allow"
-        ):
+        # Accept either legacy 2-tuple (account, kind) or cross-tenant 4-tuple
+        # (account, kind, sender_tenant_id, is_external) so external senders
+        # sharing the owner's account_id never pass owner-principal checks.
+        principal_ok = False
+        if isinstance(principal, tuple) and len(principal) in (2, 4):
+            p_account = str(principal[0])
+            p_kind = str(principal[1])
+            p_tenant = str(principal[2]) if len(principal) == 4 and principal[2] else None
+            p_external = bool(principal[3]) if len(principal) == 4 else False
+            principal_ok = is_owner_principal(
+                owner,
+                p_account,
+                p_kind,
+                sender_tenant_id=p_tenant,
+                external=p_external,
+            )
+        if not (principal_ok and receipt.get("verdict") == "allow"):
             return None, RECEIPT_CORRUPT, "owner-principal receipt for a non-owner sender"
         if policy.get("revision") != receipt.get("admission_revision"):
             return None, RECEIPT_STALE, ""

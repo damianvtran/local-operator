@@ -1596,8 +1596,10 @@ async def _run_iteration_inner(
         }
     # H5e: the routing rule is stated ONCE (team_bridge.events) so the CoS
     # refresh consumer cannot drift from this loop: deliveries wake; the
-    # state_changed/request_* refs are refresh hints and NEVER a wake kind.
+    # state_changed/request_*/crossing_* refs are refresh hints and NEVER a wake kind.
     plan = plan_feed_refs(refs)
+    if plan.crossing_refresh:
+        _record_crossing_refresh_hint(config_dir, plan.crossing_refresh_types, cursor=cursor)
     handled: list[dict[str, Any]] = []
     failures: list[tuple[str, Exception]] = []
     for message_id in plan.deliveries:
@@ -1749,7 +1751,49 @@ async def _run_iteration_inner(
         "walk": walk,
         "handled": handled,
         "retries": retries,
+        **(
+            {"crossing_refresh": list(plan.crossing_refresh_types)} if plan.crossing_refresh else {}
+        ),
     }
+
+
+def _record_crossing_refresh_hint(
+    config_dir: Path,
+    event_types: tuple[str, ...] | list[str],
+    *,
+    cursor: int | None = None,
+) -> None:
+    """Write a metadata-only doorbell for ``DesktopFeed`` when Crossing refresh hints arrive.
+
+    Carries ONLY event type names and a timestamp/cursor — never message text,
+    emails, org names, or ids — so the desktop daemon surfaces live badge/panel
+    refreshes on ``GET /v1/desktop/events`` across processes. Best-effort: a
+    filesystem fault never fails the connector iteration.
+    """
+
+    import json
+    import os
+
+    if not event_types:
+        return
+    try:
+        hint_dir = Path(config_dir) / "team_bridge"
+        hint_dir.mkdir(parents=True, exist_ok=True)
+        target = hint_dir / "crossing_hint.json"
+        tmp = hint_dir / f".crossing_hint.{os.getpid()}.tmp"
+        payload = {
+            "events": sorted(set(str(e) for e in event_types if isinstance(e, str) and e)),
+            "at": time.time(),
+            **({"cursor": int(cursor)} if isinstance(cursor, int) else {}),
+        }
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, target)
+    except Exception:  # noqa: BLE001 — doorbell hint is best-effort
+        logger.debug("bridge: crossing refresh hint write skipped", exc_info=False)
 
 
 async def run_forever(
