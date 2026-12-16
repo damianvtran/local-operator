@@ -2001,6 +2001,35 @@ def _venv_site_packages(venv_dir: str, py_xy: str, *, is_windows: bool) -> str:
     return os.path.join(venv_dir, "lib", py_xy, "site-packages")
 
 
+_SYSTEM_PYTHON3_PATH = "/usr/bin/python3"
+_DEBIAN_PYTHON3_DIST_PACKAGES = "/usr/lib/python3/dist-packages"
+
+
+def _debian_python3_abi_matches(
+    py_xy: str,
+    *,
+    system_python3: str = _SYSTEM_PYTHON3_PATH,
+) -> bool:
+    """Return True iff Debian/Ubuntu's ``system_python3`` resolves to ``py_xy``.
+
+    Debian/Ubuntu's unversioned ``/usr/lib/python3/dist-packages`` holds
+    packages built for the distro's default ``python3`` ABI (e.g.
+    ``python3.10`` on Ubuntu 22.04). Appending it to a newer interpreter
+    (e.g. Python 3.12) exposes mismatched C-extension packages
+    (``numpy/__init__.py`` without ``.cpython-312-*.so``), producing
+    ``ModuleNotFoundError: No module named 'numpy.core._multiarray_umath'``.
+    """
+    if not system_python3:
+        return False
+    try:
+        if not os.path.exists(system_python3):
+            return False
+        resolved = os.path.realpath(system_python3)
+    except OSError:
+        return False
+    return os.path.basename(resolved) == py_xy
+
+
 def _discover_extra_site_packages(
     *,
     cwd: str | None = None,
@@ -2011,6 +2040,8 @@ def _discover_extra_site_packages(
     is_windows: bool | None = None,
     user_site: str | None = None,
     existing_sys_path: Sequence[str] | None = None,
+    system_python3: str = _SYSTEM_PYTHON3_PATH,
+    debian_dist_packages: str = _DEBIAN_PYTHON3_DIST_PACKAGES,
 ) -> list[str]:
     """Discover existing workspace/host ``site-packages`` matching this Python X.Y ABI.
 
@@ -2021,8 +2052,9 @@ def _discover_extra_site_packages(
     1. Active ``VIRTUAL_ENV`` (when different from ``sys.prefix``).
     2. Workspace venv (``<cwd>/.venv`` and ``<cwd>/venv``, when different from ``sys.prefix``).
     3. Host user & system ``pythonX.Y`` site/dist-packages (plus Debian/Ubuntu's
-       PEP 3149 ABI-tagged ``/usr/lib/python3/dist-packages``) when running
-       inside a virtualenv (``sys.prefix != sys.base_prefix``).
+       unversioned ``/usr/lib/python3/dist-packages`` ONLY when
+       ``/usr/bin/python3`` resolves to ``pythonX.Y``) when running inside a
+       virtualenv (``sys.prefix != sys.base_prefix``).
     """
     env = os.environ if environ is None else environ
     if str(env.get(_DISABLE_EXTRA_SITE_PACKAGES_ENV, "")).strip().lower() in {
@@ -2090,10 +2122,14 @@ def _discover_extra_site_packages(
                     f"/usr/local/lib/{py_xy}/site-packages",
                     f"/usr/lib/{py_xy}/dist-packages",
                     f"/usr/lib/{py_xy}/site-packages",
-                    "/usr/lib/python3/dist-packages",
-                    os.path.join(cur_base_prefix, "lib", py_xy, "site-packages"),
                 ]
             )
+            abi_py_xy = f"{py_xy}{getattr(sys, 'abiflags', '')}" if version_info is None else py_xy
+            if debian_dist_packages and _debian_python3_abi_matches(
+                abi_py_xy, system_python3=system_python3
+            ):
+                candidates.append(debian_dist_packages)
+            candidates.append(os.path.join(cur_base_prefix, "lib", py_xy, "site-packages"))
         else:
             candidates.append(os.path.join(cur_base_prefix, "Lib", "site-packages"))
 

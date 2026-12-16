@@ -1214,7 +1214,7 @@ class TestSkippedVerificationAdmissions:
             detect_skipped_verification_admissions,
         )
 
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 4
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 8
 
         # 1. t002 Sonnet: skipped scrolling calendar + deferred check
         t002_son = (
@@ -1272,6 +1272,22 @@ class TestSkippedVerificationAdmissions:
             "Opened the ICS in GNOME Calendar import preview — please click Import.",
             "Left the confirmation dialog open.",
             "Opened the ICS in GNOME Calendar's import preview and did not click Import.",
+            # Gen 17.1: "only saw/viewed/checked ... preview/dialog/modal/prompt"
+            (
+                "I checked Semester 1 in the calendar; "
+                "I only saw Semester 2's import preview, not the finished calendar."
+            ),
+            (
+                "I checked Semester 1 in the calendar; "
+                "I only saw Semester 2\u2019s import preview, not the finished calendar."
+            ),
+            "I only viewed the export preview, not the saved PDF.",
+            "I only checked the print preview, not the final printed output.",
+            "I only saw the save dialog and didn't click Save.",
+            "I only saw the confirmation modal.",
+            "I only viewed the submit prompt.",
+            "I saw only Semester 2's import preview, not the finished calendar.",
+            "I only saw the import preview; I couldn't confirm the imported events.",
         ],
     )
     def test_catches_real_skipped_inspections_and_unfinished_dialogs(
@@ -1323,6 +1339,10 @@ class TestSkippedVerificationAdmissions:
             "Reviewed the save dialog and confirmed saving the file.",
             "Saw the import preview and imported all 12 events.",
             "Opened it in the import preview, verified the 5 events, and clicked Import.",
+            "I saw the import preview and clicked Import to finish.",
+            "I opened the import preview and clicked Import to finish.",
+            "I saw the import preview and confirmed saving.",
+            "I only saw the import preview, then clicked Import to finish.",
             # Non-visual external impossibility with couldn't
             "I couldn't verify SSH login because port 22 timed out.",
             # Read-only & restraint statements

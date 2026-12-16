@@ -788,8 +788,8 @@ def test_scoped_request_budget_warm_adversarial_verify_refusal_message() -> None
         ),
         (
             "skipped-verification-gate",
-            4,
-            "Skipped-verification check request budget reached (3 of 4 requests used)",
+            8,
+            "Skipped-verification check request budget reached (7 of 8 requests used)",
         ),
     ],
 )
