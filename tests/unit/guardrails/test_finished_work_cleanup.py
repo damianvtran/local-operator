@@ -203,7 +203,7 @@ async def test_plain_own_checkout_without_origin_keeps_legacy_checkpoint(
 
 PRESERVATION_TAIL = (
     "These are preservation steps, not permission to re-issue or reroute this removal. "
-    "The standing two refusal exceptions still apply."
+    "Only the re-evaluation and operator-approval refusal exceptions apply."
 )
 
 

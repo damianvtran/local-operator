@@ -2264,6 +2264,11 @@ def _session_pids(session_id: str) -> tuple[dict[int, str], dict[int, str]]:
     return family, others
 
 
+#: Owner label attached to a pid whose cwd could not be inspected when
+#: ``hidden_blocks=True`` (fail-closed placeholder, never transient).
+_HIDDEN_HOLDER_OWNER = "cwd unreadable; may hold the tree"
+
+
 def cwd_holders(
     real: str, session_id: str, *, hidden_blocks: bool = False
 ) -> tuple[CwdHolder, ...] | None:
@@ -2348,7 +2353,7 @@ def cwd_holders(
     if hidden:
         definite_pids = {holder.pid for holder in holders}
         holders.extend(
-            CwdHolder(pid, "?", "cwd unreadable; may hold the tree", False)
+            CwdHolder(pid, "?", _HIDDEN_HOLDER_OWNER, False)
             for pid in hidden
             if pid not in definite_pids
         )
@@ -2409,12 +2414,19 @@ def _spawner_owner(session_id: str, spawner: str) -> tuple[str, bool]:
     return f"session {spawner}, another session in this harness process", False
 
 
-def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False) -> str:
-    """The judge-facing account of WHY a tree reads busy: holders, or why unknown.
+def busy_detail(
+    path: str, session_id: str = "", *, hidden_blocks: bool = False
+) -> tuple[str, bool]:
+    """Return ``(explanation, transient_busy)`` for a ``busy`` worktree state.
 
     Never a bare "busy" (operator directive 2026-11-14): the field refusal
     named "busy" with no process, so nobody could tell an agent's own shell
     from another session's work.
+
+    ``transient_busy`` is ``True`` only when the process inventory was readable
+    and every observed holder (if any remain) has a readable cwd (no
+    :data:`_HIDDEN_HOLDER_OWNER` placeholder). ``busy=unknown`` and unreadable-
+    cwd hidden pids return ``False`` so their refusals stay final.
     """
     real = os.path.realpath(path)
     # The same rule as the ``worktree_state`` call that read ``busy``, or a
@@ -2424,11 +2436,18 @@ def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False)
         reason = _cwd_inventory_error or "process table unreadable"
         return (
             f"busy=unknown: process inventory unreadable ({reason}); "
-            "a live process inside cannot be ruled out"
+            "a live process inside cannot be ruled out",
+            False,
         )
     if not holders:
-        return "busy: the holder exited before it could be named"
-    return "busy: cwd held by " + ", ".join(h.describe() for h in holders)
+        return ("busy: the holder exited before it could be named", True)
+    has_hidden = any(h.owner == _HIDDEN_HOLDER_OWNER for h in holders)
+    return ("busy: cwd held by " + ", ".join(h.describe() for h in holders), not has_hidden)
+
+
+def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False) -> str:
+    """The judge-facing account of WHY a tree reads busy: holders, or why unknown."""
+    return busy_detail(path, session_id, hidden_blocks=hidden_blocks)[0]
 
 
 def state_phrase(
