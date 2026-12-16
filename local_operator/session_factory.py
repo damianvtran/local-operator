@@ -5315,6 +5315,10 @@ def _make_system_blocks_provider(
     setattr(provider, "session_tool_membership", True)
     # Asks the owning Session to install ``cos_display_name`` (see above).
     setattr(provider, "session_cos_identity", True)
+    # Expose the original inputs to local coverage checks. A rendered prompt
+    # mixes in host guidance and cannot prove which objective it inherited.
+    setattr(provider, "objective_holder", goal_state)
+    setattr(provider, "standing_instructions", user_instructions)
     setattr(provider, "repo_guidance", repo_guidance)
     setattr(provider, "knowledge_hooks", hooks)
     # The frozen host answer, for the session's own re-render of block 1. Two

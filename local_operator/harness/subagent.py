@@ -6022,6 +6022,9 @@ async def _construct_child_session(
     setattr(system_blocks_provider, "stable_head_blocks", STABLE_HEAD_BLOCK_COUNT)
     # Asks the child Session to install ``live_tools`` (read in the provider).
     setattr(system_blocks_provider, "session_tool_membership", True)
+    # The goal comes from the verified live parent; these instructions are
+    # captured independently for the child and must also be covered locally.
+    setattr(system_blocks_provider, "standing_instructions", user_instructions)
     setattr(system_blocks_provider, "repo_guidance", repo_guidance)
     setattr(system_blocks_provider, "injected_guidance", injected_guidance)
     setattr(system_blocks_provider, "knowledge_hooks", parent_hooks)

@@ -9,6 +9,7 @@ receipts survive process exit. Nothing here authorizes the blocked operation.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -51,6 +52,66 @@ def _stamp(path: Path) -> tuple[int, ...]:
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _objective_record(path: Path, coverage: evidence.Coverage) -> dict[str, Any] | None:
+    # The normal resume readers intentionally salvage partial history. Here a
+    # damaged, ambiguous or racing sidecar cannot be treated as an empty slot.
+    try:
+        before = _stamp(path)
+    except FileNotFoundError:
+        coverage.stamp(None)
+        return None
+    require(before[2] <= session_scope._MAX_TRANSCRIPT_BYTES)
+    with path.open("rb") as stream:
+        raw = stream.read(before[2] + 1)
+    require(len(raw) == before[2] and _stamp(path) == before)
+    record = json.loads(raw.decode("utf-8"), object_pairs_hook=wire._unique)
+    require(isinstance(record, dict))
+    coverage.stamp(before)
+    return record
+
+
+def _objectives(session: Any, coverage: evidence.Coverage) -> None:
+    """Cover the live holder and its history, never a parsed system prompt."""
+    from local_operator.resume import ATTACHMENT_SIDECAR_NAME, GOAL_SIDECAR_NAME
+    from local_operator.session.goal import GOAL_HISTORY_MAX, GOAL_HISTORY_TEXT_CHARS
+
+    holder = session._goal_state
+    provider = session._system_blocks_provider
+    source = getattr(provider, "objective_holder", None)
+    require(source is None or source is holder)
+    require(not holder.unrecorded_input and not holder.run_brief)
+    history = session.goal_history
+    # At either display limit a clipped suffix or evicted entry is unknowable.
+    require(len(history) < GOAL_HISTORY_MAX)
+    for entry in history:
+        require(len(entry["text"]) < GOAL_HISTORY_TEXT_CHARS)
+        require(evidence.work_request(entry["text"]))
+        coverage.include((entry["text"], entry["reason"]))
+    for text in (holder.text, getattr(provider, "standing_instructions", "")):
+        require(isinstance(text, str))
+        if text:
+            coverage.include(text)
+            require(evidence.work_request(text))
+    # An identical re-arm and a clear/re-arm are still new revisions. Check
+    # both the in-process state and independent writers before each handoff.
+    coverage.stamp((holder.token, holder.vacant_revision, holder.status, history))
+    directory = session._transcript.directory
+    attachment = _objective_record(directory / ATTACHMENT_SIDECAR_NAME, coverage)
+    if attachment is not None:
+        require(attachment.get("goal", "") == holder.text)
+    record = _objective_record(directory / GOAL_SIDECAR_NAME, coverage)
+    if record is None:
+        require(not history and not holder.status)
+        require(not holder.text or attachment is not None)
+    else:
+        require(
+            record["goal"] == holder.text
+            and record["status"] == holder.status
+            and record["token"] == holder.token
+            and record["history"] == history
+        )
 
 
 def _authority(session: Any, parent: Any = None) -> tuple[Pin, Any]:
@@ -219,6 +280,13 @@ class Family:
         revision = self.generation
         for node in self.nodes.values():
             session = node.verify()
+            try:
+                _objectives(session, coverage)
+            except Exception:
+                # Missing history cannot be repaired by replacing or clearing
+                # the goal after a refusal, in this node or any descendant.
+                self.invalidate()
+                raise
             writer = node.writer
             require(not node.streaming and not writer._lock.locked())
             require(session._steering_queue.empty() and not session._continuation_queue)
@@ -292,11 +360,17 @@ def begin(session: Any) -> None:
             require(parent and not parent.family.excluded)
         elif not (Path(session._config_dir) / "guard" / "work_false_positive.sqlite3").is_file():
             return
+        # Even an otherwise empty fork can carry an older objective in an
+        # inherited prefix. Such content predates this live chain's proof.
+        require(not session._context.messages and not session._context.system_blocks)
+        require(parent is not None or not session._origin_parent_session_id)
         require(
-            not session._context.messages
-            and session._origin_parent_session_id != session._session_id
+            all(
+                row.type == "custom"
+                and row.payload.get("custom_type") not in {"system_prefix", "session_state"}
+                for row in session._transcript.iter_entries()
+            )
         )
-        require(all(row.type == "custom" for row in session._transcript.iter_entries()))
         pin, binding = _authority(session, parent)
         loop = asyncio.get_running_loop()
         family = parent.family if parent else Family(pin, loop)

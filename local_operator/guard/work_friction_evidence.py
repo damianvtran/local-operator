@@ -203,7 +203,8 @@ class Coverage:
                 "completion_token",
             ),
         }
-        self._inspect(row, paths.get(row.get("custom_type"), ()))
+        kind = row.get("custom_type")
+        self._inspect(row, paths.get(kind, ()) if isinstance(kind, str) else ())
 
     def _inspect(self, data: Any, identity_path: tuple[str, ...] = ()) -> None:
         if isinstance(data, dict):

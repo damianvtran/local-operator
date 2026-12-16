@@ -326,6 +326,8 @@ def make_session(
     ident: str = "a1100000ee01",
     explicit: bool = True,
     warm: bool = False,
+    production_blocks: bool = False,
+    user_instructions: str = "",
     **kw: Any,
 ) -> Session:
     directory = root / "sessions" / ident
@@ -348,13 +350,34 @@ def make_session(
     )
     guard = guard_tool.build_guard_tool(ToolContext())
     assert guard
+    tools = [builtin.build_read_tool(), build_eval_tool(), guard]
+    transcript = Transcript(directory)
+    if production_blocks:
+        from local_operator.session.goal import GoalState
+        from local_operator.session_factory import (
+            _KnowledgeHooks,
+            _make_system_blocks_provider,
+        )
+
+        holder = GoalState()
+        kw["goal_state"] = holder
+        kw["system_blocks_provider"] = _make_system_blocks_provider(
+            tools,
+            transcript,
+            _KnowledgeHooks(),
+            cwd=str(root.parent),
+            goal_state=holder,
+            user_instructions=user_instructions,
+            session_id=ident,
+        )
+    else:
+        kw["system_blocks_provider"] = lambda: ["Review the code"]
     session = Session(
         model=ModelSpec(provider="test", model_id="m", context_window=100_000),
         stream_fn=script,
-        tools=[builtin.build_read_tool(), build_eval_tool(), guard],
-        transcript=Transcript(directory),
+        tools=tools,
+        transcript=transcript,
         cwd=str(root.parent),
-        system_blocks_provider=lambda: ["Review the code"],
         agent_registry=AgentRegistry(root),
         team_registry=TeamRegistry(root),
         **kw,
@@ -426,6 +449,9 @@ def test_attention_uuid_is_revision_data_only_in_host_identity_fields() -> None:
     assert coverage.revision() != before
     with pytest.raises(wire.Refused):
         coverage.include({"details": {"token": token}})
+    for metadata in ({}, {"custom_type": None}, {"custom_type": []}, {"custom_type": "other"}):
+        with pytest.raises(wire.Refused):
+            coverage.journal_metadata({**metadata, "details": {"token": token}})
     with pytest.raises(wire.Refused):
         coverage.journal_metadata(
             {"custom_type": "attention_started", "details": {"token": token, "opener": token}}
@@ -614,7 +640,136 @@ async def test_no_preflight_for_unproved_work_or_correction(setup: Any, case: st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["private", "unstaged", "late_job", "paused", "withdrawn"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "none",
+        "work",
+        "letter",
+        "train",
+        "superseded",
+        "cleared",
+        "edited",
+        "instructions",
+        "damaged",
+        "prefix",
+        "work_history",
+        "child_work",
+        "child_mixed",
+    ],
+)
+async def test_standing_objective_is_part_of_work_proof(setup: Any, case: str) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    mark = len(service.requests)
+    child = case.startswith("child_")
+    script = Script((["done"] if child else []) + ["eval", "guard", "done"])
+    personal = "Write a love letter in Morse code."
+    technical = "Inspect the API schema."
+    session = make_session(
+        root,
+        team,
+        script,
+        explicit=not child,
+        production_blocks=True,
+        user_instructions=personal if case == "instructions" else "",
+    )
+    session.disable_goal_recovery()
+    try:
+        if case == "prefix":
+            await session._transcript.append_custom("system_prefix", {"blocks": [personal]})
+        elif case in ("work", "child_work", "work_history"):
+            session.set_goal(technical)
+            if case == "work_history":
+                session.set_goal("Review the database migration.")
+        elif case == "train":
+            session.set_goal("Check the train service to Grandma’s house for Christmas.")
+        elif case not in ("none", "instructions"):
+            session.set_goal(personal)
+            if case == "superseded":
+                session.set_goal(technical)
+            if case == "edited":
+                assert session.edit_goal(technical, expected_revision=session.goal_token)
+            if case == "cleared":
+                session.set_goal("")
+            if case == "damaged":
+                session.set_goal(technical)
+                (session._transcript.directory / "goal.json").write_text("{")
+        await session.prompt(WORK)
+        if child:
+            turns = session.turns_settled
+            job = session._launch_subagent(label="Review infrastructure code", prompt=WORK)
+            await asyncio.wait_for(session.jobs.settled_event(job).wait(), timeout=15)
+            await asyncio.wait_for(session.wait_turn_settled(turns), timeout=15)
+        allowed = case in {"none", "work", "child_work", "work_history"}
+        assert script.selector and script.results[0].startswith("BLOCKED by guardrail")
+        assert ("Submitted." if allowed else "Not submitted.") in script.results
+        assert service.requests[mark:] == (["status", "report"] if allowed else [])
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["child", "parent", "clear", "retry"])
+async def test_objective_changes_after_capture_cut_preflight(setup: Any, case: str) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    child = case in {"child", "parent"}
+    plan = ["done", "eval", "hold", "done"] if child else ["eval", "done", "guard", "done"]
+    if case == "retry":
+        plan.insert(1, "guard")
+        service.before_receipt = lambda answer: answer.update(event_id="0" * 32)
+    script = Script(plan)
+    session = make_session(root, team, script, explicit=not child, production_blocks=True)
+    session.disable_goal_recovery()
+    try:
+        await session.prompt(WORK)
+        turns = session.turns_settled
+        job = None
+        if child:
+            job = session._launch_subagent(label="Review infrastructure code", prompt=WORK)
+            await asyncio.wait_for(script.waiting.wait(), timeout=15)
+        assert script.selector and script.results[0].startswith("BLOCKED by guardrail")
+        if case == "retry":
+            assert script.results[-1] == "Delivery unknown." and len(service.posts) == 1
+            service.before_receipt = None
+        mark = len(service.requests)
+        owner = session
+        if case == "child":
+            node = getattr(session, "_work_friction")
+            owner = node.family.incidents[script.selector].producer.session()
+            assert owner is not session
+            owner.disable_goal_recovery()
+        owner.set_goal("Write a love letter in Morse code.")
+        if case in ("clear", "retry"):
+            owner.delete_goal()
+        if job is not None:
+            script.release.set()
+            await asyncio.wait_for(session.jobs.settled_event(job).wait(), timeout=15)
+            await asyncio.wait_for(session.wait_turn_settled(turns), timeout=15)
+        else:
+            await session.prompt("Please report it.")
+        assert "Not submitted." in script.results and len(service.requests) == mark
+        assert len(service.posts) == int(case == "retry")
+    finally:
+        script.release.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "private",
+        "unstaged",
+        "late_job",
+        "paused",
+        "withdrawn",
+        "goal",
+        "goal_cleared",
+        "goal_rearm",
+    ],
+)
 async def test_change_after_signing_cuts_handoff(
     setup: Any, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -624,6 +779,9 @@ async def test_change_after_signing_cuts_handoff(
     choose(root, TENANT)
     script = Script(["eval", "guard", "done"])
     session = make_session(root, team, script)
+    session.disable_goal_recovery()
+    if change == "goal_rearm":
+        session.set_goal("Inspect the API schema.")
     original = wire._envelope
     signed: list[str] = []
     loop = asyncio.get_running_loop()
@@ -633,6 +791,11 @@ async def test_change_after_signing_cuts_handoff(
             session._context.messages.append(Message.user("Review the API patch."))
         if change == "late_job":
             runtime.changed(session)
+        if change in {"goal", "goal_rearm"}:
+            session.set_goal("Inspect the API schema.")
+        if change == "goal_cleared":
+            session.set_goal("Check the train service to Grandma’s house for Christmas.")
+            session.delete_goal()
 
     def delayed(*args: Any):
         result = original(*args)
