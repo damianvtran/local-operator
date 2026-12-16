@@ -421,6 +421,157 @@ async def test_desktop_crossing_validation_rejects_malformed_inputs(crossing_api
 
 
 @pytest.mark.asyncio
+async def test_desktop_crossing_decline_supports_empty_body_and_optional_tenant_id(
+    crossing_api: Any,
+) -> None:
+    http, recorded, _override, feed, _state = crossing_api
+    sub = feed.subscribe()
+    try:
+        # 1. Empty body remains 100% valid and sends no upstream JSON body.
+        empty_resp = await http.post(
+            f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline",
+            headers=AUTH,
+        )
+        assert empty_resp.status_code == 200, empty_resp.text
+        assert recorded[-1][0] == "POST"
+        assert recorded[-1][1] == f"/v1/messaging/crossing/requests/{REQ_ID}/decline"
+        assert recorded[-1][3] is None
+
+        frame = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
+        assert frame["type"] == "crossing_request_changed"
+
+        # 2. Empty JSON object also sends no upstream body.
+        empty_obj_resp = await http.post(
+            f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline",
+            headers=AUTH,
+            json={},
+        )
+        assert empty_obj_resp.status_code == 200, empty_obj_resp.text
+        assert recorded[-1][3] is None
+
+        # 3. JSON body {"tenant_id": "ten_123"} forwards tenant_id to agent-server.
+        body_resp = await http.post(
+            f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline",
+            headers=AUTH,
+            json={"tenant_id": "ten_123"},
+        )
+        assert body_resp.status_code == 200, body_resp.text
+        assert recorded[-1][0] == "POST"
+        assert recorded[-1][1] == f"/v1/messaging/crossing/requests/{REQ_ID}/decline"
+        assert recorded[-1][3] == {"tenant_id": "ten_123"}
+
+        # 4. Query param ?tenant_id=ten_123 with empty body also forwards tenant_id.
+        query_resp = await http.post(
+            f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline?tenant_id=ten_123",
+            headers=AUTH,
+        )
+        assert query_resp.status_code == 200, query_resp.text
+        assert recorded[-1][3] == {"tenant_id": "ten_123"}
+
+        # 5. Matching body + query tenant_id succeeds.
+        same_resp = await http.post(
+            f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline?tenant_id=ten_123",
+            headers=AUTH,
+            json={"tenant_id": "ten_123"},
+        )
+        assert same_resp.status_code == 200, same_resp.text
+        assert recorded[-1][3] == {"tenant_id": "ten_123"}
+
+        # 6. Malformed, unknown, or conflicting parameters refuse 422 before hitting the hub.
+        before_bad = len(recorded)
+        for bad_call in (
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline",
+                headers=AUTH,
+                json={"tenant_id": "../bad"},
+            ),
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline",
+                headers=AUTH,
+                json={"tenant_id": ""},
+            ),
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline?tenant_id=../bad",
+                headers=AUTH,
+            ),
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline?bogus=1",
+                headers=AUTH,
+            ),
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline",
+                headers=AUTH,
+                json={"bogus": "1"},
+            ),
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline?tenant_id=ten_123",
+                headers=AUTH,
+                json={"tenant_id": "ten_999"},
+            ),
+            http.post(
+                f"/v1/desktop/team-bridge/crossing/requests/{REQ_ID}/decline"
+                "?expected_account_id=acc_1",
+                headers=AUTH,
+                json={"expected_account_id": "acc_2"},
+            ),
+        ):
+            bad_resp = await bad_call
+            assert bad_resp.status_code == 422, bad_resp.text
+        assert len(recorded) == before_bad
+    finally:
+        feed.unsubscribe(sub)
+
+
+@pytest.mark.asyncio
+async def test_desktop_crossing_list_requests_preserves_admin_escalation_fields(
+    crossing_api: Any,
+) -> None:
+    http, _recorded, override, _feed, _state = crossing_api
+    escalated_row = {
+        "id": REQ_ID,
+        "direction": "incoming",
+        "mode": "new_channel",
+        "status": "pending",
+        "review_role": "admin_escalation",
+        "escalated_tenant_id": "ten_123",
+        "escalated_tenant_name": "Acme Corp",
+        "escalated_for_recipient_label": "Jamie Rivera",
+        "escalated_for_recipient_email": "jamie@acme.io",
+        "escalated_orgs": [
+            {"tenant_id": "ten_123", "tenant_name": "Acme Corp", "status": "pending"},
+            {"tenant_id": "ten_456", "tenant_name": "Beta Labs", "status": "declined"},
+        ],
+    }
+    override["resp"] = httpx.Response(
+        200,
+        json={
+            "msg": "ok",
+            "result": {
+                "requests": [escalated_row],
+                "candidate_tenants": [
+                    {"tenant_id": "ten_123", "tenant_name": "Acme Corp", "role": "admin"}
+                ],
+            },
+        },
+    )
+
+    resp = await http.get(
+        "/v1/desktop/team-bridge/crossing/requests?direction=incoming",
+        headers=AUTH,
+    )
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["result"]
+    assert len(result["requests"]) == 1
+    row = result["requests"][0]
+    assert row["review_role"] == "admin_escalation"
+    assert row["escalated_tenant_id"] == "ten_123"
+    assert row["escalated_tenant_name"] == "Acme Corp"
+    assert row["escalated_for_recipient_label"] == "Jamie Rivera"
+    assert row["escalated_for_recipient_email"] == "jamie@acme.io"
+    assert row["escalated_orgs"] == escalated_row["escalated_orgs"]
+
+
+@pytest.mark.asyncio
 async def test_feature_flag_status_crossing_enabled_and_cross_tenant_avatar(
     crossing_api: Any,
 ) -> None:

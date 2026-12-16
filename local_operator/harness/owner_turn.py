@@ -111,7 +111,9 @@ _CROSSING_ACCEPT = re.compile(
     rf"(?: (?i:into) ({_TENANT_ID}))?"
     rf"(?: (?i:as) (.+))?"
 )
-_CROSSING_DECLINE = re.compile(rf"(?i:(?:please )?crossing decline) ({_CROSSING_REQ_ID})")
+_CROSSING_DECLINE = re.compile(
+    rf"(?i:(?:please )?crossing decline) ({_CROSSING_REQ_ID})" rf"(?: (?i:for) ({_TENANT_ID}))?"
+)
 _CROSSING_WITHDRAW = re.compile(rf"(?i:(?:please )?crossing withdraw) ({_CROSSING_REQ_ID})")
 _CROSSING_RENAME = re.compile(rf"(?i:(?:please )?crossing rename) ({_CONV_ID}) (?i:to) (.+)")
 _CROSSING_DISCONNECT_ORG_TENANT = re.compile(
@@ -147,7 +149,7 @@ def _command(text: str) -> tuple[str, ...] | None:
     if (match := _CROSSING_ACCEPT.fullmatch(normalized)) is not None:
         return ("crossing_accept", match[1], match[2] or "", match[3] or "")
     if (match := _CROSSING_DECLINE.fullmatch(normalized)) is not None:
-        return ("crossing_decline", match[1])
+        return ("crossing_decline", match[1], match[2] or "")
     if (match := _CROSSING_WITHDRAW.fullmatch(normalized)) is not None:
         return ("crossing_withdraw", match[1])
     if (match := _CROSSING_RENAME.fullmatch(normalized)) is not None:
