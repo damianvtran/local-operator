@@ -324,6 +324,41 @@ async def test_the_row_is_journaled_and_a_resume_folds_it_back(
         assert resumed.channels_started is True
 
 
+async def test_resumed_peer_wake_spends_only_the_chat_request(
+    scratch: Any, model_wire: Wire
+) -> None:
+    """A prior bill is retained, not repeated when an idle runtime wakes cold."""
+    from local_operator import sdk
+    from local_operator.session.transcript import Transcript
+
+    decisions = DecisionWire()
+    out = await _one_turn(scratch, decisions)
+    journal = Transcript(out["directory"])
+    before = journal.channel_spend_rows()
+    assert len(before) == len(decisions.hosts) == model_wire.requests == 1
+    async with sdk.open_session(
+        _spec(resume=out["session_id"], world_root=scratch.cwd_path), roots=scratch
+    ) as resumed_proto:
+        resumed = cast(Any, resumed_proto)
+        hooks = resumed._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        peer_id = "peer-" + "a" * 32
+        pending = set(resumed._background_tasks)
+        await resumed.receive_peer_message(
+            "Check guide://agents",
+            sender={"session_id": "synthetic-peer"},
+            message_id=peer_id,
+            wake=True,
+        )
+        await asyncio.gather(*(resumed._background_tasks - pending))
+        assert hooks.frozen_task_id == peer_id
+        assert "guide://agents" in hooks.frozen_block
+        assert not hooks.classification_outstanding
+        assert model_wire.requests == 2
+    assert decisions.hosts == ["api.radienthq.com"]
+    assert Transcript(out["directory"]).channel_spend_rows() == before
+
+
 async def test_an_in_flight_request_abandoned_at_dispose_is_journaled(
     scratch: Any, model_wire: Wire
 ) -> None:

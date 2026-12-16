@@ -1737,7 +1737,10 @@ async def test_transcript_chrome_keeps_its_active_task_owner(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["wait", "wake", "steer", "steer-legacy-text", "steer-notice"])
+@pytest.mark.parametrize(
+    "boundary",
+    ["wait", "wake", "steer", "steer-legacy-text", "steer-notice", "peer", "mail", "steer-peer"],
+)
 async def test_session_delivers_late_advice_only_to_its_owner(
     tmp_path: Path, boundary: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1790,7 +1793,7 @@ async def test_session_delivers_late_advice_only_to_its_owner(
 
     classifier = Classifier()
     transcript = Transcript(tmp_path / "session")
-    hooks = _hooks(classifier=classifier)
+    hooks = _hooks(classifier=classifier, servers=("calendar", "mail"))
     hooks.classification_wait_s = 0.02
     hooks.classification_max_recommendations = 1
     tools = [AgentTool(name=name, description=name, execute=tool) for name in ("read", "mcp")]
@@ -1804,6 +1807,18 @@ async def test_session_delivers_late_advice_only_to_its_owner(
                 await hooks.classification_outstanding[0].task
                 if is_steer:
                     session.steer(steer_text, message_id="synthetic-steer")
+                if boundary in {"peer", "mail", "steer-peer"}:
+                    # A receipt doesn't own advice. At consumption, the latest
+                    # explicit steer wins, unless a person steered in this batch.
+                    for name in ("mail", "calendar"):
+                        await session.receive_peer_message(
+                            f"Use mcp://{name}",
+                            sender={"session_id": "synthetic-peer"},
+                            mode="mailbox" if boundary == "mail" else "steer",
+                            wake=True,
+                        )
+                    latest = transcript.latest_user_entry()
+                    assert latest is not None and hooks.frozen_task_id == latest.id
                 job_finish.set()
                 yield StreamToolCallDelta(
                     index=0,
@@ -1862,6 +1877,10 @@ async def test_session_delivers_late_advice_only_to_its_owner(
                 assert "Wake fixture" in requests[2]
             if boundary == "wait":
                 assert "synthetic job finished" in requests[2]
+            if boundary in {"peer", "mail", "steer-peer"}:
+                assert "<peer-session-message" in requests[2]
+                assert "mcp://mail" not in (hooks.frozen_block or "")
+                assert ("mcp://calendar" in (hooks.frozen_block or "")) == (boundary == "peer")
             if is_steer:
                 raw = transcript.latest_user_entry()
                 assert raw is not None and raw.id == "synthetic-steer"
@@ -1872,7 +1891,7 @@ async def test_session_delivers_late_advice_only_to_its_owner(
                 ]
                 assert classifier.requests[-1].user_message == steer_text
             else:
-                assert "mcp://slack" in requests[2]
+                assert ("mcp://slack" in requests[2]) == (boundary != "peer")
                 assert [r.user_message for r in classifier.requests] == [
                     "Initialize fixture",
                     "Inspect Slack archive",
@@ -1881,6 +1900,166 @@ async def test_session_delivers_late_advice_only_to_its_owner(
         release.set()
         job_finish.set()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mailbox", "steer", "first", "remote", "child"])
+async def test_cold_peer_task_routes_locally_without_becoming_a_user(
+    tmp_path: Path, case: str
+) -> None:
+    from local_operator.harness.types import (
+        AgentTool,
+        Message,
+        ModelSpec,
+        StreamEndEvent,
+        StreamTextDelta,
+    )
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    # Reopen the actual journal with a cold provider, as a peer waking an idle
+    # runtime does. Neither the peer nor the old request may leave for routing.
+    directory = tmp_path / "session"
+    if case != "first":
+        old = Transcript(directory)
+        await old.append_message(Message.user("Earlier private request", id="previous-user"))
+        await old.append_message(Message.assistant("Finished"))
+    transcript = Transcript(directory)
+    index = _FakeIndex(skills=[_skill("orchard", "Grafting fruit trees", "guide")])
+    classifier = _FakeClassifier()
+    hooks = _hooks(index, classifier=classifier)
+    hooks.guides_by_name = {item.name: item for item in index.skills}
+    requests: list[Any] = []
+
+    async def unused(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("no tool call expected")
+
+    async def stream(request: Any, _signal: Any):
+        requests.append(request)
+        yield StreamTextDelta(delta="fixture output")
+        yield StreamEndEvent(stop_reason="stop")
+
+    tools = [AgentTool(name=name, description=name, execute=unused) for name in ("read", "send")]
+    session = Session(
+        model=ModelSpec(provider="anthropic", model_id="claude-sonnet-4-6", context_window=100_000),
+        stream_fn=stream,
+        tools=tools,
+        transcript=transcript,
+        system_blocks_provider=session_factory._make_system_blocks_provider(
+            tools, transcript, hooks
+        ),
+        has_ui=True,
+        parent_session_id="synthetic-parent" if case == "child" else "",
+    )
+    session.set_knowledge_hooks(hooks)
+    peer_id = "peer-" + "1" * 32
+    sender: dict[str, Any] = {"session_id": "synthetic-peer"}
+    if case == "remote":
+        sender["remote_origin"] = True
+    mode = "steer" if case == "steer" else "mailbox"
+    body = "Use guide://orchard and tool://send, not tool://generate_music"
+    try:
+        async with asyncio.timeout(5):
+            before = set(session._background_tasks)
+            await session.receive_peer_message(
+                body, sender=sender, mode=mode, wake=True, message_id=peer_id
+            )
+            await asyncio.gather(*(session._background_tasks - before))
+            assert len(requests) == 1
+            assert any("<peer-session-message" in m.text for m in requests[0].messages)
+            raw = transcript.latest_user_entry()
+            if case == "first":
+                assert raw is None
+            else:
+                assert raw is not None and raw.id == "previous-user"
+            assert not session._run_owner_entry_ids and not session._run_control_input
+            assert not classifier.requests and not index.calls
+            assert hooks.frozen_task_id == peer_id
+            assert not hooks.frozen_query
+            if case in {"remote", "child"}:
+                assert not hooks.frozen_block
+                return
+            assert hooks.frozen_block and hooks.frozen_block in "\n".join(requests[0].system_blocks)
+            assert "guide://orchard" in hooks.frozen_block and "tool://send" in hooks.frozen_block
+            assert "tool://generate_music" not in hooks.frozen_block
+            await session.receive_peer_message(body, sender=sender, wake=True, message_id=peer_id)
+            await session.prompt("New operator request")
+            assert len(requests) == 2
+            assert [r.user_message for r in classifier.requests] == ["New operator request"]
+            assert index.calls == ["New operator request"]
+            assert "guide://orchard" not in (hooks.frozen_block or "")
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_peer_routing_uses_only_receiver_resources_and_the_offline_index(
+    tmp_path: Path,
+) -> None:
+    from local_operator.skills.index import SkillIndex
+
+    class Primary:
+        dim = 1
+        default_threshold = 0.5
+
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            self.calls.append(texts)
+            return [[1.0] for _ in texts]
+
+    primary = Primary()
+    classifier = _FakeClassifier()
+    resources = [
+        _skill("orchard", "Grafting fruit trees"),
+        _skill("private", "Grafting fruit trees", hide=True),
+        _skill("inline-ui", "Grafting fruit trees", "guide"),
+        _skill("gcloud-setup", "Setup", "guide"),
+    ]
+    hooks = _hooks(classifier=classifier)
+    hooks.tool_names = frozenset({"read"})
+    hooks.index = SkillIndex(resources, primary, cache_dir=tmp_path)
+    catalogue_queries: list[str] = []
+
+    def catalogue(query: str) -> str:
+        catalogue_queries.append(query)
+        return ""
+
+    hooks.mcp_catalogue = catalogue
+
+    async def route(row: str, body: str) -> str:
+        return await session_factory._select_knowledge_block(
+            hooks, "", task_id=row, peer_query=body
+        )
+
+    explicit = (
+        "skill://private guide://gcloud-setup guide://inline-ui skill://orchard. skill://orchard"
+    )
+    first = await route("local", "Grafting fruit trees")
+    assert first.count("skill://orchard") == 1 and "<resource_recommendations>" in first
+    assert "private" not in first and "inline-ui" not in first and "<skills>" not in first
+    assert await route("explicit", explicit) == first
+    assert not await route("unrelated", "Congratulations!")
+    assert not await route("absent", "skill://orchard-fake")
+    hooks.pinned_skill_manifest = {}
+    assert not await route("pinned", explicit)
+    hooks.pinned_skill_manifest = None
+    hooks.classifier = None
+    assert not await route("disabled", explicit)
+    hooks.classifier = classifier
+    hooks.include_resources_catalog = False
+    assert not await route("no-catalog", explicit)
+    assert not classifier.requests and not primary.calls
+    assert catalogue_queries and not any(catalogue_queries)
+    # The configured backend is still functional for a new agent's own task.
+    hooks.include_resources_catalog = True
+    worker = (
+        "You are operating directly inside the target desktop machine.\nTask:\nCheck the orchard"
+    )
+    await session_factory._select_knowledge_block(hooks, worker, task_id="workstream")
+    assert primary.calls[-1] == ["Check the orchard"]
+    assert [r.user_message for r in classifier.requests] == ["Check the orchard"]
 
 
 @pytest.mark.asyncio

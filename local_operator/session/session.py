@@ -6802,6 +6802,12 @@ class Session:
         #: this task instead — see :meth:`_spawn_selected_model_write`.
         self._selected_model_task: "asyncio.Future[None] | None" = None
         self._system_blocks_provider = system_blocks_provider
+        # Advisory only, never an operator input or a replacement for the
+        # transcript's user index. Child providers can share their parent's
+        # knowledge hooks; the admitted task belongs to this Session alone.
+        self._peer_advice: tuple[str, str] | None = None
+        if getattr(system_blocks_provider, "session_peer_advice", False):
+            setattr(system_blocks_provider, "peer_advice", lambda: self._peer_advice)
         if getattr(system_blocks_provider, "session_notify_membership", False):
             # Factory-created providers render before their warm tool snapshot
             # gains session-owned doors. Membership is authoritative here; a
@@ -28942,6 +28948,7 @@ class Session:
                 opened_body=opened_body,
                 pending_attention_started=pending_attention_started,
                 unattended_team_opening=unattended_team_opening,
+                held_opening=held.unanswered,
             )
             await self._settle_quiet_request()
             logically_settled = self._held_end is not None
@@ -29847,6 +29854,7 @@ class Session:
         pending_attention_started: tuple[str, dict[str, Any]] | None = None,
         opener: str | None = None,
         unattended_team_opening: bool = False,
+        held_opening: Sequence[AgentMessage] = (),
     ) -> None:
         """One loop run + persistence. Caller holds ``_turn_lock``.
 
@@ -30095,6 +30103,10 @@ class Session:
                     pending_attention_started[0], pending_attention_started[1]
                 )
                 pending_attention_started = None
+            # Only now are all opening rows durable. An abort or failed append
+            # must not change advice for the next request. Include replayed
+            # inputs the model still owes a response, not already answered rows.
+            self._note_advice_inputs((*held_opening, *initial))
             # Hydrate deferred digest-ref images, announce USER MessageStartEvent
             # with hydrated bytes (never ``data=""`` since ``digest`` is excluded
             # on the wire), ensure selected model, and run the 90m+ idle sweep —
@@ -36920,6 +36932,47 @@ class Session:
             return _HeldInputSplit(messages, [], [])
         return _HeldInputSplit(kept, unanswered, answered_rows)
 
+    def _note_advice_inputs(self, messages: Sequence[AgentMessage]) -> None:
+        """Only actual openers and consumed steers own advice, never mailbox receipts."""
+        if not messages:
+            return
+        peer = next(
+            (
+                message
+                for message in reversed(messages)
+                if isinstance(message, CustomMessage)
+                and message.custom_type == PEER_MESSAGE_MESSAGE_TYPE
+            ),
+            None,
+        )
+        if peer is None and self._peer_advice is None:
+            return
+        if any(isinstance(m, Message) and m.role == "user" for m in messages):
+            # Use exactly the provider's provenance rule: a real user wins a
+            # mixed batch in either order, a harness continuation does not.
+            from local_operator.session_factory import _knowledge_task_id
+
+            owner = _knowledge_task_id(self._transcript, self._transcript.latest_user_entry())
+            if any(m.id == owner for m in messages):
+                self._peer_advice = None
+                return
+        if peer is None:
+            return
+        # A peer-only turn must never reclassify the last user. Mesh delivery
+        # is stamped by the receiver; it gets no local suggestions either.
+        sender = peer.details.get("sender")
+        body = peer.details.get("body")
+        local = (
+            isinstance(sender, Mapping)
+            and not sender.get("remote_origin")
+            and not sender.get("mesh_device_id")
+            and sender.get("source") != TEAM_BRIDGE_MESSAGE_TYPE
+            and not self._parent_session_id
+            and not self._origin_parent_session_id
+            and not self._side_conversation
+        )
+        self._peer_advice = (peer.id, body if local and isinstance(body, str) else "")
+
     async def _drain_steering(self) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
         turns, so they are persisted here — the loop never returns them in its
@@ -36954,6 +37007,7 @@ class Session:
         self._opening_drain_ids = None
         self._flush_context_journal()
         messages: list[AgentMessage] = []
+        advice_inputs: list[AgentMessage] = []
         while not self._steering_queue.empty():
             if self._body_turn_yields_to_person():
                 # A person's words must never ride a request that carries a
@@ -37001,7 +37055,9 @@ class Session:
                 held = self._drop_already_held_input([message], seam="steering_drain")
                 if held.kept:
                     messages.append(message)
+                    advice_inputs.append(message)
                 elif held.unanswered:
+                    advice_inputs.append(message)
                     self._steering_held_unanswered = True
                     self._note_run_input(message)
                 continue
@@ -37032,6 +37088,7 @@ class Session:
             # write a twin record under the same message id.
             self._fork_audio_sidecars(message)
             messages.append(message)
+            advice_inputs.append(message)
         # The drain is the ONLY consumer, so every courtesy message queued
         # before this boundary just left with it; anything queued after is a
         # fresh count.
@@ -37065,6 +37122,7 @@ class Session:
         # covered by ``awaiting_user`` instead).
         for message in messages:
             self._note_run_input(message)
+        self._note_advice_inputs(advice_inputs)
         return messages
 
     def _has_urgent_steering(self) -> bool:
