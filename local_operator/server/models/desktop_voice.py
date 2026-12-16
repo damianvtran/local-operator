@@ -71,6 +71,10 @@ class VoiceStatus(BaseModel):
     byok: VoiceByok | None = None
     provider: Literal["radient", "elevenlabs"] | None = None
     providers: VoiceProviders | None = None
+    #: Stage B: whether this daemon would open ``WS /v1/desktop/voice/live``
+    #: (local override not off, Voice Lock in ``voiceprint`` mode). Additive; an
+    #: older app ignores it and keeps the utterance route.
+    voice_lock_live_supported: bool = False
 
 
 class VoiceControl(BaseModel):

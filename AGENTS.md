@@ -80,6 +80,33 @@ actual tiers, 6-hourly/nightly main cadence and release-commit treatment, see
 [CI and test efficiency standards](#ci-and-test-efficiency-standards) and
 [`docs/ci-merge-gate.md`](docs/ci-merge-gate.md).
 
+**`make test-affected ISOLATED=<abs dir>`** runs the selector in isolated *host
+state* under the node's one heavy slot (`scripts/affected_isolated.py`). HOME,
+the local-operator config, XDG dirs, TMPDIR and the credential/bus/`LOP_*`/
+`PYTHON*` environment are replaced. **It is not a filesystem sandbox**: absolute
+paths and host binaries still reach live files. From a terminal it wraps the
+selector in `lop services heavy run --require-scope`. From a heavy bash call it
+uses that call's slot and scope. Before the selector starts, it proves the held
+slot from kernel and admission facts and refuses with exit 78 and
+`<dir>/REFUSED` if it cannot. It then checks that every pytest controller and
+xdist worker ran in the isolated paths, and reports leftovers without killing
+anything.
+
+- `<dir>` must be a literal absolute path that is absent or empty, outside this
+  checkout and outside `~/.local-operator` (a session scratchpad is inside it).
+- An empty `ISOLATED=` is refused, never treated as "not isolated".
+- It refuses `HEAVY=0`, `MEMORY_MB=0`, an old `lop`, macOS, and a lease file on
+  a btrfs subvolume (its fdinfo device differs from `stat`'s). Inside a bash
+  call it also refuses `MEMORY_MB=`/`TIMEOUT=`: set `memory_mb`/`timeout` on the
+  bash call instead.
+- `RESUME=1` needs the SAME `<dir>`: its `MARKER` must name this checkout, base
+  and head.
+- Run one `test-affected` per worktree and branch at a time. Another run there
+  writes to the same progress-record dir, and the controller cross-check then
+  refuses with exit 78 ("another test-affected run on this worktree/branch").
+- `TIMEOUT=<s>` sets the run's RuntimeMaxSec.
+- Tests that need the systemd user bus skip under it.
+
 **Every pytest invocation in this file is isolated, and that is not decoration.**
 Each block also carries its own `ISO=$(mktemp -d)`, because the variable lives in
 the shell that created it: a block that borrows another's expands to an *empty*

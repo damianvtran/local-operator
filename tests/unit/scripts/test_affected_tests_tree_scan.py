@@ -727,7 +727,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 452 -> 453 after #5322 (dcc7297810, 2026-12-15):
 #: tests/unit/session/test_deep_search.py (line 67) calls `iterdir()` only on
 #: a synthetic `tmp_path` directory (`path.parent`), never scanning product code.
-_UNSEEN_WALKS = 453
+#: 453 -> 454 after #5158 (2026-12-16):
+#: tests/unit/scripts/test_affected_isolated.py (line 665) calls
+#: `os.listdir(rig.iso)` to assert the isolation root holds only `home` and `tmp`.
+#: `rig.iso` is `Rig.iso = str(tmp_path / "iso")`, a synthetic directory the
+#: detector cannot place through the attribute; it never scans product code.
+#: The file's other three walks (846, 968, 1011) are already placed outside the repo.
+_UNSEEN_WALKS = 454
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
