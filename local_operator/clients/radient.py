@@ -2179,7 +2179,9 @@ class RadientClient:
         url = f"{self.base_url}/tenants/{tenant_id}/skills"
         headers = self._get_headers(content_type="application/json")
         try:
-            response = requests.get(url, headers=headers, allow_redirects=False)
+            # This list now shares the private discovery worker and lock with
+            # teams and agents. Use the same request budget as those lists.
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:

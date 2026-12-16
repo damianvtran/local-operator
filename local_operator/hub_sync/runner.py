@@ -210,7 +210,7 @@ class HubSyncRunner:
             logger.debug("could not wake the hub update runner", exc_info=True)
 
     def wake_org_teams(self, refresh: TeamSubscription) -> None:
-        """Wake only the team summaries pass, not a full Hub update check."""
+        """Wake private agent, skill and team discovery, not a full Hub update check."""
         self._team_gate_refreshes[refresh] = time.monotonic()
         self._team_wake.set()
 
@@ -243,7 +243,7 @@ class HubSyncRunner:
 
                 delay, retry = await self._offload(check)
             except Exception:  # noqa: BLE001 - the loop must survive a bad local read
-                logger.debug("org team catalogue check failed", exc_info=True)
+                logger.debug("private Hub catalogue check failed", exc_info=True)
                 delay, retry = team_catalogue.POLL_SECONDS, pending
             # Reuse the existing poll floor for membership retries. A team list
             # due sooner (or a new tenant's enable) must not spin a failing GET.

@@ -239,6 +239,14 @@ def status_ids(body: RadientRequest) -> list[str]:
     return ids
 
 
+_ORG_PREFERENCES = {
+    "org_team_subscription.get",
+    "org_team_subscription.set",
+    "org_auto_sync.get",
+    "org_auto_sync.set",
+}
+
+
 class RadientRequest(Input):
     operation: Literal[
         "account",
@@ -315,6 +323,8 @@ class RadientRequest(Input):
         # A local subscription to new Team publications, not a tenant or link mutation.
         "org_team_subscription.get",
         "org_team_subscription.set",
+        "org_auto_sync.get",
+        "org_auto_sync.set",
         # Ask Radient to email a fresh signup-credit claim link to the account's
         # OWN address (`POST /auth/signup/resend`). ADDITIVE like the org ops: an
         # older server refuses the unknown operation at validation, so the
@@ -477,6 +487,12 @@ class RadientRequest(Input):
             # desktop app by construction, so `_operation_payload` pins it, the
             # same way `visibility=org` is pinned for the org list.
             allowed = {"terms_version", "terms_accepted", "org_name"}
+        elif self.operation == "org_auto_sync.set":
+            from local_operator.hub_org.settings import AUTO_SYNC_KINDS
+
+            allowed = set(AUTO_SYNC_KINDS)
+            if not all(isinstance(self.payload.get(k), bool) for k in allowed):
+                raise ValueError("The selection requires a boolean for every kind")
         elif self.operation == "org_team_subscription.set":
             allowed = {"enabled"}
             if not isinstance(self.payload.get("enabled"), bool):
@@ -587,7 +603,7 @@ def endpoint(body: RadientRequest) -> tuple[str, str]:
         # `visibility=org` is pinned by `_operation_params` below rather than
         # demanded of every caller's query.
         return "GET", f"/tenants/{body.tenant_id}/agents"
-    if op in {"org_team_subscription.get", "org_team_subscription.set"}:
+    if op in _ORG_PREFERENCES:
         if not body.tenant_id:
             raise ValueError("Choose an organization")
         if not body.account_id:
@@ -1505,12 +1521,40 @@ async def _org_team_subscription(
         raise _failure(403, "team_plan_required", _ORG_REFUSAL_MESSAGES["team_plan_required"])
     assert body.tenant_id is not None  # endpoint validation
     pref = TeamSubscription(hub, access.account_id, body.tenant_id)
-    if body.operation.endswith(".get"):
+
+    # Resolve on the SAME desktop store: it owns login selection among several
+    # active people. A fresh daemon store may prefer a different account.
+    current = await resolve_radient_oauth_access(root, hub, store=auth.store)
+    if base_url() != hub or current is None or current.account_id != pref.account_id:
+        raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
+    if body.operation == "org_auto_sync.get":
+        return await asyncio.to_thread(pref.selection, root)
+    if body.operation == "org_team_subscription.get":
         return {"enabled": await asyncio.to_thread(pref.enabled, root)}
 
     async def apply() -> dict[str, Any]:
-        enabled = body.payload["enabled"]
-        if await asyncio.to_thread(pref.set_enabled, root, enabled):
+        changes = (
+            body.payload
+            if body.operation == "org_auto_sync.set"
+            else {"team": body.payload["enabled"]}
+        )
+
+        def still_signed_in() -> bool:
+            # Never refresh OAuth while the preference writer holds its lock.
+            # Verify the exact row selected just above, not a new store's order.
+            row = auth.store.get_credential(current.credential_id)
+            return (
+                base_url() == hub
+                and row is not None
+                and not row.disabled_cause
+                and row.data.get("account_id") == pref.account_id
+            )
+
+        try:
+            wake = await asyncio.to_thread(pref.set_selection, root, changes, admit=still_signed_in)
+        except PermissionError as error:
+            raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE) from error
+        if wake:
             runner = getattr(request.app.state, "hub_sync", None)
             if runner is not None:
                 runner.wake_org_teams(pref)
@@ -1518,15 +1562,19 @@ async def _org_team_subscription(
                 from local_operator.hub_org.enrol import prompt_team_sync
 
                 prompt_team_sync(root, refresh=pref)
-        return {"enabled": enabled}
+        return body.payload
 
     # Re-check membership even on replay and bind the receipt to the account
     # and serving hub, so a recycled request id can't return another login's choice.
-    return await receipts(request).run(
+    result = await receipts(request).run(
         "radient:" + str(body.request_id),
         {**body.model_dump(), "hub": hub, "person": access.account_id},
         apply,
     )
+    if body.operation == "org_auto_sync.set":
+        # The selection itself is the strict payload, even on receipt replay.
+        return {kind: result[kind] for kind in body.payload}
+    return result
 
 
 @router.post("/v1/desktop/radient", response_model=CRUDResponse[Result])
@@ -1543,7 +1591,7 @@ async def radient(
         async with errors(request):
             return reply(await agent_statuses(body, auth))
 
-    if body.operation in {"org_team_subscription.get", "org_team_subscription.set"}:
+    if body.operation in _ORG_PREFERENCES:
         async with errors(request):
             data = await _org_team_subscription(body, request, auth, config_manager)
             return reply({"data": data})

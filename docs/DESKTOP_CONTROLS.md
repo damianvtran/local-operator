@@ -827,10 +827,11 @@ the list must agree) and nothing when it does not.
 
 ## Radient: narrow proxy, not another authentication authority
 
-POST `/v1/desktop/radient` selects one of 31 closed operations: account/prices,
+POST `/v1/desktop/radient` selects from a closed set of operations: account/prices,
 credits/usage, provision/application.create, agent catalogue/detail/CRUD,
 like/favourite/count controls, comments/CRUD, account.agents and the organization
-reads (memberships.list, org_agents.list, org_teams.list, org_team.get), plus
+reads (memberships.list, org_agents.list, org_teams.list, org_team.get,
+org_skills.list, org_skill.get), local private Hub preferences (below), plus
 `signup.resend`. Paths are assembled server-side from bounded identifiers. Query/payload keys are allowlisted per
 operation. Mutations require stable request_id; DELETE additionally requires
 confirmation. Redirects and oversized/upstream error bodies are refused. The id is
@@ -839,6 +840,16 @@ so a client retrying a mutation after `radient_credential_refused` or
 `radient_upstream_failed` must send a NEW request_id: replaying the old one answers
 `409 "Request outcome is indeterminate"` about the attempt already recorded, not
 about the retry. Reads carry no request_id and are free to repeat.
+
+With `features.org_auto_sync: 1`, `org_auto_sync.get` and `org_auto_sync.set`
+read or change this device's private Hub imports. Both require `account_id` (the
+displayed account, not a credential selector) and `tenant_id`; the backend verifies
+active Team membership. The write also takes `request_id` and exactly three boolean
+payload fields: `{"team":true,"agent":true,"skill":true}`. Both return those
+three fields in `result.data`. Enabling any kind wakes discovery, not a full linked
+update. Older desktops can still use `features.org_team_subscription: 1` and
+`org_team_subscription.get`/`.set` with `{enabled}` for teams alone; newer desktops
+must not send the three-way selection unless the new capability is present.
 
 The backend resolves and refreshes the Radient credential through AuthStore.
 Provisioned application keys are stored centrally and removed from the response.

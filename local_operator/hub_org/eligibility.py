@@ -30,8 +30,8 @@ different Radient base, a record older than :data:`MAX_AGE_SECONDS`, or a
 corrupt one. A wrong absence costs one refresh; a wrong presence is the up-sell
 the constraint forbids and nothing can undo on screen.
 
-The same record also carries the auto-enrol bookkeeping (``seen``,
-``next_catalogue_at``, ``last_enrol``) owned by :mod:`local_operator.hub_org.enrol`; writers go
+The same record carries auto-enrol bookkeeping (``seen``, per-kind summaries
+and retry deadlines, ``last_enrol``) owned by :mod:`local_operator.hub_org.enrol`; writers go
 through :func:`update_record` under :func:`refresh_lock` so neither side drops
 the other's keys.
 """
@@ -54,6 +54,13 @@ logger = logging.getLogger(__name__)
 SCHEMA = 1
 RECORD_NAME = "org_catalogue.json"
 LOCK_NAME = "org_catalogue.lock"
+# All private summaries and failure timers belong to one membership. Preserve
+# the existing team field names so upgrades retain healthy lists and backoff.
+_CATALOGUE_KEYS = tuple(
+    f"{kind}_{suffix}"
+    for kind in ("agent", "skill", "team")
+    for suffix in ("catalogue", "pull_retries")
+)
 
 #: A record older than this reads as closed: a plan lapse must not keep the
 #: hint up indefinitely on a machine that never reaches a refresh boundary.
@@ -430,8 +437,8 @@ def refresh_memberships_locked(
             # The hub refused this person outright: close the gate now.
             def _close(data: dict[str, Any]) -> None:
                 data.update(base_url=base_url, checked_at=now, orgs=[], last_error_at=None)
-                data.pop("team_catalogue", None)
-                data.pop("team_pull_retries", None)
+                for key in _CATALOGUE_KEYS:
+                    data.pop(key, None)
 
             update_record(config_dir, _close, guard=admit)
         else:
@@ -469,10 +476,10 @@ def refresh_memberships_locked(
             data["seen"] = {}
             data["next_catalogue_at"] = {}
             data["last_enrol"] = {}
-            data.pop("team_catalogue", None)
-            data.pop("team_pull_retries", None)
+            for key in _CATALOGUE_KEYS:
+                data.pop(key, None)
         allowed = {o["tenant_id"] for o in orgs}
-        for key in ("team_catalogue", "team_pull_retries"):
+        for key in _CATALOGUE_KEYS:
             if isinstance(data.get(key), dict):
                 data[key] = {tenant: v for tenant, v in data[key].items() if tenant in allowed}
         data.update(

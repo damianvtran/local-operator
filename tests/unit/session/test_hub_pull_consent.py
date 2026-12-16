@@ -164,12 +164,13 @@ def test_team_pull_standing_policy_uses_the_selected_tenant_override(tmp_path) -
 
     root = tmp_path / "config"
     plan = {"tenant": TENANT, "exact_team": True, "new": [{"kind": "team"}, {"kind": "agent"}]}
-    assert not standing_policy_covers(root, {**plan, "team_opt_in": True})  # no live binding
+    team_only = {"team": True, "agent": False, "skill": False}
+    assert not standing_policy_covers(root, {**plan, "auto_sync": team_only})  # no live binding
     plan["binding"] = "live-account-bound"
-    assert not standing_policy_covers(root, {**plan, "team_opt_in": False})
-    assert standing_policy_covers(root, {**plan, "team_opt_in": True})
+    assert not standing_policy_covers(root, {**plan, "auto_sync": {"team": False}})
+    assert standing_policy_covers(root, {**plan, "auto_sync": team_only})
     # An unrelated agent in a mixed/bulk plan additionally needs its own policy.
-    assert not standing_policy_covers(root, {**plan, "team_opt_in": True, "exact_team": False})
+    assert not standing_policy_covers(root, {**plan, "auto_sync": team_only, "exact_team": False})
 
 
 @pytest.mark.asyncio
@@ -242,11 +243,12 @@ async def test_auto_policy_grants_silently(stores, tmp_path) -> None:
     _with_queue(session)
     try:
         _new_run(session, CustomMessage(custom_type=TEAM_BRIDGE_MESSAGE_TYPE, attribution="user"))
-        origin = await session._authorize_account_profile_write(_intent())
+        bound = {**PLAN, "binding": "live-account-bound", "auto_sync": {"skill": True}}
+        origin = await session._authorize_account_profile_write(_intent(bound))
         assert origin == f"auto-policy:hub_pull:{TENANT}" and gate.cards == []
         # A link the user UNSUBSCRIBED is outside what the runner does unattended:
         # the host asks (one queued ask, never the account-profile card).
-        resub = {**PLAN, "resubscribe": [{"kind": "skill", "name": "x", "hub_id": "h"}]}
+        resub = {**bound, "resubscribe": [{"kind": "skill", "name": "x", "hub_id": "h"}]}
         assert isinstance(
             await session._authorize_account_profile_write(_intent(resub)), QueuedHubPull
         )

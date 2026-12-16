@@ -30,6 +30,7 @@ from typing import Any, Callable, Mapping
 
 DEFAULT_ORG_AUTO_ENROL = True
 AUTO_ENROL_PATH = ("hub", "org", "auto_enrol")
+AUTO_SYNC_KINDS = ("team", "agent", "skill")
 
 
 def _from_values(values: Mapping[str, Any] | None) -> bool:
@@ -71,20 +72,55 @@ class TeamSubscription:
         # must not carry over to another account, tenant or hub destination.
         return config_dir / "hub" / "team-subscriptions" / f"{self.binding_key()}.json"
 
-    def enabled(self, config_dir: Path) -> bool:
+    def _read(self, config_dir: Path) -> tuple[dict[str, bool], dict[str, int]]:
+        # Keep the original on-disk `enabled` field for older team-only clients.
+        # Missing kinds inherit independently; a damaged choice is not permission.
         try:
             value = json.loads(self._path(config_dir).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return auto_enrol_enabled(config_dir)
+            return {}, {}
         except (OSError, ValueError, UnicodeError):
-            # An unreadable override is not permission to auto-import.
-            return False
-        return isinstance(value, dict) and value.get("enabled") is True
+            value = None
+        if not isinstance(value, dict) or "enabled" not in value:
+            return dict.fromkeys(AUTO_SYNC_KINDS, False), {}
+        overrides = {"team": value["enabled"] is True}
+        overrides.update({key: value[key] is True for key in ("agent", "skill") if key in value})
+        epochs = value.get("epochs")
+        return overrides, {
+            kind: epochs[kind]
+            for kind in AUTO_SYNC_KINDS
+            if isinstance(epochs, dict) and isinstance(epochs.get(kind), int)
+        }
+
+    def activation(self, config_dir: Path, kind: str) -> int:
+        """Invalidate only a newly enabled kind's healthy list, not failure backoff."""
+        return self._read(config_dir)[1].get(kind, 0)
+
+    def selection(self, config_dir: Path, *, default: bool | None = None) -> dict[str, bool]:
+        overrides, _ = self._read(config_dir)
+        if len(overrides) == len(AUTO_SYNC_KINDS):
+            return overrides
+        if default is None:
+            default = auto_enrol_enabled(config_dir)
+        return {**dict.fromkeys(AUTO_SYNC_KINDS, default), **overrides}
+
+    def enabled(self, config_dir: Path) -> bool:
+        """Legacy team-only preference, including the agent's subscription ask."""
+        return self.selection(config_dir)["team"]
 
     def set_enabled(
         self, config_dir: Path, enabled: bool, *, admit: Callable[[], bool] | None = None
     ) -> bool:
-        """Persist an explicit choice; true iff this actually turned enrol on."""
+        return self.set_selection(config_dir, {"team": enabled}, admit=admit)
+
+    def set_selection(
+        self,
+        config_dir: Path,
+        changes: Mapping[str, bool],
+        *,
+        admit: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Apply one explicit choice atomically. Wake on *any* newly enabled kind."""
         from local_operator.config_writer import config_write_lock
         from local_operator.hub_org.eligibility import _atomic_write
 
@@ -93,10 +129,19 @@ class TeamSubscription:
                 raise PermissionError("the signed-in Team account changed")
 
         with config_write_lock(config_dir):
-            was_enabled = self.enabled(config_dir)
+            overrides, epochs = self._read(config_dir)
+            default = auto_enrol_enabled(config_dir)
+            activated = [k for k, on in changes.items() if on and not overrides.get(k, default)]
+            # The worker may be a different process. Publish the invalidation
+            # with the choice, without taking the worker's network lock here.
+            for kind in activated:
+                epochs[kind] = epochs.get(kind, 0) + 1
+            # Do not materialize inherited values on a legacy team-only write.
+            overrides.update(changes)
+            team = overrides.pop("team")
             _atomic_write(
                 self._path(config_dir),
-                {"enabled": enabled},
+                {"enabled": team, **overrides, "epochs": epochs},
                 before_replace=check if admit is not None else None,
             )
-        return enabled and not was_enabled
+        return bool(activated)

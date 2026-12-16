@@ -347,6 +347,66 @@ def test_unconsented_safe_pull_writes_nothing_and_names_no_cli(
     assert not (_isolated / "skills" / "acme-style").exists()
 
 
+@pytest.mark.parametrize("inherited,selected", [(True, False), (False, True)])
+def test_private_skill_manual_pull_matches_its_own_policy(
+    _isolated, member_hub, inherited, selected
+):
+    from local_operator.hub_org.consent import standing_policy_covers
+    from local_operator.hub_org.settings import TeamSubscription
+    from tests.unit.hub_org.test_pull import _skill_doc
+
+    ConfigManager(_isolated).set_config_value("hub", {"org": {"auto_enrol": inherited}})
+    pref = TeamSubscription(member_hub.base_url, "acct", TENANT)
+    pref.set_selection(_isolated, {"agent": inherited, "skill": selected, "team": inherited})
+    member_hub.skills[SKILL_A] = _skill_doc("acme-style", "private\n")
+
+    def authorize(intent):
+        return (
+            f"auto-policy:hub_pull:{TENANT}"
+            if standing_policy_covers(_isolated, intent.plan)
+            else None
+        )
+
+    args = {"op": "org_pull", "kinds": "skill", "name": SKILL_A}
+    result, seen = _scoped_run(_isolated, args, authorize)
+    assert len(seen) == 1 and bool(result.is_error) is not selected
+    assert (_isolated / "skills" / "acme-style" / "SKILL.md").is_file() is selected
+    if not selected:
+        # Missing a host ask channel cannot turn an explicit opt-out into a grant.
+        _run(_isolated, args)
+        assert not (_isolated / "skills" / "acme-style").exists()
+
+
+def test_manual_pull_of_previously_seen_skill_needs_consent(_isolated, member_hub):
+    from tests.unit.hub_org.test_pull import _skill_doc
+
+    member_hub.skills[SKILL_A] = _skill_doc("acme-style", "private\n")
+    eligibility.update_record(
+        _isolated, lambda record: record.update(seen={TENANT: {"skill": [SKILL_A]}})
+    )
+    args = {"op": "org_pull", "kinds": "skill", "name": SKILL_A}
+    _run(_isolated, args)
+    assert not (_isolated / "skills" / "acme-style").exists()
+    result, _ = _scoped_run(_isolated, args, lambda _: "ask:confirmed")
+    assert not result.is_error and (_isolated / "skills" / "acme-style" / "SKILL.md").is_file()
+
+
+def test_stale_manual_grant_cannot_write_after_kind_is_disabled(_isolated, member_hub):
+    from local_operator.hub_org.settings import TeamSubscription
+    from tests.unit.hub_org.test_pull import _skill_doc
+
+    member_hub.skills[SKILL_A] = _skill_doc("acme-style", "private\n")
+
+    def disable(intent):
+        TeamSubscription(member_hub.base_url, "acct", TENANT).set_selection(
+            _isolated, {"agent": True, "skill": False, "team": True}
+        )
+        return f"auto-policy:hub_pull:{TENANT}"
+
+    _scoped_run(_isolated, {"op": "org_pull", "kinds": "skill"}, disable)
+    assert not (_isolated / "skills" / "acme-style").exists()
+
+
 def test_granted_safe_pull_applies(_isolated: Path, member_hub) -> None:
     from tests.unit.hub_org.test_pull import _skill_doc
 

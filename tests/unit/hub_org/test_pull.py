@@ -291,6 +291,47 @@ def test_exact_team_pulls_only_missing_named_dependencies(rig, monkeypatch) -> N
     assert rig["teams"].get_team_by_name("release-pod").manager == "release-specialist"
 
 
+@pytest.mark.parametrize("removed", [False, True])
+def test_teams_only_import_never_fetches_unrelated_or_removed_roles(rig, monkeypatch, removed):
+    from local_operator.hub_org import eligibility as el
+    from local_operator.hub_org import enrol
+    from local_operator.hub_org.settings import TeamSubscription
+
+    root, hub = rig["root"], rig["hub"]
+    hub.agents[AGENT_ID] = {
+        "name": "release-specialist",
+        "description": "d",
+        "text": "Brief.",
+        "tags": ["role"],
+    }
+    other = "12345678-1234-4234-8234-123456789012"
+    hub.agents[other] = {"name": "unrelated", "description": "d", "text": "Unrelated."}
+    hub.teams[TEAM_ID] = {
+        "id": TEAM_ID,
+        "tenant_id": TENANT,
+        "name": "release-pod",
+        "manager": "release-specialist",
+        "instructions": "Team brief",
+        "members": [],
+    }
+    monkeypatch.setattr(el, "person_client", lambda *_: (hub, "acct"))
+    el.update_record(
+        root,
+        lambda data: data.update(
+            account_id="acct",
+            base_url=hub.base_url,
+            seen={TENANT: {"agent": [AGENT_ID] if removed else []}},
+        ),
+    )
+    TeamSubscription(hub.base_url, "acct", TENANT).set_selection(
+        root, {"agent": False, "skill": False, "team": True}
+    )
+    enrol.sync_new_teams(root)
+    assert hub.downloads == ([] if removed else [AGENT_ID])
+    assert (TeamRegistry(root).get_team_by_name("release-pod") is None) == removed
+    assert (el.read_record(root) or {})["seen"][TENANT]["agent"] == [AGENT_ID]
+
+
 def test_names_filter_accepts_ids_and_names(rig) -> None:
     hub = rig["hub"]
     hub.agents[AGENT_ID] = {"name": "coder", "description": "", "text": "x"}
@@ -627,7 +668,7 @@ def test_document_skill_adopt_link_differing_keeps_every_byte(rig, allow_llm: bo
 
 
 def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(rig, monkeypatch) -> None:
-    """U1 on the unattended path: real ``enrol.sync_new_items`` → real ``pull_all``."""
+    """U1 on the unattended path: real ``enrol.sync_new_teams`` → real ``pull_all``."""
     from local_operator.hub_org import eligibility as el
     from local_operator.hub_org import enrol
 
@@ -649,7 +690,10 @@ def test_auto_enrol_adopt_link_keeps_every_byte_through_the_real_pull(rig, monke
     )
     monkeypatch.setattr(svc, "apply_items", lambda *_a, **_k: pytest.fail("enrol merged"))
 
-    enrol.sync_new_items(rig["root"], [OrgRef(TENANT, "Minerva", "member")])
+    el.update_record(
+        rig["root"], lambda data: data.update(account_id="acct", base_url=hub.base_url)
+    )
+    enrol.sync_new_teams(rig["root"])
 
     assert (folder / "SKILL.md").read_bytes() == skill_before
     assert AgentRegistry(rig["root"]).get_agent_system_prompt(local.id) == agent_before[0]

@@ -729,6 +729,7 @@ def pull_all(
     team_registry: Any = None,
     prepared_teams: PreparedTeams | None = None,
     planned_items: Sequence[CatalogueItem] | None = None,
+    discovered_items: Sequence[CatalogueItem] | None = None,
     admit: Callable[[], bool] | None = None,
     policy_commit_admit: Callable[[], bool] | None = None,
 ) -> OrgPullReport:
@@ -739,6 +740,9 @@ def pull_all(
     failure; a missing client or a failed list is an ``errors`` entry.
     ``prepared_teams`` pins execution to the host-selected items and their roster
     dependencies (already listed/resolved, in dependency order). No relisting.
+    ``discovered_items`` selects exact rows for auto-enrolment or legacy
+    non-Team ID grants without relisting or requiring revisioned documents.
+    ``planned_items`` still pins revision-bound private Team consent.
     """
 
     from local_operator.hub_org.catalogue import _remote_rows
@@ -785,14 +789,17 @@ def pull_all(
         selected = (
             planned_items
             if planned_items is not None
-            else (prepared_teams.items if prepared_teams is not None else None)
+            else (prepared_teams.items if prepared_teams is not None else discovered_items)
         )
         if selected is not None:
             for item in selected:
                 local, name, local_id = classify(
                     index_for(item.kind), item.kind, item.hub_id, item.name
                 )
-                if run.pinned and (local, local_id) != (item.local, item.local_id):
+                if (run.pinned or discovered_items is not None) and (local, local_id) != (
+                    item.local,
+                    item.local_id,
+                ):
                     # An absent row that became an unlinked local copy is now an
                     # adoption, not the write this private plan was granted for.
                     errors[item.kind] = f"local standing of {item.name!r} changed; retry the pull"
