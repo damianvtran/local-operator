@@ -308,12 +308,13 @@ def test_voice_lock_renders_without_the_eager_bundle() -> None:
             assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
             assert not any(key.startswith(f"{namespace}.") for key in bundle["messages"])
             messages = catalogues.load_catalogue(locale, namespace)
-            assert settings_io._t(wire_voice_lock.section_title()) == messages[
-                f"{namespace}.section.title"
-            ]
-            assert settings_io._t(wire_voice_lock.mode_label()) == messages[
-                f"{namespace}.mode.label"
-            ]
+            assert (
+                settings_io._t(wire_voice_lock.section_title())
+                == messages[f"{namespace}.section.title"]
+            )
+            assert (
+                settings_io._t(wire_voice_lock.mode_label()) == messages[f"{namespace}.mode.label"]
+            )
             mode_setting = settings_io.BY_KEY["stt.voice_lock.mode"]
             assert mode_setting.label == messages[f"{namespace}.mode.label"]
             assert mode_setting.help == messages[f"{namespace}.mode.help"]
