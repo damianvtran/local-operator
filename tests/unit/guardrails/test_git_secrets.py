@@ -467,7 +467,8 @@ def test_real_source_code_false_positive_regressions_pass_cleanly() -> None:
     assert scan_line_for_secret_shapes('SECRET_KEY = "k9XmP2vL8nQ4wR7zT5yB3cF6hJ1dG0sA"')
 
 
-_AUTH_LOOKUP = "vault_auth=" + 'cfg.get_object("vaultAuth") or {},'
+_AUTH_CALL = "vault_auth=" + 'cfg.get_object("vaultAuth")'
+_AUTH_LOOKUP = _AUTH_CALL + " or {},"
 _FAKE_AUTH_VALUE = "a1b2c3d4e5f6" * 2
 
 
@@ -493,6 +494,10 @@ def test_npmrc_auth_distinguishes_program_lookups_from_credentials() -> None:
         "//registry.example.org/:_authToken=" + 'cfg.read("name")',
         "vault_auth=" + f'"{_FAKE_AUTH_VALUE}"',
         "client_auth=" + f'load("{_FAKE_AUTH_VALUE}")',
+        f'{_AUTH_CALL} or "{_FAKE_AUTH_VALUE}",',
+        f'{_AUTH_CALL} or {{}} or "{_FAKE_AUTH_VALUE}",',
+        f'{_AUTH_CALL} if enabled else "{_FAKE_AUTH_VALUE}",',
+        f'{_AUTH_LOOKUP} "{_FAKE_AUTH_VALUE}"',
         f"{_AUTH_LOOKUP} {bare}",
         f"{scoped} {_AUTH_LOOKUP}",
         "client_auth=" + f'cfg.read("user"),"{scoped}"',
@@ -500,6 +505,29 @@ def test_npmrc_auth_distinguishes_program_lookups_from_credentials() -> None:
         assert shape in scan_line_for_secret_shapes(entry)
     mixed = f'{_AUTH_LOOKUP} api_key="{_FAKE_AUTH_VALUE}"'
     assert scan_line_for_secret_shapes(mixed) == ["api-key-assignment"]
+
+
+@pytest.mark.parametrize("literal_default", [False, True])
+def test_auth_lookup_default_in_explicit_and_staged_commits(
+    tmp_path: Path, literal_default: bool
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    # Use the tracked file before staging so the first check only sees the
+    # added snippet through the explicit path, the second only via the diff.
+    path = repo / "README.md"
+    fallback = f'"{_FAKE_AUTH_VALUE}"' if literal_default else "{}"
+    path.write_text(f"# Demo\nconfigure(\n    {_AUTH_CALL} or {fallback},\n)\n", encoding="utf-8")
+    cmd = 'git commit -m "add config"'
+    explicit = check_git_secret_leak(f"{cmd} -- {path.name}", cwd=str(repo))
+    _git(repo, "add", path.name)
+    staged = check_git_secret_leak(cmd, cwd=str(repo))
+    for hit in (explicit, staged):
+        if literal_default:
+            assert hit is not None
+            assert "README.md:3 (npmrc-auth-token)" in hit[0]
+            assert _FAKE_AUTH_VALUE not in hit[0]
+        else:
+            assert hit is None
 
 
 @pytest.mark.parametrize("with_literal", [False, True])
