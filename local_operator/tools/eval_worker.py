@@ -57,6 +57,7 @@ import json
 import os
 import reprlib
 import shlex
+import site
 import stat
 import subprocess
 import sys
@@ -64,7 +65,7 @@ import threading
 import traceback
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 # The one mask policy, for the streaming frames. ``redaction_shapes`` is
@@ -1934,6 +1935,162 @@ def _variables_delete(request_id: Any, namespace: dict[str, Any], key: str) -> d
     return {"id": request_id, "ok": True}
 
 
+#: Opt-out environment variable disabling tail discovery of workspace/host
+#: ``site-packages`` directories in ``eval`` cells (for strict-isolation tests).
+_DISABLE_EXTRA_SITE_PACKAGES_ENV = "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES"
+
+
+def _safe_realpath(path: str) -> str:
+    """Resolve ``path`` canonically without raising on broken links or OS errors."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+def _venv_site_packages(venv_dir: str, py_xy: str, *, is_windows: bool) -> str:
+    """Return the exact-ABI ``site-packages`` path inside ``venv_dir``."""
+    if is_windows:
+        return os.path.join(venv_dir, "Lib", "site-packages")
+    return os.path.join(venv_dir, "lib", py_xy, "site-packages")
+
+
+def _discover_extra_site_packages(
+    *,
+    cwd: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    version_info: tuple[int, int] | None = None,
+    prefix: str | None = None,
+    base_prefix: str | None = None,
+    is_windows: bool | None = None,
+    user_site: str | None = None,
+    existing_sys_path: Sequence[str] | None = None,
+) -> list[str]:
+    """Discover existing workspace/host ``site-packages`` matching this Python X.Y ABI.
+
+    Returns deduplicated existing directories not already present in
+    ``existing_sys_path``, strictly ordered for tail-appending to ``sys.path``
+    so ``lop``'s own stdlib, protocol, and venv packages always win precedence:
+
+    1. Active ``VIRTUAL_ENV`` (when different from ``sys.prefix``).
+    2. Workspace venv (``<cwd>/.venv`` and ``<cwd>/venv``, when different from ``sys.prefix``).
+    3. Host user & system ``pythonX.Y`` site/dist-packages (plus Debian/Ubuntu's
+       PEP 3149 ABI-tagged ``/usr/lib/python3/dist-packages``) when running
+       inside a virtualenv (``sys.prefix != sys.base_prefix``).
+    """
+    env = os.environ if environ is None else environ
+    if str(env.get(_DISABLE_EXTRA_SITE_PACKAGES_ENV, "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return []
+
+    major, minor = (
+        (sys.version_info[0], sys.version_info[1]) if version_info is None else version_info
+    )
+    py_xy = f"python{major}.{minor}"
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    cur_prefix = sys.prefix if prefix is None else prefix
+    cur_base_prefix = sys.base_prefix if base_prefix is None else base_prefix
+    real_prefix = _safe_realpath(cur_prefix) if cur_prefix else ""
+    real_base_prefix = _safe_realpath(cur_base_prefix) if cur_base_prefix else ""
+
+    if cwd is None:
+        try:
+            work_cwd = os.getcwd()
+        except OSError:
+            work_cwd = ""
+    else:
+        work_cwd = cwd
+
+    candidates: list[str] = []
+
+    # 1. Active VIRTUAL_ENV (if set and distinct from this worker's sys.prefix).
+    env_venv = str(env.get("VIRTUAL_ENV") or "").strip()
+    if env_venv and _safe_realpath(env_venv) != real_prefix:
+        candidates.append(_venv_site_packages(env_venv, py_xy, is_windows=win))
+
+    # 2. Workspace venvs (<cwd>/.venv, <cwd>/venv) distinct from sys.prefix.
+    if work_cwd:
+        for venv_name in (".venv", "venv"):
+            venv_dir = os.path.join(work_cwd, venv_name)
+            if _safe_realpath(venv_dir) != real_prefix:
+                candidates.append(_venv_site_packages(venv_dir, py_xy, is_windows=win))
+
+    # 3. Host user & system X.Y site/dist-packages when running in a virtualenv.
+    if real_prefix and real_base_prefix and real_prefix != real_base_prefix:
+        resolved_user_site = user_site
+        if resolved_user_site is None and (major, minor) == (
+            sys.version_info[0],
+            sys.version_info[1],
+        ):
+            try:
+                resolved_user_site = site.getusersitepackages()
+            except Exception:  # noqa: BLE001 — best-effort host discovery
+                resolved_user_site = ""
+        if resolved_user_site:
+            candidates.append(resolved_user_site)
+        if not win:
+            try:
+                home_dir = os.path.expanduser("~")
+            except Exception:  # noqa: BLE001
+                home_dir = ""
+            if home_dir and home_dir != "~":
+                candidates.append(os.path.join(home_dir, ".local", "lib", py_xy, "site-packages"))
+            candidates.extend(
+                [
+                    f"/usr/local/lib/{py_xy}/dist-packages",
+                    f"/usr/local/lib/{py_xy}/site-packages",
+                    f"/usr/lib/{py_xy}/dist-packages",
+                    f"/usr/lib/{py_xy}/site-packages",
+                    "/usr/lib/python3/dist-packages",
+                    os.path.join(cur_base_prefix, "lib", py_xy, "site-packages"),
+                ]
+            )
+        else:
+            candidates.append(os.path.join(cur_base_prefix, "Lib", "site-packages"))
+
+    seen_real: set[str] = set()
+    for existing in sys.path if existing_sys_path is None else existing_sys_path:
+        if existing:
+            seen_real.add(_safe_realpath(existing))
+
+    discovered: list[str] = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            if not os.path.isdir(candidate):
+                continue
+        except OSError:
+            continue
+        real_cand = _safe_realpath(candidate)
+        if real_cand in seen_real:
+            continue
+        seen_real.add(real_cand)
+        discovered.append(candidate)
+    return discovered
+
+
+def _enable_extra_site_packages() -> None:
+    """Append discovered workspace/host ``site-packages`` to the tail of ``sys.path``.
+
+    Called ONCE during kernel startup AFTER all ``local_operator`` protocol
+    imports have completed and ``_enable_cwd_imports()`` has run. Tail-appending
+    guarantees ``lop``'s own stdlib, protocol, and venv packages always win
+    precedence and can never be shadowed, while letting user ``eval`` cells
+    import packages installed in a workspace ``.venv`` or the host system Python.
+    """
+    try:
+        extras = _discover_extra_site_packages()
+    except Exception:  # noqa: BLE001 — discovery must never break kernel startup
+        return
+    for entry in extras:
+        if entry not in sys.path:
+            sys.path.append(entry)
+
+
 def _enable_cwd_imports() -> None:
     """Put the worker's cwd back on ``sys.path`` for USER code.
 
@@ -2100,6 +2257,7 @@ def main() -> None:
     the process. Either ending is normal from this side: the tool owns the
     lifecycle (idle reaping, LRU eviction, timeout kill)."""
     _enable_cwd_imports()
+    _enable_extra_site_packages()
     _install_scrub_channel()
     namespace: dict[str, Any] = {
         "__name__": "__eval__",

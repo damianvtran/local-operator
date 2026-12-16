@@ -5198,3 +5198,243 @@ async def test_gen16_1_step230_coarse_mtime_write_after_screenshot_still_fires(
     tel = sess.completion_verification_telemetry
     assert tel["visual_gate_triggered_count"] == 1
     assert tel["visual_gate_paths"] == ["slide_preview.png"]
+
+
+# ---------------------------------------------------------------------------
+# Gen 17: Pre-Mutation OOXML Backups, Adaptive Budget & Scratch-Workbook FP Fix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 17 Pillar 1 end-to-end: on a workspace session with a real
+    ``sessions/<id>/`` scratchpad, wiping 4 template slides:
+    - preserves a pristine backup under ``<scratchpad>/.pre_mutation_backups/``
+      (never inside the user's workspace);
+    - surfaces the backup path inside Step 2.25's remediation prompt;
+    - expands the Step 2.25 repair budget adaptively to 16 requests (4 wiped slides);
+    - deletes ``.pre_mutation_backups/`` cleanly on ``session.dispose()``."""
+    import asyncio
+    import zipfile
+
+    from local_operator.harness.artifact_ledger import PRE_MUTATION_BACKUP_DIRNAME
+
+    del config_dir
+    ws = tmp_path / "ws_gen17_pptx"
+    (ws / "Desktop").mkdir(parents=True)
+    deck_path = ws / "Desktop" / "board_deck.pptx"
+
+    def _shape_xml(sid: int, name: str, text: str) -> str:
+        return (
+            "<p:sp>"
+            f'<p:nvSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            f"<a:p><a:r><a:t>{text}</a:t></a:r></a:p>"
+            "</p:txBody></p:sp>"
+        )
+
+    def _write_deck(path: Path, slides: list[str]) -> None:
+        sld_ids = "".join(
+            f'<p:sldId id="{256 + i}" r:id="rId{i}"/>' for i in range(1, len(slides) + 1)
+        )
+        rels = "".join(
+            f'<Relationship Id="rId{i}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            f'Target="slides/slide{i}.xml"/>'
+            for i in range(1, len(slides) + 1)
+        )
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(
+                "ppt/presentation.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<p:presentation "
+                'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                f"<p:sldIdLst>{sld_ids}</p:sldIdLst></p:presentation>",
+            )
+            zf.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<Relationships "
+                'xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f"{rels}</Relationships>",
+            )
+            for idx, body in enumerate(slides, start=1):
+                zf.writestr(
+                    f"ppt/slides/slide{idx}.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    f"<p:cSld><p:spTree>{body}</p:spTree></p:cSld></p:sld>",
+                )
+
+    rich_slide = "".join(_shape_xml(i + 2, f"Card{i}", f"Metric {i}") for i in range(6))
+    _write_deck(deck_path, [rich_slide] * 4)
+    pristine_bytes = deck_path.read_bytes()
+
+    async def bash_wipe(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        wiped_slide = _shape_xml(2, "Blank", "Wiped")
+        _write_deck(deck_path, [wiped_slide] * 4)
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="wiped")]
+        )
+
+    observed_gate_prompt = ""
+    observed_budget_limit = 0
+    step = 0
+    sess_holder: list[Session] = []
+
+    def reply(req: ChatRequest) -> list[Any]:
+        nonlocal step, observed_gate_prompt, observed_budget_limit
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "bash",
+                {"command": "python3 rebuild.py -o Desktop/board_deck.pptx"},
+                call_id="g17-1",
+            )
+        if step == 2:
+            return _usage_text_turn("Updated Desktop/board_deck.pptx.")
+        if step == 3:
+            observed_gate_prompt = _last_user_text(req)
+            if sess_holder and sess_holder[0]._turn_integrity_gate_budget is not None:
+                observed_budget_limit = sess_holder[0]._turn_integrity_gate_budget.max_requests
+            return _usage_text_turn("Restored slides from backup copy.")
+        if step == 4:
+            # Step 2.30 visual inspection gate runs cleanly after Step 2.25 finishes.
+            return _usage_text_turn("Visually verified restored slides.")
+        raise AssertionError(f"Unexpected step {step}")
+
+    # Place transcript under ``sessions/<id>`` so ``_scratchpad_dir()`` is active!
+    sess_dir = tmp_path / "sessions" / "sess-gen17-backup"
+    sess = _make_session(
+        sess_dir,
+        _ScopedTreeStream(reply),
+        tools=[
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_wipe,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="read",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=lambda cid, *_a, **_kw: asyncio.sleep(
+                    0,
+                    result=ToolResult(
+                        tool_call_id=cid, tool_name="read", content=[TextContent(text="ok")]
+                    ),
+                ),
+            ),
+        ],
+        cwd=ws,
+    )
+    sess_holder.append(sess)
+    sess.set_completion_verification("auto", strategy="deterministic")
+    backup_dir = sess_dir / "scratchpad" / PRE_MUTATION_BACKUP_DIRNAME
+    try:
+        await sess.prompt("Update Desktop/board_deck.pptx in place.")
+        assert step == 4
+        assert observed_budget_limit == 16
+        assert "Original pre-mutation template copy preserved at " in observed_gate_prompt
+        assert str(backup_dir) in observed_gate_prompt
+        assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+        assert backup_dir.is_dir()
+        backup_files = list(backup_dir.iterdir())
+        assert len(backup_files) == 1
+        assert backup_files[0].read_bytes() == pristine_bytes
+    finally:
+        await sess.dispose()
+
+    # Session close cleanly deletes .pre_mutation_backups while keeping workspace intact.
+    assert not backup_dir.exists()
+    assert deck_path.is_file()
+
+
+def test_gen17_step225_scratch_workbook_fp_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 17 Pillar 1: brand-new intermediate workbooks like ``x/out/stage1.xlsx``
+    produce 0 FP when ``Desktop/FY26_GTM_Planning_Model_Broken.xlsx`` is modified
+    in place, while the in-place deliverable and any named brand-new workbook
+    STILL block on ``XLSX_FORMULA_CACHE_STALE``."""
+    import shutil
+
+    from local_operator.harness.artifact_integrity import capture_structural_fingerprint
+    from local_operator.session.session import _run_step225_checks_sync
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
+
+    ws = tmp_path / "ws_scratch_xlsx"
+    (ws / "Desktop").mkdir(parents=True)
+    (ws / "x" / "out").mkdir(parents=True)
+
+    cached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>A1*2</f><v>20</v></c></row>'
+    uncached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>A1*2</f></c></row>'
+
+    primary = ws / "Desktop" / "FY26_GTM_Planning_Model_Broken.xlsx"
+    _make_xlsx(primary, sheets=[("Model", _sheet_xml(cached_rows))])
+    pre_primary = capture_structural_fingerprint(primary)
+    assert pre_primary is not None
+
+    # Scratch intermediate workbook with uncached formulas (brand new, pre_fp is None).
+    stage1 = ws / "x" / "out" / "stage1.xlsx"
+    _make_xlsx(stage1, sheets=[("Model", _sheet_xml(uncached_rows))])
+
+    # Case 1: Primary edited in place cleanly (cached), scratch stage1.xlsx left uncached -> 0 FP!
+    ib1, sb1, gb1 = _run_step225_checks_sync(
+        candidate_entries=[(str(stage1), stage1), (str(primary), primary)],
+        cwd=ws,
+        pre_fingerprints={str(primary): pre_primary},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+        request_text="Fix Desktop/FY26_GTM_Planning_Model_Broken.xlsx in place.",
+        final_text="Recalculated and saved Desktop/FY26_GTM_Planning_Model_Broken.xlsx.",
+    )
+    assert ib1 == [] and sb1 == [] and gb1 == []
+
+    # Case 2: Primary itself is left uncached -> STILL blocks in struct_blocking,
+    # while stage1.xlsx stays excluded from integrity_blocking!
+    _make_xlsx(primary, sheets=[("Model", _sheet_xml(uncached_rows))])
+    ib2, sb2, gb2 = _run_step225_checks_sync(
+        candidate_entries=[(str(stage1), stage1), (str(primary), primary)],
+        cwd=ws,
+        pre_fingerprints={str(primary): pre_primary},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+        request_text="Fix Desktop/FY26_GTM_Planning_Model_Broken.xlsx in place.",
+        final_text="Updated Desktop/FY26_GTM_Planning_Model_Broken.xlsx.",
+    )
+    assert ib2 == []
+    assert [f.code for f in sb2] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert sb2[0].path == str(primary)
+    assert gb2 == []
+
+    # Case 3: Brand-new workbook explicitly named in final_text STILL blocks!
+    ib3, sb3, gb3 = _run_step225_checks_sync(
+        candidate_entries=[(str(stage1), stage1)],
+        cwd=ws,
+        pre_fingerprints={},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+        request_text="Create the staged model.",
+        final_text="Saved the final workbook to x/out/stage1.xlsx.",
+    )
+    assert [f.code for f in ib3] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert sb3 == [] and gb3 == []

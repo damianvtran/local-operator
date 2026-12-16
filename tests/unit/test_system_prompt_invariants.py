@@ -298,9 +298,10 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     assert "for requests with 3+ distinct requirements" not in queued
     assert (
         "Claim success only when observable; otherwise state the uncertainty. "
-        "End multi-step tasks with one fast check confirming every requested "
-        "output path, exact constraint, and rendered visual state matches the "
-        "request before finishing."
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
     ) in queued
     assert "On selection/optimization, compare all viable candidates" not in queued
 
@@ -316,6 +317,7 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     )
     assert "Inspect rendered visuals." not in no_ws
     assert "End multi-step tasks with one fast check" not in no_ws
+    assert "Before finishing multi-step work" not in no_ws
     assert "compare all viable candidates" not in no_ws
     assert "fully diff saved deliverables" not in no_ws
     assert "6+ items or long multi-stage work" not in no_ws

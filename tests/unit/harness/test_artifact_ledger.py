@@ -1849,3 +1849,146 @@ def test_readonly_inspection_after_external_mtime_bump_does_not_retrigger_step23
     )
     assert ledger.mutated_file_seqs["model.xlsx"] == 6
     assert ledger.mutated_file_seqs["model.xlsx"] > ledger.last_image_inspection_seq
+
+
+def _write_minimal_pptx(path: Path, title: str = "Deck") -> Path:
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "ppt/presentation.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+            "</p:presentation>",
+        )
+        zf.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            'Target="slides/slide1.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<p:cSld><p:spTree>"
+            '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            "<p:grpSpPr/>"
+            "<p:sp>"
+            '<p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            f"<a:p><a:r><a:t>{title}</a:t></a:r></a:p>"
+            "</p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:sld>",
+        )
+    return path
+
+
+def test_pre_mutation_ooxml_backups_bounded_collision_free_and_cleaned_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 17 Pillar 1: pre-mutation OOXML backups live strictly under
+    ``<scratchpad_dir>/.pre_mutation_backups``, never in workspace/Desktop, are
+    capped at 4 files & <=25 MiB, avoid same-basename collisions across subdirs,
+    swallow OSError cleanly, and are removed by ``ledger.clear()``."""
+    import shutil
+
+    from local_operator.harness.artifact_ledger import (
+        PRE_MUTATION_BACKUP_DIRNAME,
+        PRE_MUTATION_BACKUP_MAX_COUNT,
+    )
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    scratchpad = tmp_path / "sessions" / "sess-1" / "scratchpad"
+    scratchpad.mkdir(parents=True)
+
+    # Identically named decks in different subdirs + 3 more decks + a .tex file.
+    deck_a = _write_minimal_pptx(ws / "Desktop" / "deck.pptx", "Deck A")
+    deck_b = _write_minimal_pptx(ws / "Documents" / "deck.pptx", "Deck B")
+    deck_c = _write_minimal_pptx(ws / "Documents" / "deck_c.pptx", "Deck C")
+    deck_d = _write_minimal_pptx(ws / "Documents" / "deck_d.pptx", "Deck D")
+    deck_e = _write_minimal_pptx(ws / "Documents" / "deck_e.pptx", "Deck E")
+    tex_file = ws / "Documents" / "paper.tex"
+    tex_file.write_text(r"\begin{itemize}\item One\end{itemize}", encoding="utf-8")
+
+    # 1. capture_workspace_baseline backs up at most 4 OOXML files (skipping .tex)
+    #    and writes NOTHING inside ws/.
+    backups_out: dict[str, Path] = {}
+    backup_dir = scratchpad / PRE_MUTATION_BACKUP_DIRNAME
+    _stats, fps = capture_workspace_baseline(
+        ws,
+        max_entries=500,
+        max_wall_ms=500.0,
+        backup_dir=backup_dir,
+        backups_out=backups_out,
+    )
+    assert len(fps) == 6
+    assert len(backups_out) == PRE_MUTATION_BACKUP_MAX_COUNT == 4
+    assert not any(k.endswith(".tex") for k in backups_out)
+    # Identically named Desktop/deck.pptx and Documents/deck.pptx get distinct files.
+    canon_a = os.path.realpath(str(deck_a))
+    canon_b = os.path.realpath(str(deck_b))
+    assert canon_a in backups_out and canon_b in backups_out
+    assert backups_out[canon_a] != backups_out[canon_b]
+    assert backups_out[canon_a].read_bytes() == deck_a.read_bytes()
+    assert backups_out[canon_b].read_bytes() == deck_b.read_bytes()
+    assert backups_out[canon_a].parent == backup_dir
+    assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+
+    # 2. Size guard: files exceeding max_backup_bytes are skipped cleanly.
+    oversized_out: dict[str, Path] = {}
+    capture_workspace_baseline(
+        ws,
+        max_entries=500,
+        max_wall_ms=500.0,
+        backup_dir=scratchpad / "tiny_check" / PRE_MUTATION_BACKUP_DIRNAME,
+        backups_out=oversized_out,
+        max_backup_bytes=10,
+    )
+    assert oversized_out == {}
+
+    # 3. ExecutionArtifactLedger with scratchpad_dir=None NEVER creates backups.
+    no_pad_ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=None)
+    assert no_pad_ledger.capture_pre_mutation_fingerprint("Desktop/deck.pptx") is not None
+    assert no_pad_ledger.pre_mutation_backups == {}
+    assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+
+    # 4. Lazy capture via ExecutionArtifactLedger deduplicates, enforces cap=4,
+    #    and clears cleanly on ledger.clear() while leaving scratchpad itself intact.
+    ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratchpad)
+    for rel in (
+        "Desktop/deck.pptx",
+        "Desktop/deck.pptx",  # duplicate -> skipped
+        "Documents/deck.pptx",
+        "Documents/deck_c.pptx",
+        "Documents/deck_d.pptx",
+        "Documents/deck_e.pptx",  # 5th -> skipped due to cap=4
+    ):
+        ledger.capture_pre_mutation_fingerprint(rel)
+    assert len(ledger.pre_mutation_backups) == 4
+    assert os.path.realpath(str(deck_e)) not in ledger.pre_mutation_backups
+    assert backup_dir.is_dir()
+
+    ledger.clear()
+    assert ledger.pre_mutation_backups == {}
+    assert not backup_dir.exists()
+    assert scratchpad.is_dir()
+    assert deck_a.is_file() and deck_c.is_file() and deck_d.is_file()
+
+    # 5. Disk copy OSError is swallowed cleanly without breaking fingerprinting.
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(shutil, "copy2", _boom)
+    err_ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratchpad)
+    fp = err_ledger.capture_pre_mutation_fingerprint("Desktop/deck.pptx")
+    assert fp is not None and fp.kind == "pptx"
+    assert err_ledger.pre_mutation_backups == {}

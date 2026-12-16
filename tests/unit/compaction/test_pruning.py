@@ -1394,20 +1394,34 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     openai_gpt6 = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
     openai_device_gpt6 = types.SimpleNamespace(provider="openai-device", model_id="gpt-6.2-sol")
     openai_api_key_gpt6 = types.SimpleNamespace(provider="openai-api-key", model_id="gpt-6.2-sol")
-    openrouter_model = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+    openrouter_openai_sol = types.SimpleNamespace(
+        provider="openrouter", model_id="openai/gpt-6.2-sol"
+    )
+    openrouter_openai_4o = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-4o")
+    openrouter_anthropic = types.SimpleNamespace(
+        provider="openrouter", model_id="anthropic/claude-sonnet-5-5"
+    )
     deepseek_v4 = types.SimpleNamespace(provider="deepseek", model_id="deepseek-flash")
 
-    # Provider image limits: OpenAI >=400k gets 500; Anthropic/unknown <1M stays 100; >=1M gets 600.
+    # Provider image limits: OpenAI (direct or aggregator openai/*) >=400k gets 500;
+    # non-OpenAI / small-window / unknown <1M stays 100; >=1M gets 600.
     assert provider_image_limit(872_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(1_050_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(872_000, model=openai_device_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
     assert provider_image_limit(872_000, model=openai_api_key_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(872_000, model=openrouter_openai_sol) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert (
+        provider_image_limit(1_050_000, model=openrouter_openai_sol) == PROVIDER_IMAGE_LIMIT_OPENAI
+    )
+    assert provider_image_limit(128_000, model=openrouter_openai_4o) == 100
+    assert provider_image_limit(399_999, model=openrouter_openai_sol) == 100
     assert provider_image_limit(200_000, model=openai_gpt6) == 100
     assert provider_image_limit(399_999, model=openai_gpt6) == 100
     assert provider_image_limit(872_000, model=anthropic_sonnet) == 100
-    assert provider_image_limit(872_000, model=openrouter_model) == 100
+    assert provider_image_limit(872_000, model=openrouter_anthropic) == 100
     assert provider_image_limit(872_000) == 100
     assert provider_image_limit(1_000_000, model=anthropic_sonnet) == 600
+    assert provider_image_limit(1_000_000, model=openrouter_anthropic) == 600
 
     large_expected = (
         STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES,
@@ -1464,6 +1478,18 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     )
     assert (
         stale_flush_ceilings_for_route(
+            model=openrouter_openai_sol, context_window=872_000, cache_read_to_write_ratio=0.04
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openrouter_openai_sol, context_window=1_050_000, cache_read_to_write_ratio=0.04
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
             model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
         )
         == large_expected
@@ -1507,10 +1533,22 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     )
     assert (
         stale_flush_ceilings_for_route(
-            model=openrouter_model, context_window=872_000, cache_read_to_write_ratio=0.05
+            model=openrouter_anthropic, context_window=872_000, cache_read_to_write_ratio=0.05
         )
         == small_hd_expected
     )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openrouter_openai_sol, context_window=200_000, cache_read_to_write_ratio=0.04
+        )
+        == small_hd_expected
+    )
+    assert stale_flush_ceilings_for_route(
+        model=openrouter_openai_4o, context_window=128_000, cache_read_to_write_ratio=0.04
+    ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
+    assert stale_flush_ceilings_for_route(
+        model=openrouter_openai_sol, context_window=1_050_000, cache_read_to_write_ratio=None
+    ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
     assert (
         stale_flush_ceilings_for_route(
             model=None, context_window=872_000, cache_read_to_write_ratio=0.05
@@ -1739,6 +1777,10 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
     anthropic_1m = types.SimpleNamespace(provider="anthropic", model_id="claude-sonnet-5-5")
     openai_sol = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
     openrouter_sol = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
+    openrouter_4o = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-4o")
+    openrouter_anthropic = types.SimpleNamespace(
+        provider="openrouter", model_id="anthropic/claude-sonnet-5-5"
+    )
 
     # Verified >=10x large-window routes -> 0.85.
     assert (
@@ -1755,6 +1797,18 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
     )
     assert (
         stale_flush_wire_trigger_share_for_route(
+            model=openrouter_sol, context_window=872_000, cache_read_to_write_ratio=0.04
+        )
+        == 0.85
+    )
+    assert (
+        stale_flush_wire_trigger_share_for_route(
+            model=openrouter_sol, context_window=1_050_000, cache_read_to_write_ratio=0.04
+        )
+        == 0.85
+    )
+    assert (
+        stale_flush_wire_trigger_share_for_route(
             model=openrouter_sol, context_window=1_050_000, cache_read_to_write_ratio=0.10
         )
         == 0.85
@@ -1764,7 +1818,10 @@ def test_stale_flush_wire_trigger_share_for_route_and_wire_ceiling():
     for model, window, ratio in (
         (anthropic_1m, 200_000, 0.08),
         (anthropic_1m, 872_000, 0.08),
-        (openrouter_sol, 872_000, 0.05),
+        (openrouter_anthropic, 872_000, 0.05),
+        (openrouter_4o, 128_000, 0.04),
+        (openrouter_sol, 399_999, 0.04),
+        (openrouter_sol, 1_050_000, None),
         (openai_sol, 200_000, 0.05),
         (anthropic_1m, 1_000_000, None),
         (anthropic_1m, 1_000_000, 0.25),

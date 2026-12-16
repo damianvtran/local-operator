@@ -372,6 +372,7 @@ class IntegrityFinding:
     message: str = ""
     remediation_hint: str = ""
     blocking: bool = True
+    affected_count: int = 0
 
 
 @dataclass
@@ -4041,6 +4042,7 @@ def check_structural_preservation(
     pre: StructuralFingerprint,
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    backup_path: Path | None = None,
 ) -> list[IntegrityFinding]:
     """Diff a mutated artifact against its pre-mutation :class:`StructuralFingerprint`.
 
@@ -4052,6 +4054,19 @@ def check_structural_preservation(
     post = capture_structural_fingerprint(target, max_file_bytes=max_file_bytes)
     if post is None or post.kind != pre.kind:
         return []
+
+    backup_hint_suffix = ""
+    if backup_path is not None:
+        try:
+            backup_file = Path(backup_path)
+            if backup_file.is_file():
+                backup_hint_suffix = (  # i18n: ignore model-facing prompt
+                    f" Original pre-mutation template copy preserved at {backup_file} — "
+                    "copy/extract untouched slides or charts from it and edit existing "
+                    "XML shapes/data in place."
+                )
+        except OSError:
+            backup_hint_suffix = ""
 
     findings: list[IntegrityFinding] = []
 
@@ -4095,8 +4110,10 @@ def check_structural_preservation(
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the original presentation template and update slide text/data "
                         "in place without wiping template shapes, charts, or images."
+                        f"{backup_hint_suffix}"
                     ),
                     blocking=True,
+                    affected_count=len(affected),
                 )
             )
             template_wiped_emitted = True
@@ -4172,8 +4189,10 @@ def check_structural_preservation(
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the original template slides and edit existing shapes in place "
                         "instead of clearing slide spTrees and redrawing shapes from scratch."
+                        f"{backup_hint_suffix}"
                     ),
                     blocking=True,
+                    affected_count=len(rebuilt_slides),
                 )
             )
 
@@ -4212,8 +4231,10 @@ def check_structural_preservation(
                     "Preserve and update the native PowerPoint chart XML "
                     "(ppt/charts/chart*.xml) in place rather than deleting it or redrawing "
                     "it with raw shapes or polygons."
+                    f"{backup_hint_suffix}"
                 ),
                 blocking=True,
+                affected_count=pre.total_charts - post.total_charts,
             )
         )
 
@@ -4288,8 +4309,10 @@ def check_structural_preservation(
                 remediation_hint=(  # i18n: ignore model-facing prompt
                     "Preserve existing workbook charts when editing spreadsheets in place "
                     "(avoid saves that silently drop xl/charts/ XML parts)."
+                    f"{backup_hint_suffix}"
                 ),
                 blocking=all_dropped,
+                affected_count=pre.total_charts - post.total_charts,
             )
         )
 
@@ -4305,6 +4328,148 @@ def check_structural_preservation(
         )
 
     return findings
+
+
+#: Blocking structural defect codes that qualify for adaptive Step 2.25 repair
+#: budget expansion on multi-slide/multi-chart template restorations.
+_ADAPTIVE_STRUCTURAL_CODES: frozenset[str] = frozenset(
+    {"PPTX_TEMPLATE_WIPED", "PPTX_CHART_DROPPED", "XLSX_CHART_DROPPED"}
+)
+_WIPED_SLIDE_MSG_RE = re.compile(r"\bon\s+(\d+)/\d+\s+slide(?:\(s\)|s)?\b", re.IGNORECASE)
+_SLIDE_LOC_RE = re.compile(r"\bSlide\s+\d+\b", re.IGNORECASE)
+
+#: Staging/intermediate stem or workspace-relative parent directory token pattern
+#: for brand-new scratch-workbook ``XLSX_FORMULA_CACHE_STALE`` FP exclusion.
+_SCRATCH_WORKBOOK_TOKEN_RE = re.compile(
+    r"^(?:stage\d*|tmp\d*|temp\d*|backups?|work|intermediate|drafts?|out|scratch)$",
+    re.IGNORECASE,
+)
+
+
+def _wiped_slide_count(finding: Any) -> int:
+    """Extract wiped-slide count for a ``PPTX_TEMPLATE_WIPED`` finding."""
+    count = int(getattr(finding, "affected_count", 0) or 0)
+    if count > 0:
+        return count
+    msg = str(getattr(finding, "message", "") or "")
+    match = _WIPED_SLIDE_MSG_RE.search(msg)
+    if match is not None:
+        return int(match.group(1))
+    loc = str(getattr(finding, "location", "") or "")
+    return len(_SLIDE_LOC_RE.findall(loc))
+
+
+def compute_step225_repair_budget(
+    blocking_findings: Sequence[Any],
+    *,
+    base_requests: int = 12,
+    max_requests: int = 18,
+) -> int:
+    """Compute adaptive Step 2.25 repair request budget for structural wipes.
+
+    Keeps ``base_requests`` (12) for all normal findings (syntax errors, stale
+    caches, 1-2 wiped slides, or a single dropped chart). Expands cleanly up to
+    ``max_requests`` (18) only when multi-slide template wipes (3+ slides ->
+    14, 16, 18) or >=2 distinct blocking structural findings (at least 16)
+    require multi-step XML extraction and visual re-verification.
+    """
+    budget = base_requests
+    wiped_slides = 0
+    distinct_structural_codes_and_paths: set[tuple[str, str]] = set()
+    structural_count = 0
+    for finding in blocking_findings:
+        if not bool(getattr(finding, "blocking", True)):
+            continue
+        code = str(getattr(finding, "code", "") or "")
+        if code in _ADAPTIVE_STRUCTURAL_CODES:
+            structural_count += 1
+            distinct_structural_codes_and_paths.add((code, str(getattr(finding, "path", "") or "")))
+        if code == "PPTX_TEMPLATE_WIPED":
+            wiped_slides += _wiped_slide_count(finding)
+
+    if wiped_slides >= 3:
+        budget = max(budget, min(max_requests, base_requests + 2 * (wiped_slides - 2)))
+    if len(distinct_structural_codes_and_paths) >= 2 or structural_count >= 2:
+        budget = max(budget, min(max_requests, base_requests + 4))
+    return budget
+
+
+def _xlsx_path_mentioned_in_texts(
+    resolved: Path,
+    *,
+    cwd: Path | None,
+    request_text: str,
+    final_text: str,
+) -> bool:
+    """Return True when ``resolved``'s basename or workspace-relative path appears in text."""
+    combined = f"{request_text or ''}\n{final_text or ''}".lower()
+    if not combined.strip():
+        return False
+    basename = resolved.name.lower()
+    if basename and basename in combined:
+        return True
+    if cwd is not None:
+        try:
+            real_base = Path(os.path.realpath(str(cwd.expanduser())))
+            real_path = Path(os.path.realpath(str(resolved)))
+            rel_posix = real_path.relative_to(real_base).as_posix().lower()
+            if rel_posix and (rel_posix in combined or rel_posix.replace("/", "\\") in combined):
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _matches_scratch_workbook_name_or_dir(resolved: Path, *, cwd: Path | None) -> bool:
+    """Return True when a brand-new workbook's stem or workspace-relative parent is scratch."""
+    stem_tokens = [tok for tok in re.split(r"[^a-z0-9]+", resolved.stem.lower()) if tok]
+    if any(_SCRATCH_WORKBOOK_TOKEN_RE.fullmatch(tok) for tok in stem_tokens):
+        return True
+    parent_segments: tuple[str, ...] = ()
+    if cwd is not None:
+        try:
+            real_base = Path(os.path.realpath(str(cwd.expanduser())))
+            real_path = Path(os.path.realpath(str(resolved)))
+            rel = real_path.relative_to(real_base)
+            parent_segments = rel.parts[:-1]
+        except (OSError, ValueError):
+            parent_segments = (resolved.parent.name,) if resolved.parent.name else ()
+    elif resolved.parent.name:
+        parent_segments = (resolved.parent.name,)
+    for segment in parent_segments:
+        seg_tokens = [tok for tok in re.split(r"[^a-z0-9]+", segment.lower()) if tok]
+        if any(_SCRATCH_WORKBOOK_TOKEN_RE.fullmatch(tok) for tok in seg_tokens):
+            return True
+    return False
+
+
+def is_scratch_xlsx_for_cache_check(
+    resolved: Path,
+    *,
+    cwd: Path | None = None,
+    request_text: str = "",
+    final_text: str = "",
+    has_other_primary_xlsx: bool = False,
+) -> bool:
+    """Return True when a brand-new (``pre_fp is None``) workbook is an intermediate scratch file.
+
+    Excludes unmentioned intermediate/staging ``.xlsx``/``.xlsm`` files (e.g.
+    ``x/out/stage1.xlsx`` created while repairing ``Desktop/Model.xlsx`` in
+    place) from blocking ``XLSX_FORMULA_CACHE_STALE`` while preserving blocking
+    coverage on every in-place edited workbook (caller only invokes this when
+    ``pre_fp is None``) and every newly created workbook named in the request or
+    final summary.
+    """
+    if resolved.suffix.lower() not in (".xlsx", ".xlsm"):
+        return False
+    if _xlsx_path_mentioned_in_texts(
+        resolved,
+        cwd=cwd,
+        request_text=request_text,
+        final_text=final_text,
+    ):
+        return False
+    return has_other_primary_xlsx or _matches_scratch_workbook_name_or_dir(resolved, cwd=cwd)
 
 
 # ---------------------------------------------------------------------------

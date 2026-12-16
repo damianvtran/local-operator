@@ -162,12 +162,13 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
-    # Verify results visual check stays workspace-gated and lean.
+    # Verify results reconciliation check stays workspace-gated and lean.
     assert (
         "Claim success only when observable; otherwise state the uncertainty. "
-        "End multi-step tasks with one fast check confirming every requested "
-        "output path, exact constraint, and rendered visual state matches the "
-        "request before finishing."
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
     ) in flat
     assert "On selection/optimization, compare all viable candidates" not in flat
     assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
@@ -864,6 +865,7 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
         "6+ items or multi-stage work",
         "Inspect rendered visuals.",
         "End multi-step tasks with one fast check",
+        "Before finishing multi-step work",
         "compare all viable candidates before committing",
         "fully diff saved deliverables against raw sources",
         "Before destructive actions (`delete`/`terminate`)",
@@ -891,9 +893,10 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
     ) in ws_head
     assert "for requests with 3+ distinct requirements" not in ws_head
     assert (
-        "End multi-step tasks with one fast check confirming every requested "
-        "output path, exact constraint, and rendered visual state matches the "
-        "request before finishing."
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
     ) in ws_head
     assert "On selection/optimization, compare all viable candidates" not in ws_head
     assert (
