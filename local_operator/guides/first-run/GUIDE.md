@@ -125,21 +125,20 @@ state:
   or a short description of how they ship — and you can assemble a team that
   emulates their process (coding, 2-wave independent code review and real-path
   QA, design/UX review, copy review, architecture, release checks, etc.).
-- Inspect existing public Agent Hub teams (`lop teams search` / `lop teams pull`)
-  and branch or adapt the closest match via `team` and `agent`:
-  - **`software-development`** — default starting point for general software
-    engineering across any repository.
-  - **`engineering-platform`**, **`content`**, **`support-desk`**,
-    **`data-science`**, **`investigations`**, **`delivery-team`** — starting
-    points for platform/infra, writing, support, data, research, and delivery
-    workflows.
-  - **`local-operator-development`** — recommend **only** when the operator is
-    specifically contributing to or extending Local Operator itself.
-  - When `signed_in_with=radient`, mention that private organization teams and
-    skills can also be pulled via `lop hub org`.
-- **Always pass `scope="global"` when creating teams with `team(op="create")`**
-  so the new team is reusable across all repos and sessions (unless the operator
-  explicitly requests a single-repo team).
+- Check `team` `list` / `show` first. For setup, improvement or updates, follow
+  **Improve or update teams** in `guide://teams`: check the live public Hub
+  (`lop teams search --json --perpage 100`, every page, then anonymous detail
+  by verified ID), even for installed or unsubscribed teams. Use that catalog,
+  not a fixed shortlist. Examples include **`software-development`** for general
+  engineering, `data-quality`, `product-design`, `marketing`, `market-research`,
+  `financial-analysis`, `business-operations`, `knowledge-work` and `presentations`.
+  Recommend **`local-operator-development`** only to Local Operator contributors.
+- A requested local adaptation via `team` is not a subscription. Use
+  `scope="global"` for a requested reusable account team; keep one-off teams
+  conversation-scoped. Agent shells cannot pull/link teams or change Subscribe.
+  Don't bypass that boundary. Existing verified public links can sync on demand
+  without changing policy. Mention private org options only when the eligible
+  account has the org Hub guide and consent covers the work.
 - Once the team is ready, offer to kick it off on a real starter task in a
   parallel session (`sessions` `op="spawn"` with `team=<name>`, after the
   operator picks or confirms the task) so they can watch the crew collaborate

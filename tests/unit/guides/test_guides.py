@@ -155,6 +155,8 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("image to image edit of a product photo", "image-generation"),
         ("what are the highlights under my answer and how do I turn them off", "highlights"),
         ("create a Radient personal tunnel with OpenCode routes and billing", "tunnel"),
+        ("Ada, can you take a look and see if you can improve our teams?", "teams"),
+        ("check the latest public Hub updates for our teams", "teams"),
         ("why is my usage blank", "qwencloud"),
         ("my google vertex sign-in keeps expiring", "google-vertex"),
         (
