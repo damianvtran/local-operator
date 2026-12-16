@@ -359,6 +359,10 @@ def preview_tool_call(
     private = _output_redactor(context.env)
     live = settings if settings is not None else read_settings(authorised=authorised)
     rules = load_rules(*live.rules_dirs) if live.enabled else load_rules(None)
+    # Match ``check._check_tool_call`` byte-for-byte: a matching user ``block``
+    # rule suppresses ``(busy hold)`` so preview never advertises a retry that
+    # a user block rule forbids.
+    user_block_matches = any(r.action == "block" and r.matches(tool_name, args) for r in rules.user)
 
     verdict: Verdict | None = None
     effect = ""
@@ -416,14 +420,16 @@ def preview_tool_call(
                 elif effect == BUILTIN_REFUSE_CREDENTIAL:
                     builtin_text = credential_refusal_text(command)
                 elif effect == BUILTIN_HOLD_CLEANUP:
-                    builtin_text = cleanup_hold_text(verdict)
+                    builtin_text = cleanup_hold_text(
+                        verdict, allow_busy_hold=not user_block_matches
+                    )
                 elif effect == BUILTIN_REFUSE_VANISHED:
                     builtin_text = _vanished_delete_text()
                 elif effect == BUILTIN_JUDGE and not cleanup_consent_fresh(
                     before_consent, verdict, context
                 ):
                     effect = BUILTIN_HOLD_CLEANUP
-                    builtin_text = cleanup_hold_text(verdict)
+                    builtin_text = cleanup_hold_text(verdict, allow_busy_hold=False)
                 elif effect == BUILTIN_JUDGE:
                     case = build_delete_case(verdict, context)
                     builtin_facts = (*case.facts, *case.evidence.describe())
@@ -441,7 +447,7 @@ def preview_tool_call(
                     )
                     if proven and not cleanup_consent_fresh(before_consent, verdict, context):
                         effect = BUILTIN_HOLD_CLEANUP
-                        builtin_text = cleanup_hold_text(verdict)
+                        builtin_text = cleanup_hold_text(verdict, allow_busy_hold=False)
                     elif proven:
                         # The checkpoint allows this without the judge
                         # (``DeleteCase.evidence_basis``); report that branch.

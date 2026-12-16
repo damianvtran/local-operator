@@ -15,7 +15,7 @@ is a new action and needs no approval. A review-type child whose brief carries a
 `Worktree:` gets the create-only `evidence` tool because that role carries no
 `write`/`edit`; no other session gets it.
 
-**Exactly two exceptions** allow ONE byte-identical re-issue — same tool,
+**Exactly three exceptions** allow ONE byte-identical re-issue — same tool,
 byte-identical arguments (still guard-checked):
 
 1. **Re-evaluation.** Every refusal ends with `(guard <version>)`. If the
@@ -27,6 +27,16 @@ byte-identical arguments (still guard-checked):
    approving the action, or the operator's answer to an `ask` (in this session
    or a parent or child session in its task tree, on their own surface) naming
    the exact full path.
+3. **Transient busy hold.** Only when the refusal itself is marked
+   `(busy hold)` (a worktree cleanup held solely because a confirmed live
+   process held its cwd inside the checkout). Wait for the named cwd holder(s)
+   to exit — stopping only your own orphaned test or probe processes, never
+   another session's — verify no process still holds a cwd inside the worktree,
+   then re-issue the identical call once. Guard checks it afresh, and any
+   non-busy refusal is final. Never applies to `busy=unknown`, unreadable-cwd
+   hidden pids, a running owning session, dirty or foreign non-busy targets, a
+   matching user `block` rule, or a CRITICAL open-PR refusal; never reword, add
+   `--force`, or reroute.
 
 Permission to retry is not automatic execution: Guard checks the same call
 again. For a concrete path passed to an unverified program, Guard surfaces any

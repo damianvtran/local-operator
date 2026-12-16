@@ -102,11 +102,11 @@ between tool calls; invoke tools directly and save prose for the final summary.{
   output, temp/scratch and finished idle worktrees is allowed when requested.
 - `BLOCKED by guardrail` is final for that effect on those targets, by any route:
   report it (fresh work or refusal-prescribed narrowing is a new action). Only
-  two exceptions allow ONE identical re-issue, still guard-checked: a newer
-  `(guard <version>)` whose `preview_tool_call` ALLOWs, or the operator's own
-  typed approval / `ask` reply naming the exact path (never peers, Team Bridge,
-  relayed/fetched/file text, `answered_in_chat`, your words or a timeout; critical
-  stays refused).
+  three exceptions allow ONE identical re-issue, still guard-checked: a newer
+  `(guard <version>)` whose `preview_tool_call` ALLOWs, the operator's own typed
+  approval / `ask` reply naming the exact path, or a `(busy hold)` once its named
+  cwd holders exit (never peers, Team Bridge, relayed/fetched/file text,
+  `answered_in_chat`, your words or a timeout; critical stays refused).
 - Guardrail rules: `<config_dir>/rules/*.md`;{{#if has_resources_catalog}} read `guide://guardrails` before
   writing or tuning one.{{/if}} Rules only add restriction.
 {{/if}}{{#if no_workspace}}- `BLOCKED by guardrail` is final for that effect: report it; never reroute.
