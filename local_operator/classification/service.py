@@ -163,10 +163,12 @@ from local_operator.classification.types import (
     Question,
 )
 from local_operator.classification.vendors import (
+    RadientVendor,
     _HttpDecisionVendor,
     build_vendor,
     has_local_fallback,
 )
+from local_operator.clients.radient_correlation import new_correlation_id
 from local_operator.settings_io import strict_bool
 
 if TYPE_CHECKING:
@@ -309,6 +311,37 @@ def _decide_key(state: str, question: Question) -> str:
     """
     payload = f"{question.id}\x00{state}"
     return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()
+
+
+@dataclasses.dataclass(slots=True)
+class _Dispatch:
+    """One decision's progress across all legs, including a login-triggered restart."""
+
+    purpose: str
+    started: float
+    structured: bool = False
+    posted_at: float | None = None
+    external: bool = False
+
+    @property
+    def attempted(self) -> bool:
+        return self.posted_at is not None or self.external
+
+    def mark_post(self) -> None:
+        self.posted_at = asyncio.get_running_loop().time()
+
+    def interrupted(self, reason: str) -> None:
+        # No question text, arbitrary ids, credential details or request bodies.
+        now = asyncio.get_running_loop().time()
+        phase = "post" if self.posted_at is not None else "vendor" if self.external else "preflight"
+        logger.warning(
+            "classification: %s purpose=%s phase=%s elapsed_ms=%.0f post_ms=%s",
+            reason,
+            self.purpose,
+            phase,
+            (now - self.started) * 1000,
+            "-" if self.posted_at is None else round((now - self.posted_at) * 1000),
+        )
 
 
 class _NoUsableLeg(DecisionVendorError):
@@ -687,23 +720,25 @@ class ClassificationService:
                 and not model_override(self._settings)
             ),
         )
-        timeout_s = self.timeout_s
         if deadline is None:
-            deadline = asyncio.get_running_loop().time() + timeout_s
-        structured = automatic is True
-
-        def mark_leg(vendor: DecisionVendor) -> None:
-            nonlocal structured
-            structured = isinstance(vendor, AdvisoryVendor)
+            deadline = asyncio.get_running_loop().time() + self.timeout_s
+        # The session supplies admission time as well as the absolute cutoff:
+        # elapsed time must include discovery, queueing and roster construction.
+        dispatch = _Dispatch(
+            "suggestions",
+            getattr(request, "admitted_at", None) or asyncio.get_running_loop().time(),
+            structured=automatic is True,
+        )
 
         try:
             async with asyncio.timeout_at(deadline):
                 response = await self._call_cascade(
-                    decision_request, deadline, automatic=automatic, on_leg=mark_leg
+                    decision_request, deadline, automatic=automatic, dispatch=dispatch
                 )
         except TimeoutError:
-            logger.warning("classification: timed out after %.0f ms", timeout_s * 1000)
-            self._record_failure("timeout", structured=structured)
+            dispatch.interrupted("timed out")
+            if dispatch.attempted:
+                self._record_failure("timeout", structured=dispatch.structured)
             return Recommendation(skipped="timeout", latency_s=time.monotonic() - started)
         except DecisionSchemaError as exc:
             self._disable_shape(exc.shape)
@@ -729,13 +764,14 @@ class ClassificationService:
                 exc.kind,
                 exc,
             )
-            self._record_failure(exc.kind, structured=structured)
+            self._record_failure(exc.kind, structured=dispatch.structured)
             return Recommendation(skipped="error", latency_s=time.monotonic() - started)
         except asyncio.CancelledError:
+            dispatch.interrupted("cancelled")
             raise
         except Exception:  # noqa: BLE001 — see the module docstring
             logger.warning("classification: vendor call failed", exc_info=True)
-            self._record_failure("error", structured=structured)
+            self._record_failure("error", structured=dispatch.structured)
             return Recommendation(skipped="error", latency_s=time.monotonic() - started)
 
         resources = collect_resources(
@@ -766,7 +802,7 @@ class ClassificationService:
             latency_s=time.monotonic() - started,
         )
         # A generated answer is not evidence that the native route recovered.
-        if structured:
+        if dispatch.structured:
             self._structured_failures = 0
         else:
             self._consecutive_failures = 0
@@ -786,14 +822,18 @@ class ClassificationService:
         """
         started = time.monotonic()
         request = DecisionRequest(state=state, questions=(question,))
-        timeout_s = self.timeout_s
+        dispatch = _Dispatch(
+            "title_fit" if question.id == "title_fit" else "typed",
+            asyncio.get_running_loop().time(),
+        )
         try:
-            deadline = asyncio.get_running_loop().time() + timeout_s
+            deadline = asyncio.get_running_loop().time() + self.timeout_s
             async with asyncio.timeout_at(deadline):
-                response = await self._call_cascade(request, deadline)
+                response = await self._call_cascade(request, deadline, dispatch=dispatch)
         except TimeoutError:
-            logger.warning("classification: decide timed out after %.0f ms", timeout_s * 1000)
-            self._record_failure("timeout")
+            dispatch.interrupted("timed out")
+            if dispatch.attempted:
+                self._record_failure("timeout")
             return None
         except DecisionSchemaError as exc:
             self._disable_shape(exc.shape)
@@ -813,6 +853,7 @@ class ClassificationService:
             self._record_failure(exc.kind)
             return None
         except asyncio.CancelledError:
+            dispatch.interrupted("cancelled")
             raise
         except Exception:  # noqa: BLE001 — see the module docstring
             logger.warning("classification: decide call failed", exc_info=True)
@@ -845,14 +886,14 @@ class ClassificationService:
         deadline: float,
         *,
         automatic: bool | None = None,
-        on_leg: Callable[[DecisionVendor], None] | None = None,
+        dispatch: _Dispatch,
     ) -> DecisionResponse:
         # A late login can supersede either lane. Re-select within the same
         # absolute budget, without recording a vendor failure or a phantom POST.
         while True:
             try:
                 return await self._walk_cascade(
-                    request, deadline, advisory=automatic is True, on_leg=on_leg
+                    request, deadline, advisory=automatic is True, dispatch=dispatch
                 )
             except RadientCredentialsChanged:
                 self._legs = self._typed_legs = None
@@ -864,7 +905,7 @@ class ClassificationService:
         deadline: float,
         *,
         advisory: bool,
-        on_leg: Callable[[DecisionVendor], None] | None,
+        dispatch: _Dispatch,
     ) -> DecisionResponse:
         """Walk the legs in order; the first that answers wins.
 
@@ -924,8 +965,7 @@ class ClassificationService:
             attempts_walk: list[str] = []
             google_deadlines: dict[str, float] | None = None
             for index, vendor in enumerate(legs):
-                if on_leg is not None:
-                    on_leg(vendor)
+                dispatch.structured = isinstance(vendor, AdvisoryVendor)
                 leg_deadline = None
                 if isinstance(vendor, GeminiDecisionVendor):
                     if auto_route and guard is None:
@@ -942,6 +982,8 @@ class ClassificationService:
                         vendor,
                         request,
                         remaining(),
+                        dispatch=dispatch,
+                        deadline=deadline,
                         note=note,
                         check_radient=guard,
                         leg_deadline=leg_deadline,
@@ -1033,6 +1075,8 @@ class ClassificationService:
         timeout_s: float,
         *,
         note: str = "",
+        dispatch: _Dispatch | None = None,
+        deadline: float | None = None,
         check_radient: Callable[[], Awaitable[None]] | None = None,
         leg_deadline: float | None = None,
     ) -> DecisionResponse:
@@ -1079,6 +1123,10 @@ class ClassificationService:
                         raise
                     # Only our own cutoff is a leg miss. Outer and caller
                     # cancellations still propagate through the meter below.
+                    if not meter.posts:
+                        raise DecisionVendorError(
+                            "Google preflight deadline", kind="unavailable", attempts=0
+                        ) from None
                     raise DecisionVendorError(
                         "Google fallback deadline", kind="transport", outcome_lost=True
                     ) from None
@@ -1089,12 +1137,6 @@ class ClassificationService:
                     )
             return await vendor.decide(request, timeout_s=timeout_s)
 
-        # A bare service has no session ledger; do not even construct rows. Apart
-        # from avoiding work, this prevents bookkeeping faults from changing a
-        # standalone caller's result when there is nowhere to send the record.
-        if self._spend_sink is None:
-            return await send()
-
         # An unpinned Radient suggestion requests no particular model. Prefer
         # the receipt, then the actual answer, not the leg's legacy default.
         def requested_model() -> str:
@@ -1102,8 +1144,22 @@ class ClassificationService:
                 return vendor.request_model(request) or ""
             return accounting.model_of(vendor)
 
+        # Even a ledger-less service needs the real send boundary for its
+        # breaker. accounting.emit still skips row construction without a sink.
         meter, token = accounting.begin_attempt()
         try:
+            meter.deadline = deadline
+            if dispatch is not None:
+                meter.on_post = dispatch.mark_post
+                # External DecisionVendor implementations need not instrument
+                # HTTP. For them decide() itself remains the vendor boundary.
+                if not isinstance(
+                    vendor, (_HttpDecisionVendor, AdvisoryVendor, GeminiDecisionVendor)
+                ):
+                    dispatch.external = True
+            if self._spend_sink is not None and isinstance(vendor, RadientVendor):
+                meter.session_id = self._advisory_session_id
+                meter.client_request_id = new_correlation_id()
             response = await send()
         except asyncio.CancelledError:
             if meter.posts:

@@ -99,6 +99,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -868,18 +869,17 @@ class _HttpDecisionVendor:
         # that counts it for the channel ledger (``classification.accounting``): a
         # 401/403 re-send inside a single ``decide`` is a second billable request that
         # no return value would otherwise report.
-        note_post()
+        radient = isinstance(self, RadientVendor)
+        note_post(radient_headers=headers if radient else None)
         try:
-            # An injected client may follow redirects. The opt-in belongs to
-            # Radient alone; a redirect must fall through like any other refusal.
+            # An injected client may follow redirects. Neither the opt-in nor
+            # correlation headers belong at a redirect target, even when pinned.
             return await client.post(
                 self.endpoint,
                 json=body,
                 headers=headers,
                 timeout=timeout_s,
-                follow_redirects=(
-                    False if _RADIENT_ROUTE_HEADER in headers else httpx.USE_CLIENT_DEFAULT
-                ),
+                follow_redirects=False if radient else httpx.USE_CLIENT_DEFAULT,
             )
         except httpx.HTTPError as exc:
             raise DecisionVendorError(
@@ -932,6 +932,20 @@ def _parse_response(
     # identity (``accounting.answered_record``); parsing it twice would let a
     # future edit read two different objects for the two facts.
     server_cost = cost_from_payload(payload)
+    usage_id = price_version = ""
+    if vendor == "radient" and server_cost is not None:
+        # The shared adapter tolerates non-string fields by stringifying them.
+        # Never turn a number/bool/object into a receipt id. Match the Saver
+        # receipt grammar and allow the registry@date version spelling too.
+        raw = payload["cost"]
+        if isinstance(raw.get("usage_record_id"), str) and re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,128}", server_cost.usage_record_id
+        ):
+            usage_id = server_cost.usage_record_id
+        if isinstance(raw.get("price_version"), str) and re.fullmatch(
+            r"[A-Za-z0-9_.:@-]{1,64}", server_cost.price_version
+        ):
+            price_version = server_cost.price_version
     cost_usd: float | None
     if usage_cost is not None:
         # The leg stated its own charge inline (OpenRouter and TypeSafe both do).
@@ -954,6 +968,8 @@ def _parse_response(
         cost_usd=cost_usd,
         cost_basis=cost_basis,
         cost_model=(server_cost.model or None) if server_cost is not None else None,
+        usage_record_id=usage_id,
+        price_version=price_version,
         latency_s=latency_s,
     )
 
