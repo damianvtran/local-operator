@@ -78,6 +78,7 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "image_refs",
         # Team auto-import is a local preference on the desktop Radient route.
         "org_team_subscription",
+        "org_auto_sync",
     }
 )
 
@@ -112,6 +113,7 @@ def static_feature_flags() -> dict[str, Any]:
     return {
         "auth": 1,
         "org_team_subscription": 1,
+        "org_auto_sync": 1,
         # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
         # paired with digest-only `PromptImage` references on `POST /messages`.
         "image_refs": 1,

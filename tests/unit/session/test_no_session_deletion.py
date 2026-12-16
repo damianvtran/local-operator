@@ -4947,6 +4947,20 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Removes the fixed <config>/hub/org_catalogue.json record on sign-out",
     ),
+    (
+        "local_operator/hub_org/pull.py::_initial_link",
+        "<path>.unlink",
+        "After verifying the agent tag, removes only its own <config>/hub/pending-agent-stamps/"
+        "<binding SHA256>-<link SHA256>.json proof. _refuse_links checks the file and parent.",
+    ),
+    (
+        "local_operator/hub_org/pull.py::recover_agent_stamps",
+        "<path>.unlink",
+        "Both paths unlink the globbed <config>/hub/pending-agent-stamps/<binding SHA256>-*.json "
+        "proof, never a path from its contents. _refuse_links checks file and parent before "
+        "discarding an orphan with no baseline or retiring a link-ID-checked proof.",
+        2,
+    ),
     # -- Radient Vault agent grant cache --------------------------------------
     # ``vault_agent/eligibility.py`` writes through the hub record's writer above.
     # Every Vault unlink names a fixed file under ``<config>/vault/`` (``vault_dir``

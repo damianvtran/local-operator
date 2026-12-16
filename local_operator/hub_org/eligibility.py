@@ -30,8 +30,8 @@ different Radient base, a record older than :data:`MAX_AGE_SECONDS`, or a
 corrupt one. A wrong absence costs one refresh; a wrong presence is the up-sell
 the constraint forbids and nothing can undo on screen.
 
-The same record also carries the auto-enrol bookkeeping (``seen``,
-``next_catalogue_at``, ``last_enrol``) owned by :mod:`local_operator.hub_org.enrol`; writers go
+The same record carries auto-enrol bookkeeping (``seen``, per-kind summaries
+and retry deadlines, ``last_enrol``) owned by :mod:`local_operator.hub_org.enrol`; writers go
 through :func:`update_record` under :func:`refresh_lock` so neither side drops
 the other's keys.
 """
@@ -45,15 +45,27 @@ import os
 import tempfile
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 logger = logging.getLogger(__name__)
 
+# Only a desktop-owned pass has a live selection source. Never let a reused
+# executor thread confer one on CLI, agent, or independent boundary work.
+_desktop_store: ContextVar[Any | None] = ContextVar("org_desktop_store", default=None)
+
 SCHEMA = 1
 RECORD_NAME = "org_catalogue.json"
 LOCK_NAME = "org_catalogue.lock"
+# All private summaries and failure timers belong to one membership. Preserve
+# the existing team field names so upgrades retain healthy lists and backoff.
+_CATALOGUE_KEYS = tuple(
+    f"{kind}_{suffix}"
+    for kind in ("agent", "skill", "team")
+    for suffix in ("catalogue", "pull_retries")
+)
 
 #: A record older than this reads as closed: a plan lapse must not keep the
 #: hint up indefinitely on a machine that never reaches a refresh boundary.
@@ -376,11 +388,17 @@ def person_client(config_dir: Path, base_url: str | None = None) -> tuple[Any, s
 
     from local_operator.clients.radient import RadientClient  # lazy: HTTP stack
     from local_operator.providers.radient_credentials import (
+        resolve_desktop_org_access,
         resolve_radient_oauth_access,
     )
 
     base_url = base_url or _configured_base_url(config_dir)
-    access = asyncio.run(resolve_radient_oauth_access(config_dir, base_url))
+    desktop = _desktop_store.get()
+    access = asyncio.run(
+        resolve_radient_oauth_access(config_dir, base_url)
+        if desktop is None
+        else resolve_desktop_org_access(config_dir, base_url, desktop, worker=True)
+    )
     if access is None:
         return None
     client = RadientClient(api_key=SecretStr(access.access_token), base_url=base_url)
@@ -397,6 +415,40 @@ def _fetch_memberships(config_dir: Path, base_url: str) -> tuple[str | None, lis
         return None
     client, account_id = resolved
     return account_id, client.list_memberships()
+
+
+def refresh_displayed_login(store: Any) -> None:
+    """A fresh membership record is only fresh for the person who fetched it."""
+    account = store.displayed_oauth_account("radient")
+    if not account:
+        return
+    root = store.db_path.parent
+    base = _configured_base_url(root)
+
+    def matches() -> bool:
+        data = read_record(root) or {}
+        return (data.get("base_url"), data.get("account_id")) == (base, account)
+
+    if not matches():
+        with refresh_lock(root) as held:
+            if held and not matches():
+                selected = person_client(root, base)
+                if selected is None or selected[1] != account:
+                    return
+
+                def current() -> bool:
+                    return (
+                        _configured_base_url(root) == base
+                        and store.displayed_oauth_account("radient") == account
+                    )
+
+                # Recheck even a refused GET before publishing: the display
+                # may have changed again while the request was in flight.
+                if current():
+                    with contextlib.suppress(PermissionError):
+                        refresh_memberships_locked(
+                            root, boundary="desktop-login", selected=selected, admit=current
+                        )
 
 
 def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:
@@ -426,17 +478,36 @@ def refresh_memberships_locked(
         )
     except Exception as exc:  # noqa: BLE001 - classified below, never re-raised
         status, _code = _api_error_status(exc)
+
+        def bind_failure(data: dict[str, Any]) -> None:
+            # Backoff/refusal belongs to the newly verified login. Never leave
+            # the previous person's memberships open or retry on every poll.
+            if boundary == "desktop-login" and selected is not None:
+                data.update(
+                    base_url=base_url,
+                    account_id=selected[1],
+                    orgs=[],
+                    checked_at=None,
+                    seen={},
+                    next_catalogue_at={},
+                    last_enrol={},
+                )
+                for key in _CATALOGUE_KEYS:
+                    data.pop(key, None)
+
         if status in (401, 403):
             # The hub refused this person outright: close the gate now.
             def _close(data: dict[str, Any]) -> None:
+                bind_failure(data)
                 data.update(base_url=base_url, checked_at=now, orgs=[], last_error_at=None)
-                data.pop("team_catalogue", None)
-                data.pop("team_pull_retries", None)
+                for key in _CATALOGUE_KEYS:
+                    data.pop(key, None)
 
             update_record(config_dir, _close, guard=admit)
         else:
 
             def _mark_failed(data: dict[str, Any]) -> None:
+                bind_failure(data)
                 data["last_error_at"] = now
 
             update_record(config_dir, _mark_failed, guard=admit)
@@ -469,10 +540,10 @@ def refresh_memberships_locked(
             data["seen"] = {}
             data["next_catalogue_at"] = {}
             data["last_enrol"] = {}
-            data.pop("team_catalogue", None)
-            data.pop("team_pull_retries", None)
+            for key in _CATALOGUE_KEYS:
+                data.pop(key, None)
         allowed = {o["tenant_id"] for o in orgs}
-        for key in ("team_catalogue", "team_pull_retries"):
+        for key in _CATALOGUE_KEYS:
             if isinstance(data.get(key), dict):
                 data[key] = {tenant: v for tenant, v in data[key].items() if tenant in allowed}
         data.update(

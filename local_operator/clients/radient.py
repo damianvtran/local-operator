@@ -2132,7 +2132,9 @@ class RadientClient:
         url = f"{self.base_url}/tenants/{tenant_id}/skills"
         headers = self._get_headers(content_type="application/json")
         try:
-            response = requests.get(url, headers=headers, allow_redirects=False)
+            # This list now shares the private discovery worker and lock with
+            # teams and agents. Use the same request budget as those lists.
+            response = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
             response.raise_for_status()
             self._refuse_redirect(response)
         except requests.exceptions.RequestException as e:
@@ -2502,6 +2504,7 @@ class RadientClient:
         max_bytes: Optional[int] = None,
         bearer: bool = True,
         dest: Optional[IO[bytes]] = None,
+        timeout: Optional[float] = None,
     ) -> SkillBundleDownload:
         """Download one skill bundle archive (``GET /skills/{id}/bundle``).
 
@@ -2519,6 +2522,7 @@ class RadientClient:
                 Values above that or non-positive are refused locally.
             bearer: Send the bearer token. Public rows are readable without it;
                 an org row needs it, and the server answers 404 otherwise.
+            timeout: Background worker's per-request socket budget, if supplied.
             dest: A binary file object to stream into. When omitted the archive
                 is returned in ``data``. On an over-cap or transport failure a
                 partially written ``dest`` is the CALLER's to discard -- this
@@ -2543,7 +2547,10 @@ class RadientClient:
         if expected_revision:
             headers["If-None-Match"] = expected_revision
         try:
-            response = requests.get(url, headers=headers, stream=True, allow_redirects=False)
+            extra: Dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+            response = requests.get(
+                url, headers=headers, stream=True, allow_redirects=False, **extra
+            )
             if response.status_code == 304:
                 return SkillBundleDownload(
                     None,

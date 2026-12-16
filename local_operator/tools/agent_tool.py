@@ -3061,8 +3061,8 @@ async def _op_org(
                 subscription, client, candidates = list_teams(config_dir, tenant)
             except (CatalogueUnavailable, OSError) as error:
                 return None, str(error)
-        elif team_pull:
-            # Mixed/bulk plans are just as private as the exact-team path.
+        elif safe_pull:
+            # All private pulls use the same live person as automatic enrolment.
             # Resolve one real login; an old eligible account cannot lend its On.
             selected = resolve_subscription(config_dir, tenant)
             if selected is None:
@@ -3075,7 +3075,7 @@ async def _op_org(
         # Org items are ACCOUNT rows (the runner keeps them current for every
         # conversation), so a conversation-scoped host writes its global arm.
         account = getattr(registry, "global_registry", None) or registry
-        team_opt_in = subscription.enabled(config_dir) if subscription is not None else None
+        auto_sync = subscription.selection(config_dir) if subscription is not None else {}
         state: dict[str, Any] = {
             "manager": manager,
             "client": client,
@@ -3085,7 +3085,7 @@ async def _op_org(
             "plan": None,
             "team_batch": None,
             "subscription": subscription,
-            "team_opt_in": team_opt_in,
+            "auto_sync": auto_sync,
         }
         if params.op == "org_list":
             return state, ""
@@ -3123,11 +3123,8 @@ async def _op_org(
         if safe_pull:
             from local_operator.hub_org.consent import build_plan
 
-            # A broad reference lookup that resolved a skill/role does not
-            # authorize or write a team; keep that operation's legacy ladder.
-            bound_plan = team_pull and (item is None or item.kind == "team")
-            if not bound_plan:
-                state["subscription"] = None
+            # Preserve revision-bound exact/mixed Team grants. A standalone
+            # skill/role pull may also target a legacy ID-only catalogue row.
             plan_kinds = (item.kind,) if item is not None else kinds
             plan_catalogue = [item] if item is not None else None
             if exact_team and item is not None:
@@ -3165,19 +3162,24 @@ async def _op_org(
                 org_name=org_name,
                 catalogue=plan_catalogue,
                 exact_team=exact_team,
-                bound_team_plan=bound_plan,
+                bound_team_plan="team" in plan_kinds,
             )
-            if bound_plan and subscription is not None:
+            if subscription is not None:
                 if (
                     not subscription_is_current(config_dir, subscription)
-                    or subscription.enabled(config_dir) != team_opt_in
+                    or subscription.selection(config_dir) != auto_sync
                 ):
                     return (
                         None,
                         "The signed-in Team account or subscription changed; no changes made.",
                     )
-                state["plan"].binding = f"{subscription.binding_key()}:{team_opt_in}"
-                state["plan"].team_opt_in = team_opt_in
+                # An old yes (or old standing grant) must not cross a change
+                # of person, destination, categories or subscription consent.
+                # Bind false explicitly too: pre-split grants did not cover
+                # the separate decision to follow future revisions.
+                snapshot = ",".join(f"{k}={int(on)}" for k, on in sorted(auto_sync.items()))
+                state["plan"].binding = f"{subscription.binding_key()}:{snapshot}"
+                state["plan"].auto_sync = auto_sync
         return state, ""
 
     state, failure = await asyncio.to_thread(prepare)
@@ -3212,6 +3214,7 @@ async def _op_org(
             "\n".join(lines) or "nothing to pull: no new items and no updates",
         )
     authorized_by = None
+    local_policy = False
     if pinned_plan is not None:
         from local_operator.profile_scope import (
             durable_write_decision,
@@ -3236,8 +3239,16 @@ async def _op_org(
                 hub_pull_refusal("ask_queued", ask_id),
                 details={"status": "ask_queued", "ask_id": ask_id, "tenant": tenant},
             )
-        if reason != "granted" or (
-            bound_plan and not str(authorized_by).startswith(("ask:", "auto-policy:hub_pull:"))
+        if reason == "no_seam" and not scoped_host and "team" not in pinned_plan.kinds:
+            # Legacy unscoped callers had no host ask. They can do only what
+            # the matching standing policy already permits, never override a
+            # host refusal or create a grant on the host's behalf.
+            from local_operator.hub_org.consent import standing_policy_covers
+
+            local_policy = standing_policy_covers(config_dir, pinned_plan.to_dict())
+        if not local_policy and (
+            reason != "granted"
+            or not str(authorized_by).startswith(("ask:", "auto-policy:hub_pull:"))
         ):
             return _error(tool_call_id, "agent", hub_pull_refusal(reason))
 
@@ -3330,7 +3341,14 @@ async def _op_org(
                 team_registry=team_account,
                 prepared_teams=state["team_batch"],
                 planned_items=(
-                    pinned_plan.new_items if bound_plan and pinned_plan is not None else None
+                    pinned_plan.new_items
+                    if pinned_plan is not None and "team" in pinned_plan.kinds
+                    else None
+                ),
+                discovered_items=(
+                    pinned_plan.new_items
+                    if pinned_plan is not None and "team" not in pinned_plan.kinds
+                    else None
                 ),
                 admit=admit,
                 policy_commit_admit=policy_commit_admit,
@@ -3379,9 +3397,9 @@ async def _op_org(
         from local_operator.hub_org import eligibility as el
         from local_operator.hub_org.consent import standing_policy_covers
 
-        selected, enabled = state["subscription"], state["team_opt_in"]
+        selected, choices = state["subscription"], state["auto_sync"]
         saved_plan = pinned_plan.to_dict() if pinned_plan is not None else {}
-        standing = str(authorized_by).startswith("auto-policy:hub_pull:")
+        standing = local_policy or str(authorized_by).startswith("auto-policy:hub_pull:")
         stopped = False
 
         def admit(*, local_only: bool = False) -> bool:
@@ -3392,7 +3410,7 @@ async def _op_org(
                 stopped = not (
                     selected is not None
                     and subscription_is_current(config_dir, selected, local_only=local_only)
-                    and selected.enabled(config_dir) == enabled
+                    and selected.selection(config_dir) == choices
                     and (not standing or standing_policy_covers(config_dir, saved_plan))
                 )
             return not stopped
