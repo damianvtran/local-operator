@@ -337,11 +337,11 @@ async def create_stt_transcription_endpoint(
     finally:
         await file.close()
 
-    # The request field wins; absent, the /settings key supplies the mode.
-    requested_cleanup = cleanup if isinstance(cleanup, str) and cleanup.strip() else None
-    effective_cleanup = requested_cleanup or configured_cleanup(config_manager)
-
     try:
+        # The request field wins; absent, the /settings key supplies the mode.
+        requested_cleanup = cleanup if isinstance(cleanup, str) and cleanup.strip() else None
+        effective_cleanup = requested_cleanup or configured_cleanup(config_manager)
+
         effective_voice_lock = resolve_voice_lock_config(
             configured_voice_lock(config_manager),
             mode=speaker_isolation,
@@ -349,41 +349,39 @@ async def create_stt_transcription_endpoint(
             sensitivity=isolation_sensitivity,
             fail_mode=isolation_fail_mode,
         )
-    except InvalidVoiceLockConfig as exc:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise HTTPException(
-            status_code=HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=_wm.media_refusal(error=str(exc)).envelope(),
-        )
 
-    transcribe_kwargs: dict[str, Any] = {
-        "config_dir": config_manager.config_dir,
-        "base_url": env_config.radient_api_base_url,
-        "store": store,
-        "model": model_spec,
-        "include_groq": composer,
-        "language": language,
-        "prompt": prompt,
-        "cleanup": effective_cleanup,
-        # The caller's conversation id for the hub correlation header and
-        # the emitted record — attribution only; the cascade's credential
-        # scope stays as it was (QA round 1, Q4).
-        "correlation_session_id": str(session_id or "") or None,
-    }
-    # Always pass ``effective_voice_lock`` explicitly (including per-request
-    # ``mode="off"`` overrides) so ``cascade.transcribe_audio`` does not
-    # re-read persisted ``stt.voice_lock.*`` settings from disk and ignore the
-    # caller's override.
-    transcribe_kwargs["voice_lock"] = effective_voice_lock
-    if effective_voice_lock.mode != "off":
-        # Only an attended composer call (``composer=true``) may ever opt into
-        # degraded unfiltered passthrough (RFC §10.1 / B3).
-        transcribe_kwargs["attended_composer"] = bool(composer)
+        transcribe_kwargs: dict[str, Any] = {
+            "config_dir": config_manager.config_dir,
+            "base_url": env_config.radient_api_base_url,
+            "store": store,
+            "model": model_spec,
+            "include_groq": composer,
+            "language": language,
+            "prompt": prompt,
+            "cleanup": effective_cleanup,
+            # The caller's conversation id for the hub correlation header and
+            # the emitted record — attribution only; the cascade's credential
+            # scope stays as it was (QA round 1, Q4).
+            "correlation_session_id": str(session_id or "") or None,
+        }
+        # Always pass ``effective_voice_lock`` explicitly (including per-request
+        # ``mode="off"`` overrides) so ``cascade.transcribe_audio`` does not
+        # re-read persisted ``stt.voice_lock.*`` settings from disk and ignore the
+        # caller's override.
+        transcribe_kwargs["voice_lock"] = effective_voice_lock
+        if effective_voice_lock.mode != "off":
+            # Only an attended composer call (``composer=true``) may ever opt into
+            # degraded unfiltered passthrough (RFC §10.1 / B3).
+            transcribe_kwargs["attended_composer"] = bool(composer)
 
-    try:
         outcome = await transcribe_audio(
             Path(temp_file_path),
             **transcribe_kwargs,
+        )
+    except InvalidVoiceLockConfig as exc:
+        raise HTTPException(
+            status_code=HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=_wm.media_refusal(error=str(exc)).envelope(),
         )
     except SttUnavailable as exc:
         if exc.code:
@@ -429,7 +427,7 @@ async def create_stt_transcription_endpoint(
         )
     finally:
         if os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     # The hub's cost.units (including explicit zero) wins in the record
     # builder. The hub rounds audio up to whole seconds. Never meter on
