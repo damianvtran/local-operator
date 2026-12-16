@@ -1868,6 +1868,147 @@ def _sed_script_is_safe(script: str) -> bool:
     return True
 
 
+#: Short-option cluster ending in standalone ``-i`` (no attached backup suffix).
+_SED_STANDALONE_I_RE = re.compile(r"^-[nErsuz]*i$")
+
+
+def _sed_in_place_parse_status(args: Sequence[str], *, bsd_consume_i_arg: bool) -> str:
+    """Classify one (GNU or BSD) ``sed -i`` parse as ``safe``, ``no_files``, or ``unsafe``."""
+    scripts: list[str] = []
+    operands: list[str] = []
+    after_dd = False
+    saw_in_place = False
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx]
+        if not after_dd:
+            if arg == "--":
+                after_dd = True
+                idx += 1
+                continue
+            if arg in ("-e", "--expression"):
+                if idx + 1 >= n:
+                    return "unsafe"
+                scripts.append(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--expression="):
+                scripts.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            if arg in ("-f", "--file", "--debug") or arg.startswith("--file="):
+                return "unsafe"
+            if arg.startswith("--in-place"):
+                if operands:
+                    # BSD ``sed`` stops parsing options at the first operand, so a
+                    # trailing ``--in-place`` would run in stdout-printing mode.
+                    return "unsafe"
+                saw_in_place = True
+                idx += 1
+                continue
+            if arg.startswith("--"):
+                idx += 1
+                continue
+            if arg.startswith("-") and len(arg) > 1:
+                flags = arg[1:]
+                fidx = 0
+                consumed = False
+                while fidx < len(flags):
+                    ch = flags[fidx]
+                    if ch == "f":
+                        return "unsafe"
+                    if ch == "e":
+                        attached = flags[fidx + 1 :]
+                        if attached:
+                            scripts.append(attached)
+                            idx += 1
+                        else:
+                            if idx + 1 >= n:
+                                return "unsafe"
+                            scripts.append(args[idx + 1])
+                            idx += 2
+                        consumed = True
+                        break
+                    if ch == "i":
+                        if operands:
+                            # Trailing ``-i`` after operands prints to stdout on BSD ``sed``.
+                            return "unsafe"
+                        saw_in_place = True
+                        if fidx + 1 < len(flags):
+                            # Attached suffix (``-i.bak``, ``-Ei.bak``): no separate arg.
+                            idx += 1
+                        elif bsd_consume_i_arg:
+                            # BSD standalone ``-i`` always consumes the next token as suffix.
+                            if idx + 1 >= n:
+                                return "unsafe"
+                            idx += 2
+                        else:
+                            # GNU standalone ``-i`` consumes no separate argument.
+                            idx += 1
+                        consumed = True
+                        break
+                    fidx += 1
+                if not consumed:
+                    idx += 1
+                continue
+        operands.append(arg)
+        idx += 1
+
+    if not saw_in_place:
+        return "unsafe"
+    if not scripts:
+        if len(operands) < 2:
+            return "no_files"
+        scripts = [operands[0]]
+        file_operands = operands[1:]
+    else:
+        if not operands:
+            return "no_files"
+        file_operands = operands
+
+    for path in file_operands:
+        if path == "-" or _device_spelling(path) in (_STDOUT_DEVICES | _STDERR_DEVICES):
+            return "unsafe"
+    return "safe" if all(_sed_script_is_safe(script) for script in scripts) else "unsafe"
+
+
+def _sed_in_place_is_safe(args: Sequence[str]) -> bool:
+    """True only when ``sed -i``/``gsed -i`` cannot print under either GNU or BSD parsing.
+
+    BSD ``sed`` treats standalone ``-i`` as taking a mandatory next-token backup
+    extension (``sed -i <ext> <script> <file>``), whereas GNU ``sed`` treats
+    standalone ``-i`` as taking no separate argument (``sed -i <script> <file>``).
+    For an ambiguous standalone ``-i`` with a non-empty following token (e.g.
+    ``sed -i d 'w /dev/stdout' /tmp/x``), require safety under BOTH parses so
+    neither BSD nor GNU ``sed`` can execute a printing script.
+    """
+    standalone_i_next: list[str | None] = []
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx]
+        if arg == "--":
+            break
+        if arg in ("-e", "--expression", "-f", "--file"):
+            idx += 2
+            continue
+        if _SED_STANDALONE_I_RE.fullmatch(arg):
+            nxt = args[idx + 1] if idx + 1 < n else None
+            standalone_i_next.append(nxt)
+            idx += 2 if nxt == "" else 1
+            continue
+        idx += 1
+
+    if not standalone_i_next:
+        return _sed_in_place_parse_status(args, bsd_consume_i_arg=False) == "safe"
+    if all(nxt == "" for nxt in standalone_i_next):
+        return _sed_in_place_parse_status(args, bsd_consume_i_arg=True) == "safe"
+    gnu_status = _sed_in_place_parse_status(args, bsd_consume_i_arg=False)
+    bsd_status = _sed_in_place_parse_status(args, bsd_consume_i_arg=True)
+    return gnu_status == "safe" and bsd_status in ("safe", "no_files")
+
+
 def _in_place_program_is_silent(command: str, args: Sequence[str]) -> bool:
     """Is this in-place editor's program provably unable to print?
 
@@ -1880,37 +2021,7 @@ def _in_place_program_is_silent(command: str, args: Sequence[str]) -> bool:
     the ordinary scan.
     """
     if command in ("sed", "gsed"):
-        scripts: list[str] = []
-        operands: list[str] = []
-        skip_suffix = False
-        index = 0
-        while index < len(args):
-            arg = args[index]
-            if skip_suffix:
-                skip_suffix = False
-                # BSD `sed -i '' …`: the empty word is the backup suffix.
-                if arg == "":
-                    index += 1
-                    continue
-            if arg in ("-e", "--expression") and index + 1 < len(args):
-                scripts.append(args[index + 1])
-                index += 2
-                continue
-            if arg.startswith("--expression="):
-                scripts.append(arg.split("=", 1)[1])
-            elif arg in ("-f", "--file") or arg.startswith(("--file=", "-f")):
-                return False
-            elif arg.startswith("-") and len(arg) > 1:
-                if _IN_PLACE_FLAG_RE[command].match(arg) and arg.endswith("i"):
-                    skip_suffix = True
-            else:
-                operands.append(arg)
-            index += 1
-        if not scripts:
-            if not operands:
-                return False
-            scripts = [operands[0]]
-        return all(_sed_script_is_safe(script) for script in scripts)
+        return _sed_in_place_is_safe(args)
     if command in ("awk", "gawk"):
         program: list[str] = []
         index = 0
@@ -4526,6 +4637,25 @@ class _ShellAnalyzer:
         inline: _Word | None = None
         inline_text: str | None = None
         is_python = command in _INLINE_PYTHON or bool(_VERSIONED_PYTHON_RE.match(command))
+        if is_python and (flow_in.value or stdin.value):
+            raw_texts = [self._word_text(word).strip() for word in words[cmd_index:]]
+            py_start, _ = _wrapped_command_index(raw_texts, table=_CONSUMER_WRAPPERS)
+            py_args = raw_texts[py_start + 1 :]
+            py_prefix = [
+                *(self._word_text(word).strip() for word in words[:cmd_index]),
+                *raw_texts[:py_start],
+            ]
+            if _python_is_interactive(py_args) or _has_pythoninspect_env(py_prefix):
+                self._add(
+                    "shell.interpreter-inline-source",
+                    span,
+                    name,
+                    reason=(
+                        "python interactive mode reads piped stdin and echoes raw lines "
+                        "in errors or values"
+                    ),
+                )
+                return
         index = 0
         while index < len(cmd_args):
             word = cmd_args[index]
@@ -5788,19 +5918,63 @@ def steer_text(result: ScanResult) -> str:
 
 
 #: Explicit pre-``-m`` Python short flags allowed before ``-m local_operator[.cli]``.
-#: Excludes ``-c`` (inline code execution) and fails closed on any unknown flag.
-_PYTHON_NOARG_FLAGS = frozenset("uBEIOPSsvqdi")
+#: Excludes ``-c`` (inline code execution) and ``-i`` (interactive mode reads piped
+#: stdin after ``-m`` exits and prints raw lines in errors/values), and fails closed
+#: on any unknown flag.
+_PYTHON_NOARG_FLAGS = frozenset("uBEIOPSsvqd")
 _PYTHON_ARG_FLAGS = frozenset("WX")
+
+
+def _python_is_interactive(args: Sequence[str]) -> bool:
+    """True when pre-script/pre-``-m``/pre-``-c`` Python flags enable ``-i`` interactive mode.
+
+    Interactive mode drops into a REPL reading piped stdin after ``-m``/``-c``/script
+    exits, echoing raw secret bytes in ``NameError``/``SyntaxError`` tracebacks or reprs.
+    """
+    pos = 0
+    n = len(args)
+    while pos < n:
+        arg = args[pos]
+        if arg == "--" or not arg.startswith("-") or arg == "-" or arg.startswith("--"):
+            break
+        flags = arg[1:]
+        fidx = 0
+        skip_next = False
+        stop = False
+        while fidx < len(flags):
+            ch = flags[fidx]
+            if ch == "i":
+                return True
+            if ch in _PYTHON_ARG_FLAGS:
+                if fidx + 1 >= len(flags):
+                    skip_next = True
+                break
+            if ch in ("c", "m"):
+                stop = True
+                break
+            fidx += 1
+        if stop:
+            break
+        pos += 2 if skip_next else 1
+    return False
+
+
+def _has_pythoninspect_env(tokens: Sequence[str]) -> bool:
+    """True when inline/``env`` prefix tokens set non-empty ``PYTHONINSPECT=...``."""
+    return any(
+        tok.startswith("PYTHONINSPECT=") and len(tok) > len("PYTHONINSPECT=") for tok in tokens
+    )
 
 
 def _python_module_invocation(args: Sequence[str]) -> tuple[str, list[str]] | None:
     """Return ``(module, module_args)`` iff ``args`` invokes ``python -m <module> ...``.
 
     Only steps over explicitly allowlisted pre-``-m`` Python flags (0-arg flags
-    in ``uBEIOPSsvqdi`` and 1-arg flags ``-W``/``-X``). Rejects ``-c``, any
-    clustered short option containing ``c`` (e.g. ``-uc``, ``-c'...'``), and any
-    unknown flag so ``python3 -c'...' -m local_operator.cli secret inspect`` can
-    never spoof a ``-m`` module invocation.
+    in ``uBEIOPSsvqd`` and 1-arg flags ``-W``/``-X``). Rejects ``-c``, ``-i``
+    (interactive mode), any clustered short option containing them (e.g. ``-uc``,
+    ``-ui``, ``-c'...'``), and any unknown flag so ``python3 -c'...' -m ...`` or
+    ``python3 -i -m local_operator.cli secret inspect --help`` can never spoof a
+    taint-clearing ``-m`` module invocation.
     """
     pos = 0
     n = len(args)
@@ -5877,6 +6051,12 @@ def _is_secret_inspect_stage(stage: Sequence[_Word | _Op | _Body]) -> bool:
     if prog in _PROGRAM_NAMES:
         return len(args) >= 2 and args[0] == "secret" and args[1] == "inspect"
     if prog in _INLINE_PYTHON or _VERSIONED_PYTHON_RE.match(prog):
+        prefix_tokens = [
+            *(_ShellAnalyzer._word_text(word).strip() for word in words[:index]),
+            *texts[:start],
+        ]
+        if _has_pythoninspect_env(prefix_tokens):
+            return False
         inv = _python_module_invocation(args)
         if inv is not None:
             module_name, mod_args = inv
@@ -5892,8 +6072,11 @@ LexFault = _LexFault
 tokenize_shell = _tokenize_shell
 iter_expansions = _iter_expansions
 sed_script_is_safe = _sed_script_is_safe
+sed_in_place_is_safe = _sed_in_place_is_safe
 edits_in_place = _edits_in_place
 python_module_invocation = _python_module_invocation
+python_is_interactive = _python_is_interactive
+has_pythoninspect_env = _has_pythoninspect_env
 EMITTERS = _EMITTERS
 TRANSFORMING_EMITTERS = _TRANSFORMING_EMITTERS
 LENGTH_ONLY = _LENGTH_ONLY

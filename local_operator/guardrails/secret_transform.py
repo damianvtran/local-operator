@@ -36,11 +36,13 @@ from local_operator.harness.secret_sinks import (
     _Op,
     _Word,
     edits_in_place,
+    has_pythoninspect_env,
     is_respelling_expansion,
     is_secret_inspect_stage,
     iter_expansions,
+    python_is_interactive,
     python_module_invocation,
-    sed_script_is_safe,
+    sed_in_place_is_safe,
     stage_transforms,
     tokenize_shell,
 )
@@ -225,12 +227,16 @@ _KUBECTL_ARG_FLAGS = frozenset(
 _KUBECTL_SECRET_OUTPUTS = frozenset(
     {
         "jsonpath",
+        "jsonpath-as-json",
         "jsonpath-file",
         "go-template",
         "go-template-file",
+        "template",
+        "templatefile",
         "json",
         "yaml",
         "custom-columns",
+        "custom-columns-file",
     }
 )
 
@@ -326,7 +332,10 @@ _JQ_ONE_ARG_FLAGS = frozenset(
     {"--indent", "-o", "--output-format", "-p", "--input-format", "-L", "--library-path"}
 )
 
-#: ``xargs`` options consuming ONE following token when standalone.
+#: ``xargs`` options consuming ONE mandatory following token when standalone.
+#: Note: ``--replace`` / ``-i`` / ``--eof`` / ``-e`` / ``--max-lines`` / ``-l`` take
+#: optional arguments in GNU ``xargs`` and are parsed explicitly in ``_analyze_xargs``
+#: so they never accidentally consume the target utility name.
 _XARGS_ONE_ARG_FLAGS = frozenset(
     {
         "-I",
@@ -340,7 +349,6 @@ _XARGS_ONE_ARG_FLAGS = frozenset(
         "-a",
         "-R",
         "-S",
-        "--max-lines",
         "--max-args",
         "--max-procs",
         "--max-chars",
@@ -351,17 +359,29 @@ _XARGS_ONE_ARG_FLAGS = frozenset(
 )
 _XARGS_SHORT_ARG_CHARS = frozenset("IJLnPsEdaRS")
 
-#: Kubectl expressions referencing secret payload keys or root dynamic indexing
-#: (never exempted as metadata-only, even if ``.metadata`` or ``.type`` also appears).
-_KUBECTL_SECRET_EXPR_RE = re.compile(
-    r"(?<![a-z0-9_])(?:string)?data\b"
-    r"|base64decode"
-    r"|\bindex\s+\."
-    r"|\brange\b[^}]*:=\s*\.(?:\s|\}|$)"
-    r"|\brange\s+\.(?:\s|\}|$)"
-    r"|\{\{\s*-?\s*\.\s*-?\s*\}\}",
-    re.IGNORECASE,
+#: Strict positive allowlist regexes for metadata/type-only ``kubectl get secret``
+#: output templates (``jsonpath``, ``go-template``, ``custom-columns``). Anything
+#: outside these safe fields — including root ``.`` dumps, ``@``/``$``, variables,
+#: pipes, ``index``, ``with``, ``data``/``stringData``, and ``*-file`` templates —
+#: fails closed as secret-bearing.
+_KUBECTL_SAFE_JSONPATH_FIELD_RE = re.compile(
+    r"^(?:\.items\[(?:\*|\d+)\])?"
+    r"(?:"
+    r"\.metadata(?:\.[A-Za-z0-9_\\/-]+|\[(?:'[^'{}@$]*'|\"[^\"{}@$]*\")\])*"
+    r"|\.(?:type|kind|apiVersion|immutable)"
+    r")$"
 )
+_KUBECTL_SAFE_JSONPATH_LITERAL_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')$')
+_KUBECTL_SAFE_JSONPATH_RANGE_RE = re.compile(r"^range\s+\.items(?:\[\*\])?$")
+_KUBECTL_SAFE_GOTEMPLATE_FIELD_RE = re.compile(
+    r"^\.(?:metadata(?:\.[A-Za-z_][A-Za-z0-9_-]*)*|type|kind|apiVersion|immutable)$"
+)
+_KUBECTL_SAFE_GOTEMPLATE_PRINTF_RE = re.compile(
+    r'^printf\s+"(?:[^"\\]|\\.)*"'
+    r"(?:\s+\.(?:metadata(?:\.[A-Za-z_][A-Za-z0-9_-]*)*|type|kind|apiVersion|immutable))+$"
+)
+_KUBECTL_SAFE_GOTEMPLATE_LITERAL_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|`[^`]*`)$')
+_KUBECTL_SAFE_GOTEMPLATE_RANGE_RE = re.compile(r"^range\s+\.items$")
 
 #: Maximum recursion depth for nested substitutions / ``sh -c``.
 _MAX_DEPTH = 6
@@ -693,76 +713,183 @@ def _is_base64_decode(command: str, args: Sequence[str]) -> bool:
 def _is_in_place_sed(command: str, args: Sequence[str]) -> bool:
     """True only when ``sed -i``/``gsed -i`` edits a real file in place and cannot print.
 
-    Reuses ``secret_sinks.py``'s ``edits_in_place`` and ``sed_script_is_safe``
-    (rejecting ``w``, ``W``, ``e``, ``p``, ``P``, ``=``, ``l``, ``F``, ``-f``)
-    and requires at least one non-stdin, non-stdout/stderr file operand so
-    ``sed -i '' 'w /dev/stdout' /tmp/x`` is never exempted.
+    Reuses ``secret_sinks.py``'s ``edits_in_place`` and ``sed_in_place_is_safe``
+    (validating both GNU and BSD ``sed -i`` argument parses, rejecting
+    ``w``/``W``/``e``/``p``/``P``/``=``/``l``/``F``/``-f``/``--debug``, and
+    requiring real non-stdin/non-stdout/stderr file operands so ambiguous forms
+    such as ``sed -i d 'w /dev/stdout' /tmp/x`` are never exempted).
     """
     if command not in ("sed", "gsed") or not edits_in_place(command, args):
         return False
+    return sed_in_place_is_safe(args)
 
-    scripts: list[str] = []
-    operands: list[str] = []
-    skip_empty_suffix = False
-    after_dd = False
+
+def _substitute_xargs_placeholder(script: str, placeholder: str, var_key: str) -> tuple[str, bool]:
+    """Replace literal ``xargs`` ``-I``/``-J``/``--replace`` placeholders with a synthetic var.
+
+    Tracks POSIX single- and double-quote state so placeholders inside single quotes
+    (e.g. ``sh -c "echo '{}'"``) expand during inner shell analysis instead of hiding
+    inside literal pieces.
+    """
+    if not placeholder or placeholder not in script:
+        return script, False
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
     idx = 0
-    while idx < len(args):
-        arg = args[idx]
-        if skip_empty_suffix:
-            skip_empty_suffix = False
-            if arg == "":
-                idx += 1
-                continue
-        if not after_dd:
-            if arg == "--":
-                after_dd = True
-                idx += 1
-                continue
-            if arg in ("-e", "--expression"):
-                if idx + 1 >= len(args):
-                    return False
-                scripts.append(args[idx + 1])
-                idx += 2
-                continue
-            if arg.startswith("--expression="):
-                scripts.append(arg.split("=", 1)[1])
-                idx += 1
-                continue
-            if arg.startswith("-e") and len(arg) > 2:
-                scripts.append(arg[2:])
-                idx += 1
-                continue
-            if (
-                arg in ("-f", "--file")
-                or arg.startswith("--file=")
-                or (arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:])
-            ):
-                return False
-            if arg.startswith("--in-place"):
-                idx += 1
-                continue
-            if arg.startswith("-") and len(arg) > 1:
-                if not arg.startswith("--") and arg.endswith("i"):
-                    skip_empty_suffix = True
-                idx += 1
-                continue
-        operands.append(arg)
+    n = len(script)
+    plen = len(placeholder)
+    replaced = False
+    while idx < n:
+        if script.startswith(placeholder, idx):
+            out.append(f"'\"${{{var_key}}}\"'" if in_sq else f"${{{var_key}}}")
+            replaced = True
+            idx += plen
+            continue
+        ch = script[idx]
+        if not in_sq and ch == "\\" and idx + 1 < n:
+            out.append(script[idx : idx + 2])
+            idx += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        out.append(ch)
         idx += 1
+    return "".join(out), replaced
 
-    if not scripts:
-        if len(operands) < 2:
-            return False
-        scripts = [operands[0]]
-        file_operands = operands[1:]
-    else:
-        file_operands = operands
 
-    if not file_operands:
-        return False
-    for path in file_operands:
-        if path == "-" or _device_norm(path) in (_STDOUT_DEVICES | _STDERR_DEVICES):
+def _extract_jsonpath_blocks(expr: str) -> list[str] | None:
+    """Extract top-level ``{...}`` JSONPath blocks; return ``None`` on unbalanced/nested braces."""
+    blocks: list[str] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        open_idx = expr.find("{", pos)
+        close_idx = expr.find("}", pos)
+        if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
+            return None
+        if open_idx == -1:
+            break
+        end_idx = expr.find("}", open_idx + 1)
+        if end_idx == -1:
+            return None
+        body = expr[open_idx + 1 : end_idx]
+        if "{" in body:
+            return None
+        blocks.append(body)
+        pos = end_idx + 1
+    return blocks
+
+
+def _extract_gotemplate_actions(expr: str) -> list[str] | None:
+    """Extract ``{{...}}`` Go template actions; return ``None`` on unbalanced/nested delimiters."""
+    actions: list[str] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        open_idx = expr.find("{{", pos)
+        close_idx = expr.find("}}", pos)
+        if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
+            return None
+        if open_idx == -1:
+            break
+        end_idx = expr.find("}}", open_idx + 2)
+        if end_idx == -1:
+            return None
+        body = expr[open_idx + 2 : end_idx]
+        if "{{" in body:
+            return None
+        actions.append(body)
+        pos = end_idx + 2
+    return actions
+
+
+def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
+    """Strict positive allowlist for metadata/type-only ``kubectl get secret -o ...`` outputs.
+
+    Returns ``True`` ONLY when every expression in the template provably reads
+    exclusively ``.metadata*``, ``.type``, ``.kind``, ``.apiVersion``, or
+    ``.immutable`` (optionally over ``.items``). Any file-backed format,
+    unbalanced delimiter, root dump (``.``, ``@``, ``$``), variable binding,
+    pipeline, dynamic indexing, or unknown construct fails closed (``False``).
+    """
+    if fmt_kind in ("jsonpath", "jsonpath-as-json"):
+        blocks = _extract_jsonpath_blocks(expr)
+        if not blocks:
             return False
-    return all(sed_script_is_safe(script) for script in scripts)
+        range_depth = 0
+        saw_safe_field = False
+        for block in blocks:
+            inner = block.strip()
+            if not inner or "@" in inner or "$" in inner:
+                return False
+            if _KUBECTL_SAFE_JSONPATH_LITERAL_RE.fullmatch(inner):
+                continue
+            if _KUBECTL_SAFE_JSONPATH_RANGE_RE.fullmatch(inner):
+                range_depth += 1
+                continue
+            if inner == "end":
+                if range_depth <= 0:
+                    return False
+                range_depth -= 1
+                continue
+            if _KUBECTL_SAFE_JSONPATH_FIELD_RE.fullmatch(inner):
+                saw_safe_field = True
+                continue
+            return False
+        return range_depth == 0 and saw_safe_field
+
+    if fmt_kind in ("go-template", "template"):
+        actions = _extract_gotemplate_actions(expr)
+        if not actions:
+            return False
+        range_depth = 0
+        saw_safe_field = False
+        for raw_action in actions:
+            inner = raw_action
+            if inner.startswith("-") and len(inner) > 1 and inner[1].isspace():
+                inner = inner[1:]
+            if inner.endswith("-") and len(inner) > 1 and inner[-2].isspace():
+                inner = inner[:-1]
+            inner = inner.strip()
+            if not inner:
+                return False
+            if _KUBECTL_SAFE_GOTEMPLATE_LITERAL_RE.fullmatch(inner):
+                continue
+            if _KUBECTL_SAFE_GOTEMPLATE_RANGE_RE.fullmatch(inner):
+                range_depth += 1
+                continue
+            if inner == "end":
+                if range_depth <= 0:
+                    return False
+                range_depth -= 1
+                continue
+            if _KUBECTL_SAFE_GOTEMPLATE_FIELD_RE.fullmatch(
+                inner
+            ) or _KUBECTL_SAFE_GOTEMPLATE_PRINTF_RE.fullmatch(inner):
+                saw_safe_field = True
+                continue
+            return False
+        return range_depth == 0 and saw_safe_field
+
+    if fmt_kind == "custom-columns":
+        spec = expr.strip()
+        if not spec:
+            return False
+        for col in spec.split(","):
+            _header, sep, path = col.partition(":")
+            if not sep:
+                return False
+            path = path.strip()
+            if path.startswith("{") and path.endswith("}"):
+                path = path[1:-1].strip()
+            if not _KUBECTL_SAFE_JSONPATH_FIELD_RE.fullmatch(path):
+                return False
+        return True
+
+    return False
 
 
 def _extract_shell_c_invocation(
@@ -1586,7 +1713,12 @@ class _Analyzer:
         found: _Taint | None = None
         piece = body.piece
         if piece.kind != "expand":
-            return None
+            # Synthetic placeholder vars were already expanded by an outer ``xargs -I``
+            # or double-quoted ``sh -c`` before the inner shell parsed ``<<'EOF'``.
+            for vname, vt in self.tainted_vars.items():
+                if vname.startswith("__lop_") and f"${{{vname}}}" in piece.text:
+                    found = _merge_taint(found, vt)
+            return found
         for match in _VAR_REF_RE.finditer(piece.text):
             var_name = match.group(1) or match.group(2)
             if not var_name:
@@ -1723,6 +1855,7 @@ class _Analyzer:
         in_container_exec: bool,
         depth: int,
         xargs_arg_taint: _Taint | None = None,
+        xargs_replace_str: str | None = None,
         from_xargs: bool = False,
         outer_stdout_override: tuple[bool, str | None, bool] | None = None,
     ) -> _Taint | None:
@@ -1944,6 +2077,9 @@ class _Analyzer:
                 in_container_exec=in_container_exec,
                 transient_vars=transient_vars,
                 depth=depth,
+                xargs_arg_taint=xargs_arg_taint,
+                xargs_replace_str=xargs_replace_str,
+                from_xargs=from_xargs,
             )
 
         if command == "eval":
@@ -1960,6 +2096,17 @@ class _Analyzer:
                     if self.hit is not None:
                         return None
                 eval_script = " ".join(script_pieces)
+                if xargs_arg_taint is not None and xargs_arg_taint.kind != "bare-env":
+                    xkey = f"__lop_xargs_{len(synth_vars)}"
+                    if xargs_replace_str:
+                        eval_script, replaced = _substitute_xargs_placeholder(
+                            eval_script, xargs_replace_str, xkey
+                        )
+                        if replaced:
+                            synth_vars[xkey] = xargs_arg_taint
+                    else:
+                        synth_vars[xkey] = xargs_arg_taint
+                        eval_script = f"{eval_script} ${{{xkey}}}"
                 saved_trans: dict[str, _Taint | None] = {
                     k: self.tainted_vars.get(k) for k in transient_vars
                 }
@@ -2019,15 +2166,38 @@ class _Analyzer:
                         if pos_idx >= 1:
                             all_pos_taint = _merge_taint(all_pos_taint, pt)
                 if xargs_arg_taint is not None and xargs_arg_taint.kind != "bare-env":
-                    # `xargs` appends stdin items after explicit positional operands.
-                    if not positional_words:
-                        merged_zero = _merge_taint(pos_taints.get("0"), xargs_arg_taint)
-                        if merged_zero is not None:
-                            pos_taints["0"] = merged_zero
-                    merged_one = _merge_taint(pos_taints.get("1"), xargs_arg_taint)
-                    if merged_one is not None:
-                        pos_taints["1"] = merged_one
-                    all_pos_taint = _merge_taint(all_pos_taint, xargs_arg_taint)
+                    if xargs_replace_str:
+                        # `xargs -I`/`-J`/`--replace` substitutes placeholder literals
+                        # directly into the `-c` script and/or explicit positional args.
+                        xkey = f"__lop_xargs_{len(synth_vars)}"
+                        inner_script, replaced = _substitute_xargs_placeholder(
+                            inner_script, xargs_replace_str, xkey
+                        )
+                        if replaced:
+                            synth_vars[xkey] = xargs_arg_taint
+                        for pos_idx, pw in enumerate(positional_words):
+                            if xargs_replace_str in _word_text(pw):
+                                merged_pos = _merge_taint(
+                                    pos_taints.get(str(pos_idx)), xargs_arg_taint
+                                )
+                                if merged_pos is not None:
+                                    pos_taints[str(pos_idx)] = merged_pos
+                                if pos_idx >= 1:
+                                    all_pos_taint = _merge_taint(all_pos_taint, xargs_arg_taint)
+                    else:
+                        # `xargs` appends stdin items after explicit positional operands.
+                        if not positional_words:
+                            merged_zero = _merge_taint(pos_taints.get("0"), xargs_arg_taint)
+                            if merged_zero is not None:
+                                pos_taints["0"] = merged_zero
+                        merged_one = _merge_taint(pos_taints.get("1"), xargs_arg_taint)
+                        if merged_one is not None:
+                            pos_taints["1"] = merged_one
+                        next_pos = str(len(positional_words))
+                        merged_next = _merge_taint(pos_taints.get(next_pos), xargs_arg_taint)
+                        if merged_next is not None:
+                            pos_taints[next_pos] = merged_next
+                        all_pos_taint = _merge_taint(all_pos_taint, xargs_arg_taint)
                 if all_pos_taint is not None:
                     pos_taints["@"] = all_pos_taint
                     pos_taints["*"] = all_pos_taint
@@ -2214,6 +2384,23 @@ class _Analyzer:
             "nodejs",
             "ruby",
         ) or _VERSIONED_PYTHON_RE.fullmatch(command):
+            is_python = command in ("python", "python3") or bool(
+                _VERSIONED_PYTHON_RE.fullmatch(command)
+            )
+            if (
+                is_python
+                and stdin_taint is not None
+                and stdin_taint.kind != "bare-env"
+                and (
+                    python_is_interactive(arg_texts)
+                    or has_pythoninspect_env([_word_text(w).strip() for w in inline_assigns])
+                )
+            ):
+                # Interactive Python (`-i` / `PYTHONINSPECT=1`) reads piped stdin as
+                # REPL input after `-m`/`-c`/script exits and echoes raw secret lines in
+                # NameError/SyntaxError tracebacks directly to stderr.
+                self._record_hit(stdin_taint.source_label, f"{command} -i")
+                return None
             code, always_prints = _extract_inline_interpreter_code(command, arg_texts)
             if code is not None and _inline_code_prints(command, code, always_prints):
                 # Check taint from stdin, file args, argv, env, or tainted paths in code.
@@ -2347,6 +2534,7 @@ class _Analyzer:
         if depth > _MAX_DEPTH or self.hit is not None:
             return None
         input_taint = stdin_taint
+        replace_str: str | None = None
         idx = 0
         n = len(arg_words)
         while idx < n:
@@ -2378,6 +2566,36 @@ class _Analyzer:
                     input_taint = _merge_taint(input_taint, self.tainted_paths[arg_file_path])
                 idx += 1
                 continue
+            if tok in ("-I", "-J"):
+                if idx + 1 < n:
+                    self._eval_word_taint(
+                        arg_words[idx + 1], depth=depth, extra_vars=transient_vars
+                    )
+                    if self.hit is not None:
+                        return None
+                    replace_str = arg_texts[idx + 1]
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if tok == "--replace":
+                replace_str = "{}"
+                idx += 1
+                continue
+            if tok.startswith("--replace="):
+                replace_str = tok.split("=", 1)[1] or "{}"
+                idx += 1
+                continue
+            if tok == "--max-lines":
+                # GNU `--max-lines` takes an optional count; only consume a numeric arg.
+                if idx + 1 < n and arg_texts[idx + 1].isdigit():
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if tok in ("--eof",) or tok.startswith(("--eof=", "--max-lines=")):
+                idx += 1
+                continue
             if tok in _XARGS_ONE_ARG_FLAGS:
                 if idx + 1 < n:
                     self._eval_word_taint(
@@ -2392,13 +2610,41 @@ class _Analyzer:
             if tok.startswith("--"):
                 idx += 1
                 continue
-            # Short option cluster (e.g. `-0n1`, `-0I {}`, `-I{}`).
+            # Short option cluster (e.g. `-0n1`, `-0I {}`, `-I{}`, `-J{}`, `-0i`, `-iVAL`).
             flags = tok[1:]
             consume_next = False
             for fidx, ch in enumerate(flags):
+                if ch == "i":
+                    # GNU deprecated alias for `--replace[=replace-str]`; never consumes next token.
+                    replace_str = flags[fidx + 1 :] or "{}"
+                    break
+                if ch == "e":
+                    # GNU deprecated optional-arg `--eof[=eof-str]`; never consumes next token.
+                    break
+                if ch == "l":
+                    # Optional numeric arg; only consume next token if purely digits.
+                    if fidx + 1 >= len(flags) and idx + 1 < n and arg_texts[idx + 1].isdigit():
+                        consume_next = True
+                    break
                 if ch in _XARGS_SHORT_ARG_CHARS:
                     if fidx + 1 >= len(flags):
                         consume_next = True
+                        if idx + 1 < n:
+                            self._eval_word_taint(
+                                arg_words[idx + 1], depth=depth, extra_vars=transient_vars
+                            )
+                            if self.hit is not None:
+                                return None
+                            if ch in ("I", "J"):
+                                replace_str = arg_texts[idx + 1]
+                            elif ch == "a":
+                                arg_file_path = os.path.normpath(arg_texts[idx + 1])
+                                if arg_file_path in self.tainted_paths:
+                                    input_taint = _merge_taint(
+                                        input_taint, self.tainted_paths[arg_file_path]
+                                    )
+                    elif ch in ("I", "J"):
+                        replace_str = flags[fidx + 1 :]
                     elif ch == "a":
                         arg_file_path = os.path.normpath(flags[fidx + 1 :])
                         if arg_file_path in self.tainted_paths:
@@ -2434,6 +2680,7 @@ class _Analyzer:
             in_container_exec=in_container_exec,
             depth=depth + 1,
             xargs_arg_taint=input_taint,
+            xargs_replace_str=replace_str,
             from_xargs=True,
             outer_stdout_override=(stdout_discarded, stdout_file, to_stderr),
         )
@@ -2454,6 +2701,9 @@ class _Analyzer:
         in_container_exec: bool,
         transient_vars: dict[str, _Taint],
         depth: int,
+        xargs_arg_taint: _Taint | None = None,
+        xargs_replace_str: str | None = None,
+        from_xargs: bool = False,
     ) -> _Taint | None:
         if depth > _MAX_DEPTH or self.hit is not None:
             return None
@@ -2536,6 +2786,9 @@ class _Analyzer:
                 in_secret_run=in_secret_run,
                 in_container_exec=in_container_exec,
                 depth=depth + 1,
+                xargs_arg_taint=xargs_arg_taint,
+                xargs_replace_str=xargs_replace_str,
+                from_xargs=from_xargs,
                 outer_stdout_override=(stdout_discarded, stdout_file, to_stderr),
             )
         finally:
@@ -2766,14 +3019,10 @@ class _Analyzer:
             return None
 
         # Exclude strictly metadata/type-only jsonpath / go-template / custom-columns
-        # expressions. Never exempt expressions referencing `data`/`stringData`,
-        # dynamic root indexing (`index .`, `range .`), or root dumps (`{{.}}`).
-        if fmt_kind in ("jsonpath", "go-template", "custom-columns"):
-            lower_expr = expr.lower()
-            if not _KUBECTL_SECRET_EXPR_RE.search(lower_expr) and (
-                ".metadata" in lower_expr or ".type" in lower_expr
-            ):
-                return None
+        # expressions via a positive allowlist. File-backed formats, root dumps
+        # (`.`, `@`, `$`), variable bindings, pipes, and any unknown syntax fail closed.
+        if _kubectl_output_is_metadata_only(fmt_kind, expr):
+            return None
 
         if "base64decode" in output_val:
             return _Taint(

@@ -724,3 +724,188 @@ def test_m2_to_m6_bypass_vectors_blocked(command: str) -> None:
 )
 def test_m2_to_m6_safe_counterexamples_allowed(command: str) -> None:
     assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
+
+
+# --- 7. Wave 2 security review regressions (W2-1 .. W2-4) -------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # W2-1: `python3 -i` / `-ui` / `PYTHONINSPECT=1` enters REPL on piped stdin
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| python3 -i -m local_operator.cli secret inspect --help"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| python3 -ui -m local_operator.cli secret inspect --help"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| PYTHONINSPECT=1 python3 -m local_operator.cli secret inspect --help"
+        ),
+        "lop secret get DB_DSN | python3 -i -m local_operator.cli secret inspect --help",
+        "lop secret get DB_DSN | python3 -ui -m local_operator.cli secret inspect --help",
+        (
+            "lop secret get DB_DSN "
+            "| PYTHONINSPECT=1 python3 -m local_operator.cli secret inspect --help"
+        ),
+    ],
+)
+def test_w2_1_python_interactive_mode_cannot_bypass_secret_inspect(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+    if "lop secret get" in command:
+        result = scan_command(command)
+        assert result.verdict != "consumer", f"expected refusal, got {result}"
+        assert result.verdict == "printing"
+        assert result.refused
+        assert result.blocking
+
+
+def test_w2_1_python_unbuffered_m_secret_inspect_remains_allowed() -> None:
+    command = "lop secret get DB_DSN | python3 -u -m local_operator.cli secret inspect"
+    assert check_secret_transform_leak(command) is None
+    result = scan_command(command)
+    assert result.verdict == "consumer"
+    assert not result.refused
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # W2-2: xargs -I/-J/--replace/-i placeholder taint into sh -c / bash -c / eval
+        "printenv MONGO_DSN | xargs -I{} sh -c 'echo {}'",
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| xargs -I{} bash -c 'echo {} | sed s/a/b/'"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| xargs -I VAL sh -c 'printf \"%s\\n\" VAL'"
+        ),
+        (
+            "aws secretsmanager get-secret-value --secret-id prod/db "
+            "--query SecretString --output text | xargs -J{} sh -c 'echo {}'"
+        ),
+        (
+            "aws secretsmanager get-secret-value --secret-id prod/db "
+            "--query SecretString --output text | xargs --replace sh -c 'echo {}'"
+        ),
+        (
+            "aws secretsmanager get-secret-value --secret-id prod/db "
+            "--query SecretString --output text | xargs --replace={} sh -c 'echo {}'"
+        ),
+        "printenv MONGO_DSN | xargs -i sh -c 'echo {}'",
+        "printenv MONGO_DSN | xargs -I{} eval 'echo {}'",
+        "printenv MONGO_DSN | xargs -I{} env sh -c 'echo {}'",
+        "printenv MONGO_DSN | xargs -I{} sh -c \"echo '{}'\"",
+        "printenv MONGO_DSN | xargs -I{} env -S \"sh -c 'echo {}'\"",
+        "printenv MONGO_DSN | xargs -I{} sh -c 'echo \"$1\"' _ {}",
+        # W2-3: BSD `sed -i <ext>` ambiguity bypasses
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i d 'w /dev/stdout' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i .bak 'w /dev/stdout' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i .bak 's/a/b/p' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -Ei d 'w /dev/stdout' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i --debug 's/a/b/' /tmp/x"
+        ),
+        # W2-4: strict metadata-only allowlist for kubectl get secret -o ...
+        (
+            "kubectl get secret db -o go-template='{{.metadata.name}} {{printf \"%#v\" .}}' "
+            "| sed 's/a/b/'"
+        ),
+        (
+            "kubectl get secret db -o go-template='{{.metadata.name}} {{$x := .}}{{$x}}' "
+            "| sed 's/a/b/'"
+        ),
+        (
+            "kubectl get secret db -o go-template='{{.metadata.name}} {{. | printf \"%v\"}}' "
+            "| sed 's/a/b/'"
+        ),
+        "kubectl get secret db -o go-template='{{.}}' | sed 's/a/b/'",
+        "kubectl get secret db -o jsonpath='{.metadata.name} {@}' | sed 's/a/b/'",
+        "kubectl get secret db -o jsonpath='{.metadata.name} {$}' | sed 's/a/b/'",
+        "kubectl get secret db -o jsonpath='{.}' | sed 's/a/b/'",
+        "kubectl get secret db -o jsonpath-as-json='{.}' | sed 's/a/b/'",
+        "kubectl get secret db -o template='{{.}}' | sed 's/a/b/'",
+        "kubectl get secret db -o custom-columns=ALL:. | sed 's/a/b/'",
+        "kubectl get secret db -o custom-columns=NAME:.metadata.name,ALL:. | sed 's/a/b/'",
+        "kubectl get secret db -o go-template-file=/tmp/tpl | sed 's/a/b/'",
+        "kubectl get secret db -o jsonpath-file=/tmp/jp | sed 's/a/b/'",
+        "kubectl get secret db -o custom-columns-file=/tmp/cols | sed 's/a/b/'",
+    ],
+)
+def test_w2_2_to_w2_4_bypass_vectors_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+def test_w2_3_bsd_sed_i_ambiguity_also_refused_by_secret_sinks() -> None:
+    command = "lop secret get DB_DSN > /tmp/x && sed -i d 'w /dev/stdout' /tmp/x"
+    assert check_secret_transform_leak(command) is not None
+    result = scan_command(command)
+    assert result.refused
+    assert result.blocking
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # W2-2 safe counterexamples
+        "printf 'hello\\n' | xargs -I{} sh -c 'echo {}'",
+        "printenv PATH | xargs -I{} sh -c 'echo {}'",
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| xargs -I{} sh -c 'mongosh \"{}\"'"
+        ),
+        # W2-3 safe counterexamples
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i '' 's/a/b/' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i.bak 's/a/b/' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i 's/a/b/' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed --in-place 's/a/b/' /tmp/x"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed --in-place=.bak 's/a/b/' /tmp/x"
+        ),
+        # W2-4 safe counterexamples
+        "kubectl get secret db -o jsonpath='{.metadata.name}' | sed 's/a/b/'",
+        (
+            "kubectl get secrets -o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' "
+            "| sed 's/a/b/'"
+        ),
+        "kubectl get secret db -o go-template='{{.metadata.name}} {{.type}}' | sed 's/a/b/'",
+        (
+            "kubectl get secrets "
+            "-o go-template='{{range .items}}{{.metadata.name}}{{\"\\n\"}}{{end}}' "
+            "| sed 's/a/b/'"
+        ),
+        "kubectl get secret db -o custom-columns=NAME:.metadata.name,TYPE:.type | sed 's/a/b/'",
+    ],
+)
+def test_w2_2_to_w2_4_safe_counterexamples_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
