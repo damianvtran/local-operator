@@ -331,6 +331,11 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.diagram.view": "Diagramme",
     },
   },
+  "relay.fork_point": {
+    "fr": {
+      "relay.fork_point.label": "Bifurcation cr\u00e9\u00e9e ici",
+    },
+  },
   "relay.health": {
     "fr": {
       "relay.health.dropped_detail": "Votre ordinateur n\u2019arrive pas \u00e0 joindre cette session pour l\u2019instant et continue d\u2019essayer. Tant qu\u2019il n\u2019y parvient pas, un envoi \u00e9choue aussit\u00f4t et votre texte reste dans la zone de saisie.",

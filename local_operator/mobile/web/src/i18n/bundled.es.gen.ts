@@ -331,6 +331,11 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.diagram.view": "Diagrama",
     },
   },
+  "relay.fork_point": {
+    "es": {
+      "relay.fork_point.label": "Se bifurc\u00f3 aqu\u00ed",
+    },
+  },
   "relay.health": {
     "es": {
       "relay.health.dropped_detail": "Tu m\u00e1quina no logra comunicarse con esta sesi\u00f3n ahora mismo y sigue intent\u00e1ndolo. Hasta que lo consiga, cualquier env\u00edo falla de inmediato y lo que escribiste se queda en el campo de texto.",

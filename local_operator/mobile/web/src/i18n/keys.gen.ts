@@ -293,6 +293,7 @@ export type MessageParams = {
   "relay.diagram.full_size": undefined;
   "relay.diagram.save": undefined;
   "relay.diagram.view": undefined;
+  "relay.fork_point.label": undefined;
   "relay.health.dropped_detail": undefined;
   "relay.health.ended_detail": undefined;
   "relay.health.ended_send_failed": undefined;

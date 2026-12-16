@@ -331,6 +331,11 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.diagram.view": "\u56fe\u8868",
     },
   },
+  "relay.fork_point": {
+    "zh-CN": {
+      "relay.fork_point.label": "\u5bf9\u8bdd\u5728\u6b64\u5206\u53c9",
+    },
+  },
   "relay.health": {
     "zh-CN": {
       "relay.health.dropped_detail": "\u7535\u8111\u76ee\u524d\u65e0\u6cd5\u8fde\u63a5\u5230\u6b64\u4f1a\u8bdd\uff0c\u6b63\u5728\u4e0d\u65ad\u91cd\u8bd5\u3002\u8fde\u4e0a\u4e4b\u524d\uff0c\u53d1\u9001\u4f1a\u7acb\u5373\u5931\u8d25\uff0c\u5df2\u8f93\u5165\u7684\u6587\u5b57\u4f1a\u4fdd\u7559\u5728\u8f93\u5165\u6846\u4e2d\u3002",

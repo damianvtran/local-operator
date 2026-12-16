@@ -254,6 +254,49 @@ describe("the reader's choice survives the turn bar", () => {
 	});
 });
 
+describe("the fork point on a user's message", () => {
+	it("keeps one divider above the marked bubble, outside its fold, through turn disclosure", () => {
+		const turn = settledTurn(LONG);
+		turn[0].fork_point = true;
+		const entries = [entry("inherited", "user", LONG), entry("prior", "assistant", "Earlier reply"), ...turn];
+		const { container } = render(<Transcript pid="s" entries={entries} />);
+		const checkDivider = () => {
+			const divider = screen.getByText("Forked here").closest("[data-fork-point]")!;
+			const row = container.querySelector('[data-completion-anchor="u"]')!;
+			expect(row.firstElementChild).toBe(divider);
+			expect(divider.nextElementSibling?.querySelector("[data-user-text]")?.textContent).toBe(LONG);
+			expect(divider.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+			expect(divider.querySelector("button, [tabindex]")).toBeNull();
+		};
+		checkDivider();
+		fireEvent.click(showMore()!);
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
+		checkDivider();
+		expect(showLess()).toBeNull();
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
+		checkDivider();
+		expect(showLess()).toBeTruthy();
+	});
+
+	it("waits for an explicit true on a projected user row, never a pending echo or lookalike", () => {
+		const inherited = [
+			entry("old", "user", "Same words"),
+			entry("reply", "assistant", "Earlier reply", { fork_point: true }),
+			entry("off", "user", "Same words", { fork_point: false }),
+			entry("malformed", "user", "Same words", JSON.parse('{"fork_point":"true"}')),
+		];
+		const pending = { commandId: "new", op: "prompt" as const, text: "Same words", imageCount: 0, accepted: false };
+		const { container, rerender } = render(<Transcript pid="s" entries={inherited} pending={[pending]} />);
+		expect(container.querySelector('[data-pending-echo="new"]')).not.toBeNull();
+		expect(screen.queryByText("Forked here")).toBeNull();
+		const sent = entry("new", "user", pending.text, { fork_point: true });
+		rerender(<Transcript pid="s" entries={[...inherited, sent]} />);
+		expect(screen.getByText("Forked here").closest("[data-completion-anchor]")?.getAttribute("data-completion-anchor")).toBe("new");
+		rerender(<Transcript pid="s" entries={[...inherited, entry("new", "user", pending.text)]} />);
+		expect(screen.queryByText("Forked here")).toBeNull();
+	});
+});
+
 describe("the scroll anchor", () => {
 	function scrollerAt(container: HTMLElement, top: number, scrollHeight = 2000) {
 		const scroller = container.querySelector<HTMLElement>(".lo-scroll")!;

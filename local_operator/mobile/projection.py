@@ -23,6 +23,7 @@ safe to call from any thread that serializes calls per session.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from local_operator.ansi import sanitize_prompt_line
@@ -3469,6 +3471,65 @@ def effective_owner_identity(session: Any) -> dict[str, str] | None:
     return {key: identity[key] for key in keys}
 
 
+def bind_owner_fork_point(
+    fold: ProjectionFold, session: Any, notify: Callable[[], None]
+) -> Callable[[], None]:
+    """Bind the owner, never the viewing peer, to the first committed prompt.
+
+    An optimistic echo can precede its durable ID, or never commit at all.
+    Retry an empty lookup on user commits, not on every streaming token. The
+    commit observer runs on the fold's loop; only that loop changes live rows.
+    """
+    transcript = getattr(session, "transcript", None)
+    directory = getattr(transcript, "directory", None)
+    subscribe = getattr(transcript, "subscribe_commits", None)
+    sid = fold.projection.session_id
+    if not isinstance(directory, Path) or directory.name != sid or not callable(subscribe):
+        return lambda: None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return lambda: None
+
+    from local_operator.session.fork_point import fork_point_id
+
+    closed = False
+    dirty = True
+
+    async def resolve() -> None:
+        nonlocal dirty
+        while dirty and not closed:
+            dirty = False
+            anchor = await asyncio.to_thread(fork_point_id, directory)
+            if closed or fold.projection.session_id != sid or session.transcript is not transcript:
+                return
+            if anchor is not None:
+                if fold.set_fork_point(anchor):
+                    notify()
+                return
+
+    def committed(rows: tuple[Any, ...], _source: Any) -> None:
+        nonlocal task, dirty
+        if closed or fold.fork_point_id is not None:
+            return
+        if any(row.type == "message" and row.payload.get("role") == "user" for row in rows):
+            dirty = True
+            if task.done():
+                task = loop.create_task(resolve())
+
+    task = loop.create_task(resolve())
+    detach = subscribe(committed)
+
+    def unsubscribe() -> None:
+        nonlocal closed
+        closed = True
+        detach()
+        if not task.done():
+            loop.call_soon_threadsafe(task.cancel)
+
+    return unsubscribe
+
+
 def bind_owner_identity(
     fold: ProjectionFold, session: Any, notify: Callable[[], None]
 ) -> Callable[[], None]:
@@ -3616,6 +3677,7 @@ class ProjectionFold:
 
     def __init__(self, projection: SessionProjection, *, queued_engine: bool = False) -> None:
         self.projection = projection
+        self.fork_point_id: str | None = None
         # Created only when a marked response actually streams. Normal turns
         # continue to append provider deltas without parsing Markdown.
         self._inline_ui_events: InlineUiEvents | None = None
@@ -3741,6 +3803,17 @@ class ProjectionFold:
 
     # -- history -----------------------------------------------------------
 
+    def set_fork_point(self, anchor: str) -> bool:
+        # A commit may land before its message event OR after a painted echo.
+        # Keep the exact ID even if its row is not in this bounded tail yet.
+        self.fork_point_id = anchor
+        row = self._find(anchor)
+        if row is None or row.kind != "user" or row.fork_point:
+            return False
+        row.fork_point = True
+        self._bump()
+        return True
+
     def fold_history(
         self,
         history: list[AgentMessage],
@@ -3830,6 +3903,8 @@ class ProjectionFold:
         self.projection.transcript_opener_absent = False
         self.projection.transcript_has_older = False
         self.projection.transcript = self._cap_tail(entries)
+        if self.fork_point_id is not None:
+            self.set_fork_point(self.fork_point_id)
         from local_operator.mobile.peer_cycles import retained_peer_graphs
 
         self._peer_retained = retained_peer_graphs(
@@ -4946,6 +5021,7 @@ class ProjectionFold:
             # command id (or a synthetic one), and the message id is what later
             # history folds and the web client's list reconciliation agree on.
             entry.id = message.id
+            entry.fork_point = entry.kind == "user" and entry.id == self.fork_point_id
             if entry.kind == "steer":
                 self._note_steer_delivery(entry)
             if marker_body is not None and marker_facts is not None:
@@ -6205,6 +6281,8 @@ class ProjectionFold:
         return _tool_row_details(args, output, result_details, tool_name=tool_name)
 
     def _append(self, entry: TranscriptEntry) -> None:
+        if entry.kind == "user" and entry.id == self.fork_point_id:
+            entry.fork_point = True
         if _is_mobile_invocation_user_clear(entry):
             self._pending_invocation_start = False
             self._idle_invocation_receipt_pending = False
