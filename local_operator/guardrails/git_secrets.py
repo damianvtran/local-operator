@@ -503,6 +503,33 @@ def is_secret_filename(path: str) -> bool:
     return any(fnmatch.fnmatchcase(base, pattern) for pattern in _SECRET_BASENAME_GLOBS)
 
 
+# The shared masking shape also sees the suffix of longer identifiers. Only
+# discount a complete call/subscript with a single named key, not a literal or
+# a prefix of a run that might contain another npm entry without whitespace.
+_AUTH_LOOKUP_RE = re.compile(
+    r"""[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*(?:(?P<call>\()|\[)"""
+    r"""(?P<quote>['"])(?P<key>[a-zA-Z_][\w.-]*)(?P=quote)(?(call)\)|\])"""
+    # A literal fallback can follow the first whitespace. Require the end of
+    # the expression, allowing only an empty default and an optional next
+    # keyword argument in a separate run (so the scanner still sees it).
+    r"(?:[ \t]+or[ \t]+\{\})?\)*"
+    r"(?:,?[ \t]*$|,(?=[ \t]+[a-zA-Z_]\w*[ \t]*=(?!=)))"
+)
+
+
+def _is_program_auth_lookup(match: re.Match[str]) -> bool:
+    start = match.start()
+    if not start or not (match.string[start - 1].isalnum() or match.string[start - 1] == "_"):
+        return False  # Bare and registry-scoped keys remain authoritative.
+    # The shared shape's value (group 2) stops at whitespace; check the line
+    # from that exact position rather than trusting a truncated expression.
+    lookup = _AUTH_LOOKUP_RE.match(match.string, match.start(2))
+    if not lookup:
+        return False
+    key = lookup.group("key")
+    return not (_STRONG_VALUE_PREFIX_RE.match(key) or _looks_like_secret_literal(key))
+
+
 def scan_line_for_secret_shapes(line: str) -> list[str]:
     """Return deduplicated secret shape names matched in ``line`` (never raw values)."""
     if not line or not line.strip():
@@ -530,6 +557,8 @@ def scan_line_for_secret_shapes(line: str) -> list[str]:
                 if not value:
                     continue
                 if redaction_shapes._reject_argument_shape_hit(shape.label, value, match):
+                    continue
+                if shape.label == "npmrc-auth-token" and _is_program_auth_lookup(match):
                     continue
                 if _is_placeholder_or_env_ref(value, line, strong_shape=True):
                     continue
