@@ -353,12 +353,12 @@ class InlineReplies(Static):
                 # A literal Other may itself have been the owner's default.
                 # Move it into the document so it can be edited or erased.
                 if value in selected:
-                    selected.remove(value)
+                    selected[:] = [choice for choice in selected if choice != value]
                     sheet.notes[self.field] = value
                 self._edit("other", item["label"], sheet.notes.get(self.field, ""))
                 return
             if value in selected:
-                selected.remove(value)
+                selected[:] = [choice for choice in selected if choice != value]
             elif item["kind"] == "single":
                 sheet.notes.pop(self.field, None)
                 selected[:] = [value]
@@ -399,7 +399,7 @@ class InlineReplies(Static):
             text = sheet.response() if self.mode == "review" else self.buffer.text.strip()
             if text and self.send(sheet, text):
                 sheet.sent = True
-                self.sheets.remove(sheet)
+                self.sheets = [pending for pending in self.sheets if pending is not sheet]
                 self.close()
         elif (key == "tab" and self.mode not in ("list", "actions")) or (
             key == "enter" and self.mode in ("text", "other")
