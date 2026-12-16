@@ -13787,6 +13787,11 @@ def build_app(daemon: MobileDaemon):
         )
         from local_operator.paths import config_dir
         from local_operator.stt.cleanup import configured_cleanup
+        from local_operator.stt.voice_lock import (
+            VoiceLockRejection,
+            configured_voice_lock,
+            resolve_voice_lock_config,
+        )
 
         # The /settings key supplies the mode when the request names none; the
         # request field wins, so the YAML read is skipped entirely when one is
@@ -13797,22 +13802,56 @@ def build_app(daemon: MobileDaemon):
             if requested_cleanup is not None
             else await asyncio.to_thread(configured_cleanup, config_dir())
         )
+        base_voice_lock = await asyncio.to_thread(configured_voice_lock, config_dir())
+        try:
+            effective_voice_lock = resolve_voice_lock_config(
+                base_voice_lock,
+                mode=_optional_field("speaker_isolation"),
+                profile_id=_optional_field("voice_profile_id"),
+                sensitivity=_optional_field("isolation_sensitivity"),
+                fail_mode=_optional_field("isolation_fail_mode"),
+            )
+        except ValueError as exc:
+            return refusal(
+                422,
+                "stt_invalid_request",
+                {"error": str(exc)},
+                upstream=type(exc).__name__,
+            )
 
         # Read availability HERE and hand it to the dispatch, so the answer the
         # provider label and the dispatch both use is the SAME read (the module
         # caches anyway; passing it makes the route's view internally coherent).
         answer = await stt_availability()
-        provider = path_provider_label(answer.get("path"))
+        provider = path_provider_label(
+            "provider_stt_radient"
+            if effective_voice_lock.mode == "voiceprint"
+            else answer.get("path")
+        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": _optional_field("language"),
+            "prompt": _optional_field("prompt"),
+            "model": _optional_field("model"),
+            "cleanup": requested_cleanup or default_cleanup,
+            "availability": answer,
+            "radient_transport": getattr(request.state, "radient_stt", None),
+        }
+        if effective_voice_lock.mode != "off":
+            transcribe_kwargs["voice_lock"] = effective_voice_lock
+            # `/api/transcribe` serves the attended mobile composer mic button.
+            transcribe_kwargs["attended_composer"] = True
         try:
             outcome = await transcribe_audio(
                 payload,
                 media_type,
-                language=_optional_field("language"),
-                prompt=_optional_field("prompt"),
-                model=_optional_field("model"),
-                cleanup=requested_cleanup or default_cleanup,
-                availability=answer,
-                radient_transport=getattr(request.state, "radient_stt", None),
+                **transcribe_kwargs,
+            )
+        except VoiceLockRejection as exc:
+            return refusal(
+                exc.status_code,
+                exc.code,
+                {"error": exc.detail, "code": exc.code},
+                upstream=type(exc).__name__,
             )
         except SttBackendUnavailable as exc:
             # Defence in depth: availability said available a moment ago (or the
@@ -13828,7 +13867,11 @@ def build_app(daemon: MobileDaemon):
                 upstream=type(exc).__name__,
             )
         except APIError as exc:
-            status, body = describe_stt_failure(exc, provider=provider)
+            status, body = (
+                describe_stt_failure(exc, provider=provider, voiceprint=True)
+                if effective_voice_lock.mode == "voiceprint"
+                else describe_stt_failure(exc, provider=provider)
+            )
             # A transport failure (no status) never reached the upstream: its own
             # sentence is the diagnostic and carries no body. A statused refusal
             # is named by the NUMBER only — its body can carry an account name.
@@ -13867,27 +13910,29 @@ def build_app(daemon: MobileDaemon):
                 {"error": "Voice input failed unexpectedly."},
                 upstream=type(exc).__name__,
             )
-        return JSONResponse(
-            {
-                "text": outcome.text,
-                "provider": outcome.provider,
-                "model": outcome.model,
-                "path": outcome.path,
-                "cleanup": outcome.cleanup,
-                "raw_text": outcome.raw_text,
-                "raw_unavailable": outcome.raw_unavailable,
-                "language": outcome.language,
-                "removed": [
-                    {
-                        "start": span.start,
-                        "end": span.end,
-                        "kind": span.kind,
-                        "token": span.token,
-                    }
-                    for span in outcome.removed
-                ],
-            }
-        )
+        response_body: dict[str, Any] = {
+            "text": outcome.text,
+            "provider": outcome.provider,
+            "model": outcome.model,
+            "path": outcome.path,
+            "cleanup": outcome.cleanup,
+            "raw_text": outcome.raw_text,
+            "raw_unavailable": outcome.raw_unavailable,
+            "language": outcome.language,
+            "removed": [
+                {
+                    "start": span.start,
+                    "end": span.end,
+                    "kind": span.kind,
+                    "token": span.token,
+                }
+                for span in outcome.removed
+            ],
+        }
+        speaker_isolation = getattr(outcome, "speaker_isolation", None)
+        if speaker_isolation is not None:
+            response_body["speaker_isolation"] = speaker_isolation.to_dict()
+        return JSONResponse(response_body)
 
     # --- projects ---------------------------------------------------------
     #

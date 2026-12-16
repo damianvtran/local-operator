@@ -118,6 +118,10 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.session_status",
         "wire.language_receipts",
         "wire.voice_availability",
+        # Radient Voice Lock Stage A speaker-isolated dictation settings section
+        # (`stt.voice_lock.*`): dedicated child namespace so `wire.settings`
+        # stays byte-identical.
+        "wire.voice_lock",
         "wire.harness_import_detail",
         "wire.wakes_supervisor",
         "wire.settings",

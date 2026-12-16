@@ -801,11 +801,11 @@ async def test_paths_never_lists_groq_even_with_a_stored_groq_key(
 @pytest.mark.parametrize(
     "key, model, payload, duration, units, micros",
     [
-        ("elevenlabs", "scribe_v2", {}, "18", 18, 1000),
+        ("elevenlabs", "scribe_v3", {}, "18", 18, 1000),
         ("openai-key", "gpt-4o-transcribe", {"usage": {"seconds": 7}}, "18", 7, 700),
         ("openai-key", "whisper-1", {"duration": 2.5}, "18", 2.5, 250),
         ("groq", "whisper-large-v3-turbo", {}, "1.2", 10, 111),
-        ("elevenlabs", "scribe_v2", {}, "NaN", 0, None),
+        ("elevenlabs", "scribe_v3", {}, "NaN", 0, None),
         ("openai-key", "gpt-4o-transcribe", {"usage": {"seconds": 0}}, "18", 0, None),
     ],
 )
