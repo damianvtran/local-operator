@@ -590,6 +590,7 @@ _AMBIENT_VARS = (
     # overrides set them explicitly.
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
+    "OPENROUTER_API_BASE",
     "OPENROUTER_BASE_URL",
     # The provider registry's ONLY callable ``env_keys`` resolver prefers this
     # over the API key, so leaving it ambient can flip both the value a test

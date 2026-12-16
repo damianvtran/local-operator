@@ -32769,6 +32769,11 @@ class Session:
             # ``jobs`` cannot observe or cancel detached jobs, so ``bash`` stays
             # strictly synchronous up to ``timeout`` (auto-background disabled).
             allow_background_jobs=any(tool.name == "jobs" for tool in self._tools),
+            # Same derivation, for ``read <url>`` sugar: sessions whose active
+            # tool inventory omits ``web_fetch`` (for example
+            # ``--tools read,edit,write,grep,glob``) must not bypass that
+            # exclusion through ``read("https://...")``.
+            allow_web_fetch=any(tool.name == "web_fetch" for tool in self._tools),
             jobs=self.jobs,
             peer_arrival=self._peer_arrival,
             subagent_comms=self.subagent_comms,

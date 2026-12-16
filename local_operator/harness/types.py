@@ -3024,6 +3024,14 @@ class ToolContext(BaseModel):
     #: so sessions without ``jobs`` run ``bash`` synchronously up to ``timeout``
     #: and never detach commands into unreachable background jobs.
     allow_background_jobs: bool = True
+    #: Whether ``read`` may delegate ``http://`` / ``https://`` URLs to
+    #: ``web_fetch``. ``True`` by default for standalone contexts without a
+    #: session; DERIVED from the live inventory in ``Session._build_tool_context``
+    #: (``"web_fetch" in active tools``) so sessions launched with a restricted
+    #: ``--tools`` inventory omitting ``web_fetch`` (e.g.
+    #: ``--tools read,edit,write,grep,glob``) cannot bypass that exclusion via
+    #: ``read <url>`` sugar.
+    allow_web_fetch: bool = True
     # The user's persistent agent registry (``local_operator.agents``), behind
     # the ``agent`` tool and behind role resolution for ``task(agent=...)``.
     # Typed ``Any`` because that module is heavy (dill, yaml, the whole agent

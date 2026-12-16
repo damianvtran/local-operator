@@ -1115,6 +1115,25 @@ class TypeSafeVendor(_HttpDecisionVendor):
     env_key_names = ("TYPESAFE_API_KEY", "JEV_API_KEY")
 
 
+def _openrouter_custom_base_active() -> bool:
+    """Whether OpenRouter is redirected away from the canonical public API host.
+
+    ``OpenRouterVendor`` targets OpenRouter's alpha decisions route on
+    ``https://openrouter.ai/api/alpha/decisions``, which custom gateways and
+    sandboxed loopback shims do not expose. When ``OPENROUTER_API_BASE`` (or
+    ``OPENROUTER_BASE_URL``) redirects OpenRouter away from
+    :data:`~local_operator.env.DEFAULT_OPENROUTER_API_BASE`, this leg MUST fail
+    closed rather than sending ``OPENROUTER_API_KEY`` and prompt text directly
+    to ``openrouter.ai``.
+    """
+    from local_operator.env import (
+        DEFAULT_OPENROUTER_API_BASE,
+        resolve_openrouter_api_base,
+    )
+
+    return resolve_openrouter_api_base() != DEFAULT_OPENROUTER_API_BASE
+
+
 class OpenRouterVendor(_HttpDecisionVendor):
     """Leg three: OpenRouter's alpha decisions route, the leg that is always available."""
 
@@ -1126,6 +1145,22 @@ class OpenRouterVendor(_HttpDecisionVendor):
     # key, deliberately behind the production one so a machine that has both
     # never spends the dev quota for real work.
     env_key_names = ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_DEV")
+
+    async def _resolve_key(self, config_dir: "Path | None") -> tuple[SecretStr | None, int | None]:
+        # Fail closed when OpenRouter is redirected to a custom gateway/shim:
+        # this leg's endpoint is pinned to openrouter.ai's alpha decisions route,
+        # so resolving a key would leak OPENROUTER_API_KEY + prompt text outside
+        # the configured base URL.
+        if _openrouter_custom_base_active():
+            return None, None
+        return await super()._resolve_key(config_dir)
+
+    async def credential(self, config_dir: "Path | None") -> SecretStr | None:
+        # Check before consulting any memoized key so an override installed
+        # after an earlier resolve still fails closed with zero egress.
+        if _openrouter_custom_base_active():
+            return None
+        return await super().credential(config_dir)
 
 
 #: The leg classes by name, so the cascade can build a pinned leg without a
@@ -1152,6 +1187,11 @@ def has_local_fallback(legs: Sequence[DecisionVendor], config_dir: Path | None) 
     names: set[str] = set()
     for leg in legs:
         if not isinstance(leg, _HttpDecisionVendor):
+            continue
+        # Fail closed alongside OpenRouterVendor._resolve_key / credential so
+        # the cascade does not treat a redirected OpenRouter leg as a local
+        # fallback or reserve Google deadline budget for it.
+        if isinstance(leg, OpenRouterVendor) and _openrouter_custom_base_active():
             continue
         now = leg._clock()
         if leg._key and now < leg._key_expires_at:

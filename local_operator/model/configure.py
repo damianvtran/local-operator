@@ -28,7 +28,6 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 import uuid
 from collections.abc import (
     AsyncGenerator,
@@ -47,6 +46,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from pydantic import BaseModel, SecretStr
 
+from local_operator.env import normalize_http_base_url
 from local_operator.harness.request_admission import RequestAdmission
 from local_operator.harness.types import (
     AbortSignal,
@@ -1724,11 +1724,17 @@ def validate_model(hosting: str, model: str, api_key: SecretStr | str) -> bool:
     elif descriptor.header_style == "x-goog-api-key":
         headers["x-goog-api-key"] = key
 
+    url = descriptor.url
+    if hosting == "openrouter":
+        # Honor OPENROUTER_API_BASE / OPENROUTER_BASE_URL for model validation too
+        # so sandboxed or proxied runs never leak validation probes to openrouter.ai.
+        from local_operator.env import resolve_openrouter_api_base
+
+        url = f"{resolve_openrouter_api_base()}/models"
+
     # Byte-compatible call shape: omit the headers kwarg entirely when empty
     # (legacy tests assert the exact call arguments, e.g. ollama).
-    response = (
-        requests.get(descriptor.url, headers=headers) if headers else requests.get(descriptor.url)
-    )
+    response = requests.get(url, headers=headers) if headers else requests.get(url)
     if response.status_code == 200:
         return _check_model_exists_payload(hosting, model, response.json())
     return False
@@ -3923,14 +3929,21 @@ def configure_model(
             spec = spec.model_copy(
                 update={"reasoning_effort": clamped, "reasoning_effort_model_only": False}
             )
-    # Radient base URL is env-overridable (legacy EnvConfig behaviour).
-    # Anthropic / OpenAI SDK base-URL env overrides (ANTHROPIC_BASE_URL /
-    # OPENAI_BASE_URL) are already resolved inside build_model_spec() via
+    # Radient and OpenRouter base URLs are env-overridable via EnvConfig.
+    # Anthropic / OpenAI / OpenRouter SDK base-URL env overrides
+    # (ANTHROPIC_BASE_URL / OPENAI_BASE_URL / OPENROUTER_API_BASE /
+    # OPENROUTER_BASE_URL) are already resolved inside build_model_spec() via
     # credential_provider_id(canonical) so direct calls, configure_model(),
     # auth_route_spec(), and login flavours (anthropic-key, openai-api-key,
-    # openai-device) all stay consistent.
+    # openai-device) all stay consistent. Applying env_config.openrouter_api_base
+    # here preserves explicit EnvConfig dependency injection when callers pass a
+    # synthetic EnvConfig without mutating os.environ.
     if canonical == "radient" and env_config is not None:
         base_url = env_config.radient_api_base_url
+        if base_url:
+            spec = spec.model_copy(update={"base_url": base_url})
+    elif canonical == "openrouter" and env_config is not None:
+        base_url = normalize_http_base_url(getattr(env_config, "openrouter_api_base", None))
         if base_url:
             spec = spec.model_copy(update={"base_url": base_url})
 
@@ -3975,7 +3988,8 @@ def configure_model(
 
 
 def _resolve_env_base_url(canonical: str) -> str | None:
-    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` / ``OPENROUTER_BASE_URL``.
+    """Resolve validated ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` /
+    ``OPENROUTER_API_BASE`` / ``OPENROUTER_BASE_URL``.
 
     Keyed through :func:`credential_provider_id` so login flavours
     (``anthropic-key``, ``openai-api-key``, ``openai-device``) honour the same
@@ -3987,47 +4001,14 @@ def _resolve_env_base_url(canonical: str) -> str | None:
 
     cred_provider = credential_provider_id(canonical)
     if cred_provider == "anthropic":
-        return _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
     if cred_provider == "openai":
-        return _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+        return normalize_http_base_url(os.environ.get("OPENAI_BASE_URL"))
     if cred_provider == "openrouter":
-        return _validated_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
+        return normalize_http_base_url(
+            os.environ.get("OPENROUTER_API_BASE")
+        ) or normalize_http_base_url(os.environ.get("OPENROUTER_BASE_URL"))
     return None
-
-
-def _validated_http_base_url(raw: str | None) -> str | None:
-    """Return a stripped ``http(s)`` base URL without trailing slash, or ``None``.
-
-    Used for ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` SDK overrides so
-    malformed, unroutable, or non-HTTP(S) env values (missing host, invalid
-    port, userinfo, query, or fragment) are ignored rather than corrupting
-    default :class:`ModelSpec` endpoints.
-    """
-    if not raw:
-        return None
-    stripped = raw.strip()
-    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-        return None
-    if "?" in stripped or "#" in stripped:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(stripped)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    if not parsed.hostname:
-        return None
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return None
-    if parsed.netloc.endswith(":"):
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-    if parsed.query or parsed.fragment:
-        return None
-    return stripped.rstrip("/")
 
 
 OPENAI_USE_MAX_CONTEXT_WINDOW = True
