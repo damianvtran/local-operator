@@ -76,7 +76,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, AbstractSet, Any, Literal, NamedTuple, TypedDict, cast
 
-from local_operator.asks.surfaces import PROFILE_CONSENT_SURFACES
 from local_operator.compaction.carry import (
     is_carried_tier,
     read_recent_decisions,
@@ -337,6 +336,15 @@ from local_operator.session.credential_binding import (
 )
 from local_operator.session.goal import GoalHistoryEntry, GoalJudgeState, GoalState
 from local_operator.session.inline_ui import instructions_for as inline_ui_instructions
+from local_operator.session.input_classifiers import (  # noqa: F401 — re-exported
+    _PROFILE_BENIGN_INPUTS,
+    INPUT_SURFACE_KEY,
+    INPUT_SURFACES,
+    REMOTE_PROMPT_KEY,
+    _input_surface_of,
+    _is_remote_prompt,
+    _profile_input_class,
+)
 from local_operator.session.mcp_status import MCP_DISCOVERY_KEY, McpStartupOutcome
 
 # ONE implementation of "what dial does this row state", shared with the
@@ -483,13 +491,8 @@ logger = logging.getLogger(__name__)
 BRIDGE_CARD_FALLBACK_ATTEMPTS = 3
 
 
-#: ``provider_payload`` key on a user row whose prompt arrived over a REMOTE
-#: connection (mesh member, peer pilot, relayed phone). Invisible to the model and
-#: to providers, like the harness-injection stamp beside it, and read only by
-#: ``Session._note_run_input``: such a row is the user's turn, but it is not the
-#: owner typing at this machine, so it never authorizes a card-free account
-#: profile save (operator: "a peer ... request never authorizes an edit").
-REMOTE_PROMPT_KEY = "lop_remote_prompt"
+# ``REMOTE_PROMPT_KEY`` is defined in ``session.input_classifiers`` and
+# re-exported here so session and transcript share one canonical classifier.
 # An agent-shell exec is not a human reply target. Keep its narrower witness
 # distinct from remote_origin: a remote operator is still a person.
 MACHINE_INPUT_KEY = "lop_machine_input"
@@ -1603,26 +1606,11 @@ def _stamp_mesh_origin(message: Any, mesh_origin: Mapping[str, Any] | None) -> N
     message.provider_payload = payload
 
 
-def _is_remote_prompt(message: Any) -> bool:
-    payload = getattr(message, "provider_payload", None)
-    return isinstance(payload, Mapping) and bool(payload.get(REMOTE_PROMPT_KEY))
-
-
-#: ``provider_payload`` key on a user row naming the SURFACE its human input came
-#: from (ADR 0009 Decision 1, mobile repo ``docs/adr/0009-*``). Why it exists: the
-#: phone should hear about work it started, and the desktop about everything
-#: else, and no other record says which surface a turn came from (``origin.json``
-#: is the code path that created a directory, ``mesh.json`` the device). The
-#: value is decided by the runtime from the AUTHENTICATED connection
-#: (``server._input_surface_for``), never read off a frame, and defaults to
-#: ``tui`` for the in-process owner. Invisible to the model and to providers,
-#: like the remote-prompt stamp beside it.
-INPUT_SURFACE_KEY = "lop_input_surface"
-
-#: The routing vocabulary. ``unknown`` is the reading for a conversation with no
-#: stamped human input (a legacy row, a channel-only conversation) and routes as
-#: non-mobile, which errs quiet on the phone.
-INPUT_SURFACES = frozenset({"mobile", "remote", "desktop", "tui", "unknown"})
+# ``_is_remote_prompt``, ``INPUT_SURFACE_KEY``, ``INPUT_SURFACES``,
+# ``_input_surface_of``, ``_PROFILE_BENIGN_INPUTS``, and
+# ``_profile_input_class`` live in ``session.input_classifiers`` (imported and
+# re-exported above) so live runs, prefix folds, and episode reconstructions
+# share ONE canonical implementation.
 
 #: ``INLINE_UI_HEAD_LATCH_CUSTOM_TYPE`` (imported from the transcript module, so
 #: ``fork_snapshot`` can see it) is the custom entry holding the conversation's
@@ -1673,15 +1661,6 @@ def _noop_answer_surface_undo() -> None:
     return None
 
 
-def _input_surface_of(message: Any) -> str | None:
-    """The stamped surface of one row, or ``None`` when it carries no stamp."""
-    payload = getattr(message, "provider_payload", None)
-    if not isinstance(payload, Mapping):
-        return None
-    value = payload.get(INPUT_SURFACE_KEY)
-    return value if isinstance(value, str) and value in INPUT_SURFACES else None
-
-
 #: Transcript custom entry carrying the PROFILE-TRUST EPISODE bit (host-only,
 #: never model context; ``details = {"untrusted": bool}``). Why it is durable:
 #: run-scoped taint reset at every run start, so a Bridge-tainted child's job
@@ -1691,52 +1670,6 @@ def _input_surface_of(message: Any) -> str | None:
 #: the newest one wins (``latest_custom``). A fork CUT drops the rows after its
 #: cut (``Transcript.fork_snapshot``): they describe history the child lacks.
 #: The name lives in ``session.transcript`` (imported above) for that reason.
-
-#: Internal inputs that carry no outside party's words (``_note_run_input``).
-_PROFILE_BENIGN_INPUTS = frozenset(
-    {
-        "wake_prompt",
-        "monitor_prompt",
-        "job_result",
-        "session_incident",
-        "session_model_switch",
-        "session_credential_redaction",
-        "todo_reminder",
-        "project_reminder",
-        "profile_proposal_result",
-    }
-)
-
-
-def _profile_input_class(message: Any) -> str:
-    """``owner`` | ``consent`` | ``untrusted`` | ``benign`` for one run input.
-
-    The ONE classifier both the live run (``Session._note_run_input``) and the
-    episode reconstruction of an old transcript (``_reconstruct_profile_trust``)
-    use, so a resume can never classify history differently from the run that
-    lived it. Fails CLOSED: remote prompts, harness injections, unknown internal
-    types and ask answers not provably a person on a local surface are
-    ``untrusted``. ``owner`` is a typed, non-injected, non-remote user row.
-    """
-    custom_type = getattr(message, "custom_type", None)
-    if _is_remote_prompt(message) or is_harness_injection(message):
-        return "untrusted"
-    if custom_type == "ask_response":
-        details = getattr(message, "details", None) or {}
-        by = details.get("answered_by") or {}
-        # ``desktop``/``tui`` are consent only because the runtime now stamps
-        # every WIRE answer's surface from a per-connection capability proof
-        # (``asks/surfaces.stamp_answer_surface``): a frame's own ``by`` can no
-        # longer write them, so an unproven answer reads ``unverified``/``remote``
-        # and lands here as untrusted.
-        if ask_answer_is_person(message) and by.get("surface") in PROFILE_CONSENT_SURFACES:
-            return "consent"
-        return "untrusted"
-    if custom_type is not None:
-        return "benign" if custom_type in _PROFILE_BENIGN_INPUTS else "untrusted"
-    if getattr(message, "role", None) != "user":
-        return "untrusted"
-    return "owner"
 
 
 def _saver_redaction(variables: Any) -> Any:
@@ -16711,6 +16644,7 @@ class Session:
         from local_operator.session.transcript import (
             ENTRY_CUSTOM,
             _entry_to_message,
+            prefix_input_driver,
             resident_entries,
         )
 
@@ -16733,12 +16667,16 @@ class Session:
 
         try:
             # The resident suffix first: the backward walk returns the newest
-            # stamp, so a hit there is the eager answer. Only a suffix with no
-            # stamp at all re-reads the whole journal (counted, off boot: this
-            # runs at the first run's origin probe).
+            # stamp, so a hit there is the eager answer. On a miss with a
+            # dropped prefix, ask the transcript for its O(1) prefix fold (or
+            # bounded older-v1 fallback) instead of materialising the journal.
             found = walk(resident_entries(self._transcript))
             if found is None and getattr(self._transcript, "has_prefix", False) is True:
-                found = walk(self._transcript.entries())
+                handled, prefix_driver = prefix_input_driver(self._transcript)
+                if handled:
+                    found = prefix_driver
+                else:
+                    found = walk(self._transcript.entries())
             if found is not None:
                 return found
         except Exception:  # noqa: BLE001 — routing must never cost a turn
@@ -22771,69 +22709,138 @@ class Session:
         """
         from local_operator.session.transcript import (
             ENTRY_CUSTOM,
+            ENTRY_MESSAGE,
+            Transcript,
             _entry_to_message,
+            prefix_entries_newest_first,
+            prefix_profile_trust_fold,
             resident_entries,
         )
 
+        def _record_tainted(entry: Any) -> bool:
+            details = entry.payload.get("details")
+            flag = details.get("untrusted") if isinstance(details, Mapping) else None
+            return not isinstance(flag, bool) or flag
+
+        def _is_untrusted_entry(entry: Any) -> bool:
+            if entry.type != ENTRY_MESSAGE:
+                return False
+            payload = entry.payload or {}
+            if payload.get("role") in ("tool", "assistant"):
+                return False
+            message = _entry_to_message(entry)
+            if message is None:
+                return False
+            return (
+                getattr(message, "role", None) not in {"assistant", "tool"}
+                and _profile_input_class(message) == "untrusted"
+            )
+
+        def _walk_legacy(
+            entries_desc: Iterable[Any], *, anchored: bool = False
+        ) -> tuple[bool | None, bool]:
+            for entry in entries_desc:
+                if entry.type != ENTRY_MESSAGE:
+                    continue
+                payload = entry.payload or {}
+                raw_role = payload.get("role")
+                if raw_role == "tool":
+                    continue
+                if raw_role == "assistant" and not anchored:
+                    continue
+                message = _entry_to_message(entry)
+                if message is None:
+                    continue
+                role = getattr(message, "role", None)
+                if role == "tool":
+                    continue
+                if role == "assistant":
+                    if anchored:
+                        return (False, anchored)
+                    continue
+                kind = _profile_input_class(message)
+                if kind == "untrusted":
+                    return (True, anchored)
+                if kind == "owner":
+                    anchored = True
+            return (None, anchored)
+
         try:
-            entries = resident_entries(self._transcript)
-            if getattr(self._transcript, "has_prefix", False) is True and not any(
-                entry.type == ENTRY_CUSTOM
-                and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
-                for entry in entries
-            ):
-                # The episode needs message BODIES after the newest record; when
-                # that record is older than the resident suffix, read the whole
-                # journal back (counted, rare).
-                entries = self._transcript.entries()
-            start = 0
+            transcript: Any = self._transcript
+            resident = resident_entries(transcript)
+            # 1. Resident suffix first: if a profile_trust record lives here,
+            #    only resident entries after it matter (0 prefix reads).
+            for index in range(len(resident) - 1, -1, -1):
+                entry = resident[index]
+                if (
+                    entry.type == ENTRY_CUSTOM
+                    and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
+                ):
+                    if _record_tainted(entry):
+                        return True
+                    return any(_is_untrusted_entry(row) for row in resident[index + 1 :])
+
+            has_prefix = getattr(transcript, "has_prefix", False) is True
+            if not has_prefix:
+                decision, _ = _walk_legacy(reversed(resident))
+                return bool(decision)
+
+            # 2. Fast path (O(1), 0 disk reads): exact 4-bool prefix fold from
+            #    cold scan or new-v1 sidecar.
+            fold = prefix_profile_trust_fold(transcript)
+            if fold is not None:
+                if fold.has_record:
+                    if fold.record_tainted:
+                        return True
+                    return any(_is_untrusted_entry(row) for row in resident)
+                decision, anchored = _walk_legacy(reversed(resident))
+                if decision is not None:
+                    return decision
+                return fold.untrusted_since_assistant if anchored else fold.legacy_tainted
+
+            # 3. Fallback for an older v1 sidecar lacking profile_trust_fold
+            #    (ZERO full materialisation).
+            if isinstance(transcript, Transcript):
+                latest_pt = transcript.latest_custom_entry(PROFILE_TRUST_CUSTOM_TYPE)
+                if latest_pt is not None:
+                    if _record_tainted(latest_pt):
+                        return True
+                    if any(_is_untrusted_entry(row) for row in resident):
+                        return True
+                    for entry in prefix_entries_newest_first(transcript):
+                        if (
+                            entry.type == ENTRY_CUSTOM
+                            and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
+                        ):
+                            return _record_tainted(entry)
+                        if _is_untrusted_entry(entry):
+                            return True
+                    return False
+                decision, anchored = _walk_legacy(reversed(resident))
+                if decision is not None:
+                    return decision
+                decision, _ = _walk_legacy(
+                    prefix_entries_newest_first(transcript), anchored=anchored
+                )
+                return bool(decision)
+
+            # 4. Duck-typed non-Transcript double with has_prefix=True and no
+            #    fold helper: preserve exact eager compatibility.
+            entries = transcript.entries()
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
                 if (
                     entry.type == ENTRY_CUSTOM
                     and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
                 ):
-                    details = entry.payload.get("details")
-                    flag = details.get("untrusted") if isinstance(details, Mapping) else None
-                    if not isinstance(flag, bool):
+                    if _record_tainted(entry):
                         return True
-                    if flag:
-                        return True
-                    start = index + 1
-                    break
-            else:
-                start = -1
-            messages = [
-                message
-                for entry in entries[max(start, 0) :]
-                if (message := _entry_to_message(entry)) is not None
-            ]
+                    return any(_is_untrusted_entry(row) for row in entries[index + 1 :])
+            decision, _ = _walk_legacy(reversed(entries))
+            return bool(decision)
         except Exception:  # noqa: BLE001 — unknown history fails closed
             logger.warning("could not rebuild the profile-trust episode", exc_info=True)
             return True
-        if start >= 0:
-            return any(
-                getattr(message, "role", None) not in {"assistant", "tool"}
-                and _profile_input_class(message) == "untrusted"
-                for message in messages
-            )
-        # No record: classify inputs newest-first until the owner anchor, then
-        # the anchor's own batch (inputs back to the previous assistant row).
-        anchored = False
-        for message in reversed(messages):
-            role = getattr(message, "role", None)
-            if role == "tool":
-                continue
-            if role == "assistant":
-                if anchored:
-                    return False
-                continue
-            kind = _profile_input_class(message)
-            if kind == "untrusted":
-                return True
-            if kind == "owner":
-                anchored = True
-        return False
 
     def _note_profile_episode(self, input_class: str) -> None:
         """Advance the episode bit for one run input; persist any change.
@@ -51101,17 +51108,11 @@ class Session:
 
     def _patience_rows(self, cutoff_ms: int) -> list[Any]:
         """Rows for the patience scan: the resident suffix when it reaches back
-        past ``cutoff_ms`` (the scan stops there), else the whole journal."""
-        from local_operator.session.transcript import resident_entries
+        past ``cutoff_ms`` (the scan stops there), else only the bounded prefix
+        slice strictly newer than the cutoff stop row."""
+        from local_operator.session.transcript import entries_since_ms
 
-        rows = resident_entries(self._transcript)
-        if (
-            getattr(self._transcript, "has_prefix", False) is True
-            and rows
-            and int(float(getattr(rows[0], "ts", 0) or 0) * 1000) > cutoff_ms
-        ):
-            return self._transcript.entries()
-        return rows
+        return entries_since_ms(self._transcript, cutoff_ms)
 
     def _restore_selected_model(self) -> None:
         """Restore conversation identity independently of today's defaults."""
