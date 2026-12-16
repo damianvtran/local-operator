@@ -25,7 +25,10 @@ key name and the outcome cross back.
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from local_operator.variables import SessionCredential
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,8 @@ async def run_credential_verb(
     action: str,
     key: str,
     value: str,
+    *,
+    expected: SessionCredential | None = None,
 ) -> dict[str, Any]:
     """Run one ``/credential`` verb against ``store``; announce through ``journal``.
 
@@ -66,7 +71,11 @@ async def run_credential_verb(
     if action == "names":
         return {"ok": True, "names": list(store.credential_names())}
     if action == "forget":
-        removed = bool(store.forget_credential(key))
+        removed = bool(
+            store.forget_credential(key)
+            if expected is None
+            else store.forget_credential(key, expected=expected)
+        )
         if removed:
             _announce(journal, key, action="forgot")
         return {"ok": True, "removed": removed, "key": key}

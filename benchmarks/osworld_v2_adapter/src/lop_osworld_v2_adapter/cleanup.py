@@ -1,4 +1,4 @@
-"""Cleanup refs and plan: the deterministic, descriptor-only teardown contract.
+"""Cleanup refs and plan: the descriptor-only teardown contract.
 
 The hard constraint (C2): a rescue worker enters at HANDSHAKEN and has NEVER
 run ``prepare``. It receives only the persisted ``RescueDescriptor`` and must
@@ -11,17 +11,18 @@ Resolution: the ref is a name WE choose, applied to AWS as a tag inside the
 ``run_instances`` call itself (TagSpecifications, atomic at creation — a
 follow-up ``create_tags`` is a review blocker because there is a window where
 the instance exists unnamed). Teardown resolves ID→tag with
-``describe_instances(Filters=[tag:lop:episode=<id>])``, which needs nothing but
-the episode ID the descriptor already carries.
+``describe_instances`` filtered by adapter, episode and (on guarded launches)
+lease, using only refs the descriptor already carries.
 
-``CleanupRefs.mint(episode_id)`` is deterministic: the same episode ID always
-produces the same refs, client token, and cleanup_plan_id. That is what makes
-"rebuilt from the descriptor alone" assertable as a structural equality.
+For paid launches the descriptor also carries a unique lease ref, present as
+an additional EC2 tag. Two workers can prepare the same episode before either
+reserves it. The refusing worker's rescue must not terminate the winner.
 """
 
 from __future__ import annotations
 
 import hashlib
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,10 +48,15 @@ EVIDENCE_SESSION_CLOSED = "session-closed"
 # rather than a ``not_needed`` that would clear it.
 EVIDENCE_KIND_UNSUPPORTED = "kind-unsupported"
 
+# The dot cannot start a StrictIdentifier, so this never aliases the old
+# lop-ttl-<episode> namespace. A UUID fits Scheduler's 64-character name limit
+# even for long episode IDs, and the audit still finds it by the same prefix.
+ATTEMPT_PREFIX = "lop-ttl-."
+
 
 @dataclass(frozen=True)
 class CleanupRefs:
-    """The three symbolic refs a plan names. Derived purely from episode_id."""
+    """Symbolic refs; rescue reads the exact persisted values, never re-mints."""
 
     instance_ref: str
     lease_ref: str
@@ -58,10 +64,10 @@ class CleanupRefs:
     client_token: str
 
     @classmethod
-    def mint(cls, episode_id: str) -> "CleanupRefs":
+    def mint(cls, episode_id: str, *, paid: bool = False) -> "CleanupRefs":
         return cls(
             instance_ref=f"lop-ep-{episode_id}",
-            lease_ref=f"lop-ttl-{episode_id}",
+            lease_ref=ATTEMPT_PREFIX + uuid.uuid4().hex if paid else f"lop-ttl-{episode_id}",
             session_ref=episode_id,
             client_token=hashlib.sha256(f"lop-osworld-v2|{episode_id}".encode()).hexdigest()[:32],
         )

@@ -1,3 +1,12 @@
 {
-  "wire.push_alert.attention_count": "{total, plural, one {{count} گفتگو آپ کی منتظر ہے} other {{count} گفتگوئیں آپ کی منتظر ہیں}}"
+  "wire.push_alert.attention_count": "{total, plural, one {{count} گفتگو آپ کی منتظر ہے} other {{count} گفتگوئیں آپ کی منتظر ہیں}}",
+  "wire.push_alert.body_approval_detail": "منظوری درکار: {detail}",
+  "wire.push_alert.body_approval_empty": "منظوری درکار ہے۔ جائزہ لینے اور اجازت دینے کے لیے کھولیں۔",
+  "wire.push_alert.body_ask_detail": "سوال انتظار میں: {detail}",
+  "wire.push_alert.body_ask_empty": "سوال انتظار میں ہے۔ جواب دینے کے لیے کھولیں۔",
+  "wire.push_alert.body_error_detail": "خرابی: {detail}",
+  "wire.push_alert.body_error_empty": "خرابی کے ساتھ رک گیا۔ جانچنے یا دوبارہ کوشش کے لیے کھولیں۔",
+  "wire.push_alert.body_urgent_detail": "فوری: {detail}",
+  "wire.push_alert.body_urgent_empty": "فوری اپ ڈیٹ۔ جائزہ لینے کے لیے کھولیں۔",
+  "wire.push_alert.body_urgent_private": "ایجنٹ کی طرف سے فوری اپ ڈیٹ"
 }

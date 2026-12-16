@@ -93,6 +93,6 @@ async def sweep_rescue_root(
             continue
         codes = tuple(receipt.evidence_code for receipt in aggregate.receipts)
         if aggregate.complete:
-            discard_rescue(episode_dir)
+            discard_rescue(episode_dir, descriptor)
         entries.append(SweepEntry(descriptor.episode_id, bool(aggregate.complete), codes))
     return tuple(entries)

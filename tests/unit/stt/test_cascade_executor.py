@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, Optional, cast
 
 import pytest
@@ -631,3 +632,127 @@ async def test_auto_on_openai_uses_client_rules(rig) -> None:
     assert outcome.text == "Hello."
     assert outcome.raw_text == "Uh, hello."
     assert outcome.cleanup == "client.rules.v2"
+
+
+@pytest.mark.asyncio
+async def test_run_radient_rung_reuses_keep_alive_socket_with_fresh_auth_and_closes_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_run_radient_rung`` pools ONE HTTP/1.1 keep-alive TCP socket across
+    consecutive calls via ``RadientSttTransport`` while sending fresh per-call
+    ``Authorization`` headers, and ``close_radient_stt_transport()`` tears down
+    the pooled socket cleanly."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    audio_path = tmp_path / "clip.wav"
+    audio_path.write_bytes(_WAV_BYTES)
+
+    auth_headers: list[str | None] = []
+    call_counter = 0
+
+    class _KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal call_counter
+            content_length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(content_length)
+            auth_headers.append(self.headers.get("Authorization"))
+            call_counter += 1
+            payload = json.dumps(
+                {
+                    "msg": "ok",
+                    "result": {
+                        "text": f"utterance {call_counter}",
+                        "provider": "radient",
+                        "status": "completed",
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    class _CountingServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+        def __init__(self, addr: tuple[str, int]) -> None:
+            self.accepted_connections = 0
+            super().__init__(addr, _KeepAliveHandler)
+
+        def get_request(self):
+            conn, addr = super().get_request()
+            self.accepted_connections += 1
+            return conn, addr
+
+    server = _CountingServer(("127.0.0.1", 0))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.daemon = True
+    thread.start()
+
+    tokens = iter(["token-alpha", "token-beta", "token-gamma"])
+
+    async def rotating_credential(_config_dir: Any, _base_url: str, *, store: Any = None):
+        return SecretStr(next(tokens))
+
+    monkeypatch.setattr(cascade, "resolve_radient_credential", rotating_credential)
+    store = cast("AuthStore", FakeStore({}))
+    base_url = f"http://127.0.0.1:{port}/v1"
+
+    cascade.close_radient_stt_transport()
+    try:
+        first = await cascade._run_radient_rung(
+            audio_path,
+            config_dir=tmp_path,
+            base_url=base_url,
+            store=store,
+            language=None,
+            prompt=None,
+            cleanup="off",
+        )
+        second = await cascade._run_radient_rung(
+            audio_path,
+            config_dir=tmp_path,
+            base_url=base_url,
+            store=store,
+            language=None,
+            prompt=None,
+            cleanup="off",
+        )
+
+        assert first.text == "utterance 1"
+        assert second.text == "utterance 2"
+        assert server.accepted_connections == 1
+        assert auth_headers == ["Bearer token-alpha", "Bearer token-beta"]
+
+        # Closing the shared transport tears down the idle socket and resets
+        # the singleton so subsequent calls open a fresh TCP connection.
+        cascade.close_radient_stt_transport()
+        assert cascade._RADIENT_STT_TRANSPORT is None
+
+        third = await cascade._run_radient_rung(
+            audio_path,
+            config_dir=tmp_path,
+            base_url=base_url,
+            store=store,
+            language=None,
+            prompt=None,
+            cleanup="off",
+        )
+        assert third.text == "utterance 3"
+        assert server.accepted_connections == 2
+        assert auth_headers == ["Bearer token-alpha", "Bearer token-beta", "Bearer token-gamma"]
+    finally:
+        cascade.close_radient_stt_transport()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

@@ -45,7 +45,7 @@ def _fill(store, scope, cap, target_percent):
 
 
 def test_every_write_reports_headroom_and_percent(store):
-    result = store.put("session", fact())
+    result = store.put("session", fact("Release evidence lives at docs/release.md. " * 10))
     quota = result["quota"]
     assert quota["scope"] == "session"
     assert quota["cap_tokens"] == memory.OWNER_TOKENS
@@ -72,8 +72,8 @@ def test_90_percent_crossing_warns_once_and_never_again(store, monkeypatch):
     monkeypatch.setattr(memory, "OWNER_TOKENS", 1200)
     _fill(store, "session", 1200, 80)
     at_ninety = None
-    for n in range(6):
-        result = store.put("session", fact(f"Ninety crossing fact {n}"))
+    for n in range(20):
+        result = store.put("session", fact(f"Ninety crossing fact {n} " + "word " * 15))
         if result.get("warning"):
             at_ninety = result
             break
@@ -97,16 +97,19 @@ def test_a_scope_far_from_its_cap_never_warns(store):
 def test_forgetting_drops_the_state_so_a_recrossing_warns_again(store, monkeypatch):
     monkeypatch.setattr(memory, "OWNER_TOKENS", 1000)
     _fill(store, "session", 1000, 80)
-    for row in store.inventory("session")["items"]:
-        current = store.show("session", row["id"])
-        store.put("session", {}, entity=row["id"], expected_version=current["version"], forget=True)
+    while items := store.inventory("session", limit=50)["items"]:
+        for row in items:
+            current = store.show("session", row["id"])
+            store.put(
+                "session", {}, entity=row["id"], expected_version=current["version"], forget=True
+            )
     assert store.inventory("session")["active_tokens"] == 0
     # Crossing back over 80% after a reset is a new crossing and warns again.
     monkeypatch.setattr(memory, "OWNER_TOKENS", 200)
     results = []
     for n in range(5):
         try:
-            results.append(store.put("session", fact(f"Recrossing fact {n} " + "word " * 20)))
+            results.append(store.put("session", fact(f"Recrossing fact {n} " + "word " * 35)))
         except MemoryError:
             break
     assert sum(1 for result in results if result.get("warning")) == 1

@@ -140,6 +140,7 @@ def _engine_context(**kwargs) -> ToolContext:
         # only, the ONE fact ``build_notify_tool``'s createIf gate reads.
         notify_inbox=_allow_notify,
         journal_music_job=_music_journal,
+        journal_music_reference=_music_journal,
         # ``skill`` is a DEFAULT tool since the profile-proposals change, and
         # its createIf is the managed profile root (``skill_tool._config_dir``),
         # which every real session's context carries (session_factory sets
@@ -219,6 +220,9 @@ def _force_browser_available(monkeypatch):
     from local_operator.tools import guard_tool
 
     monkeypatch.setattr(guard_tool, "_gate", lambda: (True, False))
+    from local_operator.computer_use import state as computer_state
+
+    monkeypatch.setattr(computer_state, "advertisable", lambda *a, **k: True)
 
 
 def test_default_set_builds_all_builtin_tools() -> None:
@@ -372,7 +376,7 @@ def test_the_newest_appends_stay_last_in_both_tables() -> None:
     ``modify_music``, ``music_status``) appended after that, then ``integrations``
     (Team Integrations provisioning, createIf-gated and deferred), and ``guard``
     (Radient Guard, createIf-gated and deferred) preceded the newest tail,
-    ``plugins`` (deferred native provider onboarding)."""
+    ``plugins`` and ``upload_music_reference`` (deferred, with consent)."""
     tail = [
         "profile_proposal",
         "skill",
@@ -382,6 +386,8 @@ def test_the_newest_appends_stay_last_in_both_tables() -> None:
         "integrations",
         "guard",
         "plugins",
+        "upload_music_reference",
+        "computer",
     ]
     assert list(TOOL_BUILDERS)[-len(tail) :] == tail
     assert DEFAULT_TOOL_NAMES[-len(tail) :] == tail

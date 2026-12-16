@@ -466,6 +466,7 @@ class ManagedSkillStorage:
         expected_policy_revision: str | None = None,
         basis: str = "adopt-merge",
         carried_paths: tuple[str, ...] = (),
+        commit_admit: Callable[[], bool] | None = None,
         checkpoint: Callable[[str], None] | None = None,
     ) -> LocalTransaction:
         """CAS an unlinked ORIGINAL raw tree; None links without any content write.
@@ -526,6 +527,8 @@ class ManagedSkillStorage:
             policy = read_policy(values or {}, identity)
             if expected_policy_revision is not None and policy.revision != expected_policy_revision:
                 raise LinkError("policy-revision-changed", "adoption policy changed")
+            if commit_admit is not None and not commit_admit():
+                raise PermissionError("the signed-in Team account or subscription changed")
             transaction = self.journal.prepare(
                 identity,
                 "pull",
@@ -882,8 +885,17 @@ class ManagedSkillStorage:
                 "baseline-unknown", "skill integration baseline fingerprint is invalid"
             )
         manager = self._manager()
+        # A newly imported private link must never be visible with a kind's
+        # default policy, even if the process stops between these two writes.
+        if identity.visibility == "org":
+            materialize_policy(
+                manager, identity, legacy_subscribe_hint=restored.legacy_subscribe_hint
+            )
         write_baseline(self.config_dir, restored)
-        materialize_policy(manager, identity, legacy_subscribe_hint=restored.legacy_subscribe_hint)
+        if identity.visibility != "org":
+            materialize_policy(
+                manager, identity, legacy_subscribe_hint=restored.legacy_subscribe_hint
+            )
         self.journal.transition(transaction, "complete")
 
     def _swap(
@@ -953,6 +965,7 @@ class ManagedSkillStorage:
         expected_policy_revision: str | None = None,
         automatic: bool = False,
         basis: str = "integrated-baseline",
+        commit_admit: Callable[[], bool] | None = None,
         checkpoint: Callable[[str], None] | None = None,
     ) -> LocalTransaction:
         """Commit already-validated merged bytes; no model/network calls here.
@@ -1072,6 +1085,11 @@ class ManagedSkillStorage:
                 if values is None and (self.config_dir / "config.yml").exists():
                     raise LinkError("invalid-link-policy", "configuration is unreadable")
                 fresh_policy = read_policy(values or {}, identity)
+                if commit_admit is not None and not commit_admit():
+                    self.journal.transition(
+                        transaction, "aborted", error_class="policy-revision-changed"
+                    )
+                    raise PermissionError("the signed-in Team account or subscription changed")
                 if fresh_policy.revision != transaction.payload["policy_revision"]:
                     self.journal.transition(
                         transaction, "aborted", error_class="policy-revision-changed"

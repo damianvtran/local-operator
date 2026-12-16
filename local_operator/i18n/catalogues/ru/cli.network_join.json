@@ -1,0 +1,4 @@
+{
+  "cli.network_join.attestation_requires_automated": "--attestation допускает участника пула — у него нет кода, который нужно ждать; добавьте --automated",
+  "cli.network_join.flag_attestation": "Аттестация разрешения пула: файл, записанный плоскостью провижининга (JSON с payload_b64, signature и key_id). Требует --automated"
+}

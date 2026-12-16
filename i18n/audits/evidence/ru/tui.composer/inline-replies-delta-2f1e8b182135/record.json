@@ -1,0 +1,99 @@
+{
+  "locale": "ru",
+  "namespace": "tui.composer",
+  "source_sha256": "8fdd3852b59134eccbe79367d26edbd9f69456e1e93ef5fc74483b14694f2bf6",
+  "target_sha256": "806b94734a22076881883f912fd1d81f49b6c499254de3d91605e9b838193537",
+  "context_sha256": "94f6c7a4ac699c59e5626be2170b877f48a056da2bde34807a65c1248b34b8f1",
+  "base": "3a16d19807a8e8e469c53a31e9657bc5950f2a55",
+  "base_source_sha256": "6dbbde7eac7f07e43a8b9ae069593ffa281b4a366eabb0db8511bde8b44b754d",
+  "base_target_sha256": "0ac47cfa10a16885dad7b7c8a73105eeea447e0aab8cf2985617731193e24405",
+  "base_keys_byte_identical": 9,
+  "keys": [
+    "tui.composer.inline_reply.open",
+    "tui.composer.inline_reply.choose",
+    "tui.composer.inline_reply.edit",
+    "tui.composer.inline_reply.send",
+    "tui.composer.inline_reply.review",
+    "tui.composer.inline_reply.multi",
+    "tui.composer.inline_reply.single"
+  ],
+  "rich_cells": {
+    "open": 16,
+    "choose": 50,
+    "edit": 21,
+    "send": 27,
+    "review": 17,
+    "multi": 21,
+    "single": 12
+  },
+  "render_samples": {
+    "open": "F3 · Ответы (21)",
+    "choose": "↑↓ Перейти · Space Выбрать · Tab Далее · Esc Назад",
+    "edit": "Tab Далее · Esc Назад",
+    "send": "Enter Отправить · Esc Назад",
+    "review": "Просмотреть ответ",
+    "multi": "Любое число вариантов",
+    "single": "Один вариант"
+  },
+  "parameter_samples": {
+    "open": [
+      "F3 · Ответы (0)",
+      "F3 · Ответы (1)",
+      "F3 · Ответы (2)",
+      "F3 · Ответы (21)",
+      "F3 · Ответы (10 000)",
+      "F3 · Ответы (1 234 567)"
+    ]
+  },
+  "rich_wrap_choose": {
+    "32": [
+      "↑↓ Перейти · Space Выбрать · Tab",
+      "Далее · Esc Назад"
+    ],
+    "40": [
+      "↑↓ Перейти · Space Выбрать · Tab Далее ·",
+      "Esc Назад"
+    ],
+    "60": [
+      "↑↓ Перейти · Space Выбрать · Tab Далее · Esc Назад"
+    ]
+  },
+  "composed_header": {
+    "review_cells": 46,
+    "at_40_cells": "Enter Отправить · Esc Назад  Просмотрет…"
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 2,
+  "findings": [],
+  "scope": "D1 removal only: no added or modified translations. Seven inline reply strings and two earlier entries retained.",
+  "terminology": "Infinitive actions and polite instructions. Просмотреть ответ differs from Отправить; neutral Отправлено. Locale quotation marks and grouping.",
+  "style_sha256": "f20e1cafaf70578c17ce072c71725628808d228e4be5604329f8da30386f1fb5",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Committed English, target and context SHA-256 each match the prior independent PASS.",
+    "Removing only the one serialized Other member line in each catalogue and its five-line English context block from HEAD reproduces the current files byte for byte. All nine remaining entries and their order match; no other catalogue changes.",
+    "Retained round 1 meaning, ICU, width and RTL evidence for unchanged values, not a new render or full audit."
+  ],
+  "base_context_sha256": "ee7aaf7416b72de1b8121827323b66dd9bfec9d7deba0a5ec3a2e8020dd6f96a",
+  "prior_evidence": "i18n/audits/evidence/ru/tui.composer/inline-replies-2f1e8b182135/record.json",
+  "removed_key": "tui.composer.inline_reply.other"
+}

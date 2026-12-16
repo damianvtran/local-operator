@@ -80,7 +80,9 @@ logger = logging.getLogger(__name__)
 #: 2: the record carries the journal's settled model SELECTION (``selection``).
 #: A schema-1 record is a miss here and a schema-2 record is a miss to a schema-1
 #: reader, so neither build can misread the other's shape.
-COLD_METADATA_SCHEMA = 2
+#: 3: the usage seed carries its writer (and write time for legacy forks) so
+#: a cache hit can tell inherited context from a charge made by the branch.
+COLD_METADATA_SCHEMA = 3
 
 #: Beside the other derived per-session caches under ``<config>/cache`` — the
 #: one place a user or an operator can clear without touching a durable store.
@@ -172,6 +174,8 @@ class ColdMetadata:
     checkpoints: dict[str, dict[str, Any]] = field(default_factory=dict)
     order: dict[str, int] = field(default_factory=dict)
     seed_usage: Usage | None = None
+    seed_ts: float | None = None
+    seed_writer: str | None = None
     bytes_read: int = 0
     #: The journal's model selection, read for EXACTLY this witness's version.
     #:
@@ -215,6 +219,8 @@ class ColdMetadata:
             # would need a second envelope. json's float repr is shortest-round-
             # trip, so the value recovered is the value stored.
             "seed_usage": self.seed_usage.model_dump(mode="json") if self.seed_usage else None,
+            "seed_ts": self.seed_ts,
+            "seed_writer": self.seed_writer,
             "bytes_read": self.bytes_read,
             "selection": _selection_payload(self.selection),
         }
@@ -402,6 +408,12 @@ def read_cold_metadata(path: Path, expected: ColdMetadataWitness) -> ColdMetadat
     except Exception:  # noqa: BLE001 — a stale reading is a miss, never a raise
         logger.debug("cold metadata: usage no longer validates in %s", path, exc_info=True)
         return None
+    seed_ts = payload.get("seed_ts")
+    if seed_ts is not None and type(seed_ts) not in (int, float):
+        return None
+    seed_writer = payload.get("seed_writer")
+    if seed_writer is not None and not isinstance(seed_writer, str):
+        return None
     bytes_read = payload.get("bytes_read")
     try:
         selection = _selection_of(payload.get("selection"), witness)
@@ -420,6 +432,8 @@ def read_cold_metadata(path: Path, expected: ColdMetadataWitness) -> ColdMetadat
         checkpoints=checkpoints,
         order={str(key): int(value) for key, value in order.items()},
         seed_usage=seed_usage,
+        seed_ts=seed_ts,
+        seed_writer=seed_writer,
         bytes_read=bytes_read if isinstance(bytes_read, int) else 0,
         selection=selection,
     )
@@ -434,6 +448,8 @@ _REQUIRED_FIELDS = frozenset(
         "checkpoints",
         "order",
         "seed_usage",
+        "seed_ts",
+        "seed_writer",
         "bytes_read",
         "selection",
     }

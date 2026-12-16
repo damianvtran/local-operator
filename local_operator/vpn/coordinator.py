@@ -193,14 +193,14 @@ _TRANSIENT_CONNECT_ERRORS = frozenset(
 )
 _TRANSIENT_CONNECT_RETRY_LIMIT = 3
 # Bounded focus deferral. The idle threshold alone has no upper bound: a user who
-# never pauses for ``defer_while_active_s`` (default 20s) keeps a dropped profile
-# down indefinitely. Measured from the supervisor's service.log (2026-12-01..11):
+# never pauses for ``defer_while_active_s`` keeps a dropped profile down
+# indefinitely. With the old 20s default (supervisor service.log, 2026-12-01..11):
 # 68 focus-deferral transitions (logged idle median 0.1s, max 18.6s, 12/68 >= 3s);
 # the 21 deferral episodes that ended in a reconnect lasted median 282s, 9 > 5 min,
 # 6 > 10 min, max 3051s (~51 min), each ending only when the user happened to pause.
 # The ladder trades at most one bounded focus interruption for a bounded outage:
-# - after 120s (four 30s polls) a short input pause, min(threshold, 3s), is enough:
-#   a natural reading/thinking gap, unlike a 20s pause active typing never yields;
+# - by default a 3s reading or thinking pause suffices from the first poll;
+# - after 120s (four 30s polls) longer configured thresholds relax to that same 3s;
 # - after 300s, reconnect regardless of activity (or of an unreadable idle time).
 # Episodes are timed with ``monotonic_fn`` (``mach_absolute_time`` on macOS), so
 # system sleep never counts toward the cap. The tracker lives in memory on the

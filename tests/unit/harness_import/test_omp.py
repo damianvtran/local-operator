@@ -357,9 +357,13 @@ async def test_omp_replays_captured_leaf_before_cutting_reset(
     )
     original = path.read_bytes()
     path.chmod(0o400)
-    result = await HarnessImportService(config).import_sessions(
-        ImportRequest(sources=[SOURCE], all=True)
-    )
+    service = HarnessImportService(config)
+    (listed,) = (await service.browse_page(SOURCE)).sessions
+    if texts:
+        assert listed.display_title == texts[0]
+    else:
+        assert listed.display_title.startswith("omp (oh-my-pi) · ")
+    result = await service.import_sessions(ImportRequest(sources=[SOURCE], all=True))
     (row,) = result.sessions
     assert row.outcome == "imported"
     directory = config / "sessions" / row.target_session_id

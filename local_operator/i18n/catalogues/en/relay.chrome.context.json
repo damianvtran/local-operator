@@ -147,11 +147,65 @@
     "maxCells": 20,
     "note": "Owned relay SPA chrome for the borderless redesign (docs/design/mobile-relay-redesign.md). Replaces 'Mark all read' while the request is in flight. The ellipsis is U+2026."
   },
+  "relay.chrome.list.section.needs_you": {
+    "role": "list section heading",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "Owned relay SPA chrome for the borderless redesign. Heading of the top section above Pinned holding conversations actively needing the operator (blocking gates, open questions, urgent agent notices, unread errors, or non-answering sessions). A separate count sits at the end of the heading row."
+  },
   "relay.chrome.list.section.pinned": {
     "role": "list section heading",
     "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
     "maxCells": 20,
     "note": "Owned relay SPA chrome for the borderless redesign (docs/design/mobile-relay-redesign.md). Heading of the section holding conversations the operator pinned to the top. Small, quiet heading."
+  },
+  "relay.chrome.list.section.unread": {
+    "role": "list section heading",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "Conversations with an unread human reply, an explicit notification, or unanswered questions. Not the broad activity count."
+  },
+  "relay.chrome.list.section.running": {
+    "role": "list section heading",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "Conversations with work in progress or a blocking decision, not merely open conversations."
+  },
+  "relay.chrome.list.section.week": {
+    "role": "list section heading",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "The five local calendar days before yesterday, after Today and Yesterday."
+  },
+  "relay.chrome.list.section.older": {
+    "role": "list section heading",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "Conversations outside the past seven local calendar days, including ones without a date."
+  },
+  "relay.chrome.row.approval": {
+    "role": "inline status label",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 16,
+    "note": "Short inline reason label on a conversation row parked on a blocking tool approval gate inside Needs you. Single word or very short phrase so the conversation title keeps its width."
+  },
+  "relay.chrome.row.question": {
+    "role": "inline status label",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 16,
+    "note": "Short inline reason label on a conversation row parked on a blocking question gate inside Needs you. Single word or very short phrase matching Approval and Urgent."
+  },
+  "relay.chrome.row.urgent": {
+    "role": "inline status label",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 16,
+    "note": "Short inline reason label beside a high-priority agent notice mark on a conversation row inside Needs you. Matches Approval, Question and Error."
+  },
+  "relay.chrome.row.error": {
+    "role": "accessible status",
+    "tone": "Sentence case (the redesign's O1); no trailing period on a label.",
+    "maxCells": 20,
+    "note": "Short accessible label for a failed reply, beside the conversation title. Not an approval request or an unread mark."
   },
   "relay.chrome.list.section.active": {
     "role": "list section heading",

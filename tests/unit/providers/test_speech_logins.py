@@ -76,9 +76,17 @@ def test_elevenlabs_gained_tts_and_kept_its_flag_and_env_key() -> None:
 
 @pytest.mark.asyncio
 async def test_the_standard_login_flow_stores_a_pasted_key_under_openai_key(
-    store: AuthStore, tmp_path: Path
+    store: AuthStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``/login openai-key`` is paste-a-key, and the row lands in ITS namespace."""
+    from local_operator.providers import key_check
+
+    # Keep the login flow offline as the module docstring promises: live key
+    # verification would send this synthetic key to OpenAI and receive 401.
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     pasted = {"called": False}
 
     def factory(_definition: Any) -> LoginCallbacks:

@@ -777,6 +777,199 @@ def _live_call(cid: str, command: str, at: float) -> list[Any]:
     return [call, result]
 
 
+def _parallel_calls(*calls: list[Any]) -> list[Message]:
+    # Give all calls one window regardless of how long the Git fixtures took.
+    row = Message(
+        role="assistant",
+        usage=calls[0][0].usage,
+        tool_calls=[call[0].tool_calls[0] for call in calls],
+    )
+    return [row, *(call[1] for call in calls)]
+
+
+def test_parallel_worktree_history_is_scoped_to_each_checkout(home: Path, repo: Path) -> None:
+    """One assistant row, two repositories, overlapping births and identical relative paths."""
+    second = home / "second"
+    _git("init", "-q", str(second), cwd=home)
+    _git("commit", "-qm", "init", "--allow-empty", cwd=second)
+    calls = []
+    targets = []
+    start = time.time()
+    for root in (repo, second):
+        command = f"git -C ~/{root.name} worktree add -b shared .worktrees/shared HEAD"
+        _create(home, command)
+        target = os.path.realpath(root / ".worktrees/shared")
+        record = prov.owned_record(target, SID)
+        assert record is not None and record.path == target and record.kind == "worktree"
+        targets.append(target)
+        calls.append(_live_call(root.name, command, start))
+
+    env, stop = _env(home), _stop(home)
+    a, b = targets
+    for order in (calls, calls[::-1]):
+        found = ev_mod.gather(
+            targets, session_id=SID, env=env, stop=stop, messages=_parallel_calls(*order)
+        )
+        assert found.covers == {a: ["e1"], b: ["e2"]}
+        assert ev_mod.verify(["e2", "e1"], targets, found, env=env, stop=stop) == {
+            a: "call proj",
+            b: "call second",
+        }
+        assert ev_mod.verify(["e1"], targets, found, env=env, stop=stop) == {a: "call proj"}
+        assert ev_mod.verify(["e1", "e2"], targets, found, env=env, stop=stop, alone=True) == {}
+
+    wrong = ev_mod.gather([a], session_id=SID, env=env, stop=stop, messages=calls[1])
+    assert wrong.covers == {a: []} and not wrong.listed
+
+
+def test_worktree_history_binds_origin_even_for_absolute_destinations(
+    home: Path, repo: Path
+) -> None:
+    # Git allows a sibling checkout; neither the destination nor its parent
+    # tells us which repository owns its registration.
+    second = home / "second"
+    _git("init", "-q", str(second), cwd=home)
+    _git("commit", "-qm", "init", "--allow-empty", cwd=second)
+    target = os.path.realpath(home / "sibling")
+    add = f"worktree add --detach {shlex.quote(target)} HEAD"
+    command = f"git -C ~/second {add}"
+    start = time.time()
+    _create(home, command)
+    env, stop = _env(home), _stop(home)
+    wrong = _live_call("wrong", f"git -C ~/proj {add}", start)
+    exact = _live_call("exact", command, start)
+    found = ev_mod.gather(
+        [target], session_id=SID, env=env, stop=stop, messages=_parallel_calls(wrong, exact)
+    )
+    assert found.listed["e1"].call_id == "exact"
+    assert ev_mod.verify(["e1"], [target], found, env=env, stop=stop) == {target: "call exact"}
+    assert not ev_mod.covers(found.calls[0], target, writes=[], env=env, stop=stop)
+    for prefix in (
+        "git -C ~/proj",
+        "git",
+        "git -C ~/second --git-dir=~/proj/.git",
+        "GIT_DIR=~/proj/.git git -C ~/second",
+        "git -C ~/proj -C ~/second",
+    ):
+        calls = _live_call("unproven", f"{prefix} {add}", start)
+        assert not ev_mod.gather(
+            [target], session_id=SID, env=env, stop=stop, messages=calls
+        ).listed
+
+
+def test_worktree_history_keeps_each_loop_cwd_with_its_destination(home: Path) -> None:
+    for name in ("a", "b"):
+        (home / name).mkdir()
+    command = "for r in ~/a ~/b; do (cd $r; git worktree add --detach shared HEAD); done"
+    created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+    assert {(c.worktree_cwd, c.path) for c in created} == {
+        (str(home / name), str(home / name / "shared")) for name in ("a", "b")
+    }
+    # A varying -C and an independently expanded operand aren't paired by
+    # the resolver. Never reuse iteration one's base for every destination.
+    command = "for r in a b; do git -C ~/$r worktree add --detach ~/$r/shared HEAD; done"
+    created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+    assert created and all(c.worktree_cwd is None for c in created)
+
+
+def test_worktree_history_never_zips_independent_or_deduplicated_fans(home: Path) -> None:
+    for name in ("a", "b"):
+        (home / name).mkdir()
+    # A deduplicated fan has just one later cwd, but b is iteration three.
+    command = "for r in a a b; do (cd ~/$r; git worktree add --detach .worktrees/$r HEAD); done"
+    created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+    assert [(c.worktree_cwd, c.path) for c in created] == [
+        (str(home / r), str(home / r / ".worktrees" / r)) for r in ("a", "a", "b")
+    ]
+    for body in (
+        "for s in one two; do git worktree add --detach ~/dest/$s HEAD; done",
+        "for r in one two; do git worktree add --detach ~/dest/$r HEAD; done",
+        "git -C . worktree add --detach ~/dest/$r HEAD",
+    ):
+        command = f"for r in a b; do (cd ~/$r; {body}); done"
+        created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+        assert len(created) == 2 and all(c.worktree_cwd is None for c in created), body
+    for command in (
+        "for r in a b; do (cd ~/$r; git -C . worktree add --detach .worktrees/$r HEAD); done",
+        "for r in a b; do git -C ~/$r worktree add --detach .worktrees/$r HEAD; done",
+        "for r in a missing; do (cd ~/$r; git worktree add --detach .worktrees/$r HEAD); done",
+    ):
+        created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+        assert [(c.worktree_cwd, c.path) for c in created] == [(None, str(home / "a/.worktrees/a"))]
+
+
+@pytest.mark.parametrize("dest", ["~/$r/.worktrees/same", ".worktrees/$r"])
+def test_worktree_history_pairs_varying_loop_cwd_and_destination(home: Path, dest: str) -> None:
+    roots = [home / name for name in ("alpha", "beta")]
+    for root in roots:
+        _git("init", "-q", str(root), cwd=home)
+        _git("commit", "-qm", "init", "--allow-empty", cwd=root)
+        (root / ".worktrees").mkdir()
+    command = f"for r in alpha beta; do (cd ~/$r; git worktree add --detach {dest} HEAD); done"
+    env, stop = _env(home), _stop(home)
+    pending = prov.plan_creations(command, cwd=str(home), env=env)
+    assert pending is not None
+    start = time.time()
+    subprocess.run(["bash", "-c", command], cwd=home, check=True)
+    # An independent add during the same creation window must not become
+    # the loop's ledger entry or its evidence just because beta was second.
+    other = roots[0] / ".worktrees/beta"
+    _git("worktree", "add", "--detach", str(other), "HEAD", cwd=roots[0])
+    prov.commit_creations(pending, session_id=SID, env=env, scratchpad=None)
+    targets = []
+    for root in roots:
+        wt = root / ".worktrees" / ("same" if dest.startswith("~") else root.name)
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt, text=True
+        )
+        assert common.strip() == str(root / ".git")
+        targets.append(str(wt))
+    created = resolve_command(command, cwd=None, env=env, home=str(home)).created
+    calls = _live_call("loop", command, start)
+    all_paths = [*targets, str(other)]
+    found = ev_mod.gather(all_paths, session_id=SID, env=env, stop=stop, messages=calls)
+    assert found.covers == {targets[0]: ["e1"], targets[1]: ["e1"], str(other): []}, created
+    assert [(c.worktree_cwd, c.path) for c in created] == list(
+        zip(map(str, roots), targets, strict=True)
+    )
+    assert all(prov.owned_record(t, SID) is not None for t in targets)
+    assert prov.owned_record(str(other), SID) is None
+    assert ev_mod.verify(["e1"], all_paths, found, env=env, stop=stop) == {
+        t: "call loop" for t in targets
+    }
+    assert ev_mod.verify(["e1"], all_paths, found, env=env, stop=stop, alone=True) == {}
+
+
+def test_worktree_history_requires_its_own_creation_not_an_ancestor(home: Path, repo: Path) -> None:
+    start = time.time()
+    command = "git -C ~/proj worktree add --detach .worktrees/shared HEAD"
+    _create(home, command)
+    target = os.path.realpath(repo / ".worktrees/shared")
+    env, stop = _env(home), _stop(home)
+    wrong = _live_call("other", "git -C ~/other worktree add --detach .worktrees/shared", start)
+    weak = _live_call("weak", "python rig.py shared", start)
+    exact = _live_call("exact", command, start)
+    refused = _live_call("refused", command, start)
+    refused[1].content = [TextContent(text=BLOCK_MARKER)]
+    for calls in (
+        wrong,
+        refused,
+        _live_call("parent", "mkdir -p ~/proj/.worktrees", start),
+        _live_call("wrong-kind", "mkdir -p ~/proj/.worktrees/shared", start),
+    ):
+        found = ev_mod.gather([target], session_id=SID, env=env, stop=stop, messages=calls)
+        assert found.covers[target] == []
+        assert not ev_mod.covers(found.calls[0], target, writes=[], env=env, stop=stop)
+    found = ev_mod.gather(
+        [target], session_id=SID, env=env, stop=stop, messages=_parallel_calls(weak, exact)
+    )
+    assert found.listed["e1"].call_id == "exact"
+    assert not ev_mod.covers_alone(found.listed["e1"], target, writes=[], env=env, stop=stop)
+    # A .git file alone is not a live link. Recheck registration at citation time.
+    (Path(target) / ".git").write_text(f"gitdir: {repo}/.git\n")
+    assert ev_mod.verify(["e1"], [target], found, env=env, stop=stop) == {}
+
+
 def test_current_session_evidence_comes_from_memory_not_its_file(home: Path) -> None:
     """A forged row appended to the session's own transcript file is ignored
     when the loop hands the in-memory history (R1-MAJOR-1)."""

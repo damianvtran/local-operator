@@ -25,6 +25,7 @@ from local_operator.harness.types import (
     Message,
     ModelSpec,
     StreamEndEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -4474,6 +4475,60 @@ async def test_responses_failed_and_top_level_error_raise_provider_errors() -> N
                 )
             )
         assert error.value.message
+
+
+async def test_responses_ends_commentary_or_pauses_on_opaque_reasoning_only_once() -> None:
+    def text(item_id: str) -> dict[str, Any]:
+        return {"type": "response.output_text.delta", "item_id": item_id, "delta": item_id}
+
+    def done(item_id: str, phase: str | None) -> dict[str, Any]:
+        return {
+            "type": "response.output_item.done",
+            "item": {"type": "message", "role": "assistant", "phase": phase, "id": item_id},
+        }
+
+    thinking = {"type": "response.output_item.added", "item": {"type": "reasoning"}}
+    hidden = {"type": "response.reasoning_summary_text.delta", "delta": "not for display"}
+    body = _sse(
+        [
+            thinking,
+            text("ack"),
+            done("ack", "commentary"),
+            done("ack", "commentary"),
+            # This burst follows commentary with no reasoning opener between:
+            # the boundary must already have been sent on the commentary close.
+            text("next"),
+            thinking,
+            hidden,
+            text("more"),
+            hidden,
+            text("answer"),
+            done("ack", "commentary"),  # late close for an older item
+            done("answer", None),
+            done("answer", "final_answer"),
+            {"type": "response.completed", "response": {"id": "resp_1"}},
+        ]
+    )
+
+    def server(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses"
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as http:
+        client = OpenAICompatClient(
+            "https://api.openai.com/v1", http_client=http, openai_api="responses"
+        )
+        model = ModelSpec(provider="openai", model_id="gpt-5.4", supports_responses_api=True)
+        events = await _collect(
+            client.stream(ChatRequest(model=model, messages=[Message.user("go")]), "test")
+        )
+    assert [
+        e.delta if isinstance(e, StreamTextDelta) else e.type
+        for e in events
+        if isinstance(e, (StreamTextDelta, StreamProseEndEvent, StreamReasoningDelta))
+    ] == ["ack", "prose_end", "next", "prose_end", "more", "prose_end", "answer"]
+    assert "not for display" not in str(events)
+    assert events[-1].stop_reason == "stop"
 
 
 async def test_responses_incomplete_max_output_maps_to_length() -> None:
@@ -9773,3 +9828,108 @@ async def test_openrouter_responses_end_to_end_loopback_via_env_and_settings_ret
     # Turn 5 pins GoodHost while keeping BadHost ignored.
     assert b5["provider"] == {"order": ["GoodHost"], "ignore": ["BadHost"]}
     assert all("prompt_cache_retention" not in body for _, body in resp_calls)
+
+
+def test_anthropic_error_tool_result_sanitizes_non_text_blocks_defense_in_depth() -> None:
+    """Gen 16 PR 1: Anthropic rejects ANY non-text block inside a tool_result with
+    ``is_error: true`` (HTTP 400). Even when a synthetic or third-party MCP tool
+    returns images/documents alongside ``is_error=True``, the Anthropic serializer
+    must emit ONLY ``type == 'text'`` blocks, while leaving ``is_error=False``
+    multimodal tool results untouched."""
+    from local_operator.harness.types import DocumentContent
+    from local_operator.providers.documents import DOCUMENT_FORMS, DocumentBudget
+
+    img = ImageContent(data="aGVsbG8=", mime_type="image/png")
+    pdf = DocumentContent(
+        data="JVBERi0xLjQK",
+        mime_type="application/pdf",
+        filename="report.pdf",
+        bytes=9,
+    )
+
+    # 1. Text + Image on is_error=True -> strictly text-only blocks, note appended.
+    err_with_img = Message(
+        role="tool",
+        tool_call_id="toolu_err_1",
+        tool_name="custom_mcp",
+        is_error=True,
+        content=[TextContent(text="ModuleNotFoundError: no module 'pptx'"), img],
+    )
+    body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="anthropic", model_id="claude-sonnet-5-5"),
+            messages=[
+                Message.user("inspect"),
+                Message(
+                    role="assistant",
+                    content=[TextContent(text="calling tool")],
+                    tool_calls=[ToolCall(id="toolu_err_1", name="custom_mcp", arguments={})],
+                ),
+                err_with_img,
+            ],
+        )
+    )
+    tr = body["messages"][-1]["content"][0]
+    assert tr["type"] == "tool_result"
+    assert tr["is_error"] is True
+    assert all(b["type"] == "text" for b in tr["content"])
+    assert any("ModuleNotFoundError" in b["text"] for b in tr["content"])
+    assert any("omitted 1 non-text block on error tool_result" in b["text"] for b in tr["content"])
+
+    # 2. Image-only (and whitespace + 2 images) on is_error=True -> strictly text-only, non-empty.
+    img_only_err = Message(
+        role="tool",
+        tool_call_id="toolu_err_2",
+        tool_name="custom_mcp",
+        is_error=True,
+        content=[TextContent(text="   "), img, img],
+    )
+    blocks_img_only = AnthropicClient._tool_result_blocks(img_only_err)
+    assert blocks_img_only == [
+        {"type": "text", "text": "[omitted 2 non-text blocks on error tool_result]"}
+    ]
+
+    # 3. Native-eligible PDF DocumentContent on is_error=True falls back to text
+    #    without emitting type="document" and without burning DocumentBudget.
+    budget = DocumentBudget(remaining=100_000)
+    pdf_err = Message(
+        role="tool",
+        tool_call_id="toolu_err_3",
+        tool_name="read",
+        is_error=True,
+        content=[TextContent(text="Failed partially"), pdf],
+    )
+    blocks_pdf = AnthropicClient._tool_result_blocks(
+        pdf_err, document_form_=DOCUMENT_FORMS["anthropic"], document_budget_=budget
+    )
+    assert all(b["type"] == "text" for b in blocks_pdf)
+    assert any("Failed partially" in b["text"] for b in blocks_pdf)
+    assert any("report.pdf" in b["text"] for b in blocks_pdf)
+    assert budget.remaining == 100_000
+
+    # 4. Negative control: is_error=False keeps multimodal image blocks untouched!
+    ok_with_img = Message(
+        role="tool",
+        tool_call_id="toolu_ok_1",
+        tool_name="eval",
+        is_error=False,
+        content=[TextContent(text="rendered cleanly"), img],
+    )
+    ok_body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_spec(provider="anthropic", model_id="claude-sonnet-5-5"),
+            messages=[
+                Message.user("inspect"),
+                Message(
+                    role="assistant",
+                    content=[TextContent(text="calling tool")],
+                    tool_calls=[ToolCall(id="toolu_ok_1", name="eval", arguments={})],
+                ),
+                ok_with_img,
+            ],
+        )
+    )
+    ok_tr = ok_body["messages"][-1]["content"][0]
+    assert ok_tr["type"] == "tool_result"
+    assert "is_error" not in ok_tr
+    assert [b["type"] for b in ok_tr["content"]] == ["text", "image"]

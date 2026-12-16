@@ -713,6 +713,135 @@ def test_last_role_header_names_the_section_the_text_ends_in():
     assert any("reconcile the finance report" in ask for ask in mined.asks)
 
 
+def test_mine_skips_code_fences_table_seps_and_caps_user_turn_asks():
+    block = (
+        "[User]\n"
+        "## Implementation Brief\n"
+        "| col | val |\n"
+        "| --- | --- |\n"
+        "|---|---| \n"
+        "First ask line for the migration\n"
+        + "".join(f"- bullet {i} of the pasted brief\n" for i in range(1, 10))
+        + "10. numbered bullet ten stays within the 10-bullet cap\n"
+        + "11. numbered bullet eleven should be capped out\n"
+        + "```python\n"
+        + "we decided inside a fenced block should never be mined\n"
+        + "```\n"
+        + "```inline-snippet```\n"
+        + "Extra prose line exceeds the 12-ask per-turn cap\n"
+        + "[User]\n"
+        + "Fresh turn resets the per-turn ask and bullet caps\n"
+        + "- fresh bullet one\n"
+        + "[Assistant]\n"
+        + "### Summary Table\n"
+        + "| check | we decided to ignore table rows |\n"
+        + "| --- | --- |\n"
+        + "```bash\n"
+        + "we will never run this fenced decision\n"
+        + "```\n"
+        + "we decided to ship after the fence closes\n"
+    )
+    carry = mine_carry(block)
+    # User headings and markdown table content rows survive compaction, while
+    # pure separator rows and fenced code blocks are skipped.
+    assert "## Implementation Brief" in carry.asks
+    assert "| col | val |" in carry.asks
+    assert "| --- | --- |" not in carry.asks
+    assert "|---|---|" not in carry.asks
+    assert "we decided inside a fenced block should never be mined" not in carry.asks
+    # Turn 1 holds: heading + table header + 1 prose + 9 bullets = 12 asks (cap=12).
+    assert "- bullet 9 of the pasted brief" in carry.asks
+    assert "10. numbered bullet ten stays within the 10-bullet cap" not in carry.asks
+    assert "11. numbered bullet eleven should be capped out" not in carry.asks
+    assert "Extra prose line exceeds the 12-ask per-turn cap" not in carry.asks
+    # Fresh turn resets both per-turn caps.
+    assert "Fresh turn resets the per-turn ask and bullet caps" in carry.asks
+    assert "- fresh bullet one" in carry.asks
+    # Assistant markdown headings, tables, and fenced blocks remain excluded.
+    assert carry.decisions == ["we decided to ship after the fence closes"]
+
+
+def test_mine_preserves_ten_bullet_asks_and_markdown_table_constraints():
+    """Gen 11 PR 11-A: up to 10 bullet requirements and markdown table rows in
+    a user prompt survive compaction while table separator rows are omitted."""
+    block = (
+        "[User]\n"
+        "| Field | Requirement |\n"
+        "| --- | --- |\n"
+        "| Total | Exact sum of Q1-Q4 |\n"
+        + "".join(f"- requirement {i}: keep exact column order\n" for i in range(1, 12))
+    )
+    carry = mine_carry(block)
+    assert "| Field | Requirement |" in carry.asks
+    assert "| Total | Exact sum of Q1-Q4 |" in carry.asks
+    assert "| --- | --- |" not in carry.asks
+    for i in range(1, 11):
+        assert f"- requirement {i}: keep exact column order" in carry.asks
+    # 11th bullet exceeds _MAX_BULLET_ASKS_PER_USER_TURN (10) AND _MAX_ASKS_PER_USER_TURN (12).
+    assert "- requirement 11: keep exact column order" not in carry.asks
+    assert len(carry.asks) == 12
+
+
+def test_mine_filters_first_person_tool_narration_but_keeps_commitments():
+    block = (
+        "[Assistant]\n"
+        "I'll check the logs now\n"
+        "- I'll inspect the failing diff\n"
+        "Now I will run pytest on the memory module\n"
+        "I'll take a look at the metrics table\n"
+        "I'll keep the legacy reader until Friday\n"
+        "I'll check the build — do not merge yet\n"
+        "We will keep the storage cap at 128 MiB\n"
+    )
+    carry = mine_carry(block)
+    assert carry.decisions == [
+        "I'll keep the legacy reader until Friday",
+        "I'll check the build — do not merge yet",
+        "We will keep the storage cap at 128 MiB",
+    ]
+
+
+def test_mine_filters_curly_apostrophe_and_continuation_narration():
+    block = (
+        "[Assistant]\n"
+        "I\u2019ll check whether someone already owns this regression\n"
+        "I\u2019ll look for savings we can actually implement now\n"
+        "I'll continue pursuing the larger compute and storage opportunities\n"
+        "I\u2019m continuing with the remaining work and I\u2019ll update the tracker\n"
+        "I\u2019m keeping a watch on promotion and I\u2019ll report back once it lands\n"
+        "I\u2019ll keep the legacy reader until Friday\n"
+        "We\u2019ll keep the storage cap at 128 MiB\n"
+        "Don\u2019t touch prod without explicit approval\n"
+        "I\u2019ll check the build \u2014 do not merge yet\n"
+    )
+    carry = mine_carry(block)
+    assert carry.decisions == [
+        "I\u2019ll keep the legacy reader until Friday",
+        "We\u2019ll keep the storage cap at 128 MiB",
+        "Don\u2019t touch prod without explicit approval",
+        "I\u2019ll check the build \u2014 do not merge yet",
+    ]
+
+
+def test_mine_closes_four_backtick_fences_cleanly():
+    """MINOR 2: a 4+-backtick closing fence toggles fenced back to False."""
+    block = (
+        "[User]\n"
+        "````markdown\n"
+        "inside a four-backtick fence must not be mined\n"
+        "````\n"
+        "please preserve this ask right after the four-backtick fence\n"
+        "[Assistant]\n"
+        "````python\n"
+        "we decided inside a four-backtick fence\n"
+        "````\n"
+        "we decided to keep the rollback plan after the fence\n"
+    )
+    carry = mine_carry(block)
+    assert carry.asks == ["please preserve this ask right after the four-backtick fence"]
+    assert carry.decisions == ["we decided to keep the rollback plan after the fence"]
+
+
 def test_last_role_header_stops_at_an_oldest_history_drop_marker():
     """Text past a drop marker belongs to an unknown speaker (PR #3750, Q1).
 

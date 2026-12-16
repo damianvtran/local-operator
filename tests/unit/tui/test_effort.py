@@ -463,6 +463,24 @@ async def test_setting_the_level_it_is_already_on_says_so_rather_than_drawing_an
 
 
 @pytest.mark.asyncio
+async def test_typing_the_subscription_seed_states_a_choice_on_both_surfaces() -> None:
+    from local_operator.model.defaults import RouteDefaultModel
+    from local_operator.session.frontend_state import SlashResult
+
+    session = EffortSession("openai", RouteDefaultModel("gpt-6.3-astra"))
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        assert session.model.reasoning_effort == "high"
+        await _submit(pilot, app, "/effort high")
+        assert session.last_effort_choice == "high"
+        await _submit(pilot, app, "/effort auto")
+        assert session.last_effort_choice is None
+        app._effort_slash_result("high", SlashResult)
+        assert session.last_effort_choice == "high"
+
+
+@pytest.mark.asyncio
 async def test_a_model_with_a_ladder_and_no_level_reads_auto_on_both_surfaces() -> None:
     """OpenAI boots unset by design, so this is the first frame most OpenAI
     users see. It used to read `▴ reasoning` — a word on no ladder — while the

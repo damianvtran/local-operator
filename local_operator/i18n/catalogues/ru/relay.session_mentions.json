@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "Скопировать ID сессии {id}",
+  "relay.session_mentions.open_hint": "Выберите, чтобы открыть сессию",
+  "relay.session_mentions.pill_label": "Открыть сессию {name} ({status})",
+  "relay.session_mentions.pill_label_current": "{name} (текущая сессия)",
+  "relay.session_mentions.pill_label_unknown": "Открыть сессию {name}",
+  "relay.session_mentions.remote_device": "На {device}"
+}

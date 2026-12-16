@@ -752,3 +752,74 @@ def test_invocation_start_stamping_handles_wakes_hidden_shells_job_results_and_b
     kept_plain, head_reached_plain = of.align_page(plain_cut_rows, 2, extra_rows=0)
     assert head_reached_plain is False
     assert [entry["id"] for entry in kept_plain] == ["tr-2", "tr-3"]
+
+
+def test_invocation_boundary_stamps_empty_text_video_job_result_rows() -> None:
+    """Empty-text video receipt ``job_result`` rows are paintable invocation openers
+    matching Desktop ``isInvocationStartCandidate`` and ``condensed_projection.py``."""
+    att_row = custom("att-vid", "attention_started", {"token": "t-vid", "opener": "job_result"})
+    empty_vid_row = row(
+        "jr-vid-empty",
+        "message",
+        {
+            "kind": "custom",
+            "custom_type": "job_result",
+            "details": {
+                "text": "",
+                "job": "vid_1",
+                "job_id": "obs_1",
+                "content_type": "video/mp4",
+                "media_result": True,
+            },
+        },
+        ts=500.0,
+    )
+    tool_row = row(
+        "tr-after-vid",
+        "message",
+        {
+            "kind": "message",
+            "role": "tool",
+            "tool_call_id": "c-after-vid",
+            "tool_name": "bash",
+            "content": [{"type": "text", "text": "ok"}],
+        },
+        ts=501.0,
+    )
+
+    stripped_vid = of.strip_entry(empty_vid_row)
+    assert stripped_vid is not None
+    assert of.invocation_boundary_action(stripped_vid) == "stamp"
+
+    stamped = of.stamp_invocation_starts([att_row, empty_vid_row, tool_row])
+    by_id = {entry["id"]: entry for entry in stamped}
+    assert by_id["jr-vid-empty"].get("invocation_start") is True
+    assert "invocation_start" not in by_id["tr-after-vid"]
+
+    # Negative control: explicit material=None or malformed empty job_result still skips
+    # so the invocation boundary passes through to the next paintable row.
+    bad_empty_vid = row(
+        "jr-vid-null-mat",
+        "message",
+        {
+            "kind": "custom",
+            "custom_type": "job_result",
+            "details": {
+                "text": "",
+                "job": "vid_2",
+                "job_id": "obs_2",
+                "content_type": "video/mp4",
+                "media_result": True,
+                "material": None,
+            },
+        },
+        ts=502.0,
+    )
+    stripped_bad = of.strip_entry(bad_empty_vid)
+    assert stripped_bad is not None
+    assert of.invocation_boundary_action(stripped_bad) == "skip"
+
+    bad_stamped = of.stamp_invocation_starts([att_row, bad_empty_vid, tool_row])
+    bad_by_id = {entry["id"]: entry for entry in bad_stamped}
+    assert "invocation_start" not in bad_by_id["jr-vid-null-mat"]
+    assert bad_by_id["tr-after-vid"].get("invocation_start") is True

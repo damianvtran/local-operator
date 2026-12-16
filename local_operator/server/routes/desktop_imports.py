@@ -13,14 +13,21 @@ than interleaving two writers.
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_operator.harness_import.jobs import JOBS, ImportJob, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.sources.base import InvalidCursorError
+from local_operator.harness_import.types import (
+    ImportRequest,
+    display_sessions,
+    display_sources,
+)
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
@@ -74,6 +81,22 @@ class ImportBody(BaseModel):
         )
 
 
+class CheckSessionsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str = Field(min_length=1, max_length=16)
+    session_ids: list[str] = Field(min_length=1, max_length=5000)
+    include_subagents: bool = False
+
+    @field_validator("session_ids")
+    @classmethod
+    def _validate_session_ids(cls, value: list[str]) -> list[str]:
+        for item in value:
+            if not isinstance(item, str) or not item.strip() or len(item) > 512:
+                raise ValueError("each session_id must be a non-empty string up to 512 characters")
+        return value
+
+
 def _job_or_404(job_id: str) -> ImportJob:
     job = JOBS.get(job_id)
     if job is None:
@@ -85,28 +108,34 @@ def _job_payload(job: ImportJob) -> dict[str, Any]:
     return JOBS.payload(job, localized=True)
 
 
-def service_for(request: Request) -> HarnessImportService:
-    existing = getattr(request.app.state, "harness_import_service", None)
-    if existing is not None:
+def service_for_app(app: FastAPI, config: Path) -> HarnessImportService:
+    # Both the boot coordinator and routes run this on the event loop. Install
+    # exactly one index before dispatching blocking work to a worker thread.
+    existing = getattr(app.state, "harness_import_service", None)
+    if existing is not None and existing.config == config:
         return existing
-    manager = get_config_manager(request)
-    service = HarnessImportService(manager.config_dir)
-    request.app.state.harness_import_service = service
+    service = HarnessImportService(config)
+    app.state.harness_import_service = service
     return service
 
 
+def service_for(request: Request) -> HarnessImportService:
+    return service_for_app(request.app, get_config_manager(request).config_dir)
+
+
 @router.get("/sources")
-async def import_sources(request: Request) -> CRUDResponse[Any]:
+async def import_sources(request: Request, presence_only: bool = False) -> CRUDResponse[Any]:
     service = service_for(request)
-    sources = await service.sources()
+    sources = await service.sources(presence_only=presence_only)
     return CRUDResponse(
         status=200,
         message="Import sources.",
-        # ``localized``: the desktop prints ``detail`` verbatim, so it must already
-        # be in the user's language (the English sentence stays on the model tool).
         result={
-            "sources": [info.to_dict(localized=True) for info in sources],
+            "sources": await asyncio.to_thread(
+                display_sources, sources, presence_only=presence_only
+            ),
             "supports_source_scoped_batches": True,
+            "supports_session_pagination": True,
         },
     )
 
@@ -116,15 +145,55 @@ async def import_sessions(
     request: Request,
     source: str = Query(min_length=1, max_length=16),
     include_subagents: bool = False,
+    limit: int | None = Query(default=None, ge=1, le=200),
+    cursor: str | None = Query(default=None, max_length=512),
+    query: str | None = Query(default=None, max_length=256),
 ) -> CRUDResponse[Any]:
     service = service_for(request)
     if source not in service.adapters:
         raise HTTPException(status_code=404, detail=f"unknown import source: {source}")
-    sessions = await service.list_sessions(source, include_subagents=include_subagents)
+    cleaned_query = query.strip() if query is not None else ""
+    try:
+        page = await service.browse_page(
+            source,
+            include_subagents=include_subagents,
+            limit=limit,
+            cursor=cursor,
+            query=cleaned_query or None,
+        )
+    except InvalidCursorError as exc:
+        raise HTTPException(status_code=422, detail="invalid pagination cursor") from exc
     return CRUDResponse(
         status=200,
         message="Import sessions.",
-        result={"sessions": [session.to_dict(localized=True) for session in sessions]},
+        result={
+            "sessions": await asyncio.to_thread(display_sessions, page.sessions),
+            "complete": page.complete,
+            "has_more": page.has_more,
+            "next_cursor": page.next_cursor,
+            "total_count": page.total_count,
+        },
+    )
+
+
+@router.post("/sessions/check")
+async def import_sessions_check(body: CheckSessionsBody, request: Request) -> CRUDResponse[Any]:
+    service = service_for(request)
+    if body.source not in service.adapters:
+        raise HTTPException(status_code=404, detail=f"unknown import source: {body.source}")
+    sessions, complete = await service.resolve_sessions(
+        body.source,
+        body.session_ids,
+        include_subagents=body.include_subagents,
+        full_validation=False,
+    )
+    return CRUDResponse(
+        status=200,
+        message="Import sessions.",
+        result={
+            "sessions": await asyncio.to_thread(display_sessions, sessions),
+            "complete": complete,
+        },
     )
 
 

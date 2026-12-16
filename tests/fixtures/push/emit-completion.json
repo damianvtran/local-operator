@@ -28,7 +28,8 @@
     "sound": "str"
   },
   "payload_optional": {
-    "sound_custom": "str"
+    "sound_custom": "str",
+    "urgency": "str"
   },
   "payload_version": 1,
   "alert_required": {
@@ -67,7 +68,10 @@
     "error",
     "interrupted",
     "closed",
-    "retired"
+    "retired",
+    "approval",
+    "ask",
+    "urgent"
   ],
   "report_block_required": {
     "device_id": "str",

@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.errors.auth",
+  "history_sha256": "0fee927360990f6e188e5e90ebca091d48a70e6f294a81d913d869d45f2dd210",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.errors.auth",
+      "source_sha256": "b684f0815f239f834041ca8572e96cc643946a1eb7a365f4283e58e5c4771e20",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of vi/wire.errors.auth (1 added, 3 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.errors.auth",
+      "source_sha256": "b684f0815f239f834041ca8572e96cc643946a1eb7a365f4283e58e5c4771e20",
+      "target_sha256": "eacf52170afde573b78fe580902a82982c36aef8f25502be67f28afeb748c740",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "round": "pr5255-w1",
+      "evidence": "i18n/audits/evidence/vi/wire.errors.auth/pr5255-w1/record.json",
+      "note": "PR #5255 Wave 1 evidence binding for vi/wire.errors.auth at a13eab62ed26 (auditor 0498da03-ce4d-4ec3-a818-d8e91a4c6c01, anthropic/claude-opus-4-6): clean pass, 0 findings. Evidence: i18n/audits/evidence/vi/wire.errors.auth/pr5255-w1/record.json"
+    }
+  ]
+}

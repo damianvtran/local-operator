@@ -467,3 +467,210 @@ describe("transient live rows and legacy notice fallback", () => {
 		expect(screen.queryByText("nested level 2")).toBeNull();
 	});
 });
+
+describe("monitor alerts (#2354) and detached video jobs (#2357)", () => {
+	it("pins monitor_prompt disabled/stalled/blind alerts inline while condensing routine monitor_prompt notices", () => {
+		const alertRows = [
+			entry("u1", "user", "Watch deploys"),
+			tool("t1"),
+			entry("m-stalled", "notice", "Watch stalled: no updates in 2h", {
+				custom_type: "monitor_prompt",
+				details: { kind: "stalled", name: "Deploy watch" },
+			}),
+			tool("t2"),
+			entry("a1", "assistant", "Checking deploy pipeline."),
+		];
+		const view = render(<Transcript pid="monitor-alert-ui" entries={alertRows} />);
+		// Alert renders inline outside collapsed tool groups without clicking any bar.
+		expect(screen.getByText("Watch stalled: no updates in 2h")).toBeTruthy();
+		expect(view.container.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
+
+		// Routine monitor_prompt notices followed by work/reply condense behind one bar.
+		const routineRows = [
+			entry("u2", "user", "Watch deploys"),
+			entry("a2", "assistant", "Watching."),
+			entry("m-restored", "notice", "Watch restored (was disabled)", {
+				custom_type: "monitor_prompt",
+				details: { kind: "restored", name: "Deploy watch" },
+			}),
+			entry("m-delta", "notice", "Delta: disabled flag toggled", {
+				custom_type: "monitor_prompt",
+				details: { name: "Deploy watch" },
+			}),
+			entry("a3", "assistant", "All clear."),
+		];
+		view.rerender(<Transcript pid="monitor-routine-ui" entries={routineRows} />);
+		expect(screen.queryByText("Watch restored (was disabled)")).toBeNull();
+		expect(screen.queryByText("Delta: disabled flag toggled")).toBeNull();
+		expect(view.container.querySelectorAll("[data-condensed-turn]")).toHaveLength(1);
+	});
+
+	it("keeps detached generate_video, in-flight generate_video, completed video_status, and standalone video job_result inline (never in CalmReceiptBar or QuietGroupRow)", () => {
+		const rows = [
+			entry("u1", "user", "Make a sunset clip"),
+			tool("t1"),
+			entry("tc-gv-q", "tool", "", {
+				tool_name: "generate_video",
+				tool_call_id: "gv-q",
+				tool_state: "done",
+				summary: "queued sunset clip",
+				details: { stage: "queued", job_id: "vid_1" },
+			}),
+			tool("t2"),
+			entry("tc-vs-done", "tool", "", {
+				tool_name: "video_status",
+				tool_call_id: "vs-done",
+				tool_state: "done",
+				summary: "video_status vid_1",
+				details: { job_id: "vid_1", state: "completed", content_type: "video/mp4" },
+			}),
+			entry("jr-video-text", "notice", "Video clip ready", {
+				custom_type: "job_result",
+				details: {
+					job: "vid_1",
+					job_id: "obs_1",
+					content_type: "video/mp4",
+					media_result: true,
+				},
+			}),
+			entry("jr-video-empty", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					job: "vid_2",
+					job_id: "obs_2",
+					content_type: "video/mp4",
+					media_result: true,
+				},
+			}),
+			entry("jr-plain", "notice", "background job 'Lint' completed", {
+				custom_type: "job_result",
+				details: { job_status: "completed", label: "Lint" },
+			}),
+			entry("a1", "assistant", "Your clip is ready."),
+		];
+		const view = render(<Transcript pid="video-jobs-ui" entries={rows} />);
+		const anchors = Array.from(
+			view.container.querySelectorAll("[data-completion-anchor]"),
+			(el) => el.getAttribute("data-completion-anchor"),
+		);
+		expect(anchors).toContain("tc-gv-q");
+		expect(anchors).toContain("tc-vs-done");
+		expect(anchors).toContain("jr-video-text");
+		expect(anchors).toContain("jr-video-empty");
+		expect(screen.getByText("Video clip ready")).toBeTruthy();
+		// Video job_result notices stay inline (NOT wrapped in CalmReceiptBar).
+		const videoTextAnchor = view.container.querySelector('[data-completion-anchor="jr-video-text"]');
+		expect(videoTextAnchor?.querySelector('[data-calm-receipt="job"]')).toBeNull();
+		const videoEmptyAnchor = view.container.querySelector('[data-completion-anchor="jr-video-empty"]');
+		expect(videoEmptyAnchor?.querySelector('[data-calm-receipt="job"]')).toBeNull();
+		expect(videoEmptyAnchor?.querySelector("span.min-w-0")?.textContent?.trim()).toBe("Job result");
+		// Ordinary non-media job_result still uses CalmReceiptBar when standalone.
+		const standalonePlain = render(
+			<Transcript
+				pid="plain-job-ui"
+				entries={[
+					entry("jr-only", "notice", "background job 'Lint' completed", {
+						custom_type: "job_result",
+						details: { job_status: "completed", label: "Lint" },
+					}),
+				]}
+			/>,
+		);
+		expect(standalonePlain.container.querySelector('[data-calm-receipt="job"]')).not.toBeNull();
+
+		// In-flight generate_video and completed video_status between peer receipts
+		// must split legacy QuietGroupRow and stay visible inline.
+		const peerWithVideo = render(
+			<Transcript
+				pid="peer-video-split"
+				entries={[
+					entry("peer-1", "peer_message", "first peer"),
+					entry("tc-gv-live", "tool", "", {
+						tool_name: "generate_video",
+						tool_call_id: "gv-live",
+						tool_state: "running",
+						summary: "generating clip",
+					}),
+					entry("peer-2", "peer_message", "second peer"),
+					entry("tc-vs-peer", "tool", "", {
+						tool_name: "video_status",
+						tool_call_id: "vs-peer",
+						tool_state: "done",
+						summary: "video_status ready",
+						details: { job_id: "vid_9", state: "completed", content_type: "video/mp4" },
+					}),
+					entry("peer-3", "peer_message", "third peer"),
+				]}
+				streaming
+			/>,
+		);
+		const peerAnchors = Array.from(
+			peerWithVideo.container.querySelectorAll("[data-completion-anchor]"),
+			(el) => el.getAttribute("data-completion-anchor"),
+		);
+		expect(peerAnchors).toContain("tc-gv-live");
+		expect(peerAnchors).toContain("tc-vs-peer");
+		expect(peerWithVideo.container.querySelector('[data-quiet-group]')).toBeNull();
+	});
+
+	it("renders visible fallback text for empty-text video and music job_result notices (with and without details.label)", () => {
+		const rows = [
+			entry("u1", "user", "Render clips"),
+			tool("t1"),
+			entry("jr-vid-unlabeled", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					job: "vid_10",
+					job_id: "obs_10",
+					content_type: "video/mp4",
+					media_result: true,
+				},
+			}),
+			entry("jr-vid-labeled", "notice", "   ", {
+				custom_type: "job_result",
+				details: {
+					job: "vid_11",
+					job_id: "obs_11",
+					content_type: "video/mp4",
+					media_result: true,
+					label: "Sunset render",
+				},
+			}),
+			entry("jr-mus-unlabeled", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					material: "music",
+					media_result: true,
+				},
+			}),
+			entry("jr-mus-labeled", "notice", "", {
+				custom_type: "job_result",
+				details: {
+					material: "music",
+					media_result: true,
+					label: "Ambient track",
+				},
+			}),
+			tool("t2"),
+			entry("a1", "assistant", "Ready."),
+		];
+		const view = render(<Transcript pid="empty-media-job-result-ui" entries={rows} />);
+		// Both tools stay collapsed while all four media receipts stay visible outside collapsed groups.
+		expect(view.container.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
+
+		const expectations: Array<[string, string]> = [
+			["jr-vid-unlabeled", "Job result"],
+			["jr-vid-labeled", "Sunset render"],
+			["jr-mus-unlabeled", "Job result"],
+			["jr-mus-labeled", "Ambient track"],
+		];
+		for (const [id, expectedText] of expectations) {
+			const anchor = view.container.querySelector(`[data-completion-anchor="${id}"]`);
+			expect(anchor).not.toBeNull();
+			expect(anchor?.querySelector('[data-calm-receipt="job"]')).toBeNull();
+			const bodySpan = anchor?.querySelector("span.min-w-0");
+			expect(bodySpan).not.toBeNull();
+			expect(bodySpan?.textContent?.trim()).toBe(expectedText);
+		}
+	});
+});

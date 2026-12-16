@@ -79,9 +79,11 @@ never imports it.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from local_operator.classification.types import (
@@ -89,6 +91,7 @@ from local_operator.classification.types import (
     DecisionSchemaError,
     DecisionVendorError,
 )
+from local_operator.clients.radient_correlation import _correlation_headers
 from local_operator.clients.radient_cost import micro_from_amount
 from local_operator.decision_models import canonical_model_id
 from local_operator.session.channel_spend import (
@@ -139,6 +142,7 @@ DETAIL_ERROR = "error"
 _SERVED_KIND = "response"
 
 
+@dataclass(slots=True)
 class AttemptMeter:
     """How many HTTP requests ONE leg attempt placed.
 
@@ -150,10 +154,11 @@ class AttemptMeter:
     are shared by every caller of that service.
     """
 
-    __slots__ = ("posts",)
-
-    def __init__(self) -> None:
-        self.posts = 0
+    posts: int = 0
+    deadline: float | None = None
+    on_post: Callable[[], None] | None = None
+    session_id: str | None = None
+    client_request_id: str = ""
 
 
 _METER: contextvars.ContextVar[AttemptMeter | None] = contextvars.ContextVar(
@@ -172,7 +177,7 @@ def end_attempt(token: contextvars.Token[AttemptMeter | None]) -> None:
     _METER.reset(token)
 
 
-def note_post() -> None:
+def note_post(*, radient_headers: dict[str, str] | None = None) -> None:
     """Record that the running leg attempt is placing one HTTP request.
 
     The contract every :class:`~local_operator.classification.types.DecisionVendor`
@@ -180,8 +185,24 @@ def note_post() -> None:
     outside an attempt (a leg used on its own, as ``resolve_vendor`` probes one).
     """
     meter = _METER.get()
-    if meter is not None:
-        meter.posts += 1
+    if meter is None:
+        return
+    # Credentials, a retry or a synchronous body build can exhaust the clock
+    # before asyncio gets to deliver cancellation. No POST means no spend row.
+    if meter.deadline is not None and asyncio.get_running_loop().time() >= meter.deadline:
+        raise TimeoutError
+    if radient_headers is not None and meter.client_request_id:
+        radient_headers.update(_correlation_headers(meter.session_id, meter.client_request_id))
+    meter.posts += 1
+    if meter.on_post is not None:
+        meter.on_post()
+
+
+def _record_id() -> str:
+    # Keep the client join key even if the response never arrives. request_id
+    # is separate: it names a server receipt, NOT evidence of a client send.
+    meter = _METER.get()
+    return new_record_id(CLASSIFICATION_CHANNEL, meter.client_request_id if meter else "")
 
 
 def _cost_source(vendor: str) -> str:
@@ -241,7 +262,7 @@ def answered_record(
     detail = f"vendor-model={response.model}" if response.model != billed_model else ""
     detail = _with_note(note, detail)
     return ChannelSpendRecord(
-        record_id=new_record_id(CLASSIFICATION_CHANNEL),
+        record_id=_record_id(),
         ts_ms=now_ms(),
         channel=CLASSIFICATION_CHANNEL,
         provider=response.vendor,
@@ -250,8 +271,17 @@ def answered_record(
         unit=CALL_UNIT,
         amount_micro=amount,
         billing_basis=response.cost_basis or BASIS_BILLED,
+        funding={
+            "radient": "usage_based",
+            "google-vertex": "usage_based",
+            "google": "api_key",
+            "typesafe": "api_key",
+            "openrouter": "api_key",
+        }.get(response.vendor),
         cost_source=_cost_source(response.vendor) if amount is not None else COST_SOURCE_NONE,
         status=STATUS_OK,
+        request_id=response.usage_record_id,
+        price_version=response.price_version,
         detail=detail,
     )
 
@@ -278,7 +308,7 @@ def failed_record(
         else:
             detail = error.kind
     return ChannelSpendRecord(
-        record_id=new_record_id(CLASSIFICATION_CHANNEL),
+        record_id=_record_id(),
         ts_ms=now_ms(),
         channel=CLASSIFICATION_CHANNEL,
         provider=vendor,
@@ -300,7 +330,7 @@ def interrupted_record(
     request — possibly charged, so it degrades the session's knowledge to partial.
     """
     return ChannelSpendRecord(
-        record_id=new_record_id(CLASSIFICATION_CHANNEL),
+        record_id=_record_id(),
         ts_ms=now_ms(),
         channel=CLASSIFICATION_CHANNEL,
         provider=vendor,

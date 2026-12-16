@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -66,18 +66,19 @@ from local_operator.web_fetch.service import (
     write_cache_entry,
 )
 
+if TYPE_CHECKING:
+    from local_operator.web_fetch.photos import PhotoRequest
+
+
 #: The description the model reads. Points explicitly at ``web_fetch``/``read
 #: <url>`` as the headless-safe verbs and reserves ``browser`` for the cases only
 #: a real logged-in/JS session can serve — the whole reason this tool exists.
 _DESCRIPTION = (
-    "Fetch a web page or file over HTTP(S) once and make it readable without "
-    "pulling the whole thing into context. Returns a short preview plus a "
-    "`spill://` handle; expand it with `read` using a line range or `?q=<regex>` "
-    "search. Renders HTML to markdown, pretty-prints JSON, returns text as-is, and "
-    "reports type and size for PDFs/binaries. Re-fetching within the cache TTL makes "
-    "no network call. Use this (or `read <url>`) instead of `browser` in headless, "
-    "subagent and server contexts; use `browser` only when a page needs a real "
-    "logged-in session or "
+    "Fetch HTTP(S) pages/files. Preview + `spill://` handle; expand via `read` "
+    "with a line range or `?q=<regex>`. HTML→markdown, formatted JSON, plain text, "
+    "type/size for binaries. Ordinary reads within TTL use cache. Prefer this or "
+    "`read <url>` in headless, subagent and server contexts; use `browser` only "
+    "for a logged-in session or "
     # Every sentence here is billed on EVERY turn of every session, and
     # `scripts/bench_context_budget.py` leaves only a few dozen tokens of
     # headroom. The retry/block sentence says only what the agent cannot work
@@ -85,9 +86,9 @@ _DESCRIPTION = (
     # result is final. The last two sentences are the research-speed steer: a
     # `query` puts the answer in the first preview instead of a `read spill://`
     # round trip, and batching turns N sequential model turns into one.
-    "JavaScript rendering. Transient failures retry themselves; a blocked result "
-    "is final, so take the step it names. Looking for something specific? Pass "
-    "`query`. Batch several fetches/searches in one turn — they run in parallel."
+    "JavaScript rendering. Transient failures retry automatically; if blocked, "
+    "take the named next step. Pass `query` for specifics. Batch several "
+    "fetches/searches in one turn — they run in parallel."
 )
 
 
@@ -106,6 +107,13 @@ class WebFetchParams(BaseModel):
         description=(
             "What you need from the page; a page too long to show whole then "
             "previews its best-matching passages, not just its start and end."
+        ),
+    )
+    photo: str = Field(
+        default="",
+        description=(
+            "Show item photo when citing [name](url): 'auto' or direct HTTPS image URL "
+            "(skips page unless query/raw)."
         ),
     )
     raw: bool = Field(
@@ -369,6 +377,9 @@ def _query_preview(
     return preview, details
 
 
+_PHOTO_READY = "Photo ready; cite the exact source URL to show it."
+
+
 def _shape_from_content(
     result_like: dict[str, Any],
     content: str,
@@ -376,6 +387,7 @@ def _shape_from_content(
     context: ToolContext | None,
     variant: str | None = None,
     query: str | None = None,
+    photo: PhotoRequest | None = None,
 ) -> tuple[str, dict[str, Any], str | None]:
     """Build ``(preview_text, details, spill_handle)`` from full ``content``.
 
@@ -403,6 +415,10 @@ def _shape_from_content(
     skipped rather than pointing at nothing).
     """
     header = _header_line(result_like)
+    if photo is not None:
+        # Keep the normal status/meta lines first for structured tool cards,
+        # and account for this hint when budgeting a passage preview.
+        header += "\n" + (_PHOTO_READY if photo.image else "Photo unavailable.")
     # Without ``read`` the spill handle is unreachable to the MODEL, so the page
     # is inlined up to the larger bound (``result_inline_limit``) with no route
     # named. The page is still stored, so a ``query`` below ranks passages from
@@ -627,6 +643,7 @@ async def run_fetch(
     signal: AbortSignal | None = None,
     transport: Any = None,
     query: str | None = None,
+    photo: PhotoRequest | None = None,
 ) -> tuple[str, dict[str, Any], bool]:
     """Fetch → (cache lookup | network) → spill → cache. The shared engine.
 
@@ -669,7 +686,7 @@ async def run_fetch(
 
     try:
         normalized = normalize_url(url)
-    except FetchError as error:
+    except (FetchError, ValueError) as error:
         return str(error), {"url": url, "cache": "miss"}, True
 
     # The cache key folds in the render-affecting params (M3): a raw fetch and a
@@ -688,7 +705,8 @@ async def run_fetch(
 
     # Cache lookup first (unless refreshing). A hit that still stats against the
     # spill store returns with zero network calls (requirement #3 / test 8).
-    if not refresh and settings.cache_ttl_seconds > 0:
+    # Rendered spill text has neither the original head nor any image bytes.
+    if photo is None and not refresh and settings.cache_ttl_seconds > 0:
         entry = read_cache_entry(normalized, variant)
         if entry is not None:
             hit = _cache_hit_result(
@@ -707,9 +725,19 @@ async def run_fetch(
     # leave it None and the service opens real connections. Mirrors the
     # injectable transport WebSearchService uses for deterministic provider tests.
     io = context.web_io if context is not None else None
-    service = WebFetchService(settings, transport=transport, io=io)
 
-    async def fetch() -> FetchResult:
+    async def fetch() -> FetchResult | None:
+        if photo is not None:
+            return await photo.fetch(
+                normalized,
+                settings,
+                raw=raw,
+                query=query,
+                max_bytes=max_bytes,
+                timeout_seconds=timeout_seconds,
+                transport=transport,
+            )
+        service = WebFetchService(settings, transport=transport, io=io)
         return await service.fetch(
             normalized, raw=raw, max_bytes=max_bytes, timeout_seconds=timeout_seconds
         )
@@ -731,14 +759,18 @@ async def run_fetch(
                 ),
                 fetch,
             )
-            if io is not None and not refresh
+            if io is not None and not refresh and photo is None
             else fetch()
         )
-        result: FetchResult = await _fetch_or_abort(
-            work,
-            signal,
-        )
+        result: FetchResult | None = await _fetch_or_abort(work, signal)
+        if result is None:
+            # A URL in details makes the card report a page fetch, even if
+            # only the direct image was requested.
+            return f"{_PHOTO_READY} Source page not read.", {}, False
     except asyncio.CancelledError:
+        if photo is not None:
+            # A direct image may have completed before the requested page did.
+            photo.image = None
         return "web_fetch aborted.", {"url": normalized, "cache": "miss"}, True
     except FetchError as error:
         # A TERMINAL failure (no response ever arrived) still carries what it
@@ -813,7 +845,13 @@ async def run_fetch(
         result_like["suggested_tool"] = "browser"
 
     preview, details, handle = _shape_from_content(
-        result_like, result.content, tool_name, context, variant=base_variant, query=query
+        result_like,
+        result.content,
+        tool_name,
+        context,
+        variant=base_variant,
+        query=query,
+        photo=photo,
     )
 
     # Record the cache entry pointing at the spill handle (metadata only). Only
@@ -825,7 +863,7 @@ async def run_fetch(
     # cheap and the bytes were never stored), and a store write that failed
     # leaves ``handle`` None — skip caching rather than store a pointer to
     # nothing, which is exactly the dead-handle case test 9 guards against.
-    cacheable = http_ok and result.render_method != "binary"
+    cacheable = photo is None and http_ok and result.render_method != "binary"
     if handle and settings.cache_ttl_seconds > 0 and cacheable:
         write_cache_entry(
             CacheEntry(
@@ -866,8 +904,14 @@ async def execute_web_fetch(
         # rejection, same class, same "invalid arguments:" voice.
         return validation_error_result(tool_call_id, "web_fetch", error)
 
+    photo = None
+    if params.photo:
+        from local_operator.web_fetch.photos import PhotoRequest
+
+        photo = PhotoRequest(params.photo)
     preview, details, is_error = await run_fetch(
         params.url,
+        photo=photo,
         tool_name="web_fetch",
         raw=params.raw,
         max_bytes=params.max_bytes,
@@ -877,7 +921,14 @@ async def execute_web_fetch(
         signal=signal,
         query=params.query,
     )
-    return _result(tool_call_id, "web_fetch", preview, error=is_error, details=details)
+    image = photo.image if photo and not (signal and signal.aborted) else None
+    if image is not None and is_error and "status" not in details:
+        # Transport failure: no HTTP response, so no preview header above.
+        preview = f"{_PHOTO_READY} {preview}"
+    result = _result(tool_call_id, "web_fetch", preview, error=is_error, details=details)
+    if image is not None:
+        result._source_photo = (params.url.strip(), image)
+    return result
 
 
 def build_web_fetch_tool(context: ToolContext | None = None) -> AgentTool | None:
@@ -890,9 +941,9 @@ def build_web_fetch_tool(context: ToolContext | None = None) -> AgentTool | None
         label="Web Fetch",
         description=_DESCRIPTION,
         parameters=WebFetchParams.model_json_schema(),
-        # Reads a remote resource and produces no local side effect beyond the
-        # bounded spill/cache under config_dir(); the SSRF policy — not an
-        # approval prompt on every call — is the guardrail (design §3, §15.2).
+        # Reads a remote resource. Text uses bounded spill/cache; opt-in
+        # photos (including uncited candidates) use the durable, deduplicated
+        # attachment store. SSRF policy is the guardrail (design §3, §15.2).
         approval_tier="read",
         concurrency="shared",
         interruptible=True,

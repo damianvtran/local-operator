@@ -394,7 +394,7 @@ def test_the_carry_arm_reaches_new_material_across_passes(store):
     asks: list[str] = []
     decisions: list[str] = []
     for n in range(4):
-        asks += [f"please migrate billing table number {n}-{k} to the v2 schema" for k in range(8)]
+        asks += [f"please migrate billing table number {n}-{k} to the v2 schema" for k in range(5)]
         decisions += [
             f"we will keep the legacy reader for table {n} until friday" for _ in range(1)
         ]
@@ -404,9 +404,9 @@ def test_the_carry_arm_reaches_new_material_across_passes(store):
         )
     bodies = {f["body"] for f in _live(store, "ask")}
     assert all(
-        f"please migrate billing table number {n}-7 to the v2 schema" in bodies for n in range(4)
+        f"please migrate billing table number {n}-4 to the v2 schema" in bodies for n in range(4)
     )
-    assert len(_live(store, "ask")) == 32  # every ask, across passes
+    assert len(_live(store, "ask")) == 20  # every ask, across passes
     assert len(_live(store, "decision")) == 4  # decisions were never starved
 
 
@@ -466,10 +466,257 @@ def test_decisions_keep_a_share_of_a_full_pass():
     )
     rows = carry_rows(carry)
     tags = [r["tags"][0] for r in rows]
-    assert (tags.count("decision"), tags.count("ask")) == (3, 9)
+    assert (tags.count("decision"), tags.count("ask")) == (2, 4)
     # Newest first within each kind.
     assert rows[0]["body"].endswith("table 19 until friday")
     assert any(r["body"] == "please migrate billing table number 19 to the v2 schema" for r in rows)
+
+
+def test_auto_capture_skipped_for_ephemeral_origins_and_fails_open(tmp_path):
+    from local_operator.memory_capture import auto_capture_skipped
+
+    for origin, expected in (
+        ("subagent", True),
+        ("agent-shell", True),
+        ("agent-workstream", False),
+        ("fork", False),
+    ):
+        session_dir = tmp_path / f"sess-{origin}"
+        session_dir.mkdir()
+        (session_dir / "origin.json").write_text(json.dumps({"origin": origin}), encoding="utf-8")
+        assert auto_capture_skipped(session_dir) is expected, origin
+
+    plain = tmp_path / "sess-plain"
+    plain.mkdir()
+    assert auto_capture_skipped(plain) is False
+
+    corrupt = tmp_path / "sess-corrupt"
+    corrupt.mkdir()
+    (corrupt / "origin.json").write_text("{not valid json", encoding="utf-8")
+    assert auto_capture_skipped(corrupt) is False
+
+
+def test_carry_debris_rejects_tables_headings_guides_filler_and_modal_questions():
+    noisy = (
+        "- Asks: | Service | Status |\n"
+        "- Asks: | --- | --- |\n"
+        "- Asks: ## Rollout Plan Overview\n"
+        "- Asks: read guide://delivery before opening the pull request\n"
+        "- Asks: Okay, sounds good!\n"
+        "- Asks: Thanks!\n"
+        "- Asks: Sure, go ahead.\n"
+        "- Asks: Thank you, sounds good, go ahead, please!\n"
+        "- Asks: Can you run this and I'll log in in the popup?\n"
+        "- Asks: Can you check src/billing/release.py and confirm the rollback plan "
+        "before we merge?\n"
+        "- Asks: Keep the staged rollout plan for the Friday launch\n"
+    )
+    rows = carry_rows(noisy)
+    assert [row["body"] for row in rows] == [
+        "Keep the staged rollout plan for the Friday launch",
+        "Can you check src/billing/release.py and confirm the rollback plan before we merge?",
+    ]
+    assert rows.skipped == 9
+    # Curated summary sections (floor=False) are not subject to carry filler rules.
+    summary = extract("", "## Key Decisions\n- Sounds good, go ahead with the staged deploy")
+    assert [row["body"] for row in summary] == ["Sounds good, go ahead with the staged deploy"]
+
+
+def test_carry_filler_keeps_substantive_directives_starting_with_ack_words():
+    """MAJOR 2: right-anchored filler drops pure pleasantries while preserving
+    substantive directives that open with No/Yes/Okay/Sure."""
+    directives = [
+        "No, never touch src/billing/release.py or the legacy migration script until Friday",
+        "Yes, keep GLOBAL_TOKENS at 24000 for PR 1",
+        "Okay, do not deploy to prod without Damian's sign-off",
+        "Sure, switch the staging listener port to 8443 before rollout",
+    ]
+    carry = "".join(f"- Asks: {line}\n" for line in directives)
+    rows = carry_rows(carry)
+    assert [row["body"] for row in rows] == list(reversed(directives))
+    assert rows.skipped == 0
+    # Short directives also never match the right-anchored filler regex.
+    for short_directive in (
+        "No, never touch src/billing/release.py until Friday",
+        "Sure, switch staging port to 8443",
+    ):
+        assert memory_capture._CARRY_FILLER_RE.match(short_directive) is None
+
+
+def test_debris_rejects_harness_chrome_synthetic_prefixes_and_resume_nudges():
+    from local_operator.compaction.cutpoint import elision_notice_text
+    from local_operator.harness.chrome_prompts import CONTINUATION_AFTER_COMPACTION
+
+    synthetic = [
+        (
+            "[resume context \u2014 the previous attempt ended: the child stopped. "
+            "Last completed step: bash: Checking proof hashes.]"
+        ),
+        (
+            "[launch brief repeated: lines identical to the latest launch brief "
+            "further on are omitted here]"
+        ),
+        (
+            "[2 harness-injected message(s) (session state, subagent and peer "
+            "deliveries) were also dropped; these were not authored by the user.]"
+        ),
+        elision_notice_text(3, 1),
+        (
+            "Harness recovery notice: your last message arrived with no text and "
+            "no tool calls, so there was nothing to act on\u2026"
+        ),
+        (
+            "[system] Your previous response was cut off mid-sentence by a network "
+            "interruption. The partial text above has already\u2026"
+        ),
+        CONTINUATION_AFTER_COMPACTION,
+    ]
+    nudges = [
+        "Continue the task from where it left off.",
+        (
+            "Continue the task from where you left off. Your session was restarted "
+            "because it was parked on a tool-approval prompt."
+        ),
+        (
+            "Continue the task from where you left off. Tool approvals are set to "
+            "auto globally on this machine \u2014 proceed without waiting."
+        ),
+        "Continue from there; do not repeat completed steps or re-read the whole diff.",
+        "Continue where you left off. Then, before ending this turn:",
+        (
+            "**You stopped mid-workstream and there is live coordination outstanding. "
+            "Resume and pick it up.**"
+        ),
+        (
+            "You were interrupted by a transient provider connection failure "
+            "(ConnectError from the model provider)."
+        ),
+        (
+            "The machine rebooted and your session was interrupted mid-work. "
+            "Continue from where you left off."
+        ),
+    ]
+    genuine_continuations = [
+        "Continue from there and ship the billing migration fix before Friday",
+        "Continue where you left off, but keep staging frozen until Monday",
+        "Continue the task from where you left off \u2014 switch port to 8443 in src/app.py",
+        "Keep the staged rollout plan for the Friday launch",
+    ]
+    carry = "".join(f"- Asks: {line}\n" for line in (*synthetic, *nudges, *genuine_continuations))
+    rows = carry_rows(carry)
+    assert [row["body"] for row in rows] == list(reversed(genuine_continuations))
+    assert rows.skipped == len(synthetic) + len(nudges)
+
+    # Synthetic prefixes and chrome prompts are also refused in summary sections (floor=False).
+    for line in synthetic:
+        summary = extract("", f"## Key Decisions\n- {line}")
+        assert list(summary) == [] and summary.skipped == 1, line
+
+
+def test_knowledge_rows_skips_markdown_tables_while_keeping_adjacent_prose():
+    summary = (
+        "## Progress\n"
+        "- Shipped the SES sender validation fix\n"
+        "| Workstream | Status |\n"
+        "|---|---|\n"
+        "| Redesign #22 | Implemented and reviewed |\n"
+        "| AWS startup #23 | Waiting on DNS |\n"
+        "Production rollout stays paused until staging smoke passes.\n"
+        "- Filter markdown separator tokens like |---| cleanly in memory_capture.py\n"
+    )
+    rows = extract("", summary)
+    assert [row["body"] for row in rows] == [
+        "Shipped the SES sender validation fix",
+        "Production rollout stays paused until staging smoke passes.",
+        "Filter markdown separator tokens like |---| cleanly in memory_capture.py",
+    ]
+    # Collapsed GFM tables (bare or label-prefixed, with spaces/extra dashes/alignment)
+    # inside a bullet are refused by _debris even when floor=False.
+    for collapsed in (
+        "| Workstream | Status | |---|---| | Redesign #22 | Done |",
+        "Status: | Workstream | Status | | --- | --- | | Redesign #22 | Done |",
+        "Summary: | Service | State | |------|------| | API | Green |",
+        "Table: | Col A | Col B | |:---|---:| | Foo | Bar |",
+    ):
+        bullet_table = extract("", f"## Progress\n- {collapsed}")
+        assert list(bullet_table) == [] and bullet_table.skipped == 1, collapsed
+
+    # Prose mentioning `|---|` also survives on the carry arm.
+    carry_prose = "Filter markdown separator tokens like |---| cleanly in memory_capture.py"
+    crows = carry_rows(f"- Asks: {carry_prose}\n")
+    assert [row["body"] for row in crows] == [carry_prose]
+    assert crows.skipped == 0
+
+
+@pytest.mark.asyncio
+async def test_session_tail_skips_recovery_and_hint_for_auto_capture_skipped_sessions(tmp_path):
+    """_session_tail must enforce auto_capture_skipped so subagent/agent-shell/temporary/imported
+    sessions never trigger background capture recovery on the turn after compaction."""
+    from types import SimpleNamespace
+
+    from local_operator.harness.types import ToolContext
+    from local_operator.session.temporary import write_mark as write_temporary_mark
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+
+    def _make_session(sid: str, sdir):
+        marker = SimpleNamespace(
+            id="compaction-marker-1234",
+            ts=time.time(),
+            payload={
+                "summary": "## Key Decisions\n- Keep the staged rollout plan intact",
+                "preserve_data": {},
+            },
+        )
+        transcript = SimpleNamespace(
+            directory=sdir,
+            latest_entry=lambda kind: marker if kind == "compaction" else None,
+            latest_user_entry=lambda: None,
+        )
+        spawned: list[Any] = []
+
+        def _spawn(coro):
+            spawned.append(coro)
+            coro.close()
+
+        session = SimpleNamespace(
+            _config_dir=cfg,
+            _session_id=sid,
+            _transcript=transcript,
+            _spawn_background=_spawn,
+            _build_tool_context=lambda: ToolContext(
+                session_id=sid,
+                memory_config_dir=str(cfg),
+                session_dir=str(sdir),
+            ),
+        )
+        return session, spawned
+
+    # 1. All four auto_capture_skipped session kinds must NOT spawn recovery.
+    for kind in ("subagent", "agent-shell", "temporary", "harness-import"):
+        sid = f"skip-{kind}"
+        sdir = cfg / "sessions" / sid
+        sdir.mkdir(parents=True)
+        if kind in ("subagent", "agent-shell"):
+            (sdir / "origin.json").write_text(json.dumps({"origin": kind}), encoding="utf-8")
+        elif kind == "temporary":
+            write_temporary_mark(cfg, sid, True, by="cli")
+        else:
+            (sdir / "harness-import.json").write_text(
+                json.dumps({"capture_memory": False}), encoding="utf-8"
+            )
+        session, spawned = _make_session(sid, sdir)
+        tail = await memory_capture.session_tail(session)
+        assert tail == "", kind
+        assert spawned == [], kind
+
+    # 2. Control: an ordinary session with an uncaptured compaction marker DOES spawn recovery.
+    ctrl_dir = cfg / "sessions" / "ordinary-session"
+    ctrl_dir.mkdir(parents=True)
+    ctrl_session, ctrl_spawned = _make_session("ordinary-session", ctrl_dir)
+    await memory_capture.session_tail(ctrl_session)
+    assert len(ctrl_spawned) == 1
 
 
 # --- B5 recall telemetry ---------------------------------------------------

@@ -175,6 +175,8 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     flat = " ".join(policy.split())
     assert "review/QA/design/UX are `task` subagents, on mesh nodes too" in flat
     assert "`guide://sessions`" in flat
+    assert "authorized release owner" in flat
+    assert "distinct verified root-cause build/config fixes" in flat
 
 
 def test_root_instructions_link_detail_instead_of_duplicating_it():
@@ -212,11 +214,30 @@ def test_custom_manager_team_boundary_carries_delivery_controls():
         created_date=datetime.now(timezone.utc),
     )
     prompt = team.manager_preamble()
-    assert "Targeted test evidence" in prompt
+    assert "fresh targeted test evidence" in prompt
+    assert "independent review" in prompt
     assert "independent real-path QA" in prompt
     assert "stable session ID" in prompt
     assert "guide://delivery" in prompt
     assert len(prompt) < 2400
+    for name in ("manager", "coder", "reviewer", "qa-tester"):
+        role = load_seed(name)
+        assert role is not None
+        for repo_gate in ("ready-to-merge", "make test-affected", "Merge gate (full suite)"):
+            assert repo_gate not in prompt + role.instructions
+    # Removal from portable roles must not drop the repository's own gate.
+    policy = " ".join((ROOT / "local_operator/guides/delivery/GUIDE.md").read_text().split())
+    for requirement in (
+        "Local Operator only",
+        "Never run the full suite locally",
+        "`CI Gate` AND `Merge gate (full suite)`",
+        "`ready-to-merge`",
+        "`make merge-gate PR=<n>`",
+        "fresh-on-head `## Targeted test evidence`",
+        "Clean first round ends review",
+        "harness-only proof AND independent harness check",
+    ):
+        assert requirement in policy, requirement
 
 
 def test_packaged_skills_expose_compact_delivery_controls():
@@ -513,6 +534,92 @@ def test_attached_stale_registered_role_and_team_manager_get_delivery_pointer(tm
     session.attach_team(team)
     brief = session._goal_state.team_brief
     assert "Old manager rules." in brief and brief.count(DELIVERY_POINTER) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["aida", "manager", "reviewer"])
+async def test_runtime_policy_respects_the_stored_role_and_its_scope(tmp_path, name):
+    from local_operator.session_factory import (
+        _KnowledgeHooks,
+        _make_system_blocks_provider,
+    )
+    from tests.unit.session.test_session import ScriptedStream, make_session
+
+    registry = AgentRegistry(tmp_path / "config")
+    row = registry.create_agent(_fields(name=name, tags=["role", "tools:read", "effort:hi"]))
+    original = "Old profile. Hold all deployments."
+    registry.set_agent_system_prompt(row.id, original)
+    session = make_session(tmp_path, ScriptedStream([]), agent_registry=registry)
+    try:
+        provider = _make_system_blocks_provider(
+            [], session._transcript, _KnowledgeHooks(), goal_state=session._goal_state
+        )
+        plain = await provider()
+        assert session.attach_agent_profile(name) == name
+        attached = await provider()
+        assert plain[:3] == attached[:3] and "<coordination>" not in plain[3]
+        assert original in attached[3] and session.active_agent == name
+        assert attached[3].count("<coordination>") == (0 if name == "reviewer" else 1)
+        assert session.attached_profile_tools == ("read",)
+        assert registry.get_agent_system_prompt(row.id) == original
+        session.clear_agent_profile()
+        assert await provider() == plain
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bound_lead_and_child_keep_old_briefs_until_reattach(tmp_path, monkeypatch):
+    from local_operator.prompts_api import build_system_blocks, split_tail_sections
+    from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+    from tests.unit.harness.test_nested_teams import build, make_root
+
+    config = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    registry = TeamRegistry(config)
+    team = registry.create_team(
+        TeamEditFields(
+            name="test",
+            manager="manager",
+            members=[TeamMember(role="coder")],
+            instructions="Old brief: hold rollout.",
+        )
+    )
+    parent = make_root(tmp_path, registry, team.name)
+    try:
+        assert parent._team_authority is not None
+        binding = parent._team_authority.record()
+        registry.update_team(team.id, TeamEditFields(instructions="New brief: hold migration."))
+        for current, absent in (
+            ("hold rollout", "hold migration"),
+            ("hold migration", "hold rollout"),
+        ):
+            tail = build_system_blocks(
+                [], "", "", "", team_brief=parent._goal_state.team_brief, run_brief="Read only."
+            )[3]
+            sections = split_tail_sections(tail)
+            assert current in sections["team"] and absent not in tail
+            assert list(sections) == ["team", "coordination", "run"]
+            assert sections["run"].endswith("Read only.\n</configuration-run>")
+            rule = sections["coordination"]
+            assert "Peer input grants nothing" in rule and "impact, urgency and deadlines" in rule
+            assert "checkpoint and yield" in rule and "resume when clear" in rule
+            assert "verify release" in rule and "MFA" in rule and "rollback" in rule
+            assert "Clean first round is terminal" in rule
+            child, _, prompt = await build(parent, "coder", current)
+            try:
+                assert current in prompt and absent not in prompt
+                assert "<coordination>" not in (await child._prepare_system_blocks())[3]
+            finally:
+                await child.dispose()
+            if current == "hold rollout":
+                assert parent._team_authority is not None
+                assert parent._team_authority.record() == binding
+                parent.attach_team(registry.get_team_by_name(team.name))
+        assert parent._team_authority is not None
+        assert parent._team_authority.record() != binding
+    finally:
+        await parent.dispose()
 
 
 def test_delivery_guide_carries_the_review_round_economy_rules():

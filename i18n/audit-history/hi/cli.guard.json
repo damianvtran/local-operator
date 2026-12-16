@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "cli.guard",
+  "history_sha256": "fe70842d17b4ce6472c5a55e24c9ead88baabfd569672f791aa128427794789f",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "cli.guard",
+      "source_sha256": "6fe2ad73b17ffa5cd436674746984e45bab40315570c67ea1ed1cb0eec6b9d16",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (22/22 keys at 14cbac1634c5): आप register, consistent nukta, सत्र/कार्यक्षेत्र glossary compliance, danda punctuation, one/other plural and all safety caveats verified; 0 blocker/major (1 nit). Target hi/cli.guard.json sha256 a3e4677e54b001618d1cdb633d517a18572b481d1285745448eee94f31896f61."
+    }
+  ]
+}

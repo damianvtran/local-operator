@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from local_operator.clients._http import APIError
 from local_operator.clients.radient_cost import (
     channel_record_from_cost,
     cost_from_payload,
 )
+from local_operator.harness.media_jobs import live_observer, register_media_job
 from local_operator.i18n.keys import wire_music as mk
 from local_operator.i18n.messages import render_resolved
 from local_operator.music.client import MusicClient
@@ -53,7 +56,7 @@ async def journal(context: Any, record: dict[str, Any]) -> None:
         raise RuntimeError("music_durable_journal_unavailable")
     record["v"] = 1
     record["at"] = datetime.now(timezone.utc).isoformat()
-    await writer(dict(record))
+    await writer(deepcopy(record))
 
 
 def _spend(context: Any, track: dict[str, Any]) -> None:
@@ -129,18 +132,62 @@ async def _register(
 
 def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = MusicClient) -> Any:
     async def run(watcher_id: str, signal: Any, report: Any) -> str:
-        del signal  # cancellation is task-owned; turn interrupts do not reach it
         from local_operator.paths import config_dir
 
-        record = dict(initial)
+        record = deepcopy(initial)
+        # Only a request that could have crossed the paid boundary is eligible
+        # for same-key recovery after cancel. Persist this before dispatch, but
+        # keep the local flag false until the journal await actually returns.
+        attempted = bool(record.get("submit_started") or record.get("tracks"))
         record["watcher"] = watcher_id
         client = client_factory(config_dir=config_dir())
         try:
-            await journal(context, record)
+            report(
+                {
+                    "music": {
+                        "job": record["job"],
+                        "stage": "polling" if record.get("tracks") else "submitting",
+                    }
+                }
+            )
             if not record.get("tracks"):
-                payload = await client.request("generate", body=record["params"], key=record["key"])
+                if record.get("state") in TERMINAL or (
+                    record.get("cancellation_requested") and not attempted
+                ):
+                    record["state"] = "failed"
+                    raise RuntimeError("music_cancelled_before_submit")
+                record["submit_started"] = True
+                await journal(context, record)
+                try:
+                    payload = await client.request(
+                        "generate", body=record["params"], key=record["key"]
+                    )
+                    attempted = True
+                except asyncio.CancelledError:
+                    attempted = attempted or getattr(client, "generation_dispatched", True)
+                    raise
+                except APIError as exc:
+                    # A definitive admission refusal is NOT a lost response.
+                    # Replaying a 402 after a top-up would buy an unwanted song.
+                    # A refusal on replay says nothing about the first POST:
+                    # the account may need to sign back in to see paid audio.
+                    if (
+                        not attempted
+                        and exc.status_code
+                        and 400 <= exc.status_code < 500
+                        and exc.status_code != 408
+                    ):
+                        record["state"] = "failed"
+                    raise
                 tracks = payload.get("tracks")
-                if not isinstance(tracks, list) or not tracks:
+                if (
+                    not isinstance(tracks, list)
+                    or not tracks
+                    or not all(
+                        isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
+                        for t in tracks
+                    )
+                ):
                     raise RuntimeError("music_response_has_no_tracks")
                 # Only IDs/status/cost are durable here. Signed playback URLs
                 # are bearer grants and are fetched afresh at result time.
@@ -160,24 +207,32 @@ def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = Music
                     }
                     for track in tracks
                 ]
+                record.pop("error", None)
                 record["attribution"] = payload.get("attribution", "")
                 if record.get("cancellation_requested"):
                     await cancel_record(context, record, client=client)
                 else:
                     record["state"] = "running"
-                await journal(context, record)
+            await journal(context, record)
             while True:
                 settled = 0
+                poll_error: Exception | None = None
                 for track in record["tracks"]:
                     if not track.get("settled"):
-                        payload = await client.request("status", request_id=track["id"])
-                        current = payload["tracks"][0]
+                        try:
+                            payload = await client.request("status", request_id=track["id"])
+                            current = payload["tracks"][0]
+                            if current.get("id") != track["id"]:
+                                raise RuntimeError("music_status_track_mismatch")
+                        except Exception as exc:
+                            # A bad first child must not starve a ready sibling.
+                            poll_error = exc
+                            continue
                         track.update(
                             {
                                 key: current[key]
                                 for key in (
                                     "title",
-                                    "variant_index",
                                     "status",
                                     "settled",
                                     "cost",
@@ -195,7 +250,12 @@ def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = Music
                         ):
                             try:
                                 completed = await client.request("result", request_id=track["id"])
-                                await _register(context, client, record, completed["tracks"][0])
+                                output = completed["tracks"][0]
+                                if output.get("id") != track["id"] or not output.get("artifacts"):
+                                    raise RuntimeError("music_result_track_missing")
+                                # Only the batch knows its child indices. A
+                                # single-track GET defaults variant_index to 0.
+                                await _register(context, client, record, {**output, **track})
                                 track["artifacts_registered"] = True
                                 track.pop("registration_error", None)
                             except Exception as exc:
@@ -225,12 +285,13 @@ def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = Music
                         },
                     }
                 )
-                if settled == len(record["tracks"]):
+                if poll_error is not None or settled == len(record["tracks"]):
                     break
                 await asyncio.sleep(VIDEO_POLL_INTERVAL_S)
             record["state"] = (
                 "interrupted"
-                if any(track.get("registration_error") for track in record["tracks"])
+                if poll_error is not None
+                or any(track.get("registration_error") for track in record["tracks"])
                 else "completed" if record.get("artifacts") else "failed"
             )
             await journal(context, record)
@@ -248,24 +309,25 @@ def runner(context: Any, initial: dict[str, Any], *, client_factory: Any = Music
             # completion delivery and ``wait``), so it carries the per-track
             # outcome, saved files and costs, not a bare label. The failure
             # code stays first: callers and logs match on it.
+            if poll_error is not None:
+                # Send even a partial receipt through the normal delivery path.
+                raise RuntimeError(f"music_poll_interrupted\n{job_text(record)}") from poll_error
             if not record.get("artifacts"):
                 raise RuntimeError(f"music_no_playable_results\n{job_text(record)}")
             return job_text(record)
         except asyncio.CancelledError:
+            if record.get("state") in TERMINAL:
+                await journal(context, record)
+                raise
             disposed = context.session_disposed
-            if disposed is None or not disposed():
+            if not attempted:
+                record.update(state="failed", error="cancelled_before_submit", submit_started=False)
+                await journal(context, record)
+            elif getattr(signal, "reason", None) != "disposed" and not (disposed and disposed()):
                 await cancel_record(context, record, client=client)
                 # AsyncJobManager cancels the local task, not the upstream
                 # synthesis. A new typed observer retains the paid outcome.
-                record.pop("watcher", None)
-                # The cancelling manager row still says running until this
-                # handler returns. Replace only THAT watcher, never a live
-                # successor whose record also carries cancellation intent.
-                record["watcher"] = ""
-                successor = register_observer(context, record)
-                if successor:
-                    record["watcher"] = successor
-                    await journal(context, record)
+                await register_observer(context, record)
             else:
                 record["state"] = "interrupted"
                 await journal(context, record)
@@ -289,6 +351,10 @@ async def cancel_record(
 ) -> None:
     from local_operator.paths import config_dir
 
+    if not record.get("tracks") and not record.get("submit_started"):
+        record.update(state="failed", error="cancelled_before_submit", cancellation_requested=True)
+        await journal(context, record)
+        return
     owned = client is None
     client = client or MusicClient(config_dir=config_dir())
     try:
@@ -321,15 +387,52 @@ async def cancel_record(
             await client.close()
 
 
-def register_observer(context: Any, record: dict[str, Any]) -> str | None:
+async def register_observer(context: Any, record: dict[str, Any]) -> str | None:
     jobs = context.jobs
-    if jobs is None:
+    if jobs is None or record.get("state") in TERMINAL:
         return None
-    current = jobs.get(record.get("watcher", record["job"]))
+    if not record.get("tracks") and (
+        record.get("submit_started") is False or record.get("replay_stopped")
+    ):
+        # Neither a pre-dispatch stamp nor an explicitly stopped replay is
+        # permission to buy on a later boot. Retain the unresolved key.
+        return None
+    watcher = record.get("watcher", record["job"])
+    current = jobs.get(watcher)
     if current is not None and current.status == "running":
         return current.id
-    return jobs.register(
-        type="music", label=render_resolved(mk.label()), run=runner(context, record)
+    live = live_observer(jobs, "music", record["job"])
+    if live:
+        return live
+    # Legacy rows predate the dispatch bit. Recovery of one is a replay, not
+    # proof that the original request never reached the paid boundary.
+    record.setdefault("submit_started", True)
+
+    async def stamp(watcher_id: str) -> None:
+        record["watcher"] = watcher_id
+        await journal(context, record)
+
+    async def stop(_watcher_id: str) -> None:
+        if context.session_disposed and context.session_disposed():
+            return
+        # A stop of an unentered replay cannot issue a new generation POST.
+        # This differs from a live submit interrupted in flight: its existing
+        # same-key recovery still needs to learn which tracks to cancel.
+        if not record.get("tracks"):
+            record["replay_stopped"] = True
+        await cancel_record(context, record)
+        # A running provider can still deliver after cancel. Follow known IDs.
+        if record.get("tracks"):
+            await register_observer(context, record)
+
+    return await register_media_job(
+        jobs,
+        "music",
+        render_resolved(mk.label()),
+        runner(context, record),
+        stamp,
+        original=record["job"],
+        cancelled=stop,
     )
 
 
@@ -338,9 +441,7 @@ async def recover(context: Any) -> None:
         records = read_records(context.session_dir)
         for record in records.values():
             if record.get("state") not in TERMINAL:
-                watcher = register_observer(context, record)
-                if watcher:
-                    record["watcher"] = watcher
-                    await journal(context, record)
+                # Registration publishes the alias before the runner can settle.
+                await register_observer(context, record)
     except Exception:  # noqa: BLE001 — recovery failure cannot prevent session open
         logger.warning("music recovery could not resume pending observations", exc_info=True)

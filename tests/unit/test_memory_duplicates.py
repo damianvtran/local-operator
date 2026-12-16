@@ -267,3 +267,113 @@ def test_duplicates_groups_exact_and_similar_transitively():
     preview = duplicates(rows)
     assert preview["group_count"] == 1
     assert {member["id"] for member in preview["groups"][0]["members"]} == {"a", "b", "c"}
+
+
+_DISTINCT_BACKGROUND = [
+    ("Dentist appointment", "Dentist checkup moved to Thursday morning at nine."),
+    ("Passport renewal", "Passport renewal requires two biometric photographs."),
+    ("Sourdough starter", "Sourdough starter jar lives on the middle pantry shelf."),
+    ("Landlord contact", "Landlord phone number is written inside the oak desk."),
+    ("Plumber visit", "Plumber inspects the basement copper pipe next Wednesday."),
+    ("Piano lessons", "Piano recital practice starts after dinner on Fridays."),
+    ("Library card", "Municipal library barcode sits inside the leather wallet."),
+    ("Bicycle tuneup", "Commuter bicycle brakes need fresh rubber pads this spring."),
+    ("Garden compost", "Turn backyard compost tumbler every Sunday afternoon."),
+    ("Passport expiry", "Driving licence renewal arrives by courier in October."),
+]
+
+
+def test_stemmed_idf_cosine_catches_preamble_shifted_and_reworded_duplicates():
+    """Stemming + IDF cosine + overlap catches reworded copies with long preambles."""
+    rows = [
+        {
+            "id": "dup-a",
+            "scope": "global",
+            "version": "va",
+            "title": "Operator decision (2026-11-15, Damian, answer to ask a-856f): Keychain",
+            "body": (
+                "Operator decision (2026-11-15, Damian): Keep existing Keychain signing "
+                "for desktop builds; no Secure Enclave rekeying needed on macOS."
+            ),
+            "tokens": 26,
+            "status": "active",
+        },
+        {
+            "id": "dup-b",
+            "scope": "global",
+            "version": "vb",
+            "title": "Desktop Keychain signing",
+            "body": (
+                "Keep existing Keychain signing on macOS desktop builds without "
+                "Secure Enclave rekey."
+            ),
+            "tokens": 14,
+            "status": "active",
+        },
+        *[
+            {
+                "id": f"bg-{i}",
+                "scope": "global",
+                "version": f"v{i}",
+                "title": title,
+                "body": body,
+                "tokens": 10,
+                "status": "active",
+            }
+            for i, (title, body) in enumerate(_DISTINCT_BACKGROUND)
+        ],
+    ]
+    preview = duplicates(rows)
+    assert preview["group_count"] == 1
+    group = preview["groups"][0]
+    assert {m["id"] for m in group["members"]} == {"dup-a", "dup-b"}
+    pair = group["pairs"][0]
+    assert 0.32 <= pair["similarity"] < 1.0
+    assert 0.42 <= pair["overlap"] <= 1.0
+
+
+def test_merely_related_facts_with_different_entities_are_not_falsely_grouped():
+    """Negative control: shared organization words alone must not trigger a false group."""
+    rows = [
+        {
+            "id": "r1",
+            "scope": "global",
+            "version": "v1",
+            "title": "Radient Toronto address",
+            "body": "Radient Inc registered office is 100 King Street West in Toronto.",
+            "tokens": 14,
+            "status": "active",
+        },
+        {
+            "id": "r2",
+            "scope": "global",
+            "version": "v2",
+            "title": "Minerva corporate details",
+            "body": "Minerva AI Inc headquarters sits at 200 University Avenue in Toronto.",
+            "tokens": 14,
+            "status": "active",
+        },
+        {
+            "id": "r3",
+            "scope": "global",
+            "version": "v3",
+            "title": "Minerva Entra directory",
+            "body": "Minerva Entra ID tenant handles corporate SSO login and MFA policies.",
+            "tokens": 14,
+            "status": "active",
+        },
+        *[
+            {
+                "id": f"bg-{i}",
+                "scope": "global",
+                "version": f"vb{i}",
+                "title": title,
+                "body": body,
+                "tokens": 10,
+                "status": "active",
+            }
+            for i, (title, body) in enumerate(_DISTINCT_BACKGROUND)
+        ],
+    ]
+    preview = duplicates(rows)
+    assert preview["groups"] == []

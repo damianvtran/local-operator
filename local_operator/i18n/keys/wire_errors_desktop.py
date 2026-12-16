@@ -400,6 +400,10 @@ def settings_intent_generation_moved() -> Msg:
     return Msg("wire.errors.desktop.settings_intent_generation_moved", {})
 
 
+def side_conversation_unavailable() -> Msg:
+    return Msg("wire.errors.desktop.side_conversation_unavailable", {})
+
+
 def skill_alias_occupied() -> Msg:
     return Msg("wire.errors.desktop.skill_alias_occupied", {})
 

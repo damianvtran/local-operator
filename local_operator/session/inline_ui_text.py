@@ -18,7 +18,12 @@ _MAX_SOURCE = 16 * 1024
 _MAX_ROWS = 32
 _MAX_COLUMNS = 8
 _MAX_TEXT = 256
+_MAX_SHORT_TEXT = 64
 _MAX_SERIES = 4
+_MAX_ACTION_ITEMS = 8
+_MAX_PREFERENCE_FIELDS = 6
+_MIN_PREFERENCE_OPTIONS = 2
+_MAX_PREFERENCE_OPTIONS = 10
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 # 60 terminal cells less the transcript gutter, row inset and scrollbar.
 # Fit with natural column widths or use wrapping field/value rows instead of
@@ -31,6 +36,52 @@ _MAYBE_OPENER = re.compile(r" {0,3}(?:`{3,}|~{3,})[ \t]*([a-z-]*)[ \t]*")
 _SHORT_OPENER = re.compile(r"( {0,3})(`{1,2}|~{1,2})")
 _CATEGORY_TYPES = ("bar", "line", "pie", "histogram")
 _GRID_TYPES = ("table", "spreadsheet", "heatmap")
+_PREFERENCE_KINDS = ("text", "single", "multi")
+# Reject JS Object.prototype and legacy accessor property names as preference
+# field IDs so the desktop renderer (which stores answers on plain objects)
+# cannot suffer prototype collisions or shadow inherited properties.
+_RESERVED_PREFERENCE_IDS = frozenset(
+    {
+        "__proto__",
+        "constructor",
+        "prototype",
+        "toString",
+        "toLocaleString",
+        "valueOf",
+        "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "__defineGetter__",
+        "__defineSetter__",
+        "__lookupGetter__",
+        "__lookupSetter__",
+    }
+)
+# Closed allowlist of desktop navigation targets synchronized with
+# local-operator-ui (inline-ui-parts.ts). Unknown targets are rejected so a
+# card can never invent arbitrary URLs or routes.
+_ACTION_TARGET_LABELS: dict[str, str] = {
+    "agents": "Agents",
+    "agent-hub": "Agent Hub",
+    "schedules": "Schedules",
+    "projects": "Projects",
+    "browser": "Browser",
+    "library": "Library",
+    "notifications": "Notifications",
+    "team-bridge": "Team Bridge",
+    "settings:general": "Settings → General",
+    "settings:models": "Settings → Models",
+    "settings:integrations": "Settings → Integrations",
+    "settings:imports": "Settings → Imports",
+    "settings:instructions": "Settings → Instructions",
+    "settings:notifications": "Settings → Notifications",
+    "settings:appearance": "Settings → Appearance",
+    "settings:voice": "Settings → Voice",
+    "settings:shortcuts": "Settings → Shortcuts",
+    "settings:account": "Settings → Account",
+    "settings:privacy": "Settings → Privacy",
+}
+_ACTION_TARGETS = frozenset(_ACTION_TARGET_LABELS)
 
 
 def _utf16_length(text: str) -> int:
@@ -43,6 +94,12 @@ def _text(value: object) -> TypeGuard[str]:
 
 def _label(value: object) -> TypeGuard[str]:
     return _text(value) and bool(value.strip())
+
+
+def _short_label(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str) and _utf16_length(value) <= _MAX_SHORT_TEXT and bool(value.strip())
+    )
 
 
 def _number(value: object) -> TypeGuard[int | float]:
@@ -179,10 +236,184 @@ def _decode(source: str) -> _Widget | None:
     return _validate_widget(value)
 
 
+def _validate_actions(value: dict[str, Any]) -> _Widget | None:
+    if set(value) - {"type", "title", "description", "items"}:
+        return None
+    if "description" in value and not _text(value["description"]):
+        return None
+    items = value.get("items")
+    if not isinstance(items, list) or not 0 < len(items) <= _MAX_ACTION_ITEMS:
+        return None
+    clean_items: list[dict[str, Any]] = []
+    lines = [f"**{_safe(value['title'])}**"]
+    if value.get("description"):
+        lines.extend(["", _safe(value["description"])])
+    lines.append("")
+    for raw in items:
+        if not isinstance(raw, dict):
+            return None
+        if set(raw) - {"label", "description", "target", "prompt"}:
+            return None
+        if not _label(raw.get("label")):
+            return None
+        if "description" in raw and not _text(raw["description"]):
+            return None
+        has_target = "target" in raw
+        has_prompt = "prompt" in raw
+        if has_target == has_prompt:
+            return None
+        entry: dict[str, Any] = {"label": raw["label"]}
+        if "description" in raw:
+            entry["description"] = raw["description"]
+        bullet = f"- **{_safe(raw['label'])}**"
+        if raw.get("description"):
+            bullet += f" — {_safe(raw['description'])}"
+        if has_target:
+            target = raw["target"]
+            if not isinstance(target, str) or target not in _ACTION_TARGETS:
+                return None
+            entry["target"] = target
+            # `target` is already validated against the closed ASCII allowlist
+            # `_ACTION_TARGETS`; render the Desktop section label explicitly so
+            # terminal users know it refers to a Desktop navigation view.
+            bullet += f" (Desktop: {_ACTION_TARGET_LABELS[target]})"
+        else:
+            prompt = raw["prompt"]
+            if not _label(prompt):
+                return None
+            entry["prompt"] = prompt
+            bullet += f' (reply: "{_safe(prompt)}")'
+        clean_items.append(entry)
+        lines.append(bullet)
+    payload: dict[str, Any] = {
+        "type": "actions",
+        "title": value["title"],
+        "items": clean_items,
+    }
+    if "description" in value:
+        payload["description"] = value["description"]
+    return {"payload": payload, "terminal": "\n".join(lines)}
+
+
+def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
+    if set(value) - {"type", "title", "description", "submitLabel", "fields"}:
+        return None
+    if "description" in value and not _text(value["description"]):
+        return None
+    if "submitLabel" in value and not _short_label(value["submitLabel"]):
+        return None
+    fields = value.get("fields")
+    if not isinstance(fields, list) or not 0 < len(fields) <= _MAX_PREFERENCE_FIELDS:
+        return None
+    clean_fields: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    lines = [f"**{_safe(value['title'])}**"]
+    if value.get("description"):
+        lines.extend(["", _safe(value["description"])])
+    lines.append("")
+    for raw in fields:
+        if not isinstance(raw, dict):
+            return None
+        field_id = raw.get("id")
+        label = raw.get("label")
+        kind = raw.get("kind")
+        if not _short_label(field_id) or not _label(label) or kind not in _PREFERENCE_KINDS:
+            return None
+        # Normalize before checking uniqueness and JS prototype collisions so
+        # whitespace-padded IDs (which the desktop decoder trims) cannot slip
+        # past either guard.
+        normalized_id = field_id.strip()
+        if normalized_id in _RESERVED_PREFERENCE_IDS or normalized_id in seen_ids:
+            return None
+        seen_ids.add(normalized_id)
+        entry: dict[str, Any] = {"id": field_id, "label": label, "kind": kind}
+        if kind == "text":
+            if set(raw) - {"id", "label", "kind", "placeholder", "default"}:
+                return None
+            if "placeholder" in raw:
+                if not _text(raw["placeholder"]):
+                    return None
+                entry["placeholder"] = raw["placeholder"]
+            if "default" in raw:
+                if not _text(raw["default"]):
+                    return None
+                entry["default"] = raw["default"]
+            bullet = f"- **{_safe(label)}**"
+            hints: list[str] = []
+            if raw.get("placeholder"):
+                hints.append(_safe(raw["placeholder"]))
+            if raw.get("default"):
+                hints.append(f"default: {_safe(raw['default'])}")
+            if hints:
+                bullet += f" ({'; '.join(hints)})"
+            lines.append(bullet)
+        else:
+            if set(raw) - {"id", "label", "kind", "options", "default"}:
+                return None
+            options = raw.get("options")
+            if (
+                not isinstance(options, list)
+                or not _MIN_PREFERENCE_OPTIONS <= len(options) <= _MAX_PREFERENCE_OPTIONS
+                or not all(map(_label, options))
+            ):
+                return None
+            # Reject duplicate options (including whitespace-only variants) to
+            # match the desktop renderer's strict unique-option check.
+            normalized_options = [option.strip() for option in options]
+            if len(set(normalized_options)) != len(options):
+                return None
+            option_set = set(options)
+            entry["options"] = list(options)
+            default_note = ""
+            if "default" in raw:
+                default = raw["default"]
+                if kind == "single":
+                    if not isinstance(default, str) or default not in option_set:
+                        return None
+                    entry["default"] = default
+                    default_note = f" (default: {_safe(default)})"
+                else:
+                    if (
+                        not isinstance(default, list)
+                        or len(default) > len(options)
+                        or not all(
+                            isinstance(choice, str) and choice in option_set for choice in default
+                        )
+                        or len(set(default)) != len(default)
+                    ):
+                        return None
+                    entry["default"] = list(default)
+                    if default:
+                        default_note = f" (default: {', '.join(_safe(c) for c in default)})"
+            rendered_options = ", ".join(_safe(option) for option in options)
+            safe_label = _safe(label)
+            heading = (
+                f"**{safe_label}**"
+                if label.rstrip().endswith(("?", ":", "!"))
+                else f"**{safe_label}:**"
+            )
+            lines.append(f"- {heading} {rendered_options}{default_note}")
+        clean_fields.append(entry)
+    payload: dict[str, Any] = {
+        "type": "preferences",
+        "title": value["title"],
+        "fields": clean_fields,
+    }
+    if "description" in value:
+        payload["description"] = value["description"]
+    if "submitLabel" in value:
+        payload["submitLabel"] = value["submitLabel"]
+    return {"payload": payload, "terminal": "\n".join(lines)}
+
+
 def _validate_widget(value: object) -> _Widget | None:
     if not isinstance(value, dict) or not _label(value.get("title")):
         return None
     kind = value.get("type")
+    if kind == "actions":
+        return _validate_actions(value)
+    if kind == "preferences":
+        return _validate_preferences(value)
     if kind in (*_CATEGORY_TYPES, "heatmap", "series") and "unit" in value:
         if not _text(value["unit"]):
             return None
@@ -381,24 +612,66 @@ def project_inline_ui(
     return result
 
 
-def terminal_inline_ui(source: str, *, streaming: bool) -> str:
-    """Replace top-level ``lop-ui`` fences without altering other Markdown."""
-    return "".join(
-        part if isinstance(part, str) else f"\n{part['terminal']}\n"
-        for part in _parts(source, streaming=streaming)
-    )
+def _plain_reply(value: object) -> bool:
+    # The Markdown fallback escapes controls, but an editable document has
+    # to show *exactly* what it sends. Keep unsafe controls and unpaired
+    # surrogates out of that document without changing the shared v1 schema.
+    if isinstance(value, str):
+        return not re.search(
+            r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
+            value,
+        )
+    if isinstance(value, dict):
+        return all(map(_plain_reply, value.values()))
+    if isinstance(value, list):
+        return all(map(_plain_reply, value))
+    return True
 
 
-def terminal_inline_ui_overlay(text: str, message_id: str, envelope: object) -> str:
+def _reply_card(widget: _Widget) -> bool:
+    # Desktop-only destinations stay in the transcript as prose, not buttons.
+    payload = widget["payload"]
+    return (
+        payload["type"] == "preferences"
+        or (payload["type"] == "actions" and any("prompt" in item for item in payload["items"]))
+    ) and _plain_reply(payload)
+
+
+def terminal_inline_ui(
+    source: str, *, streaming: bool, replies: list[dict[str, Any]] | None = None
+) -> str:
+    """Lower and optionally collect final cards in the same provenance-gated pass."""
+    text = []
+    for part in _parts(source, streaming=streaming):
+        if isinstance(part, str):
+            text.append(part)
+        else:
+            text.append(f"\n{part['terminal']}\n")
+            if replies is not None and not streaming and _reply_card(part):
+                replies.append(part["payload"])
+    return "".join(text)
+
+
+def terminal_inline_ui_overlay(
+    text: str, message_id: str, envelope: object, *, replies: list[dict[str, Any]] | None = None
+) -> str:
     """Render an attached runtime's typed widget placements, not its source fences."""
-    if not isinstance(envelope, dict) or envelope.get("version") != 1:
+    if (
+        not isinstance(envelope, dict)
+        or type(envelope.get("version")) is not int
+        or envelope.get("version") != 1
+    ):
         return text
     messages = envelope.get("messages")
     row = messages.get(message_id) if isinstance(messages, dict) else None
     if (
         not isinstance(row, dict)
+        or type(row.get("version")) is not int
         or row.get("version") != 1
         or not isinstance(basis := row.get("text"), str)
+        # Streaming projections can run ahead of the additive prose delta;
+        # final actions must match the owner's exact authoritative text.
+        or (replies is not None and basis != text)
         or not isinstance(widgets := row.get("widgets"), list)
     ):
         return text
@@ -406,6 +679,9 @@ def terminal_inline_ui_overlay(text: str, message_id: str, envelope: object) -> 
         # Server placement offsets use UTF-16 (JavaScript's string indexing).
         # Split only at a valid boundary; malformed optional data leaves prose.
         wire = basis.encode("utf-16-le")
+        # Stage the entire row: a bad later placement must also retract the
+        # first button, exactly like its corresponding prose.
+        cards = []
         parts = []
         lower = 0
         for item in widgets:
@@ -419,8 +695,12 @@ def terminal_inline_ui_overlay(text: str, message_id: str, envelope: object) -> 
             parts.extend(
                 (wire[lower:upper].decode("utf-16-le"), "\n\n", widget["terminal"], "\n\n")
             )
+            if replies is not None and _reply_card(widget):
+                cards.append(widget["payload"])
             lower = upper
         parts.append(wire[lower:].decode("utf-16-le"))
     except UnicodeError:
         return text
+    if replies is not None:
+        replies.extend(cards)
     return "".join(parts)

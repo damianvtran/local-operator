@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "f9bc4c87983990df02e4fcf28f336334acdade93",
-		"revisionNote": "Pinned to Desktop #2347 (f9bc4c879839) after reconciling #2318 user_action waiting notice visibility/retirement, #2337 abandoned live tool retirement, #2340/#5140 internal runtime notice filtering, and #2347 ephemeral nested eval sub-call retirement & relay ordering.",
-		"sha256": "ce72e1c1278d40569e2cf28fd2f4d788b501bb26bf2fe12d989d00c3ed388b0b",
-		"sourceHash": "266b3123969e852f3082692691d23bcc297d5940a5774361d1d838c6964e70f5"
+		"revision": "6ffee0cf6710ed12d02c91d2439d389b9a7e4187",
+		"revisionNote": "Seven Desktop inputs since 645837a69064: inline-ui-parts added; desktop-control-contract, guard-consent, journal-order, transcript-reducer, trace-fold-model and turn-collapse-model changed. All 710 cases and latch unchanged. Relay counts loaded actions, not compressed history buckets. No opener or card port: actions/preferences invalidate the whole relay overlay, even with a chart; empty text leaves no prose fallback.",
+		"sha256": "fdea09065f9b9479e8a392ef1e1c4595e282870aac854e2d86fb122f706c617b",
+		"sourceHash": "b75bc92538ac543293de7c3765d19f39fd8703cbdb7134f1c23a6c117a96da89"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

@@ -112,6 +112,18 @@ from local_operator.providers.account_selection_trace import (
 
 logger = logging.getLogger("local_operator.providers.auth_store")
 
+#: Registered in-process cleanup callbacks invoked after ``delete_credential``
+#: commits row deletion (used by the daemon grant cache without coupling
+#: ``providers`` to ``server``).
+_CREDENTIAL_DELETE_LISTENERS: list[Callable[[AuthStore, int], None]] = []
+
+
+def register_credential_delete_listener(listener: Callable[[AuthStore, int], None]) -> None:
+    """Subscribe a process-local callback for committed credential deletions."""
+    if listener not in _CREDENTIAL_DELETE_LISTENERS:
+        _CREDENTIAL_DELETE_LISTENERS.append(listener)
+
+
 OAUTH_REFRESH_SKEW_MS = 60_000  # pre-emptive refresh trigger
 DEFAULT_BLOCK_MS = 60_000  # rate-limit / 401 backoff
 
@@ -1783,6 +1795,9 @@ class AuthStore:
         self._store_uid: str | None = None
         self._sticky: dict[tuple[str, str], int] = {}
         self._round_robin: dict[str, int] = {}
+        # A successful desktop account read identifies the person shown in the
+        # UI. Keep row identity only, separate from anonymous request rotation.
+        self._desktop_login: dict[str, tuple[int, int]] = {}
         # Credentials that just failed on a PROVIDER-side fault, which is not
         # their fault and so must not block them (see ``rotate_sibling``). They
         # are merely sorted last, so an attempt moves to a sibling while the
@@ -3483,6 +3498,7 @@ class AuthStore:
             # Never erase a working signing key if the row deletion fails.
             delete_key(row.data, self._config_dir or self._db_path.parent)
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             return
         if row is not None and row.provider == "bedrock":
             # Metadata first, then the sealed secret: a failed delete must
@@ -3496,6 +3512,7 @@ class AuthStore:
             self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
             self._conn.commit()
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             delete_key(row.data, self._config_dir or self._db_path.parent)
             return
         if row is not None and row.provider == "meta-muse":
@@ -3569,6 +3586,7 @@ class AuthStore:
                         # after the sealed-key ownership check/restore finishes.
                         raise
             self._publish_account_file()
+            self._notify_credential_deleted(credential_id)
             return
         self._conn.execute(
             "DELETE FROM auth_credential_blocks WHERE credential_id = ?", (credential_id,)
@@ -3576,6 +3594,14 @@ class AuthStore:
         self._conn.execute("DELETE FROM auth_credentials WHERE id = ?", (credential_id,))
         self._conn.commit()
         self._publish_account_file()
+        self._notify_credential_deleted(credential_id)
+
+    def _notify_credential_deleted(self, credential_id: int) -> None:
+        for listener in list(_CREDENTIAL_DELETE_LISTENERS):
+            try:
+                listener(self, credential_id)
+            except Exception:  # noqa: BLE001 — logout must not fail on cache hooks
+                logger.debug("credential delete listener failed", exc_info=True)
 
     def delete_credentials_for_provider(
         self, provider: str, disabled_cause: str = "logged-out"
@@ -6971,31 +6997,70 @@ class AuthStore:
             )
         return identities
 
-    def current_local_oauth_account(self, provider: str) -> str | None:
-        """Prove the selected account from freshly read local state, without refresh.
+    def observe_desktop_login(self, provider: str, bearer: str, account_id: str) -> None:
+        """Bind a successful /me to its actual OAuth row, never to request fields."""
+        for row in self.list_credentials(provider):
+            if (
+                row.credential_type == "oauth"
+                and row.data.get("account_id") == account_id
+                and self._row_matches_key(row, bearer)
+            ):
+                self._desktop_login[provider] = row.id, row.created_at
+                return
+        self._desktop_login.pop(provider, None)
 
-        Unlike the advisory resolver, this must not skip a candidate just
-        because it needs refresh: it could win over the next account. Missing
-        proof (including a mesh-only login) cannot authorize a local commit.
-        Call with a fresh read-only store, as the org resolver starts unpinned.
+    def displayed_oauth_account(self, provider: str) -> str | None:
+        """Only a verified /me row still selected by live routing, never its fallback."""
+        shown = self._desktop_login.get(provider)
+        if shown is None:
+            return None
+        row = self.current_local_oauth_credential(provider, allow_refresh=True)
+        if row is None or (row.id, row.created_at) != shown:
+            return None
+        account = row.data.get("account_id")
+        return account if isinstance(account, str) and account else None
+
+    def current_local_oauth_credential(
+        self, provider: str, *, allow_refresh: bool = False
+    ) -> StoredCredential | None:
+        """Recheck the live person without rotating, refreshing or dialing a broker.
+
+        A new store starts in database order. The desktop may already have
+        displayed another eligible row. Neither case can override demotion,
+        deletion, blocks or a terminal grant. A candidate needing refresh must
+        not be skipped in favour of a different person during a locked check.
         """
-        if self.read_only_sidecar_present() or self.override_keys(provider):
+        if (self._read_only and self.read_only_sidecar_present()) or self.override_keys(provider):
             return None
         rows = self._usable_key_rows(provider, "oauth", source=None)
-        for row in self._selection_order(rows, provider, None, read_only=True):
+        # Same eligibility as _base_selection_order, without spending the
+        # anonymous round-robin cursor on a person-scoped operation.
+        allowed = {
+            c.account_id
+            for c in self._reset_candidates(rows, provider, "")
+            if c.state != "depleted"
+        }
+        shown = self._desktop_login.get(provider)
+        for row in sorted(rows, key=lambda r: (r.id, r.created_at) != shown):
+            if row.id not in allowed:
+                continue
             if self.get_credential(row.id) != row:
                 return None  # the candidate changed during selection
             creds = row.data
             if self._grant_dead_at(creds) is not None or self._family_moved_at(creds) is not None:
                 continue  # the normal resolver cannot serve this row, even with network
             if self._needs_refresh(creds):
-                return None
+                return row if allow_refresh else None
             key_fn = self._oauth_key_fn(provider)
             key = key_fn(creds) if key_fn else creds.get("access")
             if key:
-                account = creds.get("account_id")
-                return account if isinstance(account, str) and account else None
+                return row
         return None
+
+    def current_local_oauth_account(self, provider: str) -> str | None:
+        row = self.current_local_oauth_credential(provider)
+        account = row.data.get("account_id") if row is not None else None
+        return account if isinstance(account, str) and account else None
 
     def _fresh_local_oauth(
         self,

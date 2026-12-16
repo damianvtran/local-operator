@@ -103,6 +103,42 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ToolContext, 
     )
 
 
+_COLORS = {"north.txt": "red", "east.txt": "blue", "south.txt": "green", "west.txt": "gold"}
+
+
+@pytest.fixture
+def parent_inputs(lane: tuple[ToolContext, Path, Path]) -> Path:
+    # The caller in this lane is PARENT, i.e. ROOT_PARENT's child.
+    ctx, _, _ = lane
+    inputs = Path(ctx.scratchpad_dir or "").parents[1] / ROOT_PARENT / "scratchpad/stage/inputs"
+    inputs.mkdir(parents=True)
+    for name, value in _COLORS.items():
+        (inputs / name).write_bytes(value.encode())
+    return inputs
+
+
+def _guide_commands(inputs: Path) -> tuple[str, str]:
+    from local_operator.guardrails.resolve import python_code_read_only
+
+    # Run the published commands, not a more permissive approximation. Only
+    # substitute the synthetic root: the guide's pins must match the fixture.
+    guide = Path(__file__).resolve().parents[3] / "local_operator/guides/scratchpad/GUIDE.md"
+    blocks = (part.partition("\n```")[0] for part in guide.read_text().split("```sh\n")[1:])
+    reader, writer = (cmd for cmd in blocks if "verified.json" in cmd)
+    root = "/absolute/parent/scratchpad/inputs"
+    assert root in reader
+    reader = reader.replace(root, str(inputs))
+    # Bound what a later documentation edit can dispatch in this test.
+    prefix, code, redirect = reader.split("'")
+    assert prefix == "python3 -I -c " and python_code_read_only(code)
+    assert redirect == ' > "$LOCAL_OPERATOR_SCRATCHPAD/verified.json"'
+    files = ("summary.py", "verified.json", "summary.txt")
+    assert writer.replace("\\\n", "").split() == ["python3", "-I"] + [
+        f'"$LOCAL_OPERATOR_SCRATCHPAD/{name}"' for name in files
+    ]
+    return reader, writer
+
+
 async def _run(
     ctx: ToolContext,
     tool: AgentTool,
@@ -240,6 +276,33 @@ async def test_isolated_read_only_python_hash_and_own_pad_manifest_needs_no_judg
     assert (folder / "results.txt").read_bytes() == PAYLOAD
 
 
+@pytest.mark.asyncio
+async def test_fresh_parent_handoff_separates_verified_data_from_writer(
+    lane: tuple[ToolContext, Path, Path], parent_inputs: Path
+) -> None:
+    ctx, _, _ = lane
+    own = Path(ctx.scratchpad_dir or "")
+    reader, writer = _guide_commands(parent_inputs)
+    (own / "summary.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "colors = json.loads(Path(sys.argv[1]).read_text())\n"
+        "with Path(sys.argv[2]).open('x') as out:\n"
+        "    out.write(','.join(colors.values()))\n"
+    )
+    judge = _Judge("BLOCK: neither step should need review")
+    result = await _run(ctx, build_bash_tool(), {"command": reader}, judge, judge)
+    assert result.details and result.details["exit_code"] == 0, _text(result)
+    assert json.loads((own / "verified.json").read_text()) == _COLORS
+    assert not (own / "summary.txt").exists()
+
+    result = await _run(ctx, build_bash_tool(), {"command": writer}, judge, judge)
+    assert result.details and result.details["exit_code"] == 0, _text(result)
+    assert judge.calls == []
+    assert (own / "summary.txt").read_text() == "red,blue,green,gold"
+    for name, value in _COLORS.items():
+        assert (parent_inputs / name).read_bytes() == value.encode()
+
+
 # -- Approval propagation on concrete touch targets (opaque heredoc retry) ----------------
 
 
@@ -341,6 +404,83 @@ def test_judge_system_prompt_guards_read_only_approvals_and_truncation() -> None
 
 
 # -- Negative controls: no weakening of opaque interpreters, writes, secrets, deletes -----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["opaque-directory", "delete", "unrelated", "mixed-effects"])
+async def test_parent_handoff_still_requires_review(
+    lane: tuple[ToolContext, Path, Path], parent_inputs: Path, case: str
+) -> None:
+    ctx, _, stranger = lane
+    own = Path(ctx.scratchpad_dir or "")
+    output = own / "verified.json"
+    if case == "opaque-directory":
+        script = own / "offline.py"
+        script.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "src, out = map(Path, sys.argv[1:])\n"
+            f"out.write_text(''.join((src / name).read_text() for name in {list(_COLORS)!r}))\n"
+        )
+        command = shlex.join(["python3", str(script), str(parent_inputs), str(output)])
+    elif case == "delete":
+        command = shlex.join(["rm", "-rf", "--", str(parent_inputs)])
+    elif case == "unrelated":
+        command, _ = _guide_commands(stranger)
+    else:
+        reader, _ = _guide_commands(parent_inputs)
+        command = reader.replace("rows = []", 'rows = []\n(root / "extra.txt").write_text("x")')
+
+    verdict = classify_bash(
+        command,
+        cwd=ctx.cwd,
+        env={"HOME": str(ctx.cwd), "LOCAL_OPERATOR_SCRATCHPAD": str(own), "PATH": "/usr/bin:/bin"},
+        scratchpad=str(own),
+        session_id=ctx.session_id,
+    )
+    assert verdict.risk is Risk.HIGH, verdict
+
+    # Even a regression in Guard must never dispatch a destructive test command.
+    async def never_execute(*args: object, **kwargs: object) -> ToolResult:
+        pytest.fail("negative control reached execution")
+
+    tool = build_bash_tool().model_copy(update={"execute": never_execute})
+    judge = _Judge("BLOCK: no authority")
+    fork = _Judge("BLOCK: unexpected fork")
+    result = await _run(ctx, tool, {"command": command}, judge, fork)
+    assert result.is_error and "dangerous-delete (review)" in _text(result)
+    assert len(judge.calls) + len(fork.calls) == 1
+    if case == "opaque-directory":
+        assert not fork.calls and f"{parent_inputs}: passed to python3" in judge.calls[0][1]
+        assert "the path is a directory" in _text(result)
+    assert not output.exists()
+    for name, value in _COLORS.items():
+        assert (parent_inputs / name).read_bytes() == value.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["changed-bytes", "leaf-link", "component-link"])
+async def test_parent_reader_emits_no_partial_data_on_bad_input(
+    lane: tuple[ToolContext, Path, Path], parent_inputs: Path, case: str
+) -> None:
+    ctx, _, _ = lane
+    # The links lead to the right bytes: checking only hashes would accept them.
+    last = parent_inputs / "west.txt"
+    if case == "changed-bytes":
+        last.write_text("changed")
+    elif case == "leaf-link":
+        original = last.rename(parent_inputs.parent / "original.txt")
+        last.symlink_to(original)
+    else:
+        alias = parent_inputs.parent.with_name("alias")
+        alias.symlink_to(parent_inputs.parent)
+        parent_inputs = alias / "inputs"
+    reader, _ = _guide_commands(parent_inputs)
+    judge = _Judge("BLOCK: no writer should run")
+    result = await _run(ctx, build_bash_tool(), {"command": reader}, judge, judge)
+    # A completed bash tool call reports the process status, not a tool error.
+    assert result.details and result.details["exit_code"] == 1, _text(result)
+    assert "AssertionError" in _text(result) and not judge.calls
+    assert (Path(ctx.scratchpad_dir or "") / "verified.json").read_bytes() == b""
 
 
 @pytest.mark.asyncio

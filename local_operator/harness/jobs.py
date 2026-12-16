@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -233,6 +234,9 @@ DeliverySink = Callable[[str, str, "AsyncJob | None"], Awaitable[None] | None]
 #: back into the conversation as a re-entering message (rendered as a user
 #: message). Lives here because the job manager owns the lifecycle.
 JOB_RESULT_MESSAGE_TYPE = "job_result"
+#: Wire outcomes for a settled result, not the full roster lifecycle. A paused
+#: child used cancellation as transport; an interrupted child is restore-only.
+JOB_RESULT_STATUSES = ("completed", "failed", "cancelled", "paused")
 #: A runner's progress report. A plain string is the common case and lands in
 #: ``latest_details["progress"]``; a MAPPING merges structured fields into
 #: ``latest_details`` alongside it, which is how a runner records something a
@@ -399,6 +403,11 @@ def _nested_components(
     return components
 
 
+# Payment source is independent of both model and billing basis; an API
+# key and a credit-funded call can share all the other grouping dimensions.
+_AccountingKey = tuple[str | None, str | None, str, str | None, str | None, bool, str | None]
+
+
 def job_subtree_summary(
     job: Any, *, live: bool = True, problems: list[str] | None = None
 ) -> list[Usage]:
@@ -416,7 +425,7 @@ def job_subtree_summary(
     disagree on ``at_ms`` is priced at the wall clock (see the merge). The footer
     total has always been priced that way, and the row now agrees with it.
     """
-    grouped: dict[tuple[str | None, str | None, str, str | None, bool, str | None], Usage] = {}
+    grouped: dict[_AccountingKey, Usage] = {}
     for component in job_subtree_components(job, detach=False, live=live, problems=problems):
         if type(component) is not Usage:
             # A follower's rows carry frozen ``Usage`` subclasses; the merge
@@ -427,7 +436,7 @@ def job_subtree_summary(
 
 
 def _merge_accounting_component(
-    grouped: dict[tuple[str | None, str | None, str, str | None, bool, str | None], Usage],
+    grouped: dict[_AccountingKey, Usage],
     component: Usage,
 ) -> None:
     """Bound a subtree summary without erasing receipt-vs-estimate provenance."""
@@ -451,6 +460,7 @@ def _merge_accounting_component(
         component.model_id,
         mode,
         component.billing_basis,
+        component.funding,
         component.openai_long_context,
         component.openai_service_tier,
     )
@@ -503,6 +513,15 @@ class _ProjectionRevision:
     value: int = 0
 
 
+@dataclass
+class BashScopeReceipt:
+    """Live evidence only. Never retain an FD, signal target or runner on a job row."""
+
+    session_id: str
+    shell_exit: int | None = None
+    stop: Literal["not started", "unverified", "group signalled"] = "not started"
+
+
 class AsyncJob(BaseModel):
     """One registered background job. ``agent_id`` names the subagent the job
     RUNS (when applicable); ``registrant_id`` names who registered it."""
@@ -515,6 +534,7 @@ class AsyncJob(BaseModel):
     _projection_source: _ProjectionRevision | None = PrivateAttr(default=None)
     # Native original execution context, never serialized/restored from roster.
     _file_source: Any = PrivateAttr(default=None)
+    _bash_scope: BashScopeReceipt | None = PrivateAttr(default=None)
 
     @property
     def projection_revision(self) -> int | None:
@@ -985,6 +1005,12 @@ class AsyncJobManager:
         self._on_job_change = on_job_change
         self._job_listeners: set[Callable[[], None]] = set()
         self._jobs: dict[str, AsyncJob] = {}
+        # A job id can be saved long past row retention. Reserve every issued
+        # id for this manager's lifetime (ordinary ids must not become scopes
+        # either). Keep only the id and whether it requires exact resolution,
+        # never a row, a receipt, or a handle to a retired runner.
+        self._issued_ids: dict[str, bool] = {}
+        self._unresolved_scopes: set[str] = set()
         self._projection_revision = _ProjectionRevision()
         # Historical attempt ids remain valid after a resume replaces the
         # visible row. Values point directly at the current attempt; flattening
@@ -993,9 +1019,7 @@ class AsyncJobManager:
         # Terminal rows hand their subtree into this bounded accumulator before
         # retention can remove them. The owning parent runner later copies this
         # snapshot onto its AsyncJob; polling never participates in durability.
-        self._settled_accounting: dict[
-            tuple[str | None, str | None, str, str | None, bool, str | None], Usage
-        ] = {}
+        self._settled_accounting: dict[_AccountingKey, Usage] = {}
         # The status band reads this ledger every second. Cache the bounded
         # aggregate and propagate invalidations through live manager edges so
         # unchanged reads never recurse through the subagent tree.
@@ -1012,7 +1036,7 @@ class AsyncJobManager:
         # ``register(on_cancel=...)``: a runner's own ``finally`` cannot clean
         # up a coroutine that never ran, so ownership of an already-spawned
         # resource lives here until the runner takes it over.
-        self._pending_cleanups: dict[str, Callable[[], None]] = {}
+        self._pending_cleanups: dict[str, Callable[[], Awaitable[None] | None]] = {}
         # One event per job, set exactly once when the job settles. This is
         # what lets ``wait`` sleep until there is news instead of re-checking
         # a status field on a timer: a 50 ms poll loop wakes 6000 times over a
@@ -1024,6 +1048,14 @@ class AsyncJobManager:
 
     # -- queries ------------------------------------------------------------
 
+    def is_scoped_id(self, job_id: str) -> bool:
+        """Even a swept scope id must never resolve as a task alias or label."""
+        return self._issued_ids.get(job_id, False)
+
+    def unresolved_scope_ids(self) -> tuple[str, ...]:
+        """Entered scopes still awaiting proof, including permanently lost proof."""
+        return tuple(sorted(self._unresolved_scopes))
+
     def get(self, job_id: str, *, registrant_id: str | None = None) -> AsyncJob | None:
         job = self._jobs.get(self._aliases.get(job_id, job_id))
         if job is None:
@@ -1031,6 +1063,15 @@ class AsyncJobManager:
         if registrant_id is not None and job.registrant_id != registrant_id:
             return None  # scoping: mismatch is not-found
         return job
+
+    def cancellation_reason(self, job_id: str) -> str | None:
+        """Let pre-start cleanup distinguish explicit stop from local disposal.
+
+        Once entered, a runner already gets this signal directly. Do not expose
+        the mutable signal itself to registration callbacks.
+        """
+        signal = self._signals.get(job_id)
+        return signal.reason if signal is not None else None
 
     def lookup_snapshot(self) -> Mapping[str, AsyncJob]:
         """Copy the non-sweeping lookup table, including attempt aliases.
@@ -1172,7 +1213,7 @@ class AsyncJobManager:
         """
         if self._tasks:
             raise RuntimeError("accounting restore requires a fresh job manager")
-        grouped: dict[tuple[str | None, str | None, str, str | None, bool, str | None], Usage] = {}
+        grouped: dict[_AccountingKey, Usage] = {}
         for component in components:
             _merge_accounting_component(grouped, component)
         self._settled_accounting = grouped
@@ -1355,9 +1396,7 @@ class AsyncJobManager:
                     f"logical task {logical_id!r} is already running as job {prior.id}"
                 )
             inherited = [*prior.attempt_aliases, prior.id, *inherited]
-            grouped: dict[
-                tuple[str | None, str | None, str, str | None, bool, str | None], Usage
-            ] = {}
+            grouped: dict[_AccountingKey, Usage] = {}
             for component in [
                 *current.prior_attempt_usage,
                 *prior.prior_attempt_usage,
@@ -1373,7 +1412,11 @@ class AsyncJobManager:
             # the durable copy off this process's live and settlement totals.
             current.prior_attempt_usage_owned = True
             self._jobs.pop(prior.id, None)
-        aliases = list(dict.fromkeys(alias for alias in inherited if alias != job_id))
+        aliases = list(
+            dict.fromkeys(
+                alias for alias in inherited if alias != job_id and not self.is_scoped_id(alias)
+            )
+        )
         current.attempt_aliases = aliases
         for alias in aliases:
             self._aliases[alias] = job_id
@@ -1454,7 +1497,7 @@ class AsyncJobManager:
                 seen_logical.add(logical_id)
             restored.append(row)
         for row in reversed(restored):
-            if row.id in self._jobs:
+            if row.id in self._jobs or self.is_scoped_id(row.id):
                 continue
             if row.status == "running":
                 if row.queued:
@@ -1470,6 +1513,7 @@ class AsyncJobManager:
                 # spinner forever and invite a cancel that finds nothing.
                 row.status = "interrupted"
             row.restored = True
+            row.attempt_aliases = [a for a in row.attempt_aliases if not self.is_scoped_id(a)]
             row._projection_source = self._projection_revision
             self._jobs[row.id] = row
             for alias in row.attempt_aliases:
@@ -1490,7 +1534,8 @@ class AsyncJobManager:
         registrant_id: str | None = None,
         agent_id: str | None = None,
         queued: bool = False,
-        on_cancel: Callable[[], None] | None = None,
+        on_cancel: Callable[[], Awaitable[None] | None] | None = None,
+        bash_scope: BashScopeReceipt | None = None,
     ) -> str:
         """Register and start a background job. Returns the job id.
 
@@ -1515,6 +1560,8 @@ class AsyncJobManager:
         if not queued and self.at_capacity():
             raise RuntimeError(f"at most {self._max_running} background jobs may run concurrently")
         job_id = uuid.uuid4().hex[:12]
+        if job_id in self._issued_ids or job_id in self._jobs or job_id in self._aliases:
+            raise RuntimeError("background job id collision")
         job = AsyncJob(
             id=job_id,
             type=type,
@@ -1542,6 +1589,8 @@ class AsyncJobManager:
                     update={"id": uuid.uuid4().hex}
                 )
         signal = AbortSignal()
+        job._bash_scope = bash_scope
+        self._issued_ids[job_id] = bash_scope is not None
         job._projection_source = self._projection_revision
         self._jobs[job_id] = job
         self._signals[job_id] = signal
@@ -1566,8 +1615,9 @@ class AsyncJobManager:
 
         if not queued:
             progress = self._progress_fn(job_id)
-            coro = run(job_id, signal, progress)
-            task = asyncio.ensure_future(self._run_job(job, coro))
+            # Construct the coroutine on first entry, not before scheduling:
+            # a cancelled-before-start task cannot await a pre-built coroutine.
+            task = asyncio.ensure_future(self._run_job(job, run, signal, progress))
             self._tasks[job_id] = task
         else:
             # Parked behind a caller-managed gate; holds no execution slot and
@@ -1594,7 +1644,7 @@ class AsyncJobManager:
         del self._queued_runners[job_id]
         signal = self._signals[job_id]
         progress = self._progress_fn(job_id)
-        task = asyncio.ensure_future(self._run_job(job, runner(job_id, signal, progress)))
+        task = asyncio.ensure_future(self._run_job(job, runner, signal, progress))
         self._tasks[job_id] = task
         # The queued -> running transition is a status-affecting task-row change
         # like register/settle/cancel, so it notifies too: without this the flag
@@ -1636,11 +1686,30 @@ class AsyncJobManager:
 
     # -- cancellation -------------------------------------------------------
 
+    async def _cleanup_unstarted(self, job_id: str) -> None:
+        cleanup = self._pending_cleanups.pop(job_id, None)
+        if cleanup is not None:
+            try:
+                pending = cleanup()
+                if pending is not None:
+                    await pending
+            except Exception:  # noqa: BLE001 — teardown must not fail a cancel
+                logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
+
     async def cancel(self, job_id: str, *, registrant_id: str | None = None) -> bool:
         """Cancel a job. A registrant mismatch is treated as not-found so a
         subagent teardown cannot cancel its parent's jobs."""
         job = self.get(job_id)
         if job is None:
+            return False
+        # A task alias or a row copied from another manager is not a live
+        # scoped launch. Only this manager's original runner owns the channel.
+        if job._bash_scope is not None and (
+            job_id != job.id
+            or self._jobs.get(job_id) is not job
+            or job._projection_source is not self._projection_revision
+            or job_id not in self._tasks
+        ):
             return False
         job_id = job.id
         if registrant_id is not None and job.registrant_id != registrant_id:
@@ -1688,6 +1757,11 @@ class AsyncJobManager:
         task = self._tasks.pop(job_id, None)
         if task is not None and not task.done():
             task.cancel()
+            if job._bash_scope is not None and job.started_at is None:
+                # Close the idle keeper's channel before the first suspension:
+                # cancellation of cancel() itself must not strand it. No payload
+                # is sent until runner entry, which drops this hook synchronously.
+                await self._cleanup_unstarted(job_id)
             try:
                 await task
             except asyncio.CancelledError:
@@ -1710,12 +1784,7 @@ class AsyncJobManager:
         # meant to own it. Popped first so it can only ever fire once, and
         # AFTER the task await so a runner that did start has already claimed
         # ownership and removed it — the two paths cannot both kill.
-        cleanup = self._pending_cleanups.pop(job_id, None)
-        if cleanup is not None:
-            try:
-                cleanup()
-            except Exception:  # noqa: BLE001 — teardown must not fail a cancel
-                logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
+        await self._cleanup_unstarted(job_id)
         self._settle(job)
         self._sweep_due()
         if job.type == "task":
@@ -1734,6 +1803,12 @@ class AsyncJobManager:
         """
         job_ids = [job_id for job_id, job in self._jobs.items() if job.status == "running"]
         for job_id in job_ids:
+            # Teardown cancels only local observation. Distinguish it on the
+            # signal before cancel() so detached paid work is never stopped by
+            # shutdown, even in a host without a Session lifecycle predicate.
+            signal = self._signals.get(job_id)
+            if signal is not None and self._jobs[job_id].type in ("music", "video"):
+                signal.abort("disposed")
             await self.cancel(job_id)
         self._signals.clear()
         self._tasks.clear()
@@ -1746,7 +1821,9 @@ class AsyncJobManager:
         for job_id, cleanup in list(self._pending_cleanups.items()):
             del self._pending_cleanups[job_id]
             try:
-                cleanup()
+                pending = cleanup()
+                if pending is not None:
+                    await pending
             except Exception:  # noqa: BLE001 — teardown must not fail a dispose
                 logger.warning("job %s pre-start cleanup raised", job_id, exc_info=True)
         # Wake anything still parked on a job before dropping the events: a
@@ -1846,12 +1923,26 @@ class AsyncJobManager:
 
         return report
 
-    async def _run_job(self, job: AsyncJob, coro: Awaitable[str | None]) -> None:
+    async def _run_job(
+        self, job: AsyncJob, run: JobRunFn, signal: AbortSignal, progress: ProgressFn
+    ) -> None:
+        # S-23: detached background jobs must never inherit the parent turn's
+        # Guard work-session ContextVars from copied asyncio task context.
+        if "local_operator.guard.work_runtime" in sys.modules:
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.clear_detached_work_context()
         # FIRST statement, before any await: this is the fact "the runner
         # actually began", and everything that asks whether a job did work
         # reads it. Stamping it later would leave a window where the coroutine
         # is running and the row still says it never started.
         job.started_at = time.time()
+        if job._bash_scope is not None:
+            # cancel() marks the row cancelled and removes the task BEFORE
+            # joining the runner. A concurrent dispose must not mistake that
+            # window (or an interrupted join) for proof of a stop. A runner
+            # cancelled before entry never sent a payload and owes no proof.
+            self._unresolved_scopes.add(job.id)
         _qspans = getattr(self, "_guard_queue_spans", None)
         if _qspans is not None:
             _qentry = _qspans.pop(job.id, None)
@@ -1870,7 +1961,7 @@ class AsyncJobManager:
         # killing the same process twice through two different claimants.
         self._pending_cleanups.pop(job.id, None)
         try:
-            result = await coro
+            result = await run(job.id, signal, progress)
             if self._on_file_completed is not None and job._file_source is not None:
                 # FIRST native completion, before roster projection/delivery.
                 # Frozen evidence is never recreated on wait/peek or restart.
@@ -1992,6 +2083,13 @@ class AsyncJobManager:
         """
         if job.settled_at is None:
             job.settled_at = time.time()
+            # Settle before retention can erase the row. A lost acknowledgement
+            # stays unresolved across dispose and sweeps, even on a failed job.
+            if job._bash_scope is not None and job._bash_scope.stop in (
+                "not started",
+                "group signalled",
+            ):
+                self._unresolved_scopes.discard(job.id)
             # Same transition as the settle stamp: after this line retention may
             # erase the row immediately without erasing its financial history.
             self._record_settled_accounting(job)

@@ -235,3 +235,148 @@ async def test_read_url_is_refused_when_web_fetch_is_disabled(
     result = await execute_read("t1", {"path": "https://example.com"}, None, None, context)
     assert result.is_error is True
     assert result.text == tool.WEB_FETCH_DISABLED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_read_url_refused_when_web_fetch_omitted_from_inventory(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``read http(s)://...`` must refuse when ``allow_web_fetch=False`` (i.e.
+    ``web_fetch`` is not in the session's active tool inventory) without ever
+    invoking ``run_fetch``, while normal file, spill, scratchpad, and skill
+    reads keep working."""
+
+    async def _boom(*_args, **_kwargs):
+        raise AssertionError("run_fetch must not be called when web_fetch is excluded")
+
+    monkeypatch.setattr(tool, "run_fetch", _boom)
+
+    pad = tmp_path / "sessions" / "s" / "scratchpad"
+    ctx = ToolContext(
+        cwd=str(tmp_path),
+        session_id="read-no-fetch",
+        allow_web_fetch=False,
+        scratchpad_dir=str(pad),
+        resolve_internal_url=lambda target: "skill content" if target == "skill://demo" else None,
+    )
+
+    for url in ("https://example.com", "http://example.com/path", "HTTPS://example.com/upper"):
+        result = await execute_read("t-refuse", {"path": url}, None, None, ctx)
+        assert result.is_error is True, url
+        assert "web_fetch" in result.text
+        assert result.details is None
+
+    # Local file read still succeeds.
+    note = tmp_path / "local.txt"
+    note.write_text("local file ok\n", encoding="utf-8")
+    file_res = await execute_read("t-file", {"path": str(note)}, None, None, ctx)
+    assert file_res.is_error is False
+    assert "local file ok" in file_res.text
+
+    # Spill, scratchpad, and skill reads still succeed.
+    meta = spill.get_store().write("z" * 20000, tool_name="bash", session_id="read-no-fetch")
+    assert meta is not None
+    spill_res = await execute_read(
+        "t-spill", {"path": meta.handle, "range": "1-1"}, None, None, ctx
+    )
+    assert spill_res.is_error is False
+
+    pad_res = await execute_read("t-pad", {"path": "scratchpad://"}, None, None, ctx)
+    assert pad_res.is_error is False
+
+    skill_res = await execute_read("t-skill", {"path": "skill://demo"}, None, None, ctx)
+    assert skill_res.is_error is False
+    assert "skill content" in skill_res.text
+
+
+@pytest.mark.asyncio
+async def test_session_tools_inventory_guards_read_url_sugar(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end through ``sdk.open_session`` (the same ``set_tool_inventory``
+    enforcement ``--tools`` uses): omitting ``web_fetch`` refuses ``read <url>``
+    while keeping file reads working; including ``web_fetch`` allows it."""
+    from typing import Any, cast
+
+    from local_operator import agent_shell, sdk
+    from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
+
+    home = tmp_path / "home"
+    cfg_dir = home / ".local-operator"
+    agent_home = home / "local-operator-home"
+    workspace = home / "ws"
+    for directory in (cfg_dir, agent_home, workspace):
+        directory.mkdir(parents=True, exist_ok=True)
+    sample = workspace / "hello.txt"
+    sample.write_text("workspace content\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv(agent_shell.AGENT_SHELL_ENV, raising=False)
+    monkeypatch.delenv(agent_shell.MAY_DELEGATE_ENV, raising=False)
+    monkeypatch.delenv(agent_shell.ALLOW_NESTED_SESSION_ENV, raising=False)
+    roots = SessionRoots(
+        config_dir=cfg_dir,
+        agent_home=agent_home,
+        cwd=workspace,
+        allow_volatile=True,
+    )
+    monkeypatch.setattr(
+        "local_operator.mcp.config.load_all_mcp_configs",
+        lambda cwd, boundary=None: ({}, {}),
+    )
+
+    called_urls: list[str] = []
+
+    async def _fake_run_fetch(url: str, **kwargs):
+        called_urls.append(url)
+        return (f"[200] {url}\n\nfetched ok", {"url": url, "cache": "miss"}, False)
+
+    monkeypatch.setattr(tool, "run_fetch", _fake_run_fetch)
+
+    # Restricted session: --tools read,edit,write,grep,glob (omits web_fetch).
+    async with sdk.open_session(
+        SessionSpec(
+            hosting="test",
+            model="mock",
+            tools=("read", "edit", "write", "grep", "glob"),
+            approvals=ApprovalPolicy.auto(),
+        ),
+        roots=roots,
+    ) as restricted:
+        sess = cast(Any, restricted)
+        assert "web_fetch" not in {t.name for t in sess._tools}
+        ctx = sess._build_tool_context()
+        assert ctx.allow_web_fetch is False
+
+        read_tool = next(t for t in sess._tools if t.name == "read")
+        refused = await read_tool.execute("r-url", {"path": "https://example.com"}, None, None, ctx)
+        assert refused.is_error is True
+        assert "web_fetch" in refused.text
+        assert called_urls == []
+
+        allowed_file = await read_tool.execute("r-file", {"path": str(sample)}, None, None, ctx)
+        assert allowed_file.is_error is False
+        assert "workspace content" in allowed_file.text
+
+    # Session WITH web_fetch in its active inventory still allows read <url>.
+    async with sdk.open_session(
+        SessionSpec(
+            hosting="test",
+            model="mock",
+            tools=("read", "web_fetch"),
+            approvals=ApprovalPolicy.auto(),
+        ),
+        roots=roots,
+    ) as with_fetch:
+        sess_ok = cast(Any, with_fetch)
+        assert "web_fetch" in {t.name for t in sess_ok._tools}
+        ctx_ok = sess_ok._build_tool_context()
+        assert ctx_ok.allow_web_fetch is True
+
+        read_tool_ok = next(t for t in sess_ok._tools if t.name == "read")
+        fetched = await read_tool_ok.execute(
+            "r-url-ok", {"path": "https://example.com/ok"}, None, None, ctx_ok
+        )
+        assert fetched.is_error is False
+        assert "fetched ok" in fetched.text
+        assert called_urls == ["https://example.com/ok"]

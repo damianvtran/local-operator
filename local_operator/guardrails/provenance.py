@@ -96,13 +96,13 @@ _DB_TIMEOUT_S = 2.0
 #: ~1.3 s to report "locked" on a loaded box). Still bounded, and well under
 #: the 2 s path.
 _DB_READ_TIMEOUT_S = 0.25
-#: Bound on every git probe. Measured on this machine's worktrees (n=12,
+#: Default bound on git probes. Measured on this machine's worktrees (n=12,
 #: ``git status --porcelain --untracked-files=all`` on local-operator linked
 #: worktrees, 2026-11-07): median 0.015 s, max 0.86 s. 10 s is far above that and still
 #: short enough that a hung filesystem cannot hold the turn.
 _GIT_TIMEOUT_S = 10.0
-#: Bound on the ONE ``git status --porcelain --ignored`` that ``worktree_state``
-#: runs. The 10 s probe bound above was measured on an idle machine; under the
+#: Bound per worktree status walk, including strict ignored-file inventories.
+#: The 10 s probe bound above was measured on an idle machine; under the
 #: disk pressure of ~25 concurrent sessions (2026-11-09, ~4 GiB free) the same
 #: status calls on the operator's real linked worktrees measured n=6, median
 #: ~21 s, max 34.3 s (``lo-i18n-es`` 20.4/28.9 s, ``.worktrees/durable-write``
@@ -2264,6 +2264,11 @@ def _session_pids(session_id: str) -> tuple[dict[int, str], dict[int, str]]:
     return family, others
 
 
+#: Owner label attached to a pid whose cwd could not be inspected when
+#: ``hidden_blocks=True`` (fail-closed placeholder, never transient).
+_HIDDEN_HOLDER_OWNER = "cwd unreadable; may hold the tree"
+
+
 def cwd_holders(
     real: str, session_id: str, *, hidden_blocks: bool = False
 ) -> tuple[CwdHolder, ...] | None:
@@ -2348,7 +2353,7 @@ def cwd_holders(
     if hidden:
         definite_pids = {holder.pid for holder in holders}
         holders.extend(
-            CwdHolder(pid, "?", "cwd unreadable; may hold the tree", False)
+            CwdHolder(pid, "?", _HIDDEN_HOLDER_OWNER, False)
             for pid in hidden
             if pid not in definite_pids
         )
@@ -2409,12 +2414,19 @@ def _spawner_owner(session_id: str, spawner: str) -> tuple[str, bool]:
     return f"session {spawner}, another session in this harness process", False
 
 
-def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False) -> str:
-    """The judge-facing account of WHY a tree reads busy: holders, or why unknown.
+def busy_detail(
+    path: str, session_id: str = "", *, hidden_blocks: bool = False
+) -> tuple[str, bool]:
+    """Return ``(explanation, transient_busy)`` for a ``busy`` worktree state.
 
     Never a bare "busy" (operator directive 2026-11-14): the field refusal
     named "busy" with no process, so nobody could tell an agent's own shell
     from another session's work.
+
+    ``transient_busy`` is ``True`` only when the process inventory was readable
+    and every observed holder (if any remain) has a readable cwd (no
+    :data:`_HIDDEN_HOLDER_OWNER` placeholder). ``busy=unknown`` and unreadable-
+    cwd hidden pids return ``False`` so their refusals stay final.
     """
     real = os.path.realpath(path)
     # The same rule as the ``worktree_state`` call that read ``busy``, or a
@@ -2424,11 +2436,18 @@ def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False)
         reason = _cwd_inventory_error or "process table unreadable"
         return (
             f"busy=unknown: process inventory unreadable ({reason}); "
-            "a live process inside cannot be ruled out"
+            "a live process inside cannot be ruled out",
+            False,
         )
     if not holders:
-        return "busy: the holder exited before it could be named"
-    return "busy: cwd held by " + ", ".join(h.describe() for h in holders)
+        return ("busy: the holder exited before it could be named", True)
+    has_hidden = any(h.owner == _HIDDEN_HOLDER_OWNER for h in holders)
+    return ("busy: cwd held by " + ", ".join(h.describe() for h in holders), not has_hidden)
+
+
+def busy_phrase(path: str, session_id: str = "", *, hidden_blocks: bool = False) -> str:
+    """The judge-facing account of WHY a tree reads busy: holders, or why unknown."""
+    return busy_detail(path, session_id, hidden_blocks=hidden_blocks)[0]
 
 
 def state_phrase(
@@ -2486,6 +2505,7 @@ def worktree_state(
     hidden_blocks: bool = False,
     interrupted_cleanup: bool = False,
     ignored_payload_verified: bool = False,
+    delegated_deletions: bool = False,
 ) -> str:
     """The removal-relevant state of a worktree path.
 
@@ -2500,6 +2520,8 @@ def worktree_state(
     ``interrupted_cleanup`` is the stricter payload inventory for an exact
     removal with separate commit-preservation proof. It accepts deletions of
     tracked files and independently verified disposable links, not ignored file data.
+    ``delegated_deletions`` narrows that route to absent, unstaged deletions
+    and a verified shared dependency link. No family cwd exemption applies.
 
     ``own``: the caller proved (creation ledger) that this session or its
     subagent created the tree. Then IGNORED entries never make it dirty —
@@ -2558,7 +2580,7 @@ def worktree_state(
             return "not-linked"
     except OSError:
         return "unknown"
-    if interrupted_cleanup:
+    if interrupted_cleanup or delegated_deletions:
         top = _git(["rev-parse", "--show-toplevel"], real)
         if not top or top.rstrip("\n") != real:
             return "unknown"
@@ -2576,15 +2598,69 @@ def worktree_state(
         with open(os.path.join(git_dir, "gitdir"), encoding="utf-8") as fh:
             back = fh.read().strip()
     except (OSError, UnicodeError):
-        return "unknown" if interrupted_cleanup else "not-linked"
+        return "unknown" if interrupted_cleanup or delegated_deletions else "not-linked"
     # Relative when ``worktree.useRelativePaths`` is set (git >= 2.48):
     # relative to the registration directory itself.
     back = os.path.join(git_dir, back)
     if os.path.realpath(os.path.dirname(back)) != real:
         # Registered for another path (a moved or copied tree): not this one.
         return "not-linked"
-    stale_initializing = False
     lock = os.path.join(git_dir, "locked")
+    if delegated_deletions:
+        state = _interrupted_cleanup_state(real, facts, delegated_deletions=True)
+        if state != "deletions-only":
+            return state  # no new clearance; keep the old clean policy
+        # A paused detached Git operation may have a clean index but valuable
+        # per-worktree state. The filesystem markers below are not a complete
+        # proof for other ref backends (e.g. reftable). Require an affirmative
+        # answer from Git, not an unset config key or an echoed unknown option.
+        ref_format = _git_proc(["rev-parse", "--show-ref-format"], real)
+        if (
+            ref_format is None
+            or ref_format.returncode != 0
+            or ref_format.stdout != "files\n"
+            or ref_format.stderr
+        ):
+            return "unknown"
+        for name in (
+            "locked",
+            "index.lock",
+            "HEAD.lock",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "CHERRY_PICK_HEAD",
+            "MERGE_HEAD",
+            "REVERT_HEAD",
+            "REBASE_HEAD",
+            "AUTO_MERGE",
+            "MERGE_AUTOSTASH",
+            "BISECT_START",
+            "BISECT_LOG",
+        ):
+            try:
+                os.lstat(os.path.join(git_dir, name))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return "unknown"
+            return (
+                "locked" if name == "locked" or name.endswith(".lock") else "Git operation pending"
+            )
+        # Git itself checks these refs for a paused cherry-pick/revert. Use
+        # its exact lookup, not rev-parse --verify, which conflates a missing
+        # ref with a failed resolution. Only the documented absent code passes.
+        for ref in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            lookup = _git_proc(["show-ref", "--exists", ref], real)
+            if lookup is None or lookup.returncode not in (0, 2):
+                return "unknown"
+            if lookup.returncode == 0:
+                return "Git operation pending"
+        # Every cwd holder counts; refresh even on a prior miss.
+        return (
+            "busy" if _live_cwd_inside(real, hidden_blocks=True, fresh=True) is not False else state
+        )
+    stale_initializing = False
     try:
         with open(lock, encoding="utf-8") as fh:
             reason = fh.read().strip()
@@ -2649,6 +2725,7 @@ def worktree_state(
     lines = ignored.splitlines()
     if facts is not None and any(ln.startswith(("D  ", " D ")) for ln in lines):
         facts["tracked_deletions"] = True
+        facts["unstaged_deletions_only"] = all(ln.startswith((" D ", "!! ")) for ln in lines)
     if any(ln and not ln.startswith("!! ") for ln in lines):
         return "dirty"  # a tracked change or an untracked (``??``) entry
     if facts is not None:
@@ -3333,8 +3410,15 @@ _CLEANUP_STATUS_ARGS = (
 )
 
 
-def _strict_cleanup_status(real: str) -> str | None:
-    return _git_quiet([*_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
+def _strict_cleanup_status(real: str, *, fresh: bool = False) -> str | None:
+    # The delegated force proof cannot rely on cached untracked information
+    # or a repository setting that hides an executable-bit edit.
+    direct = ["-c", "core.untrackedCache=false", "-c", "core.fileMode=true"] if fresh else []
+    return _git_quiet(
+        [*direct, *_CLEANUP_STATUS_ARGS, "--ignored=matching"],
+        real,
+        timeout=_WORKTREE_STATUS_TIMEOUT_S,
+    )
 
 
 def _cleanup_status_path(row: str) -> str | None:
@@ -3415,7 +3499,10 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
     status = _git_quiet(_CLEANUP_STATUS_ARGS, real, timeout=_WORKTREE_STATUS_TIMEOUT_S)
     if status is None:
         return "Git cleanliness could not be verified"
-    if any(row.startswith(("D  ", " D ")) for row in status.split("\0")):
+    rows = [row for row in status.split("\0") if row]
+    if any(row.startswith(("D  ", " D ")) for row in rows):
+        if all(row.startswith(" D ") for row in rows):
+            return "unstaged tracked deletions only"
         return "tracked deletions remain"
     if status:
         return "dirty"
@@ -3435,8 +3522,76 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
     return _registered_plain_disk_payload(real, tracked, own=own)
 
 
+_PNPM_NAME = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
+# Local tarballs also land in physical store slots (file+fixture-0.tgz).
+# This is a directory name, never a file: URL or a workspace link to follow.
+_PNPM_SLOT = (
+    rf"(?:@{_PNPM_NAME}\+)?{_PNPM_NAME}@"
+    r"(?:[0-9]+\.[0-9]+\.[0-9]+(?:[-+_][a-zA-Z0-9@+_.()-]+)?"
+    r"|file\+[a-zA-Z0-9][a-zA-Z0-9._+-]*\.tgz)"
+)
+_PNPM_LINK = re.compile(
+    rf"(?:(?P<store>\.pnpm/)(?:(?P<host>{_PNPM_SLOT})/)?node_modules/)?"
+    rf"(?P<package>(?P<scope>@{_PNPM_NAME}/)?{_PNPM_NAME})"
+)
+
+
+def _pnpm_link_target(link: str, raw: str) -> str | None:
+    """Return the package directory required by this link, relative to node_modules.
+
+    Accept only pnpm's literal relative spellings. Normalizing even one extra
+    ``segment/..`` could hide a symlink hop outside the physical inventory.
+    """
+    match = _PNPM_LINK.fullmatch(link)
+    if not match:
+        return None
+    # Scoped links climb out of @scope first. Hoisted and transitive links
+    # start within .pnpm, one or two levels below the virtual store root.
+    prefix = "../" if match["scope"] else ""
+    if match["store"]:
+        prefix += "../../" if match["host"] else "../"
+    else:
+        prefix += ".pnpm/"
+    if not raw.startswith(prefix):
+        return None
+    slot, _, rest = raw[len(prefix) :].partition("/")
+    package = match["package"]
+    if (
+        not re.fullmatch(_PNPM_SLOT, slot)
+        or not slot.startswith(package.replace("/", "+") + "@")
+        or rest != f"node_modules/{package}"
+    ):
+        return None
+    return f".pnpm/{slot}/{rest}"
+
+
+def _bin_link_target(link: str, raw: str) -> tuple[str, str] | None:
+    """A same-name .bin command and its literal path inside a sibling package.
+
+    Don't normalize extra hops, cross another dependency tree or infer aliases
+    from manifest contents. Both the package and file still need disk witnesses.
+    """
+    match = re.fullmatch(
+        rf"\.\./(?P<package>(?:@{_PNPM_NAME}/)?(?P<name>{_PNPM_NAME}))/"
+        rf"(?P<file>{_PNPM_NAME}(?:/{_PNPM_NAME})*)",
+        raw,
+    )
+    if (
+        not match
+        or link != f".bin/{match['name']}"
+        or "node_modules" in raw.split("/")
+        or match["file"] == "package.json"
+    ):
+        return None
+    return match["package"], raw[3:]
+
+
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
+    required_packages: set[str] = set()
+    pending_bins: set[str] = set()
+    package_dirs: set[str] = set()
+    sensitive_ignored = False
     stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
     off_list_counts: dict[str, int] = {}
     seen = 0
@@ -3448,6 +3603,7 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
             markers: set[str] = set()
+            bin_dir = None
             with os.scandir(current) as entries:
                 for child in entries:
                     seen += 1
@@ -3470,6 +3626,28 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     if child.is_symlink() and key not in tracked:
                         if _shared_dependencies_link(real, key, own=own):
                             continue
+                        parent, sep, link = f"/{key}".partition("/node_modules/")
+                        if sep:
+                            # A local install must be wholly ignored. Never let
+                            # an invalid package link fall through to a target
+                            # probe, not even for a dangling or indirect link.
+                            modules = (parent + "/node_modules").lstrip("/")
+                            if modules in tracked_dirs or not own() or sensitive:
+                                return "unverified local payload"
+                            raw = os.readlink(child.path)
+                            if link.startswith(".bin/"):
+                                command = _bin_link_target(link, raw)
+                                if command is None:
+                                    return "unverified local payload"
+                                package, executable = command
+                                required_packages.add(f"{modules}/{package}")
+                                pending_bins.add(f"{modules}/{executable}")
+                            else:
+                                target = _pnpm_link_target(link, raw)
+                                if target is None:
+                                    return "unverified local payload"
+                                required_packages.add(f"{modules}/{target}")
+                            continue
                         # Unlinking an ignored file link (even .env or a
                         # dangling link) removes no target bytes. Do not use
                         # that witness for links into Git metadata or for
@@ -3484,6 +3662,8 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if stat.S_ISDIR(target_stat.st_mode):
                             return "unverified local payload"
                         continue
+                    if sensitive and key not in tracked and key not in tracked_dirs:
+                        sensitive_ignored = True
                     if child.is_dir(follow_symlinks=False):
                         if (
                             child.name in _OS_METADATA_FILES
@@ -3503,13 +3683,43 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if child_root is None and ignored and not regenerable:
                             child_root = key
                             off_list_counts[key] = 0
-                        stack.append((child.path, key, sensitive, regenerable, child_root))
+                        subtree = (child.path, key, sensitive, regenerable, child_root)
+                        if child.name == ".bin" and os.path.basename(relative) == "node_modules":
+                            bin_dir = subtree
+                        else:
+                            stack.append(subtree)
                     elif sensitive and key not in tracked and not own():
                         return "sensitive ignored payload"
+                    elif key in pending_bins:
+                        # Only stat an exact match reached by the physical walk,
+                        # never an operand constructed from readlink's result.
+                        info = child.stat(follow_symlinks=False)
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or not info.st_mode & 0o111
+                            or info.st_dev != dev
+                        ):
+                            return "unverified local payload"
+                        pending_bins.discard(key)
+                    elif child.name == "package.json" and child.is_file(follow_symlinks=False):
+                        # Only the physical walk can witness the directory and
+                        # a regular manifest. The link itself proves neither.
+                        package_dirs.add(relative)
             if {"head", "objects", "refs"} <= markers:
                 return "nested Git repository"
+            if bin_dir is not None:
+                # Visit .bin before sibling packages regardless of scandir order:
+                # no second walk or stat of every file in a large installation.
+                stack.append(bin_dir)
     except OSError:
         return "local payload could not be verified"
+    # Link order is arbitrary. Require the same full checkout-relative path
+    # after the entire bounded walk, including repository and device checks.
+    if pending_bins or not required_packages <= package_dirs:
+        return "unverified local payload"
+    # Do not combine the new witness with an own-tree sensitive-file exception.
+    if required_packages and sensitive_ignored:
+        return "sensitive ignored payload"
     return "clean"
 
 
@@ -3637,8 +3847,19 @@ def plain_cleanup_ignored_preserved(real: str) -> bool | None:
     return inventory.unverified_ignored == 0
 
 
+def _delegated_ignored_witness(real: str, entry: str) -> bool:
+    """Only unlink a verified dependency link; its referent is retained."""
+    # File names, cache tags and cache layouts do not identify every file's
+    # contents. The legacy creator waiver does not transfer to a child.
+    return _shared_dependencies_link(real, entry)
+
+
 def _interrupted_cleanup_state(
-    real: str, facts: dict[str, bool] | None, *, own_regenerable: bool = False
+    real: str,
+    facts: dict[str, bool] | None,
+    *,
+    own_regenerable: bool = False,
+    delegated_deletions: bool = False,
 ) -> str:
     """The payload state for the exact-removal (``--force``) route.
 
@@ -3656,32 +3877,51 @@ def _interrupted_cleanup_state(
     index = _git_quiet(["ls-files", "-v", "--stage", "-z"], real)
     if index is None:
         return "unknown"
-    status = _strict_cleanup_status(real)
+    status = (
+        _strict_cleanup_status(real, fresh=True)
+        if delegated_deletions
+        else _strict_cleanup_status(real)
+    )
     if status is None:
         return "unknown"
     deleted = False
     rows = status.split("\0")
+    if delegated_deletions and not any(row.startswith((" D ", "D  ")) for row in rows):
+        return "not-deletions"
     if facts is not None:
         facts["ignored"] = any(row.startswith("!! ") for row in rows)
     if any(
         not row.startswith("H ") or row.startswith("H 160000 ") for row in index.split("\0") if row
     ):
         return "dirty"
+    allowed = (" D ", "!! ") if delegated_deletions else (" D ", "D  ", "!! ")
     for row in rows:
         if not row:
             continue
-        if row[:3] not in (" D ", "D  ", "!! "):
+        if row[:3] not in allowed:
             return "dirty"
         entry = _cleanup_status_path(row)
         if entry is None:
             return "unknown"
         physical = os.path.join(real, entry)
         if row[:3] != "!! ":
-            # A staged deletion may leave a replacement ignored at the same path.
-            if os.path.lexists(physical):
-                return "dirty"
+            if delegated_deletions:
+                try:
+                    os.lstat(physical)
+                except FileNotFoundError:
+                    pass  # Unlike lexists(), only actual absence counts.
+                except OSError:
+                    return "unknown"
+                else:
+                    return "dirty"
+            elif os.path.lexists(physical):
+                return "dirty"  # a staged deletion may have an ignored replacement
             deleted = True
             continue
+        if delegated_deletions:
+            if _delegated_ignored_witness(real, entry):
+                continue
+            return "dirty"
         # A name or package manifest cannot account for the bytes under an
         # ignored directory. The only supported witness is a shared dependency
         # link: Git removes the reproducible link entry, not its referent.
@@ -3703,7 +3943,10 @@ def _interrupted_cleanup_state(
         if own_regenerable and _own_tree_sheds(physical):
             continue
         return "dirty"
-    if _nested_repository(real, worktrees=True, linked_root=True) is not None:
+    if (
+        _nested_repository(real, worktrees=True, linked_root=True, bare_repos=delegated_deletions)
+        is not None
+    ):
         return "dirty"
     return "deletions-only" if deleted else "clean"
 
@@ -5871,6 +6114,9 @@ class OperatorBrief:
     words: list[OperatorWords] = field(default_factory=list)
     #: kind -> count of untrusted rows deliberately left out (never their text).
     excluded: dict[str, int] = field(default_factory=dict)
+    # A pointer only, never a consent row. A selected imperative can look like
+    # a veto to the file guard; only non-file review may consult its source.
+    response_id: str = ""
 
     @property
     def latest_direct(self) -> str:
@@ -5947,17 +6193,91 @@ def _answer_declines(answer: str, labels: Sequence[str]) -> bool:
     return bool(_DECLINE_RE.search(head)) or bool(_CARVE_OUT_RE.search(answer))
 
 
+def _trusted_questions(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Shared human-surface and origin checks, independent of the decision."""
+    if str(record.get("status") or "") not in ("answered", "late"):
+        return []
+    surface = str((record.get("answered_by") or {}).get("surface") or "")
+    if surface not in TRUSTED_ASK_SURFACES:
+        return []
+    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
+    if any(str(q.get("question_id") or "") for q in questions):
+        return []
+    return questions
+
+
+@dataclass(frozen=True)
+class ForwardedSelection:
+    """Non-file review input only. Not OperatorWords and never a grant."""
+
+    ask_id: str
+    text: str
+
+
+def forwarded_selection(session_id: str, response_id: str) -> ForwardedSelection | None:
+    """The current session's latest single, explicit pick, not a cited/relayed id."""
+    from local_operator.asks import store
+    from local_operator.paths import config_dir
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id) or not _ASK_ID_RE.fullmatch(
+        response_id
+    ):
+        return None
+    events = store.read_complete_events(store.session_dir(config_dir(), session_id))
+    now = store.now_ms()
+    records = store.fold(events, now) if events else []
+    if not records or records[-1]["ask_id"] != response_id:
+        return None
+    record = records[-1]
+    questions = _trusted_questions(record)
+    if (
+        len(questions) != 1
+        or questions[0].get("secret")
+        or not 0 <= now - int(record.get("answered_at") or 0) <= _LINEAGE_ASK_WINDOW_MS
+    ):
+        return None
+    q = questions[0]
+    labels = [o.get("label") for o in q.get("options") or []]
+    answers = (record.get("answers") or {}).get(q.get("id"))
+    if (
+        not isinstance(answers, list)
+        or len(answers) != 1
+        or not isinstance(answers[0], str)
+        or not answers[0].strip()
+        or labels.count(answers[0]) != 1
+    ):
+        return None
+    pick = answers[0]
+    # A bare affirmative would make the agent's proposal, not the selected
+    # action, the entire source of the scope.
+    if _BARE_AFFIRM_RE.fullmatch(pick):
+        return None
+    # Only the transitive process imperative is ambiguous for the file veto.
+    # Never reinterpret a bare stop, a typed refusal or another negative clause.
+    if _answer_declines(pick, labels):
+        action = re.fullmatch(
+            r"(?i)stop ((?:[\w-]+ )+process(?:es| groups?)?)(?: now)?[.!]?", pick.strip()
+        )
+        if (
+            not action
+            or _DECLINE_RE.search(action[1])
+            or _CARVE_OUT_RE.search(action[1])
+            or re.search(
+                r"(?i)\b(?:and|or|but|if|unless|not|never|without|then|however)\b", action[1]
+            )
+        ):
+            return None
+    # Keep agent-authored questions and alternatives distinct from the pick.
+    text = json.dumps(
+        {"question": q.get("question"), "options": labels, "selected": pick}, ensure_ascii=False
+    )
+    return ForwardedSelection(response_id, text.replace("<", r"\u003c"))
+
+
 def _ask_words(record: Mapping[str, Any], session_id: str) -> OperatorWords | None:
     """One folded ask record as consent (see :func:`verified_ask` for the bar)."""
     ask_id = str(record.get("ask_id") or "")
-    if str(record.get("status") or "") not in ("answered", "late"):
-        return None
-    surface = str((record.get("answered_by") or {}).get("surface") or "")
-    if surface not in TRUSTED_ASK_SURFACES:
-        return None
-    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
-    if any(str(q.get("question_id") or "") for q in questions):
-        return None
+    questions = _trusted_questions(record)
     answers = record.get("answers") or {}
     parts: list[str] = []
     approved: list[str] = []
@@ -6985,6 +7305,8 @@ def operator_brief(
                 if custom_type == ASK_RESPONSE_MESSAGE_TYPE:
                     ask_id = str((getattr(message, "details", None) or {}).get("ask_id") or "")
                     if ask_id:
+                        if not direct and not brief.response_id:
+                            brief.response_id = ask_id
                         pointers.append((ask_id, ""))
                     continue
                 kind = _custom_kind(str(custom_type))

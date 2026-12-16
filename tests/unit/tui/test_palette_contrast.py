@@ -200,15 +200,16 @@ def test_the_ask_marker_reads_on_every_sidebar_ground(name: str | None = None) -
     """
     for name in ([name] if name else _ALL_THEMES):
         tokens = theme.theme_spec(name).tokens
-        ink = tokens["chip-live"]
-        for ground in ("bg", "surface", "tint-select", "tint-select-hi"):
-            if ground not in tokens:
-                continue
-            ratio = contrast(ink, tokens[ground])
-            assert ratio >= 4.0, (
-                f"{name}: the ask marker {ink} on {ground} {tokens[ground]}: "
-                f"{ratio:.2f} < 4.0 — a meaning-carrying glyph on a row ground"
-            )
+        for token in ("chip-live", "chip-warning"):
+            ink = tokens[token]
+            for ground in ("bg", "surface", "tint-select", "tint-select-hi"):
+                if ground not in tokens:
+                    continue
+                ratio = contrast(ink, tokens[ground])
+                assert ratio >= 4.0, (
+                    f"{name}: {token} {ink} on {ground} {tokens[ground]}: "
+                    f"{ratio:.2f} < 4.0 — a meaning-carrying glyph on a row ground"
+                )
 
 
 def test_the_legend_card_reads_on_its_ground() -> None:

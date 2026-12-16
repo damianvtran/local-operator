@@ -9,12 +9,68 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def aida_disabled_config(*, marker: str, name: str) -> Msg:
+    return Msg("tui.app.aida.disabled_config", {"marker": marker, "name": name})
+
+
+def aida_disabled_env(*, marker: str, name: str) -> Msg:
+    return Msg("tui.app.aida.disabled_env", {"marker": marker, "name": name})
+
+
+def aida_ensure_failed(*, marker: str, name: str, error: str) -> Msg:
+    return Msg("tui.app.aida.ensure_failed", {"marker": marker, "name": name, "error": error})
+
+
 def aida_extras_used(*, used: str, maximum: str) -> Msg:
     return Msg("tui.app.aida.extras_used", {"used": used, "maximum": maximum})
 
 
 def aida_next_checkin(*, when: str) -> Msg:
     return Msg("tui.app.aida.next_checkin", {"when": when})
+
+
+def aida_no_launcher(*, name: str) -> Msg:
+    return Msg("tui.app.aida.no_launcher", {"name": name})
+
+
+def aida_waking_activity(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_activity", {"name": name})
+
+
+def aida_waking_failed_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_failed_headline", {"name": name})
+
+
+def aida_waking_failed_notice(*, name: str, reason: str) -> Msg:
+    return Msg("tui.app.aida.waking_failed_notice", {"name": name, "reason": reason})
+
+
+def aida_waking_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_headline", {"name": name})
+
+
+def aida_waking_no_provider(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_no_provider", {"name": name})
+
+
+def aida_waking_no_provider_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_no_provider_headline", {"name": name})
+
+
+def aida_waking_paused(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_paused", {"name": name})
+
+
+def aida_waking_paused_headline(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_paused_headline", {"name": name})
+
+
+def aida_waking_retry(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_retry", {"name": name})
+
+
+def aida_waking_splash(*, name: str) -> Msg:
+    return Msg("tui.app.aida.waking_splash", {"name": name})
 
 
 def compaction_idle_receipt(*, detail: str) -> Msg:
@@ -101,6 +157,38 @@ def help_title_note_more() -> Msg:
     return Msg("tui.app.help.title_note_more", {})
 
 
+def login_failed_cta(*, error: str, provider: str) -> Msg:
+    return Msg("tui.app.login.failed_cta", {"error": error, "provider": provider})
+
+
+def login_local_setup_failed_cta(*, error: str, provider: str) -> Msg:
+    return Msg("tui.app.login.local_setup_failed_cta", {"error": error, "provider": provider})
+
+
+def login_no_interactive(*, provider: str) -> Msg:
+    return Msg("tui.app.login.no_interactive", {"provider": provider})
+
+
+def login_none_available() -> Msg:
+    return Msg("tui.app.login.none_available", {})
+
+
+def login_status_unavailable(*, error: str) -> Msg:
+    return Msg("tui.app.login.status_unavailable", {"error": error})
+
+
+def login_unknown_provider(*, provider: str) -> Msg:
+    return Msg("tui.app.login.unknown_provider", {"provider": provider})
+
+
+def logout_failed(*, error: str) -> Msg:
+    return Msg("tui.app.logout.failed", {"error": error})
+
+
+def logout_usage() -> Msg:
+    return Msg("tui.app.logout.usage", {})
+
+
 def notifications_mark_all_read(*, count: str) -> Msg:
     return Msg("tui.app.notifications.mark_all_read", {"count": count})
 
@@ -151,6 +239,22 @@ def providers_stale_named(*, names: str) -> Msg:
 
 def section_temporary(*, count: int | float) -> Msg:
     return Msg("tui.app.section_temporary", {"count": count})
+
+
+def setup_boot_failed_cta(*, error: str) -> Msg:
+    return Msg("tui.app.setup.boot_failed_cta", {"error": error})
+
+
+def setup_not_chat_config(*, command: str, hosting: str) -> Msg:
+    return Msg("tui.app.setup.not_chat_config", {"command": command, "hosting": hosting})
+
+
+def setup_not_chat_headline(*, hosting: str) -> Msg:
+    return Msg("tui.app.setup.not_chat_headline", {"hosting": hosting})
+
+
+def setup_not_chat_source(*, hosting: str, origin: str) -> Msg:
+    return Msg("tui.app.setup.not_chat_source", {"hosting": hosting, "origin": origin})
 
 
 def sidebar_why_left_screen() -> Msg:

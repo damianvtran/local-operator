@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "relay.fork_point",
+  "history_sha256": "817bb1dfe72b6b7b972877229fe623723dc82c7577b199bc75d897988c362076",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "relay.fork_point",
+      "source_sha256": "20ac023136ef76c32eefad97df09667bf2aa6de29bc717ac0e607355ae6432cf",
+      "target_sha256": "3b38ac32ff21f46990e8fafe91ffe195985fa756b06c8d6b367a404a85a436f1",
+      "context_sha256": "97905eaeb5d6254a267969855e35084184d2c616661ea426504d976d7ec6689e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "aded610f75dc",
+        "job": "4a4f7492a49a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "provenance": "Session, job and actual model from the manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "b6bf24964100",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.fork_point.label"
+      ],
+      "note": "R1: 1 new status label. Bifurcation takes feminine créée. The participle and ici mark a completed event, not the action to branch. Evidence: i18n/audits/evidence/fr/relay.fork_point/fork-point-b6bf24964100/record.json"
+    }
+  ]
+}

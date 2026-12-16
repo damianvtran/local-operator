@@ -56,11 +56,14 @@ describe("retainConfigStream", () => {
 		// the card's affordance, its inline confirmation and the five outcomes.
 		// relay.diagram is the drawn-diagram block's copy/save/full-size buttons and
 		// its error card, bundled so a diagram in a cold-open transcript is labelled.
+		// relay.fork_point labels the first child prompt even on a cold open.
 		// relay.pairing is the terminal-free pairing sheet (pairing design v2, A1):
 		// bundled so an unpaired phone's Approve tap renders it with no fetch.
 		// relay.chart is the inline chart's "Chart data" toggle, legend words (Other,
 		// Total, Also) and screen-reader position/role text, bundled so a chart in a
 		// cold-open transcript is labelled and announced with no fetch.
+		// relay.session_mentions is the inline session-mention pill and hover card
+		// copy, bundled so cited sessions in a cold-open transcript are labelled.
 		const ownedNamespaces = Object.keys(BUNDLED_OWNED).sort();
 		expect(ownedNamespaces).toEqual([
 			"relay.account_policy",
@@ -72,6 +75,7 @@ describe("retainConfigStream", () => {
 			"relay.chrome",
 			"relay.composer",
 			"relay.diagram",
+			"relay.fork_point",
 			"relay.health",
 			"relay.highlights",
 			"relay.library",
@@ -79,6 +83,7 @@ describe("retainConfigStream", () => {
 			"relay.pairing",
 			"relay.session",
 			"relay.session.tags",
+			"relay.session_mentions",
 			"relay.shell",
 			"relay.skills",
 			"relay.transcript",

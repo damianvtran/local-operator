@@ -237,8 +237,8 @@ async def test_session_pages_reach_every_id_in_a_large_inventory(import_home, mo
         for i in reversed(range(1207))
     ]
 
-    async def inventory(_service, source, *, include_subagents=False):
-        assert source == SOURCE and include_subagents
+    async def inventory(_service, source, *, include_subagents=False, browse=False):
+        assert source == SOURCE and include_subagents and browse
         return list(rows)
 
     monkeypatch.setattr(HarnessImportService, "list_sessions", inventory)
@@ -1554,6 +1554,35 @@ async def test_preview_and_sessions_strip_paths_from_titles(import_home):
         assert "<path>" in title
         _assert_no_paths(result.text)
     assert "Investigate <path>" in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("quote", ['"', "'"])
+async def test_clipped_quoted_paths_never_reveal_their_suffix(import_home, native, quote):
+    home, _ = import_home
+    path = home / ".omp" / "agent" / "sessions" / "--tmp--" / "omp-synthetic.jsonl"
+    heading = (
+        f"Trace {quote}/synthetic/Shared Files/Private folder/"
+        + "boats " * 20
+        + f"drawing.txt{quote}"
+    )
+    rows = [
+        dict(type="session", version=2, id=SESSION_ID),
+        dict(
+            type="message",
+            id="u",
+            message=dict(role="user", content="Hello" if native else heading),
+        ),
+    ]
+    if native:
+        rows.insert(0, dict(type="title", title=heading))
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    for op in ("sessions", "preview"):
+        result = await _call({"op": op, "source": SOURCE})
+        assert _details(result)["sessions"][0]["title"] == "Trace <path>"
+        for private in ("synthetic/", "Files/", "Private folder", "boats"):
+            assert private not in result.text and private not in repr(result.details)
 
 
 @pytest.mark.asyncio

@@ -2395,19 +2395,7 @@ class ProjectRegistry:
         """
         if limit <= 0:
             return []
-        with self._state_lock:
-            if self._is_snapshot_fresh():
-                ordered = sorted(
-                    self._projects.values(),
-                    key=lambda project: (-project.updated_at, project.name.casefold()),
-                )
-                return ordered[:limit]
-            window = max(limit * 4, 48)
-            try:
-                _, parsed = self._parse_newest_rows(window)
-            except OSError:
-                return []
-            return parsed[:limit]
+        return self.project_roster_snapshot(limit)[1]
 
     def projects_fingerprint(self, *, window: int = 48) -> tuple[int, float]:
         """Fast ``(count, max(updated_at))`` change detector for the roster cache.
@@ -2416,20 +2404,34 @@ class ProjectRegistry:
         already fresh or the store has ``<= window`` files, and avoids triggering
         a full ``_MAX_ROWS`` parse on a ``lazy=True`` registry for large stores.
         """
+        return self.project_roster_snapshot(0, window=window)[0]
+
+    def project_roster_snapshot(
+        self, limit: int, *, window: int = 48
+    ) -> tuple[tuple[int, float], list[Project]]:
+        """The roster key and its rows from ONE directory scan.
+
+        Even with a warm row cache a lazy registry must stat every project to
+        find the newest page. Don't do that twice before the first decision,
+        or pair a fingerprint with rows from a different generation. A zero
+        limit is the warm fingerprint-only path and needs no snapshot sort.
+        """
         with self._state_lock:
             if self._is_snapshot_fresh():
-                return (
-                    len(self._projects),
-                    max((project.updated_at for project in self._projects.values()), default=0.0),
-                )
-            bounded_window = max(window, 48)
+                projects = self._projects.values()
+                fingerprint = (len(projects), max((p.updated_at for p in projects), default=0.0))
+                if limit <= 0:
+                    return fingerprint, []
+                ordered = sorted(projects, key=lambda p: (-p.updated_at, p.name.casefold()))
+                return fingerprint, ordered[:limit]
+            bounded_window = max(window, limit * 4, 48)
             try:
                 total_files, parsed = self._parse_newest_rows(bounded_window)
             except OSError:
-                return (0, 0.0)
+                return (0, 0.0), []
             count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
             max_updated = max((project.updated_at for project in parsed), default=0.0)
-            return (count, max_updated)
+            return (count, max_updated), parsed[: max(0, limit)]
 
     def refresh(self) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.

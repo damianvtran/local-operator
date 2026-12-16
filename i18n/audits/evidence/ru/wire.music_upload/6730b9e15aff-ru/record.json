@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.music_upload",
+  "date": "2026-12-12",
+  "instance": "6730b9e15aff-ru",
+  "auditor": "reviewer",
+  "session": "6730b9e15aff",
+  "model": "openai/gpt-6.3-astra",
+  "fallback": "None observed per reviewer",
+  "independent_from_translator": true,
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "ffb9513ab8b8",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "None reported in delegation"
+  },
+  "provenance": "Independent read-only reviewer session 6730b9e15aff, job 5b318b260492. Session 278fc31a19b6 transcribed the verdict from the manager-relayed report and recomputed its nine-file binding. Locale suffix scopes the receipt, not a new reviewer.",
+  "base_revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+  "scope": "Independent second review: both consent and no-send keys; rights, routing, storage, rejection, pricing, denial, RTL and interpolation.",
+  "keys": [
+    "wire.music_upload.consent",
+    "wire.music_upload.not_sent"
+  ],
+  "paths": {
+    "source": "local_operator/i18n/catalogues/en/wire.music_upload.json",
+    "context": "local_operator/i18n/catalogues/en/wire.music_upload.context.json",
+    "target": "local_operator/i18n/catalogues/ru/wire.music_upload.json"
+  },
+  "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+  "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+  "target_sha256": "c0150b202f29745566575ef2035ca2c80b3c85f97f0765c986d2379fe7aa6e18",
+  "style_reference": {
+    "repository": "local-operator",
+    "revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+    "sha256": {
+      "i18n/glossary.md": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "i18n/style-guides/ru.md": "f20e1cafaf70578c17ce072c71725628808d228e4be5604329f8da30386f1fb5"
+    }
+  },
+  "status": "passed",
+  "findings": [],
+  "notes": {
+    "review": "All seven translations preserve the one-time rights assertion, full upload charge, half on copyright rejection, extra generation fee and no upload or charge on refusal.",
+    "limitations": "Financial/safety copy and formatter review only. Not native layout, shaping, billing or provider evidence."
+  },
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/en/wire.music_upload/6730b9e15aff/record.json",
+      "sha256": "6c5d9d8ab863375dfd4f5a2c85ffd9a68f07a935f34f7d755dfa4e53e034e09a",
+      "kind": "Source-only nits and original independent review report binding"
+    }
+  ]
+}

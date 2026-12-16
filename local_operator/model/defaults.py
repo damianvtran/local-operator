@@ -83,8 +83,7 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
     # Bedrock prompt-caching docs list ``anthropic.claude-opus-5-5`` (read
     # 2026-11-18). A worker that needs data residency picks ``us.``/``eu.``.
     "bedrock": SuggestedModel("global.anthropic.claude-opus-5-5", "Claude Opus 5.5 (Bedrock)"),
-    # OpenAI's API model page recommends Sol for everyday agent work; its
-    # GPT-6.2 launch announcement also lists Sol for ChatGPT subscribers in Codex.
+    # Keep Sol for API keys; the ChatGPT subscription uses Codex below.
     "openai": SuggestedModel("gpt-6.2-sol", "GPT-6.2 Sol"),
     # DeepSeek serves V4.1 Flash on the stable direct API id, not a dated id.
     "deepseek": SuggestedModel("deepseek-flash", "DeepSeek V4.1 Flash"),
@@ -126,6 +125,8 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
 #: flow. Kimi Code documents ``k3.1-pro`` for the same plan tiers as ``k3``;
 #: Vertex uses the project/location endpoint for Cloud and service accounts.
 OAUTH_SUGGESTED_MODELS: dict[str, SuggestedModel] = {
+    # Paid ChatGPT plans in Codex: https://openai.com/index/introducing-gpt-6-3-astra/
+    "openai": SuggestedModel("gpt-6.3-astra", "GPT-6.3 Astra"),
     "kimi": SuggestedModel("k3.1-pro", "Kimi K3.1 Pro"),
     "google-vertex": SuggestedModel("gemini-4-neon", "Vertex Gemini 4 Neon"),
 }

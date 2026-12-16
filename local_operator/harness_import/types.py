@@ -17,13 +17,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from local_operator.harness_import.titles import fallback_title, usable_title
+from local_operator.i18n import resolve
 from local_operator.i18n.keys import wire_harness_import_detail as _detail_keys
 from local_operator.i18n.messages import Msg, render, render_resolved
 
 if TYPE_CHECKING:
     from local_operator.harness.types import ImageContent, TextContent
 
-SourceKind = Literal["claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt"]
+SourceKind = Literal[
+    "claude", "codex", "omp", "opencode", "pi", "antigravity", "chatgpt", "grokbot"
+]
 
 #: Stable order used by listings, previews and result summaries.
 SOURCES: tuple[SourceKind, ...] = (
@@ -34,6 +38,7 @@ SOURCES: tuple[SourceKind, ...] = (
     "pi",
     "antigravity",
     "chatgpt",
+    "grokbot",
 )
 
 #: An omitted attachment may still be missing from an already committed row.
@@ -78,21 +83,29 @@ class ImportDiagnostic(str):
         return cls(render(display.code, display.params, locale="en"), key)
 
 
-def display_warning(warning: str) -> str:
+def _t(message: Msg, locale: str | None) -> str:
+    if locale is not None:
+        return render(message.code, message.params, locale=locale)
+    return render_resolved(message)
+
+
+def display_warning(warning: str, *, locale: str | None = None) -> str:
     if isinstance(warning, ImportDiagnostic):
-        return render_resolved(warning.key())
+        return _t(warning.key(), locale)
     return warning
 
 
 def _localized_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        (
-            {**row, "warnings": [display_warning(message) for message in row["warnings"]]}
-            if "warnings" in row
-            else row
-        )
-        for row in rows
-    ]
+    # The resolver can read config or ask the OS. Resolve once per response,
+    # not once per branch diagnostic in a multi-thousand-conversation export.
+    locale = None
+    result = []
+    for row in rows:
+        if row.get("warnings"):
+            locale = locale or resolve.resolve_language()
+            row = {**row, "warnings": [display_warning(w, locale=locale) for w in row["warnings"]]}
+        result.append(row)
+    return result
 
 
 @dataclass(slots=True)
@@ -120,16 +133,16 @@ class SourceInfo:
     detail_key: Literal["omp_missing", "claude_missing", "codex_missing", ""] = ""
     detail_path: str = ""
 
-    def display_detail(self) -> str:
+    def display_detail(self, *, locale: str | None = None) -> str:
         """``detail`` for a human, in the user's language (English when unkeyed)."""
         if not self.detail:
             return self.detail
         if self.detail_key == "omp_missing":
-            return render_resolved(_detail_keys.omp_missing())
+            return _t(_detail_keys.omp_missing(), locale)
         if self.detail_key == "claude_missing":
-            return render_resolved(_detail_keys.claude_missing(path=self.detail_path))
+            return _t(_detail_keys.claude_missing(path=self.detail_path), locale)
         if self.detail_key == "codex_missing":
-            return render_resolved(_detail_keys.codex_missing(path=self.detail_path))
+            return _t(_detail_keys.codex_missing(path=self.detail_path), locale)
         return self.detail
 
     def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
@@ -147,6 +160,19 @@ class SourceInfo:
             "availability": self.availability,
             "detail": self.display_detail() if localized else self.detail,
         }
+
+
+def display_sources(sources: list[SourceInfo], *, presence_only: bool) -> list[dict[str, Any]]:
+    # The selector needs presence, not invented counts for unscanned stores.
+    locale = resolve.resolve_language() if any(info.detail_key for info in sources) else None
+    rows = []
+    for info in sources:
+        row = info.to_dict()
+        row["detail"] = info.display_detail(locale=locale)
+        if presence_only:
+            row.update(session_count=None, availability=None)
+        rows.append(row)
+    return rows
 
 
 @dataclass(slots=True)
@@ -172,6 +198,22 @@ class SourceSession:
     #: Private content identity for staged archives; appendable journals leave
     #: this unset. Do not serialize it in listings, previews, or results.
     snapshot_digest: str | None = field(default=None, repr=False)
+    # A derived heading is display-only. In particular the raw ChatGPT title
+    # participates in the snapshot hash; never overwrite it with a suggestion.
+    topic: str = ""
+    # Optional native sidebar metadata is independent of the approved transcript.
+    # Adapters leave this unset when the transcript has an explicit user rename.
+    sidebar_title: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    sidebar_title_user_set: bool = field(default=False, repr=False, compare=False, kw_only=True)
+
+    @property
+    def display_title(self) -> str:
+        return (
+            usable_title(self.sidebar_title, self.source_id)
+            or usable_title(self.title, self.source_id)
+            or self.topic
+            or fallback_title(self.source, self.source_id, self.updated_ts or self.created_ts)
+        )
 
     def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {
@@ -180,7 +222,7 @@ class SourceSession:
             "path": str(self.path),
             "alternate_paths": [str(p) for p in self.alternate_paths],
             "fork_parent_source_id": self.fork_parent_source_id,
-            "title": self.title,
+            "title": self.display_title,
             "cwd": self.cwd,
             "created_ts": self.created_ts,
             "updated_ts": self.updated_ts,
@@ -192,6 +234,21 @@ class SourceSession:
             "warnings": [display_warning(w) if localized else w for w in self.warnings],
             "model": self.model,
         }
+
+
+def display_sessions(sessions: list[SourceSession]) -> list[dict[str, Any]]:
+    return _localized_rows([session.to_dict() for session in sessions])
+
+
+@dataclass(slots=True)
+class SessionPage:
+    """One paginated slice of browse sessions for a single source."""
+
+    sessions: list[SourceSession]
+    complete: bool = True
+    has_more: bool = False
+    next_cursor: str | None = None
+    total_count: int | None = None
 
 
 @dataclass(slots=True)

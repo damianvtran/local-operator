@@ -209,7 +209,7 @@ async def list_providers(
         def with_suggestion(provider: ProviderDetail) -> ProviderDetail:
             suggested = (
                 stored_route_suggestion(provider.id, provider_auth_store)
-                if provider.id == "google-vertex" and provider_auth_store is not None
+                if provider.id in ("google-vertex", "openai") and provider_auth_store is not None
                 else suggested_model_for(provider.id)
             )
             if suggested is None:

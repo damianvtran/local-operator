@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from datetime import date
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from rich.cells import cell_len
@@ -25,6 +27,7 @@ from textual.strip import Strip
 from textual.timer import Timer
 from textual.widget import Widget
 
+from local_operator.i18n.keys import relay_chrome as _relay_keys
 from local_operator.i18n.keys import tui_notifications as _inbox_keys
 from local_operator.i18n.keys import tui_session_sidebar as _ss
 from local_operator.i18n.keys import tui_small as _x
@@ -46,6 +49,7 @@ from local_operator.tui.widgets.session_picker import (
     ATTACHED_MARKER,
     COMPLETION_MARKERS,
     DELEGATING_MARKER,
+    HIGH_NOTIFY_MARKER,
     aida_row_id,
     row_state_mark,
 )
@@ -69,6 +73,7 @@ _t_tags = tr("tui.tags")
 # below resolves at RENDER time, so a live language change repaints without a
 # refresher.
 _t_ss = tr("tui.session_sidebar")
+_t_list = tr("relay.chrome")
 
 if TYPE_CHECKING:
     # Type-only: the app's concrete class imports THIS module (it assembles
@@ -335,15 +340,31 @@ def _strip_dangling_separator(title: str) -> str:
 #: a device with no peers paints byte-identically and a device with peers paints
 #: one list — see `_unpinned_rank` for the SHARED CONVENTION and its sentence.
 #:
-#: ``subagent`` keeps rank 4 rather than closing the gap the retired peer axis
-#: (rank 3) left: the rank is this widget's own sort key, and renumbering it
-#: would churn every test and comment for a hole nothing reads.
-#:
-#: ``temporary`` (rank -1) heads the list: a TEMPORARY chat
-#: (``session/temporary.py``) is listed only here, in its own group, because
-#: it is left out of the ordinary sections by design and the group is where
-#: the user finds the chats that will be deleted when idle.
-_SECTION_NAMES = {-1: "temporary", 0: "pinned", 1: "active", 2: "previous", 4: "subagent"}
+#: Temporary chats and hidden subagent runs keep their own groups. The normal
+#: axis is also the pagination axis: lift pins *before* taking the window.
+_RANK_TEMPORARY = -1
+_RANK_NEEDS_YOU = 0
+_RANK_PINNED = 1
+_RANK_UNREAD = 2
+_RANK_RUNNING = 3
+_RANK_TODAY = 4
+_RANK_YESTERDAY = 5
+_RANK_WEEK = 6
+_RANK_OLDER = 7
+_RANK_SUBAGENT = 8
+
+_SECTION_NAMES = {
+    _RANK_TEMPORARY: "temporary",
+    _RANK_NEEDS_YOU: "needs_you",
+    _RANK_PINNED: "pinned",
+    _RANK_UNREAD: "unread",
+    _RANK_RUNNING: "running",
+    _RANK_TODAY: "today",
+    _RANK_YESTERDAY: "yesterday",
+    _RANK_WEEK: "week",
+    _RANK_OLDER: "older",
+    _RANK_SUBAGENT: "subagent",
+}
 
 
 def _footer_cells(painted: str, span: tuple[int, int]) -> tuple[int, int]:
@@ -643,7 +664,8 @@ class SessionSidebar(Widget, can_focus=True):
         self.current_id = ""
         self._requested_id = ""
         self._requested_at = 0.0
-        self.cursor_id = ""
+        self._cursor_id = ""
+        self._pin_chord_id = ""
         self.error = ""
         self._catalog_loading = True
         self._offset = 0
@@ -730,6 +752,10 @@ class SessionSidebar(Widget, can_focus=True):
         #: :meth:`set_asking` for why the count is
         #: live-only rather than read out of the catalogue.
         self._asking: dict[str, int] = {}
+        self._ask_times: dict[str, int] = {}
+        self._notify_times: dict[str, int] = {}
+        self._urgent_times: dict[str, int] = {}
+        self._today = date.today()
         #: The FLEET ask total — the SUM of every session's outstanding asks
         #: (amendment A4), painted on the footer only while it is > 0. It is not
         #: a second affordance beside `_asking`: it is what the marks add up to,
@@ -788,6 +814,16 @@ class SessionSidebar(Widget, can_focus=True):
         #: that row).
         self._reveal_deferred: bool = False
         self.display = False
+
+    @property
+    def cursor_id(self) -> str:
+        return self._cursor_id
+
+    @cursor_id.setter
+    def cursor_id(self, session_id: str) -> None:
+        # Navigation (including an app-level switch) ends a repeated pin chord.
+        self._pin_chord_id = ""
+        self._cursor_id = session_id
 
     @property
     def requested_id(self) -> str:
@@ -925,10 +961,9 @@ class SessionSidebar(Widget, can_focus=True):
         # all — so the predicate here is exactly its own (`_pinned_overflow`).
         # The old rank-0 guard charged only windows that DID carry a pinned row,
         # so a page past the pinned block painted one line more than
-        # `page_size` reserved: the frame overran its height, and the line the
+        # `page_size` reserved: the frame overruns its height, and the line the
         # compositor cropped off the bottom was the footer.
-        if self._pinned_overflow(window):
-            chrome += 1
+        chrome += self._pinned_overflow_chrome(window)
         return chrome
 
     def _header_lines(self, offset: int | None = None) -> int:
@@ -974,68 +1009,70 @@ class SessionSidebar(Widget, can_focus=True):
         base = max(1, self.size.height - 1 - chrome)
         where = self._offset if offset is None else offset
         window = self.entries[where : where + base]
-        if self._pinned_overflow(window):
-            chrome += 1
+        chrome += self._pinned_overflow_chrome(window)
         return chrome
 
-    def _pinned_overflow(self, window: Sequence[CatalogEntry]) -> int:
-        """How many pinned rows exist that ``window`` does not contain.
+    def _pinned_overflow_chrome(self, window: Sequence[CatalogEntry]) -> int:
+        """Lines consumed by the ``+N more pinned`` note (plus its separator blank).
 
-        Pinned rows are NOT hoisted into the window — the scroll axis is
-        pin-blind (`_unpinned_rank`), which keeps `page_size`, `action_move`
-        and `_entry_at` on one geometry — so at a short height a pinned row's
-        slot can sit below the page. Without this the `★ Pinned` heading
-        silently claims to be the whole pinned set while showing part of it,
-        and the `+N more pinned` note has nothing to be counted from.
+        When ``Needs you`` / ``Temporary`` push every ``★ Pinned`` entry off-page,
+        :meth:`_display_rows` inserts a blank separator above ``note:pinned-overflow``
+        so the note does not collide visually against the preceding section's last
+        row. Pricing both lines here keeps :meth:`page_size` exact so the footer
+        is never clipped.
+        """
+        if not self._pinned_overflow(window):
+            return 0
+        has_pinned = any(self._section_of(entry) == _RANK_PINNED for entry in window)
+        has_before_pinned = any(self._section_of(entry) < _RANK_PINNED for entry in window)
+        return 2 if (not has_pinned and has_before_pinned) else 1
+
+    def _pinned_overflow(self, window: Sequence[CatalogEntry]) -> int:
+        """How many rows in the ``Pinned`` section exist that ``window`` does not contain.
+
+        On short screens even the pinned group can span multiple pages. Pinned
+        rows currently elevated into ``Needs you`` belong to ``Needs you``
+        rather than ``Pinned``, so only ``_RANK_PINNED`` entries count here.
         """
         shown = {entry.id for entry in window}
-        return sum(1 for entry in self.entries if entry.id in self._pins and entry.id not in shown)
+        return sum(
+            1
+            for entry in self.entries
+            if self._section_of(entry) == _RANK_PINNED and entry.id not in shown
+        )
 
     @property
     def visible_entries(self) -> tuple[CatalogEntry, ...]:
         return self.entries[self._offset : self._offset + self.page_size]
 
+    # The two local indexes are keyed by bare session id. Only the owner's
+    # row can attest to a question on a peer with the same id.
+    def _ask_count(self, entry: CatalogEntry) -> int:
+        return 0 if entry.row.is_remote else self._asking.get(entry.id, 0)
+
+    def _has_open_ask(self, entry: CatalogEntry) -> bool:
+        # A local registry mirror can outlive an answer or expiry. Only peers
+        # rely on the owner's queue flag, never a local namesake's tally.
+        if entry.row.is_remote:
+            return entry.row.pending_queued and not entry.row.pending
+        return self._ask_count(entry) > 0
+
+    def _notify_time(self, entry: CatalogEntry) -> int:
+        return 0 if entry.row.is_remote else self._notify_times.get(entry.id, 0)
+
+    def _urgent_time(self, entry: CatalogEntry) -> int:
+        return 0 if entry.row.is_remote else self._urgent_times.get(entry.id, 0)
+
     def _asking_mark(self, entry: CatalogEntry) -> tuple[str, str] | None:
-        """``(glyph, ink)`` for a row the user OWES an answer on, else ``None``.
-
-        The queued-ask sibling of ``row_state_mark``'s needs-you rung, and it
-        sits directly below the GATE mark for a reason worth stating: a pending
-        gate is a turn that cannot proceed, while a queued ask is one the agent
-        has already walked past — both want the user, and the blocked one is
-        the louder fact, so ``!`` keeps the cell when both are true.
-
-        Above the spinner and the completion marks, because "you owe an answer"
-        outranks "this session is working" and "this session finished" — the
-        same urgency ordering ``row_state_mark`` uses, applied one rung lower.
-
-        Ink is the BAR's, not the gate's (``accent``, not ``warning``), so the
-        two marks cannot be read as one state in two colours; see
-        ``widgets/ask_queue`` for the glyph's own provenance.
-
-        EVERY session with a pending ask is marked, not only the current one
-        (amendments A3/A5): the count for each comes from the index tally, and
-        the app unions the current session's live wire count in. One glyph cell
-        per row is what makes doubling structurally impossible — the painter
-        picks exactly one mark.
-        """
-        count = self._asking.get(entry.id, 0)
-        if not count:
+        """The count rides beside the title. Never displace a gate, error or spinner."""
+        if (
+            not self._has_open_ask(entry)
+            or entry.running
+            or entry.row.pending
+            or (entry.human_kind or entry.completion_kind) == "error"
+        ):
             return None
-        if entry.row.pending:
-            return None
-        # `chip-live`, NOT `accent` (review round 2, D12). The round-1 remedy
-        # moved the panel's marker to the derived family for one reason: on the
-        # LIGHT ramp the raw hue does not clear the ground it is painted on. The
-        # SIDEBAR's marker has the same defect and one extra ground — a focused
-        # cursor row paints `tint-select-hi`, which is in neither `accent`'s
-        # derivation (bg/surface) nor the derived family's (overlay/tint-select).
-        # MEASURED across the 54 ramps: raw `accent` on that ground is 3.96:1 on
-        # the light ramp, under the repo's own 4.0 state-hue floor, 14 ramps are
-        # under it and 2 under the 3:1 non-text floor (duskfox 2.78,
-        # kanagawa-lotus 2.91) — where a meaning-carrying glyph stops being
-        # reliably there. The derived ink clears ALL FOUR grounds on every ramp
-        # (`test_the_ask_marker_reads_on_every_sidebar_ground` is the pin).
-        return ASK_MARKER, "chip-live"
+        return ASK_MARKER, "chip-warning"
 
     def _special_mark(self, entry: CatalogEntry) -> tuple[str, str] | None:
         """``(glyph, ink)`` for a row whose mark is NOT its live state, else None.
@@ -1065,70 +1102,89 @@ class SessionSidebar(Widget, can_focus=True):
             return "⌥", "muted"
         return None
 
-    def _section_of(self, entry: CatalogEntry) -> int:
-        """0 pinned, 1 active, 2 previous, 4 subagent.
+    def _needs_you_lane(self, entry: CatalogEntry) -> int | None:
+        """Lane 0–3 when this row actively needs the operator, else ``None``.
 
-        A THREE-way key over ``active``, not a widening of it:
-        ``CatalogEntry.active`` is ``pending or unseen or live_state``, and the
-        attention store keys on conversation identity so it answers for
-        subagent ids too — 45% of them carry an unseen receipt. Ranking them by
-        ``active`` alone would put agent runs above the user's own work.
-
-        Pinned outranks subagent, which is what makes a pinned subagent row
-        appear in ``★ Pinned`` even while the layer is off.
-
-        This is the PAINT the pin lifts into: :meth:`_unpinned_rank` is the rank
-        without it, and the scroll axis uses that one (see `_axis_key`).
+        Evaluated after ``for_sidebar()`` strips legacy queued-ask mirrors so
+        queued asks land in Lane 1 while real blocking gates own Lane 0.
+        Wedged runtimes (stale health check) are not errors: they stay in
+        ``Running`` or ``★ Pinned`` (preserving their ``≈`` mark) unless an
+        independent queued ask or urgent notification elevates them.
         """
-        if entry.id in self._pins:
+        sidebar_entry = entry.for_sidebar()
+        # Unreachable remote rows cannot be acted on from this surface; keep
+        # them out of `Needs you` (matching Mobile Web `session-sections.ts`).
+        if sidebar_entry.row.is_remote and not sidebar_entry.row.reachable:
+            return None
+        if sidebar_entry.status_code in ("approval", "answer"):
             return 0
+        if self._has_open_ask(sidebar_entry):
+            return 1
+        if self._urgent_time(sidebar_entry) > 0:
+            return 2
+        if (
+            sidebar_entry.human_token
+            and sidebar_entry.human_kind == "error"
+            and not sidebar_entry.running
+        ):
+            return 3
+        return None
+
+    def _needs_you_time(self, entry: CatalogEntry, lane: int) -> int:
+        """Lane-specific ordering clock (epoch ms) inside ``Needs you``."""
+        fallback = int(1000 * (entry.row.last_user_at or entry.row.created_at or 0))
+        if lane == 1:
+            return self._ask_times.get(entry.id, 0) or fallback
+        if lane == 2:
+            return self._urgent_time(entry) or fallback
+        if lane == 3:
+            return entry.human_at_ms or fallback
+        return fallback
+
+    def _section_of(self, entry: CatalogEntry) -> int:
+        if entry.subagent:
+            return _RANK_PINNED if entry.id in self._pins else _RANK_SUBAGENT
+        if entry.row.temporary:
+            return _RANK_TEMPORARY
+        if self._needs_you_lane(entry) is not None:
+            return _RANK_NEEDS_YOU
+        if entry.id in self._pins:
+            return _RANK_PINNED
         return self._unpinned_rank(entry)
 
+    def _attention_time(self, entry: CatalogEntry) -> int:
+        # A stream, cron or wake touching the journal is not a new reply.
+        return max(
+            entry.human_at_ms if entry.human_token else 0,
+            self._ask_times.get(entry.id, 0) if self._ask_count(entry) else 0,
+            self._urgent_time(entry),
+            self._notify_time(entry),
+        )
+
     def _unpinned_rank(self, entry: CatalogEntry) -> int:
-        """Where the row files when nothing is pinned — the SCROLL AXIS' rank.
-
-        SHARED CONVENTION (the sidebar-UI sibling ``feat/sidebar-remote-rows``
-        names the same sentence): remote rows are first-class: they file into
-        the same bins as local rows under the same ordering rule, carry a
-        per-row indicator, and their hover reads the owning device and its
-        network; there is no separate remote section.
-
-        Every row that is not a subagent files by ``CatalogEntry.active`` —
-        pending, unseen or live is ACTIVE, everything else is PREVIOUS — whether
-        the runtime behind it is on this machine or another one. A per-device
-        axis existed (``mesh-ui.md`` §1.3 decision 1 drew it); the operator's
-        convergence report retired it: a device's sessions, split by their OWN
-        state beside this device's, is the one list.
-
-        Split out of `_section_of` so the two orders that read it cannot drift:
-        the axis (`_axis_key`, and through it `_presentation_order`) places a
-        row by the section it belongs to with NO pin, and the paint
-        (`_section_key`) lets the pin lift it under `★ Pinned` when the window
-        carries it. The pin is a display lift in both directions — it moves
-        what a window shows, never where the row travels — which is what keeps
-        pins out of view until the page reaches their slot (`_pinned_overflow`).
-        """
+        """Rank resting and active rows that are neither elevated nor pinned."""
         if entry.subagent:
-            return 4
-        if getattr(entry.row, "temporary", False):
-            return -1
-        return 1 if entry.active else 2
+            return _RANK_SUBAGENT
+        if entry.row.temporary:
+            return _RANK_TEMPORARY
+        if entry.running:
+            return _RANK_RUNNING
+        if entry.human_token or self._notify_time(entry):
+            return _RANK_UNREAD
+        # Local calendar arithmetic, not elapsed 24-hour intervals across DST.
+        if entry.row.mtime <= 0:
+            return _RANK_OLDER
+        try:
+            days = (self._today - date.fromtimestamp(entry.row.mtime)).days
+        except (ValueError, OverflowError, OSError):
+            return _RANK_OLDER
+        return (
+            _RANK_TODAY
+            if days <= 0
+            else _RANK_YESTERDAY if days == 1 else _RANK_WEEK if days < 7 else _RANK_OLDER
+        )
 
     def _section_key(self, entry: CatalogEntry) -> tuple[int, str]:
-        """``(rank, section name)`` — the ONE key the PAINT's outer sort uses.
-
-        The name is the section's IDENTITY here, not a label looked up later:
-        one rank is one section, and the pair is what `_display_rows` and
-        `render` both call, so the two cannot disagree about which sections
-        exist.
-
-        :meth:`_axis_key` is its pin-blind sibling — the key the WINDOW slides
-        over (`_presentation_order`) — and both derive the name from
-        `_SECTION_NAMES`, so the axis and the paint cannot disagree about the
-        section a row belongs to. (The mesh's per-device peer sections made
-        this key ``(rank, "peer:<device>")``; a remote row now takes the
-        ordinary rank — see `_unpinned_rank`.)
-        """
         rank = self._section_of(entry)
         return rank, _SECTION_NAMES[rank]
 
@@ -1165,44 +1221,34 @@ class SessionSidebar(Widget, can_focus=True):
         bucket_order, bucket = self._tag_bucket(entry)
         return rank, section, bucket_order, bucket
 
-    def _axis_key(self, entry: CatalogEntry) -> tuple[int, str, int, str]:
-        """The SCROLL AXIS key — the pin is not a section.
-
-        See `_unpinned_rank` for why the axis is pin-blind: a pinned row that
-        jumped to the head of the axis would be LIFTED INTO VIEW, and the
-        `+N more pinned` note exists precisely because that deferral was made
-        (`_pinned_overflow`).
-
-        Tag grouping participates for the same reason the section does: the
-        window must slide over the order the frame paints, or successive pages
-        would show bucket headings that the entries beneath them were not
-        sliced against.
-        """
-        rank = self._unpinned_rank(entry)
-        bucket_order, bucket = self._tag_bucket(entry)
-        return rank, _SECTION_NAMES[rank], bucket_order, bucket
-
     def _presentation_order(self, ranked: Sequence[CatalogEntry]) -> tuple[CatalogEntry, ...]:
-        """The order the list presents — and therefore the order it SCROLLS.
+        """Group on the entire list. Paging, keyboard movement and paint then agree."""
+        pins = {session_id: index for index, session_id in enumerate(self._pins)}
 
-        `rank_entries` has decided the ranking; this only regroups it so each
-        section is one block in the order the frame paints them (pinned, active,
-        previous, subagents — ONE RANK, ONE SECTION, for every row whether it is
-        local or remote; see `_unpinned_rank` for the SHARED CONVENTION). Within
-        a section the ranking's own order survives: the sort is stable.
+        def key(entry: CatalogEntry) -> tuple[int, str, int, str, int, float, str]:
+            section = self._group_key(entry)
+            rank = section[0]
+            if rank == _RANK_NEEDS_YOU:
+                lane = self._needs_you_lane(entry)
+                lane_order = lane if lane is not None else 99
+                event_ms = self._needs_you_time(entry, lane_order)
+                return *section, lane_order, -event_ms, entry.id
+            if rank == _RANK_PINNED:
+                return *section, 0, pins[entry.id], entry.id
+            if rank == _RANK_UNREAD:
+                at = max(
+                    entry.human_at_ms if entry.human_token else 0,
+                    self._notify_time(entry),
+                ) or 1000 * (entry.row.last_user_at or entry.row.created_at or 0)
+                return *section, 0, -at, entry.id
+            if rank == _RANK_RUNNING:
+                return *section, 0, -(entry.row.last_user_at or entry.row.created_at or 0), entry.id
+            if _RANK_TODAY <= rank <= _RANK_OLDER:
+                return *section, 0, -entry.row.mtime, entry.id
+            # Preserve existing ordering of the two special populations.
+            return *section, 0, 0.0, ""
 
-        WHY THE WINDOW SLIDES OVER THIS ORDER (operator report, 2026-09-29:
-        remote sessions "disappear when scrolling down ... among previous
-        sessions"). The window and the frame must agree about the order — the
-        report's frame used to slide over the RANK order while the paint
-        REGROUPED (the mesh's per-device peer sections), so a remote row left
-        the window while it was drawn in the MIDDLE of the frame (the rows
-        below it stayed put), and rows near it slid DOWN while the user
-        scrolled down. With one order, a window's edges are the frame's edges:
-        rows leave and enter at the top and bottom of the list, in the order
-        they are shown.
-        """
-        return tuple(sorted(ranked, key=self._axis_key))
+        return tuple(sorted((entry.for_sidebar() for entry in ranked), key=key))
 
     @staticmethod
     def _draws_section_headers(rows: tuple[tuple[str, CatalogEntry | None], ...]) -> bool:
@@ -1225,40 +1271,12 @@ class SessionSidebar(Widget, can_focus=True):
         presentational is also what makes keyboard traversal cross a boundary
         as an ordinary step, with no stall and no skip.
 
-        The boundary is ``_section_of``: pinned, then ``CatalogEntry.active``
-        — i.e. the tier ``session_category`` assigns, 0 pending, 1
-        unseen-complete, 2 error, 3 interrupted, 4 busy and 5 live are active;
-        6 previous is not — then the hidden subagent population. The
-        active/previous split is the same partition the mobile relay draws, so
-        the two surfaces agree without a new field; pins and sub rows are
-        DISPLAY-only lifts on top of it and never reach ``rank_entries``.
-        Ordering carries one further key than the tier (an armed wake floats
-        within PREVIOUS, where every row is cold), but it never crosses this
-        boundary and never applies above it. An empty section contributes no
-        header.
+        Only the groups with rows in this window get headings.
         """
         rows: list[tuple[str, CatalogEntry | None]] = []
-        # Sections must be CONTIGUOUS, and a pinned row can come from anywhere
-        # in the ranking. Group the window's rows by section key, then paint the
-        # groups in key order; inside a section the order the rows arrived in
-        # survives (the sort is stable).
-        #
-        # `self.entries` ALREADY ARRIVES in this order (`_presentation_order`),
-        # so the grouping below is idempotent for everything but the pin: the
-        # window is a slice of the presented list and the frame is that slice —
-        # its edges are the frame's edges, which is what makes scrolling move
-        # rows up and down the frame instead of re-sorting them under the
-        # cursor (the operator report `_presentation_order` records).
-        # `action_move`, `_cursor_index` and `_switch_session_from` all index
-        # `entries`, so they walk the order the user sees, and `page_size`/
-        # `action_move`/`_entry_at` stay on one geometry.
-        #
-        # The pin is the one lift left in here: a pinned row inside the window
-        # paints under `★ Pinned` at the top. A pinned row the window does NOT
-        # carry is not visible until the page reaches its slot — the pin never
-        # reaches the axis — which is what the `+N more pinned` note is for.
+        # No page-local reorder: the cursor and the rows share the same axis.
         sections: dict[tuple[int, str], dict[tuple[int, str], list[CatalogEntry]]] = {}
-        for entry in sorted(self.visible_entries, key=self._group_key):
+        for entry in self.visible_entries:
             group = self._group_key(entry)
             buckets = sections.setdefault((group[0], group[1]), {})
             buckets.setdefault((group[2], group[3]), []).append(entry)
@@ -1286,19 +1304,27 @@ class SessionSidebar(Widget, can_focus=True):
             # opposite of what it says. A note about a section has to sit
             # inside it.
             last_pinned = -1
+            last_before_pinned = -1
             for index, (_kind, entry) in enumerate(rows):
-                if entry is not None and self._section_of(entry) == 0:
+                if entry is None:
+                    continue
+                entry_rank = self._section_of(entry)
+                if entry_rank == _RANK_PINNED:
                     last_pinned = index
-            # NO PINNED ENTRY ON THIS PAGE ⇒ the note goes where the `★ Pinned`
-            # heading would have been: the TOP of the window. The fallback used to
-            # be ``len(rows)``, which put it under whatever section happened to be
-            # last — under the peer rows' device, in the frame that filed this
-            # (design round 1, D10), where "+2 more pinned — scroll" reads as a
-            # claim about that device. That is the exact failure the comment above
-            # says this rule exists to prevent, reached by a new route: the peer
-            # sections are three chrome lines per device, so they are what can
-            # push the whole pinned tier off a full-height frame.
-            insert_at = last_pinned + 1 if last_pinned >= 0 else 0
+                elif entry_rank < _RANK_PINNED:
+                    last_before_pinned = index
+            # NO PINNED ENTRY ON THIS PAGE ⇒ place the note right where the
+            # `★ Pinned` heading would begin (after any visible `Temporary` or
+            # `Needs you` section, or at the top of the window when none sits
+            # above it). Never place it under a later section at the bottom.
+            insert_at = (
+                last_pinned + 1
+                if last_pinned >= 0
+                else (last_before_pinned + 1 if last_before_pinned >= 0 else 0)
+            )
+            if last_pinned == -1 and last_before_pinned >= 0:
+                rows.insert(insert_at, ("blank", None))
+                insert_at += 1
             rows.insert(insert_at, ("note:pinned-overflow", None))
         return tuple(rows)
 
@@ -1380,6 +1406,29 @@ class SessionSidebar(Widget, can_focus=True):
         if clean == self._asking:
             return
         self._asking = clean
+        if self._ranked_entries:
+            self.set_entries(self._ranked_entries)
+        self.refresh()
+
+    def set_attention_times(
+        self,
+        asks: dict[str, int],
+        notifications: dict[str, int],
+        urgent: dict[str, int] | None = None,
+    ) -> None:
+        """Only called on the fleet-index cadence; no per-row lookups on paint."""
+        urgent_times = urgent if urgent is not None else {}
+        if (asks, notifications, urgent_times) == (
+            self._ask_times,
+            self._notify_times,
+            self._urgent_times,
+        ):
+            return
+        self._ask_times = asks
+        self._notify_times = notifications
+        self._urgent_times = urgent_times
+        if self._ranked_entries:
+            self.set_entries(self._ranked_entries)
         self.refresh()
 
     def set_asks_total(self, total: int) -> None:
@@ -1435,12 +1484,17 @@ class SessionSidebar(Widget, can_focus=True):
         # OTHER presentation (and restore the exact flat order on `off`) without
         # a second catalogue read.
         self._ranked_entries = ranked
+        self._today = date.today()
         ordered = self._presentation_order(ranked)
         # A refresh between mouse-down and click must not change what was
         # pressed. Freeze the entire order until that gesture has completed.
         if self._pressed_id is not None:
             self._deferred = ordered
             return
+        # A read or a new pin can move the focused row across several pages.
+        # Follow a visible caret, but never undo a deliberate wheel scroll that
+        # took the reader away from it.
+        follow = self.has_focus and any(e.id == self.cursor_id for e in self.visible_entries)
         self.entries = ordered
         self._temporary_infos = self._read_temporary_infos(ordered)
         # Her id, read once per list build (see `session_picker.aida_row_id`)
@@ -1466,12 +1520,16 @@ class SessionSidebar(Widget, can_focus=True):
             adopted = self.current_id if any(e.id == self.current_id for e in ordered) else ""
             self.cursor_id = adopted or (ordered[0].id if ordered else "")
         self._offset = min(self._offset, max(0, len(ordered) - self.page_size))
+        if follow and not any(e.id == self.cursor_id for e in self.visible_entries):
+            self._reveal()
         # Re-resolve against the NEW order at the pointer's unchanged position:
         # a reorder under a resting pointer must relabel the row it is actually
         # over, not keep describing the session that moved away. Blanking it
         # instead left the affordance and description dark until the user
         # jiggled the mouse.
         self._set_hover(self._hover_y)
+        if self._pin_chord_id and not any(e.id == self._pin_chord_id for e in ordered):
+            self._pin_chord_id = ""
         # The footer chip re-resolves the same way: the ladder under a resting
         # pointer can move the chip's cells (the count, the paging facts, the
         # focus just changed). No repaint is forced here — the span moving is
@@ -1555,7 +1613,21 @@ class SessionSidebar(Widget, can_focus=True):
         self.current_id = session_id
         self._reveal_current()
 
-    def set_pins(self, ids: Sequence[str]) -> None:
+    def pin_chord_target(self) -> str:
+        """Keep a repeated chord on the same session, not the same screen cell.
+
+        Record intent BEFORE the worker starts. A move, click or focus change
+        while it writes must be able to cancel the repeat, not be overwritten
+        when the result arrives. Clicks never consult this target.
+        """
+        if not self._pin_chord_id:
+            self._pin_chord_id = self.hovered_id or (self.cursor_id if self.has_focus else "")
+        return self._pin_chord_id
+
+    def reset_pin_chord(self) -> None:
+        self._pin_chord_id = ""
+
+    def set_pins(self, ids: Sequence[str], *, toggled_id: str = "") -> None:
         """Replace the pinned-id set. Display-only; see `_display_rows`.
 
         Refreshes only on an actual change: this runs on every catalog poll,
@@ -1565,7 +1637,13 @@ class SessionSidebar(Widget, can_focus=True):
         pins = tuple(ids)
         if pins == self._pins:
             return
+        # Only our own chord can carry its target across the reorder. Re-hit-test
+        # hover and tooltip normally, even then: a click needs the NEW row.
+        repeat = self._pin_chord_id if toggled_id == self._pin_chord_id else ""
         self._pins = pins
+        if self._ranked_entries:
+            self.set_entries(self._ranked_entries)
+        self._pin_chord_id = repeat
         self.refresh()
 
     def set_subagent_total(self, total: int) -> None:
@@ -1577,11 +1655,7 @@ class SessionSidebar(Widget, can_focus=True):
 
     @property
     def hovered_id(self) -> str:
-        """The row under the pointer, or "".
-
-        Public because the app's pin chord resolves its target from hover
-        first, and must not reach into `_hover_id`.
-        """
+        """The row physically under the pointer, independent of repeated chords."""
         return self._hover_id
 
     def show_error(self, message: str) -> None:
@@ -1591,6 +1665,8 @@ class SessionSidebar(Widget, can_focus=True):
         self.refresh()
 
     def set_open(self, opened: bool) -> None:
+        if not opened:
+            self._pin_chord_id = ""
         if not opened and (self._pressed_id is not None or self._pressed_chip):
             # A gesture interrupted by the close is cancelled, not left primed:
             # the pin cell is protected by its row id being cleared here, but
@@ -1691,7 +1767,9 @@ class SessionSidebar(Widget, can_focus=True):
 
     def _age(self, entry: CatalogEntry) -> str:
         age = (
-            format_age(max(0, time.time() - entry.row.mtime)).replace(" ago", "")
+            format_age(
+                max(0, time.time() - (self._attention_time(entry) / 1000 or entry.row.mtime))
+            ).replace(" ago", "")
             if self.size.width >= 28
             else ""
         )
@@ -1722,6 +1800,7 @@ class SessionSidebar(Widget, can_focus=True):
             # underline is paint, and a re-derive under a resting pointer must
             # reach the frame.
             self._pins,
+            self._today,
             self.show_subagents,
             self._subagent_total,
             self._asks_total,
@@ -1730,6 +1809,7 @@ class SessionSidebar(Widget, can_focus=True):
             self._hub_total,
             self._hub_hover,
             self._notifications_total,
+            tuple(sorted(self._urgent_times.items())),
         )
 
     def refresh(
@@ -1865,6 +1945,8 @@ class SessionSidebar(Widget, can_focus=True):
         self._offset = max(min(self._offset, index), index - self.page_size + 1)
         while self._offset < index and index >= self._offset + self.page_size:
             self._offset += 1
+        if self._hover_y is not None:
+            self._set_hover(self._hover_y)
         self._sync_animation()
         self.refresh()
 
@@ -1962,6 +2044,7 @@ class SessionSidebar(Widget, can_focus=True):
         for _ in range(abs(delta)):
             if not self._page_once(-1 if delta < 0 else 1):
                 break
+        self._set_hover(self._hover_y)
         self._sync_animation()
         self.refresh()
 
@@ -2235,6 +2318,7 @@ class SessionSidebar(Widget, can_focus=True):
         return start <= column < end
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pin_chord_id = ""
         entry = self._entry_at(event.y)
         if entry is not None and event.button == 1:
             self._pressed_id = entry.id
@@ -2459,6 +2543,16 @@ class SessionSidebar(Widget, can_focus=True):
         """
         if entry is None:
             return None
+        # Keep the broad receipt available to navigation, but never advertise
+        # a successful wake over the retained failure the glyph is showing.
+        if (
+            entry.shows_completion_mark
+            and entry.completion_kind == "complete"
+            and not entry.human_token
+        ):
+            entry = replace(entry, unseen=False)
+        elif entry.human_kind and entry.human_kind != entry.completion_kind:
+            entry = replace(entry, completion_kind=entry.human_kind, completion_reason="")
         status = entry.status
         if entry.status_code == "wedged":
             status = _t_ss(_ss.tooltip_status_wedged(status=status, command=WEDGED_REMEDY_COMMAND))
@@ -2544,6 +2638,7 @@ class SessionSidebar(Widget, can_focus=True):
         # resting description survive the poll.
         changed = hover_id != self._hover_id
         if changed:
+            self._pin_chord_id = ""
             self._hover_since = time.monotonic() if hover_id else None
         if changed or self.tooltip != description:
             self._hover_id = hover_id
@@ -2589,6 +2684,8 @@ class SessionSidebar(Widget, can_focus=True):
                 self.refresh(Region(0, y, width, 1))
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
+        if (event.x, event.y) != (self._hover_x, self._hover_y):
+            self._pin_chord_id = ""
         # The row being LEFT, captured before `_set_hover` overwrites it.
         left = self._hover_y
         self._hover_x = event.x
@@ -2675,6 +2772,7 @@ class SessionSidebar(Widget, can_focus=True):
         tooltip.update(self.tooltip)
 
     def on_leave(self, event: events.Leave) -> None:
+        self._pin_chord_id = ""
         # The pointer left the list: drop both the affordance and the
         # description rather than leaving a row lit under an absent cursor.
         if self._hover_id or self._hover_y is not None or self._chip_hover:
@@ -2697,10 +2795,12 @@ class SessionSidebar(Widget, can_focus=True):
     def _scroll(self, direction: int) -> None:
         # Wheel moves the viewport, never the keyboard target. Match the live
         # app sensitivity rather than invent a second scrolling speed.
+        self._pin_chord_id = ""
         step = max(1, int(self.app.scroll_sensitivity_y))
         self._offset = max(
             0, min(max(0, len(self.entries) - self.page_size), self._offset + direction * step)
         )
+        self._set_hover(self._hover_y)
         self._sync_animation()
         self.refresh()
 
@@ -2828,20 +2928,27 @@ class SessionSidebar(Widget, can_focus=True):
                 )
                 continue
             if kind.startswith("header:"):
-                # The four section names, and nothing else: sections are built
+                # The section names, and nothing else: sections are built
                 # from rows and named by `_SECTION_NAMES` alone, so the kind IS
                 # the lookup key. (Peer sections used to smuggle a per-device
                 # label through this branch; remote rows now file under an
                 # ordinary section — see `_unpinned_rank`.)
                 # The ★ / ⌥ glyphs are the section's mark, shared with the row
                 # chips, so they stay outside the translated words.
-                glyph, heading = {
-                    "header:pinned": ("★ ", _ss.section_pinned),
-                    "header:active": ("", _ss.section_active),
-                    "header:previous": ("", _ss.section_previous),
-                    "header:subagent": ("⌥ ", _ss.section_subagent),
+                # Share the session-specific Older with the relay. The inbox
+                # adjective agrees with notifications, not sessions, in Urdu.
+                glyph, translate, heading = {
+                    "header:needs_you": ("", _t_ss, _ss.section_needs_you),
+                    "header:pinned": ("★ ", _t_ss, _ss.section_pinned),
+                    "header:unread": ("", _t_ss, _ss.section_unread),
+                    "header:running": ("", _t_ss, _ss.section_running),
+                    "header:today": ("", _inbox_t, _inbox_keys.group_today),
+                    "header:yesterday": ("", _inbox_t, _inbox_keys.group_yesterday),
+                    "header:week": ("", _t_ss, _ss.section_week),
+                    "header:older": ("", _t_list, _relay_keys.list_section_older),
+                    "header:subagent": ("⌥ ", _t_ss, _ss.section_subagent),
                 }[kind]
-                label = f"{glyph}{_t_ss(heading())}"
+                label = f"{glyph}{translate(heading())}"
                 result.append(
                     truncate_cells(label, width).ljust(width),
                     style=theme_mod.semantic_color("muted"),
@@ -2965,15 +3072,15 @@ class SessionSidebar(Widget, can_focus=True):
             mark, ink = row_state_mark(entry.row, self._frame)
             special = self._special_mark(entry)
             asking = self._asking_mark(entry)
+            has_urgent = self._urgent_time(entry) > 0
+            error_completion = (
+                entry.shows_completion_mark
+                and (entry.human_kind or entry.completion_kind) == "error"
+            )
             if special is not None:
                 # A subagent row has no live state to displace; see
                 # `_special_mark`.
                 mark, ink = special
-            elif asking is not None:
-                # An outstanding queued ask: the user owes an answer the agent
-                # has already stopped waiting for. See `_asking_mark` for where
-                # it sits in the urgency ladder.
-                mark, ink = asking
             elif requested and self._requested_spinning():
                 # Same ink a busy row's spinner uses (``row_state_mark``), so one
                 # spinner means one thing everywhere in the list.
@@ -2981,6 +3088,12 @@ class SessionSidebar(Widget, can_focus=True):
                 # notice gets a spinner ON THE ROW, where the eye is. The
                 # footer "Opening…" stays as the textual counterpart.
                 mark, ink = SPINNER_FRAMES[self._frame % len(SPINNER_FRAMES)], "accent"
+            elif asking is not None:
+                mark, ink = asking
+            elif (
+                has_urgent and not entry.running and not entry.row.pending and not error_completion
+            ):
+                mark, ink = HIGH_NOTIFY_MARKER, "chip-warning"
             elif entry.shows_completion_mark and entry.row.background_work:
                 # The completion mark stands aside for the work (next branch),
                 # but the ladder ranks `attached` above the `⇉` rung, so an
@@ -2991,7 +3104,9 @@ class SessionSidebar(Widget, can_focus=True):
                 # parked wait, the wedged mark) is kept.
                 if mark == ATTACHED_MARKER:
                     mark, ink = DELEGATING_MARKER, "accent"
-            elif entry.shows_completion_mark and not entry.row.background_work:
+            elif entry.shows_completion_mark and (
+                entry.human_token or entry.completion_kind != "complete"
+            ):
                 # PRESENT WORK OUTRANKS THE LAST OUTCOME (operator report,
                 # 2026-11-07): an unread completion on a parent whose subagent or
                 # job is still running said "finished" over work that was not,
@@ -3016,12 +3131,49 @@ class SessionSidebar(Widget, can_focus=True):
                 # held 41 interrupted and zero errors — so the shared `✗` meant
                 # the failure mark had, in practice, only ever been wrong.
                 mark, ink = COMPLETION_MARKERS.get(
-                    entry.completion_kind, COMPLETION_MARKERS["complete"]
+                    entry.human_kind or entry.completion_kind, COMPLETION_MARKERS["complete"]
                 )
-            line.append(f"{mark or ' '} ", style=theme_mod.semantic_color(ink))
+            count = self._ask_count(entry)
+            # Keep the count with its question glyph. A bare digit by the age
+            # would read as part of the time, especially on a narrow terminal.
+            inline_count = str(count) if count and mark == ASK_MARKER else ""
+            line.append(f"{mark or ' '}", style=theme_mod.semantic_color(ink))
+            line.append(inline_count + " ", style=theme_mod.semantic_color("muted"))
             age, alarm = self._row_meta(entry, width)
             age_cells = cell_len(age)
-            title_width = max(1, width - _ROW_PREFIX_CELLS - (age_cells + 1 if age else 0))
+            # Supplementary marks never borrow the state cell (also patched
+            # in place by the spinner). Reserve space before cropping the title.
+            ask_count_prefix = f" {count}" if count and not inline_count else ""
+            ask_glyph_trail = (
+                ASK_MARKER
+                if (count and not inline_count)
+                or (entry.row.is_remote and self._has_open_ask(entry) and mark != ASK_MARKER)
+                else ""
+            )
+            ask = (
+                f"{ask_count_prefix}{ask_glyph_trail}"
+                if ask_count_prefix
+                else (f" {ask_glyph_trail}" if ask_glyph_trail else "")
+            )
+            urgent_trail = (
+                f" {HIGH_NOTIFY_MARKER}" if has_urgent and mark != HIGH_NOTIFY_MARKER else ""
+            )
+            failure_visible = mark == COMPLETION_MARKERS["error"][0]
+            dot = (
+                " •"
+                if (entry.human_token and not failure_visible)
+                or (self._notify_time(entry) and not has_urgent)
+                else ""
+            )
+            suffix_cells = cell_len(inline_count + ask + urgent_trail + dot)
+            title_width = width - _ROW_PREFIX_CELLS - (age_cells + 1 if age else 0) - suffix_cells
+            # On narrow terminals inside `Needs you`, drop trailing age first
+            # before squeezing the title below 10 cells or shedding reason marks.
+            if age and self._section_of(entry) == _RANK_NEEDS_YOU and title_width < 10:
+                age = ""
+                age_cells = 0
+                title_width = width - _ROW_PREFIX_CELLS - suffix_cells
+            title_width = max(1, title_width)
             # A subagent row is identified by what it was delegated to do
             # ("label · role"), not by the session name the runtime generated
             # for it. `sub_title` already degrades to either half alone, and
@@ -3041,6 +3193,16 @@ class SessionSidebar(Widget, can_focus=True):
                 # to `sub_title` itself.
                 title = _strip_dangling_separator(title)
             line.append(title)
+            if ask_glyph_trail:
+                if ask_count_prefix:
+                    line.append(ask_count_prefix, style=theme_mod.semantic_color("muted"))
+                else:
+                    line.append(" ")
+                line.append(ask_glyph_trail, style=theme_mod.semantic_color("chip-warning"))
+            if urgent_trail:
+                line.append(urgent_trail, style=theme_mod.semantic_color("chip-warning"))
+            if dot:
+                line.append(dot, style=theme_mod.semantic_color("accent"))
             line.pad_right(max(0, width - line.cell_len - age_cells))
             line.append(age, style=theme_mod.semantic_color("warning" if alarm else "dim"))
             result.append_text(line)

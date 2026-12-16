@@ -665,19 +665,21 @@ class SeenUrlLedger:
 
 
 class SnapshotDiffLedger:
-    """Recent multi-line MCP snapshot lines already shown in one session's context.
+    """Most recent multi-line MCP snapshot lines already shown in one session's context.
 
     Mirrors :class:`SeenUrlLedger` for non-search, non-JSON structured snapshot
     tools (accessibility/UI trees, DOM listings, table dumps, status listings).
-    Holding the last ``max_history`` snapshots per tool allows repeated calls —
-    including alternating between two views — to emit only the header and
-    changed/new lines at tool-result creation time with zero cached-prefix
-    invalidation. Dropped automatically on compaction and session disposal via
+    Holding strictly the immediately preceding snapshot per tool
+    (``MAX_HISTORY_PER_TOOL = 1``) avoids multi-view oscillation
+    (``View A -> Dialog B -> View A``) hiding live controls/coordinates against
+    a stale pre-dialog view, while still collapsing consecutive identical polls
+    and same-view non-coordinate updates with zero cached-prefix invalidation.
+    Dropped automatically on compaction and session disposal via
     :meth:`McpManager.forget_seen_urls`.
     """
 
     MAX_TOOLS_DEFAULT = 16
-    MAX_HISTORY_PER_TOOL = 2
+    MAX_HISTORY_PER_TOOL = 1
     MAX_LINES_PER_SNAPSHOT = 2_048
 
     def __init__(
@@ -733,6 +735,11 @@ class SnapshotDiffLedger:
         self._entries[tool_key] = (header, exact_hash, history)
         while len(self._entries) > self._max_tools:
             del self._entries[next(iter(self._entries))]
+
+    def clear(self, tool_key: str) -> None:
+        """Drop recorded history for ``tool_key`` when an intervening snapshot breaks adjacency."""
+        if tool_key:
+            self._entries.pop(tool_key, None)
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -824,27 +831,35 @@ def format_mcp_result(
             text = formatted.text
             if seen_urls is not None:
                 seen_urls.record(url for url in shown if url in text)
-            if use_snapshot_diff and snapshot_diffs is not None and len(recorded_snapshots) == 1:
-                was_truncated = bool(truncation_flag and truncation_flag[0])
-                snap_header, snap_lines, exact_hash = recorded_snapshots[0]
-                if not was_truncated:
-                    snapshot_diffs.record(
-                        snapshot_key,
-                        snap_header,
-                        snap_lines,
-                        exact_hash=exact_hash,
-                    )
+            if use_snapshot_diff and snapshot_diffs is not None:
+                if len(recorded_snapshots) == 1:
+                    was_truncated = bool(truncation_flag and truncation_flag[0])
+                    snap_header, snap_lines, exact_hash = recorded_snapshots[0]
+                    if not was_truncated:
+                        snapshot_diffs.record(
+                            snapshot_key,
+                            snap_header,
+                            snap_lines,
+                            exact_hash=exact_hash,
+                        )
+                    else:
+                        # Only record lines that actually survived inline before
+                        # spill/truncation, and never allow truncated snapshots to
+                        # match future exact-duplicate receipts.
+                        visible = {line for line in text.splitlines() if line.strip()}
+                        snapshot_diffs.record(
+                            snapshot_key,
+                            snap_header,
+                            (line for line in snap_lines if line in visible),
+                            exact_hash=None,
+                        )
                 else:
-                    # Only record lines that actually survived inline before
-                    # spill/truncation, and never allow truncated snapshots to
-                    # match future exact-duplicate receipts.
-                    visible = {line for line in text.splitlines() if line.strip()}
-                    snapshot_diffs.record(
-                        snapshot_key,
-                        snap_header,
-                        (line for line in snap_lines if line in visible),
-                        exact_hash=None,
-                    )
+                    # An intervening non-error call to this snapshot tool produced an
+                    # ineligible snapshot (e.g. a small modal dialog < 1,500 chars or
+                    # < 20 lines). Evict the prior entry so the next call compares
+                    # strictly against the immediately preceding result, never a stale
+                    # pre-dialog snapshot.
+                    snapshot_diffs.clear(snapshot_key)
         return formatted
 
 

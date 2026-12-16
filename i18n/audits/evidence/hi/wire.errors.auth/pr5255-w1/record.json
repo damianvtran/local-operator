@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "audit_id": "pr5255-w1",
+  "audit_kind": "wave1-verified",
+  "pr": "damianvtran/local-operator#5255",
+  "locale": "hi",
+  "namespace": "wire.errors.auth",
+  "date": "2026-12-14",
+  "commit": "a13eab62ed26",
+  "merge_base": "cfa296b55882",
+  "auditor": {
+    "agent": "independent i18n-auditor",
+    "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+    "model": "anthropic/claude-opus-4-6",
+    "date": "2026-12-14",
+    "fallback_used": false,
+    "independent_from_translator": true
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+    "model": "anthropic/claude-opus-4-6",
+    "date": "2026-12-14",
+    "fallback_used": false
+  },
+  "source_sha256": "b684f0815f239f834041ca8572e96cc643946a1eb7a365f4283e58e5c4771e20",
+  "context_sha256": null,
+  "target_sha256": "253475dbba4b54e4e5fef61bc92c27d12d2b9e9609873b1cdf581100a3427823",
+  "input_paths": {
+    "en": "local_operator/i18n/catalogues/en/wire.errors.auth.json",
+    "context": null,
+    "target": "local_operator/i18n/catalogues/hi/wire.errors.auth.json"
+  },
+  "keys_audited": 4,
+  "status": "passed",
+  "verdict": "passed",
+  "result": "clean-with-findings",
+  "unresolved_blocker_major_count": 0,
+  "severity_counts": {
+    "BLOCKER": 0,
+    "MAJOR": 0,
+    "MINOR": 0,
+    "NIT": 1
+  },
+  "finding_ids": [
+    "AUD-hi-2"
+  ],
+  "findings": [
+    {
+      "id": "AUD-hi-2",
+      "severity": "NIT",
+      "locale": "hi",
+      "namespace": "wire.errors.auth",
+      "key": "wire.errors.auth.key_rejected",
+      "current": "प्रोवाइडर ने इस API कुंजी को अस्वीकार कर दिया। प्रोवाइडर डैशबोर्ड पर टाइपो, अतिरिक्त स्पेस, निरस्तीकरण या खाते की बिलिंग और अनुमतियाँ जाँचें, फिर दोबारा कोशिश करें।",
+      "problem": "'निरस्तीकरण' ('revocation') is slightly heavy Sanskritisation relative to hi.md's everyday Hindi preference (also echoed in wire.providers.connect.key_rejected_cta).",
+      "replacement": "प्रोवाइडर ने इस API कुंजी को अस्वीकार कर दिया। प्रोवाइडर डैशबोर्ड पर टाइपो, अतिरिक्त स्पेस, कुंजी रद्द होने या खाते की बिलिंग और अनुमतियाँ जाँचें, फिर दोबारा कोशिश करें।"
+    }
+  ],
+  "checks": {
+    "pytest_i18n_manifest_and_es_pins": true,
+    "check_py_catalogues_only": true,
+    "runtime_render_and_hygiene": true
+  },
+  "note": "Independent audit of hi/wire.errors.auth (1 added, 3 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): passed, 0 blocker/major, 1 nit (AUD-hi-2 Sanskritised 'निरस्तीकरण' in key_rejected)."
+}

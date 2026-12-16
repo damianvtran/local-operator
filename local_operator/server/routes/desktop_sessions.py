@@ -138,7 +138,7 @@ from local_operator.server.utils.store_failures import (
     sqlite_store_failure,
     store_failure,
 )
-from local_operator.session import open_trace, transcript_index
+from local_operator.session import checklist, compression, open_trace, transcript_index
 from local_operator.session.attached import RuntimeUnresponsiveError
 from local_operator.session.attention import (
     BULK_RECEIPT_SESSION_ID_PATTERN,
@@ -161,6 +161,7 @@ from local_operator.session.condensed_reader import (
     SPAN_MIN_MAX_BYTES,
 )
 from local_operator.session.errors import (
+    ApprovalDetailReviewRequired,
     MoveIndeterminate,
     OperatorAuthorityRequired,
     SessionStoreUnavailable,
@@ -170,6 +171,7 @@ from local_operator.session.frontend_state import (
     SlashResult,
     sync_wire_payload,
 )
+from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
 from local_operator.session.index_prewarm import start_session_warm
 from local_operator.session.inline_ui import inline_ui_opt_in
 from local_operator.session.remote_open import PeerSessionUnresolved
@@ -752,6 +754,7 @@ class Seen(Input):
     # A durable completion UUID is the only admission: timestamps or a caller's
     # runtime epoch could accidentally acknowledge a later, unseen outcome.
     completion_token: RequestID
+    human: StrictBool = False
 
 
 class Notified(Input):
@@ -1456,6 +1459,9 @@ class Prompt(Input):
     # ``input_mode``/``input_path``) and the consequence is the same for all
     # of them.
     audio: list[Audio] = Field(default_factory=list, max_length=1)
+    # Opaque capabilities only. Kept off the model/attach frame, but part
+    # of a dictated send's retry identity just like the recording itself.
+    stt_receipt_ids: list[str] = Field(default_factory=list)
     mode: Literal["prompt", "steer"] = "prompt"
     # SILENT INPUT METADATA (see ``harness.types.Message.input_mode``): how the
     # user produced this send, and the route slot beside it. The enum is
@@ -1499,6 +1505,8 @@ class Prompt(Input):
         #   dump: it is part of the retry identity, like ``input_mode``.
         data = handler(self)
         if isinstance(data, dict):
+            if not data.get("stt_receipt_ids"):
+                data.pop("stt_receipt_ids", None)
             if data.get("delivery") is None:
                 data.pop("delivery", None)
             if data.get("inline_ui") is False:
@@ -1554,7 +1562,9 @@ class Prompt(Input):
 
 class Command(Input):
     request_id: RequestID
-    command: str = Field(pattern=r"^/?[A-Za-z]+$", max_length=64)
+    command: str = Field(
+        pattern=r"^(?:/?[A-Za-z]+|goal-(?:edit|start|stop|finish|dismiss))$", max_length=64
+    )
     args: str = Field(default="", max_length=200_000)
     images: list[Image] = Field(default_factory=list, max_length=8)
     #: Capability marker, not authority (team-bridge-egress.md: "bridge_ack"): set by a desktop
@@ -1924,7 +1934,9 @@ async def _remote_lifecycle(
     )
 
 
-async def _remote_receipt(request: Request, session_id: str, token: str) -> dict[str, Any] | None:
+async def _remote_receipt(
+    request: Request, session_id: str, token: str, *, human: bool = False
+) -> dict[str, Any] | None:
     """Clear a read receipt on the OWNER when the row is a peer's, else ``None``.
 
     ``None`` means "this device's session", and the caller keeps its existing cold
@@ -1955,7 +1967,7 @@ async def _remote_receipt(request: Request, session_id: str, token: str) -> dict
         return None
     device_id, device_name = owner
     result = await asyncio.to_thread(
-        receipt_on_owner, host_root, session_id, token=token, peer=device_id
+        receipt_on_owner, host_root, session_id, token=token, peer=device_id, human=human
     )
     if result.get("ok"):
         state = result.get("state")
@@ -3232,14 +3244,12 @@ async def search_sessions(
 ):
     """Past conversations matching ``q`` by name, id, or what was SAID in them.
 
-    The same search the CLI's ``/resume`` picker runs, through the one
-    implementation the picker and the phone daemon share
-    (``session_search.search_store``): name and id as exact case-insensitive
-    substrings over the haystack the row is RENDERED with, plus the cached body
-    digest index for an exact conversation match, plus a bounded soft tier
-    (prefix, word-order, edit distance <= 2 on words of 4+ characters) when the
-    query is not already precisely answered. Results come back best-first with
-    the tier and the reason attached.
+    ``session_search.search_store`` ranks the whole visible store before
+    applying ``limit``. It searches titles, ids, past names and conversation
+    text, including related word forms, reordered terms and conservative typo
+    matches. Indexed later turns supplement the opening digest as background
+    indexing catches up. Results come back best-first; the coarse match tier
+    and body marker explain each hit rather than defining a client-side sort.
 
     **Declared BEFORE ``/v1/desktop/sessions/{session_id}``** and that order is
     load-bearing: FastAPI matches routes in declaration order, so a parent route
@@ -3247,10 +3257,8 @@ async def search_sessions(
     snapshot of a session literally named "search" (a 404, in practice) instead
     of an answer.
 
-    The scan and the index build run off the event loop — they read every
-    session directory's head and one cache file — while ``q`` is bounded at 256
-    characters because the query is only ever a user's typing, and an unbounded
-    one would be projected into every digest comparison.
+    The scan and index lookup run off the event loop. ``q`` is bounded at 256
+    characters because the query is projected into every digest comparison.
 
     ``include_archived`` defaults FALSE and the default is the contract: an
     archived conversation is not a search result, which is why the archive had
@@ -5373,6 +5381,23 @@ async def supplement_document(session_id: str, digest: AttachmentDigest, request
     )
 
 
+async def _claim_stt(
+    request: Request, session_id: str, body: Prompt, *, replay: bool = False
+) -> None:
+    # Run only AFTER the local owner accepted the turn. The receipt store binds
+    # once; failed bookkeeping can never turn an accepted send into a refusal.
+    try:
+        await run_interactive(
+            request.app,
+            receipts(request).claim_stt,
+            session_id,
+            body.stt_receipt_ids,
+            replay=replay,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("could not bind desktop transcription receipt", exc_info=True)
+
+
 @router.post(
     "/v1/desktop/sessions/{session_id}/messages", response_model=CRUDResponse[MessageAdmission]
 )
@@ -5525,6 +5550,8 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             **inline_ui_opt_in(inline_ui),
                         )
                         admitted = True
+                        if body.stt_receipt_ids and getattr(bridge, "remote_row", None) is None:
+                            await _claim_stt(request, session_id, body)
                         # Admission can bind a cold viewer while an event
                         # subscription is already open. Apply its still-live
                         # lease in the background so HTTP 200 never stalls up
@@ -5540,13 +5567,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             "detail": detail,
                         }
 
-                    return reply(
-                        await receipts(request).run_prompt(
-                            session_id + ":" + body.request_id,
-                            body.model_dump(),
-                            admit,
-                        )
+                    result = await receipts(request).run_prompt(
+                        session_id + ":" + body.request_id,
+                        body.model_dump(),
+                        admit,
                     )
+                    # A cached admission (including a prior busy spool) skips
+                    # the callback. Repair only its unfinished local handoff.
+                    if (
+                        result.get("replayed")
+                        and body.stt_receipt_ids
+                        and getattr(bridge, "remote_row", None) is None
+                    ):
+                        await _claim_stt(request, session_id, body, replay=True)
+                    return reply(result)
             except ConnectionError as error:
                 # THE OWNER IS ALIVE AND DID NOT ACKNOWLEDGE IN TIME: QUEUE, NEVER
                 # REFUSE. Both busy arms land here -- ``RuntimeUnresponsiveError``
@@ -5563,12 +5597,16 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 busy_error = error
 
                 async def spool(inline_ui: bool) -> dict[str, Any]:
-                    return await _queue_or_refuse(
+                    result = await _queue_or_refuse(
                         request,
                         session_id,
                         body.model_copy(update={"inline_ui": inline_ui}),
                         busy_error,
                     )
+                    # Only a live LOCAL inbox can return a queued receipt.
+                    if body.stt_receipt_ids:
+                        await _claim_stt(request, session_id, body)
+                    return result
 
                 queued = await receipts(request).run_prompt(
                     session_id + ":" + body.request_id, body.model_dump(), spool
@@ -5577,6 +5615,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                if (
+                    queued.get("replayed")
+                    and queued.get("status") == "queued"
+                    and body.stt_receipt_ids
+                ):
+                    await _claim_stt(request, session_id, body, replay=True)
                 _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:
@@ -5793,7 +5837,12 @@ async def command(session_id: str, body: Command, request: Request):
     before the receipt is claimed, so a refused command leaves no receipt row for
     the client's retry against the successor to trip over.
     """
-    spec = slash_command_for("/" + body.command.removeprefix("/"))
+    # These private verbs inherit /goal's authorization, sealed-session guard
+    # and receipt journal. Never send their arguments to a prose slash command.
+    goal_receipt = GOAL_CONTROL_RECEIPTS.get(body.command)
+    if goal_receipt and (body.images or body.bridge_ack):
+        raise HTTPException(422, {"code": "goal_invalid"})
+    spec = slash_command_for("/goal" if goal_receipt else "/" + body.command.removeprefix("/"))
     if spec is None or not spec.desktop_destination:
         raise HTTPException(422, _wd.unknown_command().envelope())
     if spec.name == "credential" and body.args:
@@ -6022,9 +6071,29 @@ async def command(session_id: str, body: Command, request: Request):
                 )
             else:
                 outcome = await bridge.remote.route_shared_slash(
-                    spec.name, body.args, images=slash_images
+                    body.command if goal_receipt else spec.name, body.args, images=slash_images
                 )
-            if outcome is None or outcome.get("kind") == "noop":
+            if goal_receipt:
+                # An older owner may return a noop, or a different receipt. No
+                # native fallback and no submit unless the exact Start succeeded.
+                control = SlashResult.model_validate(outcome or {})
+                payload = goal_control_payload(body.command, body.args)
+                if control.kind != "error" and (
+                    control.kind != "notice"
+                    or control.style != "info"
+                    or control.data.get("type") != goal_receipt
+                    or payload is None
+                    or (
+                        body.command == "goal-start"
+                        and (control.data.get("request"), control.data.get("stored"))
+                        != (payload[1], payload[1])
+                    )
+                ):
+                    control = SlashResult(kind="error", data={"code": "goal_edit_unavailable"})
+                if control.kind == "error" or body.command != "goal-start":
+                    _bump_list_epoch(pool)
+                    return {"command": body.command, "result": control.model_dump(mode="json")}
+            elif outcome is None or outcome.get("kind") == "noop":
                 return {"command": spec.name, "result": native_action(spec, session_id, body.args)}
             outcome = SlashResult.model_validate(outcome)
             result = outcome.model_dump(mode="json")
@@ -6092,7 +6161,7 @@ async def command(session_id: str, body: Command, request: Request):
                     "duplicate": admission.duplicate,
                 }
             _bump_list_epoch(pool)
-            return {"command": spec.name, "result": result}
+            return {"command": body.command if goal_receipt else spec.name, "result": result}
 
         receipt_outcome = await receipts(request).run(receipt_key, body.model_dump(), execute)
         if receipt_outcome.get("__generation_moved__"):
@@ -6729,15 +6798,10 @@ async def answer(session_id: str, body: Answer, request: Request):
                 question_index=body.question_index,
                 deadline=deadline,
             )
-        except OperatorAuthorityRequired as error:
-            # BEFORE the ``RuntimeError`` arm below, which would otherwise
-            # swallow this as "no longer pending" — the opposite of the truth:
-            # the card is STILL PARKED, waiting for a console that may approve
-            # it, and this caller is not one (agent review round 1 R1-2, QA Q1:
-            # the route answered 409 "no longer pending" while the card was
-            # still on screen, so the operator's next move was to stop looking
-            # for it). ``still_pending`` says so in a field rather than only in
-            # prose, and the copy names the remedies.
+        except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
+            # These refusals arrive after the owner reads the answer, but it
+            # has not settled the card. Keep it answerable instead of falling
+            # through to the 409 for a gate that actually went away.
             raise HTTPException(
                 422,
                 _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
@@ -6803,14 +6867,20 @@ async def seen(session_id: str, body: Seen, request: Request):
         # A PEER'S ROW IS CLEARED ON THE OWNER — the operator-reported defect this
         # branch exists for (see ``_remote_receipt``) — and the local cold path
         # below stays byte-identical for local ids.
-        forwarded = await _remote_receipt(request, session_id, body.completion_token)
+        forwarded = await _remote_receipt(
+            request, session_id, body.completion_token, human=body.human
+        )
         if forwarded is not None:
             _bump_list_epoch(host(request))
             return reply(forwarded)
-        return reply(await host(request).acknowledge_attention(session_id, body.completion_token))
+        return reply(
+            await host(request).acknowledge_attention(
+                session_id, body.completion_token, human=body.human
+            )
+        )
 
 
-class SeenItem(Input):
+class SeenItem(Seen):
     """One completion the caller RENDERED, named by session id and token.
 
     Both halves are identity, not content: the id selects a session (the
@@ -6822,7 +6892,6 @@ class SeenItem(Input):
     """
 
     session_id: Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
-    completion_token: RequestID
 
 
 class SeenMany(Input):
@@ -6868,7 +6937,7 @@ async def seen_many(body: SeenMany, request: Request):
     # are false about it (see ``receipts_refusal``).
     async with errors(request, receipts_refusal):
         result = await host(request).acknowledge_attention_many(
-            [(item.session_id, item.completion_token) for item in body.items]
+            [(item.session_id, item.completion_token, item.human) for item in body.items]
         )
         return CRUDResponse(status=200, message="Completion receipts marked read.", result=result)
 
@@ -6912,6 +6981,43 @@ async def replace_tags(body: TagRegistry, request: Request):
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+
+
+async def _checklist_target(request: Request, session_id: str) -> pathlib.Path:
+    # No bridge: viewing/ticking an old list must not start a turn or wake a
+    # runtime. In particular a peer's row cannot fall back to a local file.
+    kind, directory = await host(request).files_target(session_id)
+    if kind == "peer":
+        raise HTTPException(409, {"code": "session_is_remote"})
+    if directory is None:
+        raise KeyError(session_id)
+    return directory
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/checklist", response_model=CRUDResponse[checklist.State]
+)
+async def session_checklist(session_id: str, request: Request):
+    async with errors(request):
+        directory = await _checklist_target(request, session_id)
+        try:
+            return reply(await asyncio.to_thread(checklist.read, directory))
+        except OSError:
+            raise HTTPException(503, {"code": "checklist_unavailable"}) from None
+
+
+@router.put(
+    "/v1/desktop/sessions/{session_id}/checklist", response_model=CRUDResponse[checklist.State]
+)
+async def change_checklist(session_id: str, body: checklist.Change, request: Request):
+    async with errors(request):
+        directory = await _checklist_target(request, session_id)
+        try:
+            return reply(await asyncio.to_thread(checklist.update, directory, body))
+        except checklist.Conflict:
+            raise HTTPException(409, {"code": "checklist_conflict"}) from None
+        except (OSError, compression.ArchiveError):
+            raise HTTPException(503, {"code": "checklist_unavailable"}) from None
 
 
 @router.put("/v1/desktop/sessions/{session_id}/tags", response_model=CRUDResponse[dict[str, Any]])

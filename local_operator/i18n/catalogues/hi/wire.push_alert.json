@@ -1,3 +1,12 @@
 {
-  "wire.push_alert.attention_count": "{total, plural, one {{count} बातचीत को आपका इंतज़ार है} other {{count} बातचीतों को आपका इंतज़ार है}}"
+  "wire.push_alert.attention_count": "{total, plural, one {{count} बातचीत को आपका इंतज़ार है} other {{count} बातचीतों को आपका इंतज़ार है}}",
+  "wire.push_alert.body_approval_detail": "स्वीकृति चाहिए: {detail}",
+  "wire.push_alert.body_approval_empty": "स्वीकृति चाहिए। जाँचकर अनुमति देने के लिए खोलें।",
+  "wire.push_alert.body_ask_detail": "सवाल प्रतीक्षा में: {detail}",
+  "wire.push_alert.body_ask_empty": "सवाल प्रतीक्षा में है। जवाब देने के लिए खोलें।",
+  "wire.push_alert.body_error_detail": "त्रुटि: {detail}",
+  "wire.push_alert.body_error_empty": "त्रुटि के साथ रुका। जाँचने या फिर कोशिश करने के लिए खोलें।",
+  "wire.push_alert.body_urgent_detail": "अत्यावश्यक: {detail}",
+  "wire.push_alert.body_urgent_empty": "अत्यावश्यक अपडेट। देखने के लिए खोलें।",
+  "wire.push_alert.body_urgent_private": "किसी एजेंट से अत्यावश्यक अपडेट"
 }

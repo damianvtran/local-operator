@@ -254,9 +254,39 @@ async def test_claude_subscription_leg_sends_the_oauth_shape(monkeypatch) -> Non
     assert body["system"][0]["text"] == anthropic.CLAUDE_CODE_IDENTITY
     assert response.auth_mode == "subscription"
     assert response.cost is not None
-    assert response.cost.basis.endswith("API equivalent; drawn from Claude extra usage")
+    assert not response.extra_usage
+    assert response.cost.basis.endswith("API equivalent")
     # Live usage: 13,501 in / 669 out at claude-haiku-5-5 + one $0.01 search.
     assert response.cost.usd == pytest.approx(0.01 + 13_501 * 0.1e-6 + 669 * 0.5e-6, abs=1e-6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect", [False, True])
+async def test_claude_search_requires_direct_overage_evidence(monkeypatch, redirect) -> None:
+    _creds(monkeypatch, oauth={"anthropic"})
+    payload = _fixture("anthropic_subscription_live.json")
+
+    def serve(request):
+        if redirect and request.url.host == "api.anthropic.com":
+            return httpx.Response(307, headers={"location": "https://other.invalid/search"})
+        return httpx.Response(
+            200,
+            json=payload,
+            headers={
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-overage-status": "allowed",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(serve), follow_redirects=True
+    ) as http:
+        response = await anthropic.search(
+            http, None, WebSearchSettings(claude_subscription_search=True), QUERY, 5
+        )
+    assert response.sources and response.cost is not None
+    assert response.extra_usage is (not redirect)
+    assert ("drawn from Claude extra usage" in response.cost.basis) is (not redirect)
 
 
 @pytest.mark.asyncio

@@ -27,9 +27,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import unicodedata
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, NewType, TypedDict
+from urllib.parse import urlsplit
 
 # WHY the two imports differ from the branch's original pair: ``quote`` /
 # ``unquote`` left with #2856 (durable refs no longer carry display labels, so
@@ -91,6 +95,45 @@ __all__ = [
     "validate_vault_items",
     "parse_vault_item_pills",
     "format_vault_item_hints",
+    "CROSSING_REQUEST_ID_PATTERN",
+    "CROSSING_OUTBOUND_APPROVAL_ID_PATTERN",
+    "CROSSING_INBOUND_APPROVAL_ID_PATTERN",
+    "CROSSING_TENANT_ID_PATTERN",
+    "CROSSING_OUTBOUND_POLICIES",
+    "CROSSING_INBOUND_POLICIES",
+    "CROSSING_REQUEST_MODES",
+    "CROSSING_REQUEST_DIRECTIONS",
+    "CROSSING_REQUEST_STATUSES",
+    "CROSSING_CHANNEL_STATUSES",
+    "CROSSING_OUTBOUND_APPROVAL_STATUSES",
+    "CROSSING_INBOUND_APPROVAL_STATUSES",
+    "CROSSING_REFRESH_EVENT_TYPES",
+    "ConnectedTenantView",
+    "ConversationCrossingFields",
+    "ParticipantCrossingFields",
+    "UnreadSummaryCrossingFields",
+    "OutboundApprovalPending",
+    "BridgeCrossingSummaryView",
+    "BridgeCrossingCandidateTenantView",
+    "BridgeCrossingRequestView",
+    "BridgeCrossingRequestsView",
+    "BridgeCrossingChannelView",
+    "BridgeCrossingChannelsView",
+    "BridgeCrossingDisconnectView",
+    "BridgeOutboundApprovalView",
+    "BridgeOutboundApprovalsView",
+    "BridgeInboundApprovalView",
+    "BridgeInboundApprovalsView",
+    "crossing_enabled_from_status",
+    "crossing_unread_counts",
+    "parse_conversation_crossing",
+    "parse_participant_crossing",
+    "parse_outbound_approval_pending",
+    "is_outbound_approval_pending",
+    "parse_avatar_version",
+    "format_external_organization",
+    "remember_external_tenant_name",
+    "lookup_external_tenant_name",
 ]
 
 #: The minted conversation-id family: ``bcv_`` + 8..64 lowercase base36 chars.
@@ -256,6 +299,46 @@ RECEIPT_ACK_TARGETS = ("read", "blocked")
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _CANONICAL_DECIMAL = re.compile(r"^(0|[1-9][0-9]*)$")
 
+#: Team Bridge Crossing minted id families and closed vocabularies (RFC §3-§5,
+#: agent-server PR #745). Shared across the client, desktop routes, and agent
+#: tool so path interpolation and wire parsing use one definition.
+CROSSING_REQUEST_ID_PATTERN = r"^bcr_[0-9A-Za-z_-]{8,64}$"
+CROSSING_OUTBOUND_APPROVAL_ID_PATTERN = r"^boa_[0-9A-Za-z_-]{8,64}$"
+CROSSING_INBOUND_APPROVAL_ID_PATTERN = r"^bia_[0-9A-Za-z_-]{8,64}$"
+CROSSING_TENANT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+_CROSSING_TENANT_ID_RE = re.compile(CROSSING_TENANT_ID_PATTERN)
+
+CROSSING_OUTBOUND_POLICIES = ("approval_required", "auto_send")
+CROSSING_INBOUND_POLICIES = ("auto_engage", "approval_required")
+CROSSING_REQUEST_MODES = ("new_channel", "existing_channel")
+CROSSING_REQUEST_DIRECTIONS = ("incoming", "outgoing", "all")
+CROSSING_REQUEST_STATUSES = (
+    "pending",
+    "accepted",
+    "declined",
+    "withdrawn",
+    "expired",
+    "canceled",
+)
+CROSSING_CHANNEL_STATUSES = ("open", "archived")
+CROSSING_OUTBOUND_APPROVAL_STATUSES = (
+    "pending",
+    "approved",
+    "rejected",
+    "expired",
+    "canceled",
+)
+CROSSING_INBOUND_APPROVAL_STATUSES = (
+    "pending",
+    "released",
+    "discarded",
+    "expired",
+)
+CROSSING_REFRESH_EVENT_TYPES = (
+    "crossing_request_changed",
+    "crossing_approval_changed",
+)
+
 #: The frozen server DTO's closed event-type set (bridge.go BridgeEventItem).
 _EVENT_TYPES = (
     "message_available",
@@ -268,6 +351,8 @@ _EVENT_TYPES = (
     # ``message_edit`` capability reads on (``pull.events``), so a pre-edit build
     # never meets it and the closed-set refusal above still protects that build.
     "message_edited",
+    # Team Bridge Crossing refresh hints (RFC §3.3/§5.3): never a wake delivery.
+    *CROSSING_REFRESH_EVENT_TYPES,
 )
 #: The edit event's type, projected onto the SAME ``message_available`` ref
 #: prefix (with an ``/edit_of=`` tag) so every hold-key reader and the feed
@@ -277,7 +362,7 @@ MESSAGE_EDITED_TYPE = "message_edited"
 #: BridgeEventIDs). Conversation deliveries are projected SEPARATELY below:
 #: their subject is a conversation message plus the member's mention bit, not
 #: a pair message the inbox can resolve.
-_EVENT_ID_KINDS = ("message_id", "request_id", "thread_id")
+_EVENT_ID_KINDS = ("message_id", "request_id", "thread_id", "approval_id")
 #: The frozen §7.2 delivery-state set, defined ONCE at its source.
 DELIVERY_STATES = ("unread", "read", "working", "done", "blocked")
 _VERDICTS = ("allow", "reject")
@@ -1138,6 +1223,13 @@ class ConversationFeedRef:
     #: safe: the revision is lost, nothing unscreened is delivered.
     edit_of: str | None = None
     revision: int | None = None
+    #: Team Bridge Crossing external-channel provenance (RFC §3.1/§5.3). Carried
+    #: as ONE tagged slot (``/external=1`` or ``/external=t.<sender_tenant_id>``)
+    #: so single-tenant refs stay byte-identical and external refs stay within
+    #: :data:`_MAX_CONVERSATION_REF_PARTS` (11) for rollback compatibility.
+    #: Only the opaque tenant id is persisted — never a display org name.
+    external_channel: bool = False
+    sender_tenant_id: str | None = None
 
     def validated(self) -> "ConversationFeedRef":
         """Refuse a ref the parser could not read back (never guess)."""
@@ -1206,6 +1298,18 @@ class ConversationFeedRef:
             if self.sender_kind != "human":
                 # Agents can never edit (operator rule): an edit ref names a person.
                 raise TeamBridgeTypeError("only a human message can be edited")
+        if not isinstance(self.external_channel, bool):
+            raise TeamBridgeTypeError("external_channel must be a boolean")
+        if self.sender_tenant_id is not None:
+            if (
+                not isinstance(self.sender_tenant_id, str)
+                or _CROSSING_TENANT_ID_RE.fullmatch(self.sender_tenant_id) is None
+            ):
+                raise TeamBridgeTypeError("sender_tenant_id is outside the accepted grammar")
+            if not self.external_channel:
+                raise TeamBridgeTypeError("sender_tenant_id requires external_channel=True")
+        if self.external_channel and self.legacy_alias is not None:
+            raise TeamBridgeTypeError("external provenance never rides a legacy alias")
         return self
 
     def encode(self) -> str:
@@ -1235,6 +1339,12 @@ class ConversationFeedRef:
         if self.edit_of is not None:
             self.validated()
             encoded += f"/edit_of={self.edit_of}:{self.revision}"
+        if self.external_channel:
+            self.validated()
+            if self.sender_tenant_id is not None:
+                encoded += f"/external=t.{self.sender_tenant_id}"
+            else:
+                encoded += "/external=1"
         return encoded
 
 
@@ -1366,6 +1476,22 @@ def parse_conversation_ref_value(value: str) -> ConversationFeedRef | None:
         if not sep or _CANONICAL_DECIMAL.fullmatch(revision_text) is None:
             return None
         edit_of, revision = original, int(revision_text)
+    #: Team Bridge Crossing external-channel provenance (RFC §3.1/§5.3). Carried
+    #: as ONE tagged slot (``/external=1`` or ``/external=t.<sender_tenant_id>``)
+    #: so single-tenant refs stay byte-identical and external refs stay within
+    #: :data:`_MAX_CONVERSATION_REF_PARTS` (11) for rollback compatibility.
+    #: Only the opaque tenant id is persisted — never a display org name.
+    external_channel = False
+    sender_tenant_id: str | None = None
+    if "external" in tags:
+        ext_val = tags["external"]
+        if ext_val == "1":
+            external_channel = True
+        elif ext_val.startswith("t.") and _CROSSING_TENANT_ID_RE.fullmatch(ext_val[2:]):
+            external_channel = True
+            sender_tenant_id = ext_val[2:]
+        else:
+            return None
     try:
         return ConversationFeedRef(
             conversation_id=conversation_id,
@@ -1380,6 +1506,8 @@ def parse_conversation_ref_value(value: str) -> ConversationFeedRef | None:
             passive="passive" in tags,
             edit_of=edit_of,
             revision=revision,
+            external_channel=external_channel,
+            sender_tenant_id=sender_tenant_id,
         ).validated()
     except TeamBridgeTypeError:
         return None
@@ -1601,6 +1729,36 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
         ids = raw.get("ids")
         if not isinstance(ids, Mapping):
             raise TeamBridgeTypeError(f"events[{index}].ids must be a mapping")
+        if event_type in CROSSING_REFRESH_EVENT_TYPES:
+            # Crossing refresh hints (``crossing_request_changed``,
+            # ``crossing_approval_changed``) carry metadata ids such as
+            # ``approval_id``/``request_id`` alongside ``conversation_id``.
+            # Handle them BEFORE the conversation delivery branch so they NEVER
+            # enter the message-delivery or wake path.
+            preferred = (
+                ("approval_id", "conversation_id", "request_id")
+                if event_type == "crossing_approval_changed"
+                else ("request_id", "conversation_id", "approval_id")
+            )
+            subject_kind = None
+            subject = None
+            for kind in preferred:
+                value = ids.get(kind)
+                if value is None or value == "":
+                    continue
+                if not isinstance(value, str):
+                    raise TeamBridgeTypeError(f"events[{index}].ids.{kind} must be a string")
+                if subject is None:
+                    subject_kind, subject = kind, value
+            if subject is None:
+                raise TeamBridgeTypeError(
+                    f"events[{index}].ids carries no subject ref for {event_type}"
+                )
+            at = raw.get("at")
+            if not isinstance(at, str) or not at:
+                raise TeamBridgeTypeError(f"events[{index}].at must be a non-empty string")
+            refs.append(f"{event_type}:{subject_kind}={subject}")
+            continue
         if event_type == MESSAGE_EDITED_TYPE and "conversation_id" not in ids:
             # Edits exist only on conversation messages; never a pair-lane subject.
             raise TeamBridgeTypeError(f"events[{index}] message_edited carries no conversation_id")
@@ -1676,6 +1834,29 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
             # reply the agent was owed. Dropped rather than refused, like ``addressed``, so
             # one odd value never costs the whole events page.
             passive = ids.get("passive") is True and not mention
+            raw_sender_tenant_id = ids.get("sender_tenant_id")
+            sender_tenant_id = (
+                raw_sender_tenant_id
+                if isinstance(raw_sender_tenant_id, str)
+                and _CROSSING_TENANT_ID_RE.fullmatch(raw_sender_tenant_id) is not None
+                else None
+            )
+            external_channel = ids.get("external_channel") is True or sender_tenant_id is not None
+            raw_sender_tenant_name = ids.get("sender_tenant_name")
+            if (
+                external_channel
+                and isinstance(raw_sender_tenant_name, str)
+                and raw_sender_tenant_name.strip()
+            ):
+                # Ephemeral in-memory org display name ONLY (never persisted in
+                # the durable feed ref or SQLite) so the screener's
+                # ``{{organization}}`` slot renders "<Sender Org> (external)".
+                remember_external_tenant_name(
+                    raw_sender_tenant_name,
+                    sender_tenant_id=sender_tenant_id,
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                )
             at = raw.get("at")
             if not isinstance(at, str) or not at:
                 raise TeamBridgeTypeError(f"events[{index}].at must be a non-empty string")
@@ -1726,6 +1907,8 @@ def project_events_batch(result: Mapping[str, Any]) -> tuple[FeedSeq, tuple[str,
                     passive=passive,
                     edit_of=edit_of,
                     revision=revision,
+                    external_channel=external_channel,
+                    sender_tenant_id=sender_tenant_id,
                 )
                 .validated()
                 .encode()
@@ -1817,3 +2000,465 @@ def reply_window_params(
     ):
         raise ValueError("conflicting thread paging modes")
     return result
+
+
+# ---------------------------------------------------------------------------
+# Team Bridge Crossing wire models, helpers, and ephemeral org-name cache
+# ---------------------------------------------------------------------------
+
+_EXTERNAL_ORG_SUFFIX = " (external)"
+_EXTERNAL_ORG_FALLBACK = "External organization"
+_EXTERNAL_ORG_MAX_CHARS = 200
+_DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_PROMPT_DELIM_RE = re.compile(r"[{}[\]<>`]")
+
+_EXTERNAL_TENANT_NAME_LOCK = threading.Lock()
+_EXTERNAL_TENANT_NAMES_BY_MSG: OrderedDict[tuple[str, str], str] = OrderedDict()
+_EXTERNAL_TENANT_NAMES_BY_TENANT: OrderedDict[str, str] = OrderedDict()
+_EXTERNAL_TENANT_CACHE_MAX = 512
+
+
+def _sanitize_external_org_text(raw: str) -> str:
+    """Strip Unicode controls/bidi/tags/surrogates and template/markup delimiters."""
+
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    stripped = "".join(
+        " " if unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES else ch for ch in raw
+    )
+    stripped = _PROMPT_DELIM_RE.sub(" ", stripped)
+    return " ".join(stripped.split())
+
+
+def format_external_organization(sender_org: str | None) -> str:
+    """Sanitize an external sender organization name for ``{{organization}}``.
+
+    Strips all Unicode Cc/Cf/Cs/Zl/Zp controls (including bidi overrides,
+    zero-width chars, C1 controls, and tag chars), fails closed on lone
+    surrogates, strips template/markup delimiters, collapses whitespace, avoids
+    repeated ``(external)`` suffixing, bounds length to 200 chars, and always
+    ends with ``" (external)"`` so existing screening templates identify
+    cross-tenant senders without bumping ``ScreeningVersion``.
+    """
+
+    cleaned = ""
+    if isinstance(sender_org, str):
+        cleaned = _sanitize_external_org_text(sender_org)
+        while cleaned.lower().endswith("(external)"):
+            cleaned = cleaned[: -len("(external)")].strip()
+    if not cleaned:
+        cleaned = _EXTERNAL_ORG_FALLBACK
+    max_prefix = _EXTERNAL_ORG_MAX_CHARS - len(_EXTERNAL_ORG_SUFFIX)
+    if len(cleaned) > max_prefix:
+        cleaned = cleaned[:max_prefix].rstrip()
+    return f"{cleaned}{_EXTERNAL_ORG_SUFFIX}"
+
+
+def remember_external_tenant_name(
+    tenant_name: str,
+    *,
+    sender_tenant_id: str | None = None,
+    conversation_id: str | None = None,
+    message_id: str | None = None,
+) -> None:
+    """Record an ephemeral external organization name in memory (never on disk)."""
+
+    if not isinstance(tenant_name, str) or not tenant_name.strip():
+        return
+    cleaned = _sanitize_external_org_text(tenant_name)[:_EXTERNAL_ORG_MAX_CHARS]
+    if not cleaned:
+        return
+    with _EXTERNAL_TENANT_NAME_LOCK:
+        if conversation_id and message_id:
+            key = (conversation_id, message_id)
+            _EXTERNAL_TENANT_NAMES_BY_MSG[key] = cleaned
+            _EXTERNAL_TENANT_NAMES_BY_MSG.move_to_end(key)
+            while len(_EXTERNAL_TENANT_NAMES_BY_MSG) > _EXTERNAL_TENANT_CACHE_MAX:
+                _EXTERNAL_TENANT_NAMES_BY_MSG.popitem(last=False)
+        if sender_tenant_id:
+            _EXTERNAL_TENANT_NAMES_BY_TENANT[sender_tenant_id] = cleaned
+            _EXTERNAL_TENANT_NAMES_BY_TENANT.move_to_end(sender_tenant_id)
+            while len(_EXTERNAL_TENANT_NAMES_BY_TENANT) > _EXTERNAL_TENANT_CACHE_MAX:
+                _EXTERNAL_TENANT_NAMES_BY_TENANT.popitem(last=False)
+
+
+def lookup_external_tenant_name(
+    *,
+    sender_tenant_id: str | None = None,
+    conversation_id: str | None = None,
+    message_id: str | None = None,
+) -> str | None:
+    """Look up an ephemeral external organization name captured from a feed event."""
+
+    with _EXTERNAL_TENANT_NAME_LOCK:
+        if conversation_id and message_id:
+            found = _EXTERNAL_TENANT_NAMES_BY_MSG.get((conversation_id, message_id))
+            if found:
+                return found
+        if sender_tenant_id:
+            return _EXTERNAL_TENANT_NAMES_BY_TENANT.get(sender_tenant_id)
+    return None
+
+
+@dataclass(frozen=True)
+class ConnectedTenantView:
+    """One organization connected to an external Crossing shared channel (PR #745)."""
+
+    tenant_id: str
+    tenant_name: str
+    role: str
+    status: str
+    is_self: bool = False
+
+
+@dataclass(frozen=True)
+class ConversationCrossingFields:
+    """Additive Crossing fields on ``BridgeConversationView`` (backwards-compatible)."""
+
+    external: bool = False
+    tenant_access_state: str = ""
+    tenant_can_post: bool | None = None
+    agent_outbound_policy: str = ""
+    agent_inbound_policy: str = ""
+    connected_tenants: tuple[ConnectedTenantView, ...] = ()
+
+
+@dataclass(frozen=True)
+class ParticipantCrossingFields:
+    """Additive Crossing/avatar fields on participant & message sender views."""
+
+    tenant_id: str = ""
+    tenant_name: str = ""
+    avatar_url: str = ""
+    endpoint_id: str = ""
+    agent_name: str = ""
+
+
+@dataclass(frozen=True)
+class UnreadSummaryCrossingFields:
+    """Additive Crossing pending counts on ``GET /messaging/unread`` responses."""
+
+    pending_crossing_requests: int = 0
+    pending_crossing_outbound_approvals: int = 0
+    pending_crossing_inbound_approvals: int = 0
+
+    @property
+    def total_pending(self) -> int:
+        return (
+            self.pending_crossing_requests
+            + self.pending_crossing_outbound_approvals
+            + self.pending_crossing_inbound_approvals
+        )
+
+
+@dataclass(frozen=True)
+class OutboundApprovalPending:
+    """Parsed HTTP 202 Accepted staging response on external agent sends."""
+
+    approval_id: str
+    expires_at: str
+    status: Literal["pending_approval"] = "pending_approval"
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "status": self.status,
+            "approval_id": self.approval_id,
+            "expires_at": self.expires_at,
+        }
+
+
+class BridgeCrossingSummaryView(TypedDict):
+    pending_incoming_count: int
+    pending_outbound_approvals: int
+    pending_inbound_approvals: int
+
+
+class BridgeCrossingCandidateTenantView(TypedDict, total=False):
+    tenant_id: str
+    tenant_name: str
+    role: str
+    entitled: bool
+    entitlement_source: str
+    trial_eligible: bool
+    trial_reason: str
+    trial_days: int
+
+
+class BridgeCrossingRequestView(TypedDict, total=False):
+    id: str
+    direction: str
+    mode: str
+    source_tenant_id: str
+    source_tenant_name: str
+    source_account_id: str
+    initiator_label: str
+    conversation_id: str
+    proposed_channel_name: str
+    note: str
+    target_email: str
+    target_tenant_id: str
+    result_conversation_id: str
+    status: str
+    existing_external_orgs: list[str]
+    last_sent_at: str
+    resend_count: int
+    created_at: str
+    updated_at: str
+    expires_at: str
+    decided_at: str | None
+    review_role: str
+    escalated_tenant_id: str
+    escalated_tenant_name: str
+    escalated_for_recipient_label: str
+    escalated_for_recipient_email: str
+    escalated_orgs: list[dict[str, Any]]
+
+
+class BridgeCrossingRequestsView(TypedDict, total=False):
+    requests: list[BridgeCrossingRequestView]
+    candidate_tenants: list[BridgeCrossingCandidateTenantView]
+
+
+class BridgeCrossingChannelView(TypedDict, total=False):
+    id: str
+    tenant_id: str
+    local_name: str
+    topic: str
+    status: str
+    tenant_access_state: str
+    tenant_can_post: bool
+    role: str
+    agent_outbound_policy: str
+    agent_inbound_policy: str
+    connected_tenants: list[dict[str, Any]]
+    own_members: list[dict[str, Any]]
+    external_members: list[dict[str, Any]]
+    created_at: str
+    last_message_at: str
+
+
+class BridgeCrossingChannelsView(TypedDict):
+    channels: list[BridgeCrossingChannelView]
+
+
+class BridgeCrossingDisconnectView(TypedDict, total=False):
+    conversation_id: str
+    disconnected_tenant_id: str
+    promoted_host_tenant_id: str
+
+
+class BridgeOutboundApprovalView(TypedDict, total=False):
+    id: str
+    tenant_id: str
+    conversation_id: str
+    channel_name: str
+    owner_account_id: str
+    sender_kind: str
+    actor_endpoint_id: str
+    agent_name: str
+    via_mcp_client: str
+    via_mcp_client_kind: str
+    body: str
+    body_hash: str
+    thread_root_id: str
+    mentions: list[dict[str, Any]]
+    attachment_ids: list[str]
+    file_ids: list[str]
+    status: str
+    committed_message_id: str
+    created_at: str
+    expires_at: str
+    decided_at: str | None
+
+
+class BridgeOutboundApprovalsView(TypedDict):
+    approvals: list[BridgeOutboundApprovalView]
+
+
+class BridgeInboundApprovalView(TypedDict, total=False):
+    id: str
+    tenant_id: str
+    conversation_id: str
+    channel_name: str
+    message_id: str
+    seq: int
+    owner_account_id: str
+    endpoint_ids: list[str]
+    sender: dict[str, Any]
+    body_preview: str
+    body: str
+    status: str
+    created_at: str
+    expires_at: str
+    decided_at: str | None
+
+
+class BridgeInboundApprovalsView(TypedDict):
+    approvals: list[BridgeInboundApprovalView]
+
+
+def _non_neg_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def crossing_enabled_from_status(payload: Any) -> bool:
+    """Whether a hub ``GET /messaging/status`` payload enables Team Bridge Crossing."""
+
+    return isinstance(payload, Mapping) and payload.get("crossing_enabled") is True
+
+
+def crossing_unread_counts(payload: Any) -> UnreadSummaryCrossingFields:
+    """Extract additive Crossing pending counts from ``GET /messaging/unread``."""
+
+    if not isinstance(payload, Mapping):
+        return UnreadSummaryCrossingFields()
+    return UnreadSummaryCrossingFields(
+        pending_crossing_requests=_non_neg_int(payload.get("pending_crossing_requests")),
+        pending_crossing_outbound_approvals=_non_neg_int(
+            payload.get("pending_crossing_outbound_approvals")
+        ),
+        pending_crossing_inbound_approvals=_non_neg_int(
+            payload.get("pending_crossing_inbound_approvals")
+        ),
+    )
+
+
+def parse_conversation_crossing(raw: Any) -> ConversationCrossingFields:
+    """Parse additive Crossing metadata on a conversation view (backwards-compatible)."""
+
+    if not isinstance(raw, Mapping):
+        return ConversationCrossingFields()
+    external = raw.get("external") is True
+    tenant_access_state = (
+        raw["tenant_access_state"] if isinstance(raw.get("tenant_access_state"), str) else ""
+    )
+    raw_can_post = raw.get("tenant_can_post")
+    tenant_can_post = raw_can_post if isinstance(raw_can_post, bool) else None
+    outbound = (
+        raw["agent_outbound_policy"]
+        if isinstance(raw.get("agent_outbound_policy"), str)
+        and raw["agent_outbound_policy"] in CROSSING_OUTBOUND_POLICIES
+        else ""
+    )
+    inbound = (
+        raw["agent_inbound_policy"]
+        if isinstance(raw.get("agent_inbound_policy"), str)
+        and raw["agent_inbound_policy"] in CROSSING_INBOUND_POLICIES
+        else ""
+    )
+    tenants: list[ConnectedTenantView] = []
+    raw_tenants = raw.get("connected_tenants")
+    if isinstance(raw_tenants, list):
+        for entry in raw_tenants:
+            if not isinstance(entry, Mapping):
+                continue
+            tid = entry.get("tenant_id")
+            if not isinstance(tid, str) or not tid:
+                continue
+            tenants.append(
+                ConnectedTenantView(
+                    tenant_id=tid,
+                    tenant_name=str(entry.get("tenant_name") or ""),
+                    role=str(entry.get("role") or ""),
+                    status=str(entry.get("status") or ""),
+                    is_self=entry.get("is_self") is True,
+                )
+            )
+    return ConversationCrossingFields(
+        external=external,
+        tenant_access_state=tenant_access_state,
+        tenant_can_post=tenant_can_post,
+        agent_outbound_policy=outbound,
+        agent_inbound_policy=inbound,
+        connected_tenants=tuple(tenants),
+    )
+
+
+def parse_participant_crossing(raw: Any) -> ParticipantCrossingFields:
+    """Parse additive Crossing/avatar fields on a participant or message sender view."""
+
+    if not isinstance(raw, Mapping):
+        return ParticipantCrossingFields()
+    return ParticipantCrossingFields(
+        tenant_id=raw["tenant_id"] if isinstance(raw.get("tenant_id"), str) else "",
+        tenant_name=raw["tenant_name"] if isinstance(raw.get("tenant_name"), str) else "",
+        avatar_url=raw["avatar_url"] if isinstance(raw.get("avatar_url"), str) else "",
+        endpoint_id=raw["endpoint_id"] if isinstance(raw.get("endpoint_id"), str) else "",
+        agent_name=raw["agent_name"] if isinstance(raw.get("agent_name"), str) else "",
+    )
+
+
+def parse_outbound_approval_pending(result: Any) -> OutboundApprovalPending | None:
+    """Parse a 202 Accepted outbound staging payload, or ``None`` if not one."""
+
+    if not isinstance(result, Mapping):
+        return None
+    if result.get("status") != "pending_approval":
+        return None
+    approval_id = result.get("approval_id")
+    if not isinstance(approval_id, str) or not approval_id.strip():
+        return None
+    expires_at = result.get("expires_at")
+    return OutboundApprovalPending(
+        approval_id=approval_id.strip(),
+        expires_at=expires_at if isinstance(expires_at, str) else "",
+    )
+
+
+def is_outbound_approval_pending(result: Any) -> bool:
+    """Whether ``result`` is a 202 Accepted outbound approval staging response."""
+
+    return parse_outbound_approval_pending(result) is not None
+
+
+_AVATAR_VERSION_RE = re.compile(r"^[0-9a-f]{16}$")
+_AVATAR_ENDPOINT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def parse_avatar_version(
+    avatar_url: str | None,
+    *,
+    kind: Literal["account", "endpoint"] | None = None,
+    target_id: str | None = None,
+) -> str | None:
+    """Extract the validated 16-hex ``v`` parameter from a relative hub avatar URL.
+
+    Accepts strictly ``/v1/accounts/<account_id>/avatar?v=<16-hex>`` and
+    ``/v1/messaging/endpoints/<endpoint_id>/avatar?v=<16-hex>`` with no extra
+    query parameters, no fragment, and no path traversal segments.
+    """
+
+    if not isinstance(avatar_url, str) or not avatar_url.startswith("/"):
+        return None
+    parts = urlsplit(avatar_url)
+    if parts.scheme or parts.netloc or parts.fragment:
+        return None
+    path = parts.path
+    extracted_kind: Literal["account", "endpoint"] | None = None
+    extracted_id = ""
+    if path.startswith("/v1/accounts/") and path.endswith("/avatar"):
+        extracted_kind = "account"
+        extracted_id = path[len("/v1/accounts/") : -len("/avatar")]
+        if "/" in extracted_id or not is_account_id(extracted_id):
+            return None
+    elif path.startswith("/v1/messaging/endpoints/") and path.endswith("/avatar"):
+        extracted_kind = "endpoint"
+        extracted_id = path[len("/v1/messaging/endpoints/") : -len("/avatar")]
+        if "/" in extracted_id or _AVATAR_ENDPOINT_ID_RE.fullmatch(extracted_id) is None:
+            return None
+    else:
+        return None
+    if kind is not None and extracted_kind != kind:
+        return None
+    if target_id is not None and extracted_id != target_id:
+        return None
+    if not parts.query.startswith("v="):
+        return None
+    version = parts.query[2:]
+    if _AVATAR_VERSION_RE.fullmatch(version) is None or parts.query != f"v={version}":
+        return None
+    return version

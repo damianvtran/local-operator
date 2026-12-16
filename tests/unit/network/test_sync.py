@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from local_operator.network import sync
-from local_operator.session import compression
+from local_operator.session import checklist, compression
 
 
 def _ask(root: Path) -> Any:
@@ -94,6 +94,11 @@ def seed(root: Path, session_id: str, *, rows: int = 3) -> Path:
     (directory / "transcript.jsonl").write_text(
         "".join(_row(index, f"line {index}") for index in range(rows)), encoding="utf-8"
     )
+    # A saved check and its revision live outside the transcript; copying only
+    # the journal would silently reset the task on the destination.
+    item = checklist.Item(source="21f83b56", checked=True, revision=1)
+    state = checklist.State(revision=1, items={"answer": {"0": item}})
+    (directory / checklist._FILE).write_text(state.model_dump_json(), encoding="utf-8")
     (directory / TITLE_SIDECAR_NAME).write_text(
         json.dumps({"title": "mesh design"}), encoding="utf-8"
     )
@@ -337,6 +342,7 @@ def test_the_copy_set_names_match_the_modules_that_own_them() -> None:
         # ``after_days``). They never travel under these names — the prepare
         # restores the plain journal first — so this pin is about accounting.
         *ARCHIVE_FILENAMES,
+        checklist._FILE,
         TITLE_SIDECAR_NAME,
         ATTACHMENT_SIDECAR_NAME,
         ORIGIN_NAME,
@@ -419,6 +425,7 @@ def test_a_copy_transfers_the_whole_set_byte_for_byte_and_verifies_it(tmp_path: 
     source = tmp_path / "owner"
     source.mkdir()
     directory = seed(source, "9f3ac1e0b7d2")
+    saved_checks = (directory / checklist._FILE).read_bytes()
     dest = tmp_path / "holder"
 
     result = sync.sync_from(source, "9f3ac1e0b7d2", ask=_ask(source), into=dest)
@@ -428,6 +435,7 @@ def test_a_copy_transfers_the_whole_set_byte_for_byte_and_verifies_it(tmp_path: 
     assert result["bytes"] > 0
     transcript = (directory / "transcript.jsonl").read_bytes()
     assert (dest / "transcript.jsonl").read_bytes() == transcript
+    assert (dest / checklist._FILE).read_bytes() == saved_checks
     for name in sync.COPY_SET_NAMES:
         # The transcript travels under ONE of its names: this fixture is plain, so the
         # archive forms are the spellings it does not have.

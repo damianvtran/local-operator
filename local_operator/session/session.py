@@ -48,6 +48,7 @@ import math
 import os
 import re
 import string
+import sys
 import tempfile
 import time
 import uuid
@@ -68,12 +69,13 @@ from collections.abc import (
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import is_dataclass
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, AbstractSet, Any, Literal, NamedTuple, TypedDict, cast
 
-from local_operator.asks.surfaces import PROFILE_CONSENT_SURFACES
 from local_operator.compaction.carry import (
     is_carried_tier,
     read_recent_decisions,
@@ -107,10 +109,16 @@ from local_operator.divergence import (
 from local_operator.harness import chrome_prompts as _chrome_prompts
 from local_operator.harness.approval import ApprovalGate, ask_approval
 from local_operator.harness.comms import SubagentComms
+from local_operator.harness.completion_gate import (
+    SELF_CONFESSION_FIX_MAX_REQUESTS,
+    SELF_CONFESSION_FIX_MIN_USD,
+    SELF_CONFESSION_FIX_MIN_WALL_S,
+)
 from local_operator.harness.guard_area import source_is_exempt
 from local_operator.harness.intent import DelegatedInput, InputEpoch
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
+    JOB_RESULT_STATUSES,
     AsyncJob,
     AsyncJobManager,
     effort_fallback_clause,
@@ -232,11 +240,13 @@ from local_operator.harness.types import (
     ToolExecutionEndEvent,
     ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
+    ToolGate,
     ToolResult,
     TurnEndEvent,
     TurnStartEvent,
     Usage,
     WakeDeliveredEvent,
+    invoke_tool_gate,
 )
 from local_operator.harness.wake import (
     LOAD_GRACE_MS,
@@ -309,6 +319,7 @@ from local_operator.session.attachment_hints import with_attachment_hints
 from local_operator.session.channel_spend import (
     CHANNEL_SPEND_CUSTOM_TYPE,
     CHANNEL_SPEND_VERSION,
+    PENDING_SIDECAR_NAME,
     ChannelSpend,
     ChannelSpendRecord,
     fold_records,
@@ -316,6 +327,7 @@ from local_operator.session.channel_spend import (
 from local_operator.session.channel_spend import now_ms as channel_now_ms
 from local_operator.session.channel_spend import (
     read_pending_records,
+    read_stt_handoffs,
     records_from_details,
 )
 from local_operator.session.credential_binding import (
@@ -324,6 +336,15 @@ from local_operator.session.credential_binding import (
 )
 from local_operator.session.goal import GoalHistoryEntry, GoalJudgeState, GoalState
 from local_operator.session.inline_ui import instructions_for as inline_ui_instructions
+from local_operator.session.input_classifiers import (  # noqa: F401 — re-exported
+    _PROFILE_BENIGN_INPUTS,
+    INPUT_SURFACE_KEY,
+    INPUT_SURFACES,
+    REMOTE_PROMPT_KEY,
+    _input_surface_of,
+    _is_remote_prompt,
+    _profile_input_class,
+)
 from local_operator.session.mcp_status import MCP_DISCOVERY_KEY, McpStartupOutcome
 
 # ONE implementation of "what dial does this row state", shared with the
@@ -368,6 +389,7 @@ from local_operator.session.spend import (
     SESSION_SPEND_CUSTOM_TYPE,
     SessionSpend,
     has_reported_tokens,
+    owns_total,
     price_call,
     price_rows,
 )
@@ -383,9 +405,10 @@ from local_operator.session.transcript import (
     INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
     PROFILE_TRUST_CUSTOM_TYPE,
     Transcript,
+    all_usage_rows,
     context_cut_index,
 )
-from local_operator.session.usage_seed import seed_reported_usage
+from local_operator.session.usage_seed import journal_seed, seed_reported_usage
 from local_operator.stt import AudioPath
 from local_operator.supplements.trigger import (
     TRIGGER_INJECTED,
@@ -420,6 +443,7 @@ if TYPE_CHECKING:
     # It only holds the manager the composition root hands it.
     # Type-only: the consent intent is a harness value, held without being
     # constructed here.
+    from local_operator.harness.finisher import FinisherLimits, FinisherResult
     from local_operator.harness.types import DurableWriteIntent
     from local_operator.harness.verifier import VerifierLimits, VerifierVerdict
     from local_operator.harness.verifier_evidence import VerifierEvidence
@@ -446,6 +470,7 @@ if TYPE_CHECKING:
     from local_operator.output_contract import OutputContract
     from local_operator.research_evidence import AuxiliaryUsageReceipt
     from local_operator.resume import SessionAttachment
+    from local_operator.session.side_conversations import SideSnapshot
     from local_operator.session.warm_tool_prefix import _WarmToolPrefix
 
     # Type-only: ``session_factory`` builds sessions, so a runtime import
@@ -466,13 +491,994 @@ logger = logging.getLogger(__name__)
 BRIDGE_CARD_FALLBACK_ATTEMPTS = 3
 
 
-#: ``provider_payload`` key on a user row whose prompt arrived over a REMOTE
-#: connection (mesh member, peer pilot, relayed phone). Invisible to the model and
-#: to providers, like the harness-injection stamp beside it, and read only by
-#: ``Session._note_run_input``: such a row is the user's turn, but it is not the
-#: owner typing at this machine, so it never authorizes a card-free account
-#: profile save (operator: "a peer ... request never authorizes an edit").
-REMOTE_PROMPT_KEY = "lop_remote_prompt"
+# ``REMOTE_PROMPT_KEY`` is defined in ``session.input_classifiers`` and
+# re-exported here so session and transcript share one canonical classifier.
+# An agent-shell exec is not a human reply target. Keep its narrower witness
+# distinct from remote_origin: a remote operator is still a person.
+MACHINE_INPUT_KEY = "lop_machine_input"
+
+#: Deliverable extensions that unconditionally require visual image verification
+#: when mutated during a turn. Kept a strict subset of
+#: :data:`local_operator.harness.verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS`
+#: (explicitly excluding ``.html``/``.htm``, ``.tiff``/``.tif``, and ``.key``)
+#: so unsupported preview formats never deadlock into ``INCONCLUSIVE``.
+STRICT_VISUAL_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".svg",
+        ".pdf",
+        ".pptx",
+        ".ppt",
+        ".odp",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".m4v",
+    }
+)
+
+#: Office document/spreadsheet extensions that require visual image verification
+#: ONLY when the user request context contains explicit visual/layout/chart cues
+#: (strict subset of ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``).
+VISUAL_CUED_OFFICE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".docx",
+        ".doc",
+        ".odt",
+        ".xlsx",
+        ".xls",
+        ".ods",
+    }
+)
+
+#: Explicit visual/layout/formatting cues in user request context that elevate
+#: mutated Office deliverables into mandatory visual inspection.
+_VISUAL_OFFICE_CUE_RE = re.compile(
+    r"\b(?:"
+    r"visual(?:ly|s)?|layout(?:s)?|chart(?:s)?|formatting|figure(?:s)?|"
+    r"screenshot(?:s)?|preview(?:s)?|diagram(?:s)?|slide(?:s)?|image(?:s)?|"
+    r"render(?:ed|ing)?|plot(?:s)?|graph(?:s)?|appearance|font(?:s)?|"
+    r"margin(?:s)?|border(?:s)?|overlap(?:ping|ped)?|clip(?:ping|ped)?|"
+    r"page\s*break(?:s)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+#: Ambient VM/runtime desktop screenshot filenames created outside explicit
+#: worker file writes (e.g. X11/harness screenshot probes). Excluded from
+#: Finisher's ``has_local_visual_deliverables`` when only discovered by passive
+#: workspace delta scanning, unless explicitly named in the user's request.
+_AMBIENT_SCREENSHOT_NAME_RE = re.compile(
+    r"^(?:final_screen|screenshot|screen[_-]?\d*)\.(?:png|jpe?g|webp)$",
+    re.IGNORECASE,
+)
+
+
+def _needs_visual_audit(
+    mutated_files: Sequence[str],
+    *,
+    request_text: str = "",
+    has_final_screen: bool = False,
+    cwd: str | Path | None = None,
+    explicit_mutated_files: Collection[str] | None = None,
+) -> bool:
+    """Return True when mutated deliverables warrant mandatory visual image verification.
+
+    Strictly excludes ``.html``/``.htm`` and any extension unsupported by
+    ``verifier_preview.SUPPORTED_PREVIEW_EXTENSIONS``, excludes ambient hidden
+    dot-directory paths (e.g. ``.config/...``, ``.local/...``, ``.cache/...``)
+    and ``/tmp`` / ``tempfile.gettempdir()`` / ``scratchpad://`` scratch previews
+    unless explicitly named in ``request_text``, gates Office docs/sheets
+    (``.docx``/``.doc``/``.odt``/``.xlsx``/``.xls``/``.ods``) on explicit
+    visual/layout/chart cues in ``request_text``, and when ``cwd`` is provided
+    skips deleted, non-regular, or empty (0-byte) files so ``git rm`` or
+    transient visual files never deadlock ``render_preview`` into ``INCONCLUSIVE``.
+
+    ``has_final_screen`` is retained as a backwards-compatible keyword argument
+    only: an ambient desktop screenshot stays attached as ``initial_images``
+    (``frame:final_screen``) on GUI turns without unconditionally forcing
+    ``needs_visual_audit=True`` / ``required_modalities={"image"}`` on
+    non-visual deliverables.
+    """
+    del has_final_screen
+    req_text = request_text or ""
+    base_dir = Path(cwd).expanduser() if cwd else None
+    resolved_base_dir: Path | None = None
+    if base_dir is not None:
+        try:
+            resolved_base_dir = Path(os.path.realpath(str(base_dir)))
+        except OSError:
+            resolved_base_dir = base_dir
+
+    temp_roots: set[str] = set()
+    for raw_tmp in ("/tmp", "/private/tmp", tempfile.gettempdir()):
+        if not raw_tmp:
+            continue
+        norm_tmp = Path(raw_tmp).as_posix().rstrip("/")
+        if norm_tmp:
+            temp_roots.add(norm_tmp)
+        try:
+            real_tmp = Path(os.path.realpath(raw_tmp)).as_posix().rstrip("/")
+            if real_tmp:
+                temp_roots.add(real_tmp)
+        except OSError:
+            pass
+
+    def _is_under_temp_root(candidate_posix: str) -> bool:
+        for root in temp_roots:
+            if candidate_posix == root or candidate_posix.startswith(root + "/"):
+                return True
+        return False
+
+    def _is_explicitly_named(raw_path_str: str, basename: str) -> bool:
+        if not req_text:
+            return False
+        posix_raw = raw_path_str.replace("\\", "/")
+        candidates: list[str] = [posix_raw]
+        if posix_raw.startswith("./"):
+            candidates.append(posix_raw[2:])
+        if raw_path_str != posix_raw:
+            candidates.append(raw_path_str)
+        if basename:
+            candidates.append(basename)
+        for candidate in candidates:
+            if not candidate:
+                continue
+            # Anchor both full-path and bare-basename matches at path-token
+            # boundaries so "/tmp/a.png" never matches "/tmp/a.png.bak",
+            # "/var/tmp/a.png", or "my_a.png", while exact path mentions and
+            # bare filename mentions ("Save a.png.") still match.
+            pattern = (
+                rf"(?<![A-Za-z0-9_.\-/\\]){re.escape(candidate)}"
+                r"(?!\.[A-Za-z0-9]|[A-Za-z0-9_\-/\\])"
+            )
+            if re.search(pattern, req_text, re.IGNORECASE):
+                return True
+        return False
+
+    base_is_temp_root = (
+        resolved_base_dir is not None and resolved_base_dir.as_posix().rstrip("/") in temp_roots
+    )
+    explicit_set: frozenset[str] | None = (
+        frozenset(str(p).strip() for p in explicit_mutated_files if str(p).strip())
+        if explicit_mutated_files is not None
+        else None
+    )
+    has_office_deliverable = False
+    for raw_path in mutated_files:
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            continue
+        posix_raw = raw_str.replace("\\", "/")
+        path_obj = Path(posix_raw)
+        suffix = path_obj.suffix.lower()
+        if suffix not in STRICT_VISUAL_EXTENSIONS and suffix not in VISUAL_CUED_OFFICE_EXTENSIONS:
+            continue
+
+        if not _is_explicitly_named(raw_str, path_obj.name):
+            if posix_raw.lower().startswith("scratchpad://"):
+                continue
+            if (
+                explicit_set is not None
+                and raw_str not in explicit_set
+                and _AMBIENT_SCREENSHOT_NAME_RE.match(path_obj.name) is not None
+            ):
+                continue
+
+            # Strip cwd ancestor components so workspaces nested inside hidden
+            # roots (e.g. ``.worktrees/...``) still audit their own deliverables.
+            expanded = path_obj.expanduser()
+            in_workspace = False
+            dir_parts: tuple[str, ...] = path_obj.parts[:-1]
+            if resolved_base_dir is not None:
+                if not expanded.is_absolute():
+                    in_workspace = True
+                    dir_parts = path_obj.parts[:-1]
+                else:
+                    try:
+                        real_parent = Path(os.path.realpath(str(expanded.parent)))
+                        real_candidate = real_parent / expanded.name
+                        rel = real_candidate.relative_to(resolved_base_dir)
+                        in_workspace = True
+                        dir_parts = rel.parts[:-1]
+                    except (OSError, ValueError):
+                        in_workspace = False
+                        dir_parts = expanded.parts[:-1]
+
+            if any(part.startswith(".") and part not in {".", ".."} for part in dir_parts):
+                continue
+
+            if expanded.is_absolute() and (not in_workspace or base_is_temp_root):
+                raw_check = expanded.as_posix()
+                if _is_under_temp_root(raw_check):
+                    continue
+                try:
+                    real_check = Path(os.path.realpath(str(expanded))).as_posix()
+                    if _is_under_temp_root(real_check):
+                        continue
+                except OSError:
+                    pass
+
+        if base_dir is not None:
+            resolved = path_obj.expanduser()
+            if not resolved.is_absolute():
+                resolved = base_dir / resolved
+            try:
+                if not resolved.is_file() or resolved.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+        if suffix in STRICT_VISUAL_EXTENSIONS:
+            return True
+        has_office_deliverable = True
+    if has_office_deliverable and _VISUAL_OFFICE_CUE_RE.search(req_text) is not None:
+        return True
+    return False
+
+
+#: Step 2.25 deterministic artifact integrity gate bounds & request cap.
+# 12 requests gives complex multi-slide/workbook template restorations enough
+# headroom to complete cleanly while costing 0 requests on clean runs.
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 12
+ARTIFACT_INTEGRITY_GATE_MAX_FILES = 16
+ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES = 50 * 1024 * 1024
+ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
+ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS = 100.0
+ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED = 8
+ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS = 4
+
+#: Matches ``cd <dir>`` or ``git -C <dir>`` prefixes in raw shell commands
+#: (including newline-separated scripts and subshells) so Step 2.25 can locate
+#: subdirectory git repositories even when ``cwd`` is a non-git parent
+#: directory (e.g. ``~`` while the git repo lives in ``~/Desktop/<repo>``).
+_GIT_COMMAND_DIR_RE = re.compile(
+    r"""(?:^|[\r\n;&|(]\s*)(?:(cd)|(git)\s+-C)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'&;|)\r\n]+))"""
+)
+
+#: Step 2.30 post-mutation visual inspection gate bounds & request cap.
+VISUAL_INSPECTION_GATE_MAX_REQUESTS = 6
+VISUAL_INSPECTION_GATE_MIN_WALL_S = 30.0
+VISUAL_INSPECTION_GATE_MIN_USD = 0.08
+VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED = 5
+
+
+def _has_runtime_subpath(dir_parts: tuple[str, ...]) -> bool:
+    """Return True if ``dir_parts`` contains any noisy runtime subpath tuple."""
+    from local_operator.harness.artifact_ledger import _SKIP_RUNTIME_SUBPATH_PARTS
+
+    total = len(dir_parts)
+    for seq in _SKIP_RUNTIME_SUBPATH_PARTS:
+        seq_len = len(seq)
+        if seq_len <= total:
+            for idx in range(total - seq_len + 1):
+                if dir_parts[idx : idx + seq_len] == seq:
+                    return True
+    return False
+
+
+def _is_xdg_template_explicitly_requested(raw_path: str, request_text: str) -> bool:
+    """Return True only when the user request explicitly names an XDG Templates target."""
+    req_lower = (request_text or "").lower()
+    if "templates" not in req_lower:
+        return False
+    basename = Path(str(raw_path or "").replace("\\", "/")).name.lower()
+    if basename and basename in req_lower:
+        return True
+    return "templates/" in req_lower or "templates\\" in req_lower
+
+
+def _resolve_deterministic_gate_path(
+    raw_path: str,
+    *,
+    cwd: str | Path | None = None,
+    scratchpad_dir: str | Path | None = None,
+    allow_xdg_templates: bool = False,
+) -> Path | None:
+    """Resolve ``raw_path`` to an existing regular deliverable file, or ``None`` if excluded.
+
+    Excludes ``scratchpad://`` and resolved session scratchpad files, ephemeral/lock
+    filenames (``.~*``, ``~$*``, ``.#*``, ``._*``, ``.tmp``, ``.swp``, dotfiles),
+    XDG ``Templates/`` stub directories (unless ``allow_xdg_templates=True``), hidden
+    dot-directories (relative to ``cwd`` so workspaces nested under hidden roots
+    like ``.worktrees/...`` still validate their own deliverables), ambient
+    runtime subpaths (``_SKIP_RUNTIME_SUBPATHS`` / ``~/snap``), and ``/tmp`` /
+    ``tempfile.gettempdir()`` scratch outputs outside the workspace.
+    """
+    from local_operator.harness.artifact_ledger import (
+        _is_ephemeral_or_lock_filename,
+        _is_skipped_runtime_dir,
+        _is_xdg_template_path,
+    )
+
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        return None
+    posix_raw = raw_str.replace("\\", "/")
+    if posix_raw.lower().startswith("scratchpad://"):
+        return None
+
+    path_obj = Path(posix_raw)
+    expanded = path_obj.expanduser()
+    base_dir = Path(cwd).expanduser() if cwd else None
+    resolved_base_dir: Path | None = None
+    if base_dir is not None:
+        try:
+            resolved_base_dir = Path(os.path.realpath(str(base_dir)))
+        except OSError:
+            resolved_base_dir = base_dir
+
+    resolved = (
+        expanded
+        if expanded.is_absolute()
+        else ((base_dir / expanded) if base_dir is not None else expanded)
+    )
+    if _is_ephemeral_or_lock_filename(resolved.name):
+        return None
+
+    if scratchpad_dir:
+        try:
+            real_pad = Path(os.path.realpath(str(Path(scratchpad_dir).expanduser())))
+            real_cand = Path(os.path.realpath(str(resolved)))
+            real_cand.relative_to(real_pad)
+            return None
+        except (OSError, ValueError):
+            pass
+
+    temp_roots: set[str] = set()
+    for raw_tmp in ("/tmp", "/private/tmp", tempfile.gettempdir()):
+        if not raw_tmp:
+            continue
+        norm_tmp = Path(raw_tmp).as_posix().rstrip("/")
+        if norm_tmp:
+            temp_roots.add(norm_tmp)
+        try:
+            real_tmp = Path(os.path.realpath(raw_tmp)).as_posix().rstrip("/")
+            if real_tmp:
+                temp_roots.add(real_tmp)
+        except OSError:
+            pass
+
+    def _is_under_temp_root(candidate_posix: str) -> bool:
+        for root in temp_roots:
+            if candidate_posix == root or candidate_posix.startswith(root + "/"):
+                return True
+        return False
+
+    base_is_temp_root = (
+        resolved_base_dir is not None and resolved_base_dir.as_posix().rstrip("/") in temp_roots
+    )
+
+    in_workspace = False
+    dir_parts: tuple[str, ...] = path_obj.parts[:-1]
+    rel_to_cwd_posix = ""
+    if resolved_base_dir is not None:
+        if not expanded.is_absolute():
+            in_workspace = True
+            dir_parts = path_obj.parts[:-1]
+            rel_to_cwd_posix = path_obj.as_posix()
+        else:
+            try:
+                real_parent = Path(os.path.realpath(str(expanded.parent)))
+                real_candidate = real_parent / expanded.name
+                rel = real_candidate.relative_to(resolved_base_dir)
+                in_workspace = True
+                dir_parts = rel.parts[:-1]
+                rel_to_cwd_posix = rel.as_posix()
+            except (OSError, ValueError):
+                in_workspace = False
+                dir_parts = expanded.parts[:-1]
+    elif not expanded.is_absolute():
+        rel_to_cwd_posix = path_obj.as_posix()
+
+    if not allow_xdg_templates:
+        try:
+            real_home = Path(os.path.realpath(str(Path.home())))
+        except OSError:
+            real_home = None
+        if real_home is not None:
+            # Restrict XDG ``Templates/`` exclusion strictly to ``~/Templates``
+            # (never a software project's own ``~/projects/myapp/Templates/``).
+            if (
+                resolved_base_dir is not None
+                and resolved_base_dir == real_home
+                and rel_to_cwd_posix
+                and _is_xdg_template_path(rel_to_cwd_posix)
+            ):
+                return None
+            try:
+                real_cand = Path(os.path.realpath(str(resolved)))
+                rel_home = real_cand.relative_to(real_home).as_posix()
+                if _is_xdg_template_path(rel_home):
+                    return None
+            except (OSError, ValueError):
+                pass
+
+    if _has_runtime_subpath(dir_parts) or _has_runtime_subpath(resolved.parts[:-1]):
+        return None
+    if _is_skipped_runtime_dir(resolved.parent):
+        return None
+    if any(part.startswith(".") and part not in {".", ".."} for part in dir_parts):
+        return None
+
+    if expanded.is_absolute() and (not in_workspace or base_is_temp_root):
+        if _is_under_temp_root(expanded.as_posix()):
+            return None
+        try:
+            real_check = Path(os.path.realpath(str(expanded))).as_posix()
+            if _is_under_temp_root(real_check):
+                return None
+        except OSError:
+            pass
+
+    try:
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _lookup_pre_mutation_fingerprint(
+    pre_fingerprints: Mapping[str, Any],
+    raw_path: str,
+    resolved: Path,
+    *,
+    cwd: Path | None = None,
+) -> Any:
+    """Resolve a stored pre-mutation ``StructuralFingerprint`` across relative/real path forms."""
+    if not pre_fingerprints:
+        return None
+    from local_operator.harness.artifact_ledger import _normalize_path_str
+
+    candidates: list[str] = [raw_path]
+    rel_display = _relative_gate_display_path(resolved, cwd=cwd)
+    if rel_display:
+        candidates.append(rel_display)
+    candidates.append(resolved.as_posix())
+    try:
+        real_str = os.path.realpath(str(resolved))
+        candidates.append(real_str)
+        norm_real = _normalize_path_str(real_str, cwd)
+        if norm_real:
+            candidates.append(norm_real)
+    except OSError:
+        pass
+    norm_res = _normalize_path_str(str(resolved), cwd)
+    if norm_res:
+        candidates.append(norm_res)
+    for key in candidates:
+        fp = pre_fingerprints.get(key)
+        if fp is not None:
+            return fp
+    return None
+
+
+def _extract_git_probe_dirs_from_raw_command(
+    command: str,
+    *,
+    cwd: Path | None = None,
+    limit: int = 8,
+) -> list[Path]:
+    """Extract existing directory targets from ``cd`` / ``git -C`` in a raw shell string.
+
+    Preserves newlines (no whitespace collapsing or summary truncation) and
+    tracks sequential ``cd`` hops within the command so nested navigation like
+    ``cd Desktop && cd repoA && git commit`` resolves ``Desktop/repoA``.
+    """
+    if not command:
+        return []
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    base_cwd: Path | None = None
+    if cwd is not None:
+        try:
+            base_cwd = Path(os.path.realpath(str(cwd.expanduser())))
+        except OSError:
+            base_cwd = cwd.expanduser()
+    current_dir: Path | None = base_cwd
+
+    for match in _GIT_COMMAND_DIR_RE.finditer(command):
+        is_cd = match.group(1) is not None
+        raw_dir = (match.group(3) or match.group(4) or match.group(5) or "").strip()
+        if not raw_dir or raw_dir in {"-", "."}:
+            continue
+        try:
+            cand_raw = Path(raw_dir).expanduser()
+            resolved_dir: Path | None = None
+            if cand_raw.is_absolute():
+                if cand_raw.is_dir():
+                    resolved_dir = Path(os.path.realpath(str(cand_raw)))
+            else:
+                # Prefer sequential current_dir for chained ``cd a && cd b``;
+                # fall back to base_cwd when an earlier ``cd`` ran in a subshell.
+                if current_dir is not None:
+                    rel_from_cur = current_dir / cand_raw
+                    if rel_from_cur.is_dir():
+                        resolved_dir = Path(os.path.realpath(str(rel_from_cur)))
+                if resolved_dir is None and base_cwd is not None and base_cwd != current_dir:
+                    rel_from_base = base_cwd / cand_raw
+                    if rel_from_base.is_dir():
+                        resolved_dir = Path(os.path.realpath(str(rel_from_base)))
+            if resolved_dir is None:
+                continue
+            if is_cd:
+                current_dir = resolved_dir
+            real_key = str(resolved_dir)
+        except OSError:
+            continue
+        if real_key in seen:
+            continue
+        seen.add(real_key)
+        dirs.append(resolved_dir)
+        if len(dirs) >= limit:
+            return dirs
+    return dirs
+
+
+def _extract_git_probe_dirs_from_commands(
+    commands: Sequence[Any],
+    *,
+    cwd: Path | None = None,
+) -> list[Path]:
+    """Extract existing directory targets from ``cd`` / ``git -C`` shell commands."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for entry in commands:
+        summary = getattr(entry, "summary", None) or str(entry or "")
+        if not summary:
+            continue
+        for resolved_dir in _extract_git_probe_dirs_from_raw_command(summary, cwd=cwd, limit=8):
+            real_key = str(resolved_dir)
+            if real_key in seen:
+                continue
+            seen.add(real_key)
+            dirs.append(resolved_dir)
+            if len(dirs) >= 8:
+                return dirs
+    return dirs
+
+
+def _git_repo_head_and_turn_committed_paths(
+    repo_root: Path,
+    *,
+    turn_start_ns: int = 0,
+    all_commits: bool = False,
+) -> tuple[bool, list[str]]:
+    """Return ``(has_head, committed_relpaths)`` for a repo lacking a pre-turn SHA.
+
+    Checks ``git rev-parse --verify HEAD`` first so unborn repositories (zero
+    commits) return ``(False, [])``. When ``HEAD`` exists, queries files
+    committed during this turn (via ``--since=@<turn_start_s - 2>``, all
+    commits when ``all_commits=True`` for a repo observed unborn at turn start,
+    or ``-n 1`` when no ``turn_start_ns`` is available) in newest-first order.
+    """
+    from local_operator.harness.artifact_integrity import _run_git_text
+
+    head_sha = _run_git_text(repo_root, ("rev-parse", "--verify", "HEAD"), timeout_s=2.0)
+    if head_sha is None or not head_sha.strip():
+        return False, []
+    base_args = ("log", "--format=", "--name-only", "--diff-filter=d", "-z")
+    if all_commits:
+        git_args: tuple[str, ...] = (*base_args, "HEAD")
+    elif turn_start_ns > 0:
+        # Subtract 2s to absorb 1-second git commit timestamp granularity
+        # (clamp to >= 1 because git approxidate treats `@0` as unset).
+        since_s = max(1, int(turn_start_ns // 1_000_000_000) - 2)
+        git_args = (*base_args, f"--since=@{since_s}", "HEAD")
+    else:
+        git_args = (*base_args, "-n", "1", "HEAD")
+    log_raw = _run_git_text(repo_root, git_args, timeout_s=2.0)
+    if not log_raw:
+        return True, []
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in log_raw.split("\0"):
+        cleaned = entry.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            paths.append(cleaned)
+    return True, paths
+
+
+def _scoped_budget_hit(budget: Any) -> bool:
+    """Return True when a ScopedRequestBudget reached its cap or handoff refusal limit."""
+    if budget is None:
+        return False
+    if bool(getattr(budget, "exhausted", False)):
+        return True
+    if int(getattr(budget, "tool_calls_refused", 0) or 0) > 0:
+        return True
+    max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+    used_reqs = int(getattr(budget, "used", 0) or 0)
+    return max_reqs > 0 and used_reqs >= max_reqs
+
+
+def _lookup_pre_mutation_backup(
+    pre_mutation_backups: Mapping[str, Any] | None,
+    resolved: Path,
+) -> Path | None:
+    """Resolve a stored pre-mutation OOXML backup path for ``resolved`` if present."""
+    if not pre_mutation_backups:
+        return None
+    candidates: list[str] = []
+    try:
+        candidates.append(os.path.realpath(str(resolved)))
+    except OSError:
+        pass
+    candidates.append(str(resolved))
+    candidates.append(resolved.as_posix())
+    for key in candidates:
+        raw_backup = pre_mutation_backups.get(key)
+        if raw_backup is not None:
+            return Path(raw_backup)
+    return None
+
+
+def _run_step225_checks_sync(
+    *,
+    candidate_entries: Sequence[tuple[str, Path]],
+    cwd: Path | None,
+    pre_fingerprints: Mapping[str, Any],
+    has_git_write_activity: bool,
+    git_start_head: str | None,
+    extra_git_probe_dirs: Sequence[Path],
+    subdir_git_start_heads: Mapping[Path, str | None] | None = None,
+    turn_start_ns: int = 0,
+    extra_git_mutated_paths: Sequence[Path] = (),
+    source_files_read: Sequence[str] = (),
+    baseline_stats: Mapping[str, Any] | None = None,
+    request_text: str = "",
+    final_text: str = "",
+    pre_mutation_backups: Mapping[str, Any] | None = None,
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
+    from local_operator.harness.artifact_integrity import (
+        _locate_git_root,
+        _xlsx_path_mentioned_in_texts,
+        check_artifacts_batch,
+        check_git_tracked_credentials,
+        check_orphan_deliverable_renames,
+        check_structural_preservation,
+        check_xlsx_formula_cache,
+        is_scratch_xlsx_for_cache_check,
+    )
+
+    candidate_paths = [resolved for _raw, resolved in candidate_entries]
+    integrity_blocking: list[Any] = []
+    if candidate_paths:
+        batch_findings = check_artifacts_batch(
+            candidate_paths,
+            max_files=ARTIFACT_INTEGRITY_GATE_MAX_FILES,
+            max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+            max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
+        )
+        # Filter raw XLSX_UNCACHED_FORMULAS from check_artifacts_batch in Step 2.25
+        # (keeping inspect_xlsx intact for the read tool) so check_xlsx_formula_cache
+        # is the sole Step 2.25 uncached-formula authority (differential on edits and
+        # blocking iff soffice/libreoffice is available on PATH).
+        integrity_blocking = [
+            f
+            for f in batch_findings
+            if getattr(f, "blocking", False) and getattr(f, "code", "") != "XLSX_UNCACHED_FORMULAS"
+        ]
+
+    struct_blocking: list[Any] = []
+    if candidate_entries:
+        bounded_entries = candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]
+        resolved_with_fp: list[tuple[str, Path, Any, str]] = []
+        primary_xlsx_keys: set[str] = set()
+        for raw_path, resolved in bounded_entries:
+            pre_fp = (
+                _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
+                if pre_fingerprints
+                else None
+            )
+            try:
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                real_key = str(resolved)
+            resolved_with_fp.append((raw_path, resolved, pre_fp, real_key))
+            if resolved.suffix.lower() in (".xlsx", ".xlsm") and (
+                pre_fp is not None
+                or _xlsx_path_mentioned_in_texts(
+                    resolved,
+                    cwd=cwd,
+                    request_text=request_text,
+                    final_text=final_text,
+                )
+            ):
+                primary_xlsx_keys.add(real_key)
+
+        for _raw_path, resolved, pre_fp, real_key in resolved_with_fp:
+            if pre_fp is not None:
+                backup_path = _lookup_pre_mutation_backup(pre_mutation_backups, resolved)
+                struct_findings = check_structural_preservation(
+                    resolved,
+                    pre_fp,
+                    max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                    backup_path=backup_path,
+                )
+                for finding in struct_findings:
+                    if getattr(finding, "blocking", False):
+                        struct_blocking.append(finding)
+            elif resolved.suffix.lower() in (".xlsx", ".xlsm"):
+                has_other_primary = any(key != real_key for key in primary_xlsx_keys)
+                if is_scratch_xlsx_for_cache_check(
+                    resolved,
+                    cwd=cwd,
+                    request_text=request_text,
+                    final_text=final_text,
+                    has_other_primary_xlsx=has_other_primary,
+                ):
+                    continue
+                # Brand-new workbook (pre is None): route blocking XLSX_FORMULA_CACHE_STALE
+                # into integrity_blocking rather than struct_blocking so structural_diff_defects
+                # only counts true pre-vs-post structural regressions.
+                cache_findings = check_xlsx_formula_cache(
+                    resolved,
+                    pre=None,
+                    max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                )
+                for finding in cache_findings:
+                    if getattr(finding, "blocking", False):
+                        integrity_blocking.append(finding)
+
+    if source_files_read and candidate_paths:
+        orphan_findings = check_orphan_deliverable_renames(
+            source_files_read,
+            candidate_paths,
+            cwd=cwd,
+            request_text=request_text,
+            baseline_stats=baseline_stats,
+        )
+        for finding in orphan_findings:
+            if getattr(finding, "blocking", False):
+                struct_blocking.append(finding)
+
+    git_blocking: list[Any] = []
+    cwd_git_root = _locate_git_root(cwd) if cwd is not None else None
+    repo_order: list[Path] = []
+    repo_candidates: dict[Path, list[str]] = {}
+
+    def _register_repo(probe: Path | None) -> Path | None:
+        if probe is None:
+            return None
+        root = _locate_git_root(probe)
+        if root is None:
+            return None
+        if root not in repo_candidates:
+            if len(repo_order) >= ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS:
+                return None
+            repo_order.append(root)
+            repo_candidates[root] = []
+        return root
+
+    if cwd_git_root is not None and (has_git_write_activity or git_start_head is not None):
+        _register_repo(cwd_git_root)
+
+    for resolved in (*candidate_paths, *extra_git_mutated_paths):
+        root = _register_repo(resolved.parent)
+        if root is None:
+            continue
+        try:
+            rel_to_repo = Path(os.path.realpath(str(resolved))).relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel_to_repo and rel_to_repo not in repo_candidates[root]:
+            repo_candidates[root].append(rel_to_repo)
+
+    if has_git_write_activity:
+        for probe_dir in extra_git_probe_dirs:
+            if len(repo_order) >= ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS:
+                break
+            _register_repo(probe_dir)
+
+    subdir_heads: dict[Path, str | None] = {}
+    if subdir_git_start_heads:
+        for raw_root, head_val in subdir_git_start_heads.items():
+            norm_root = _locate_git_root(raw_root)
+            if norm_root is not None and norm_root not in subdir_heads:
+                subdir_heads[norm_root] = head_val
+
+    for repo_root in repo_order:
+        cand_rels = list(repo_candidates.get(repo_root, ()))
+        if not has_git_write_activity and not cand_rels:
+            continue
+        effective_candidates = cand_rels
+        if repo_root == cwd_git_root and git_start_head:
+            effective_start_head: str | None = git_start_head
+        elif repo_root in subdir_heads and subdir_heads[repo_root]:
+            effective_start_head = subdir_heads[repo_root]
+        elif not has_git_write_activity:
+            # No git write command recorded for this subdirectory repo: anchor diff at
+            # HEAD so only tracked files actually modified/staged this turn are scanned,
+            # never pre-existing untouched tracked files.
+            effective_start_head = "HEAD"
+        else:
+            # No pre-turn commit SHA for this repo (e.g. newly initialized mid-turn
+            # or invoked without pre-tool snapshotting). Anchor diff at HEAD when
+            # HEAD exists and pass turn-committed relpaths so check_git_tracked_credentials
+            # never falls back to an alphabetical 64-file sweep over legacy files.
+            observed_unborn = repo_root in subdir_heads and subdir_heads[repo_root] is None
+            has_head, turn_committed = _git_repo_head_and_turn_committed_paths(
+                repo_root,
+                turn_start_ns=turn_start_ns,
+                all_commits=observed_unborn,
+            )
+            if has_head:
+                effective_start_head = "HEAD"
+                effective_candidates = list(dict.fromkeys([*turn_committed, *cand_rels]))
+            else:
+                effective_start_head = None
+        repo_findings = check_git_tracked_credentials(
+            repo_root,
+            git_start_head=effective_start_head,
+            candidate_relpaths=effective_candidates,
+        )
+        for finding in repo_findings:
+            if getattr(finding, "blocking", False):
+                git_blocking.append(finding)
+
+    return integrity_blocking, struct_blocking, git_blocking
+
+
+def _relative_gate_display_path(path: str | Path, *, cwd: str | Path | None = None) -> str:
+    """Format a deliverable path cleanly relative to ``cwd`` when inside the workspace."""
+    raw = str(path or "").strip()
+    if not raw or not cwd:
+        return raw
+    try:
+        real_base = Path(os.path.realpath(str(Path(cwd).expanduser())))
+        real_path = Path(os.path.realpath(str(Path(raw).expanduser())))
+        return real_path.relative_to(real_base).as_posix()
+    except (OSError, ValueError):
+        return raw
+
+
+def _format_integrity_defect_summary(
+    finding: Any,
+    *,
+    secrets: Sequence[str] = (),
+    cwd: str | Path | None = None,
+) -> str:
+    """Render one concise, secret-scrubbed integrity defect summary for telemetry."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    code = scrub_secrets(str(getattr(finding, "code", "") or "INTEGRITY_ERROR").strip(), secrets)
+    raw_path = str(getattr(finding, "path", "") or "").strip()
+    clean_path = scrub_secrets(_relative_gate_display_path(raw_path, cwd=cwd), secrets)
+    clean_loc = scrub_secrets(str(getattr(finding, "location", "") or "").strip(), secrets)
+    clean_msg = scrub_secrets(str(getattr(finding, "message", "") or "").strip(), secrets)
+    loc_part = f" ({clean_loc})" if clean_loc else ""
+    return scrub_secrets(f"{code} [{clean_path}{loc_part}]: {clean_msg}", secrets)
+
+
+def _build_artifact_integrity_gate_prompt(
+    findings: Sequence[Any],
+    *,
+    secrets: Sequence[str] = (),
+    cwd: str | Path | None = None,
+) -> str:
+    """Build ONE concise warm injection listing up to 8 blocking integrity findings."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    lines: list[str] = [
+        (  # i18n: ignore model-facing prompt
+            "Artifact integrity check found blocking structural defect(s) in your mutated "
+            "deliverable(s). Fix each issue below and re-verify before answering:"
+        )
+    ]
+    shown = list(findings)[:ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED]
+    for finding in shown:
+        raw_path = str(getattr(finding, "path", "") or "").strip()
+        clean_path = scrub_secrets(_relative_gate_display_path(raw_path, cwd=cwd), secrets)
+        clean_loc = scrub_secrets(str(getattr(finding, "location", "") or "").strip(), secrets)
+        clean_msg = scrub_secrets(str(getattr(finding, "message", "") or "").strip(), secrets)
+        clean_hint = scrub_secrets(
+            str(getattr(finding, "remediation_hint", "") or "").strip(), secrets
+        )
+        loc_part = f" ({clean_loc})" if clean_loc else ""
+        bullet = f"- {clean_path}{loc_part}: {clean_msg}"  # i18n: ignore model-facing prompt
+        if clean_hint:
+            bullet = f"{bullet} Fix: {clean_hint}"  # i18n: ignore model-facing prompt
+        lines.append(bullet)
+    if len(findings) > len(shown):
+        extra = len(findings) - len(shown)
+        lines.append(  # i18n: ignore model-facing prompt
+            f"- (+{extra} additional blocking finding(s) omitted; re-check after fixing above.)"
+        )
+    return scrub_secrets("\n".join(lines), secrets)
+
+
+def _build_visual_inspection_gate_prompt(
+    paths: Sequence[str],
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build ONE concise 2-line warm nudge asking the agent to visually inspect deliverables."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    joined = ", ".join(paths[:VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED])
+    prompt = (  # i18n: ignore model-facing prompt
+        f"Before concluding, visually inspect your updated deliverable(s): {joined}.\n"
+        "Use read(path=..., visual=True) or eval show_image(...) to check layout, "
+        "charts, and readability, then fix any visual defect before answering."
+    )
+    return scrub_secrets(prompt, secrets)
+
+
+def _host_tools_can_render_images(host_tools: Sequence[AgentTool]) -> bool:
+    """Return True when any verifier host tool exposes visual preview/browser capture."""
+    for tool in host_tools:
+        params = tool.parameters
+        if not isinstance(params, Mapping):
+            continue
+        props = params.get("properties")
+        if isinstance(props, Mapping) and ("render_preview" in props or "browser_inspect" in props):
+            return True
+    return False
+
+
+#: Precision cues indicating that the user request or worker claim involves an
+#: irreversible transaction/external action (purchase, booking, payment, email
+#: send, merge, order/form submission). Used to add an explicit Irreversible-Action
+#: Lock reminder into the Independent Finisher's Structural Constraints block.
+_IRREVERSIBLE_SIGNAL_RE = re.compile(
+    r"\b(?:"
+    r"purchas(?:e|ed|ing)|buy(?:ing)?|bought|checkout|check\s+out|"
+    r"pay(?:ment|ing|ed)?|paid|book(?:ed|ing)?|reserv(?:e|ed|ation|ing)|"
+    r"order(?:ed|ing)?\s+(?:confirm(?:ed|ation)?|placed|number|#)|"
+    r"enroll(?:ed|ment|ing)?|register(?:ed|ing)?|submit(?:ted|ting)?|"
+    r"confirmation\s+(?:number|code|id|page|email)|receipt|invoice\s+paid|"
+    r"email\s+(?:sent|dispatched)|sent\s+(?:the\s+)?email|"
+    r"pull\s+request\s+merged|merged\s+(?:the\s+)?(?:pr|mr|branch)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_irreversible_signals(request_text: str, claim_text: str = "") -> bool:
+    """Return True when request or worker claim signals an irreversible action."""
+    return bool(
+        (request_text and _IRREVERSIBLE_SIGNAL_RE.search(request_text))
+        or (claim_text and _IRREVERSIBLE_SIGNAL_RE.search(claim_text))
+    )
+
+
+def _build_finisher_needs_fix_challenge(result: "FinisherResult") -> str:
+    """Build ONE concise warm challenge when an ``audit_only`` Finisher finds defects.
+
+    Used only on manual-approval interactive sessions where unattended edits
+    are barred, so the parent session can propose targeted fixes through the
+    user's normal approval UI.
+    """
+    lines: list[str] = [
+        "Independent read-only QA audit found concrete defect(s) in your deliverable "
+        "(read-only mode did not edit files directly):"
+    ]
+    for risk in result.unfixed_risks:
+        cleaned = " ".join(str(risk).split())
+        if cleaned:
+            lines.append(f"- {cleaned}")
+    if result.checks_run:
+        checks_summary = "; ".join(" ".join(str(c).split()) for c in result.checks_run[:4] if c)
+        if checks_summary:
+            lines.append(f"Checks run: {checks_summary}")  # i18n: ignore model-facing prompt
+    lines.append(  # i18n: ignore model-facing prompt
+        "Fix ONLY the concrete defects above (proposing any required file/command edits "
+        "through normal approval), directly verify the corrected output, and present "
+        "an accurate final response."
+    )
+    return "\n".join(lines)
+
 
 #: Bind the deciding callback to the run that actually called it. A shared
 #: Session can serve a monitor while its foreground pipeline is active; a
@@ -573,9 +1579,11 @@ def _owner_team_restore_notice(refusal: TeamIdentityRefused, owner_copy: Msg | N
     return f"{render_resolved(owner_copy)}\n{_with_team_remedy(refusal)}"
 
 
-def _stamp_remote_prompt(message: Any) -> None:
+def _stamp_remote_prompt(message: Any, *, machine_input: bool = False) -> None:
     payload = dict(getattr(message, "provider_payload", None) or {})
     payload[REMOTE_PROMPT_KEY] = True
+    if machine_input:
+        payload[MACHINE_INPUT_KEY] = True
     message.provider_payload = payload
 
 
@@ -598,26 +1606,11 @@ def _stamp_mesh_origin(message: Any, mesh_origin: Mapping[str, Any] | None) -> N
     message.provider_payload = payload
 
 
-def _is_remote_prompt(message: Any) -> bool:
-    payload = getattr(message, "provider_payload", None)
-    return isinstance(payload, Mapping) and bool(payload.get(REMOTE_PROMPT_KEY))
-
-
-#: ``provider_payload`` key on a user row naming the SURFACE its human input came
-#: from (ADR 0009 Decision 1, mobile repo ``docs/adr/0009-*``). Why it exists: the
-#: phone should hear about work it started, and the desktop about everything
-#: else, and no other record says which surface a turn came from (``origin.json``
-#: is the code path that created a directory, ``mesh.json`` the device). The
-#: value is decided by the runtime from the AUTHENTICATED connection
-#: (``server._input_surface_for``), never read off a frame, and defaults to
-#: ``tui`` for the in-process owner. Invisible to the model and to providers,
-#: like the remote-prompt stamp beside it.
-INPUT_SURFACE_KEY = "lop_input_surface"
-
-#: The routing vocabulary. ``unknown`` is the reading for a conversation with no
-#: stamped human input (a legacy row, a channel-only conversation) and routes as
-#: non-mobile, which errs quiet on the phone.
-INPUT_SURFACES = frozenset({"mobile", "remote", "desktop", "tui", "unknown"})
+# ``_is_remote_prompt``, ``INPUT_SURFACE_KEY``, ``INPUT_SURFACES``,
+# ``_input_surface_of``, ``_PROFILE_BENIGN_INPUTS``, and
+# ``_profile_input_class`` live in ``session.input_classifiers`` (imported and
+# re-exported above) so live runs, prefix folds, and episode reconstructions
+# share ONE canonical implementation.
 
 #: ``INLINE_UI_HEAD_LATCH_CUSTOM_TYPE`` (imported from the transcript module, so
 #: ``fork_snapshot`` can see it) is the custom entry holding the conversation's
@@ -668,15 +1661,6 @@ def _noop_answer_surface_undo() -> None:
     return None
 
 
-def _input_surface_of(message: Any) -> str | None:
-    """The stamped surface of one row, or ``None`` when it carries no stamp."""
-    payload = getattr(message, "provider_payload", None)
-    if not isinstance(payload, Mapping):
-        return None
-    value = payload.get(INPUT_SURFACE_KEY)
-    return value if isinstance(value, str) and value in INPUT_SURFACES else None
-
-
 #: Transcript custom entry carrying the PROFILE-TRUST EPISODE bit (host-only,
 #: never model context; ``details = {"untrusted": bool}``). Why it is durable:
 #: run-scoped taint reset at every run start, so a Bridge-tainted child's job
@@ -686,52 +1670,6 @@ def _input_surface_of(message: Any) -> str | None:
 #: the newest one wins (``latest_custom``). A fork CUT drops the rows after its
 #: cut (``Transcript.fork_snapshot``): they describe history the child lacks.
 #: The name lives in ``session.transcript`` (imported above) for that reason.
-
-#: Internal inputs that carry no outside party's words (``_note_run_input``).
-_PROFILE_BENIGN_INPUTS = frozenset(
-    {
-        "wake_prompt",
-        "monitor_prompt",
-        "job_result",
-        "session_incident",
-        "session_model_switch",
-        "session_credential_redaction",
-        "todo_reminder",
-        "project_reminder",
-        "profile_proposal_result",
-    }
-)
-
-
-def _profile_input_class(message: Any) -> str:
-    """``owner`` | ``consent`` | ``untrusted`` | ``benign`` for one run input.
-
-    The ONE classifier both the live run (``Session._note_run_input``) and the
-    episode reconstruction of an old transcript (``_reconstruct_profile_trust``)
-    use, so a resume can never classify history differently from the run that
-    lived it. Fails CLOSED: remote prompts, harness injections, unknown internal
-    types and ask answers not provably a person on a local surface are
-    ``untrusted``. ``owner`` is a typed, non-injected, non-remote user row.
-    """
-    custom_type = getattr(message, "custom_type", None)
-    if _is_remote_prompt(message) or is_harness_injection(message):
-        return "untrusted"
-    if custom_type == "ask_response":
-        details = getattr(message, "details", None) or {}
-        by = details.get("answered_by") or {}
-        # ``desktop``/``tui`` are consent only because the runtime now stamps
-        # every WIRE answer's surface from a per-connection capability proof
-        # (``asks/surfaces.stamp_answer_surface``): a frame's own ``by`` can no
-        # longer write them, so an unproven answer reads ``unverified``/``remote``
-        # and lands here as untrusted.
-        if ask_answer_is_person(message) and by.get("surface") in PROFILE_CONSENT_SURFACES:
-            return "consent"
-        return "untrusted"
-    if custom_type is not None:
-        return "benign" if custom_type in _PROFILE_BENIGN_INPUTS else "untrusted"
-    if getattr(message, "role", None) != "user":
-        return "untrusted"
-    return "owner"
 
 
 def _saver_redaction(variables: Any) -> Any:
@@ -900,7 +1838,13 @@ def scan_and_price_spend(
     deliberately not it (review R1-4) — every writer that rewrites a row keeps
     its ``usage``, and the compaction boundary hides rows without removing them.
     """
-    rows = transcript.all_usage_rows()
+    # The history-wide reader also feeds cache TTL and context heuristics.
+    # Only the accounting reader is allowed to cut off the cloned prefix.
+    rows = (
+        all_usage_rows(transcript.spend_projection())
+        if getattr(transcript, "spend_boundary", None) is not None
+        else transcript.all_usage_rows()
+    )
     if not rows:
         return [], False, []
     return rows, transcript.lost_money_rows(), price_rows(rows)
@@ -1603,6 +2547,9 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # Owner-only lifecycle: the warm factory does not hold a live typed turn
     # or the MCP manager that is later attached to this Session.
     "plugins",
+    # The reference journal exists only on the live session. Append rather
+    # than regrouping the music tools so the existing wire prefix stays fixed.
+    "upload_music_reference",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the
@@ -3656,12 +4603,51 @@ DUPLICATE_CAPTURE_NOTICE_TEMPLATE = (
     "identical pixels to previous frame already in context]"
 )
 
+#: Retained for backwards compatibility only. Clock-only OS strip diff elision
+#: was disabled because top/bottom 4–5% bars frequently carry real UI state
+#: (unsaved ``*`` markers, browser/editor tabs, active sheet tabs, status bars).
+CLOCK_ONLY_CAPTURE_NOTICE_TEMPLATE = (
+    "[Unchanged capture on stream '{stream_id}' — "
+    "clock-only OS bar tick from previous frame already in context]"
+)
+
 #: Wire-projection notice replacing a repeated ``read`` image of the exact same
 #: file path whose raw pre-compression bytes (``source_sha256``) match an
 #: unpruned pixel-bearing copy already live in the current wire epoch.
 DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE = (
     "[Unchanged image read '{path}' — identical pixels to prior read already in context]"
 )
+
+#: Minimum character length for a filesystem ``read`` / ``read_file`` text
+#: block to be eligible for duplicate-read wire elision. Short reads cost very
+#: few tokens and stay verbatim.
+DUPLICATE_READ_TEXT_MIN_CHARS = 1_200
+
+#: Maximum age (in assistant turns) between a live un-elided ``read`` anchor and
+#: a newly arrived identical tail re-read for duplicate-read wire elision to
+#: fire. Tight-loop re-reads within 6 assistant turns still compress, while late
+#: re-reads after long work arrive verbatim so the model never suffers
+#: lost-in-the-middle grounding drift against an ancient spec/file in scrollback.
+DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS = 6
+
+#: Wire-projection notice replacing a newly arrived duplicate filesystem
+#: ``read`` / ``read_file`` text block whose ``(canonical_path, range_key,
+#: content_sha256)`` matches an earlier still-live un-elided read in context.
+DUPLICATE_READ_TEXT_NOTICE_TEMPLATE = (
+    "[unchanged: identical to prior read of {path} ({range_label}) already in context]"
+)
+
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def _captured_block_raw_bytes(block: ImageContent) -> bytes | None:
+    """Decode an ``ImageContent`` block's base64 payload to raw image bytes."""
+    if not block.data:
+        return None
+    try:
+        return base64.b64decode(block.data, validate=True)
+    except Exception:  # noqa: BLE001 — malformed base64 falls back to sending verbatim
+        return None
 
 
 def _fit_frames_to_budget(
@@ -4787,6 +5773,11 @@ class Session:
         #: ``<resource_recommendations>`` catalogs in the system prompt (and
         #: inherit to subagent children). ``False`` for headless/SDK workers.
         include_resources_catalog: bool = True,
+        #: Opt-in warm verification-or-fix parent turn after an evidenced
+        #: Round-1 ``INCONCLUSIVE`` Critic verdict. Defaults to ``False`` because
+        #: live Gen 10 episodes showed 0/19 (0.0%) file edits across 68 warm
+        #: requests due to same-context confirmation bias.
+        completion_challenge_on_inconclusive: bool = False,
     ) -> None:
         self._include_tool_intent: bool = bool(include_tool_intent)
         self._include_resources_catalog: bool = bool(include_resources_catalog)
@@ -4845,6 +5836,9 @@ class Session:
         #: inventory instead of the factory's gate-less view.
         self._knowledge_hooks: _KnowledgeHooks | None = None
         self._transcript = transcript
+        from local_operator.session.side_conversations import is_side
+
+        self._side_conversation = is_side(transcript.directory)
         # Native producer handles only; never populated from retained/replayed
         # messages. Completed consumers verify disk, not this runtime object.
         self._file_provenance_state = None
@@ -4979,8 +5973,8 @@ class Session:
         self._quiet_requested_by_body = False
         self._attention_run_token: str | None = None
         #: §14's per-run trigger record: which origins this run's inputs had
-        #: ("user" / "wake_prompt" / "monitor_prompt" / "internal") and
-        #: whether any wake/monitor delivery asked to notify. Reset at the
+        #: ("user" / "injected" / "wake_prompt" / "monitor_prompt" / "internal")
+        #: and whether any wake/monitor delivery asked to notify. Reset at the
         #: pipeline head, populated at admission and by ``_drain_steering``,
         #: consumed exactly once by ``_finalize_attention_notify``.
         self._run_triggers: set[str] = set()
@@ -4992,6 +5986,9 @@ class Session:
         #: answered; reset at each ``_run_turn``. Read by the loop's opening
         #: drain (``_opening_drain_held_input``) so such a run keeps its call.
         self._steering_held_unanswered: bool = False
+        #: Initial rows committed but not yet in context. Only the opening
+        #: drain needs this view; later boundaries see them in the context.
+        self._opening_drain_ids: set[str] | None = None
         self._run_notify_requested: bool = False
         #: Set when a consumed ``wake_prompt`` carries ``notify=True`` AND
         #: ``one_shot=True`` (``every_ms is None``). Keeps accidental
@@ -5020,24 +6017,36 @@ class Session:
         self._pending_item_banners: list[asyncio.Task[Any]] = []
         self._item_banner_generation = 0
         #: The raw ``custom_type`` of every INTERNAL-class input this run
-        #: consumed, beside the trigger record and reset with it. The class
-        #: vocabulary deliberately collapses all of them into "internal", and
-        #: its other readers depend on the exact four names — so the
-        #: peer-quiet rule in ``_finalize_attention_notify`` reads this finer
-        #: record instead of learning a new class. ``""`` records an internal
-        #: row with no custom type: a sentinel that can never match the peer
-        #: family, so an unclassifiable input keeps the loud default.
+        #: consumed, beside the trigger record and reset with it. The trigger
+        #: vocabulary deliberately collapses all non-wake/monitor custom inputs
+        #: into "internal" (keeping the top-level classes small: "user",
+        #: "injected", "wake_prompt", "monitor_prompt", "internal") — so the
+        #: peer/routine-quiet rule in ``_finalize_attention_notify`` reads this
+        #: finer record instead of minting a class per custom type. ``""``
+        #: records an internal row with no custom type: a sentinel that can
+        #: never match the quiet families, so an unclassifiable input keeps the
+        #: loud default.
         self._run_input_types: set[str] = set()
-        #: TURN SUPPLEMENTS' provenance (docs/design/turn-supplements.md §2.1/§2.2). The
-        #: trigger set above is insufficient for "a person asked": goal-loop continuations
-        #: and spooled owner chrome call ``prompt(harness_injected=True)`` and classify as
-        #: "user" there. ``_run_typed_user`` is True once a typed (non-injected) user row
-        #: joined the run; ``_run_last_trigger`` is the class of the LAST non-internal
-        #: input (``supplements.trigger.TRIGGER_TYPED``, ``"injected"`` or a wake/monitor
-        #: custom type) so a courtesy wake folded in AFTER the user's message makes the run
-        #: ineligible. Reset at the pipeline head beside ``_run_triggers``, written by
-        #: ``_note_run_input``, frozen onto ``_last_run_provenance`` by ``_emit``.
+        #: TURN SUPPLEMENTS' provenance (docs/design/turn-supplements.md §2.1/§2.2).
+        #: Even though harness-injected rows (goal/judge continuations, loop
+        #: iterations, spooled owner chrome) now classify as ``"injected"`` rather
+        #: than ``"user"`` in ``_run_triggers``, the trigger set alone is still
+        #: insufficient for "a person asked": answered asks stay ``"internal"`` in
+        #: ``_run_triggers`` (for quiet completions) yet count as typed user turns
+        #: here, and the set carries no arrival order. ``_run_typed_user`` is True
+        #: once a typed (non-injected) user row or answered ask joined the run;
+        #: ``_run_last_trigger`` is the class of the LAST non-internal input
+        #: (``supplements.trigger.TRIGGER_TYPED``, ``TRIGGER_INJECTED`` or a
+        #: wake/monitor custom type) so a courtesy wake or injected row folded in
+        #: AFTER the user's message makes the run ineligible. Reset at the pipeline
+        #: head beside ``_run_triggers``, written by ``_note_run_input``, frozen
+        #: onto ``_last_run_provenance`` by ``_emit``.
         self._run_typed_user: bool = False
+        # Unlike the supplement's typed-user bit this excludes a delegating
+        # agent. Unlike the notification origin it never carries across runs.
+        self._run_direct_input: bool = False
+        self._run_control_input = False
+        self._run_loop_iteration = False
         #: The owner's own typed words in THIS run (see ``_note_run_input``):
         #: the only input that can authorize an account profile save without a
         #: card (``_authorize_account_profile_write``). Reset at the pipeline head.
@@ -5061,6 +6070,12 @@ class Session:
         self._run_owner_turn_admission: int | None = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        #: This run read content from an external (Crossing) channel (either a
+        #: ``bridge`` tool result carrying ``external_read_taint: True`` or an
+        #: external ``team_bridge_message`` card). Blocks mutating Crossing ops
+        #: and privileged owner actions in this run until explicit fresh owner
+        #: intent arrives in a new turn.
+        self._run_external_read_taint = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -5177,11 +6192,69 @@ class Session:
         # Local mirror of active scoped budgets for reduced test doubles whose
         # stream_fn does not expose ``_scoped_request_budgets``.
         self._scoped_request_budgets: list[Any] = []
+        # Optional harness-injected loop controls propagated from ChildSurface
+        # (Critic v5 / Independent Finisher ``stop_when``, ``tool_gate``, and
+        # ``ungated_host_tools``).
+        self._loop_stop_when: Callable[[], bool] | None = None
+        self._loop_surface_tool_gate: ToolGate | None = None
+        self._loop_ungated_tools: frozenset[str] = frozenset()
         # Discretionary turn-end EOQ economic compaction assumes an unbounded
         # multi-turn chat horizon; single-run autonomous sessions opt out via
         # ``set_economic_compaction_enabled(False)`` while keeping hard safety
         # compaction (threshold_tokens, wire_bytes, stale frames) active.
         self._economic_compaction_enabled: bool = True
+        # Core completion verification policy & telemetry.
+        # Bare ``Session(...)`` defaults to ``"off"`` (zero ledger scans, zero
+        # auxiliary calls); workspace interactive sessions (via
+        # ``session_factory``), ``lop exec``, and ``guest_worker`` enable
+        # ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
+        # Default strategy is ``"deterministic"`` (Gen 16 zero-cost Step 2.25
+        # integrity + structural preservation + orphan-rename + git credential
+        # gate and Step 2.30 visual inspection gate ONLY — skipping prose-regex
+        # Step 2.5, Step 2.75 warm verify, and Step 3 cold LLM subagent);
+        # ``"verified"``, ``"finisher"``, and ``"critic"`` remain opt-in.
+        self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
+        self._completion_verification_strategy: Literal[
+            "verified", "deterministic", "finisher", "critic"
+        ] = "deterministic"
+        self._completion_verification_effort: str | None = "adaptive"
+        self._completion_finisher_max_requests: int = 12
+        self._completion_finisher_wall_s: float = 180.0
+        self._completion_challenge_on_inconclusive: bool = bool(
+            completion_challenge_on_inconclusive
+        )
+        self._completion_screenshot_provider: Callable[[], Any] | None = None
+        self._completion_remaining_wall_s_provider: Callable[[], float | None] | None = None
+        self._completion_remaining_usd_provider: Callable[[], float | None] | None = None
+        self._completion_excluded_env_names: frozenset[str] = frozenset()
+        self._completion_secrets: tuple[str, ...] = ()
+        self._completion_verification_verdicts: list[dict[str, Any]] = []
+        self._completion_verification_finisher_runs: list[dict[str, Any]] = []
+        self._completion_verification_skip_reason: str | None = None
+        self._completed_turns_mutation_count: int = 0
+        self._session_todo_calls: int = 0
+        self._self_confession_fix_triggered: bool = False
+        self._self_confession_fix_snippets: list[str] = []
+        self._self_confession_fix_completed_requests: int = 0
+        self._integrity_gate_triggered_count: int = 0
+        self._integrity_gate_defects: list[str] = []
+        self._integrity_gate_completed_requests: int = 0
+        self._integrity_gate_budget_hit: bool = False
+        self._visual_gate_triggered_count: int = 0
+        self._visual_gate_paths: list[str] = []
+        self._visual_gate_completed_requests: int = 0
+        self._visual_gate_budget_hit: bool = False
+        self._skipped_verification_triggered: bool = False
+        self._skipped_verification_snippets: list[str] = []
+        self._skipped_verification_completed_requests: int = 0
+        self._skipped_verification_budget_hit: bool = False
+        self._warm_verify_triggered: bool = False
+        self._warm_verify_completed_requests: int = 0
+        self._warm_verify_completed_tool_calls: int = 0
+        self._warm_verify_nudge_sent: bool = False
+        self._warm_verify_budget_hit: bool = False
+        self._structural_diff_defects: int = 0
+        self._git_secret_leak_defects: int = 0
         #: Bumped in the pipeline ``finally`` AFTER ``on_turn_settled``; the supplement job
         #: waits for it to pass the mark frozen on its provenance, so the answer, the
         #: attention marker and the banner always precede any supplement work. A counter
@@ -5277,6 +6350,7 @@ class Session:
         #: non-``complete`` verdict while this is set).
         self._attention_run_settle_intent: bool = False
         self._attention_restored = False
+        self._attention_published_token: str | None = None
         #: SERIALISES THIS SESSION'S OWN PUBLICATION CRITICAL SECTIONS. Held by both
         #: :meth:`_publish_attention_outcome` (journal append + store insert) and
         #: :meth:`_republish_journalled_outcome` (journal read + store insert), and
@@ -5295,8 +6369,8 @@ class Session:
         self._attention_publish_lock = asyncio.Lock()
         #: Set while a DEFERRED attention publication is still only in the
         #: transcript journal, so THIS process retries it instead of leaving the
-        #: completion to a boot that an idle session may never have. Armed only by
-        #: a real ``AttentionWriteDeferred`` (see
+        #: completion to a boot that an idle session may never have. Armed by
+        #: a real ``AttentionWriteDeferred`` or a carried reply (see
         #: :meth:`_schedule_attention_republish`), which is what keeps it from
         #: becoming a warning per tick, and cleared by a newer outcome, by a
         #: successful republish, by a non-contention store failure, or when the
@@ -5320,6 +6394,10 @@ class Session:
         # The goal rides the prompt's volatile tail; the holder is shared with
         # the system-blocks provider so an edit applies from the next turn.
         self._goal_state = goal_state if goal_state is not None else GoalState()
+        # Installed by the actual interactive owner, never by Session construction.
+        self._session_control_factory: (
+            Callable[[], Callable[..., Awaitable[dict[str, Any]]]] | None
+        ) = None
         self._goal_recovery_disabled = False
         self._goal_recovery_prior_token = ""
         self._goal_restored_token = ""
@@ -5463,10 +6541,10 @@ class Session:
         #: the run's work, not teardown leftovers).
         self._headless_host = False
         self._job_label = job_label
-        #: The role a subagent was launched as (``task(agent=...)``), for the
-        #: ``agent_type`` field forwarded hooks receive. Empty on a top-level
-        #: session and on a role-less child (reported as ``task``).
+        #: Hooks keep the launch key (including ``team:<name>`` and ``task``).
         self._agent_type = agent_type
+        #: The child builder stamps the role that actually runs, if any.
+        self._subagent_role: str | None = None
         self._parent_display_name = parent_display_name
         self._subagent_comms = subagent_comms
         self.agent_registry = agent_registry
@@ -5719,6 +6797,16 @@ class Session:
         #: this task instead — see :meth:`_spawn_selected_model_write`.
         self._selected_model_task: "asyncio.Future[None] | None" = None
         self._system_blocks_provider = system_blocks_provider
+        # Advisory only, never an operator input or a replacement for the
+        # transcript's user index. Child providers can share their parent's
+        # knowledge hooks; the admitted task belongs to this Session alone.
+        self._peer_advice: tuple[str, str] | None = None
+        # No peer override can mean either cold replay or a live user task.
+        # Only routing admission distinguishes them: retrying an unanswered row
+        # or quoting harness text can own advice without deferring any wakes.
+        self._has_live_user_advice = False
+        if getattr(system_blocks_provider, "session_peer_advice", False):
+            setattr(system_blocks_provider, "peer_advice", lambda: self._peer_advice)
         if getattr(system_blocks_provider, "session_notify_membership", False):
             # Factory-created providers render before their warm tool snapshot
             # gains session-owned doors. Membership is authoritative here; a
@@ -5954,6 +7042,7 @@ class Session:
         #: observed nothing, and a session a user only looked at must not gain a
         #: row for it.
         self._turn_ended_since_engage = False
+        self._stt_journaled_since_engage = False
         self._cwd = cwd or "."
         # ``tool://`` is chained AHEAD of the factory's knowledge resolver in
         # the ONE place every session must pass through — root or subagent,
@@ -6158,7 +7247,25 @@ class Session:
         # pass invalidated, and the replayed list deliberately loses that (see
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
-        self._last_usage: Usage | None = seed_reported_usage(transcript.usages_since_compaction())
+        self._inherited_usage: Usage | None = None
+        self._inherited_usage_ids: set[str] = set()
+        cut = getattr(transcript, "spend_boundary", None)
+        if cut is None:
+            self._last_usage: Usage | None = seed_reported_usage(
+                transcript.usages_since_compaction()
+            )
+        else:
+            entries = transcript.live_entries()
+            self._inherited_usage_ids = {
+                entry.id
+                for entry in entries
+                if entry.payload.get("usage") is not None and not cut.owns_entry(entry)
+            }
+            self._last_usage, seed_ts, seed_writer = journal_seed(entries)
+            if not cut.owns(seed_ts, seed_writer):
+                # Keep the real reading for compaction/cache routing, but never
+                # give a status or legacy pricing fallback the parent's receipt.
+                self._inherited_usage = self._last_usage
         #: Exact ``Usage`` instance seeded from the persisted transcript on init,
         #: if any. Used to distinguish cold-resumed unstamped legacy receipts
         #: from live in-process responses before ``_idle_cache_route`` is set.
@@ -6202,7 +7309,7 @@ class Session:
         self._spend_tasks: set[asyncio.Task[None]] = set()
         self._spend_persist_task: asyncio.Task[None] | None = None
         self._spend_persist_dirty = False
-        self._spend_rebuild_started = False
+        self._spend_rebuild_task: asyncio.Task[None] | None = None
         #: True when the accumulator was started from a RESTORED receipt rather
         #: than from a durable record. In-memory only: see
         #: :meth:`seed_spend_floor` for why the seed must not reach the disk.
@@ -6366,6 +7473,7 @@ class Session:
         #: user prompt (compaction continuations hold the end until the
         #: pipeline flushes).
         self._last_turn_outcome: Literal["completed", "aborted", "error", ""] = ""
+        self._last_outcome_generation = 0
         #: The rendered reason for the last cut-off turn, mirrored onto the
         #: canonical snapshot beside ``_last_turn_outcome``. A rebinding viewer
         #: uses it to synthesise a real diagnostic (``_settle_suspect_turn``)
@@ -6535,6 +7643,16 @@ class Session:
         self._duplicate_frame_wire_elisions: dict[
             tuple[str, int], tuple[str, str, str] | tuple[str, str, str, str]
         ] = {}
+        #: Wire-epoch elisions of newly arrived duplicate filesystem ``read`` /
+        #: ``read_file`` text blocks: ``(message_id, content_index) ->
+        #: (canonical_path, range_key, anchor_message_id, content_sha256,
+        #: notice_text)``. Frozen across subsequent turns of the current wire
+        #: epoch so the already-sent prefix stays byte-identical (zero cache
+        #: breaks), and cleared on compaction commit / anchor prune so
+        #: canonical text in durable history rematerializes cleanly.
+        self._duplicate_read_text_wire_elisions: dict[
+            tuple[str, int], tuple[str, str, str, str, str]
+        ] = {}
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -6643,6 +7761,8 @@ class Session:
         self._todo_accounted: dict[_TodoKey, _TodoBlock] = {}
         self._todo_continuation_discarded = False
         self._todo_terminal_guard_refused = False
+        self._turn_hard_human_denial: bool = False
+        self._turn_unrecovered_denial: bool = False
         self._todo_terminal_parked = False
         # The todo snapshot that was last WRITTEN to the transcript, so the
         # post-turn snapshot only appends when the list actually moved. Seeded
@@ -6674,6 +7794,68 @@ class Session:
         self._turn_milestone_completed_bare: bool = False
         self._turn_artifact_paths: list[str] = []
         self._turn_secondary_artifact_paths: list[str] = []
+        # Per-turn completion-verification ledger, hard 1/turn latch, and
+        # bounded warm-repair state (reset in _run_turn_pipeline).
+        self._turn_start_ns: int = 0
+        self._turn_start_monotonic: float = 0.0
+        self._turn_git_start_head: str | None = None
+        self._turn_subdir_git_start_heads: dict[Path, str | None] = {}
+        self._turn_git_write_probe_dirs: list[Path] = []
+        self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
+        self._turn_initial_fingerprints: dict[str, Any] = {}
+        self._turn_initial_backups: dict[str, Path] = {}
+        self._turn_backup_dir: Path | None = None
+        self._turn_artifact_ledger: Any = None
+        self._turn_ledger_folded: bool = False
+        self._turn_executed_tool_calls: int = 0
+        self._turn_todo_calls: int = 0
+        self._turn_completion_verified: bool = False
+        self._turn_completion_rounds: int = 0
+        self._turn_completion_r1_unmet: tuple[str, ...] = ()
+        self._turn_completion_r1_is_visual: bool = False
+        self._turn_completion_recheck_eligible: bool = False
+        self._turn_in_completion_repair: bool = False
+        self._turn_completion_followup_kind: (
+            Literal["fail_repair", "inconclusive_verify"] | None
+        ) = None
+        self._turn_completion_repair_budget: Any = None
+        self._turn_completion_repair_uninstall: Callable[[], None] | None = None
+        self._turn_repair_prompt_tokens: int = 0
+        self._turn_repair_cache_read_tokens: int = 0
+        self._turn_repair_requests: int = 0
+        self._turn_completion_verdict_record: dict[str, Any] | None = None
+        self._turn_pending_finisher_update: AgentMessage | None = None
+        self._turn_self_confession_fix_attempted: bool = False
+        self._turn_in_self_confession_fix: bool = False
+        self._turn_self_confession_fix_budget: Any = None
+        self._turn_self_confession_fix_uninstall: Callable[[], None] | None = None
+        self._turn_self_confession_fix_requests: int = 0
+        self._turn_integrity_gate_attempted: bool = False
+        self._turn_in_integrity_gate: bool = False
+        self._turn_integrity_gate_budget: Any = None
+        self._turn_integrity_gate_uninstall: Callable[[], None] | None = None
+        self._turn_integrity_gate_requests: int = 0
+        self._turn_visual_gate_attempted: bool = False
+        self._turn_in_visual_gate: bool = False
+        self._turn_visual_gate_budget: Any = None
+        self._turn_visual_gate_uninstall: Callable[[], None] | None = None
+        self._turn_visual_gate_requests: int = 0
+        self._turn_skipped_verification_attempted: bool = False
+        self._turn_in_skipped_verification: bool = False
+        self._turn_skipped_verification_budget: Any = None
+        self._turn_skipped_verification_uninstall: Callable[[], None] | None = None
+        self._turn_skipped_verification_requests: int = 0
+        self._turn_integrity_gate_checked_watermark: tuple[int, int, bool] | None = None
+        self._turn_warm_verify_ran: bool = False
+        self._turn_in_warm_verify: bool = False
+        self._turn_warm_verify_budget: Any = None
+        self._turn_warm_verify_uninstall: Callable[[], None] | None = None
+        self._turn_warm_verify_start_step_seq: int = 0
+        self._turn_warm_verify_nudge_sent: bool = False
+        self._turn_warm_verify_requests: int = 0
+        self._turn_warm_verify_tool_calls: int = 0
+        self._turn_structural_diff_defects: int = 0
+        self._turn_git_secret_leak_defects: int = 0
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -7051,6 +8233,12 @@ class Session:
         #: the connection table it owns. ``None`` until then, which the greeting
         #: gate reads as "no runtime to ask" — see :meth:`_aida_greeting_may_land`.
         self._aida_attended_probe: Callable[[], bool] | None = None
+        #: Attended surface + inline-UI capability for Aida's first-run greeting
+        #: wake, installed by ``serving`` beside ``_aida_attended_probe``.
+        self._aida_inline_ui_probe: Callable[[], tuple[str, bool] | None] | None = None
+        #: Set when a greeting turn settles to ``delivered`` so ``_aida_after_turn``
+        #: triggers an immediate reconcile to arm her daily cadence.
+        self._aida_greeting_just_delivered = False
         #: Set by the deliver trampoline, consumed by the next persist, which
         #: is what stamps ``last_fired_at`` on the wake index entry. See
         #: :meth:`_persist_wake_schedules`.
@@ -7253,6 +8441,8 @@ class Session:
         # the first prompt remains a transition. Inventory replacement is not an
         # authority change: unchanged authority must preserve refresh_tools exactly.
         self._notify_authority_available = self._notify_tool_callable() is not None
+        self._computer_worker: Any = None
+        self._computer_host_advertisable = self._computer_tool_advertisable()
         self._merge_capability_tools()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
@@ -7417,6 +8607,12 @@ class Session:
         # strips then.
         if not keep_images:
             rendered = _without_uncarryable_audio(rendered, self._model)
+        if not keep_images and not required_media:
+            # Elide newly arrived duplicate filesystem ``read`` / ``read_file``
+            # text blocks on the wire (for both text-only and vision models)
+            # while keeping canonical durable history and the already-sent
+            # prefix byte-identical.
+            rendered = self._elide_duplicate_read_texts(rendered, read_only=read_only)
         if self._images_rejected:
             # Nothing to rebound once images are being dropped outright, and
             # dropping first saves decoding a block that is about to become a
@@ -7502,14 +8698,21 @@ class Session:
         )
 
     @staticmethod
-    def _wire_image_stream(msg: Message, blk: ImageContent) -> tuple[str, str, bool] | None:
+    def _wire_image_stream(
+        msg: Message, blk: ImageContent, *, pos: int = 0
+    ) -> tuple[str, str, bool] | None:
         """Return ``(producer_scope, stream_id, is_captured_frame)`` or ``None``.
 
-        Covers both harness-stamped ``captured_frame`` images and ``read`` tool
-        images carrying ``source_sha256`` + ``details.path``. Both use lossless
-        exact pre-compression ``source_sha256`` matching on the wire so UI bar
-        changes (browser/sheet tabs, window title dirty markers, menu/status
-        bars) and subtle low-contrast selection highlights are never elided.
+        Covers both harness-stamped ``captured_frame`` images (eligible for
+        exact pre-compression ``source_sha256`` and exact raw byte-equality
+        elision) and ``read`` tool images carrying ``source_sha256`` +
+        ``details.path`` (strictly exact ``source_sha256`` only).
+
+        When a ``read`` result carries multiple ``ImageContent`` blocks or
+        ``details["rich_document"]`` is set (multi-page/slide visual document
+        renders), ``stream_id`` is scoped by ``(read_path, range_key, pos)`` so
+        two identical or blank pages/slides inside one ``read`` call never elide
+        each other. Single-image raster reads preserve the bare ``read_path`` key.
         """
         if blk.captured_frame is not None:
             return (
@@ -7527,13 +8730,23 @@ class Session:
             details = payload.get("details") if isinstance(payload, dict) else None
             read_path = details.get("path") if isinstance(details, dict) else None
             if isinstance(read_path, str) and read_path:
+                is_rich = bool(details.get("rich_document")) if isinstance(details, dict) else False
+                image_count = sum(1 for b in msg.content if isinstance(b, ImageContent))
+                if image_count > 1 or is_rich:
+                    raw_range = details.get("range") if isinstance(details, dict) else None
+                    range_key = (
+                        raw_range.strip()
+                        if isinstance(raw_range, str) and raw_range.strip()
+                        else "full"
+                    )
+                    return ("builtin:read", f"{read_path}#{range_key}#pos{pos}", False)
                 return ("builtin:read", read_path, False)
         return None
 
     def _elide_duplicate_captured_frames(
         self, messages: list[Message], *, read_only: bool = False
     ) -> list[Message]:
-        """Replace newly arrived consecutive byte-identical images in wire projection.
+        """Replace newly arrived consecutive unchanged images in wire projection.
 
         Considers non-error ``role == "tool"`` image blocks in the not-yet-sent
         tail (at or after the newest assistant message — never mutating an
@@ -7541,16 +8754,16 @@ class Session:
 
         1. Harness-stamped ``captured_frame`` provenance, matching the most
            recent still-present (unpruned) pixel-bearing frame on the same
-           ``(producer_scope, stream_id)`` strictly by exact pre-compression
-           ``source_sha256``.
+           ``(producer_scope, stream_id)`` by exact pre-compression
+           ``source_sha256``, exact raw byte equality of a recognized image
+           when ``source_sha256`` is absent, or strictly zone-locked OS
+           clock-box diff (:func:`local_operator.imaging.is_clock_only_screen_diff`)
+           for desktop captures (never ``builtin:eval`` or ``builtin:read``,
+           and never overlapping app titlebars, dirty ``*``, or sheet tabs).
         2. Built-in ``read`` tool images carrying ``source_sha256`` and
-           ``provider_payload["details"]["path"]`` (``("builtin:read", path)``),
-           matching strictly by exact ``source_sha256``.
-
-        Exact pre-compression SHA matching guarantees zero false elisions: top
-        and bottom chrome (browser tabs, window title dirty flags, menu bars,
-        spreadsheet sheet tabs, status bars, dialog buttons) and low-contrast
-        active/selection highlights always ship full pixels.
+           ``provider_payload["details"]["path"]`` (scoped by ``(path, range,
+           pos)`` for multi-image or ``rich_document`` reads), matching strictly
+           by exact ``source_sha256``.
 
         In both cases, ONLY the wire projection becomes a concise text notice;
         canonical pixels stay intact in ``_context.messages`` and the durable
@@ -7567,10 +8780,11 @@ class Session:
         _wire_image_stream = self._wire_image_stream
 
         has_candidate = any(
-            isinstance(block, ImageContent) and _wire_image_stream(message, block) is not None
+            isinstance(block, ImageContent)
+            and _wire_image_stream(message, block, pos=pos) is not None
             for message in messages
             if message.role == "tool" and not message.is_error
-            for block in message.content
+            for pos, block in enumerate(message.content)
         )
         if not has_candidate:
             return messages
@@ -7593,10 +8807,12 @@ class Session:
 
         # Forward-only tracking of unpruned, non-elided pixel-bearing frames
         # already emitted earlier in this pass so a frozen elision can only
-        # anchor to a prior pixel-bearing message, never a future one.
-        seen_pixel_msg_ids: set[str] = set()
+        # anchor to a prior pixel-bearing message on the same stream, never a
+        # future one.
+        seen_pixel_anchors: set[tuple[str, tuple[str, str]]] = set()
         seen_pixel_shas: set[tuple[tuple[str, str], str]] = set()
         latest_pixel_frame: dict[tuple[str, str], tuple[str | None, str, ImageContent]] = {}
+        raw_cache: dict[int, bytes | None] = {}
         out: list[Message] = []
         any_changed = False
         invalidate: Any = None
@@ -7608,7 +8824,7 @@ class Session:
                     if new_content is not None:
                         new_content.append(block)
                     continue
-                stream_info = _wire_image_stream(message, block)
+                stream_info = _wire_image_stream(message, block, pos=pos)
                 if stream_info is None:
                     if new_content is not None:
                         new_content.append(block)
@@ -7621,7 +8837,7 @@ class Session:
                 frozen = active_elisions.get(key) if message.id else None
                 if frozen is not None:
                     anchor_id = frozen[2]
-                    still_live = anchor_id in seen_pixel_msg_ids or (
+                    still_live = (anchor_id, stream_key) in seen_pixel_anchors or (
                         sha is not None and (stream_key, sha) in seen_pixel_shas
                     )
                     if still_live:
@@ -7643,7 +8859,7 @@ class Session:
                         if (
                             not read_only
                             and message.id
-                            and anchor_id not in seen_pixel_msg_ids
+                            and (anchor_id, stream_key) not in seen_pixel_anchors
                             and stream_key in latest_pixel_frame
                             and latest_pixel_frame[stream_key][0] == sha
                         ):
@@ -7666,13 +8882,56 @@ class Session:
                     and not message.is_error
                     and prior is not None
                 ):
-                    prior_sha, prior_msg_id, _prior_block = prior
+                    prior_sha, prior_msg_id, prior_block = prior
+                    elided_notice: str | None = None
                     if sha is not None and prior_sha is not None and prior_sha == sha:
                         elided_notice = (
                             DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(stream_id=stream_id)
                             if is_captured_frame
                             else DUPLICATE_READ_IMAGE_NOTICE_TEMPLATE.format(path=stream_id)
                         )
+                    elif is_captured_frame:
+                        # Fallback when exact pre-compression SHA match misses:
+                        # (1) exact byte-for-byte identity of a recognized image
+                        # payload when ``source_sha256`` is absent (non-image
+                        # bytes fail closed), or (2) strictly zone-locked OS
+                        # clock-box diff on desktop captures (never ``builtin:eval``
+                        # or ``builtin:read``).
+                        from local_operator.media import sniff_image
+
+                        need_raw_bytes = (
+                            sha is None or prior_sha is None or producer_scope != "builtin:eval"
+                        )
+                        if need_raw_bytes:
+                            prior_id = id(prior_block)
+                            if prior_id not in raw_cache:
+                                raw_cache[prior_id] = _captured_block_raw_bytes(prior_block)
+                            prev_raw = raw_cache[prior_id]
+                            if prev_raw is not None:
+                                cur_id = id(block)
+                                if cur_id not in raw_cache:
+                                    raw_cache[cur_id] = _captured_block_raw_bytes(block)
+                                cur_raw = raw_cache[cur_id]
+                                if cur_raw is not None and sniff_image(cur_raw) is not None:
+                                    if (sha is None or prior_sha is None) and prev_raw == cur_raw:
+                                        elided_notice = DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                            stream_id=stream_id
+                                        )
+                                    elif (
+                                        producer_scope != "builtin:eval"
+                                        and sniff_image(prev_raw) is not None
+                                    ):
+                                        from local_operator.imaging import (
+                                            is_clock_only_screen_diff,
+                                        )
+
+                                        if is_clock_only_screen_diff(prev_raw, cur_raw):
+                                            elided_notice = (
+                                                DUPLICATE_CAPTURE_NOTICE_TEMPLATE.format(
+                                                    stream_id=stream_id
+                                                )
+                                            )
+                    if elided_notice is not None:
                         if new_content is None:
                             new_content = list(message.content[:pos])
                         new_content.append(TextContent(text=elided_notice))
@@ -7688,10 +8947,223 @@ class Session:
                 if new_content is not None:
                     new_content.append(block)
                 if message.id:
-                    seen_pixel_msg_ids.add(message.id)
+                    seen_pixel_anchors.add((message.id, stream_key))
                 if sha is not None:
                     seen_pixel_shas.add((stream_key, sha))
                 latest_pixel_frame[stream_key] = (sha, message.id, block)
+
+            if new_content is not None:
+                copied = message.model_copy(update={"content": new_content})
+                if invalidate is None:
+                    from local_operator.compaction.tokens import (
+                        invalidate_message_cache,
+                    )
+
+                    invalidate = invalidate_message_cache
+                invalidate(copied)
+                out.append(copied)
+                any_changed = True
+            else:
+                out.append(message)
+
+        return out if any_changed else messages
+
+    @staticmethod
+    def _wire_read_text_target(msg: Message) -> tuple[str, str, str] | None:
+        """Return ``(canonical_path, range_key, range_label)`` for eligible filesystem reads.
+
+        Excludes non-tool messages, error results, pruned results, useless
+        results, image-bearing reads, and internal/virtual URI reads
+        (``skill://``, ``guide://``, ``spill://``, ``memory://``, etc., whether
+        carried in ``details["url"]`` or ``details["path"]``).
+        """
+        if msg.role != "tool" or msg.is_error or msg.tool_name not in {"read", "read_file"}:
+            return None
+        payload = msg.provider_payload
+        if not isinstance(payload, dict) or payload.get("pruned"):
+            return None
+        details = payload.get("details")
+        if not isinstance(details, dict) or details.get("useless"):
+            return None
+        raw_url = details.get("url")
+        if isinstance(raw_url, str) and raw_url.strip():
+            return None
+        raw_path = details.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raw_path = details.get("file_path")
+        if not isinstance(raw_path, str):
+            return None
+        stripped_path = raw_path.strip()
+        if not stripped_path or _URI_SCHEME_RE.match(stripped_path):
+            return None
+        if any(isinstance(block, ImageContent) for block in msg.content):
+            return None
+
+        canonical_path = os.path.normpath(stripped_path)
+        raw_range = details.get("range")
+        if isinstance(raw_range, str) and raw_range.strip():
+            clean_range = raw_range.strip()
+            return canonical_path, f"range:{clean_range}", clean_range
+        offset = details.get("offset")
+        limit = details.get("limit")
+        if offset is not None or limit is not None:
+            range_parts = tuple(
+                f"{label}={val}"
+                for label, val in (("offset", offset), ("limit", limit))
+                if val is not None
+            )
+            return canonical_path, f"offset:{offset}:limit:{limit}", ", ".join(range_parts)
+        if details.get("summary"):
+            range_key = "summary:guidance" if details.get("guidance_index") else "summary"
+            return canonical_path, range_key, "summary"
+        return canonical_path, "full", "full"
+
+    def _elide_duplicate_read_texts(
+        self, messages: list[Message], *, read_only: bool = False
+    ) -> list[Message]:
+        """Replace newly arrived duplicate filesystem ``read`` text blocks on the wire.
+
+        Mirrors :meth:`_elide_duplicate_captured_frames`'s wire-epoch design:
+
+        - Only inspects non-error, unpruned filesystem ``read`` / ``read_file``
+          tool results (never ``skill://``, ``guide://``, ``spill://``,
+          ``memory://``, error results, or image-bearing reads).
+        - Only elides newly arrived tail blocks (``index >= sent_end``) whose
+          text length is ``>= DUPLICATE_READ_TEXT_MIN_CHARS`` (1,200 chars),
+          whose ``(canonical_path, range_key, content_sha256)`` matches the most
+          recent still-live un-elided read of that ``(canonical_path, range_key)``
+          earlier in ``messages``, AND whose age since that anchor is
+          ``<= DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS`` (6 assistant turns).
+          Late re-reads beyond the recency window arrive verbatim and refresh
+          the live anchor turn so immediate follow-up duplicates still compress.
+        - Freezes each elision decision in ``_duplicate_read_text_wire_elisions``
+          for the remainder of the current wire epoch so already-sent messages
+          stay byte-identical across subsequent turns (zero prompt-cache breaks).
+        - Automatically rematerializes canonical text whenever the prior anchor
+          is pruned or trimmed out of ``messages`` (forward-only liveness check:
+          never leaves a dangling pointer).
+        - Under ``read_only=True``, reads a shallow copy of the frozen map and
+          never mutates session state.
+        """
+        _wire_read_text_target = self._wire_read_text_target
+
+        has_candidate = any(_wire_read_text_target(message) is not None for message in messages)
+        if not has_candidate:
+            return messages
+
+        recorded: dict[tuple[str, int], tuple[str, str, str, str, str]] | None = getattr(
+            self, "_duplicate_read_text_wire_elisions", None
+        )
+        active_elisions: dict[tuple[str, int], tuple[str, str, str, str, str]] = (
+            {} if recorded is None else (dict(recorded) if read_only else recorded)
+        )
+
+        # Structural sent-prefix boundary matching ``_elide_duplicate_captured_frames``.
+        sent_end = 0
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].role == "assistant":
+                sent_end = idx
+                break
+
+        # Forward-only tracking of still-live un-elided reads already emitted
+        # earlier in this render pass. ``latest_live_read`` also records the
+        # assistant-turn ordinal so late re-reads (> 6 assistant turns later)
+        # arrive verbatim instead of pointing back into ancient scrollback.
+        seen_live_anchors: set[tuple[str, tuple[str, str], str]] = set()
+        seen_live_shas: set[tuple[tuple[str, str], str]] = set()
+        live_msg_by_sha: dict[tuple[tuple[str, str], str], str] = {}
+        latest_live_read: dict[tuple[str, str], tuple[str, str, int]] = {}
+        cur_turn = 0
+        out: list[Message] = []
+        any_changed = False
+        invalidate: Any = None
+
+        for index, message in enumerate(messages):
+            if message.role == "assistant":
+                cur_turn += 1
+            target = _wire_read_text_target(message)
+            if target is None:
+                out.append(message)
+                continue
+            canonical_path, range_key, range_label = target
+            read_key = (canonical_path, range_key)
+            new_content: list[Content] | None = None
+
+            for pos, block in enumerate(message.content):
+                if (
+                    not isinstance(block, TextContent)
+                    or len(block.text) < DUPLICATE_READ_TEXT_MIN_CHARS
+                ):
+                    if new_content is not None:
+                        new_content.append(block)
+                    continue
+
+                content_sha = hashlib.sha256(block.text.encode("utf-8")).hexdigest()
+                key = (message.id, pos)
+
+                frozen = active_elisions.get(key) if message.id else None
+                if frozen is not None:
+                    frozen_path, frozen_range_key, anchor_id, frozen_sha, notice_text = frozen
+                    same_identity = (
+                        frozen_path == canonical_path
+                        and frozen_range_key == range_key
+                        and frozen_sha == content_sha
+                    )
+                    still_live = same_identity and (
+                        (anchor_id, read_key, content_sha) in seen_live_anchors
+                        or (read_key, content_sha) in seen_live_shas
+                    )
+                    if still_live:
+                        if new_content is None:
+                            new_content = list(message.content[:pos])
+                        new_content.append(TextContent(text=notice_text))
+                        if (
+                            not read_only
+                            and message.id
+                            and (anchor_id, read_key, content_sha) not in seen_live_anchors
+                            and (read_key, content_sha) in live_msg_by_sha
+                        ):
+                            active_elisions[key] = (
+                                canonical_path,
+                                range_key,
+                                live_msg_by_sha[(read_key, content_sha)],
+                                content_sha,
+                                notice_text,
+                            )
+                        continue
+                    active_elisions.pop(key, None)
+
+                prior = latest_live_read.get(read_key)
+                if (
+                    index >= sent_end
+                    and prior is not None
+                    and prior[0] == content_sha
+                    and (cur_turn - prior[2]) <= DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS
+                ):
+                    elided_notice = DUPLICATE_READ_TEXT_NOTICE_TEMPLATE.format(
+                        path=canonical_path,
+                        range_label=range_label,
+                    )
+                    if new_content is None:
+                        new_content = list(message.content[:pos])
+                    new_content.append(TextContent(text=elided_notice))
+                    if message.id:
+                        active_elisions[key] = (
+                            canonical_path,
+                            range_key,
+                            prior[1],
+                            content_sha,
+                            elided_notice,
+                        )
+                    continue
+
+                if new_content is not None:
+                    new_content.append(block)
+                if message.id:
+                    seen_live_anchors.add((message.id, read_key, content_sha))
+                    live_msg_by_sha[(read_key, content_sha)] = message.id
+                seen_live_shas.add((read_key, content_sha))
+                latest_live_read[read_key] = (content_sha, message.id, cur_turn)
 
             if new_content is not None:
                 copied = message.model_copy(update={"content": new_content})
@@ -8744,6 +10216,49 @@ class Session:
             )
         except Exception as exc:  # noqa: BLE001 — a diagnostic must never break the degrade
             return f"diagnostic unavailable: {exc!r}"
+
+    def set_session_control(
+        self,
+        *,
+        available: Callable[[], bool],
+        loop_revision: Callable[[], object],
+        loop: Callable[
+            [str, str | None, int | None, Callable[[], Awaitable[bool]]], dict[str, Any]
+        ],
+        notify: Callable[[], None],
+    ) -> None:
+        """Bind this owner's live controls, without expanding the role's inventory."""
+        from local_operator.resume import ORIGIN_FORK, session_origin
+        from local_operator.session.session_control import turn_control
+
+        # A user's own fork also records a parent. Conversely a delegated
+        # workstream is visible in pickers but that does not make it an owner.
+        origin = session_origin(self._transcript.directory)
+        if (
+            self._parent_session_id
+            or (origin != ORIGIN_FORK and (origin or self._origin_parent_session_id))
+            or self._job_id is not None
+            or self._side_conversation
+            or self._declared_tools_unattended
+            or self._confinement_root is not None
+            or self._shell_write_root is not None
+            or not any(tool.name == "sessions" for tool in self._tools)
+        ):
+            return
+
+        def factory() -> Callable[..., Awaitable[dict[str, Any]]]:
+            return turn_control(
+                self,
+                available=lambda: self._session_control_factory is factory and available(),
+                loop_revision=loop_revision,
+                loop=loop,
+                notify=notify,
+            )
+
+        # The factory's original sessions tool has the host-independent schema.
+        # Rebuild only that held tool, through the same declaration filters.
+        self._session_control_factory = factory
+        self._merge_capability_tools(("sessions",))
 
     def _merge_capability_tools(self, names: Sequence[str] = SESSION_CAPABILITY_TOOLS) -> None:
         """Add the tools gated on this session's own capabilities.
@@ -9970,6 +11485,15 @@ class Session:
         """
         previous_choice = self._chosen_effort
         previous = self._model
+        if effort_choice is not EFFORT_CHOICE_UNSET:
+            from local_operator.model.configure import at_subscription_effort_default
+
+            self._chosen_effort = _normalise_effort_choice(effort_choice)
+            # A deliberate High travels even when the dial didn't move. Auto
+            # restores the subscription seed's scope as well as its level.
+            model_only = self._chosen_effort is None and at_subscription_effort_default(model)
+            if model_only != model.reasoning_effort_model_only:
+                model = model.model_copy(update={"reasoning_effort_model_only": model_only})
         self._model = model
         if (previous.provider, previous.model_id, previous.reasoning_effort) != (
             model.provider,
@@ -9987,8 +11511,6 @@ class Session:
             # resurrects reminders that expired while serving another model.
             self._dispatched_reminder_wire.clear()
             self._todo_render_origins.clear()
-        if effort_choice is not EFFORT_CHOICE_UNSET:
-            self._chosen_effort = _normalise_effort_choice(effort_choice)
         if previous.supports_images and not model.supports_images:
             # A genuine move onto a text-only model (same-model knob changes
             # copy the spec and cannot flip the capability): explain the
@@ -10461,6 +11983,17 @@ class Session:
         return self._goal_state.token
 
     @property
+    def goal_control_revision(self) -> str | None:
+        """Live owner only. Do not mint a judge token for empty or settled slots."""
+        holder = self._goal_state
+        if not holder.text:
+            return None if holder.status else holder.vacant_revision
+        if holder.status == "done":
+            # Pre-token records can still have a finished chip to dismiss.
+            return holder.token or holder.vacant_revision
+        return holder.token or None
+
+    @property
     def goal_turn_serial(self) -> int:
         """The monotone turn counter (``_generation``) a host reads for the judge.
 
@@ -10556,6 +12089,18 @@ class Session:
                 self._ensure_wake_supervisor()
         self.refresh_frontend_state()
         return stored
+
+    def edit_goal(self, text: str, *, expected_revision: str) -> bool:
+        """Correct this objective without arming, submitting or recording a replacement."""
+        if not self._goal_state.edit(text, expected_revision=expected_revision):
+            return False
+        if self.goal_token != expected_revision:
+            # Restore reads the attachment text first, but the token and judge
+            # from the sidecar. Both must describe the same edit before publish.
+            self._persist_attachment()
+            self._persist_goal_record()
+            self.refresh_frontend_state()
+        return True
 
     def mark_goal_done(self, reason: str = "") -> GoalHistoryEntry | None:
         """Mark the standing goal DONE and record it, or ``None`` if there was none.
@@ -13020,6 +14565,15 @@ class Session:
         except Exception:  # noqa: BLE001 — analytics is best-effort
             logger.debug("analytics: note_session_name failed", exc_info=True)
 
+    @staticmethod
+    def _clear_detached_guard_context() -> None:
+        """Clear inherited Guard work-session ContextVars in detached asyncio tasks (S-23)."""
+
+        if "local_operator.guard.work_runtime" in sys.modules:
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.clear_detached_work_context()
+
     async def _persist_conversation_name(self) -> None:
         """Journal the title in force (newest entry wins on replay).
 
@@ -13039,6 +14593,7 @@ class Session:
         Left dirty, the write is re-driven by the flush at dispose, so the last
         title a user chose is the one on disk.
         """
+        self._clear_detached_guard_context()
         # A LOOP with a hard cap, not recursion. The chase below is bounded in
         # practice by renames actually landing inside a write, but that is a
         # behavioural assumption about how fast a human types rather than a
@@ -13312,11 +14867,13 @@ class Session:
         producer_command_id: str | None = None,
         admitted: asyncio.Future[None] | None = None,
         harness_injected: bool = False,
+        _loop_iteration: bool = False,
         input_mode: str | None = None,
         input_path: str | None = None,
         audio: Sequence[AudioContent] | None = None,
         documents: Sequence[DocumentContent] | None = None,
         owner_typed: bool = True,
+        machine_input: bool = False,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str = "tui",
@@ -13513,6 +15070,12 @@ class Session:
             # over-cancel costs one re-arm (the agent attaches a fresh wait
             # when it responds).
             await self.cancel_pending_patience(reason="prompt")
+            # USER-REPLIES-BEFORE-WAKE COLLISION: if the operator starts talking
+            # to Aida before her first-run greeting fires, disarm any pending
+            # ``aida-greeting`` wake and settle the greeting as skipped so she
+            # never interrupts mid-turn or sends a duplicate unsolicited intro.
+            if not harness_injected and getattr(self, "_aida_duty", False):
+                await self._disarm_pending_aida_greeting_for_user_turn()
             # A team re-derivation restored during construction is journaled
             # BEFORE this turn's user row. Some hosts (``lop exec``'s in-process
             # owner) never call ``async_init``, so the first prompt is their
@@ -13611,8 +15174,8 @@ class Session:
                 self._file_owner().bind(user.id, _file_capture)
                 if producer_command_id:
                     self._file_owner().admissions.pop(producer_command_id, None)
-            if not owner_typed:
-                _stamp_remote_prompt(user)
+            if not owner_typed or machine_input:
+                _stamp_remote_prompt(user, machine_input=machine_input)
             _stamp_mesh_origin(user, mesh_origin)
             # ADR 0009: which surface typed this, decided by the runtime from the
             # connection (``input_surface``; ``tui`` for the in-process owner).
@@ -13623,6 +15186,7 @@ class Session:
                 if inline_ui is True or (inline_ui is None and input_surface == "tui"):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
+                user._loop_iteration = _loop_iteration
                 # The stamp goes on the row THIS call mints, at the one place
                 # the row is born, so no caller can mint a chrome row without
                 # it. `provider_payload` is invisible to the model and to every
@@ -13747,6 +15311,7 @@ class Session:
         documents: Sequence[DocumentContent] | None = None,
         harness_injected: bool = False,
         owner_typed: bool = True,
+        machine_input: bool = False,
         delivery: BusyDelivery | str | None = None,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
@@ -13836,8 +15401,8 @@ class Session:
             self._file_owner().bind(message.id, _file_capture)
             if producer_command_id:
                 self._file_owner().admissions.pop(producer_command_id, None)
-        if not owner_typed:
-            _stamp_remote_prompt(message)
+        if not owner_typed or machine_input:
+            _stamp_remote_prompt(message, machine_input=machine_input)
         _stamp_mesh_origin(message, mesh_origin)
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
@@ -14006,8 +15571,25 @@ class Session:
             # above this spawn cannot silently drop the wake.
             return
 
+    def promote_side_conversation(self) -> bool:
+        """Lift only the side ceiling, in the runtime that owns this inventory."""
+        from local_operator.session.side_conversations import promote
+
+        if not promote(self._transcript.directory):
+            return False
+        if self._side_conversation:
+            self._side_conversation = False
+            # Rebuild through construction/profile/declared tool filters. Do
+            # not grant task by appending an unrestricted tool to the roster.
+            self._merge_capability_tools(("task", "sessions"))
+        return True
+
     async def fork_snapshot(
-        self, message: str = "", *, through_entry_id: str | None = None
+        self,
+        message: str = "",
+        *,
+        through_entry_id: str | None = None,
+        side: SideSnapshot | None = None,
     ) -> dict[str, Any]:
         """Fork the committed prefix without interrupting the live agent loop.
 
@@ -14032,6 +15614,7 @@ class Session:
         fork_id, omitted, cut_entry_id = await self._transcript.fork_snapshot(
             message=message,
             is_compacting=lambda: self._compacting,
+            side=side,
             through_entry_id=through_entry_id,
         )
         return {
@@ -14525,7 +16108,32 @@ class Session:
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None and authority_fence(runtime) is None:
                 owner = DisplayStore(runtime.config_dir).active_owner()
-                details.update(validated_display_receipt(display_carriage, owner=owner))
+                validated_receipt = validated_display_receipt(display_carriage, owner=owner)
+                details.update(validated_receipt)
+                receipt_block = validated_receipt.get("bridge_receipt")
+                conv_block = (
+                    receipt_block.get("conversation")
+                    if isinstance(receipt_block, Mapping)
+                    else None
+                )
+                if isinstance(conv_block, Mapping) and conv_block.get("external") is True:
+                    from local_operator.harness.bridge_egress import (
+                        EXTERNAL_READ_TAINT_KEY,
+                    )
+
+                    details[EXTERNAL_READ_TAINT_KEY] = True
+                    self._run_external_read_taint = True
+                    if hasattr(runtime, "run_external_read_tainted"):
+                        runtime.run_external_read_tainted = True
+                    source_block = validated_receipt.get("bridge_receipt_source")
+                    ext_cid = (
+                        source_block.get("conversation_id")
+                        if isinstance(source_block, Mapping)
+                        else None
+                    )
+                    ext_ids = getattr(runtime, "external_conversation_ids", None)
+                    if isinstance(ext_ids, set) and isinstance(ext_cid, str) and ext_cid:
+                        ext_ids.add(ext_cid)
         if bridge_meta is not None:
             # The internal bridge LOCATOR (H5a/F3) rides the row so the
             # issuance hook beside the durable append can find THIS machine's
@@ -14929,6 +16537,7 @@ class Session:
             owner_typed=not bool((getattr(line, "sender", None) or {}).get("remote_origin")),
             _file_capture=self._take_file_continuation(command_id),
             input_surface=spooled_input_surface(line),
+            machine_input=(getattr(line, "sender", None) or {}).get("machine_input") is True,
             inline_ui=spooled_inline_ui(line),
         )
         # AFTER the steer, for the reason ``process._run_owner_prompt`` gives:
@@ -14958,6 +16567,19 @@ class Session:
                 and getattr(message, "_inline_ui_viewer_capable", False) is True
             )
             return
+        custom_type = getattr(message, "custom_type", None)
+        if custom_type == WAKE_PROMPT_MESSAGE_TYPE:
+            details = getattr(message, "details", None)
+            if (
+                isinstance(details, Mapping)
+                and details.get("wake_id") == "aida-greeting"
+                and getattr(message, "_aida_greeting_surface", None) in {"desktop", "tui"}
+            ):
+                self._run_input_surface = str(getattr(message, "_aida_greeting_surface"))
+                self._run_inline_ui_viewer_capable = (
+                    getattr(message, "_inline_ui_viewer_capable", False) is True
+                )
+                return
         if ask_answer_is_person(message):
             details = getattr(message, "details", None) or {}
             ask_id = details.get("ask_id") if isinstance(details, Mapping) else None
@@ -15022,6 +16644,7 @@ class Session:
         from local_operator.session.transcript import (
             ENTRY_CUSTOM,
             _entry_to_message,
+            prefix_input_driver,
             resident_entries,
         )
 
@@ -15044,12 +16667,16 @@ class Session:
 
         try:
             # The resident suffix first: the backward walk returns the newest
-            # stamp, so a hit there is the eager answer. Only a suffix with no
-            # stamp at all re-reads the whole journal (counted, off boot: this
-            # runs at the first run's origin probe).
+            # stamp, so a hit there is the eager answer. On a miss with a
+            # dropped prefix, ask the transcript for its O(1) prefix fold (or
+            # bounded older-v1 fallback) instead of materialising the journal.
             found = walk(resident_entries(self._transcript))
             if found is None and getattr(self._transcript, "has_prefix", False) is True:
-                found = walk(self._transcript.entries())
+                handled, prefix_driver = prefix_input_driver(self._transcript)
+                if handled:
+                    found = prefix_driver
+                else:
+                    found = walk(self._transcript.entries())
             if found is not None:
                 return found
         except Exception:  # noqa: BLE001 — routing must never cost a turn
@@ -19616,6 +21243,8 @@ class Session:
         :meth:`_scope_declared_ops`; this method is where every inventory writer
         passes, so this is where the two cannot be applied apart.
         """
+        if self._side_conversation:
+            tools = [tool for tool in tools if tool.name != "task"]
         inherited = getattr(self, "_team_generic_tool_ceiling", None)
         if inherited is not None:
             tools = [tool for tool in tools if tool.name in inherited]
@@ -19998,7 +21627,12 @@ class Session:
             spend.accrue(None)
         else:
             dollars = usage.usd_cost if usage.usd_cost is not None else usage.estimated_usd_cost
-            spend.accrue(usd_to_micro(dollars), serving_identity(usage), basis=usage.billing_basis)
+            spend.accrue(
+                usd_to_micro(dollars),
+                serving_identity(usage),
+                basis=usage.billing_basis,
+                funding=usage.funding,
+            )
 
     def _restore_auxiliary_spend(self) -> list[AuxiliaryUsageReceipt]:
         from local_operator.research_evidence import RECEIPT_TYPE, fold_receipts
@@ -20016,7 +21650,12 @@ class Session:
         from local_operator.session.transcript import projection_entries
 
         # auxiliary_usage_v1 is a keep-set type: every row is in the projection.
-        receipts = fold_receipts(reversed(projection_entries(transcript)), strict=False)
+        entries = (
+            transcript.spend_projection()
+            if getattr(transcript, "spend_boundary", None) is not None
+            else projection_entries(transcript)
+        )
+        receipts = fold_receipts(reversed(entries), strict=False)
         changed = False
         for receipt in receipts:
             if receipt.request_id not in self._auxiliary_spend_ids:
@@ -20113,6 +21752,408 @@ class Session:
             raise ValueError("ephemeral_sandbox_deletes must be a bool")
         self._ephemeral_sandbox_deletes = enabled
 
+    def set_completion_verification(
+        self,
+        mode: Literal["off", "auto", "on"],
+        *,
+        effort: str | None | _UnsetType = _UNSET,
+        screenshot_provider: Callable[[], Any] | None | _UnsetType = _UNSET,
+        strategy: (
+            Literal["verified", "deterministic", "finisher", "critic"] | None | _UnsetType
+        ) = _UNSET,
+        finisher_max_requests: int | None | _UnsetType = _UNSET,
+        finisher_wall_s: float | None | _UnsetType = _UNSET,
+    ) -> None:
+        """Configure core completion verification at turn yield.
+
+        ``"off"`` (default on bare ``Session``) incurs zero filesystem scans and
+        zero auxiliary LLM calls. ``"auto"`` activates zero-cost deterministic
+        local gates (Steps 2.25/2.30), plus prose Step 2.5 and Step 2.75
+        adaptive warm adversarial verification when ``strategy == "verified"``,
+        and fresh-context Step 3 verification when ``strategy`` is ``"finisher"``
+        or ``"critic"``. ``"on"`` runs active gates on every clean turn whose
+        remaining budget permits.
+
+        ``strategy`` selects between the default Gen 16 deterministic mode
+        (``"deterministic"`` — machine-verified Steps 2.25 + 2.30 only, zero
+        extra LLM calls on clean runs), opt-in ``"verified"`` (Steps
+        2.25/2.30/2.5 + gated Step 2.75 warm verify), opt-in Gen 13 Independent
+        Finisher (``"finisher"``), and opt-in read-only Critic v5
+        (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
+        ``strategy``, ``finisher_max_requests``, or ``finisher_wall_s`` (or
+        passing ``None`` for strategy/finisher limits) preserves existing
+        configuration. Passing ``effort=None`` or ``effort="inherit"``
+        explicitly inherits the parent model's reasoning effort.
+        """
+        if mode not in ("off", "auto", "on"):
+            raise ValueError(
+                f"completion_verification must be 'off', 'auto', or 'on' (got {mode!r})"
+            )
+        if not isinstance(effort, _UnsetType):
+            normalized_effort: str | None = None
+            if effort is not None:
+                if not isinstance(effort, str):
+                    raise ValueError("completion_verification_effort must be a string or None")
+                stripped = effort.strip()
+                if stripped and stripped.lower() != "inherit":
+                    normalized_effort = "adaptive" if stripped.lower() == "adaptive" else stripped
+            self._completion_verification_effort = normalized_effort
+        if not isinstance(screenshot_provider, _UnsetType):
+            if screenshot_provider is not None and not callable(screenshot_provider):
+                raise ValueError("completion_screenshot_provider must be callable or None")
+            self._completion_screenshot_provider = screenshot_provider
+        if not isinstance(strategy, _UnsetType) and strategy is not None:
+            if strategy not in ("verified", "deterministic", "finisher", "critic"):
+                raise ValueError(
+                    "completion_verification strategy must be 'verified', 'deterministic', "
+                    f"'finisher', or 'critic' (got {strategy!r})"
+                )
+            self._completion_verification_strategy = strategy
+        if not isinstance(finisher_max_requests, _UnsetType) and finisher_max_requests is not None:
+            if (
+                isinstance(finisher_max_requests, bool)
+                or not isinstance(finisher_max_requests, int)
+                or finisher_max_requests < 1
+            ):
+                raise ValueError("finisher_max_requests must be an integer of at least 1")
+            self._completion_finisher_max_requests = finisher_max_requests
+        if not isinstance(finisher_wall_s, _UnsetType) and finisher_wall_s is not None:
+            if (
+                isinstance(finisher_wall_s, bool)
+                or not isinstance(finisher_wall_s, (int, float))
+                or not math.isfinite(finisher_wall_s)
+                or finisher_wall_s <= 0
+            ):
+                raise ValueError("finisher_wall_s must be a positive finite number")
+            self._completion_finisher_wall_s = float(finisher_wall_s)
+        self._completion_verification_mode = mode
+
+    def set_completion_verification_context(
+        self,
+        *,
+        remaining_wall_s_provider: Callable[[], float | None] | None = None,
+        remaining_usd_provider: Callable[[], float | None] | None = None,
+        excluded_env_names: Sequence[str] | frozenset[str] | set[str] | None = None,
+        secrets: Sequence[str] | None = None,
+    ) -> None:
+        """Bind host wall/USD budget probes and redaction context for verification.
+
+        Lets autonomous hosts (such as ``guest_worker``) share their existing
+        wall-clock deadline and spend-admission authority with core completion
+        verification without duplicating budget state inside ``Session``.
+        """
+        if remaining_wall_s_provider is not None and not callable(remaining_wall_s_provider):
+            raise ValueError("remaining_wall_s_provider must be callable or None")
+        if remaining_usd_provider is not None and not callable(remaining_usd_provider):
+            raise ValueError("remaining_usd_provider must be callable or None")
+        self._completion_remaining_wall_s_provider = remaining_wall_s_provider
+        self._completion_remaining_usd_provider = remaining_usd_provider
+        if excluded_env_names is not None:
+            self._completion_excluded_env_names = frozenset(
+                str(name) for name in excluded_env_names if str(name).strip()
+            )
+        if secrets is not None:
+            self._completion_secrets = tuple(
+                str(val) for val in secrets if isinstance(val, str) and val
+            )
+
+    def has_workspace_tools(self) -> bool:
+        """Whether this session holds built-in filesystem or shell tools.
+
+        Mirrors :data:`local_operator.prompts_api.CAPABILITY_CLASS_FLAGS["has_workspace"]`
+        so ``completion_verification="auto"`` and ``lop exec`` agree with the
+        system prompt's exact ``has_workspace`` capability class.
+        """
+        from local_operator.prompts_api import CAPABILITY_CLASS_FLAGS
+
+        held = {getattr(tool, "name", "") for tool in self._tools}
+        return bool(CAPABILITY_CLASS_FLAGS["has_workspace"] & held)
+
+    def _is_no_ask_session(self) -> bool:
+        """Whether this session has no interactive human chat/clarification channel.
+
+        Mirrors :data:`local_operator.prompts_api.TOOL_GATED_PROSE_FLAGS["has_ask"]`
+        (native ``"ask"`` tool) plus interactive ``self._ask_user`` callbacks so
+        TUI/Desktop/Web sessions evaluate ``False`` (never forcing real checkout
+        when a human can reply in chat), while headless single-shot
+        ``guest_worker`` sessions evaluate ``True`` even when ``ask_dir`` mounts
+        ``mcp__desktop_ask_user`` (where ending the turn terminates the episode
+        with no turn-2 human reply loop).
+        """
+        if self._ask_user is not None:
+            return False
+        from local_operator.prompts_api import TOOL_GATED_PROSE_FLAGS
+
+        held = {str(getattr(tool, "name", "") or "").strip().lower() for tool in self._tools}
+        return not bool(TOOL_GATED_PROSE_FLAGS["has_ask"] & held)
+
+    @property
+    def completion_verification_mode(self) -> Literal["off", "auto", "on"]:
+        return self._completion_verification_mode
+
+    @property
+    def completion_verification_strategy(
+        self,
+    ) -> Literal["verified", "deterministic", "finisher", "critic"]:
+        return self._completion_verification_strategy
+
+    @property
+    def completion_verification_verdicts(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._completion_verification_verdicts]
+
+    @property
+    def completion_verification_finisher_runs(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._completion_verification_finisher_runs]
+
+    @property
+    def completion_verification_telemetry(self) -> dict[str, Any]:
+        """Structured completion-verification telemetry across turns in this session."""
+        from local_operator.harness.verifier import compute_cache_read_share
+
+        verdicts = [dict(row) for row in self._completion_verification_verdicts]
+        finisher_runs = [dict(row) for row in self._completion_verification_finisher_runs]
+        latest_finisher = finisher_runs[-1] if finisher_runs else None
+        live_share: float | None = None
+        if self._turn_in_completion_repair and self._turn_completion_followup_kind == "fail_repair":
+            # While a repair pass is actively running, report ONLY the active
+            # turn's live share (None until the first repair receipt arrives) so
+            # we never leak a prior turn's stale repair_cache_read_share.
+            live_share = compute_cache_read_share(
+                0,
+                self._turn_repair_cache_read_tokens,
+                total_prompt_tokens=self._turn_repair_prompt_tokens,
+            )
+        else:
+            for row in reversed(verdicts):
+                if row.get("repair_attempted"):
+                    share = row.get("repair_cache_read_share")
+                    if share is not None:
+                        live_share = float(share)
+                        break
+
+        live_unverified_share: float | None = None
+        active_unverified_requests = 0
+        if (
+            self._turn_in_completion_repair
+            and self._turn_completion_followup_kind == "inconclusive_verify"
+        ):
+            live_unverified_share = compute_cache_read_share(
+                0,
+                self._turn_repair_cache_read_tokens,
+                total_prompt_tokens=self._turn_repair_prompt_tokens,
+            )
+            active_budget_used = (
+                int(getattr(self._turn_completion_repair_budget, "used", 0) or 0)
+                if self._turn_completion_repair_budget is not None
+                else 0
+            )
+            active_unverified_requests = max(active_budget_used, self._turn_repair_requests)
+        else:
+            for row in reversed(verdicts):
+                if row.get("unverified_check_attempted"):
+                    share = row.get("unverified_check_cache_read_share")
+                    if share is not None:
+                        live_unverified_share = float(share)
+                        break
+
+        current_turn_mutations = (
+            int(getattr(self._turn_artifact_ledger, "mutation_count", 0))
+            if self._turn_artifact_ledger is not None and not self._turn_ledger_folded
+            else 0
+        )
+        active_self_confession_requests = 0
+        if self._turn_in_self_confession_fix:
+            active_sc_budget_used = (
+                int(getattr(self._turn_self_confession_fix_budget, "used", 0) or 0)
+                if self._turn_self_confession_fix_budget is not None
+                else 0
+            )
+            active_self_confession_requests = max(
+                active_sc_budget_used, self._turn_self_confession_fix_requests
+            )
+        active_integrity_gate_requests = 0
+        if self._turn_in_integrity_gate:
+            active_ig_budget_used = (
+                int(getattr(self._turn_integrity_gate_budget, "used", 0) or 0)
+                if self._turn_integrity_gate_budget is not None
+                else 0
+            )
+            active_integrity_gate_requests = max(
+                active_ig_budget_used, self._turn_integrity_gate_requests
+            )
+        active_visual_gate_requests = 0
+        if self._turn_in_visual_gate:
+            active_vg_budget_used = (
+                int(getattr(self._turn_visual_gate_budget, "used", 0) or 0)
+                if self._turn_visual_gate_budget is not None
+                else 0
+            )
+            active_visual_gate_requests = max(
+                active_vg_budget_used, self._turn_visual_gate_requests
+            )
+        active_skipped_verification_requests = 0
+        if self._turn_in_skipped_verification:
+            active_sv_budget_used = (
+                int(getattr(self._turn_skipped_verification_budget, "used", 0) or 0)
+                if self._turn_skipped_verification_budget is not None
+                else 0
+            )
+            active_skipped_verification_requests = max(
+                active_sv_budget_used, self._turn_skipped_verification_requests
+            )
+        active_warm_verify_requests = 0
+        active_warm_verify_tool_calls = 0
+        if self._turn_in_warm_verify:
+            active_wv_budget_used = (
+                int(getattr(self._turn_warm_verify_budget, "used", 0) or 0)
+                if self._turn_warm_verify_budget is not None
+                else 0
+            )
+            active_warm_verify_requests = max(
+                active_wv_budget_used, self._turn_warm_verify_requests
+            )
+            wv_ledger = self._turn_artifact_ledger
+            live_wv_tools = (
+                max(
+                    0,
+                    int(getattr(wv_ledger, "step_seq", 0) or 0)
+                    - self._turn_warm_verify_start_step_seq,
+                )
+                if wv_ledger is not None
+                else 0
+            )
+            active_warm_verify_tool_calls = max(self._turn_warm_verify_tool_calls, live_wv_tools)
+        return {
+            "mode": self._completion_verification_mode,
+            "strategy": self._completion_verification_strategy,
+            "effort": self._completion_verification_effort,
+            "triggered": bool(verdicts or finisher_runs),
+            "verdicts": verdicts,
+            "finisher_runs": finisher_runs,
+            "finisher_outcome": (
+                latest_finisher.get("outcome") if latest_finisher is not None else None
+            ),
+            "finisher_mode": (latest_finisher.get("mode") if latest_finisher is not None else None),
+            "finisher_mutated": any(bool(row.get("mutated")) for row in finisher_runs),
+            "finisher_defects_fixed": [
+                str(item)
+                for row in finisher_runs
+                for item in (row.get("defects_fixed") or ())
+                if item
+            ],
+            "finisher_unfixed_risks": [
+                str(item)
+                for row in finisher_runs
+                for item in (row.get("unfixed_risks") or ())
+                if item
+            ],
+            "finisher_effort": (
+                latest_finisher.get("effort") if latest_finisher is not None else None
+            ),
+            "finisher_requests": sum(int(row.get("requests") or 0) for row in finisher_runs),
+            "finisher_tool_calls": sum(int(row.get("tool_calls") or 0) for row in finisher_runs),
+            "finisher_mutating_tool_calls": sum(
+                int(row.get("mutating_tool_calls") or 0) for row in finisher_runs
+            ),
+            "finisher_cost_usd": sum(float(row.get("cost_usd") or 0.0) for row in finisher_runs),
+            "finisher_ended_by": (
+                latest_finisher.get("ended_by") if latest_finisher is not None else None
+            ),
+            "finisher_saw_image": any(bool(row.get("saw_image")) for row in finisher_runs),
+            "finisher_unverified_post_mutation": any(
+                bool(row.get("unverified_post_mutation")) for row in finisher_runs
+            ),
+            "repair_attempted": any(bool(row.get("repair_attempted")) for row in verdicts),
+            "repair_budget_hit": any(bool(row.get("repair_budget_hit")) for row in verdicts),
+            "repair_cache_read_share": live_share,
+            "unverified_check_attempted": any(
+                bool(row.get("unverified_check_attempted")) for row in verdicts
+            ),
+            "unverified_check_budget_hit": any(
+                bool(row.get("unverified_check_budget_hit")) for row in verdicts
+            ),
+            "unverified_check_requests": (
+                sum(int(row.get("unverified_check_requests") or 0) for row in verdicts)
+                + active_unverified_requests
+            ),
+            "unverified_check_cache_read_share": live_unverified_share,
+            "challenge_kinds": [
+                str(row["challenge_kind"])
+                for row in (*verdicts, *finisher_runs)
+                if row.get("challenge_kind")
+            ],
+            "critic_efforts": [
+                str(row["critic_effort_resolved"])
+                for row in verdicts
+                if row.get("critic_effort_resolved")
+            ]
+            + [str(row["effort"]) for row in finisher_runs if row.get("effort")],
+            "needs_visual_audit": any(
+                bool(row.get("needs_visual_audit")) for row in (*verdicts, *finisher_runs)
+            ),
+            "repair_attached_unmet_images": sum(
+                int(row.get("repair_attached_unmet_images") or 0) for row in verdicts
+            ),
+            "artifact_ledger_mutation_count": (
+                self._completed_turns_mutation_count + current_turn_mutations
+            ),
+            "todo_calls": self._session_todo_calls,
+            "self_confession_fix_triggered": self._self_confession_fix_triggered,
+            "self_confession_fix_snippets": list(self._self_confession_fix_snippets),
+            "self_confession_fix_requests": (
+                self._self_confession_fix_completed_requests + active_self_confession_requests
+            ),
+            "integrity_gate_triggered_count": self._integrity_gate_triggered_count,
+            "integrity_gate_defects": list(self._integrity_gate_defects),
+            "integrity_gate_requests": (
+                self._integrity_gate_completed_requests + active_integrity_gate_requests
+            ),
+            "integrity_gate_budget_hit": bool(
+                self._integrity_gate_budget_hit
+                or _scoped_budget_hit(self._turn_integrity_gate_budget)
+            ),
+            "visual_gate_triggered_count": self._visual_gate_triggered_count,
+            "visual_gate_paths": list(self._visual_gate_paths),
+            "visual_gate_requests": (
+                self._visual_gate_completed_requests + active_visual_gate_requests
+            ),
+            "visual_gate_budget_hit": bool(
+                self._visual_gate_budget_hit or _scoped_budget_hit(self._turn_visual_gate_budget)
+            ),
+            "skipped_verification_triggered": self._skipped_verification_triggered,
+            "skipped_verification_snippets": list(self._skipped_verification_snippets),
+            "skipped_verification_requests": (
+                self._skipped_verification_completed_requests + active_skipped_verification_requests
+            ),
+            "skipped_verification_budget_hit": bool(
+                self._skipped_verification_budget_hit
+                or _scoped_budget_hit(self._turn_skipped_verification_budget)
+            ),
+            "warm_verify_triggered": self._warm_verify_triggered,
+            "warm_verify_requests": (
+                self._warm_verify_completed_requests + active_warm_verify_requests
+            ),
+            "warm_verify_tool_calls": (
+                self._warm_verify_completed_tool_calls + active_warm_verify_tool_calls
+            ),
+            "warm_verify_nudge_sent": self._warm_verify_nudge_sent,
+            "warm_verify_budget_hit": bool(
+                self._warm_verify_budget_hit or _scoped_budget_hit(self._turn_warm_verify_budget)
+            ),
+            "structural_diff_defects": self._structural_diff_defects,
+            "git_secret_leak_defects": self._git_secret_leak_defects,
+            "submit_verdict_used": sum(
+                1 for row in verdicts if bool(row.get("submit_verdict_used"))
+            ),
+            "dossier_chars": sum(
+                int(row.get("dossier_chars") or 0)
+                for row in verdicts
+                if isinstance(row.get("dossier_chars"), int)
+                and not isinstance(row.get("dossier_chars"), bool)
+            ),
+            "skip_reason": self._completion_verification_skip_reason,
+        }
+
     def _has_active_scoped_request_budget(self) -> bool:
         """Whether this session currently has any active bounded request budget."""
         local_budgets = getattr(self, "_scoped_request_budgets", None)
@@ -20151,8 +22192,18 @@ class Session:
 
         return uninstall
 
-    def _active_scoped_tool_gate(self) -> str | None:
-        """Gate tool execution when any active scoped budget reaches its reserve."""
+    def _active_scoped_tool_gate(
+        self,
+        tool_name: str = "",
+        arguments: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Gate tool execution for scoped request budgets and harness ``ChildSurface`` gates.
+
+        Runs inside ``AgentLoop._execute_tool_calls`` BEFORE ``ask_approval``,
+        guardrails, ``file_provenance``, and ``post_tool_hooks``. Checks both
+        active scoped budgets and any ``ChildSurface.tool_gate`` stashed on
+        ``self._loop_surface_tool_gate``, returning the first non-None refusal.
+        """
         stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
         seen: set[int] = set()
         for budget in (*stream_budgets, *self._scoped_request_budgets):
@@ -20165,6 +22216,15 @@ class Session:
                 refusal = msg_fn()
                 if refusal is not None:
                     return str(refusal)
+        surface_gate = getattr(self, "_loop_surface_tool_gate", None)
+        if callable(surface_gate):
+            refusal = invoke_tool_gate(
+                cast("ToolGate", surface_gate),
+                tool_name,
+                arguments,
+            )
+            if refusal is not None:
+                return str(refusal)
         return None
 
     def materialize_declared_tools(self) -> tuple[str, ...]:
@@ -20421,6 +22481,8 @@ class Session:
         ``None``, which the loop reports as "Tool not found" exactly like any
         other absent tool.
         """
+        if self._side_conversation and name == "task":
+            return None
         declared = self._declared_tools
         if declared is not None and name not in declared:
             return None
@@ -20621,6 +22683,7 @@ class Session:
         return own, bool(
             self._spawn_untrusted
             or self._run_untrusted_input
+            or self._has_external_read_taint()
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
             or self._profile_episode_tainted()
@@ -20646,69 +22709,138 @@ class Session:
         """
         from local_operator.session.transcript import (
             ENTRY_CUSTOM,
+            ENTRY_MESSAGE,
+            Transcript,
             _entry_to_message,
+            prefix_entries_newest_first,
+            prefix_profile_trust_fold,
             resident_entries,
         )
 
+        def _record_tainted(entry: Any) -> bool:
+            details = entry.payload.get("details")
+            flag = details.get("untrusted") if isinstance(details, Mapping) else None
+            return not isinstance(flag, bool) or flag
+
+        def _is_untrusted_entry(entry: Any) -> bool:
+            if entry.type != ENTRY_MESSAGE:
+                return False
+            payload = entry.payload or {}
+            if payload.get("role") in ("tool", "assistant"):
+                return False
+            message = _entry_to_message(entry)
+            if message is None:
+                return False
+            return (
+                getattr(message, "role", None) not in {"assistant", "tool"}
+                and _profile_input_class(message) == "untrusted"
+            )
+
+        def _walk_legacy(
+            entries_desc: Iterable[Any], *, anchored: bool = False
+        ) -> tuple[bool | None, bool]:
+            for entry in entries_desc:
+                if entry.type != ENTRY_MESSAGE:
+                    continue
+                payload = entry.payload or {}
+                raw_role = payload.get("role")
+                if raw_role == "tool":
+                    continue
+                if raw_role == "assistant" and not anchored:
+                    continue
+                message = _entry_to_message(entry)
+                if message is None:
+                    continue
+                role = getattr(message, "role", None)
+                if role == "tool":
+                    continue
+                if role == "assistant":
+                    if anchored:
+                        return (False, anchored)
+                    continue
+                kind = _profile_input_class(message)
+                if kind == "untrusted":
+                    return (True, anchored)
+                if kind == "owner":
+                    anchored = True
+            return (None, anchored)
+
         try:
-            entries = resident_entries(self._transcript)
-            if getattr(self._transcript, "has_prefix", False) is True and not any(
-                entry.type == ENTRY_CUSTOM
-                and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
-                for entry in entries
-            ):
-                # The episode needs message BODIES after the newest record; when
-                # that record is older than the resident suffix, read the whole
-                # journal back (counted, rare).
-                entries = self._transcript.entries()
-            start = 0
+            transcript: Any = self._transcript
+            resident = resident_entries(transcript)
+            # 1. Resident suffix first: if a profile_trust record lives here,
+            #    only resident entries after it matter (0 prefix reads).
+            for index in range(len(resident) - 1, -1, -1):
+                entry = resident[index]
+                if (
+                    entry.type == ENTRY_CUSTOM
+                    and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
+                ):
+                    if _record_tainted(entry):
+                        return True
+                    return any(_is_untrusted_entry(row) for row in resident[index + 1 :])
+
+            has_prefix = getattr(transcript, "has_prefix", False) is True
+            if not has_prefix:
+                decision, _ = _walk_legacy(reversed(resident))
+                return bool(decision)
+
+            # 2. Fast path (O(1), 0 disk reads): exact 4-bool prefix fold from
+            #    cold scan or new-v1 sidecar.
+            fold = prefix_profile_trust_fold(transcript)
+            if fold is not None:
+                if fold.has_record:
+                    if fold.record_tainted:
+                        return True
+                    return any(_is_untrusted_entry(row) for row in resident)
+                decision, anchored = _walk_legacy(reversed(resident))
+                if decision is not None:
+                    return decision
+                return fold.untrusted_since_assistant if anchored else fold.legacy_tainted
+
+            # 3. Fallback for an older v1 sidecar lacking profile_trust_fold
+            #    (ZERO full materialisation).
+            if isinstance(transcript, Transcript):
+                latest_pt = transcript.latest_custom_entry(PROFILE_TRUST_CUSTOM_TYPE)
+                if latest_pt is not None:
+                    if _record_tainted(latest_pt):
+                        return True
+                    if any(_is_untrusted_entry(row) for row in resident):
+                        return True
+                    for entry in prefix_entries_newest_first(transcript):
+                        if (
+                            entry.type == ENTRY_CUSTOM
+                            and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
+                        ):
+                            return _record_tainted(entry)
+                        if _is_untrusted_entry(entry):
+                            return True
+                    return False
+                decision, anchored = _walk_legacy(reversed(resident))
+                if decision is not None:
+                    return decision
+                decision, _ = _walk_legacy(
+                    prefix_entries_newest_first(transcript), anchored=anchored
+                )
+                return bool(decision)
+
+            # 4. Duck-typed non-Transcript double with has_prefix=True and no
+            #    fold helper: preserve exact eager compatibility.
+            entries = transcript.entries()
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
                 if (
                     entry.type == ENTRY_CUSTOM
                     and entry.payload.get("custom_type") == PROFILE_TRUST_CUSTOM_TYPE
                 ):
-                    details = entry.payload.get("details")
-                    flag = details.get("untrusted") if isinstance(details, Mapping) else None
-                    if not isinstance(flag, bool):
+                    if _record_tainted(entry):
                         return True
-                    if flag:
-                        return True
-                    start = index + 1
-                    break
-            else:
-                start = -1
-            messages = [
-                message
-                for entry in entries[max(start, 0) :]
-                if (message := _entry_to_message(entry)) is not None
-            ]
+                    return any(_is_untrusted_entry(row) for row in entries[index + 1 :])
+            decision, _ = _walk_legacy(reversed(entries))
+            return bool(decision)
         except Exception:  # noqa: BLE001 — unknown history fails closed
             logger.warning("could not rebuild the profile-trust episode", exc_info=True)
             return True
-        if start >= 0:
-            return any(
-                getattr(message, "role", None) not in {"assistant", "tool"}
-                and _profile_input_class(message) == "untrusted"
-                for message in messages
-            )
-        # No record: classify inputs newest-first until the owner anchor, then
-        # the anchor's own batch (inputs back to the previous assistant row).
-        anchored = False
-        for message in reversed(messages):
-            role = getattr(message, "role", None)
-            if role == "tool":
-                continue
-            if role == "assistant":
-                if anchored:
-                    return False
-                continue
-            kind = _profile_input_class(message)
-            if kind == "untrusted":
-                return True
-            if kind == "owner":
-                anchored = True
-        return False
 
     def _note_profile_episode(self, input_class: str) -> None:
         """Advance the episode bit for one run input; persist any change.
@@ -20722,6 +22854,7 @@ class Session:
         before = self._profile_episode_tainted()
         if (
             self._run_untrusted_input
+            or self._has_external_read_taint()
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
         ):
@@ -20837,6 +22970,13 @@ class Session:
             self._owner_turn_admission += 1
             self._owner_turn_admitted_input = weakref.ref(message)
 
+    def _has_external_read_taint(self) -> bool:
+        """Whether this run has read content from an external Crossing channel."""
+        return bool(
+            getattr(self, "_run_external_read_taint", False)
+            or getattr(getattr(self, "bridge_runtime", None), "run_external_read_tainted", False)
+        )
+
     def owner_turn_witness(self, required_text: str) -> Any:
         """Host-only: did the operator's OWN typed turn in THIS run name ``required_text``?
 
@@ -20865,6 +23005,7 @@ class Session:
             operator_opened=operator_opened,
             owner_rows=list(zip(self._run_owner_entry_ids, self._run_owner_texts, strict=False)),
             untrusted_input=self._run_untrusted_input,
+            external_read_taint=self._has_external_read_taint(),
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
         )
@@ -21004,6 +23145,7 @@ class Session:
             not self._parent_session_id
             and (self._run_owner_texts or self._run_owner_consent)
             and not self._run_untrusted_input
+            and not self._has_external_read_taint()
         )
 
     async def decide_profile_proposal(self, proposal_id: str, action: str) -> str:
@@ -21498,6 +23640,12 @@ class Session:
         """
         for message in reversed(messages):
             if isinstance(message, Message) and message.usage is not None:
+                # A tool boundary rescans the entire context. When this turn
+                # reported no usage, replay's copy of an inherited receipt is
+                # still not a local call, even though it is a new Usage object.
+                if message.id in self._inherited_usage_ids:
+                    return
+                self._inherited_usage = None
                 self._last_usage = message.usage
                 if message.usage.context_tokens:
                     self._context_tokens_hint = int(message.usage.context_tokens)
@@ -21546,6 +23694,7 @@ class Session:
         figures describe a different, write-once request and would poison both
         the trigger and the cache-TTL hint.
         """
+        self._inherited_usage = None
         self._last_usage = usage
         if usage.context_tokens:
             self._context_tokens_hint = int(usage.context_tokens)
@@ -21571,6 +23720,8 @@ class Session:
         Read-only and synchronous: it serves an already-parsed field off the
         replayed history, so a front end may call it on the paint path.
         """
+        if getattr(self, "_inherited_usage", None) is not None:
+            return None
         return self._last_usage
 
     def restored_search_spend(self) -> tuple[dict[str, Any], ...]:
@@ -21617,6 +23768,7 @@ class Session:
         micro: int | None,
         identity: dict[str, str] | None = None,
         basis: str | None = None,
+        funding: str | None = None,
     ) -> int:
         """Accrue ONE provider call and schedule its durable record.
 
@@ -21628,7 +23780,7 @@ class Session:
         and a caller that omits it records the call with no basis — the wire
         reads that as ``not_tracked`` rather than guessing.
         """
-        index = self.spend.accrue(micro, identity, basis=basis)
+        index = self.spend.accrue(micro, identity, basis=basis, funding=funding)
         self._spend_live_calls += 1
         self.schedule_spend_persist()
         return index
@@ -21708,6 +23860,7 @@ class Session:
 
     async def _price_spend_call(self, index: int, usage: Any, provider: str, model_id: str) -> None:
         """Worker-thread half of the per-call correction; never raises."""
+        self._clear_detached_guard_context()
         try:
             micro, known = await asyncio.to_thread(price_call, provider, model_id, usage)
         except Exception:  # noqa: BLE001 — a price is not worth a broken turn
@@ -21769,6 +23922,8 @@ class Session:
         where a per-turn fat checkpoint was not.
         """
         details = self.spend.to_details()
+        if getattr(self._transcript, "spend_boundary", None) is not None:
+            details["spend_session_id"] = self.session_id
         if self._auxiliary_spend_ids:
             details["auxiliary_request_ids"] = sorted(self._auxiliary_spend_ids)
         previous = self._spend_persisted_micro
@@ -21832,6 +23987,10 @@ class Session:
             return False
         if not isinstance(checkpoint, Mapping):
             return False
+        if getattr(transcript, "spend_boundary", None) is not None and not owns_total(
+            checkpoint, transcript.directory.name, transcript.spend_boundary
+        ):
+            return False
         state = checkpoint.get("state")
         if not isinstance(state, Mapping):
             return False
@@ -21864,6 +24023,17 @@ class Session:
             transcript_prefix_flag,
         )
 
+        if getattr(transcript, "spend_boundary", None) is not None:
+            # New forks start tracked, even from pre-tracking parents. The
+            # legacy marker check above also accepts a copied tracking marker.
+            return (
+                "legacy"
+                if any(
+                    Session._entry_counts_as_channel_activity(entry)
+                    for entry in transcript.spend_projection()
+                )
+                else "fresh"
+            )
         if transcript_prefix_flag(transcript, "has_channel_activity"):
             # Same predicate, evaluated on the dropped prefix at open.
             return "legacy"
@@ -22078,6 +24248,11 @@ class Session:
             await self._transcript.append_custom(
                 CHANNEL_SPEND_CUSTOM_TYPE, record.to_details(), preserve_mtime=True
             )
+            # An idle dictation can be this runtime's only work. Mark the
+            # actual append, not a sidecar read: on reopen the same records
+            # are still there, but the fold rejects them before this point.
+            if write_marker and record.channel == "stt":
+                self._stt_journaled_since_engage = True
         except Exception:  # noqa: BLE001 — a lost row is not a failed turn
             logger.debug("channel record append failed", exc_info=True)
         # Publish WHAT THE FOLD HOLDS even if the append failed: the money is
@@ -22166,6 +24341,28 @@ class Session:
                 publish(self)
             except Exception:  # noqa: BLE001 — a publish must never break a turn
                 logger.debug("channel spend publish failed", exc_info=True)
+
+    async def ingest_stt_handoffs(self) -> None:
+        """Runtime-owner only: fold the daemon's durable composer charges.
+
+        Never append from a daemon, display reader or speculative open. The
+        owner already serializes transcript compaction with record_channel_spend;
+        that same entry point retires the marker and publishes the money edge.
+        """
+        path = self._transcript.directory / PENDING_SIDECAR_NAME
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return
+        inode, offset = getattr(self, "_stt_handoff_cursor", (None, 0))
+        if info.st_ino != inode or info.st_size < offset:
+            offset = 0
+        if info.st_size == offset:
+            return
+        end, records = await asyncio.to_thread(read_stt_handoffs, path, offset, self._session_id)
+        for record in records:
+            self.record_channel_spend(record)
+        self._stt_handoff_cursor = (info.st_ino, end)
 
     def pending_channel_records(self) -> list[dict[str, Any]]:
         """The §4.2 fallback markers this fold does NOT already hold.
@@ -22327,8 +24524,8 @@ class Session:
 
         - **never on the paint path**: this is called from the adopt seam the
           app already uses (``refresh_frontend_usage``), never from a renderer;
-        - **once per session per process**, by the ``_spend_rebuild_started``
-          flag, asserted by a call count rather than by timing;
+        - **once per session per process**, by the ``_spend_rebuild_task``
+          latch, asserted by a call count rather than by timing;
         - **never blocking the open**: the task is fire-and-forget and publishes
           through the frontend mutation path, so the band paints the pre-rebuild
           state (today's behaviour) until the correction lands;
@@ -22339,7 +24536,7 @@ class Session:
           loss check and price, and only the publish returns to the loop;
         - **never decreasing a persisted total**, checked again after the work.
         """
-        if self._spend_rebuild_started or self._spend_recorded:
+        if self._spend_rebuild_task is not None or self._spend_recorded:
             return
         # A SEEDED floor is not a reason to skip: it carries one restored
         # receipt, and the whole point of the rebuild is to replace it with the
@@ -22352,8 +24549,7 @@ class Session:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._spend_rebuild_started = True
-        task = loop.create_task(self._rebuild_spend())
+        task = self._spend_rebuild_task = loop.create_task(self._rebuild_spend())
         self._spend_tasks.add(task)
         task.add_done_callback(self._spend_tasks.discard)
 
@@ -22392,7 +24588,14 @@ class Session:
                 "model_id": str(row.get("model_id", "") or ""),
             }
             if known:
-                rebuilt.accrue(micro, identity)
+                # Only replay provenance actually recorded on this call.
+                basis = row.get("billing_basis")
+                rebuilt.accrue(
+                    micro,
+                    identity,
+                    basis=basis if isinstance(basis, str) else None,
+                    funding=row.get("funding"),
+                )
             elif has_reported_tokens(row):
                 rebuilt.accrue(None, identity)
         for receipt in self._restored_auxiliary_receipts:
@@ -22981,7 +25184,8 @@ class Session:
         viewer's tick can both call it. It re-reads the journal EVERY time on
         purpose: what must land is whatever marker the transcript holds *now*,
         never the token that happened to be deferred. A later turn may have
-        superseded that token, and republishing the older one would be a revive.
+        superseded that token. Only the latest snapshot can say whether an
+        older direct reply is still owed before this turn.
 
         THAT RE-READ IS NOT WHAT MAKES THE OUTCOME ORDERED, and the comment here
         used to claim it was. `completions.sequence` is INSERT order, so the read
@@ -23003,6 +25207,8 @@ class Session:
             AttentionStore,
             AttentionWriteDeferred,
             conversation_identity,
+            journalled_reply,
+            publish_journalled,
         )
 
         async with self._attention_publish_lock:
@@ -23011,7 +25217,7 @@ class Session:
             if not (
                 isinstance(saved, dict)
                 and saved.get("conversation_id") == identity
-                and saved.get("eligible", True)
+                and (saved.get("eligible", True) or journalled_reply(saved, identity) is not None)
             ):
                 self._attention_republish_due = False
                 return True
@@ -23041,23 +25247,7 @@ class Session:
                 # worker (it cannot be killed; publish is idempotent by token)
                 # and returns False so the latch stays armed for the next rung.
                 await asyncio.wait_for(
-                    asyncio.to_thread(
-                        AttentionStore().publish,
-                        identity,
-                        saved["token"],
-                        saved["anchor"],
-                        saved["kind"],
-                        reason=str(saved.get("reason") or ""),
-                        cause=str(saved.get("cause") or ""),
-                        # §14.3: the marker carries the run's computed value; a
-                        # pre-notify marker (key absent) means notify=1 — its
-                        # behaviour, verbatim.
-                        notify=bool(saved.get("notify", True)),
-                        # ADR 0009: replayed verbatim too; absent reads as
-                        # ``unknown`` origin and no open ask.
-                        origin=str(saved.get("origin") or ""),
-                        needs_user=bool(saved.get("needs_user", False)),
-                    ),
+                    asyncio.to_thread(publish_journalled, AttentionStore(), identity, saved),
                     timeout=ATTENTION_PUBLISH_OFFLOAD_CEILING_S,
                 )
             except TimeoutError:
@@ -23087,6 +25277,7 @@ class Session:
                     exc_info=True,
                 )
                 return True
+            self._attention_published_token = saved["token"]
             self._attention_republish_due = False
             return True
 
@@ -23144,8 +25335,8 @@ class Session:
     def _schedule_attention_republish(self, attempt: int = 0) -> None:
         """Arm the latch and put the republish ladder in flight.
 
-        ARMED ONLY BY A REAL DEFERRAL -- an ``AttentionWriteDeferred`` out of a
-        publish, or a boot-restore meeting one -- never by a tick and never by a
+        Armed by an ``AttentionWriteDeferred`` out of publish or boot-restore,
+        or by a silent marker carrying an unconfirmed reply. Never by a tick or a
         guess that the store might be busy. That is what makes the latch a
         statement about a LOST publication rather than a poll, and what keeps it
         from costing a warning per tick.
@@ -23276,7 +25467,7 @@ class Session:
         token = saved.get("token")
         return str(token) if token else None
 
-    async def acknowledge_attention(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention(self, token: str, *, human: bool = False) -> dict[str, Any]:
         """Acknowledge the observed outcome, never whichever turn is newest now.
 
         ``token`` must be the completion the conversation is CURRENTLY asking
@@ -23292,7 +25483,7 @@ class Session:
         )
 
         identity = conversation_identity(self._transcript.directory)
-        state = await asyncio.to_thread(AttentionStore().acknowledge, identity, token)
+        state = await asyncio.to_thread(AttentionStore().acknowledge, identity, token, human=human)
         self._attention = state
         self.refresh_frontend_state()
         return state
@@ -23431,16 +25622,20 @@ class Session:
     def _note_run_input(self, message: AgentMessage) -> None:
         """Record one of the run's inputs for §14.2's trigger set.
 
-        THE DISCRIMINATOR IS ``custom_type``, never ``attribution``: wake and
-        monitor deliveries ride ``attribution="user"`` by design, so only the
-        custom type separates a delivery from a person. The trigger domain is
-        exactly three classes — "user" for a plain user message,
-        "wake_prompt"/"monitor_prompt" for the two deliveries (whose own
-        ``notify`` is OR'd into the run from their ``details``), and one
-        "internal" class for ANY other custom/system input (peer message, job
-        result, resume catch-up, incident notice, harness chrome). Called from
-        the pipeline head for the opening messages and from ``_drain_steering``
-        for messages that folded in mid-turn — both are the run's inputs.
+        THE DISCRIMINATOR IS ``custom_type`` plus the harness-injection stamp,
+        never ``attribution``: wake and monitor deliveries ride
+        ``attribution="user"`` by design, and harness-minted continuations
+        (goal-judge / loop continuations, spooled owner chrome) are plain
+        user-role rows stamped ``harness_injected=True``. The trigger domain
+        has five classes — ``"user"`` for a real human user message,
+        ``"injected"`` (``TRIGGER_INJECTED``) for a harness-injected user-role
+        row, ``"wake_prompt"``/``"monitor_prompt"`` for the two deliveries
+        (whose own ``notify`` is OR'd into the run from their ``details``), and
+        one ``"internal"`` class for ANY other custom/system input (peer
+        message, job result, ask response, resume catch-up, incident notice).
+        Called from the pipeline head for the opening messages and from
+        ``_drain_steering`` for messages that folded in mid-turn — both are
+        the run's inputs.
 
         The delivery's ``wake_id`` (and, for a resume catch-up, the folded
         ``wake_ids`` list its builder stamps) is recorded into
@@ -23460,6 +25655,12 @@ class Session:
         # Ask rows currently omit answered_by, so phone answers cannot be
         # distinguished: they require the approval card rather than granting.
         # The assistant/tool rows a session appends itself never reach here.
+        # Automation authority follows the last DELIVERED input, not the
+        # presence of a person somewhere in this turn. A peer, machine or
+        # internal steer can neither inherit a human grant nor stop an
+        # iteration in its own right. Only a new direct request restores it.
+        self._run_control_input = False
+        self._run_loop_iteration = False
         input_class = _profile_input_class(message)
         self._note_run_input_surface(message)
         if input_class == "untrusted":
@@ -23513,6 +25714,7 @@ class Session:
                 answered_id = (getattr(message, "details", None) or {}).get("ask_id")
                 if isinstance(answered_id, str) and answered_id:
                     self._run_answered_ask_ids.add(answered_id)
+                self._run_direct_input = True
                 self._run_typed_user = True
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = ask_answer_text(
@@ -23520,13 +25722,20 @@ class Session:
                 )
                 self._advance_input_epoch()
         else:
-            self._run_triggers.add("user")
-            # Turn supplements (§2.2 rules 1-2): a user-role row is "typed" only if the
-            # harness did not mint it. ``is_harness_injection`` reads the stamp every
-            # injection site writes (goal/judge continuations, spooled owner chrome).
+            # Harness-minted user-role rows (goal/judge continuations, loop
+            # iterations, spooled owner chrome) carry ``harness_injected=True``
+            # and are NOT a person speaking. Classify them as ``TRIGGER_INJECTED``
+            # rather than ``"user"`` so routine autonomous progress stays silent
+            # in ``_finalize_attention_notify`` unless a person joins, an error
+            # occurs, or the agent explicitly notifies/asks. Turn supplements
+            # (§2.2 rules 1-2) read the same distinction via ``_run_typed_user``
+            # and ``_run_last_trigger``.
             if is_harness_injection(message):
+                self._run_loop_iteration = isinstance(message, Message) and message._loop_iteration
+                self._run_triggers.add(TRIGGER_INJECTED)
                 self._run_last_trigger = TRIGGER_INJECTED
             else:
+                self._run_triggers.add("user")
                 self._run_typed_user = True
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = str(getattr(message, "text", "") or "")[:USER_TEXT_MAX_CHARS]
@@ -23537,6 +25746,15 @@ class Session:
                 # carries. Everything else this branch records is unchanged.
                 delegated = self._delegated_input_of(message)
                 if delegated is None:
+                    payload = getattr(message, "provider_payload", None)
+                    if not (isinstance(payload, Mapping) and payload.get(MACHINE_INPUT_KEY)):
+                        self._run_direct_input = True
+                        # Only a typed request, not an answer, delegation or
+                        # harness continuation, can authorize fresh automation.
+                        # The phone is remote but its surface is authenticated.
+                        self._run_control_input = (
+                            not _is_remote_prompt(message) or _input_surface_of(message) == "mobile"
+                        )
                     self._advance_input_epoch()
                 else:
                     self._adopt_delegated_person_stamp(delegated)
@@ -23574,6 +25792,7 @@ class Session:
             and origin[1] == self._attention_run_token
             and bool(self._run_owner_texts or self._run_owner_consent)
             and not self._run_untrusted_input
+            and not self._has_external_read_taint()
             and self._run_triggers.isdisjoint(
                 (WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE)
             )
@@ -23595,12 +25814,14 @@ class Session:
           originating run's verdict;
         * the ask answer: ``_note_run_input`` sets ``_run_typed_user`` for it.
 
-        DELIBERATELY NOT ``'user' in _run_triggers``: harness-minted rows (goal
-        loop and judge continuations, spooled owner chrome) land in that class
-        but are no person speaking, and excluding them would starve a body
-        behind a long goal loop. A PEER message (``lop send``, another
-        session's agent) is also not this session's operator, so a peer-opened
-        run may still serve a body.
+        DELIBERATELY NOT ``'user' in _run_triggers``: an answered ask stays in
+        ``"internal"`` in ``_run_triggers`` (to keep its completion quiet) yet
+        still sets ``_run_typed_user`` because a person answered, whereas
+        harness-minted rows (goal-loop and judge continuations, spooled owner
+        chrome) classify as ``"injected"`` and leave ``_run_typed_user`` False
+        so they never starve a body behind a long goal loop. A PEER message
+        (``lop send``, another session's agent) is also not this session's
+        operator, so a peer-opened run may still serve a body.
         """
         return self._run_typed_user or self._person_is_waiting()
 
@@ -23627,10 +25848,12 @@ class Session:
         """Whether a PERSON's row sits on the steering queue, unconsumed.
 
         A typed or spooled ``SOURCE_USER`` steer, or an answered ask parked by
-        its busy arm. Harness-injected rows are NOT a person
-        (``is_harness_injection``: spooled owner chrome, goal continuations),
-        which is why this does not reuse ``_has_awaiting_user`` -- that one
-        feeds the notify rule, where any queued user-role row must count.
+        its busy arm. Both this predicate and ``_has_awaiting_user`` exclude
+        harness-injected rows (``is_harness_injection``: spooled owner chrome,
+        goal continuations), which are not a person speaking; this still does
+        not reuse ``_has_awaiting_user`` because an answered ask counts as a
+        person waiting for body-turn priority here while ``_has_awaiting_user``
+        keeps answered asks quiet for completion notifications.
         """
         return any(
             ask_answer_is_person(message)
@@ -23807,15 +26030,20 @@ class Session:
             logger.debug("bridge: body follow-up re-arm failed", exc_info=True)
 
     def _has_awaiting_user(self) -> bool:
-        """§14.2's ``awaiting_user``: a plain user message queued, unconsumed.
+        """§14.2's ``awaiting_user``: a plain human user message queued, unconsumed.
 
         Read off the steering queue's non-destructive snapshot, which is where
-        a typed message goes while a turn is already streaming. A wake/monitor
-        delivery is a ``CustomMessage`` and never counts here.
+        a typed message goes while a turn is already streaming. Wake/monitor
+        deliveries and answered asks are ``CustomMessage`` rows and never count
+        here (answered asks stay quiet under the routine-internal policy).
+        Harness-injected rows (``is_harness_injection``: goal continuations,
+        spooled owner chrome) are excluded too so a queued internal continuation
+        never triggers an OS completion notification.
         """
         return any(
             getattr(message, "custom_type", None) is None
             and getattr(message, "role", None) == "user"
+            and not is_harness_injection(message)
             for message in self.queued_steering()
         )
 
@@ -23827,9 +26055,19 @@ class Session:
         and read back by ``_publish_attention_outcome`` — no consumer, and no
         later code path, re-derives it. The rule (R15/R15a):
 
-        * user semantics win: a consumed user message, or a queued-but-
-          unconsumed one (``awaiting_user``), notifies, and a mixed run keeps
-          that behaviour with EXACTLY one publication (one row per turn);
+        * user semantics win: a consumed real human user message, or a
+          queued-but-unconsumed one (``awaiting_user``), notifies, and a mixed
+          run keeps that behaviour with EXACTLY one publication (one row per
+          turn);
+        * harness-injected turns (``TRIGGER_INJECTED``: goal-judge / goal-loop
+          continuations, spooled owner chrome) represent routine autonomous
+          progress rather than a person's request and stay SILENT by default —
+          alone or alongside quiet wake/monitor deliveries and quiet
+          peer/routine internal inputs — unless a real user joins (consumed or
+          queued), a delivery requested notification, an unknown internal input
+          joins, or the run errors. Explicit ``notify(...)`` inbox items and
+          open ``ask(...)`` prompts (``needs_user``) keep their independent
+          surfacing paths;
         * routine ask answers, background-job results and known system notices
           stay silent on EVERY surface. The operator's decision (ask a-91bd,
           2026-11-16) was "No, stay quiet everywhere unless it errors or needs
@@ -23841,11 +26079,11 @@ class Session:
         * EXCEPT a PEER-ONLY run: a run whose non-user inputs are exclusively
           peer-family — a ``peer_message`` from another local session, or a
           defensive ``hub_message`` (``PEER_FAMILY_INPUT_TYPES``) — optionally
-          alongside quiet wake/monitor deliveries, stays SILENT by default:
-          a peer is another session's agent (or a person at the other end of
-          ``lop send``), not the operator this session's notifications belong
-          to, and the sender reads the reply as the turn's own outcome. It
-          notifies again the moment a typed or queued user joins the run, a
+          alongside quiet wake/monitor/injected inputs, stays SILENT by
+          default: a peer is another session's agent (or a person at the other
+          end of ``lop send``), not the operator this session's notifications
+          belong to, and the sender reads the reply as the turn's own outcome.
+          It notifies again the moment a typed or queued user joins the run, a
           delivery asked to be told, or the run errors; peer mixed with any
           other internal input keeps that input's semantics — fail loud for
           every class the policy has not explicitly quieted;
@@ -23872,8 +26110,9 @@ class Session:
         # One shared eligibility decision prevents desktop and phone policy
         # drift. Use an explicit vocabulary, not a session_* prefix: a future
         # input requiring attention must fail loud until deliberately classified.
-        # Wake/monitor inputs have no raw type here; their notify request still
-        # wins below, as do a real user (including mixed runs) and actual errors.
+        # Wake/monitor/injected inputs have no raw type here; a delivery's
+        # notify request still wins below, as do a real user (including mixed
+        # runs) and actual errors.
         routine_input_types = {
             ASK_RESPONSE_MESSAGE_TYPE,
             JOB_RESULT_MESSAGE_TYPE,
@@ -23886,6 +26125,11 @@ class Session:
             SESSION_BINDING_NOTICE_MESSAGE_TYPE,
             SESSION_SEND_NOTICE_MESSAGE_TYPE,
         }
+        quiet_triggers = {
+            WAKE_PROMPT_MESSAGE_TYPE,
+            MONITOR_PROMPT_MESSAGE_TYPE,
+            TRIGGER_INJECTED,
+        }
         quiet_internal = (
             "internal" in non_user
             and bool(self._run_input_types)
@@ -23897,12 +26141,8 @@ class Session:
             or not (
                 non_user
                 and (
-                    non_user <= {WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE}
-                    or (
-                        non_user
-                        <= {"internal", WAKE_PROMPT_MESSAGE_TYPE, MONITOR_PROMPT_MESSAGE_TYPE}
-                        and quiet_internal
-                    )
+                    non_user <= quiet_triggers
+                    or (non_user <= quiet_triggers | {"internal"} and quiet_internal)
                 )
             )
             or self._run_notify_requested
@@ -24223,6 +26463,63 @@ class Session:
             self.refresh_tools(
                 [tool for tool in self._tools if tool.name != "notify"], republish=False
             )
+
+    def _computer_tool_advertisable(self) -> bool:
+        """Cheap file-only predicate: whether Local Operator Computer host.json is live."""
+        try:
+            from local_operator.computer_use import state as computer_state
+
+            return computer_state.advertisable(self._config_dir)
+        except Exception:  # noqa: BLE001 - discovery never breaks session turns
+            return False
+
+    def _ensure_computer_worker(self) -> Any:
+        """Return the session-owned ComputerUseWorkerController (created lazily)."""
+        if self._computer_worker is None:
+            from local_operator.computer_use.worker import ComputerUseWorkerController
+
+            self._computer_worker = ComputerUseWorkerController(
+                session_id=self._session_id,
+                config_dir=self._config_dir,
+                parent_session=self,
+            )
+        return self._computer_worker
+
+    def _reconcile_computer_tool(self) -> None:
+        """Apply external Local Operator Computer discovery changes at turn boundaries.
+
+        Mirrors :meth:`_reconcile_notify_tool`: only an observed transition in
+        ``host.json`` liveness modifies the session's tool inventory, so a
+        caller's explicit ``refresh_tools`` replacement is preserved while a
+        companion started (or stopped) mid-session takes effect on the next turn.
+        """
+        available = self._computer_tool_advertisable()
+        if available == self._computer_host_advertisable:
+            return
+        self._computer_host_advertisable = available
+        present = any(tool.name == "computer" for tool in self._tools)
+        if available:
+            if not present:
+                self._merge_capability_tools(("computer",))
+        elif present:
+            self.refresh_tools(
+                [tool for tool in self._tools if tool.name != "computer"], republish=False
+            )
+
+    async def _cleanup_computer_use_turn(
+        self,
+        *,
+        turn_id: str | None = None,
+        cancel_workers: bool = False,
+    ) -> None:
+        """Release any direct computer lease at turn end/cancel; never raises."""
+        controller = getattr(self, "_computer_worker", None)
+        if controller is None:
+            return
+        try:
+            await controller.cleanup_turn(turn_id=turn_id, cancel_workers=cancel_workers)
+        except Exception:  # noqa: BLE001 - turn teardown must never mask primary error
+            logger.debug("computer-use turn cleanup failed", exc_info=True)
 
     def _notify_tool_callable(self) -> Callable[..., Awaitable[str]] | None:
         """The deliberate-notify door: inbox reachability plus reporting authority.
@@ -24899,13 +27196,39 @@ class Session:
             return False
         return (await self._quiet_end_refusal()) is not None or self._run_one_shot_notify_requested
 
-    async def _publish_attention_outcome(self) -> None:
+    async def _journal_attention_marker(self, marker: dict[str, Any]) -> dict[str, Any]:
+        """Replace the indexed journal head under ``_attention_publish_lock``.
+
+        The ladder latch is a retry budget, not proof of delivery (it can
+        expire). Only a successful publication or a NEW direct answer retires
+        an owed reply. After restart a redundant replay is safe by token.
+        """
         from local_operator.session.attention import (
             ATTENTION_CUSTOM_TYPE,
+            journalled_reply,
+        )
+
+        if not marker.get("human_at_ms"):
+            previous = self._transcript.latest_custom(ATTENTION_CUSTOM_TYPE)
+            if previous and previous.get("token") != self._attention_published_token:
+                reply = journalled_reply(previous, marker["conversation_id"])
+                if reply is not None:
+                    marker["pending_reply"] = reply
+        await self._transcript.append_custom(ATTENTION_CUSTOM_TYPE, marker)
+        # This snapshot supersedes any old broad deferral. An ineligible end
+        # has no publish of its own, so keep the existing ladder for the reply.
+        self._attention_republish_due = False
+        if not marker.get("eligible", True) and "pending_reply" in marker:
+            self._schedule_attention_republish()
+        return marker
+
+    async def _publish_attention_outcome(self) -> None:
+        from local_operator.session.attention import (
             AttentionStore,
             AttentionWriteDeferred,
             conversation_identity,
             provisional_anchor,
+            publish_journalled,
         )
 
         outcome = self._attention_outcome
@@ -24938,16 +27261,6 @@ class Session:
             )
             return
         self._attention_run_settled = True
-        # A NEWER OUTCOME SUPERSEDES A PENDING REPUBLISH (ordering guard). The
-        # ladder's job is to publish the journal's LATEST marker, so an outcome
-        # arriving now is the newest thing there is; this line stops any rung in
-        # flight from republishing on behalf of the deferral it was armed for. It
-        # is cleared here rather than after the publish because the publish below
-        # re-arms it if the store defers THIS outcome -- the newest fact wins
-        # either way. What makes the ordering hold is the LOCK below, not this
-        # line: a rung that read the journal before this marker existed must not be
-        # able to insert the older completion after it (review round 1, MAJOR-1).
-        self._attention_republish_due = False
         # A delegating parent's first idle boundary is not a finished task.
         delegated = any(job.type == "task" and job.status == "running" for job in self.jobs.list())
         messages = [
@@ -25055,8 +27368,7 @@ class Session:
                 or (delegated and not needs_user)
                 or (self._run_ended_quiet(outcome) and not needs_user)
             ):
-                await self._transcript.append_custom(
-                    ATTENTION_CUSTOM_TYPE,
+                await self._journal_attention_marker(
                     {
                         "conversation_id": conversation_identity(self._transcript.directory),
                         "token": token,
@@ -25071,10 +27383,26 @@ class Session:
             anchor = (
                 messages[-1].id if kind == "complete" and messages else provisional_anchor(token)
             )
+            # Stamp only a visible answer (or failure) to a consumed human
+            # input. An ask-only marker is not a second unread reply; the ask
+            # and explicit notify items have their own revision/read lifetimes.
+            human_at_ms = (
+                int(time.time() * 1000)
+                if self._run_direct_input
+                and (
+                    kind == "error"
+                    or (
+                        kind == "complete"
+                        and messages
+                        and not delegated
+                        and not self._run_ended_quiet(outcome)
+                    )
+                )
+                else 0
+            )
             # The journal precedes publication: runtime death between these writes
             # is repaired idempotently on resume, without fabricating a new token.
-            await self._transcript.append_custom(
-                ATTENTION_CUSTOM_TYPE,
+            marker = await self._journal_attention_marker(
                 {
                     "conversation_id": conversation_identity(self._transcript.directory),
                     "token": token,
@@ -25091,6 +27419,7 @@ class Session:
                     # conversation's last driver (``_reconstruct_input_driver``).
                     "origin": origin,
                     "needs_user": needs_user,
+                    "human_at_ms": human_at_ms,
                 },
             )
             try:
@@ -25105,19 +27434,11 @@ class Session:
                 try:
                     self._attention = await asyncio.wait_for(
                         asyncio.to_thread(
-                            AttentionStore().publish,
-                            conversation_identity(self._transcript.directory),
-                            token,
-                            anchor,
-                            kind,
-                            reason=reason,
-                            cause=cause,
-                            notify=notify,
-                            origin=origin,
-                            needs_user=needs_user,
+                            publish_journalled, AttentionStore(), marker["conversation_id"], marker
                         ),
                         timeout=ATTENTION_PUBLISH_OFFLOAD_CEILING_S,
                     )
+                    self._attention_published_token = token
                 except TimeoutError as expired:
                     raise AttentionWriteDeferred(
                         "store write still running after "
@@ -25258,10 +27579,7 @@ class Session:
         takes the LAST marker of this type (``_import_transcript_outcome``,
         ``Session.refresh_attention``).
         """
-        from local_operator.session.attention import (
-            ATTENTION_CUSTOM_TYPE,
-            conversation_identity,
-        )
+        from local_operator.session.attention import conversation_identity
 
         token = self._attention_run_token
         if token is None:
@@ -25283,8 +27601,7 @@ class Session:
                 getattr(self, "session_id", "?"),
                 token,
             )
-            await self._transcript.append_custom(
-                ATTENTION_CUSTOM_TYPE,
+            await self._journal_attention_marker(
                 {
                     "conversation_id": conversation_identity(self._transcript.directory),
                     "token": token,
@@ -25338,11 +27655,11 @@ class Session:
         method is the run's remaining writer.
         """
         from local_operator.session.attention import (
-            ATTENTION_CUSTOM_TYPE,
             AttentionStore,
             AttentionWriteDeferred,
             conversation_identity,
             provisional_anchor,
+            publish_journalled,
         )
 
         token = self._attention_run_token
@@ -25358,8 +27675,7 @@ class Session:
             anchor = provisional_anchor(token)
             # The journal precedes publication, exactly as the outcome path
             # does: a replay re-lands the same row idempotently by token.
-            await self._transcript.append_custom(
-                ATTENTION_CUSTOM_TYPE,
+            marker = await self._journal_attention_marker(
                 {
                     "conversation_id": conversation_identity(self._transcript.directory),
                     "token": token,
@@ -25372,15 +27688,9 @@ class Session:
             )
             try:
                 self._attention = await asyncio.to_thread(
-                    AttentionStore().publish,
-                    conversation_identity(self._transcript.directory),
-                    token,
-                    anchor,
-                    kind,
-                    reason=reason,
-                    cause=cause,
-                    notify=False,
+                    publish_journalled, AttentionStore(), marker["conversation_id"], marker
                 )
+                self._attention_published_token = token
             except AttentionWriteDeferred as deferred:
                 # Same contract as the outcome path: the durable marker above
                 # keeps the closure, and the republish ladder retries it
@@ -25902,6 +28212,7 @@ class Session:
             # here from the pipeline finally; abort/error skip the hold and
             # emit immediately). The canonical snapshot copies this field so a
             # rebinding viewer can synthesise the matching AgentEndEvent.
+            self._last_outcome_generation = self._generation
             if event.error:
                 self._last_turn_outcome = "error"
             elif event.aborted:
@@ -26187,8 +28498,8 @@ class Session:
         opening drain finds the queue already emptied (the in-flight drain
         took the row first) retires before its first event and spends no call
         at all (see ``harness/loop.py``'s opening-drain comment). Set only by
-        :meth:`_ensure_steering_wake`; every other caller keeps the
-        historical shape (a steer can never appear in a turn's first request).
+        :meth:`_ensure_steering_wake` here. An unsolicited delivery that wins
+        the lock ahead of a person's steer can also opt in inside ``_run_turn``.
 
         ``guard`` is the under-lock re-check for deliveries whose dispatch
         condition can change while they wait for the lock; a False return
@@ -26531,6 +28842,8 @@ class Session:
         self._todo_presented.clear()
         self._todo_continuation_discarded = False
         self._todo_terminal_guard_refused = False
+        self._turn_hard_human_denial = False
+        self._turn_unrecovered_denial = False
         self._todo_terminal_parked = False
         # The project guardrail's latch and its worked-turn counter share this
         # site for twin reasons: the user's next message may be the update the
@@ -26547,6 +28860,39 @@ class Session:
         self._turn_milestone_completed_bare = False
         self._turn_artifact_paths.clear()
         self._turn_secondary_artifact_paths.clear()
+        self._reset_completion_verification_turn_state()
+        if (
+            self._completion_verification_mode != "off"
+            and not self._parent_session_id
+            and not self._side_conversation
+            and self.has_workspace_tools()
+            and self._cwd
+        ):
+            # Capture turn-start timestamp, optional git HEAD, and bounded
+            # workspace baseline + initial structural fingerprints off the
+            # event loop ONLY when completion verification is active on a
+            # workspace session; ``mode == "off"`` and no-workspace runs do
+            # zero I/O.
+            self._turn_start_ns = time.time_ns()
+            self._turn_start_monotonic = time.monotonic()
+            (
+                self._turn_git_start_head,
+                self._turn_baseline_stats,
+                self._turn_initial_fingerprints,
+                self._turn_initial_backups,
+                self._turn_backup_dir,
+            ) = await asyncio.to_thread(
+                self._capture_turn_start_workspace_snapshot_sync,
+                self._cwd,
+                self._scratchpad_dir(),
+            )
+            if self._turn_artifact_ledger is not None:
+                self._turn_artifact_ledger.set_workspace_baseline(
+                    self._turn_baseline_stats,
+                    self._turn_initial_fingerprints,
+                    git_start_head=self._turn_git_start_head,
+                    initial_backups=self._turn_initial_backups,
+                )
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -26592,12 +28938,19 @@ class Session:
         self._run_catchup_unidentified = False
         self._run_aida_checkin = False
         self._run_typed_user = False
+        self._run_direct_input = False
+        self._run_control_input = False
+        self._run_loop_iteration = False
         self._run_owner_texts = []
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []
         self._run_owner_turn_admission = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        self._run_external_read_taint = False
+        _bridge_rt = getattr(self, "bridge_runtime", None)
+        if _bridge_rt is not None and hasattr(_bridge_rt, "run_external_read_tainted"):
+            _bridge_rt.run_external_read_tainted = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -26718,6 +29071,7 @@ class Session:
                 opened_body=opened_body,
                 pending_attention_started=pending_attention_started,
                 unattended_team_opening=unattended_team_opening,
+                held_opening=held.unanswered,
             )
             await self._settle_quiet_request()
             logically_settled = self._held_end is not None
@@ -26734,7 +29088,19 @@ class Session:
         finally:
             _APPROVAL_RUN.reset(approval_origin)
             self._turn_task = None
+            # Tool steps and in-lock continuations are over. Retire the peer
+            # body even on failure; a later wake must neither match it against
+            # a changed tree nor fall back to billing the previous user. The
+            # empty owner has no query until a new user or peer is admitted.
+            if self._peer_advice is not None:
+                self._peer_advice = ("", "")
             await self._flush_held_end()
+            # Capture the turn outcome BEFORE ``_publish_attention_outcome``
+            # consumes ``_attention_outcome`` so Aida's greeting settles on the
+            # actual turn result rather than prematurely at wake dispatch time.
+            turn_outcome = self._attention_outcome
+            if getattr(self, "_aida_duty", False):
+                self._settle_aida_greeting_turn(turn_outcome)
             await self._publish_attention_outcome()
             if logically_settled:
                 self._commit_todo_check()
@@ -26864,6 +29230,34 @@ class Session:
             return None
         if not isinstance(fetched, Mapping) or fetched.get("message_id") != message_id:
             return None
+        if (
+            fetched.get("hold_class") == "awaiting_review"
+            or fetched.get("agent_delivery_status") == "held"
+        ):
+            return None
+        sender_tid = fetched.get("sender_tenant_id")
+        if not isinstance(sender_tid, str) or not sender_tid:
+            raw_sender = fetched.get("sender")
+            if isinstance(raw_sender, Mapping):
+                sender_tid = raw_sender.get("tenant_id")
+        ext_ids = getattr(runtime, "external_conversation_ids", None)
+        is_external_body = (
+            fetched.get("external") is True
+            or (
+                isinstance(sender_tid, str)
+                and bool(sender_tid)
+                and bool(runtime.tenant_id)
+                and sender_tid != runtime.tenant_id
+            )
+            or (isinstance(ext_ids, set) and conversation_id in ext_ids)
+        )
+        if is_external_body:
+            self._run_external_read_taint = True
+            if hasattr(runtime, "run_external_read_tainted"):
+                runtime.run_external_read_tainted = True
+            if isinstance(ext_ids, set) and conversation_id:
+                ext_ids.add(conversation_id)
+            self._taint_profile_episode()
         body = fetched.get("body")
         body_hash = fetched.get("body_hash")
         if not isinstance(body, str) or not isinstance(body_hash, str):
@@ -27617,6 +30011,7 @@ class Session:
         pending_attention_started: tuple[str, dict[str, Any]] | None = None,
         opener: str | None = None,
         unattended_team_opening: bool = False,
+        held_opening: Sequence[AgentMessage] = (),
     ) -> None:
         """One loop run + persistence. Caller holds ``_turn_lock``.
 
@@ -27624,7 +30019,7 @@ class Session:
         below for why a caller that is waiting must not be dropped silently.
 
         ``drain_steering_on_open`` rides into the run's :class:`LoopConfig`: see
-        :meth:`_ensure_steering_wake` for the one caller that sets it. The
+        :meth:`_ensure_steering_wake` and the delivery check below. The
         continuation runs ``_drain_continuation`` opens call this method
         directly and inherit the default — a continuation is not an opening.
 
@@ -27838,14 +30233,10 @@ class Session:
             # next model call. Do not re-describe this as "visible in the same
             # turn's first request": that was never true.
             #
-            # ONE EXCEPTION, added with the idle-steer wake: a run opened to
-            # drain the steering queue takes that drain before its first request
-            # (``drain_steering_on_open``, set only by
-            # ``_ensure_steering_wake``). A row steered into such a wake — the
-            # spooled owner row delivered mid-turn above is exactly one — DOES
-            # ride the run's first request, one boundary EARLIER than every
-            # sentence above assumes. Same row, same order in the transcript;
-            # only the request that carries it moved up.
+            # EXCEPTION: an opening drain takes steering BEFORE the first
+            # request. This includes an idle-steer wake and an unsolicited
+            # delivery with a person waiting, including one queued by this
+            # spool drain. The transcript order is the same either way.
             #
             # And nothing is consumed before the turn can deliver it — the
             # once-per-lifetime flag is set inside the drain, so a turn dropped
@@ -27869,6 +30260,32 @@ class Session:
                     pending_attention_started[0], pending_attention_started[1]
                 )
                 pending_attention_started = None
+            # Only now are all opening rows durable. An abort or failed append
+            # must not change advice for the next request. Include replayed
+            # inputs the model still owes a response, not already answered rows.
+            opening = (*held_opening, *initial)
+            # Without a live routing owner, the transcript's last user is
+            # history, not a new recommendation request. A warm user task
+            # can still harvest its late answer. Never do this on a steering
+            # drain: a courtesy delivery there belongs to the ongoing turn.
+            # Bridge body/fallback turns can carry their input in context alone.
+            if (
+                not self._has_live_user_advice
+                and (opening or opened_body is not None or self._turn_opener == "card_fallback")
+                and all(
+                    isinstance(m, CustomMessage)
+                    and m.custom_type
+                    in (
+                        WAKE_PROMPT_MESSAGE_TYPE,
+                        MONITOR_PROMPT_MESSAGE_TYPE,
+                        TEAM_BRIDGE_MESSAGE_TYPE,
+                    )
+                    for m in opening
+                )
+            ):
+                self._peer_advice = ("", "")
+            else:
+                self._note_advice_inputs(opening)
             # Hydrate deferred digest-ref images, announce USER MessageStartEvent
             # with hydrated bytes (never ``data=""`` since ``digest`` is excluded
             # on the wire), ensure selected model, and run the 90m+ idle sweep —
@@ -27877,6 +30294,17 @@ class Session:
             # post-admission, so emit a terminal ``AgentEndEvent(error=...)`` before
             # propagating so desktop/TUI subscribers never hang indefinitely.
             try:
+                # An older fork may have local calls but no trustworthy total.
+                # Join adoption's off-loop rebuild (or start it headlessly)
+                # AFTER admission, before the first charge can supersede it.
+                # A cancelled prompt must not cancel the shared recovery.
+                if (
+                    getattr(self._transcript, "spend_boundary", None) is not None
+                    and not self._spend_recorded
+                ):
+                    self.rebuild_spend_if_needed()
+                    if self._spend_rebuild_task is not None:
+                        await asyncio.shield(self._spend_rebuild_task)
                 await self._hydrate_deferred_images(initial, strict=True)
                 for message in initial:
                     # Announce USER turns to every subscriber (exempting harness
@@ -27929,6 +30357,7 @@ class Session:
             # Local CLI grants/revocations are external to this live owner;
             # apply them before either prompt inventory or wire tools freeze.
             self._reconcile_notify_tool()
+            self._reconcile_computer_tool()
             # This turn has published nothing yet, so the first provider call
             # below captures the inventory as it stands NOW — with the web-tool
             # reconcile above already applied — and every later call in the turn
@@ -28263,6 +30692,19 @@ class Session:
                 if self._pending_body_turn is not None and self._context.messages
                 else None
             )
+            # A wake, peer, monitor or parked batch can win the turn lock
+            # ahead of the person's own steering wake. Check AFTER the spool
+            # and body claim: a person waiting now belongs on request one,
+            # never behind a delivery-only round trip or on a Bridge frame.
+            # Keep the queue recallable until the loop's usual drain. With
+            # initial input, even a last-moment recall cannot retire the turn.
+            if (
+                initial
+                and self._pending_body_turn is None
+                and (unattended_team_opening or self._turn_opener == "parked_flush")
+                and self._person_steer_queued()
+            ):
+                drain_steering_on_open = True
             config = LoopConfig(
                 # The conversation BODY goes in HERE and nowhere else: the loop
                 # calls this once per PHYSICAL request, so a turn that makes
@@ -28334,11 +30776,6 @@ class Session:
                 ),
                 get_steering_messages=self._drain_steering,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
-                # The idle-steer wake's opening drain: this run exists because
-                # the queue holds a message no live turn was going to take, so
-                # its FIRST request carries that message instead of spending a
-                # paid no-op call (see ``_ensure_steering_wake`` and the loop's
-                # opening-drain comment).
                 drain_steering_on_open=drain_steering_on_open,
                 opening_drain_held_input=self._opening_drain_held_input,
                 # A body-carrying turn also stops at the next safe boundary
@@ -28359,6 +30796,8 @@ class Session:
                 has_pending_fork=self.has_pending_fork,
                 get_aside_messages=self._drain_asides,
                 tool_gate=self._active_scoped_tool_gate,
+                ungated_tools=self._loop_ungated_tools,
+                stop_when=self._loop_stop_when,
                 # ONE follow-up hook for BOTH continuation guardrails (todos and
                 # projects). LoopConfig carries a single follow-up slot and the
                 # loop's charging rule is written against it: a batch holding
@@ -28423,6 +30862,17 @@ class Session:
                 # session — enforces the same thing the host installed via
                 # ``set_output_contract``.
                 final_response_gate=self._output_contract,
+                # Polled once at the clean yield boundary (BEFORE final_response_gate)
+                # so the Gen 13 Independent Finisher can emit ONE synthetic assistant
+                # update (usage=None) without spending an extra warm-parent LLM turn.
+                get_terminal_assistant_message=self._pop_pending_finisher_update,
+                # Strategic checkpoint nudges (steps 65, 120) only on autonomous
+                # non-ask turns (``lop exec``, headless SDK workers, subagents),
+                # never on interactive human-in-the-loop sessions.
+                autonomous_checkpoints=(
+                    self._ask_user is None
+                    and (self.interactivity() is not True or bool(self._parent_session_id))
+                ),
             )
 
             # Install process-boundary C4 work-session sinks (O(1) no-op for
@@ -28464,9 +30914,12 @@ class Session:
             _guard_rt.set_session_team(self._config_dir, self._session_id, _guard_team_id or None)
             _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
             _guard_team_token = _guard_rt._ACTIVE_TEAM.set(_guard_team_id or None)
+            # Snapshot this turn's speaker, not the team name or a job label. A
+            # child inherits team lineage, not the manager's profile; only the
+            # closed workflow class may reach the trace.
             _guard_rt.begin_active_trace(
                 workflow_class=_guard_rt._act.workflow_class_of(
-                    getattr(self, "_agent_role", None) or getattr(self, "_agent_name", None)
+                    self._subagent_role if self._job_id is not None else self.active_agent
                 ),
                 team_id=_guard_team_id or None,
             )
@@ -28487,6 +30940,8 @@ class Session:
             except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn setup
                 pass
             new_messages = []
+            if drain_steering_on_open and initial:
+                self._opening_drain_ids = {message.id for message in initial}
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
@@ -28661,8 +31116,22 @@ class Session:
                         await self._stop_in_turn_keepalive()
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
+                        self._turn_executed_tool_calls += 1
+                    if event.tool_name == "todo":
+                        self._turn_todo_calls += 1
+                        self._session_todo_calls += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
+                    self._record_completion_ledger_tool_end(
+                        event.tool_name,
+                        tool_args,
+                        result_text=event.result.text,
+                        is_error=event.is_error,
+                        details=details,
+                        has_image_content=any(
+                            isinstance(b, ImageContent) for b in (event.result.content or ())
+                        ),
+                    )
                     if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
                         # Pre-execution guardrail blocks and user approval denials emit
                         # synthetic ToolResult(is_error=True, details={FAULT_KEY: FAULT_DENIED})
@@ -28682,6 +31151,35 @@ class Session:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
                         self._todo_terminal_guard_refused = True
+                        # Completion verification distinguishes hard human/credential
+                        # denials (sticky for the turn) from recoverable built-in
+                        # guardrail refusals (cleared once a subsequent non-bookkeeping
+                        # tool succeeds) so recovered work is still audited.
+                        self._turn_unrecovered_denial = True
+                        from local_operator.guardrails.check import (
+                            GUARD_CREDENTIAL_RULE,
+                        )
+
+                        raw_guard_rule = details.get("__guardrail")
+                        guard_rule_str = str(raw_guard_rule).strip() if raw_guard_rule else ""
+                        if not guard_rule_str or guard_rule_str == GUARD_CREDENTIAL_RULE:
+                            self._turn_hard_human_denial = True
+                        if guard_rule_str and self._turn_artifact_ledger is not None:
+                            try:
+                                target_summary = self._guardrail_block_target_summary(
+                                    event.tool_name, tool_args, event.result.text
+                                )
+                                self._turn_artifact_ledger.record_guardrail_block(
+                                    guard_rule_str, target_summary
+                                )
+                            except Exception:  # noqa: BLE001 — ledger tracking never fails a step
+                                logger.debug("guardrail block ledger record failed", exc_info=True)
+                    elif (
+                        not event.is_error
+                        and event.tool_name not in ("todo", "no_reply")
+                        and not self._turn_hard_human_denial
+                    ):
+                        self._turn_unrecovered_denial = False
                     if (
                         event.tool_name == "sessions"
                         and not event.is_error
@@ -28697,6 +31195,43 @@ class Session:
                     # must never leave ``_in_turn_active_tools`` populated or a
                     # keep-alive task alive across model turns.
                     await self._stop_in_turn_keepalive(clear_tools=True)
+                    if self._turn_in_completion_repair and isinstance(event.message, Message):
+                        self._record_completion_repair_turn_usage(event.message.usage)
+                    if (
+                        self._turn_in_self_confession_fix
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        # Skip synthetic pre-dispatch refusal turns (e.g.
+                        # ScopedRequestBudgetExceeded with usage=None) so
+                        # telemetry never exceeds SELF_CONFESSION_FIX_MAX_REQUESTS;
+                        # budget.used already tracks any admitted request that
+                        # errored before usage arrived.
+                        self._turn_self_confession_fix_requests += 1
+                    if (
+                        self._turn_in_integrity_gate
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_integrity_gate_requests += 1
+                    if (
+                        self._turn_in_visual_gate
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_visual_gate_requests += 1
+                    if (
+                        self._turn_in_skipped_verification
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_skipped_verification_requests += 1
+                    if (
+                        self._turn_in_warm_verify
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_warm_verify_requests += 1
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -28801,6 +31336,7 @@ class Session:
             self._arm_cache_keepalive()
             _guard_turn_settled_normally = True
         finally:
+            self._opening_drain_ids = None  # The loop may exit before its first drain.
             # The join comes FIRST (stop the in-turn pings before the turn's own
             # teardown) but must not be a way past it. ``gather(...,
             # return_exceptions=True)`` absorbs the PING's cancellation, yet it still
@@ -28949,6 +31485,21 @@ class Session:
             # misattributed to a message that delivered nothing (round 4, MINOR-2, for
             # the claim that all three cases are one).
             self._discard_queued_notices()
+            self._finalize_completion_verification_turn()
+            # Remove per-turn pre-mutation OOXML backups as soon as the turn
+            # ends (Step 2.25 only runs inside the turn above) so untouched
+            # workspace copies never linger in ``scratchpad/`` or leak into
+            # ``network/sync`` session manifests across idle/read-only turns.
+            await self._cleanup_turn_pre_mutation_backups_async()
+            # Release any direct desktop input/stream lease acquired during this
+            # attention turn (and cancel workers if the turn was aborted/cancelled).
+            _turn_aborted = bool(
+                getattr(self, "_signal", None) is not None and self._signal.aborted
+            )
+            await self._cleanup_computer_use_turn(
+                turn_id=getattr(self._context.tool_context, "send_turn_id", None),
+                cancel_workers=_turn_aborted,
+            )
             self._signal = None
             self._is_streaming = False
             # WAKE-DEFERRAL end stamp: only a turn that admitted an operator
@@ -29244,8 +31795,8 @@ class Session:
         self.refresh_frontend_state()
         if any(not isinstance(item, CustomMessage) for item in drained):
             # Parked plain steers were just re-queued beside the CM batch.
-            # The spawned CM run drains them at its first boundary, but its
-            # success is not something to lean on (a provider failure past
+            # The CM run can take them on open, but its success is not
+            # something to lean on (a provider failure past
             # the spawn, a pre-aborted drop): open the steer's own consumer
             # too, and let the one that gets there first win -- the other
             # finds the queue empty and retires (see the docstring).
@@ -29464,6 +32015,7 @@ class Session:
         async def _guarded() -> None:
             nonlocal started
             started = True
+            self._clear_detached_guard_context()
             try:
                 await coro
             except asyncio.CancelledError:
@@ -29862,8 +32414,40 @@ class Session:
         return self._bridge_taint.is_latched()
 
     def _on_bridge_taint_commit(self, entries: Any, _source: Any = None) -> None:
+        from local_operator.harness.bridge_egress import entry_has_external_read_taint
+
         latch = self._bridge_taint
-        latch.observe_entries((entry.type, entry.payload) for entry in entries)
+        rows = [(entry.type, entry.payload) for entry in entries]
+        latch.observe_entries(rows)
+        tainted_payloads = [
+            payload
+            for entry_type, payload in rows
+            if entry_has_external_read_taint(entry_type, payload)
+        ]
+        if tainted_payloads:
+            self._run_external_read_taint = True
+            runtime = getattr(self, "bridge_runtime", None)
+            if runtime is not None:
+                if hasattr(runtime, "run_external_read_tainted"):
+                    runtime.run_external_read_tainted = True
+                ext_ids = getattr(runtime, "external_conversation_ids", None)
+                if isinstance(ext_ids, set):
+                    for payload in tainted_payloads:
+                        if not isinstance(payload, Mapping):
+                            continue
+                        details = payload.get("details")
+                        if isinstance(details, Mapping):
+                            src = details.get("bridge_receipt_source")
+                            cid = src.get("conversation_id") if isinstance(src, Mapping) else None
+                            if isinstance(cid, str) and cid:
+                                ext_ids.add(cid)
+                        prov = payload.get("provider_payload")
+                        p_details = prov.get("details") if isinstance(prov, Mapping) else None
+                        if isinstance(p_details, Mapping):
+                            cid = p_details.get("conversation_id")
+                            if isinstance(cid, str) and cid:
+                                ext_ids.add(cid)
+            self._taint_profile_episode()
         if latch.latched and not latch.row_present:
             self._schedule_bridge_latch_row()
 
@@ -29880,6 +32464,7 @@ class Session:
         self._bridge_latch_row_task = loop.create_task(self._write_bridge_latch_row())
 
     async def _write_bridge_latch_row(self) -> None:
+        self._clear_detached_guard_context()
         from local_operator.harness.bridge_egress import (
             BRIDGE_TAINT_LATCH_TYPE,
             SOURCE_AGENT_MESSAGE,
@@ -29962,6 +32547,7 @@ class Session:
             self._community_taint_row_task = loop.create_task(self._write_community_taint_row())
 
     async def _write_community_taint_row(self) -> None:
+        self._clear_detached_guard_context()
         from local_operator.community.taint import COMMUNITY_TAINT_ROW_TYPE
 
         taint = self._community_taint
@@ -29990,6 +32576,9 @@ class Session:
         ancestry = self._ancestor_session_ids()
         context = ToolContext(
             note_waiting=self._note_waiting,
+            session_control=(
+                self._session_control_factory() if self._session_control_factory else None
+            ),
             team_id=lineage[-1] if lineage else "",
             memory_config_dir=str(self._config_dir),
             plugin_setup_authority=(
@@ -30077,9 +32666,9 @@ class Session:
             has_ui=self._has_ui,
             resolve_internal_url=self._skill_resolver,
             request_approval=self._tool_approval_gate(),
-            # The BASE gate, kept under --yolo, for person-only cards a tool
-            # raises itself (a community post): yolo skips the tool gate, not
-            # the person (the profile save's route, ``_request_approval``).
+            # The host still decides tool-raised gates under --yolo: inline
+            # for a measured music upload, person-only for a community post.
+            # A declared inventory is not a separate grant for either.
             person_approval=self._request_approval,
             # The host's consent seam for tool-issued ACCOUNT writes. Held on
             # the session because this context is rebuilt every turn; ``None``
@@ -30161,7 +32750,7 @@ class Session:
             on_todos_changed=self.refresh_frontend_state,
             browser=self._browser,
             web_io=self._web_io,
-            subagent_launcher=self._launch_subagent,
+            subagent_launcher=None if self._side_conversation else self._launch_subagent,
             subagent_suggestion_selector=self._subagent_suggestion_selector,
             # DERIVED from the live inventory every turn, never configured.
             # ``task`` is the signal and ``subagent_launcher`` above is not: the
@@ -30180,6 +32769,11 @@ class Session:
             # ``jobs`` cannot observe or cancel detached jobs, so ``bash`` stays
             # strictly synchronous up to ``timeout`` (auto-background disabled).
             allow_background_jobs=any(tool.name == "jobs" for tool in self._tools),
+            # Same derivation, for ``read <url>`` sugar: sessions whose active
+            # tool inventory omits ``web_fetch`` (for example
+            # ``--tools read,edit,write,grep,glob``) must not bypass that
+            # exclusion through ``read("https://...")``.
+            allow_web_fetch=any(tool.name == "web_fetch" for tool in self._tools),
             jobs=self.jobs,
             peer_arrival=self._peer_arrival,
             subagent_comms=self.subagent_comms,
@@ -30196,6 +32790,7 @@ class Session:
             # ``video_job_v1`` records (see ``journal_video_job``).
             journal_video_job=self.journal_video_job,
             journal_music_job=self.journal_music_job,
+            journal_music_reference=self.journal_music_reference,
             session_disposed=lambda: self._disposed,
             # The audio lane's late-settlement pair: a cancelled-but-running
             # job may finish minutes after the tool returned, so the settle
@@ -30227,6 +32822,13 @@ class Session:
             # cannot see different answers. ``None`` keeps the tool absent.
             bridge_runtime=self.bridge_runtime,
             bridge_session_agent_display=getattr(self, "_bridge_session_agent_display", None),
+            computer_worker=(
+                self._ensure_computer_worker()
+                if self._computer_worker is not None
+                or self._computer_host_advertisable
+                or any(tool.name == "computer" for tool in self._tools)
+                else None
+            ),
             delegated_tools={
                 tool.name: tool for tool in self._tools if tool.name.startswith("mcp__")
             },
@@ -30316,6 +32918,9 @@ class Session:
         # launch cannot register a child that would outlive the snapshot the
         # shutdown is joining. (The ``dispose`` gate alone leaves the window
         # between the wrapper's entry and dispose's first line.)
+        # Last line of defence for indirect dispatch and retained callbacks.
+        if self._side_conversation:
+            raise RuntimeError("side conversations cannot delegate to subagents")
         if self._disposed or self._owned_work_closing:
             raise RuntimeError(
                 "this session is shutting down; no new delegated work can be admitted"
@@ -30384,8 +32989,13 @@ class Session:
             model_selector=model,
         )
 
-    def _resolve_verifier_model(self, reasoning_effort: str | None) -> ModelSpec | None:
-        """Build a child ``ModelSpec`` capped at ``reasoning_effort``, or ``None``.
+    def _resolve_verifier_model(
+        self,
+        reasoning_effort: str | None,
+        *,
+        allow_raise: bool = False,
+    ) -> ModelSpec | None:
+        """Build a child ``ModelSpec`` adjusted to ``reasoning_effort``, or ``None``.
 
         WHY A REAL ``ModelSpec`` AND NEVER ``run_subagent(effort=...)``:
         ``run_subagent``'s ``effort`` argument is display metadata only — the
@@ -30393,10 +33003,14 @@ class Session:
         copy puts the resolved rung on every verifier provider request without
         mutating ``self._model``.
 
-        NEVER RAISES AN ALREADY-LOWER PARENT EFFORT. If the parent is already
-        running at or below the requested rung (e.g. parent ``low``, verifier
+        By default (``allow_raise=False``, used by passive Critic v5), NEVER
+        RAISES AN ALREADY-LOWER PARENT EFFORT: if the parent is already running
+        at or below the requested rung (e.g. parent ``low``, verifier
         ``medium``), return ``None`` so the verifier inherits the parent's model
-        and effort unchanged.
+        and effort unchanged. When ``allow_raise=True`` (used by the Gen 13
+        Independent Finisher), allows escalating above a lower parent rung
+        (strictly capped at ``"high"``, never ``"xhigh"``/``"max"``), returning
+        ``None`` only when the parent already matches the resolved rung.
         """
         if reasoning_effort is None:
             return None
@@ -30429,17 +33043,35 @@ class Session:
         resolved = resolve_effort_in(levels, default_effort, wanted)
         if resolved is None or resolved not in EFFORT_ORDER:
             return None
+        if allow_raise and EFFORT_ORDER.index(resolved) > EFFORT_ORDER.index("high"):
+            # Even when escalation is allowed (Finisher), strictly cap at "high"
+            # so sparse ladders can never jump above "high" to "xhigh"/"max".
+            capped_levels = tuple(
+                lvl
+                for lvl in levels
+                if lvl in EFFORT_ORDER and EFFORT_ORDER.index(lvl) <= EFFORT_ORDER.index("high")
+            )
+            if not capped_levels:
+                return None
+            resolved = resolve_effort_in(capped_levels, None, "high")
+            if resolved is None or resolved not in EFFORT_ORDER:
+                return None
         parent_current = getattr(parent, "reasoning_effort", None)
         if not parent_current or parent_current not in EFFORT_ORDER:
             if default_effort in levels and default_effort in EFFORT_ORDER:
                 parent_current = default_effort
             else:
                 parent_current = None
-        if parent_current is not None and EFFORT_ORDER.index(parent_current) <= EFFORT_ORDER.index(
-            resolved
-        ):
-            # Parent is already at or below the requested ceiling; keep it.
-            return None
+        if parent_current is not None:
+            parent_idx = EFFORT_ORDER.index(parent_current)
+            resolved_idx = EFFORT_ORDER.index(resolved)
+            if allow_raise:
+                if parent_idx == resolved_idx:
+                    # Parent is already at the exact requested rung; keep it.
+                    return None
+            elif parent_idx <= resolved_idx:
+                # Parent is already at or below the requested ceiling; keep it.
+                return None
         update: dict[str, Any] = {"reasoning_effort": resolved}
         if used_fallback_ladder and levels:
             # ``providers/clients.py:_reasoning_effort`` re-checks the effort
@@ -30465,8 +33097,10 @@ class Session:
         on_started: "Callable[[dict[str, Any]], None] | None" = None,
         label: str = "Verify completion",
         evidence: str | None = None,
+        artifact_manifest: str | None = None,
         typed_evidence: "VerifierEvidence | None" = None,
         reasoning_effort: str | None = None,
+        local_source_paths: "Collection[str]" = (),
     ) -> "VerifierVerdict":
         """Run the harness completion verifier against a claimed-finished task.
 
@@ -30517,11 +33151,14 @@ class Session:
         from local_operator.harness.verifier import (
             CANCEL_JOIN_S,
             COMMAND_BUDGET_REFUSAL,
+            MAX_CLAIM_CHARS,
+            MAX_TYPED_CLAIM_CHARS,
             REQUEST_BUDGET_REFUSAL,
             VERIFIER_ROLE,
             VerdictStatus,
             VerifierLimits,
             VerifierVerdict,
+            build_source_evidence_dossier,
             build_verifier_prompt,
             counted_host_tools,
             find_verdict,
@@ -30531,17 +33168,25 @@ class Session:
             verifier_profile,
         )
         from local_operator.harness.verifier_evidence import (
+            MALFORMED_ASSESSMENT,
+            SUBMIT_VERDICT_TOOL_NAME,
             TYPED_COMMAND_BUDGET_REFUSAL,
             TYPED_REQUEST_BUDGET_REFUSAL,
             VerifierEvidence,
             assess_completion,
+            assess_completion_model,
+            build_submit_verdict_tool,
+            cited_unmet_images,
+            cited_unmet_images_from_assessment,
         )
 
         # Receipts belong to this invocation: reusing an SDK evidence envelope
         # must not make a prior check's inspections available to a fresh child.
         if typed_evidence is not None:
             typed_evidence = VerifierEvidence(
-                typed_evidence.items, typed_evidence.required_modalities
+                typed_evidence.items,
+                typed_evidence.required_modalities,
+                allow_minor_unverified=typed_evidence.allow_minor_unverified,
             )
         limits = limits or VerifierLimits()
         started = time.monotonic()
@@ -30570,8 +33215,11 @@ class Session:
             typed_evidence is not None
             and "image" in typed_evidence.required_modalities
             and not typed_evidence.images
+            and not _host_tools_can_render_images(host_tools)
         ):
             return refused("required image evidence is unavailable")
+        if self._side_conversation:
+            return refused("side conversations cannot delegate to subagents")
         if self._disposed or self._owned_work_closing:
             return refused("this session is shutting down")
         # The same admission every child pays (``_launch_subagent``): a verifier
@@ -30601,6 +33249,14 @@ class Session:
             "answer": None,
             "local_tools": 0,
             "caps": [],
+            # Per-request usage receipts observed on this verifier child's job,
+            # summed into ``VerifierVerdict.cost_usd`` so OpenRouter/aggregator
+            # verdicts always retain exact dollar spend.
+            "request_usages": [],
+            # Critic v5 ``submit_verdict`` state: populated synchronously when
+            # the terminal host tool validates and accepts a CompletionAssessment.
+            "submitted_assessment": None,
+            "batch_has_inspect_target": False,
         }
         # Set only when a request PAST the cap asks for more tools: the child
         # did not take its last request to answer, so it is cancelled now. A
@@ -30618,6 +33274,26 @@ class Session:
             if state["job_id"] is None or observation.job_id != state["job_id"]:
                 return
             state["requests"] += 1
+            obs_usage = getattr(observation, "usage", None)
+            if obs_usage is not None:
+                served_provider = getattr(observation, "served_provider", None)
+                served_model = getattr(observation, "served_model_id", None)
+                req_provider = getattr(observation, "requested_provider", None)
+                req_model = getattr(observation, "requested_model_id", None)
+                if served_provider and served_model:
+                    obs_model: Any = f"{served_provider}/{served_model}"
+                elif req_provider and req_model:
+                    obs_model = f"{req_provider}/{req_model}"
+                else:
+                    obs_model = getattr(observation, "model", None) or getattr(
+                        observation, "model_label", None
+                    )
+                    if not obs_model:
+                        usage_prov = getattr(obs_usage, "provider", None)
+                        usage_mid = getattr(obs_usage, "model_id", None)
+                        if usage_prov and usage_mid:
+                            obs_model = f"{usage_prov}/{usage_mid}"
+                state["request_usages"].append((obs_usage, str(obs_model) if obs_model else None))
             if state["requests"] >= cap_requests:
                 hit("requests")
             if state["requests"] > cap_requests + 1:
@@ -30641,8 +33317,23 @@ class Session:
             # per-requirement ``Verdict: PASS`` written on the way to the real
             # one (review round 3, M1: a failed job read as a PASS).
             state["answer"] = None if tool_names or stop_reason != "stop" else text
-            state["local_tools"] += sum(1 for name in tool_names if name not in host_names)
-            if tool_names and max(state["assistant_messages"], state["requests"]) > cap_requests:
+            non_verdict_tools = tuple(n for n in tool_names if n != SUBMIT_VERDICT_TOOL_NAME)
+            # ``on_assistant_message`` fires synchronously on ``MessageEndEvent``
+            # BEFORE ``AgentLoop._execute_tool_calls`` runs this batch, so
+            # ``submit_verdict`` knows accurately whether the assistant batched
+            # any inspection/other tool alongside it. Duplicate standalone
+            # ``submit_verdict`` calls leave ``non_verdict_tools`` empty so the
+            # first call succeeds and the duplicate hits the benign no-op arm.
+            state["batch_has_inspect_target"] = bool(
+                non_verdict_tools and SUBMIT_VERDICT_TOOL_NAME in tool_names
+            )
+            state["local_tools"] += sum(1 for name in non_verdict_tools if name not in host_names)
+            # Calling ``submit_verdict`` alone on ``cap_requests + 1`` is the
+            # child delivering its final verdict and must NEVER trip ``overshoot``.
+            if (
+                non_verdict_tools
+                and max(state["assistant_messages"], state["requests"]) > cap_requests
+            ):
                 overshoot.set()
 
         def request_budget_spent() -> str | None:
@@ -30667,13 +33358,120 @@ class Session:
             on_result=typed_evidence.record_result if typed_evidence is not None else None,
             command_refusal=command_cue,
         )
+        # Critic v5 terminal verdict tool: attached OUTSIDE ``counted_host_tools``
+        # (0 commands charged) and exempted via ``ungated_host_tools`` so the
+        # verifier can ALWAYS submit its final verdict even at ``cap_requests``.
+        if typed_evidence is not None:
+
+            def _can_retry_validation() -> bool:
+                # 1-shot validation retry spends one model request, so require
+                # remaining headroom inside ``cap_requests``.
+                if max(state["requests"], state["assistant_messages"]) >= cap_requests:
+                    return False
+                # With command budget remaining, Critic can either fix citations
+                # or run an inspection to capture a missing modality.
+                if (limits.max_commands - command_count()) > 0:
+                    return True
+                # At ``rem_commands == 0``, fixing a citation typo or citing an
+                # already-captured image takes 0 commands — allow the 1-shot
+                # retry whenever the registry already holds citable evidence
+                # covering every effective required modality (accounting for
+                # ``preview_unavailable`` relaxing ``"image"``). Skip hopeless
+                # retries when a required modality was never captured or the
+                # registry has no valid Evidence IDs left to cite.
+                available_modalities = {item.modality for item in typed_evidence.registry.values()}
+                if not available_modalities:
+                    return False
+                effective_required = (
+                    typed_evidence.required_modalities - {"image"}
+                    if typed_evidence.preview_unavailable
+                    else typed_evidence.required_modalities
+                )
+                return effective_required <= available_modalities
+
+            submit_verdict_tool = build_submit_verdict_tool(
+                typed_evidence,
+                state=state,
+                can_retry_validation=_can_retry_validation,
+                is_parallel_with_inspect=lambda: bool(state.get("batch_has_inspect_target")),
+            )
+            surface_host_tools: tuple[AgentTool, ...] = (*wrapped, submit_verdict_tool)
+            surface_ungated_tools = frozenset({SUBMIT_VERDICT_TOOL_NAME})
+            surface_stop_when: Callable[[], bool] | None = (
+                lambda: state.get("submitted_assessment") is not None
+            )
+        else:
+            surface_host_tools = wrapped
+            surface_ungated_tools = frozenset()
+            surface_stop_when = None
+        continuation_used = False
+
+        def maybe_follow_up(answer_text: str) -> str | None:
+            """1-shot warm continuation inside the same verifier child on INCONCLUSIVE."""
+            nonlocal continuation_used
+            if continuation_used or typed_evidence is None:
+                return None
+            if state.get("submitted_assessment") is not None:
+                return None
+            status_now, findings_now = decode(answer_text)
+            if status_now != "INCONCLUSIVE":
+                return None
+            used_commands = command_count()
+            rem_commands = limits.max_commands - used_commands
+            used_requests = max(state["requests"], state["assistant_messages"])
+            rem_wall = (started + float(limits.wall_s)) - time.monotonic()
+            if overshoot.is_set():
+                return None
+            is_malformed = MALFORMED_ASSESSMENT in findings_now
+            if is_malformed:
+                # Format-only retry needs ZERO host commands (just calling
+                # ``submit_verdict`` or returning one valid JSON object), so
+                # decouple it from ``rem_commands <= 0`` whenever at least one
+                # request remains inside ``cap_requests``.
+                if used_requests >= cap_requests or rem_wall < 15.0:
+                    return None
+                continuation_used = True
+                reason_line = (
+                    findings_now.splitlines()[0].strip() if findings_now else "malformed assessment"
+                )
+                return (
+                    f"Verification format error ({reason_line}). "
+                    "Do NOT run any new inspection commands; call `submit_verdict` now "
+                    "(or return ONLY one valid JSON assessment object) from what you "
+                    "have already observed."
+                )
+            if rem_commands <= 0 or used_requests > cap_requests - 2 or rem_wall < 25.0:
+                return None
+            continuation_used = True
+            reason_line = (
+                findings_now.splitlines()[0].strip() if findings_now else "incomplete assessment"
+            )
+            return (
+                f"Verification incomplete ({reason_line}) "
+                f"{rem_commands} command(s) remain "
+                f"({used_commands} of {limits.max_commands} used). "
+                "Directly verify each UNVERIFIED requirement (or fix any JSON/citation gap) now, "
+                "then call `submit_verdict` (or return ONLY the complete single JSON assessment "
+                "object)."
+            )
+
+        def surface_request_budget_spent(
+            tool_name: str = "", _arguments: dict[str, Any] | None = None
+        ) -> str | None:
+            # Host tools gate themselves via ``counted_host_tools`` (checking
+            # command budget before request budget so ``caps_hit`` records both
+            # caps truthfully when the final request also exceeds max_commands).
+            if tool_name in host_names:
+                return None
+            return request_budget_spent()
+
         # ``readonly_shell`` confines this launch's ``bash`` by the launch
         # itself, never by the ``verifier`` name (an operator's registry role
         # of that name must keep its own shell: review R2 / QA Q1).
         surface = ChildSurface(
             # Grounding: a remote target channel withdraws the local tools.
             ceiling=verifier_ceiling(host_names),
-            host_tools=wrapped,
+            host_tools=surface_host_tools,
             initial_images=typed_evidence.images if typed_evidence is not None else (),
             require_images=typed_evidence is not None,
             readonly_shell=True,
@@ -30682,7 +33480,10 @@ class Session:
             # The child's own tools (read/grep/bash) get the same cue on the
             # cap's request as the host tools, so a child is never cancelled
             # for a request past the cap it was not told to spend answering.
-            tool_gate=request_budget_spent,
+            tool_gate=surface_request_budget_spent,
+            ungated_host_tools=surface_ungated_tools,
+            follow_up_prompt=maybe_follow_up if typed else None,
+            stop_when=surface_stop_when,
         )
         job_id: str | None = None
         settled: asyncio.Event | None = None
@@ -30690,20 +33491,40 @@ class Session:
         if no_shell_sandbox:
             granted = granted - {"bash"}
         granted_tools = tuple(sorted(granted))
+        has_manifest = bool(artifact_manifest and artifact_manifest.strip())
         if evidence is None:
             # Read before launch, from this session's own context: the worker
             # is parked (the caller awaits the verdict), so the list is stable.
-            evidence = recent_tool_evidence(list(self._context.messages))
+            # When a deterministic Artifact Manifest is provided (Critic v5),
+            # build the 3-tier Worker Source-Evidence Dossier (Tier 1 user
+            # clarifications, Tier 2 external/interactive reads excluding local
+            # source parses, Tier 3 high-signal tail calls; secret-scrubbed).
+            # Fall back to ``recent_tool_evidence`` only when no manifest exists.
+            if has_manifest:
+                evidence = build_source_evidence_dossier(
+                    [m for m in self._context.messages if isinstance(m, Message)],
+                    local_source_paths=local_source_paths,
+                    secrets=self._verification_secrets(),
+                )
+            else:
+                evidence = recent_tool_evidence(list(self._context.messages))
+                if evidence:
+                    from local_operator.redaction_shapes import scrub_secrets
+
+                    evidence = scrub_secrets(evidence, self._verification_secrets())
+        dossier_chars = len(evidence or "")
         prompt = build_verifier_prompt(
             request=request,
             claim=claim,
             observation=observation,
             evidence=evidence,
+            artifact_manifest=artifact_manifest,
             target_tools=tuple(sorted(host_names)),
             # The SAME object ``counted_host_tools`` above takes its limit
             # from: the budget the child is told is the one enforced. A typed
             # check gets it too -- its prompt is this one plus the typed rows.
             limits=limits,
+            max_claim_chars=MAX_TYPED_CLAIM_CHARS if typed else MAX_CLAIM_CHARS,
         )
         if typed_evidence is not None:
             prompt += "\n" + typed_evidence.prompt()
@@ -30735,7 +33556,7 @@ class Session:
                     # keep inherit-child failover semantics (no launch pin).
                     pin_model=False,
                     agent=VERIFIER_ROLE,
-                    profile_override=verifier_profile(),
+                    profile_override=verifier_profile(typed=typed),
                     surface=surface,
                     announce=False,
                     # Internal verifier child has no TUI working line; omit the
@@ -30787,12 +33608,18 @@ class Session:
             job = self.jobs.get(job_id)
             status_text = getattr(job, "status", None)
             usage = getattr(job, "usage", None)
+            verdict_model_label = getattr(job, "model_label", None)
+            verdict_cost_usd = self._sum_verifier_request_costs(
+                state["request_usages"],
+                fallback_usage=usage,
+                fallback_model_label=verdict_model_label,
+            )
             common: dict[str, Any] = {
                 "job_id": job_id,
                 "requests": state["requests"],
                 "commands": command_count(),
                 "wall_s": time.monotonic() - started,
-                "model": getattr(job, "model_label", None),
+                "model": verdict_model_label,
                 "tools": granted_tools,
                 "transcript_dir": (
                     str(directory)
@@ -30801,9 +33628,31 @@ class Session:
                     else None
                 ),
                 "usage": usage.model_dump(mode="json") if usage is not None else None,
+                "cost_usd": verdict_cost_usd,
                 "caps_hit": tuple(state["caps"]),
                 "local_tools": state["local_tools"],
+                "dossier_chars": dossier_chars,
             }
+            # Critic v5 structured tool verdict wins first: ``submit_verdict``
+            # already validated and stored ``CompletionAssessment`` before
+            # ``stop_when`` exited the loop cleanly (so ``job.result_text`` is
+            # empty on that path).
+            submitted = state.get("submitted_assessment")
+            if submitted is not None and typed_evidence is not None:
+                verdict_status, findings = assess_completion_model(submitted, typed_evidence)
+                extracted_unmet_images = (
+                    cited_unmet_images_from_assessment(submitted, typed_evidence, max_images=2)
+                    if verdict_status == "FAIL"
+                    else ()
+                )
+                return VerifierVerdict(
+                    status=verdict_status,
+                    findings=findings,
+                    ended_by="verdict",
+                    unmet_images=extracted_unmet_images,
+                    submit_verdict_used=True,
+                    **common,
+                )
             # A child that answered wins over any cap: the verdict exists, so
             # use it. Settled ``completed`` is the ordinary case; otherwise the
             # job was cancelled (or failed) AFTER its final assistant message,
@@ -30811,8 +33660,17 @@ class Session:
             # discarded a ``VERDICT: PASS`` exactly here.
             if status_text == "completed" and job is not None:
                 verdict_status, findings = decode(job.result_text)
+                extracted_unmet_images = (
+                    cited_unmet_images(job.result_text, typed_evidence, max_images=2)
+                    if typed_evidence is not None and verdict_status == "FAIL"
+                    else ()
+                )
                 return VerifierVerdict(
-                    status=verdict_status, findings=findings, ended_by="verdict", **common
+                    status=verdict_status,
+                    findings=findings,
+                    ended_by="verdict",
+                    unmet_images=extracted_unmet_images,
+                    **common,
                 )
             # Never from a job that FAILED: its last message is whatever the
             # error left, and a failed check is INCONCLUSIVE, never a pass
@@ -30827,8 +33685,17 @@ class Session:
                 else None
             )
             if rescued is not None:
+                rescued_unmet_images = (
+                    cited_unmet_images(state["answer"], typed_evidence, max_images=2)
+                    if typed_evidence is not None and rescued[0] == "FAIL"
+                    else ()
+                )
                 return VerifierVerdict(
-                    status=rescued[0], findings=rescued[1], ended_by="verdict", **common
+                    status=rescued[0],
+                    findings=rescued[1],
+                    ended_by="verdict",
+                    unmet_images=rescued_unmet_images,
+                    **common,
                 )
             ended_by = ended_by or "failed"
             detail = (
@@ -30850,6 +33717,551 @@ class Session:
                 with contextlib.suppress(Exception):
                     await asyncio.shield(self.jobs.cancel(job_id))
             raise
+        finally:
+            unsubscribe()
+
+    def _can_run_unattended_finisher(self) -> bool:
+        """Return True iff this session's approval posture permits unattended Finisher fixes.
+
+        Returns False (degrading Finisher cleanly to strictly read-only ``audit_only``
+        mode) on default interactive manual-approval sessions so no surprise approval
+        popups fire after the assistant finishes answering.
+        """
+        if self._yolo and self._request_approval is None:
+            return True
+        if self._declared_tools_unattended and self._declared_tools:
+            return True
+        gate = self._request_approval
+        if gate is None:
+            return False
+        if bool(getattr(gate, "_is_auto_approve", False)) or bool(
+            getattr(gate, "auto_approve", False)
+        ):
+            return True
+        if getattr(gate, "mode", None) == "auto":
+            return True
+        gate_module = getattr(gate, "__module__", None)
+        gate_name = getattr(gate, "__name__", None)
+        # SDK ``ApprovalPolicy.auto()`` installs ``local_operator.sdk._auto_approve_gate``.
+        if gate_module == "local_operator.sdk" and gate_name == "_auto_approve_gate":
+            return True
+        # ``session_factory._make_request_approval(True)`` installs ``auto_approve``.
+        # Only explicit Auto (``implicit_local_scope is None``) guarantees unattended
+        # child execution without falling back to an interactive stdin prompt.
+        if gate_module == "local_operator.session_factory" and gate_name == "auto_approve":
+            try:
+                nonlocals = inspect.getclosurevars(gate).nonlocals
+                return nonlocals.get("implicit_local_scope") is None
+            except Exception:  # noqa: BLE001 — fail closed on unreadable closure
+                return False
+        # ``ServingSessionHandle._install_gates`` installs ``approval_gate`` closing
+        # over the live handle; honor explicit ``/approvals auto`` (not implicit local).
+        if gate_module == "local_operator.session.runtime.serving" and gate_name == "approval_gate":
+            try:
+                handle = inspect.getclosurevars(gate).nonlocals.get("self")
+                grant_fn = getattr(handle, "_approval_grant", None)
+                if callable(grant_fn):
+                    grant = grant_fn()
+                    return bool(
+                        getattr(grant, "auto", False)
+                        and not getattr(grant, "implicit_local", False)
+                    )
+            except Exception:  # noqa: BLE001 — fail closed on unreadable closure
+                return False
+        return False
+
+    def _pop_pending_finisher_update(self) -> AgentMessage | None:
+        """Return and clear any synthetic terminal assistant update produced by Finisher."""
+        message = self._turn_pending_finisher_update
+        self._turn_pending_finisher_update = None
+        return message
+
+    async def run_completion_finisher(
+        self,
+        *,
+        request: str,
+        claim: str,
+        artifact_manifest: str | None = None,
+        limits: "FinisherLimits | None" = None,
+        reasoning_effort: str | None = None,
+        needs_visual_audit: bool = False,
+        has_local_visual_deliverables: bool = False,
+        final_screen: "ImageContent | None" = None,
+        local_source_paths: "Collection[str]" = (),
+        irreversible_signals_detected: bool = False,
+        label: str = "QA Finisher",
+        on_started: "Callable[[dict[str, Any]], None] | None" = None,
+    ) -> "FinisherResult":
+        """Run the Gen 13 Fresh-Context Independent QA & Fix Finisher child.
+
+        Unlike passive read-only Critic v5 (:meth:`verify_completion`), the
+        Finisher dynamically inherits the parent's real native + already-enabled
+        MCP tools (excluding :data:`FINISHER_EXCLUDED_TOOLS` and pinned with
+        ``restricted=True`` so it can never activate new MCP servers), audits
+        deliverables against the verbatim request and raw primary sources before
+        editing, applies surgical bug-only fixes with direct post-edit
+        re-verification, and terminates via a single standalone ``finish_qa``
+        tool call.
+
+        On manual-approval interactive sessions
+        (``not self._can_run_unattended_finisher()``), degrades automatically to
+        strictly read-only ``audit_only`` mode (``readonly_shell=True``, ceiling
+        narrowed to ``FINISHER_AUDIT_ONLY_ALLOWED_TOOLS``) so no surprise
+        approval prompts ever fire after the assistant finishes answering.
+        """
+        from local_operator import memory_guard
+        from local_operator.harness.completion_gate import detect_self_reported_caveats
+        from local_operator.harness.finisher import (
+            FINISH_QA_TOOL_NAME,
+            FINISHER_ROLE,
+            FinisherLimits,
+            FinisherMode,
+            FinisherResult,
+            FinisherState,
+            build_finish_qa_tool,
+            build_finisher_on_assistant_message,
+            build_finisher_on_tool_result,
+            build_finisher_prompt,
+            build_finisher_tool_gate,
+            finisher_ceiling,
+            finisher_profile,
+            resolve_finisher_effort,
+        )
+        from local_operator.harness.subagent import ChildSurface, run_subagent
+        from local_operator.harness.verifier import CANCEL_JOIN_S
+
+        audit_only = not self._can_run_unattended_finisher()
+        mode: FinisherMode = "audit_only" if audit_only else "verify_and_fix"
+        limits = limits or FinisherLimits()
+        started = time.monotonic()
+
+        # Cap Finisher effort at "high" — never "xhigh"/"max" even if explicitly passed.
+        # Normalize ``"adaptive"`` here as well so direct callers of
+        # ``run_completion_finisher(reasoning_effort="adaptive")`` resolve cleanly
+        # via ``resolve_finisher_effort`` instead of bypassing the cap.
+        parent_effort_norm = (
+            str(
+                getattr(self._model, "reasoning_effort", None)
+                or getattr(self._model, "reasoning_default_effort", None)
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        effective_effort: str | None
+        if reasoning_effort is not None:
+            wanted = str(reasoning_effort).strip().lower()
+            if wanted in ("", "inherit"):
+                effective_effort = "high" if parent_effort_norm in ("xhigh", "max") else None
+            elif wanted == "adaptive":
+                effective_effort = resolve_finisher_effort(
+                    parent_effort=parent_effort_norm or None,
+                    has_unresolved_caveats=bool(detect_self_reported_caveats(claim or "")),
+                    guardrail_blocks=0,
+                )
+            elif wanted in ("xhigh", "max"):
+                effective_effort = "high"
+            else:
+                effective_effort = wanted
+        else:
+            effective_effort = "high" if parent_effort_norm in ("xhigh", "max") else None
+
+        # Resolve the actual child ModelSpec upfront (allowing Finisher to raise
+        # above a lower parent effort up to "high") and derive telemetry from the
+        # resolved child spec so wire behavior and ``reported_effort`` never diverge.
+        finisher_model = self._resolve_verifier_model(effective_effort, allow_raise=True)
+        resolved_child_model = finisher_model if finisher_model is not None else self._model
+        actual_child_effort = (
+            str(
+                getattr(resolved_child_model, "reasoning_effort", None)
+                or getattr(resolved_child_model, "reasoning_default_effort", None)
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        reported_effort = actual_child_effort or "inherit"
+
+        def refused(reason: str, *, ended_by: str = "refused") -> FinisherResult:
+            return FinisherResult(
+                outcome="inconclusive",
+                mode=mode,
+                checks_run=(),
+                defects_fixed=(),
+                unfixed_risks=(reason,) if reason else (),
+                updated_final_response="",
+                mutated=False,
+                ended_by=ended_by,
+                requests=0,
+                tool_calls=0,
+                mutating_tool_calls=0,
+                saw_image=False,
+                effort=reported_effort,
+                wall_s=time.monotonic() - started,
+                cost_usd=0.0,
+                usage=None,
+                job_id=None,
+                transcript_dir=None,
+                model=None,
+                unverified_post_mutation=False,
+            )
+
+        if self._side_conversation:
+            return refused("side conversations cannot delegate to subagents")
+        if self._disposed or self._owned_work_closing:
+            return refused("this session is shutting down")
+        admission = memory_guard.admission_check("a completion finisher")
+        if not admission.admitted:
+            return refused(admission.reason or "memory admission refused")
+
+        parent_tool_names = [
+            tool.name
+            for tool in self._tools
+            if isinstance(getattr(tool, "name", None), str) and tool.name
+        ]
+        # Preserve already-discovered deferred MCP tools (``_mcp_deferred_origins``)
+        # in the child's ``ChildSurface.ceiling`` so ``_resolve_tool_outside_inventory``
+        # allows calling them via ``resolve_deferred`` while still excluding
+        # ``ownTurnOnly`` servers, ``FINISHER_EXCLUDED_TOOLS``, and any undiscovered
+        # MCP servers/tools (enforced by ``restricted=True``).
+        if not audit_only and self.mcp_manager is not None:
+            deferred_origins = set(getattr(self, "_mcp_deferred_origins", ()) or ())
+            if deferred_origins:
+                from local_operator.mcp.config import server_own_turn_only
+
+                manager = self.mcp_manager
+                seen_tool_names = set(parent_tool_names)
+                for mcp_tool in manager.get_tools():
+                    tool_name = getattr(mcp_tool, "name", None)
+                    if (
+                        not isinstance(tool_name, str)
+                        or not tool_name
+                        or tool_name in seen_tool_names
+                    ):
+                        continue
+                    meta = manager.get_tool_meta(tool_name)
+                    if not isinstance(meta, dict):
+                        continue
+                    origin = (
+                        str(meta.get("server_name", "")),
+                        str(meta.get("mcp_tool_name", "")),
+                    )
+                    if origin not in deferred_origins:
+                        continue
+                    if server_own_turn_only(manager.get_server_config(origin[0])):
+                        continue
+                    parent_tool_names.append(tool_name)
+                    seen_tool_names.add(tool_name)
+        ceiling = finisher_ceiling(parent_tool_names, audit_only=audit_only)
+        no_shell_sandbox = False
+        if audit_only:
+            from local_operator.tools.confinement import (
+                shell_sandbox_unavailable_reason_async,
+            )
+
+            no_shell_sandbox = await shell_sandbox_unavailable_reason_async() is not None
+        effective_ceiling = ceiling - {"bash"} if (audit_only and no_shell_sandbox) else ceiling
+        if not effective_ceiling:
+            return refused("no inspectable tools available for QA finisher")
+
+        finisher_state = FinisherState()
+        # Hard safety ceiling above ``tool_gate``'s ``limits.max_requests`` so
+        # 1 validation retry + final standalone ``finish_qa`` can finish cleanly
+        # without tripping raw loop abort, while a runaway child still cancels.
+        subagent_max_requests = limits.max_requests + 2
+        child_meta: dict[str, Any] = {
+            "job_id": None,
+            "observed_requests": 0,
+            "assistant_messages": 0,
+            "request_usages": [],
+        }
+        overshoot = asyncio.Event()
+
+        def observe(observation: Any) -> None:
+            if child_meta["job_id"] is None or observation.job_id != child_meta["job_id"]:
+                return
+            child_meta["observed_requests"] += 1
+            finisher_state.requests_used = max(
+                child_meta["observed_requests"], child_meta["assistant_messages"]
+            )
+            obs_usage = getattr(observation, "usage", None)
+            if obs_usage is not None:
+                served_provider = getattr(observation, "served_provider", None)
+                served_model = getattr(observation, "served_model_id", None)
+                req_provider = getattr(observation, "requested_provider", None)
+                req_model = getattr(observation, "requested_model_id", None)
+                if served_provider and served_model:
+                    obs_model: Any = f"{served_provider}/{served_model}"
+                elif req_provider and req_model:
+                    obs_model = f"{req_provider}/{req_model}"
+                else:
+                    obs_model = getattr(observation, "model", None) or getattr(
+                        observation, "model_label", None
+                    )
+                    if not obs_model:
+                        usage_prov = getattr(obs_usage, "provider", None)
+                        usage_mid = getattr(obs_usage, "model_id", None)
+                        if usage_prov and usage_mid:
+                            obs_model = f"{usage_prov}/{usage_mid}"
+                child_meta["request_usages"].append(
+                    (obs_usage, str(obs_model) if obs_model else None)
+                )
+            if child_meta["observed_requests"] > subagent_max_requests:
+                overshoot.set()
+
+        base_on_assistant_message = build_finisher_on_assistant_message(finisher_state)
+
+        def on_message(text: str, tool_names: tuple[str, ...], stop_reason: str | None) -> None:
+            child_meta["assistant_messages"] += 1
+            finisher_state.requests_used = max(
+                child_meta["observed_requests"], child_meta["assistant_messages"]
+            )
+            base_on_assistant_message(text, tool_names, stop_reason)
+            non_finish_tools = tuple(n for n in tool_names if n != FINISH_QA_TOOL_NAME)
+            if non_finish_tools and finisher_state.requests_used >= subagent_max_requests:
+                overshoot.set()
+
+        try:
+            unsubscribe = self.subscribe_requests(observe)
+        except RuntimeError:
+            return refused("request observation unavailable; the request cap cannot be enforced")
+
+        can_send_images = self._can_send_verifier_images()
+        valid_final_screen: ImageContent | None = (
+            final_screen
+            if isinstance(final_screen, ImageContent) and bool((final_screen.data or "").strip())
+            else None
+        )
+        # Attach final desktop screenshot whenever a non-empty frame is supplied
+        # and the model accepts images (e.g. GUI/browser turns even when
+        # ``needs_visual_audit`` is False). When ``has_local_visual_deliverables``
+        # is True, Gate 3 still requires inspecting an actual rendered deliverable
+        # image via a tool call (``initial_images`` alone never satisfies
+        # ``saw_image``); on pure GUI/browser visual turns with no local visual
+        # deliverables, the attached ``final_screen`` satisfies ``saw_image``.
+        initial_images: tuple[ImageContent, ...] = (
+            (valid_final_screen,) if (valid_final_screen is not None and can_send_images) else ()
+        )
+        finisher_state.saw_image = bool(initial_images) and not has_local_visual_deliverables
+
+        finish_qa_tool = build_finish_qa_tool(
+            finisher_state,
+            audit_only=audit_only,
+            needs_visual_audit=needs_visual_audit,
+            has_local_visual_deliverables=has_local_visual_deliverables,
+            can_send_images=can_send_images,
+            limits=limits,
+            irreversible_signals_detected=irreversible_signals_detected,
+            # Require at least one remaining non-capped request after a Gate
+            # 2/3/4/5 rejection so the child can actually execute the requested
+            # inspection tool before ``tool_gate`` refuses non-``finish_qa``
+            # tools at ``requests_used >= limits.max_requests``.
+            can_retry_validation=lambda: finisher_state.requests_used < limits.max_requests - 1,
+        )
+        tool_gate = build_finisher_tool_gate(finisher_state, limits, audit_only=audit_only)
+        on_tool_result = build_finisher_on_tool_result(finisher_state)
+
+        surface = ChildSurface(
+            ceiling=ceiling,
+            host_tools=(finish_qa_tool,),
+            ungated_host_tools=frozenset({FINISH_QA_TOOL_NAME}),
+            initial_images=initial_images,
+            require_images=bool(initial_images),
+            readonly_shell=audit_only,
+            minimal_system_prompt=True,
+            on_assistant_message=on_message,
+            on_tool_result=on_tool_result,
+            tool_gate=tool_gate,
+            stop_when=lambda: finisher_state.accepted_params is not None,
+        )
+
+        prompt = build_finisher_prompt(
+            request=request,
+            claim=claim,
+            artifact_manifest=artifact_manifest,
+            messages=[m for m in self._context.messages if isinstance(m, Message)],
+            local_source_paths=local_source_paths,
+            secrets=self._verification_secrets(),
+            has_output_contract=(self._output_contract is not None),
+            needs_visual_audit=bool(needs_visual_audit or has_local_visual_deliverables),
+            irreversible_signals_detected=irreversible_signals_detected,
+            audit_only=audit_only,
+            limits=limits,
+        )
+
+        primary_route = (self._model.provider, self._model.model_id)
+        if (
+            self._active_fallback is None
+            and not self._images_rejected
+            and self._images_accepted_live_route == primary_route
+            and self._model.supports_images
+            and not self._model.supports_images_stated
+        ):
+            base_model = finisher_model if finisher_model is not None else self._model
+            if (
+                (base_model.provider, base_model.model_id) == primary_route
+                and base_model.supports_images
+                and not base_model.supports_images_stated
+            ):
+                finisher_model = base_model.model_copy(update={"supports_images_stated": True})
+
+        job_id: str | None = None
+        settled: asyncio.Event | None = None
+        granted = surface.declaration(getattr(self, "_declared_tools", None)) or frozenset()
+        if audit_only and no_shell_sandbox:
+            granted = granted - {"bash"}
+        granted_tools = tuple(sorted(granted))
+        try:
+            try:
+                job_id = run_subagent(
+                    label,
+                    prompt,
+                    parent_session=self,
+                    jobs_manager=self.jobs,
+                    model_spec=finisher_model,
+                    pin_model=False,
+                    agent=FINISHER_ROLE,
+                    # ``restricted=True`` keeps parent-enabled MCP tools
+                    # inherited while permanently barring new MCP activations.
+                    restricted=True,
+                    profile_override=finisher_profile(audit_only=audit_only),
+                    surface=surface,
+                    announce=False,
+                    include_tool_intent=False,
+                )
+            except Exception as error:  # noqa: BLE001 — launch refusal fails open cleanly
+                logger.warning("completion finisher could not launch", exc_info=True)
+                return refused(f"launch refused: {error}", ended_by="error")
+
+            child_meta["job_id"] = job_id
+            job = self.jobs.get(job_id)
+            if on_started is not None:
+                on_started(
+                    {
+                        "job_id": job_id,
+                        "model": getattr(job, "model_label", None),
+                        "mode": mode,
+                        "tools": list(granted_tools),
+                        "limits": limits.as_record(),
+                    }
+                )
+            settled = self.jobs.settled_event(job_id)
+            deadline = started + float(limits.wall_s)
+
+            async def first_of(events: "tuple[asyncio.Event, ...]", timeout: float) -> None:
+                waiters = [asyncio.ensure_future(event.wait()) for event in events]
+                try:
+                    await asyncio.wait(
+                        waiters, timeout=max(0.0, timeout), return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    for waiter in waiters:
+                        waiter.cancel()
+
+            await first_of((settled, overshoot), deadline - time.monotonic())
+            timed_out_by: str | None = None
+            if not settled.is_set():
+                timed_out_by = "max_requests" if overshoot.is_set() else "wall"
+                await self.jobs.cancel(job_id)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(settled.wait(), timeout=CANCEL_JOIN_S)
+
+            job = self.jobs.get(job_id)
+            status_text = getattr(job, "status", None)
+            usage = getattr(job, "usage", None)
+            finisher_model_label = getattr(job, "model_label", None)
+            finisher_cost = self._sum_verifier_request_costs(
+                child_meta["request_usages"],
+                fallback_usage=usage,
+                fallback_model_label=finisher_model_label,
+            )
+            transcript_dir = (
+                str(directory)
+                if (comms := getattr(self, "subagent_comms", None)) is not None
+                and (directory := comms.session_dir_of(job_id)) is not None
+                else None
+            )
+            usage_dump = usage.model_dump(mode="json") if usage is not None else None
+            total_requests = max(child_meta["observed_requests"], child_meta["assistant_messages"])
+            mutated = finisher_state.mutating_tool_calls > 0
+            accepted = finisher_state.accepted_params
+            unverified_post_mutation = bool(
+                finisher_state.deliverable_mutated_since_last_read
+                or (
+                    (accepted is None or accepted.outcome == "fixed")
+                    and finisher_state.mutated_since_last_read
+                )
+            )
+            if accepted is not None:
+                return FinisherResult(
+                    outcome=accepted.outcome,
+                    mode=mode,
+                    checks_run=tuple(accepted.checks_run),
+                    defects_fixed=tuple(accepted.defects_fixed),
+                    unfixed_risks=tuple(accepted.unfixed_risks),
+                    updated_final_response=accepted.updated_final_response.strip(),
+                    mutated=mutated,
+                    ended_by="finish_qa",
+                    requests=total_requests,
+                    tool_calls=finisher_state.tool_calls,
+                    mutating_tool_calls=finisher_state.mutating_tool_calls,
+                    saw_image=finisher_state.saw_image,
+                    effort=reported_effort,
+                    wall_s=time.monotonic() - started,
+                    cost_usd=float(finisher_cost) if finisher_cost is not None else 0.0,
+                    usage=usage_dump,
+                    job_id=job_id,
+                    transcript_dir=transcript_dir,
+                    model=finisher_model_label,
+                    unverified_post_mutation=unverified_post_mutation,
+                )
+
+            if timed_out_by is not None:
+                ended_by = timed_out_by
+            elif status_text in ("failed", "interrupted"):
+                ended_by = "error"
+            elif total_requests >= limits.max_requests:
+                ended_by = "max_requests"
+            else:
+                ended_by = "error" if getattr(job, "error_text", None) else "no_finish_qa"
+
+            error_detail = getattr(job, "error_text", None)
+            risk_note = (
+                (str(error_detail).strip(),) if error_detail and str(error_detail).strip() else ()
+            )
+            return FinisherResult(
+                outcome="inconclusive",
+                mode=mode,
+                checks_run=(),
+                defects_fixed=(),
+                unfixed_risks=risk_note,
+                updated_final_response="",
+                mutated=mutated,
+                ended_by=ended_by,
+                requests=total_requests,
+                tool_calls=finisher_state.tool_calls,
+                mutating_tool_calls=finisher_state.mutating_tool_calls,
+                saw_image=finisher_state.saw_image,
+                effort=reported_effort,
+                wall_s=time.monotonic() - started,
+                cost_usd=float(finisher_cost) if finisher_cost is not None else 0.0,
+                usage=usage_dump,
+                job_id=job_id,
+                transcript_dir=transcript_dir,
+                model=finisher_model_label,
+                unverified_post_mutation=unverified_post_mutation,
+            )
+        except asyncio.CancelledError:
+            if job_id is not None and not (settled is not None and settled.is_set()):
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.jobs.cancel(job_id))
+            raise
+        except Exception as error:  # noqa: BLE001 — fail open without crashing parent
+            logger.warning("completion finisher failed; returning inconclusive", exc_info=True)
+            if job_id is not None and not (settled is not None and settled.is_set()):
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.jobs.cancel(job_id))
+            return refused(f"finisher error: {error}", ended_by="error")
         finally:
             unsubscribe()
 
@@ -30987,6 +34399,22 @@ class Session:
                 owner.native_calls[value.id] = (call_event, input_ticket)
                 facts["call_event"] = call_event
                 facts["references"] = references
+                if (
+                    self._completion_verification_mode != "off"
+                    and not self._parent_session_id
+                    and not self._side_conversation
+                    and self.has_workspace_tools()
+                ):
+                    exec_tool = str(facts.get("tool") or "")
+                    raw_args = facts.get("arguments")
+                    if isinstance(raw_args, Mapping):
+                        if exec_tool in {"write", "edit"}:
+                            await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
+                            await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
+                        elif exec_tool in {"read", "read_file", "view_file"}:
+                            await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
+                        elif exec_tool == "bash":
+                            await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
             elif stage == "executed":
                 # Capture output arguments immediately after the real executor,
                 # before result copies, post hooks or queued completion events.
@@ -32563,6 +35991,10 @@ class Session:
         except OSError:
             logger.warning("could not journal credential binding change", exc_info=True)
 
+    async def journal_music_reference(self, record: dict[str, Any]) -> None:
+        """Keep only the identity for read-only recovery, never the recording."""
+        await self._transcript.append_custom("music_reference_v1", record, preserve_mtime=True)
+
     async def journal_music_job(self, record: dict[str, Any]) -> None:
         """Persist music recovery identity without making bookkeeping fresh work."""
         await self._transcript.append_custom("music_job_v1", record, preserve_mtime=True)
@@ -33386,7 +36818,8 @@ class Session:
         turn rather than already answered.
         """
         label = getattr(job, "label", job_id)
-        status = getattr(job, "status", "completed")
+        settled_status = getattr(job, "status", _UNSET)
+        status = "completed" if settled_status is _UNSET else settled_status
         # Pause uses cancellation as its transport, not as its user-visible
         # outcome. Match the comms roster's deliberate, resumable halt.
         if status == "cancelled" and getattr(job, "death_cause", "") == "child-paused":
@@ -33469,7 +36902,7 @@ class Session:
             # facts a surface (or the model) needs to find the attachment
             # without re-polling. The runner writes them through the structured
             # progress channel (``latest_details``), so the delivery path stays
-            # generic — task/bash rows keep their exact two-key shape.
+            # generic. Mark even receipt-less failures as standalone media results.
             latest = getattr(job, "latest_details", None)
             receipt_key = (
                 "music_receipt" if getattr(job, "type", "") == "music" else "video_receipt"
@@ -33477,6 +36910,18 @@ class Session:
             receipt = latest.get(receipt_key) if isinstance(latest, dict) else None
             if isinstance(receipt, dict):
                 details.update(receipt)
+            # Failed observers may have no receipt. Preserve the original
+            # generation identity as well as the observer's wait/peek ID.
+            progress = latest.get(job.type) if isinstance(latest, dict) else None
+            if isinstance(progress, dict) and progress.get("job"):
+                details.setdefault("job", progress["job"])
+            details["media_result"] = True
+        # The handset's notice preview is capped and the label can itself look
+        # like a verdict. Carry the real outcome separately, never treating the
+        # legacy display default (when no job object survived) as authoritative.
+        if isinstance(settled_status, str) and status in JOB_RESULT_STATUSES:
+            details["job_status"] = status
+            details["label"] = label
         return CustomMessage(
             custom_type=JOB_RESULT_MESSAGE_TYPE,
             attribution="user",
@@ -33710,6 +37155,51 @@ class Session:
             return _HeldInputSplit(messages, [], [])
         return _HeldInputSplit(kept, unanswered, answered_rows)
 
+    def _note_advice_inputs(self, messages: Sequence[AgentMessage]) -> None:
+        """Only actual openers and consumed steers own advice, never mailbox receipts."""
+        if not messages:
+            return
+        peer = next(
+            (
+                message
+                for message in reversed(messages)
+                if isinstance(message, CustomMessage)
+                and message.custom_type == PEER_MESSAGE_MESSAGE_TYPE
+            ),
+            None,
+        )
+        if peer is None and self._has_live_user_advice:
+            # The provider follows the durable user index from here; no need
+            # to resolve it again until a peer takes ownership.
+            return
+        if any(isinstance(m, Message) and m.role == "user" for m in messages):
+            # Use exactly the provider's provenance rule: a real user wins a
+            # mixed batch in either order, a harness continuation does not.
+            from local_operator.session_factory import _knowledge_task_id
+
+            owner = _knowledge_task_id(self._transcript, self._transcript.latest_user_entry())
+            if any(m.id == owner for m in messages):
+                self._has_live_user_advice = True
+                self._peer_advice = None
+                return
+        if peer is None:
+            return
+        # A peer-only turn must never reclassify the last user. Mesh delivery
+        # is stamped by the receiver; it gets no local suggestions either.
+        sender = peer.details.get("sender")
+        body = peer.details.get("body")
+        local = (
+            isinstance(sender, Mapping)
+            and not sender.get("remote_origin")
+            and not sender.get("mesh_device_id")
+            and sender.get("source") != TEAM_BRIDGE_MESSAGE_TYPE
+            and not self._parent_session_id
+            and not self._origin_parent_session_id
+            and not self._side_conversation
+        )
+        self._has_live_user_advice = False
+        self._peer_advice = (peer.id, body if local and isinstance(body, str) else "")
+
     async def _drain_steering(self) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
         turns, so they are persisted here — the loop never returns them in its
@@ -33740,8 +37230,11 @@ class Session:
         # extra provider call to tell the model something the next turn would
         # have carried for free. Already persisted at park time, so there is no
         # transcript write here either.
+        opening_ids = self._opening_drain_ids
+        self._opening_drain_ids = None
         self._flush_context_journal()
         messages: list[AgentMessage] = []
+        advice_inputs: list[AgentMessage] = []
         while not self._steering_queue.empty():
             if self._body_turn_yields_to_person():
                 # A person's words must never ride a request that carries a
@@ -33773,6 +37266,11 @@ class Session:
                     # Durable already, so any spooled copy is a duplicate — the
                     # same rule the append path below applies.
                     await self._forget_spooled_steer(producer_command_id)
+                # A peer retry can queue during the initial append. The loop
+                # extends context with initial AFTER this drain, so that row
+                # already has a ride and must not count as a delivered steer.
+                if opening_ids is not None and message.id in opening_ids:
+                    continue
                 # Durable AND already in live context: consumed, not returned
                 # (see ``_drop_already_held_input``). Returning it made the loop
                 # extend the context with a second copy and buy a call for it.
@@ -33784,7 +37282,9 @@ class Session:
                 held = self._drop_already_held_input([message], seam="steering_drain")
                 if held.kept:
                     messages.append(message)
+                    advice_inputs.append(message)
                 elif held.unanswered:
+                    advice_inputs.append(message)
                     self._steering_held_unanswered = True
                     self._note_run_input(message)
                 continue
@@ -33815,6 +37315,7 @@ class Session:
             # write a twin record under the same message id.
             self._fork_audio_sidecars(message)
             messages.append(message)
+            advice_inputs.append(message)
         # The drain is the ONLY consumer, so every courtesy message queued
         # before this boundary just left with it; anything queued after is a
         # fresh count.
@@ -33848,6 +37349,7 @@ class Session:
         # covered by ``awaiting_user`` instead).
         for message in messages:
             self._note_run_input(message)
+        self._note_advice_inputs(advice_inputs)
         return messages
 
     def _has_urgent_steering(self) -> bool:
@@ -34248,6 +37750,24 @@ class Session:
             or self._todo_terminal_parked
         )
 
+    def _completion_verify_forbidden(self) -> bool:
+        """Whether completion verification must be suppressed for this turn.
+
+        Unlike :meth:`_todo_retry_forbidden`, recoverable built-in guardrail
+        refusals that the worker subsequently recovered from via a non-error tool
+        call do not permanently disable Critic; only hard human/credential
+        denials, unrecovered denials, deliberate stops, aborts, disposal, and
+        self-park suppress completion verification.
+        """
+        return (
+            self._turn_hard_human_denial
+            or self._turn_unrecovered_denial
+            or self._deliberate_stop_noted
+            or self._abort_requested
+            or self._disposed
+            or self._todo_terminal_parked
+        )
+
     def _todo_unchecked_blocks(
         self, blocks: dict[_TodoKey, _TodoBlock]
     ) -> dict[_TodoKey, _TodoBlock]:
@@ -34548,23 +38068,2717 @@ class Session:
             )
         ]
 
+    @staticmethod
+    def _capture_git_head_sync(cwd: str) -> str | None:
+        """Read current git HEAD SHA if ``cwd`` is inside a git repo (0 subprocesses otherwise)."""
+        from local_operator.harness.artifact_ledger import _find_git_root, _run_git
+
+        cwd_path = Path(cwd)
+        if _find_git_root(cwd_path) is None:
+            return None
+        raw = _run_git(cwd_path, ("rev-parse", "HEAD"), timeout_s=1.0)
+        sha = raw.strip() if raw else ""
+        return sha or None
+
+    @staticmethod
+    def _capture_turn_start_workspace_snapshot_sync(
+        cwd: str,
+        scratchpad_dir: str | None = None,
+    ) -> tuple[
+        str | None,
+        dict[str, tuple[int, int]],
+        dict[str, Any],
+        dict[str, Path],
+        Path | None,
+    ]:
+        """Capture turn-start git HEAD, workspace stat baseline, initial fingerprints & backups."""
+        from local_operator.harness.artifact_ledger import (
+            PRE_MUTATION_BACKUP_DIRNAME,
+            capture_workspace_baseline,
+        )
+
+        git_head = Session._capture_git_head_sync(cwd)
+        backup_dir = (
+            Path(scratchpad_dir).expanduser() / PRE_MUTATION_BACKUP_DIRNAME
+            if scratchpad_dir and str(scratchpad_dir).strip()
+            else None
+        )
+        initial_backups: dict[str, Path] = {}
+        baseline_stats, initial_fps = capture_workspace_baseline(
+            cwd,
+            backup_dir=backup_dir,
+            backups_out=initial_backups,
+        )
+        return git_head, baseline_stats, initial_fps, initial_backups, backup_dir
+
+    def _cleanup_turn_pre_mutation_backups(self, *, clear_ledger: bool = False) -> None:
+        """Remove per-turn pre-mutation OOXML backups safely without touching user files."""
+        ledger = self._turn_artifact_ledger
+        if ledger is not None:
+            fn_name = "clear" if clear_ledger else "clear_backups"
+            fn = getattr(ledger, fn_name, None) or getattr(ledger, "clear", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 — cleanup must never raise
+                    logger.debug("artifact ledger backup cleanup failed", exc_info=True)
+        backup_dir = self._turn_backup_dir
+        self._turn_backup_dir = None
+        self._turn_initial_backups = {}
+        if backup_dir is None:
+            # Crash/SIGKILL + ``--resume`` fallback: a freshly constructed
+            # Session starts with ``_turn_backup_dir is None``, so inspect an
+            # existing scratchpad directory (never creating it) to sweep any
+            # orphaned ``.pre_mutation_backups/`` left behind by a crashed run.
+            scratchpad_dir = self._scratchpad_dir()
+            if scratchpad_dir and str(scratchpad_dir).strip():
+                try:
+                    scratchpad_path = Path(scratchpad_dir).expanduser()
+                    if scratchpad_path.is_dir():
+                        from local_operator.harness.artifact_ledger import (
+                            PRE_MUTATION_BACKUP_DIRNAME,
+                        )
+
+                        candidate = scratchpad_path / PRE_MUTATION_BACKUP_DIRNAME
+                        if candidate.is_dir() and not candidate.is_symlink():
+                            backup_dir = candidate
+                except OSError:
+                    backup_dir = None
+        if backup_dir is not None:
+            try:
+                from local_operator.harness.artifact_ledger import (
+                    cleanup_pre_mutation_backups,
+                )
+
+                cleanup_pre_mutation_backups(backup_dir)
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("pre-mutation backup cleanup failed", exc_info=True)
+
+    async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
+        """Off-loop cleanup wrapper called at turn end and during session disposal."""
+        try:
+            await asyncio.to_thread(self._cleanup_turn_pre_mutation_backups, clear_ledger=False)
+        except Exception:  # noqa: BLE001 — teardown must always proceed
+            logger.debug("async pre-mutation backup cleanup failed", exc_info=True)
+
+    def _reset_completion_verification_turn_state(self) -> None:
+        """Reset per-turn completion verification ledger, latch, and repair state."""
+        self._finalize_completion_verification_turn()
+        self._cleanup_turn_pre_mutation_backups(clear_ledger=True)
+        self._turn_start_ns = 0
+        self._turn_start_monotonic = 0.0
+        self._turn_git_start_head = None
+        self._turn_subdir_git_start_heads = {}
+        self._turn_git_write_probe_dirs = []
+        self._turn_baseline_stats = {}
+        self._turn_initial_fingerprints = {}
+        self._turn_initial_backups = {}
+        self._turn_backup_dir = None
+        self._turn_artifact_ledger = None
+        self._turn_ledger_folded = False
+        self._turn_executed_tool_calls = 0
+        self._turn_todo_calls = 0
+        self._turn_completion_verified = False
+        self._turn_completion_rounds = 0
+        self._turn_completion_r1_unmet = ()
+        self._turn_completion_r1_is_visual = False
+        self._turn_completion_recheck_eligible = False
+        self._completion_verification_skip_reason = None
+        self._turn_in_completion_repair = False
+        self._turn_completion_followup_kind = None
+        self._turn_completion_repair_budget = None
+        self._turn_completion_repair_uninstall = None
+        self._turn_repair_prompt_tokens = 0
+        self._turn_repair_cache_read_tokens = 0
+        self._turn_repair_requests = 0
+        self._turn_completion_verdict_record = None
+        self._turn_pending_finisher_update = None
+        self._turn_self_confession_fix_attempted = False
+        self._turn_in_self_confession_fix = False
+        self._turn_self_confession_fix_budget = None
+        self._turn_self_confession_fix_uninstall = None
+        self._turn_self_confession_fix_requests = 0
+        self._turn_integrity_gate_attempted = False
+        self._turn_in_integrity_gate = False
+        self._turn_integrity_gate_budget = None
+        self._turn_integrity_gate_uninstall = None
+        self._turn_integrity_gate_requests = 0
+        self._integrity_gate_budget_hit = False
+        self._turn_visual_gate_attempted = False
+        self._turn_in_visual_gate = False
+        self._turn_visual_gate_budget = None
+        self._turn_visual_gate_uninstall = None
+        self._turn_visual_gate_requests = 0
+        self._visual_gate_budget_hit = False
+        self._turn_skipped_verification_attempted = False
+        self._turn_in_skipped_verification = False
+        self._turn_skipped_verification_budget = None
+        self._turn_skipped_verification_uninstall = None
+        self._turn_skipped_verification_requests = 0
+        self._skipped_verification_budget_hit = False
+        self._turn_integrity_gate_checked_watermark = None
+        self._turn_warm_verify_ran = False
+        self._turn_in_warm_verify = False
+        self._turn_warm_verify_budget = None
+        self._turn_warm_verify_uninstall = None
+        self._turn_warm_verify_start_step_seq = 0
+        self._turn_warm_verify_nudge_sent = False
+        self._warm_verify_budget_hit = False
+        self._turn_warm_verify_requests = 0
+        self._turn_warm_verify_tool_calls = 0
+        self._turn_structural_diff_defects = 0
+        self._turn_git_secret_leak_defects = 0
+        self._turn_hard_human_denial = False
+        self._turn_unrecovered_denial = False
+
+    def _verification_secrets(self) -> tuple[str, ...]:
+        """Collect secret values to scrub from manifests and verifier tool output."""
+        collected: list[str] = list(self._completion_secrets)
+        seen = set(collected)
+        variables = getattr(self, "_variables", None)
+        if variables is not None:
+            values_fn = getattr(variables, "secret_values", None)
+            if callable(values_fn):
+                try:
+                    raw_values = values_fn()
+                    if isinstance(raw_values, (list, tuple, set, frozenset)):
+                        for val in raw_values:
+                            if isinstance(val, str) and val and val not in seen:
+                                seen.add(val)
+                                collected.append(val)
+                except Exception:  # noqa: BLE001 — scrubbing is best-effort
+                    pass
+        return tuple(collected)
+
+    def _ensure_turn_artifact_ledger(self) -> Any:
+        """Lazily allocate the current turn's ``ExecutionArtifactLedger``."""
+        if self._turn_artifact_ledger is None:
+            from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+
+            # Anchor the ledger to the turn's actual start timestamp rather than
+            # lazy post-Step-1 allocation time so Step-1 eval/bash deliverables
+            # written via variable paths or positional args satisfy mtime >= turn_start_ns.
+            self._turn_artifact_ledger = ExecutionArtifactLedger(
+                cwd=Path(self._cwd) if self._cwd else None,
+                secrets=self._verification_secrets(),
+                turn_start_ns=(self._turn_start_ns if self._turn_start_ns > 0 else None),
+                scratchpad_dir=self._scratchpad_dir(),
+                initial_backups=self._turn_initial_backups,
+            )
+            if (
+                self._turn_baseline_stats
+                or self._turn_initial_fingerprints
+                or self._turn_initial_backups
+                or self._turn_git_start_head
+            ):
+                self._turn_artifact_ledger.set_workspace_baseline(
+                    self._turn_baseline_stats,
+                    self._turn_initial_fingerprints,
+                    git_start_head=self._turn_git_start_head,
+                    initial_backups=self._turn_initial_backups,
+                )
+            if self._turn_start_ns <= 0:
+                self._turn_start_ns = time.time_ns()
+            if self._turn_start_monotonic <= 0.0:
+                self._turn_start_monotonic = time.monotonic()
+        return self._turn_artifact_ledger
+
+    async def _maybe_capture_pre_mutation_fingerprint_for_write(
+        self,
+        tool_args: Mapping[str, Any],
+    ) -> None:
+        """Lazily capture a pre-mutation structural fingerprint BEFORE ``write``/``edit`` runs."""
+        raw_target = tool_args.get("path") or tool_args.get("file_path")
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            return
+        from local_operator.harness.artifact_integrity import (
+            STRUCTURAL_FINGERPRINT_EXTENSIONS,
+        )
+
+        target_str = raw_target.strip()
+        if Path(target_str).suffix.lower() not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            return
+        try:
+            ledger = self._ensure_turn_artifact_ledger()
+            await asyncio.to_thread(ledger.capture_pre_mutation_fingerprint, target_str)
+        except Exception:  # noqa: BLE001 — fingerprinting must never break tool execution
+            logger.debug("pre-mutation structural fingerprint capture failed", exc_info=True)
+
+    async def _maybe_capture_pre_mutation_git_heads(
+        self,
+        tool_name: str,
+        tool_args: Mapping[str, Any],
+    ) -> None:
+        """Lazily snapshot ``HEAD`` of subdirectory git repos BEFORE mutating tool runs.
+
+        Capturing each subdirectory repo's pre-turn ``HEAD`` SHA before the
+        first ``write``/``edit`` or git-write ``bash`` command lets Step 2.25
+        diff ``pre_head..HEAD`` deterministically (zero timestamp-granularity
+        race and zero false positives on pre-existing untouched tracked files).
+        """
+        if len(self._turn_subdir_git_start_heads) >= 8:
+            return
+        from local_operator.harness.artifact_integrity import _locate_git_root
+
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        cwd_git_root = _locate_git_root(cwd_path) if cwd_path is not None else None
+        probe_dirs: list[Path] = []
+        if tool_name in {"write", "edit"}:
+            raw_target = tool_args.get("path") or tool_args.get("file_path")
+            if isinstance(raw_target, str) and raw_target.strip():
+                try:
+                    cand = Path(raw_target.strip()).expanduser()
+                    if not cand.is_absolute() and cwd_path is not None:
+                        cand = cwd_path / cand
+                    probe_dirs.append(cand.parent if not cand.is_dir() else cand)
+                except OSError:
+                    return
+        elif tool_name == "bash":
+            raw_cmd = tool_args.get("command") or tool_args.get("cmd")
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                return
+            from local_operator.harness.artifact_ledger import (
+                _detect_git_write_activity,
+            )
+
+            if not _detect_git_write_activity(raw_cmd):
+                return
+            probe_dirs.extend(
+                _extract_git_probe_dirs_from_raw_command(raw_cmd, cwd=cwd_path, limit=32)
+            )
+        else:
+            return
+
+        for probe in probe_dirs:
+            if len(self._turn_subdir_git_start_heads) >= 8:
+                break
+            repo_root = _locate_git_root(probe)
+            if repo_root is None or repo_root == cwd_git_root:
+                continue
+            if repo_root in self._turn_subdir_git_start_heads:
+                continue
+            try:
+                head_sha = await asyncio.to_thread(Session._capture_git_head_sync, str(repo_root))
+                self._turn_subdir_git_start_heads[repo_root] = head_sha
+            except Exception:  # noqa: BLE001 — snapshotting must never break tool execution
+                logger.debug("subdir git HEAD snapshot failed", exc_info=True)
+
+    def _record_completion_ledger_tool_end(
+        self,
+        tool_name: str,
+        tool_args: Mapping[str, Any],
+        *,
+        result_text: str,
+        is_error: bool,
+        details: Mapping[str, Any],
+        has_image_content: bool = False,
+    ) -> None:
+        """Record one completed tool execution into the turn ledger when active."""
+        if self._completion_verification_mode == "off":
+            return
+        if self._parent_session_id or self._side_conversation:
+            return
+        if self._completion_verification_mode == "auto" and not self.has_workspace_tools():
+            return
+        if tool_name == "bash" and isinstance(tool_args, Mapping):
+            raw_cmd = tool_args.get("command") or tool_args.get("cmd")
+            if isinstance(raw_cmd, str) and raw_cmd.strip():
+                try:
+                    from local_operator.harness.artifact_integrity import (
+                        _locate_git_root,
+                    )
+                    from local_operator.harness.artifact_ledger import (
+                        _detect_git_write_activity,
+                    )
+
+                    if _detect_git_write_activity(raw_cmd):
+                        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+                        for probe in _extract_git_probe_dirs_from_raw_command(
+                            raw_cmd, cwd=cwd_path, limit=32
+                        ):
+                            repo_root = _locate_git_root(probe)
+                            if repo_root is None:
+                                continue
+                            if repo_root not in self._turn_git_write_probe_dirs:
+                                if len(self._turn_git_write_probe_dirs) >= 8:
+                                    break
+                                self._turn_git_write_probe_dirs.append(repo_root)
+                except Exception:  # noqa: BLE001 — probe tracking must never fail a tool step
+                    logger.debug("git write probe dir tracking failed", exc_info=True)
+        try:
+            ledger = self._ensure_turn_artifact_ledger()
+            ledger.record_tool_execution(
+                tool_name,
+                tool_args,
+                result_text=result_text,
+                is_error=is_error,
+                details=details,
+                has_image_content=has_image_content,
+            )
+        except Exception:  # noqa: BLE001 — ledger tracking must never fail a tool step
+            logger.debug("artifact ledger tool tracking failed", exc_info=True)
+
+    def _guardrail_block_target_summary(
+        self,
+        tool_name: str,
+        tool_args: Mapping[str, Any],
+        result_text: str,
+    ) -> str:
+        """Extract a compact, secret-scrubbed target summary for a guardrail block."""
+        from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+        from local_operator.redaction_shapes import scrub_secrets
+
+        raw_hint = ""
+        if isinstance(tool_args, Mapping):
+            for key in (
+                "command",
+                "cmd",
+                "path",
+                "file_path",
+                "url",
+                "target",
+                "selector",
+                "code",
+                "script",
+            ):
+                val = tool_args.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_hint = val.strip()
+                    break
+        if not raw_hint and result_text:
+            for line in result_text.splitlines():
+                stripped = line.strip()
+                if stripped:
+                    raw_hint = stripped
+                    break
+        summary = f"{tool_name}: {raw_hint}" if raw_hint else str(tool_name or "")
+        collapsed = " ".join(summary.split())
+        secrets = self._verification_secrets()
+        # Scrub embedded URLs (userinfo / auth query params) AND secrets BEFORE
+        # slicing so sensitive query tokens straddling char 160 never leak.
+        url_scrubbed = ExecutionArtifactLedger._scrub_embedded_urls(collapsed, secrets)
+        scrubbed = scrub_secrets(url_scrubbed, secrets)
+        return scrubbed[:160].strip()
+
+    def _record_completion_repair_turn_usage(self, usage: Any) -> None:
+        """Accumulate provider-normalized prompt and cache-read receipts during repair.
+
+        Uses :func:`local_operator.model.configure._usage_prompt_tokens` so
+        Anthropic/Bedrock disjoint buckets and OpenAI/OpenRouter/Gemini
+        inclusive ``input_tokens`` (plus normalized ``context_tokens``) share
+        one canonical denominator instead of double-counting cached tokens.
+        """
+        if usage is None:
+            return
+        from local_operator.model.configure import _usage_prompt_tokens
+
+        self._turn_repair_requests += 1
+        serving_provider = str(
+            getattr(usage, "provider", None) or getattr(self._model, "provider", "") or ""
+        )
+        prompt_tokens = max(0, int(_usage_prompt_tokens(usage, serving_provider)))
+        cache_read = max(0, int(getattr(usage, "cache_read_tokens", 0) or 0))
+        if cache_read > prompt_tokens:
+            prompt_tokens = cache_read
+        self._turn_repair_prompt_tokens += prompt_tokens
+        self._turn_repair_cache_read_tokens += cache_read
+
+    def _finalize_active_completion_repair(self) -> bool:
+        """Uninstall any active repair budget, fold its telemetry once, and report if exhausted."""
+        from local_operator.harness.verifier import compute_cache_read_share
+
+        budget = self._turn_completion_repair_budget
+        uninstall = self._turn_completion_repair_uninstall
+        self._turn_completion_repair_budget = None
+        self._turn_completion_repair_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("completion repair budget uninstall failed", exc_info=True)
+
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_completion_repair
+            or budget is not None
+            or self._turn_repair_requests > 0
+            or self._turn_repair_prompt_tokens > 0
+        )
+        followup_kind = self._turn_completion_followup_kind
+        record = self._turn_completion_verdict_record
+        # Clear record pointer after folding so subsequent cleanup calls
+        # (e.g. prompt() finally after Round-2 skip, or next-turn reset)
+        # cannot overwrite finalized repair/unverified-check telemetry with zeros.
+        self._turn_completion_verdict_record = None
+        if was_active and record is not None:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            total_requests = max(budget_used, self._turn_repair_requests)
+            cache_share = compute_cache_read_share(
+                0,
+                self._turn_repair_cache_read_tokens,
+                total_prompt_tokens=self._turn_repair_prompt_tokens,
+            )
+            if followup_kind == "inconclusive_verify" or (
+                followup_kind is None and record.get("unverified_check_attempted")
+            ):
+                record["unverified_check_requests"] = total_requests
+                record["unverified_check_budget_hit"] = exhausted
+                record["unverified_check_cache_read_share"] = cache_share
+            elif record.get("repair_attempted"):
+                record["repair_requests"] = total_requests
+                record["repair_budget_hit"] = exhausted
+                record["repair_cache_read_share"] = cache_share
+
+        self._turn_in_completion_repair = False
+        self._turn_completion_followup_kind = None
+        self._turn_repair_prompt_tokens = 0
+        self._turn_repair_cache_read_tokens = 0
+        self._turn_repair_requests = 0
+        return exhausted
+
+    def _finalize_active_self_confession_fix(self) -> bool:
+        """Uninstall any active self-confession fix budget and fold its request count once."""
+        budget = self._turn_self_confession_fix_budget
+        uninstall = self._turn_self_confession_fix_uninstall
+        self._turn_self_confession_fix_budget = None
+        self._turn_self_confession_fix_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("self-confession fix budget uninstall failed", exc_info=True)
+
+        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        was_active = bool(
+            self._turn_in_self_confession_fix
+            or budget is not None
+            or self._turn_self_confession_fix_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._self_confession_fix_completed_requests += max(
+                budget_used, self._turn_self_confession_fix_requests
+            )
+        self._turn_in_self_confession_fix = False
+        self._turn_self_confession_fix_requests = 0
+        return exhausted
+
+    def _finalize_active_integrity_gate(self) -> bool:
+        """Uninstall any active Step 2.25 integrity gate budget and fold its request count once."""
+        budget = self._turn_integrity_gate_budget
+        uninstall = self._turn_integrity_gate_uninstall
+        self._turn_integrity_gate_budget = None
+        self._turn_integrity_gate_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("integrity gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._integrity_gate_budget_hit = True
+        was_active = bool(
+            self._turn_in_integrity_gate
+            or budget is not None
+            or self._turn_integrity_gate_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._integrity_gate_completed_requests += max(
+                budget_used, self._turn_integrity_gate_requests
+            )
+        self._turn_in_integrity_gate = False
+        self._turn_integrity_gate_requests = 0
+        return budget_hit
+
+    def _finalize_active_visual_gate(self) -> bool:
+        """Uninstall any active Step 2.30 visual gate budget and fold its request count once."""
+        budget = self._turn_visual_gate_budget
+        uninstall = self._turn_visual_gate_uninstall
+        self._turn_visual_gate_budget = None
+        self._turn_visual_gate_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("visual gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._visual_gate_budget_hit = True
+        was_active = bool(
+            self._turn_in_visual_gate or budget is not None or self._turn_visual_gate_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._visual_gate_completed_requests += max(
+                budget_used, self._turn_visual_gate_requests
+            )
+        self._turn_in_visual_gate = False
+        self._turn_visual_gate_requests = 0
+        return budget_hit
+
+    def _finalize_active_skipped_verification_gate(self) -> bool:
+        """Uninstall any active Step 2.45 skipped-verification budget and fold telemetry once."""
+        budget = self._turn_skipped_verification_budget
+        uninstall = self._turn_skipped_verification_uninstall
+        self._turn_skipped_verification_budget = None
+        self._turn_skipped_verification_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("skipped verification gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._skipped_verification_budget_hit = True
+        was_active = bool(
+            self._turn_in_skipped_verification
+            or budget is not None
+            or self._turn_skipped_verification_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._skipped_verification_completed_requests += max(
+                budget_used, self._turn_skipped_verification_requests
+            )
+        self._turn_in_skipped_verification = False
+        self._turn_skipped_verification_requests = 0
+        return budget_hit
+
+    def _finalize_active_warm_verify(self) -> bool:
+        """Uninstall any active Step 2.75 warm verify budget and fold its telemetry once."""
+        budget = self._turn_warm_verify_budget
+        uninstall = self._turn_warm_verify_uninstall
+        self._turn_warm_verify_budget = None
+        self._turn_warm_verify_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("warm verify budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._warm_verify_budget_hit = True
+        was_active = bool(
+            self._turn_in_warm_verify or budget is not None or self._turn_warm_verify_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._warm_verify_completed_requests += max(
+                budget_used, self._turn_warm_verify_requests
+            )
+            ledger = self._turn_artifact_ledger
+            if ledger is not None:
+                step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+                new_tools = max(0, step_seq - self._turn_warm_verify_start_step_seq)
+                self._turn_warm_verify_tool_calls = max(
+                    self._turn_warm_verify_tool_calls, new_tools
+                )
+            self._warm_verify_completed_tool_calls += self._turn_warm_verify_tool_calls
+        self._turn_in_warm_verify = False
+        self._turn_warm_verify_requests = 0
+        self._turn_warm_verify_tool_calls = 0
+        return budget_hit
+
+    def _finalize_completion_verification_turn(self) -> None:
+        """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
+        self._finalize_active_integrity_gate()
+        self._finalize_active_visual_gate()
+        self._finalize_active_skipped_verification_gate()
+        self._finalize_active_self_confession_fix()
+        self._finalize_active_warm_verify()
+        self._finalize_active_completion_repair()
+        if self._turn_artifact_ledger is not None and not self._turn_ledger_folded:
+            self._completed_turns_mutation_count += int(
+                getattr(self._turn_artifact_ledger, "mutation_count", 0)
+            )
+            self._turn_ledger_folded = True
+
+    def _remaining_wall_s(self) -> float | None:
+        """Return remaining wall-clock budget in seconds if capped, else ``None``."""
+        provider = self._completion_remaining_wall_s_provider
+        if provider is None:
+            return None
+        try:
+            value = provider()
+        except Exception:  # noqa: BLE001 — fail closed on broken probe
+            return 0.0
+        if value is None:
+            return None
+        return max(0.0, float(value))
+
+    def _installed_request_admission_owner(self) -> Any:
+        """Return the owning policy object of any installed root request admission."""
+        stream_fn = getattr(self, "_stream_fn", None)
+        if stream_fn is None:
+            return None
+        root = getattr(stream_fn, "_observation_root", None) or stream_fn
+        policy = getattr(root, "_request_admission", None)
+        return getattr(policy, "__self__", None) if policy is not None else None
+
+    def _remaining_usd(self) -> float | None:
+        """Return remaining USD spend budget if capped, else ``None``."""
+        provider = self._completion_remaining_usd_provider
+        if provider is not None:
+            try:
+                value = provider()
+            except Exception:  # noqa: BLE001 — fail closed on broken probe
+                return 0.0
+            return None if value is None else max(0.0, float(value))
+        owner = self._installed_request_admission_owner()
+        reader = getattr(owner, "remaining_usd", None)
+        if callable(reader):
+            try:
+                value = reader()
+            except Exception:  # noqa: BLE001
+                return 0.0
+            if isinstance(value, (int, float)):
+                return max(0.0, float(value))
+        return None
+
+    def _completion_turn_ended_cleanly(self) -> bool:
+        """Whether the current turn reached yield cleanly (no abort, error, truncation, or cap)."""
+        if (
+            self._completion_verify_forbidden()
+            or self._quiet_requested_by_body
+            or self._side_conversation
+            or self._owned_work_closing
+            or bool(self._parent_session_id)
+        ):
+            return False
+        if self._signal is not None and self._signal.aborted:
+            return False
+        # Do not verify if an installed root spend admission already stopped/exhausted.
+        owner = self._installed_request_admission_owner()
+        if owner is not None:
+            if getattr(owner, "stop", None) is not None:
+                return False
+            is_exhausted = getattr(owner, "is_exhausted", None)
+            if callable(is_exhausted) and bool(is_exhausted()):
+                return False
+        # Do not verify if any active scoped request budget is exhausted.
+        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
+        for budget in (*stream_budgets, *self._scoped_request_budgets):
+            if getattr(budget, "exhausted", False):
+                return False
+        # Inspect the last assistant message of this turn: an output-length cut,
+        # error, or aborted stop is not a clean completion.
+        last_assistant: Message | None = None
+        for message in reversed(self._context.messages):
+            if isinstance(message, Message):
+                if message.role == "user":
+                    break
+                if message.role == "assistant":
+                    last_assistant = message
+                    break
+        if last_assistant is None:
+            return False
+        stop_reason = getattr(last_assistant, "stop_reason", None)
+        if stop_reason is not None and str(stop_reason) not in ("stop", "end_turn"):
+            return False
+        return True
+
+    def _last_turn_user_request(self) -> str:
+        """Verbatim non-injected user request that initiated this work, untruncated."""
+        for message in reversed(self._context.messages):
+            if (
+                isinstance(message, Message)
+                and message.role == "user"
+                and not is_harness_injection(message)
+            ):
+                text = str(getattr(message, "text", "") or "").strip()
+                if text:
+                    return text
+        return (self._run_user_text or "").strip()
+
+    def _verification_request_context(self, max_chars: int = 8_000) -> str:
+        """Synthesize multi-turn user requests plus answered ask/ask_user Q&A for Critic.
+
+        Single-turn sessions with no user clarifications return the verbatim user
+        request unchanged. Multi-turn sessions preserve the latest user turn in
+        full plus earlier non-injected, non-chrome user turns from newest backward
+        within ``max_chars``. Answered ``ask``, ``mcp__desktop_ask_user``,
+        ``*_ask_user``, and ``ask_withdraw(reason="answered_in_chat")`` exchanges
+        are appended in a secret-scrubbed clarifications section capped at 2,000
+        chars without ever truncating the latest user turn.
+        """
+        from local_operator.harness.rows import is_harness_chrome
+        from local_operator.redaction_shapes import scrub_secrets
+        from local_operator.tools.builtin import (
+            ASK_SECRET_UNANSWERED_TEXT,
+            ASK_UNANSWERED_TEXT,
+        )
+
+        clarifications_header = "USER CLARIFICATIONS (authoritative answers during execution):"
+        clarifications_max_chars = 2_000
+        per_clarification_cap = 600
+
+        user_turns: list[str] = []
+        tool_results: dict[str, Message] = {}
+        for message in self._context.messages:
+            if not isinstance(message, Message):
+                continue
+            if message.role == "user" and not is_harness_injection(message):
+                text = str(getattr(message, "text", "") or "").strip()
+                if text and not is_harness_chrome(text):
+                    user_turns.append(text)
+            elif message.role == "tool" and getattr(message, "tool_call_id", None):
+                tool_results[str(message.tool_call_id)] = message
+
+        if not user_turns:
+            fallback = (self._run_user_text or "").strip()
+            if fallback and not is_harness_chrome(fallback):
+                user_turns.append(fallback)
+
+        secrets = self._verification_secrets()
+        clarifications: list[str] = []
+        for message in self._context.messages:
+            if (
+                isinstance(message, CustomMessage)
+                and message.custom_type == ASK_RESPONSE_MESSAGE_TYPE
+                and isinstance(message.details, Mapping)
+                and str(message.details.get("status") or "").strip().lower() in ("answered", "late")
+            ):
+                # ``AskQueue._response_message()`` writes the rendered answer
+                # into ``details["text"]`` (``CustomMessage`` has no ``.text``
+                # attribute and ``content`` holds image blocks when present).
+                raw_detail_text = message.details.get("text")
+                resp_text = raw_detail_text.strip() if isinstance(raw_detail_text, str) else ""
+                if not resp_text:
+                    resp_text = str(getattr(message, "text", "") or "").strip()
+                raw_content = getattr(message, "content", None)
+                if not resp_text and isinstance(raw_content, str):
+                    resp_text = raw_content.strip()
+                if resp_text:
+                    collapsed = " ".join(f"- [ask_response] {resp_text}".split())
+                    scrubbed = scrub_secrets(collapsed, secrets).strip()
+                    if len(scrubbed) > per_clarification_cap:
+                        scrubbed = scrubbed[: per_clarification_cap - 3].rstrip() + "..."
+                    if scrubbed:
+                        clarifications.append(scrubbed)
+                continue
+            if not isinstance(message, Message) or message.role != "assistant":
+                continue
+            for call in getattr(message, "tool_calls", None) or ():
+                call_id = str(getattr(call, "id", "") or "")
+                call_name = str(getattr(call, "name", "") or "")
+                result = tool_results.get(call_id)
+                if result is None or getattr(result, "is_error", False):
+                    continue
+                raw_args = getattr(call, "arguments", None)
+                args = raw_args if isinstance(raw_args, Mapping) else {}
+                result_text = str(getattr(result, "text", "") or "").strip()
+                # ``Message.tool_result`` stores ``ToolResult.details`` inside
+                # ``provider_payload["details"]`` (not as a top-level attribute).
+                provider_payload = getattr(result, "provider_payload", None)
+                raw_details = (
+                    provider_payload.get("details")
+                    if isinstance(provider_payload, Mapping)
+                    else getattr(result, "details", None)
+                )
+                details_map = raw_details if isinstance(raw_details, Mapping) else {}
+
+                entry = ""
+                if call_name == "ask_withdraw":
+                    if str(args.get("reason") or "").strip() != "answered_in_chat":
+                        continue
+                    raw_answers = args.get("answers")
+                    if isinstance(raw_answers, Mapping):
+                        parts: list[str] = []
+                        for qid, chosen in raw_answers.items():
+                            if isinstance(chosen, str):
+                                vals = [chosen.strip()] if chosen.strip() else []
+                            elif isinstance(chosen, Sequence) and not isinstance(
+                                chosen, (str, bytes)
+                            ):
+                                vals = [str(v).strip() for v in chosen if str(v).strip()]
+                            else:
+                                vals = []
+                            if vals:
+                                parts.append(f"{qid}: {', '.join(vals)}")
+                        answer_body = "; ".join(parts)
+                    else:
+                        answer_body = result_text
+                    if answer_body:
+                        entry = f"- [answered_in_chat] {answer_body}"
+                elif call_name == "ask":
+                    if str(details_map.get("status") or "").strip().lower() == "queued":
+                        continue
+                    if not result_text or result_text in (
+                        ASK_UNANSWERED_TEXT,
+                        ASK_SECRET_UNANSWERED_TEXT,
+                    ):
+                        continue
+                    raw_questions = args.get("questions")
+                    q_text = ""
+                    if isinstance(raw_questions, Sequence) and not isinstance(
+                        raw_questions, (str, bytes)
+                    ):
+                        q_parts: list[str] = []
+                        for q_item in raw_questions:
+                            if isinstance(q_item, Mapping):
+                                label = str(
+                                    q_item.get("question")
+                                    or q_item.get("prompt")
+                                    or q_item.get("id")
+                                    or ""
+                                ).strip()
+                                if label:
+                                    q_parts.append(label)
+                        q_text = "; ".join(q_parts)
+                    if not q_text:
+                        q_text = str(args.get("question") or args.get("prompt") or "").strip()
+                    entry = f"- Q: {q_text} | A: {result_text}" if q_text else f"- A: {result_text}"
+                elif (
+                    call_name == "mcp__desktop_ask_user"
+                    or call_name == "ask_user"
+                    or call_name.endswith("_ask_user")
+                ):
+                    if not result_text:
+                        continue
+                    q_text = str(args.get("question") or args.get("prompt") or "").strip()
+                    entry = f"- Q: {q_text} | A: {result_text}" if q_text else f"- A: {result_text}"
+                else:
+                    continue
+
+                if not entry:
+                    continue
+                collapsed = " ".join(entry.split())
+                scrubbed = scrub_secrets(collapsed, secrets).strip()
+                if len(scrubbed) > per_clarification_cap:
+                    scrubbed = scrubbed[: per_clarification_cap - 3].rstrip() + "..."
+                if scrubbed:
+                    clarifications.append(scrubbed)
+
+        if len(user_turns) <= 1 and not clarifications:
+            return user_turns[0] if user_turns else ""
+
+        latest_raw = user_turns[-1] if user_turns else ""
+        multi_turn = len(user_turns) > 1
+        latest_block = f"[Latest user turn]\n{latest_raw}" if multi_turn else latest_raw
+
+        effective_max = max(0, int(max_chars))
+        sep_cost = 2 if latest_block else 0
+        clarif_cap = min(
+            clarifications_max_chars,
+            max(0, effective_max - len(latest_block) - sep_cost),
+        )
+        clarif_block = ""
+        if clarifications and clarif_cap > len(clarifications_header) + 4:
+            body_budget = clarif_cap - len(clarifications_header) - 1
+            kept_clarifs: list[str] = []
+            used_clarif = 0
+            for item in reversed(clarifications):
+                line_cost = len(item) + (1 if kept_clarifs else 0)
+                if line_cost <= body_budget - used_clarif:
+                    kept_clarifs.append(item)
+                    used_clarif += line_cost
+                elif not kept_clarifs and body_budget >= 8:
+                    kept_clarifs.append(item[: body_budget - 3].rstrip() + "...")
+                    break
+                else:
+                    break
+            if kept_clarifs:
+                clarif_block = f"{clarifications_header}\n" + "\n".join(reversed(kept_clarifs))
+
+        kept_earlier: list[str] = []
+        if multi_turn:
+            used_so_far = len(latest_block) + (len(clarif_block) + 2 if clarif_block else 0)
+            earlier_budget = max(0, effective_max - used_so_far)
+            prefix = "[Earlier user turn]\n"
+            for earlier_turn in reversed(user_turns[:-1]):
+                full_block = f"{prefix}{earlier_turn}"
+                needed = len(full_block) + 2
+                if needed <= earlier_budget:
+                    kept_earlier.append(full_block)
+                    earlier_budget -= needed
+                else:
+                    avail = earlier_budget - len(prefix) - 2 - 3
+                    if avail >= 40:
+                        kept_earlier.append(f"{prefix}{earlier_turn[:avail].rstrip()}...")
+                    break
+
+        if multi_turn and not kept_earlier:
+            # No earlier turn fit inside budget; omit redundant [Latest user turn] wrapper.
+            latest_block = latest_raw
+
+        blocks: list[str] = [*reversed(kept_earlier)]
+        if latest_block:
+            blocks.append(latest_block)
+        if clarif_block:
+            blocks.append(clarif_block)
+        return "\n\n".join(blocks)
+
+    def _format_todo_state_for_manifest(self) -> str | None:
+        """Compact summary of session todos for the verifier's Artifact Manifest."""
+        rows = todo_snapshot(self._session_id)
+        if not rows:
+            return None
+        lines: list[str] = []
+        for row in rows[:16]:
+            if not isinstance(row, Mapping):
+                continue
+            status = str(row.get("status") or "pending").strip()
+            text = " ".join(str(row.get("text") or "").split())
+            if text:
+                lines.append(f"[{status}] {text}")
+        return "\n".join(lines) if lines else None
+
+    def _can_send_verifier_images(self) -> bool:
+        """Whether the active serving model is confirmed to accept verifier images."""
+        if self._images_rejected:
+            return False
+        active_model = getattr(self, "effective_model", None) or self._model
+        if not active_model.supports_images:
+            return False
+        if active_model.supports_images_stated:
+            return True
+        primary_route = (self._model.provider, self._model.model_id)
+        return (
+            self._active_fallback is None
+            and (active_model.provider, active_model.model_id) == primary_route
+            and self._images_accepted_live_route == primary_route
+        )
+
+    def _estimate_usage_cost_with_aggregator_fallback(
+        self, model_label: str, usage_obj: Usage
+    ) -> float | None:
+        """Price a ``Usage`` with paint-safe registry lookup, stripping aggregator prefixes.
+
+        Order:
+        1. Provider-recorded / stamped cost (``_recorded_cost``).
+        2. Direct ``turn_cost(model_label, usage_obj)``.
+        3. Aggregator prefix-stripped lookup (e.g. ``openrouter/anthropic/claude-sonnet-4-6``
+           -> ``anthropic/claude-sonnet-4-6`` or bare model id against shipped registry rows),
+           always computing via ``cost_for_usage(original_provider, info, usage_obj)`` so
+           cache-inside-input wire semantics stay exact and zero network discovery runs.
+        """
+        from local_operator.model.configure import (
+            _registry_fallback,
+            cost_for_usage,
+            resolve_model_info_paint,
+        )
+        from local_operator.model.costs import _recorded_cost, turn_cost
+
+        recorded = _recorded_cost(usage_obj)
+        if recorded is not None and math.isfinite(recorded) and recorded >= 0:
+            return float(recorded)
+
+        cleaned_label = (model_label or "").strip()
+        if not cleaned_label:
+            return None
+
+        estimated = turn_cost(cleaned_label, usage_obj)
+        if estimated is not None and math.isfinite(estimated) and estimated >= 0:
+            return float(estimated)
+
+        provider, sep, model_id = cleaned_label.partition("/")
+        if not sep or not model_id:
+            return None
+
+        candidates: list[tuple[str, str]] = []
+        seen_candidates: set[tuple[str, str]] = set()
+
+        def _add_candidate(prov: str, mid: str) -> None:
+            prov_norm = prov.strip().lower()
+            mid_norm = mid.strip()
+            if not prov_norm or not mid_norm:
+                return
+            for variant in (mid_norm, re.sub(r"(?<=\d)\.(?=\d)", "-", mid_norm)):
+                key = (prov_norm, variant)
+                if key not in seen_candidates:
+                    seen_candidates.add(key)
+                    candidates.append(key)
+
+        if "/" in model_id:
+            vendor, _, inner_id = model_id.partition("/")
+            inner_clean = inner_id.split(":", 1)[0]
+            _add_candidate(vendor, inner_clean)
+            _add_candidate(vendor, inner_id)
+        bare_id = model_id.rsplit("/", 1)[-1].split(":", 1)[0]
+        _add_candidate(provider, bare_id)
+        if provider.lower() in {"openrouter", "radient"}:
+            for fallback_prov in ("openai", "anthropic", "google", "deepseek"):
+                _add_candidate(fallback_prov, bare_id)
+
+        for lookup_provider, lookup_model in candidates:
+            try:
+                info, _hit = resolve_model_info_paint(lookup_provider, lookup_model)
+                if not (info.input_price or info.output_price):
+                    info = _registry_fallback(lookup_provider, lookup_model)
+                if info.input_price or info.output_price:
+                    cost = cost_for_usage(provider, info, usage_obj)
+                    if math.isfinite(cost) and cost >= 0:
+                        return float(cost)
+            except Exception:  # noqa: BLE001 — unpriceable candidate degrades to next fallback
+                continue
+        return None
+
+    def _sum_verifier_request_costs(
+        self,
+        request_usages: Sequence[tuple[Any, str | None]],
+        *,
+        fallback_usage: Any = None,
+        fallback_model_label: str | None = None,
+    ) -> float | None:
+        """Sum per-request verifier costs across ``observe()`` rows with table fallback."""
+        default_label = str(
+            fallback_model_label
+            or getattr(self, "model_label", "")
+            or f"{self._model.provider}/{self._model.model_id}"
+        )
+
+        def _coerce_usage(raw: Any) -> Usage | None:
+            if isinstance(raw, Usage):
+                return raw
+            if isinstance(raw, Mapping):
+                try:
+                    return Usage.model_validate(dict(raw))
+                except Exception:  # noqa: BLE001
+                    return None
+            return None
+
+        if request_usages:
+            total = 0.0
+            priced_any = False
+            for raw_usage, row_label in request_usages:
+                usage_obj = _coerce_usage(raw_usage)
+                if usage_obj is None:
+                    continue
+                row_cost = self._estimate_usage_cost_with_aggregator_fallback(
+                    row_label or default_label, usage_obj
+                )
+                if row_cost is not None:
+                    total += row_cost
+                    priced_any = True
+            if priced_any and math.isfinite(total):
+                return total
+
+        if fallback_usage is not None:
+            usage_obj = _coerce_usage(fallback_usage)
+            if usage_obj is not None:
+                return self._estimate_usage_cost_with_aggregator_fallback(default_label, usage_obj)
+        return None
+
+    def _verdict_cost_usd(self, verdict: Any) -> float | None:
+        """Authoritative USD cost extraction from ``VerifierVerdict.cost_usd`` / ``usage``."""
+        direct_cost = getattr(verdict, "cost_usd", None)
+        if (
+            isinstance(direct_cost, (int, float))
+            and not isinstance(direct_cost, bool)
+            and math.isfinite(direct_cost)
+            and direct_cost >= 0
+        ):
+            return float(direct_cost)
+
+        raw_usage = getattr(verdict, "usage", None)
+        if raw_usage is None:
+            return None
+        usage_obj: Usage | None = None
+        if isinstance(raw_usage, Usage):
+            usage_obj = raw_usage
+        elif isinstance(raw_usage, Mapping):
+            try:
+                usage_obj = Usage.model_validate(dict(raw_usage))
+            except Exception:  # noqa: BLE001
+                raw_cost = raw_usage.get("usd_cost")
+                if (
+                    isinstance(raw_cost, (int, float))
+                    and not isinstance(raw_cost, bool)
+                    and math.isfinite(raw_cost)
+                    and raw_cost >= 0
+                ):
+                    return float(raw_cost)
+                return None
+        if usage_obj is None:
+            return None
+
+        model_label = str(
+            getattr(verdict, "model", None)
+            or getattr(self, "model_label", "")
+            or f"{self._model.provider}/{self._model.model_id}"
+        )
+        return self._estimate_usage_cost_with_aggregator_fallback(model_label, usage_obj)
+
+    async def _invoke_completion_screenshot_provider(self) -> ImageContent | None:
+        """Call ``_completion_screenshot_provider`` lazily and coerce to ``ImageContent``."""
+        provider = self._completion_screenshot_provider
+        if provider is None:
+            return None
+        try:
+            raw_result = provider()
+            if inspect.isawaitable(raw_result):
+                raw_result = await raw_result
+            if raw_result is None:
+                return None
+            if isinstance(raw_result, ImageContent):
+                return raw_result
+            if isinstance(raw_result, (bytes, bytearray)):
+                from local_operator.harness.verifier_preview import bound_preview_image
+
+                bounded_img, _w, _h = await asyncio.to_thread(
+                    bound_preview_image, bytes(raw_result)
+                )
+                return bounded_img
+            if isinstance(raw_result, (str, Path)):
+                if isinstance(raw_result, str):
+                    stripped = raw_result.strip()
+                    if not stripped:
+                        return None
+                    if stripped.startswith("data:image/") and ";base64," in stripped:
+                        import base64
+
+                        from local_operator.harness.verifier_preview import (
+                            bound_preview_image,
+                        )
+
+                        _, b64_payload = stripped.split(";base64,", 1)
+                        decoded = base64.b64decode(b64_payload, validate=True)
+                        bounded_img, _w, _h = await asyncio.to_thread(bound_preview_image, decoded)
+                        return bounded_img
+                    candidate = Path(stripped).expanduser()
+                else:
+                    candidate = raw_result.expanduser()
+                if not candidate.is_absolute() and self._cwd:
+                    candidate = Path(self._cwd) / candidate
+                from local_operator.harness.verifier_tools import _load_bounded_image
+
+                return await asyncio.to_thread(_load_bounded_image, candidate)
+        except Exception:  # noqa: BLE001 — screenshot capture is best-effort on FAIL repair
+            logger.debug("completion screenshot provider failed", exc_info=True)
+        return None
+
+    async def _artifact_integrity_continuation(self) -> list[AgentMessage]:
+        """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate.
+
+        Validates mutated workspace deliverables off-loop via
+        :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
+        (strictly filtering to ``blocking=True`` findings for zero false
+        positives) and, only when blocking structural defects exist, issues ONE
+        bounded warm continuation (``ScopedRequestBudget(12,
+        scope="artifact-integrity-gate")``, hard 1/turn latch).
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_integrity_gate_attempted:
+            self._finalize_active_integrity_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+
+        secrets = self._verification_secrets()
+        explicit_files: list[str] = list(getattr(ledger, "explicit_mutated_files", ()) or ())
+        explicit_set = set(explicit_files)
+        raw_candidates: list[str] = list(explicit_files)
+        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
+        has_git_write_activity = bool(
+            getattr(ledger, "has_git_write_activity", False)
+            or getattr(ledger, "git_pushed_refs", ())
+        )
+        if not has_git_write_activity:
+            git_act = getattr(ledger, "git_activity", None)
+            if git_act is not None and (
+                getattr(git_act, "commits", ())
+                or getattr(git_act, "dirty_files", ())
+                or getattr(git_act, "pushed_refs", ())
+            ):
+                has_git_write_activity = True
+
+        watermark = (
+            int(getattr(ledger, "mutation_count", 0) or 0),
+            len(explicit_files),
+            has_git_write_activity,
+        )
+        if (
+            self._turn_integrity_gate_checked_watermark is not None
+            and watermark == self._turn_integrity_gate_checked_watermark
+            and gui_mutations == 0
+        ):
+            return []
+
+        if gui_mutations > 0 and self._cwd:
+            try:
+                delta = await asyncio.to_thread(
+                    ledger.snapshot_workspace_delta,
+                    self._cwd,
+                    turn_start_ns=self._turn_start_ns or time.time_ns(),
+                    git_start_head=self._turn_git_start_head,
+                    secrets=secrets,
+                    scan_budget_ms=ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS,
+                    git_timeout_s=0.1,
+                    baseline_stats=(self._turn_baseline_stats or None),
+                )
+                raw_candidates.extend(getattr(delta, "discovered_files", ()) or ())
+                delta_git = getattr(delta, "git", None)
+                if delta_git is not None and (
+                    getattr(delta_git, "commits", ())
+                    or getattr(delta_git, "dirty_files", ())
+                    or getattr(delta_git, "pushed_refs", ())
+                ):
+                    has_git_write_activity = True
+            except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
+                logger.debug("integrity gate workspace delta scan failed", exc_info=True)
+            if self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            ):
+                return []
+
+        if not raw_candidates and not has_git_write_activity:
+            return []
+
+        from local_operator.harness.verifier import MAX_REQUEST_CHARS
+
+        request_text = (
+            self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            if raw_candidates
+            else ""
+        )
+        scratchpad_dir = self._scratchpad_dir()
+        candidate_entries: list[tuple[str, Path]] = []
+        seen_real: set[str] = set()
+        for raw_path in raw_candidates:
+            allow_templates = raw_path in explicit_set and _is_xdg_template_explicitly_requested(
+                raw_path, request_text
+            )
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=allow_templates,
+            )
+            if resolved is None:
+                continue
+            try:
+                key = os.path.realpath(str(resolved))
+            except OSError:
+                key = str(resolved)
+            if key in seen_real:
+                continue
+            seen_real.add(key)
+            candidate_entries.append((raw_path, resolved))
+
+        if not candidate_entries and not has_git_write_activity:
+            self._turn_integrity_gate_checked_watermark = watermark
+            return []
+
+        cwd_path = Path(self._cwd).expanduser() if self._cwd else None
+        raw_pre_fps = getattr(ledger, "pre_mutation_fingerprints", None)
+        pre_fingerprints: dict[str, Any] = (
+            dict(raw_pre_fps) if isinstance(raw_pre_fps, Mapping) else {}
+        )
+        raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
+        pre_mutation_backups: dict[str, Path] = (
+            {str(k): Path(v) for k, v in raw_pre_backups.items()}
+            if isinstance(raw_pre_backups, Mapping)
+            else {}
+        )
+        extra_git_probe_dirs: list[Path] = []
+        extra_git_mutated_paths: list[Path] = []
+        seen_mut_real: set[str] = set()
+        for raw_mut in raw_candidates:
+            if not isinstance(raw_mut, str) or not raw_mut.strip():
+                continue
+            try:
+                mc = Path(raw_mut.strip()).expanduser()
+                if not mc.is_absolute() and cwd_path is not None:
+                    mc = cwd_path / mc
+                if not mc.is_file():
+                    continue
+                real_mut = os.path.realpath(str(mc))
+            except OSError:
+                continue
+            if real_mut in seen_mut_real:
+                continue
+            seen_mut_real.add(real_mut)
+            extra_git_mutated_paths.append(Path(real_mut))
+
+        if has_git_write_activity:
+            # Never feed read-only ``source_files_read`` into git repo probing;
+            # only probe repos observed in git-write bash commands (retained in
+            # ``_turn_git_write_probe_dirs`` across non-git eviction) plus any
+            # fallback ``mutating_commands`` entries.
+            seen_probe: set[str] = set()
+            for probe in (
+                *self._turn_git_write_probe_dirs,
+                *_extract_git_probe_dirs_from_commands(
+                    getattr(ledger, "mutating_commands", ()) or (),
+                    cwd=cwd_path,
+                ),
+            ):
+                key = str(probe)
+                if key not in seen_probe:
+                    seen_probe.add(key)
+                    extra_git_probe_dirs.append(probe)
+
+        effective_git_start_head = self._turn_git_start_head or getattr(
+            ledger, "git_start_head", None
+        )
+        source_files_read = tuple(getattr(ledger, "source_files_read", ()) or ())
+        baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        final_text = self._last_turn_assistant_text() or ""
+        try:
+            integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
+                _run_step225_checks_sync,
+                candidate_entries=candidate_entries,
+                cwd=cwd_path,
+                pre_fingerprints=pre_fingerprints,
+                has_git_write_activity=has_git_write_activity,
+                git_start_head=effective_git_start_head,
+                extra_git_probe_dirs=extra_git_probe_dirs,
+                subdir_git_start_heads=dict(self._turn_subdir_git_start_heads),
+                turn_start_ns=self._turn_start_ns,
+                extra_git_mutated_paths=extra_git_mutated_paths,
+                source_files_read=source_files_read,
+                baseline_stats=baseline_stats,
+                request_text=request_text,
+                final_text=final_text,
+                pre_mutation_backups=pre_mutation_backups,
+            )
+        except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
+            logger.debug("artifact integrity check failed; failing open", exc_info=True)
+            return []
+
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            return []
+
+        blocking_findings: list[Any] = []
+        seen_findings: set[tuple[str, str, str]] = set()
+        for finding in (*integrity_blocking, *struct_blocking, *git_blocking):
+            dedup_key = (
+                str(getattr(finding, "code", "")),
+                str(getattr(finding, "path", "")),
+                str(getattr(finding, "location", "")),
+            )
+            if dedup_key in seen_findings:
+                continue
+            seen_findings.add(dedup_key)
+            blocking_findings.append(finding)
+
+        if not blocking_findings:
+            self._turn_integrity_gate_checked_watermark = watermark
+            return []
+
+        if struct_blocking:
+            self._turn_structural_diff_defects += len(struct_blocking)
+            self._structural_diff_defects += len(struct_blocking)
+        if git_blocking:
+            self._turn_git_secret_leak_defects += len(git_blocking)
+            self._git_secret_leak_defects += len(git_blocking)
+
+        from local_operator.harness.artifact_integrity import (
+            compute_step225_repair_budget,
+        )
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.25 in this turn.
+        self._turn_integrity_gate_attempted = True
+        self._integrity_gate_triggered_count += 1
+        defect_summaries = [
+            _format_integrity_defect_summary(f, secrets=secrets, cwd=self._cwd or None)
+            for f in blocking_findings[:ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED]
+        ]
+        self._integrity_gate_defects.extend(defect_summaries)
+
+        gate_max_requests = compute_step225_repair_budget(
+            blocking_findings,
+            base_requests=ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+        )
+        gate_budget = ScopedRequestBudget(
+            gate_max_requests,
+            scope="artifact-integrity-gate",
+        )
+        uninstall = self.install_scoped_request_budget(gate_budget)
+        self._turn_integrity_gate_budget = gate_budget
+        self._turn_integrity_gate_uninstall = uninstall
+        self._turn_in_integrity_gate = True
+        self._turn_integrity_gate_requests = 0
+
+        prompt_text = _build_artifact_integrity_gate_prompt(
+            blocking_findings,
+            secrets=secrets,
+            cwd=self._cwd or None,
+        )
+        return [
+            Message.user(
+                prompt_text,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
+    async def _visual_inspection_continuation(self) -> list[AgentMessage]:
+        """Step 2.30 of ``_guardrail_continuations``: post-mutation visual inspection gate.
+
+        Nudges vision-capable models at most once per turn (``ScopedRequestBudget(6,
+        scope="visual-inspection-gate")``) when an explicitly mutated visual
+        deliverable (or chart-bearing ``.xlsx``/``.xlsm``) was modified AFTER the
+        most recent successful image-returning tool call.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_visual_gate_attempted:
+            self._finalize_active_visual_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        if not self._can_send_verifier_images():
+            return []
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < VISUAL_INSPECTION_GATE_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < VISUAL_INSPECTION_GATE_MIN_USD
+        ):
+            return []
+
+        raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
+        explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
+        if not explicit_files:
+            return []
+        raw_seqs = getattr(ledger, "mutated_file_seqs", None)
+        mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
+        raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
+        explicit_write_file_seqs: Mapping[str, int] = (
+            raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
+        last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+        last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
+
+        from local_operator.harness.artifact_integrity import xlsx_has_charts
+        from local_operator.harness.verifier import MAX_REQUEST_CHARS
+        from local_operator.redaction_shapes import scrub_secrets
+
+        request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+        scratchpad_dir = self._scratchpad_dir()
+        uninspected_paths: list[str] = []
+        seen_real: set[str] = set()
+
+        for raw_path in explicit_files:
+            mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
+            if mutation_seq <= last_img_seq:
+                continue
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=_is_xdg_template_explicitly_requested(raw_path, request_text),
+            )
+            if resolved is None:
+                continue
+            try:
+                st = resolved.stat()
+                if st.st_size <= 0:
+                    continue
+                # If on-disk mtime has not advanced since the last successful
+                # image-returning tool call AND no direct write tool/sink ran
+                # for this path after that visual inspection, a conservatively-
+                # mutating command (e.g. ``python verify.py file.xlsx`` after a
+                # GUI Ctrl+S + screenshot) did not modify the file — skip cleanly.
+                # Requiring ``direct_write_seq <= last_img_seq`` closes the
+                # 1s-coarse-mtime / same-4ms-tick race where an explicit write
+                # immediately after a screenshot has ``st_mtime_ns <= last_img_ns``.
+                direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                if (
+                    last_img_ns > 0
+                    and st.st_mtime_ns <= last_img_ns
+                    and (direct_write_seq is None or int(direct_write_seq) <= last_img_seq)
+                ):
+                    continue
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                continue
+            if real_key in seen_real:
+                continue
+
+            is_visual = _needs_visual_audit(
+                (raw_path,),
+                request_text=request_text,
+                has_final_screen=False,
+                cwd=self._cwd or None,
+                explicit_mutated_files=explicit_files,
+            )
+            if not is_visual and resolved.suffix.lower() in {".xlsx", ".xlsm"}:
+                try:
+                    is_visual = await asyncio.to_thread(xlsx_has_charts, resolved)
+                except Exception:  # noqa: BLE001 — fail open on unreadable workbook
+                    is_visual = False
+                if self._completion_verify_forbidden() or (
+                    self._signal is not None and self._signal.aborted
+                ):
+                    return []
+            if is_visual:
+                seen_real.add(real_key)
+                uninspected_paths.append(
+                    _relative_gate_display_path(resolved, cwd=self._cwd or None)
+                )
+
+        if not uninspected_paths:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        secrets = self._verification_secrets()
+        shown_paths = [
+            scrub_secrets(path_str, secrets)
+            for path_str in uninspected_paths[:VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED]
+        ]
+
+        # Hard 1/turn latch BEFORE installing the scoped budget.
+        self._turn_visual_gate_attempted = True
+        self._visual_gate_triggered_count += 1
+        self._visual_gate_paths.extend(shown_paths)
+
+        visual_budget = ScopedRequestBudget(
+            VISUAL_INSPECTION_GATE_MAX_REQUESTS,
+            scope="visual-inspection-gate",
+        )
+        uninstall = self.install_scoped_request_budget(visual_budget)
+        self._turn_visual_gate_budget = visual_budget
+        self._turn_visual_gate_uninstall = uninstall
+        self._turn_in_visual_gate = True
+        self._turn_visual_gate_requests = 0
+
+        prompt_text = _build_visual_inspection_gate_prompt(shown_paths, secrets=secrets)
+        return [
+            Message.user(
+                prompt_text,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
+    async def _skipped_verification_continuation(self) -> list[AgentMessage]:
+        """Step 2.45 of ``_guardrail_continuations``: laser-precision skipped-verification gate.
+
+        Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.30
+        and before Step 2.5) with a hard 1/turn latch and
+        ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+        scope="skipped-verification-gate")``. Fires ONLY on mutating or GUI
+        turns when the final summary explicitly admits skipping an observable
+        check, stopping on a preview/import dialog, or (in no-ask sessions)
+        abandoning a requested booking/order/payment.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "deterministic":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_skipped_verification_attempted:
+            self._finalize_active_skipped_verification_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
+            or self._visual_gate_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        mutation_count = int(getattr(ledger, "mutation_count", 0) or 0)
+        gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        if mutation_count < 1 and gui_tool_calls < 1:
+            return []
+
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            SKIPPED_VERIFICATION_GATE_MIN_USD,
+            SKIPPED_VERIFICATION_GATE_MIN_WALL_S,
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < SKIPPED_VERIFICATION_GATE_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < SKIPPED_VERIFICATION_GATE_MIN_USD
+        ):
+            return []
+
+        final_text = self._last_turn_assistant_text() or ""
+        if not final_text.strip():
+            return []
+
+        from local_operator.redaction_shapes import scrub_secrets
+
+        secrets = self._verification_secrets()
+        scrubbed_final_text = scrub_secrets(final_text, secrets)
+        snippets = detect_skipped_verification_admissions(
+            scrubbed_final_text,
+            no_ask=self._is_no_ask_session(),
+        )
+        if not snippets:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.45 in this turn.
+        self._turn_skipped_verification_attempted = True
+        scrubbed_snippets = [scrub_secrets(snippet, secrets) for snippet in snippets]
+        self._skipped_verification_triggered = True
+        self._skipped_verification_snippets.extend(scrubbed_snippets)
+
+        skipped_budget = ScopedRequestBudget(
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            scope="skipped-verification-gate",
+        )
+        uninstall = self.install_scoped_request_budget(skipped_budget)
+        self._turn_skipped_verification_budget = skipped_budget
+        self._turn_skipped_verification_uninstall = uninstall
+        self._turn_in_skipped_verification = True
+        self._turn_skipped_verification_requests = 0
+
+        return [
+            Message.user(
+                build_skipped_verification_prompt(scrubbed_snippets),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
+    async def _self_confession_continuation(self) -> list[AgentMessage]:
+        """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix.
+
+        Runs immediately before the cold fresh-context Critic (Step 3) on clean
+        workspace turns when completion verification is active (``mode != "off"``).
+        Scans the draft final answer locally via :func:`extract_caveat_snippets`
+        (zero LLM calls on clean drafts) and, only when the model explicitly
+        confesses an unresolved fixable gap, pushes ONE warm in-session fix turn
+        bounded by ``ScopedRequestBudget(SELF_CONFESSION_FIX_MAX_REQUESTS,
+        scope="self-confession-fix")`` before handing the updated draft to Step 3.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy == "deterministic":
+            # Deterministic strategy runs the local precision gates (Steps 2.25
+            # + 2.30 + 2.45) rather than the broader Step 2.5 caveat fixer.
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_warm_verify_ran:
+            # Never re-fire Step 2.5 on Step 2.75's own closing caveats.
+            return []
+        if self._turn_self_confession_fix_attempted:
+            self._finalize_active_self_confession_fix()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            # Step 2.5 only runs BEFORE Step 3 Round 1 and must never fire
+            # after Step 3 Critic has started/repaired/hard-latched or stack
+            # a second ScopedRequestBudget on top of an active budget.
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s) or remaining_wall_s < SELF_CONFESSION_FIX_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < SELF_CONFESSION_FIX_MIN_USD
+        ):
+            return []
+
+        final_text = self._last_turn_assistant_text() or ""
+        if not final_text.strip():
+            return []
+
+        from local_operator.harness.completion_gate import (
+            build_self_confession_fix_prompt,
+            extract_caveat_snippets,
+        )
+        from local_operator.redaction_shapes import scrub_secrets
+
+        # Scrub secrets BEFORE extracting/truncating snippets so a secret value
+        # or credential shape straddling the 500-char boundary can never leak
+        # an unredacted prefix into telemetry or the warm fix prompt.
+        secrets = self._verification_secrets()
+        scrubbed_final_text = scrub_secrets(final_text, secrets)
+        snippets = extract_caveat_snippets(scrubbed_final_text)
+        if not snippets:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Latch 1/turn BEFORE installing the scoped budget so any subsequent
+        # error, abort, or yield never re-enters Step 2.5 in this turn.
+        self._turn_self_confession_fix_attempted = True
+        # Defense-in-depth post-extract scrub pass.
+        scrubbed_snippets = [scrub_secrets(snippet, secrets) for snippet in snippets]
+        self._self_confession_fix_triggered = True
+        self._self_confession_fix_snippets.extend(scrubbed_snippets)
+
+        fix_budget = ScopedRequestBudget(
+            SELF_CONFESSION_FIX_MAX_REQUESTS,
+            scope="self-confession-fix",
+        )
+        uninstall = self.install_scoped_request_budget(fix_budget)
+        self._turn_self_confession_fix_budget = fix_budget
+        self._turn_self_confession_fix_uninstall = uninstall
+        self._turn_in_self_confession_fix = True
+        self._turn_self_confession_fix_requests = 0
+
+        return [
+            Message.user(
+                build_self_confession_fix_prompt(scrubbed_snippets),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
+    def _handle_active_warm_verify_yield(self) -> list[AgentMessage]:
+        """Finalize Step 2.75 or issue its 1-time zero-tool anti-rubber-stamp nudge."""
+        ledger = self._turn_artifact_ledger
+        step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
+        new_tool_calls = max(0, step_seq - self._turn_warm_verify_start_step_seq)
+        self._turn_warm_verify_tool_calls = max(self._turn_warm_verify_tool_calls, new_tool_calls)
+
+        budget = self._turn_warm_verify_budget
+        if budget is not None:
+            max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+            used_reqs = max(int(getattr(budget, "used", 0) or 0), self._turn_warm_verify_requests)
+            budget_remaining = max(0, max_reqs - used_reqs)
+        else:
+            budget_remaining = 0
+
+        if (
+            new_tool_calls == 0
+            and not self._turn_warm_verify_nudge_sent
+            # ScopedRequestBudget(N>=3) reserves the final request at
+            # ``used >= N - 1`` (remaining <= 1), so ``remaining == 2`` leaves
+            # only the reserved handoff slot and would refuse the tool call
+            # this nudge demands. Require >= 3 for >= 1 tool call + final reply.
+            and budget_remaining >= 3
+            and self._completion_turn_ended_cleanly()
+        ):
+            from local_operator.harness.completion_gate import (
+                WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD,
+                WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+                build_warm_audit_tool_nudge_prompt,
+            )
+
+            remaining_wall_s = self._remaining_wall_s()
+            remaining_usd = self._remaining_usd()
+            wall_ok = remaining_wall_s is None or (
+                math.isfinite(remaining_wall_s)
+                and remaining_wall_s >= WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S
+            )
+            usd_ok = remaining_usd is None or (
+                math.isfinite(remaining_usd)
+                and remaining_usd >= WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD
+            )
+            if wall_ok and usd_ok:
+                self._turn_warm_verify_nudge_sent = True
+                self._warm_verify_nudge_sent = True
+                has_visual = bool(
+                    ledger is not None
+                    and (
+                        int(getattr(ledger, "gui_tool_calls", 0) or 0) > 0
+                        or bool(getattr(ledger, "visual_deliverables", ()))
+                    )
+                )
+                return [
+                    Message.user(
+                        build_warm_audit_tool_nudge_prompt(has_visual_surface=has_visual),
+                        provider_payload={RENDERED_INJECTION_KEY: True},
+                    )
+                ]
+
+        self._finalize_active_warm_verify()
+        return []
+
+    async def _warm_adversarial_verify_continuation(self) -> list[AgentMessage]:
+        """Step 2.75 of ``_guardrail_continuations``: adaptive warm adversarial verification.
+
+        Runs at most once per turn (hard 1/turn latch) ONLY when
+        ``mode != "off"``, ``strategy == "verified"``, workspace tools are
+        present, the turn ended cleanly with no active scoped request budget,
+        and :func:`should_run_warm_adversarial_verify` approves (substantive
+        mutating turn: ``>= 12`` executed tool calls, ``>= 60s`` elapsed,
+        ``>= 1`` mutation, and sufficient wall/USD headroom).
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "verified":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_warm_verify_ran:
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+
+        from local_operator.harness.completion_gate import (
+            WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
+            WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S,
+            build_warm_adversarial_verify_prompt,
+            should_run_warm_adversarial_verify,
+        )
+
+        if self._turn_start_monotonic > 0.0:
+            turn_elapsed_s = max(0.0, time.monotonic() - self._turn_start_monotonic)
+        elif self._turn_start_ns > 0:
+            turn_elapsed_s = max(0.0, (time.time_ns() - self._turn_start_ns) / 1e9)
+        else:
+            turn_elapsed_s = 0.0
+
+        raw_remaining_wall = self._remaining_wall_s()
+        effective_remaining_wall = (
+            raw_remaining_wall
+            if raw_remaining_wall is not None
+            else (WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_WALL_S + 1.0)
+        )
+        remaining_usd = self._remaining_usd()
+        aborted = bool(self._signal is not None and self._signal.aborted)
+
+        if not should_run_warm_adversarial_verify(
+            executed_tool_calls=self._turn_executed_tool_calls,
+            turn_elapsed_s=turn_elapsed_s,
+            mutation_count=int(getattr(ledger, "mutation_count", 0) or 0),
+            remaining_wall_s=effective_remaining_wall,
+            remaining_usd=remaining_usd,
+            already_ran=self._turn_warm_verify_ran,
+            aborted=aborted,
+        ):
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.75 in this turn.
+        self._turn_warm_verify_ran = True
+        self._warm_verify_triggered = True
+        self._turn_warm_verify_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+        self._turn_warm_verify_nudge_sent = False
+
+        verify_budget = ScopedRequestBudget(
+            WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
+            scope="warm-adversarial-verify",
+        )
+        uninstall = self.install_scoped_request_budget(verify_budget)
+        self._turn_warm_verify_budget = verify_budget
+        self._turn_warm_verify_uninstall = uninstall
+        self._turn_in_warm_verify = True
+        self._turn_warm_verify_requests = 0
+        self._turn_warm_verify_tool_calls = 0
+
+        return [
+            Message.user(
+                build_warm_adversarial_verify_prompt(),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
+    async def _completion_verification_continuation(self) -> list[AgentMessage]:
+        """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check.
+
+        Runs ONLY after ``_todo_continuation``, ``_project_continuation``, and
+        Step 2.5 ``_self_confession_continuation`` return ``[]``, with at most
+        TWO rounds per turn (hard-latched):
+
+        * **Round 1:** Runs when :func:`should_verify_completion` approves
+          (activating Gen 12 simple-task skip gates ``auto-simple-verified`` and
+          ``auto-simple-qa`` before any disk delta scan), using
+          :data:`CRITIC_V5_LIMITS` (5 cmds / 0 local / 8 reqs / 135 s),
+          ``allow_minor_unverified=True``, mandatory
+          ``required_modalities={"image"}`` whenever ``needs_visual_audit`` holds
+          (genuine non-empty strict visual deliverables or visual-cued Office
+          deliverables, with automatic graceful relaxation when host preview
+          renderers are unavailable), surgical adaptive effort, 3-tier Worker
+          Source-Evidence Dossier (with ``local_source_paths`` excluded from
+          Tier 2/3), ``submit_verdict`` + ``stop_when`` zero-waste termination,
+          and ``frame:final_screen`` ONLY on GUI/app-launch turns. Challenges on
+          ``FAIL`` verdicts with concrete ``UNMET`` items using
+          ``strict_evidence_repair=True``, forwarding up to 2 Critic-cited
+          ``verdict.unmet_images`` directly into the repair prompt
+          (``ScopedRequestBudget(10, scope="verifier-repair")``) and, only when
+          ``completion_challenge_on_inconclusive=True`` is explicitly opted in,
+          on evidenced Round-1 ``INCONCLUSIVE`` verdicts with concrete
+          ``UNVERIFIED`` items.
+        * **Selective Round 2:** Fires after a Round-1 ``FAIL`` repair ONLY when
+          ``r1_is_visual`` OR ``len(r1_unmet) >= 2`` OR the worker's post-repair
+          final draft still confesses a caveat (``detect_self_reported_caveats``),
+          provided the repair did not exhaust its budget, the turn ended cleanly,
+          and remaining budgets satisfy ``remaining_wall_s >= 75.0`` and
+          ``remaining_usd >= 0.30`` (when caps are set). Uses
+          :data:`CRITIC_V4_RECHECK_LIMITS` (2 cmds / 4 reqs / 45 s), scopes the
+          prompt strictly to Round 1's ``UNMET`` items, and if still ``FAIL``
+          triggers at most ONE final bounded strategy-change repair
+          (``is_round_two=True``,
+          ``ScopedRequestBudget(6, scope="verifier-repair-r2")``) before hard
+          latching so the turn still emits a single ``AgentEndEvent``.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy in ("verified", "deterministic"):
+            return []
+        from local_operator.harness.completion_gate import detect_self_reported_caveats
+        from local_operator.harness.verifier import (
+            COMPLETION_RECHECK_MIN_USD,
+            COMPLETION_RECHECK_MIN_WALL_S,
+            COMPLETION_REPAIR_MAX_REQUESTS,
+            COMPLETION_REPAIR_R2_MAX_REQUESTS,
+            COMPLETION_UNVERIFIED_MAX_REQUESTS,
+            COMPLETION_VERIFY_MAX_ROUNDS,
+            CRITIC_V4_RECHECK_LIMITS,
+            CRITIC_V5_LIMITS,
+            MAX_REQUEST_CHARS,
+            VerifierLimits,
+            build_unverified_verification_challenge,
+            build_verdict_challenge,
+            is_visual_unmet_finding,
+            should_challenge_inconclusive_verdict,
+            should_escalate_critic_effort,
+            should_verify_completion,
+            summarize_verdict_findings,
+            unmet_requirements,
+            unverified_requirements,
+        )
+
+        if self._turn_completion_rounds >= COMPLETION_VERIFY_MAX_ROUNDS:
+            return []
+
+        is_round_2 = self._turn_completion_rounds == 1
+        has_workspace = self.has_workspace_tools()
+        final_text = self._last_turn_assistant_text()
+        remaining_wall_s = self._remaining_wall_s()
+        remaining_usd = self._remaining_usd()
+        caveats: list[str] = []
+
+        if is_round_2:
+            if (
+                self._completion_verification_strategy != "critic"
+                or not self._turn_completion_recheck_eligible
+            ):
+                return []
+            # Hard-latch Round 2 BEFORE any await so errors, cancellations, or
+            # the post-R2 repair yield can never trigger a 3rd verification round.
+            self._turn_completion_recheck_eligible = False
+            self._turn_completion_rounds = COMPLETION_VERIFY_MAX_ROUNDS
+            r1_unmet = self._turn_completion_r1_unmet
+            r1_is_visual = self._turn_completion_r1_is_visual
+            # Uninstall Round-1 repair budget BEFORE launching Round-2 child so
+            # Round 2 is never charged against Round 1's parent repair budget,
+            # and fold Round 1's repair telemetry onto Round 1's verdict row.
+            repair_exhausted = self._finalize_active_completion_repair()
+            if repair_exhausted or not self._completion_turn_ended_cleanly():
+                return []
+            if not r1_unmet:
+                return []
+            # Gen 12 Selective Round-2 Recheck: fire Round 2 ONLY on visual UNMET,
+            # >=2 UNMET defects in Round 1, or a post-repair self-reported caveat.
+            caveats = detect_self_reported_caveats(final_text or "")
+            if not (r1_is_visual or len(r1_unmet) >= 2 or bool(caveats)):
+                return []
+            if remaining_wall_s is not None and (
+                not math.isfinite(remaining_wall_s)
+                or remaining_wall_s < COMPLETION_RECHECK_MIN_WALL_S
+            ):
+                return []
+            if remaining_usd is not None and (
+                not math.isfinite(remaining_usd) or remaining_usd < COMPLETION_RECHECK_MIN_USD
+            ):
+                return []
+            round_num = 2
+            trigger_reason = "recheck-round-2"
+            base_limits = CRITIC_V4_RECHECK_LIMITS
+        else:
+            clean_end = self._completion_turn_ended_cleanly()
+            pre_ledger = self._turn_artifact_ledger
+            mutation_count = (
+                int(getattr(pre_ledger, "mutation_count", 0)) if pre_ledger is not None else 0
+            )
+            pre_mutated_files = (
+                tuple(getattr(pre_ledger, "mutated_files", ()) or ())
+                if pre_ledger is not None
+                else ()
+            )
+            pre_guardrail_blocks = (
+                len(getattr(pre_ledger, "guardrail_blocks", ()) or ())
+                if pre_ledger is not None
+                else 0
+            )
+            pre_post_mutation_reads = (
+                int(getattr(pre_ledger, "post_mutation_read_checks", 0) or 0)
+                if pre_ledger is not None
+                else 0
+            )
+            pre_request_text = (
+                self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+                if pre_mutated_files
+                else ""
+            )
+            pre_needs_visual_audit = (
+                _needs_visual_audit(
+                    pre_mutated_files,
+                    request_text=pre_request_text,
+                    has_final_screen=False,
+                    cwd=self._cwd or None,
+                )
+                if pre_mutated_files
+                else False
+            )
+            should_run, trigger_reason = should_verify_completion(
+                mode=self._completion_verification_mode,
+                already_attempted=self._turn_completion_verified,
+                clean_turn_end=clean_end,
+                has_workspace=has_workspace,
+                mutation_count=mutation_count,
+                turn_tool_calls=self._turn_executed_tool_calls,
+                final_text=final_text,
+                remaining_wall_s=remaining_wall_s,
+                remaining_usd=remaining_usd,
+                mutated_file_count=len(pre_mutated_files),
+                needs_visual_audit=pre_needs_visual_audit,
+                guardrail_blocks=pre_guardrail_blocks,
+                post_mutation_read_checks=pre_post_mutation_reads,
+            )
+            if not should_run:
+                self._completion_verification_skip_reason = trigger_reason
+                return []
+            self._completion_verification_skip_reason = None
+            caveats = detect_self_reported_caveats(final_text or "")
+            # Latch Round 1 BEFORE any await so errors, cancellations, or non-R2
+            # repair yields can never re-enter Round 1 in this turn.
+            self._turn_completion_verified = True
+            self._turn_completion_rounds = 1
+            round_num = 1
+            r1_unmet = ()
+            r1_is_visual = False
+            base_limits = CRITIC_V5_LIMITS
+
+        from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+        from local_operator.harness.request_admission import ScopedRequestBudget
+        from local_operator.harness.verifier_evidence import (
+            Modality,
+            VerifierEvidence,
+            VerifierEvidenceItem,
+        )
+        from local_operator.harness.verifier_tools import build_local_verifier_inspector
+        from local_operator.tools.shell_env import provider_credential_names
+
+        secrets = self._verification_secrets()
+        ledger = self._ensure_turn_artifact_ledger()
+        if has_workspace and self._cwd:
+            try:
+                await asyncio.to_thread(
+                    ledger.snapshot_workspace_delta,
+                    self._cwd,
+                    turn_start_ns=self._turn_start_ns or time.time_ns(),
+                    git_start_head=self._turn_git_start_head,
+                    secrets=secrets,
+                )
+            except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
+                logger.debug("workspace delta snapshot failed", exc_info=True)
+
+        gui_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        has_gui_app_launch = bool(getattr(ledger, "has_gui_app_launch", False))
+        has_localhost_url = bool(getattr(ledger, "has_localhost_url", False))
+        open_tabs: list[dict[str, str]] = []
+        # Gate CDP tab pre-listing on ``has_workspace and self._cwd`` (matching
+        # ``build_local_verifier_inspector`` below) so no-workspace sessions in
+        # ``mode="on"`` never probe loopback CDP or advertise ``browser_inspect``
+        # when no inspector host tool is attached.
+        if (
+            has_workspace
+            and bool(self._cwd)
+            and (gui_calls > 0 or has_gui_app_launch or has_localhost_url)
+        ):
+            from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
+
+            try:
+                open_tabs = await asyncio.to_thread(
+                    fetch_loopback_cdp_tabs,
+                    timeout_s=1.0,
+                    secrets=secrets,
+                )
+            except Exception:  # noqa: BLE001 — CDP tab pre-listing fails open
+                logger.debug("loopback CDP tab snapshot failed", exc_info=True)
+                open_tabs = []
+
+        artifact_manifest = ledger.render_manifest(
+            secrets=secrets,
+            todo_state=self._format_todo_state_for_manifest(),
+            open_browser_tabs=open_tabs or None,
+        )
+
+        # Gen 13 default strategy: Fresh-Context Full-Capability Independent
+        # Finisher (1-round hard latch; instant rollback via strategy="critic").
+        if self._completion_verification_strategy == "finisher":
+            from local_operator.harness.finisher import (
+                QA_FINISHER_UPDATE_PAYLOAD_KEY,
+                FinisherLimits,
+                resolve_finisher_effort,
+            )
+            from local_operator.redaction_shapes import scrub_secrets
+
+            self._turn_completion_recheck_eligible = False
+            base_request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            mutated_files = tuple(getattr(ledger, "mutated_files", ()) or ())
+            raw_explicit = getattr(ledger, "explicit_mutated_files", None)
+            explicit_mutated_files = tuple(raw_explicit) if raw_explicit is not None else None
+            raw_sources = tuple(getattr(ledger, "source_files_read", ()) or ())
+            ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
+            has_local_visual_deliverables = _needs_visual_audit(
+                mutated_files,
+                request_text=base_request_text,
+                has_final_screen=False,
+                cwd=self._cwd or None,
+                explicit_mutated_files=explicit_mutated_files,
+            )
+            needs_visual_audit = has_local_visual_deliverables
+            can_send_images = self._can_send_verifier_images()
+
+            # Capture ``final_screen`` ONLY on GUI/browser or GUI app-launch turns
+            # (matching Critic v5) — never on pure CLI/code/file turns.
+            captured_final_screen: ImageContent | None = None
+            if (
+                self._completion_screenshot_provider is not None
+                and can_send_images
+                and (gui_calls > 0 or has_gui_app_launch)
+            ):
+                captured_final_screen = await self._invoke_completion_screenshot_provider()
+
+            parent_effort = getattr(self._model, "reasoning_effort", None) or getattr(
+                self._model, "reasoning_default_effort", None
+            )
+            configured_effort = self._completion_verification_effort
+            if configured_effort == "adaptive":
+                finisher_effort: str | None = resolve_finisher_effort(
+                    parent_effort=parent_effort,
+                    has_unresolved_caveats=bool(caveats),
+                    guardrail_blocks=len(getattr(ledger, "guardrail_blocks", ()) or ()),
+                )
+            elif configured_effort is None:
+                parent_norm = str(parent_effort or "").strip().lower()
+                finisher_effort = "high" if parent_norm in ("xhigh", "max") else None
+            else:
+                cfg_norm = str(configured_effort).strip().lower()
+                finisher_effort = "high" if cfg_norm in ("xhigh", "max") else cfg_norm
+
+            base_max_req = max(1, int(self._completion_finisher_max_requests))
+            base_wall = float(self._completion_finisher_wall_s)
+            effective_wall = (
+                min(base_wall, max(30.0, remaining_wall_s - 30.0))
+                if remaining_wall_s is not None and math.isfinite(remaining_wall_s)
+                else base_wall
+            )
+            effective_finisher_limits = FinisherLimits(
+                max_requests=base_max_req,
+                mutating_cutoff_reserve=min(2, base_max_req),
+                wall_s=effective_wall,
+            )
+            irreversible_detected = _has_irreversible_signals(base_request_text, final_text or "")
+
+            try:
+                finisher_result = await self.run_completion_finisher(
+                    request=base_request_text,
+                    claim=final_text,
+                    artifact_manifest=artifact_manifest or None,
+                    limits=effective_finisher_limits,
+                    reasoning_effort=finisher_effort,
+                    needs_visual_audit=needs_visual_audit,
+                    has_local_visual_deliverables=has_local_visual_deliverables,
+                    final_screen=captured_final_screen,
+                    local_source_paths=raw_sources,
+                    irreversible_signals_detected=irreversible_detected,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — fail open so finisher errors never break a turn
+                logger.debug("completion finisher failed; failing open", exc_info=True)
+                return []
+
+            aborted_during_check = self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            )
+            finisher_record: dict[str, Any] = {
+                **finisher_result.as_record(),
+                "trigger_reason": trigger_reason,
+                "needs_visual_audit": needs_visual_audit,
+                "has_local_visual_deliverables": has_local_visual_deliverables,
+                "mutated_files_sample": [scrub_secrets(p, secrets) for p in mutated_files[:5]],
+                "ledger_mutation_count": ledger_mutation_count,
+                "todo_calls": self._turn_todo_calls,
+                "challenge_kind": None,
+            }
+            self._completion_verification_finisher_runs.append(finisher_record)
+
+            if aborted_during_check:
+                return []
+
+            updated_response = finisher_result.updated_final_response.strip()
+            if finisher_result.outcome in ("fixed", "blocked_irreversible") and updated_response:
+                # Emit ONE synthetic assistant update at the loop's clean yield
+                # boundary (usage=None, zero extra warm-parent LLM turns).
+                self._turn_pending_finisher_update = Message.assistant(
+                    text=updated_response,
+                    stop_reason="stop",
+                    provider_payload={QA_FINISHER_UPDATE_PAYLOAD_KEY: True},
+                )
+                return []
+
+            if (
+                finisher_result.mode == "audit_only"
+                and finisher_result.outcome == "needs_fix"
+                and finisher_result.unfixed_risks
+            ):
+                # Interactive audit_only handoff: return ONE concise warm
+                # challenge so the interactive parent can propose targeted fixes
+                # through the user's normal approval UI.
+                finisher_record["challenge_kind"] = "finisher_needs_fix"
+                challenge_text = _build_finisher_needs_fix_challenge(finisher_result)
+                return [
+                    Message.user(
+                        challenge_text,
+                        provider_payload={RENDERED_INJECTION_KEY: True},
+                    )
+                ]
+
+            return []
+
+        effective_limits = base_limits
+        if remaining_wall_s is not None and (remaining_wall_s - 30.0) < base_limits.wall_s:
+            clamped_wall = max(10.0, min(base_limits.wall_s, remaining_wall_s - 30.0))
+            effective_limits = VerifierLimits(
+                max_commands=base_limits.max_commands,
+                local_tool_allowance=base_limits.local_tool_allowance,
+                max_requests=base_limits.request_budget,
+                wall_s=clamped_wall,
+            )
+
+        excluded_env = frozenset(provider_credential_names()) | self._completion_excluded_env_names
+        host_tools: list[AgentTool] = []
+        if has_workspace and self._cwd:
+            host_tools.append(
+                build_local_verifier_inspector(
+                    cwd=Path(self._cwd),
+                    excluded_env_names=excluded_env,
+                    secrets=secrets,
+                    deadline=time.monotonic() + float(effective_limits.wall_s),
+                )
+            )
+
+        can_send_images = self._can_send_verifier_images()
+        # Attach ``frame:final_screen`` ONLY on GUI/browser turns, GUI app-launch
+        # turns, or visual Round-2 rechecks — never on pure CLI/code/file turns.
+        evidence_items: list[VerifierEvidenceItem] = []
+        captured_final_screen: ImageContent | None = None
+        if (
+            self._completion_screenshot_provider is not None
+            and can_send_images
+            and (gui_calls > 0 or has_gui_app_launch or (is_round_2 and r1_is_visual))
+        ):
+            captured_final_screen = await self._invoke_completion_screenshot_provider()
+            if captured_final_screen is not None:
+                evidence_items.append(
+                    VerifierEvidenceItem(
+                        evidence_id="frame:final_screen",
+                        content=captured_final_screen,
+                        label="Final desktop screenshot",
+                    )
+                )
+
+        if is_round_2:
+            listed_unmet = "\n".join(f"{idx}. {item}" for idx, item in enumerate(r1_unmet, 1))
+            recheck_prefix = (
+                "ROUND-2 UNMET-ONLY RECHECK: Verify ONLY whether the worker's repair "
+                "resolved each previously UNMET item listed below (do NOT re-audit "
+                "unrelated already-passing requirements; emit one JSON row per listed item):\n"
+                f"{listed_unmet}\n\n"
+                "Original user request (reference for exact values/constraints "
+                "of the items above):\n"
+            )
+            base_request_text = self._verification_request_context(
+                max_chars=max(2_000, MAX_REQUEST_CHARS - len(recheck_prefix))
+            )
+            request_text = f"{recheck_prefix}{base_request_text}"
+            verify_label = "Verify completion (round 2 recheck)"
+        else:
+            base_request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            request_text = base_request_text
+            verify_label = "Verify completion"
+
+        mutated_files = tuple(getattr(ledger, "mutated_files", ()) or ())
+        if is_round_2:
+            # Round 2 audits only Round 1's UNMET items, so require visual
+            # image modality iff Round 1's UNMET defect(s) were visual.
+            needs_visual_audit = bool(r1_is_visual)
+        else:
+            needs_visual_audit = _needs_visual_audit(
+                mutated_files,
+                request_text=base_request_text,
+                has_final_screen=captured_final_screen is not None,
+                cwd=self._cwd or None,
+            )
+
+        required_modalities: frozenset[Modality] = (
+            frozenset({"image"})
+            if (
+                needs_visual_audit
+                and can_send_images
+                and (captured_final_screen is not None or _host_tools_can_render_images(host_tools))
+            )
+            else frozenset()
+        )
+
+        typed_evidence = VerifierEvidence(
+            items=tuple(evidence_items),
+            required_modalities=required_modalities,
+            allow_minor_unverified=True,
+        )
+
+        # Resolve Critic effort with strict same-model parity:
+        # - "adaptive" Round 1 -> "medium" on routine single-file checks, None
+        #   (inherit parent effort) when any Gen 11 risk signal fires.
+        # - "adaptive" Round 2 -> "low" on a single non-visual UNMET, "medium"
+        #   on visual or multi-item UNMETs (fast/cheap targeted recheck).
+        # - Explicit pins ("low"/"medium"/"high") and None/"inherit" are honored verbatim.
+        ledger_mutation_count = int(getattr(ledger, "mutation_count", 0))
+        # Count distinct external sources read (excluding mutated deliverables the
+        # worker merely read back to verify its own edits) so routine 1-source ->
+        # 1-output + read-back turns stay at ``medium`` instead of falsely
+        # triggering multi-source cross-check escalation.
+        mutated_set = set(mutated_files)
+        raw_sources = tuple(getattr(ledger, "source_files_read", ()) or ())
+        source_count = sum(1 for p in raw_sources if p not in mutated_set)
+        mutated_count = len(mutated_files)
+        post_mutation_read_checks = int(getattr(ledger, "post_mutation_read_checks", 0) or 0)
+        open_tab_count = len(open_tabs)
+        configured_effort = self._completion_verification_effort
+        if configured_effort == "adaptive":
+            if is_round_2:
+                resolved_effort: str | None = (
+                    "low" if (len(r1_unmet) == 1 and not r1_is_visual) else "medium"
+                )
+            else:
+                escalate = should_escalate_critic_effort(
+                    mutation_count=ledger_mutation_count,
+                    turn_tool_calls=self._turn_executed_tool_calls,
+                    caveats=bool(caveats),
+                    guardrail_blocks=len(getattr(ledger, "guardrail_blocks", ()) or ()),
+                    needs_visual_audit=needs_visual_audit,
+                    source_count=source_count,
+                    mutated_count=mutated_count,
+                    post_mutation_read_checks=post_mutation_read_checks,
+                    gui_tool_calls=gui_calls,
+                    open_tab_count=open_tab_count,
+                )
+                resolved_effort = None if escalate else "medium"
+        else:
+            resolved_effort = configured_effort
+        critic_effort_resolved = "inherit" if resolved_effort is None else str(resolved_effort)
+
+        try:
+            verdict = await self.verify_completion(
+                request=request_text,
+                claim=final_text,
+                artifact_manifest=artifact_manifest or None,
+                host_tools=host_tools,
+                typed_evidence=typed_evidence,
+                limits=effective_limits,
+                reasoning_effort=resolved_effort,
+                label=verify_label,
+                local_source_paths=raw_sources,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — fail open so verifier errors never break a turn
+            logger.debug("completion verification failed; failing open", exc_info=True)
+            return []
+
+        unmet_items = unmet_requirements(verdict.findings) if verdict.status == "FAIL" else []
+        unverified_items = (
+            unverified_requirements(verdict.findings) if verdict.status == "INCONCLUSIVE" else []
+        )
+        unmet_count, met_count, unverified_count, summary = summarize_verdict_findings(
+            verdict.findings
+        )
+        verifier_cost = self._verdict_cost_usd(verdict)
+        aborted_during_check = self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        )
+        should_repair = not aborted_during_check and verdict.status == "FAIL" and bool(unmet_items)
+        remaining_wall_after = self._remaining_wall_s()
+        remaining_usd_after = self._remaining_usd()
+        should_unverified_check = (
+            self._completion_challenge_on_inconclusive
+            and not should_repair
+            and not aborted_during_check
+            and should_challenge_inconclusive_verdict(
+                verdict,
+                unverified_items=unverified_items,
+                is_round_2=is_round_2,
+                remaining_wall_s=remaining_wall_after,
+                remaining_usd=remaining_usd_after,
+            )
+        )
+        challenge_kind: str | None = (
+            "fail_repair"
+            if should_repair
+            else ("inconclusive_verify" if should_unverified_check else None)
+        )
+        # Filter Critic-cited UNMET images first so empty/invalid payloads are
+        # never forwarded or counted, and so a FAIL whose UNMET row cited an
+        # image (even without visual keywords in prose) marks ``is_visual_unmet``
+        # for Round-2 visual modality and effort preservation.
+        valid_unmet_images: tuple[ImageContent, ...] = (
+            tuple(
+                img
+                for img in (getattr(verdict, "unmet_images", ()) or ())
+                if isinstance(img, ImageContent) and bool((img.data or "").strip())
+            )[:2]
+            if should_repair
+            else ()
+        )
+        valid_final_screen: ImageContent | None = (
+            captured_final_screen
+            if isinstance(captured_final_screen, ImageContent)
+            and bool((captured_final_screen.data or "").strip())
+            else None
+        )
+        is_visual_unmet = bool(
+            should_repair
+            and (bool(valid_unmet_images) or is_visual_unmet_finding(verdict.findings, unmet_items))
+        )
+
+        # Evidence-carrying warm repair: forward up to 2 valid Critic-cited
+        # UNMET rendered/cropped/browser images directly to the repairing
+        # parent turn; otherwise fall back to ``valid_final_screen`` ONLY when
+        # ``is_visual_unmet`` and a non-empty desktop frame was already captured.
+        attached_unmet_images: tuple[ImageContent, ...] = ()
+        repair_images: list[ImageContent] = []
+        if should_repair and can_send_images:
+            if valid_unmet_images:
+                attached_unmet_images = valid_unmet_images
+                repair_images.extend(valid_unmet_images)
+            elif is_visual_unmet and valid_final_screen is not None:
+                repair_images.append(valid_final_screen)
+
+        verdict_record: dict[str, Any] = {
+            "round": round_num,
+            "status": verdict.status,
+            "summary": summary,
+            "findings": verdict.findings,
+            "ended_by": verdict.ended_by,
+            "caps_hit": list(verdict.caps_hit),
+            "job_id": verdict.job_id,
+            "transcript_dir": verdict.transcript_dir,
+            "model": verdict.model,
+            "unmet_count": unmet_count,
+            "met_count": met_count,
+            "unverified_count": unverified_count,
+            "requests": verdict.requests,
+            "commands": verdict.commands,
+            "local_tools": verdict.local_tools,
+            "wall_s": round(verdict.wall_s, 3),
+            "cost_usd": verifier_cost,
+            "usage": verdict.usage,
+            "trigger_reason": trigger_reason,
+            "challenge_kind": challenge_kind,
+            "critic_effort_resolved": critic_effort_resolved,
+            "needs_visual_audit": needs_visual_audit,
+            "repair_attempted": should_repair,
+            "repair_requests": 0,
+            "repair_budget_hit": False,
+            "repair_cache_read_share": None,
+            "repair_attached_screenshot": bool(repair_images),
+            "repair_attached_unmet_images": len(attached_unmet_images),
+            "unverified_check_attempted": should_unverified_check,
+            "unverified_check_requests": 0,
+            "unverified_check_budget_hit": False,
+            "unverified_check_cache_read_share": None,
+            "verifier_attached_final_screen": captured_final_screen is not None,
+            "ledger_mutation_count": ledger_mutation_count,
+            "todo_calls": self._turn_todo_calls,
+            "submit_verdict_used": bool(getattr(verdict, "submit_verdict_used", False)),
+            "dossier_chars": int(getattr(verdict, "dossier_chars", 0) or 0),
+        }
+        self._completion_verification_verdicts.append(verdict_record)
+        self._turn_completion_verdict_record = verdict_record
+
+        if should_unverified_check:
+            # Hard-latch so an INCONCLUSIVE warm check NEVER triggers a Round-2
+            # cold Critic recheck.
+            self._turn_completion_rounds = COMPLETION_VERIFY_MAX_ROUNDS
+            self._turn_completion_recheck_eligible = False
+
+            unverified_budget = ScopedRequestBudget(
+                COMPLETION_UNVERIFIED_MAX_REQUESTS,
+                scope="verifier-unverified",
+            )
+            uninstall = self.install_scoped_request_budget(unverified_budget)
+            self._turn_completion_repair_budget = unverified_budget
+            self._turn_completion_repair_uninstall = uninstall
+            self._turn_in_completion_repair = True
+            self._turn_completion_followup_kind = "inconclusive_verify"
+            self._turn_repair_prompt_tokens = 0
+            self._turn_repair_cache_read_tokens = 0
+            self._turn_repair_requests = 0
+
+            unverified_challenge_text = build_unverified_verification_challenge(
+                verdict.findings,
+                unverified_items,
+                met_count=met_count,
+            )
+            return [
+                Message.user(
+                    unverified_challenge_text,
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                )
+            ]
+
+        if not should_repair:
+            return []
+
+        if not is_round_2 and unmet_items:
+            self._turn_completion_r1_unmet = tuple(unmet_items)
+            self._turn_completion_r1_is_visual = is_visual_unmet
+            self._turn_completion_recheck_eligible = True
+
+        repair_cap = (
+            COMPLETION_REPAIR_R2_MAX_REQUESTS if is_round_2 else COMPLETION_REPAIR_MAX_REQUESTS
+        )
+        repair_scope = "verifier-repair-r2" if is_round_2 else "verifier-repair"
+        repair_budget = ScopedRequestBudget(repair_cap, scope=repair_scope)
+        uninstall = self.install_scoped_request_budget(repair_budget)
+        self._turn_completion_repair_budget = repair_budget
+        self._turn_completion_repair_uninstall = uninstall
+        self._turn_in_completion_repair = True
+        self._turn_completion_followup_kind = "fail_repair"
+        self._turn_repair_prompt_tokens = 0
+        self._turn_repair_cache_read_tokens = 0
+        self._turn_repair_requests = 0
+
+        challenge_text = build_verdict_challenge(
+            verdict.status,
+            verdict.findings,
+            allow_rebuttal=True,
+            strict_evidence_repair=True,
+            is_round_two=is_round_2,
+        )
+        return [
+            Message.user(
+                challenge_text,
+                images=repair_images or None,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _guardrail_continuations(self) -> list[AgentMessage]:
-        """The ONE follow-up hook: both continuation guardrails' messages.
+        """The ONE follow-up hook: continuation guardrails plus completion verification.
 
         ``LoopConfig`` carries a single follow-up slot and the loop's
         per-producer charging is written against it (a batch holding any
         follow-up re-enters ONCE and charges the follow-up budget — see
-        ``_collect_yield_injections`` / the outer-loop tail), so the two
-        producers compose here instead of registering through a second seam
-        the charging rule does not know about. Order is stable — todos first,
-        then projects — so a mixed batch's contents are deterministic. When
-        open todos already force re-entry, Tier 1 deterministic staleness still
-        batches cleanly while Tier 2 waits until todos settle so the sync fork
-        runs at most once at the real end of the turn.
+        ``_collect_yield_injections`` / the outer-loop tail), so all producers
+        compose here instead of registering through a second seam the charging
+        rule does not know about. Order is stable — finalize active warm gate
+        budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
+        (Step 1), projects (Step 2), deterministic artifact integrity +
+        structural diff + git secret gate (Step 2.25), post-mutation visual
+        inspection gate (Step 2.30), laser-precision skipped-verification gate
+        (Step 2.45 under ``strategy == "deterministic"``), warm self-confession
+        auto-fix (Step 2.5),
+        adaptive warm adversarial verification (Step 2.75 when
+        ``strategy == "verified"``), then Step 3 fresh-context completion
+        verification (only for ``strategy in ("finisher", "critic")``).
         """
+        if self._turn_in_integrity_gate:
+            self._finalize_active_integrity_gate()
+        if self._turn_in_visual_gate:
+            self._finalize_active_visual_gate()
+        if self._turn_in_skipped_verification:
+            self._finalize_active_skipped_verification_gate()
+        if self._turn_in_self_confession_fix:
+            # Uninstall the Step 2.5 scoped budget and fold its request count
+            # before evaluating open todos, projects, Step 2.75, or Step 3.
+            self._finalize_active_self_confession_fix()
+        if self._turn_in_warm_verify:
+            warm_nudge = self._handle_active_warm_verify_yield()
+            if warm_nudge:
+                return warm_nudge
         todos = await self._todo_continuation()
         projects = await self._project_continuation(allow_sync_fork=not todos)
-        return [*todos, *projects]
+        if todos or projects:
+            return [*todos, *projects]
+        integrity_fix = await self._artifact_integrity_continuation()
+        if integrity_fix:
+            return integrity_fix
+        visual_check = await self._visual_inspection_continuation()
+        if visual_check:
+            return visual_check
+        skipped_check = await self._skipped_verification_continuation()
+        if skipped_check:
+            return skipped_check
+        confession_fix = await self._self_confession_continuation()
+        if confession_fix:
+            return confession_fix
+        warm_verify = await self._warm_adversarial_verify_continuation()
+        if warm_verify:
+            return warm_verify
+        return await self._completion_verification_continuation()
 
     # -- compaction ------------------------------------------------------------
 
@@ -37697,10 +43911,23 @@ class Session:
         idle_flush_ms = int(resolved_idle)
         flush = False
         stale: Any = None
+        cache_ratio: float | None = None
+        warm_protected_dup_indices, elided_only_anchor_indices = (
+            self._elided_only_read_text_anchor_indices(swept)
+        )
+        protected_warm_read_indices = elided_only_anchor_indices | warm_protected_dup_indices
         compute: Any = getattr(compaction_api, "stale_set", None)
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
             stale = compute(swept, frames=frames)
+            if protected_warm_read_indices and stale is not None and getattr(stale, "reads", ()):
+                filtered_reads = tuple(
+                    idx for idx in stale.reads if idx not in protected_warm_read_indices
+                )
+                if len(filtered_reads) != len(stale.reads):
+                    stale_dc: Any = stale
+                    if is_dataclass(stale_dc) and not isinstance(stale_dc, type):
+                        stale = cast(Any, dataclass_replace(stale_dc, reads=filtered_reads))
             default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 24))
             default_max_text_bytes = int(
                 getattr(compaction_api, "STALE_FLUSH_MAX_TEXT_BYTES", 128_000)
@@ -37721,7 +43948,6 @@ class Session:
                 compaction_api, "wire_bytes_settings_are_default", None
             )
             due_extra: dict[str, Any] = {}
-            cache_ratio: float | None = None
             if callable(route_resolver):
                 # Skip price lookup on small text-only boundaries (zero stale
                 # images and stale text still under the model's base ceiling):
@@ -37912,23 +44138,58 @@ class Session:
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
-        has_wire_elisions = bool(getattr(self, "_duplicate_frame_wire_elisions", None))
+        has_frame_wire_elisions = bool(getattr(self, "_duplicate_frame_wire_elisions", None))
+        has_read_text_elisions = bool(getattr(self, "_duplicate_read_text_wire_elisions", None))
+        has_wire_elisions = has_frame_wire_elisions or has_read_text_elisions
+
+        canonical_by_id: dict[str, Message] = (
+            {m.id: m for m in self._context.messages if isinstance(m, Message) and m.id}
+            if has_frame_wire_elisions
+            else {}
+        )
 
         def _collect_wire_anchors() -> set[tuple[str, str, str]]:
             anchors: set[tuple[str, str, str]] = set()
             for msg in swept:
                 if not msg.id:
                     continue
-                for block in msg.content:
+                # Compute stream keys against the canonical message so a partially
+                # elided multi-image ``read`` without ``details["rich_document"]``
+                # retains its canonical image count (e.g. ``#full#pos1`` instead
+                # of drifting to the bare path when only 1 wire image survives),
+                # while iterating ``msg.content`` on ``swept`` to inspect which
+                # positions currently carry live wire pixels.
+                src_msg = canonical_by_id.get(msg.id, msg)
+                for pos, block in enumerate(msg.content):
                     if not isinstance(block, ImageContent):
                         continue
-                    stream_info = self._wire_image_stream(msg, block)
+                    stream_info = self._wire_image_stream(src_msg, block, pos=pos)
                     if stream_info is not None:
                         anchors.add((msg.id, stream_info[0], stream_info[1]))
             return anchors
 
+        def _collect_read_text_anchors() -> set[tuple[str, str, str]]:
+            anchors: set[tuple[str, str, str]] = set()
+            for msg in swept:
+                if not msg.id:
+                    continue
+                target = self._wire_read_text_target(msg)
+                if target is None:
+                    continue
+                canonical_path, range_key, _ = target
+                if any(
+                    isinstance(block, TextContent)
+                    and len(block.text) >= DUPLICATE_READ_TEXT_MIN_CHARS
+                    for block in msg.content
+                ):
+                    anchors.add((msg.id, canonical_path, range_key))
+            return anchors
+
         anchors_before: set[tuple[str, str, str]] = (
-            _collect_wire_anchors() if has_wire_elisions else set()
+            _collect_wire_anchors() if has_frame_wire_elisions else set()
+        )
+        read_text_anchors_before: set[tuple[str, str, str]] = (
+            _collect_read_text_anchors() if has_read_text_elisions else set()
         )
         # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
         # differ from the default AND the concrete callable accepts them, so
@@ -37945,8 +44206,37 @@ class Session:
                 prune_outputs, "idle_flush_ms"
             ):
                 prune_extra["idle_flush_ms"] = idle_flush_ms
+            if _accepts_kwarg(prune_outputs, "cache_read_to_write_ratio"):
+                if cache_ratio is None and not flush:
+                    # Resolve the route cache ratio lazily when a potentially
+                    # oversized superseded read exists (skipping small/empty
+                    # sweeps so text-only fast paths incur zero lookup cost).
+                    stale_reads_for_ratio: Any = getattr(stale, "reads", ())
+                    has_large_superseded_read = any(
+                        sum(
+                            len(block.text)
+                            for block in swept[idx].content
+                            if isinstance(block, TextContent)
+                        )
+                        >= 2_000
+                        for idx in stale_reads_for_ratio
+                        if isinstance(idx, int) and 0 <= idx < len(swept)
+                    )
+                    if has_large_superseded_read:
+                        ratio_lookup = getattr(self, "_stale_flush_cache_ratio", None)
+                        if callable(ratio_lookup):
+                            ratio_awaitable = ratio_lookup()
+                            cache_ratio = await ratio_awaitable
+                if cache_ratio is not None:
+                    prune_extra["cache_read_to_write_ratio"] = cache_ratio
+            is_idle_sweep = (now_ms - last_ms) >= idle_flush_ms
+            prune_target = (
+                [msg for idx, msg in enumerate(swept) if idx not in warm_protected_dup_indices]
+                if (warm_protected_dup_indices and not is_idle_sweep)
+                else swept
+            )
             try:
-                prune_outputs(swept, now_ms, last_ms, **prune_extra)
+                prune_outputs(prune_target, now_ms, last_ms, **prune_extra)
             except (ImportError, AttributeError):
                 pass  # optional pruning hook absent; degrade to no pruning
 
@@ -37959,21 +44249,31 @@ class Session:
         # losing the newest read or letting it resurrect past the image cap.
         rematerialized_in_swept = False
         anchors_after_outputs = anchors_before
-        if anchors_before:
+        if anchors_before or read_text_anchors_before:
             self._sync_pruned_swept_copies_to_canonical(swept, pruned_before)
+        if anchors_before:
             anchors_after_outputs = _collect_wire_anchors()
             output_pruned_anchors = anchors_before - anchors_after_outputs
             if output_pruned_anchors:
                 rematerialized_in_swept = self._reconcile_output_pruned_anchors(
                     swept, output_pruned_anchors, compaction_api
                 )
+                # Refresh baseline anchors after reconciliation so ``prune_frames``
+                # diffs only anchors removed by the frame sweep itself.
+                anchors_after_outputs = _collect_wire_anchors()
                 if rematerialized_in_swept:
-                    anchors_after_outputs = _collect_wire_anchors()
                     # Recompute ``stale`` so ``_excess_tool_read_image_positions``
                     # evaluates any newly restored ``read`` image without falling
                     # into legacy every-image mode when ``frames`` is False.
                     if callable(compute):
                         stale = compute(swept, frames=frames)
+        if read_text_anchors_before:
+            read_text_anchors_after = _collect_read_text_anchors()
+            output_pruned_read_text_anchors = read_text_anchors_before - read_text_anchors_after
+            if output_pruned_read_text_anchors:
+                self._reconcile_output_pruned_read_text_anchors(
+                    swept, output_pruned_read_text_anchors, compaction_api
+                )
 
         if frames or (stale is not None and bool(getattr(stale, "frames", ()))):
             try:
@@ -38027,6 +44327,7 @@ class Session:
         context and the durable prune journal never drift apart.
         """
         elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
+        read_text_elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
         canonical_by_id: dict[str, Message] | None = None
         invalidate: Any = None
         for swept_msg in swept:
@@ -38054,6 +44355,10 @@ class Session:
                 stale_keys = [k for k in elisions if k[0] == swept_msg.id]
                 for key in stale_keys:
                     elisions.pop(key, None)
+            if read_text_elisions:
+                stale_read_keys = [k for k in read_text_elisions if k[0] == swept_msg.id]
+                for key in stale_read_keys:
+                    read_text_elisions.pop(key, None)
 
     def _reconcile_output_pruned_anchors(
         self,
@@ -38071,7 +44376,22 @@ class Session:
         if not elisions or not output_pruned_anchors:
             return False
 
+        swept_by_id = {m.id: m for m in swept if m.id}
+        canonical_by_id = {
+            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
+        }
+        superseded_msg_ids: set[str] = set()
+        try:
+            from local_operator.compaction.pruning import _superseded_indices
+
+            superseded_msg_ids = {
+                swept[idx].id for idx in _superseded_indices(swept) if swept[idx].id
+            }
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            superseded_msg_ids = set()
+
         newest_unpruned_read_by_path: dict[str, str] = {}
+        newest_unpruned_read_by_stream: dict[str, str] = {}
         for msg in swept:
             if (
                 msg.id
@@ -38085,11 +44405,14 @@ class Session:
                 rpath = details.get("path") if isinstance(details, dict) else None
                 if isinstance(rpath, str) and rpath:
                     newest_unpruned_read_by_path[rpath] = msg.id
+                src_msg = canonical_by_id.get(msg.id, msg)
+                for b_pos, blk in enumerate(src_msg.content):
+                    if not isinstance(blk, ImageContent):
+                        continue
+                    info = self._wire_image_stream(src_msg, blk, pos=b_pos)
+                    if info is not None and info[0] == "builtin:read":
+                        newest_unpruned_read_by_stream[info[1]] = msg.id
 
-        swept_by_id = {m.id: m for m in swept if m.id}
-        canonical_by_id = {
-            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
-        }
         rematerialized = False
         preserve_keys: list[tuple[str, int]] = []
         for (msg_id, pos), entry in list(elisions.items()):
@@ -38098,17 +44421,26 @@ class Session:
                 continue
             if msg_id not in swept_by_id:
                 continue
-            if scope == "builtin:read" and newest_unpruned_read_by_path.get(stream_id) == msg_id:
+            # Never rematerialize a ranged ``rich_document`` duplicate that is
+            # already superseded by a later covering wider-range or full read.
+            if (
+                scope == "builtin:read"
+                and msg_id not in superseded_msg_ids
+                and (
+                    newest_unpruned_read_by_stream.get(stream_id) == msg_id
+                    or newest_unpruned_read_by_path.get(stream_id) == msg_id
+                )
+            ):
                 preserve_keys.append((msg_id, pos))
 
         if preserve_keys:
             from local_operator.compaction.tokens import invalidate_message_cache
 
-            restored_msg_ids: set[str] = set()
+            restored_positions_by_msg: dict[str, set[int]] = {}
             for msg_id, pos in preserve_keys:
                 elisions.pop((msg_id, pos), None)
-                restored_msg_ids.add(msg_id)
-            for msg_id in restored_msg_ids:
+                restored_positions_by_msg.setdefault(msg_id, set()).add(pos)
+            for msg_id, restored_positions in restored_positions_by_msg.items():
                 canonical = canonical_by_id.get(msg_id)
                 swept_msg = swept_by_id.get(msg_id)
                 if (
@@ -38117,9 +44449,24 @@ class Session:
                     and canonical is not swept_msg
                     and not (canonical.provider_payload or {}).get("pruned")
                 ):
-                    swept_msg.content = list(canonical.content)
-                    invalidate_message_cache(swept_msg)
-                    rematerialized = True
+                    if len(swept_msg.content) == len(canonical.content):
+                        # Restore only the preserved positions so sibling
+                        # positions still frozen-elided to unpruned anchors stay
+                        # aligned with ``elisions`` during ``prune_frames``.
+                        new_content = list(swept_msg.content)
+                        changed = False
+                        for pos in restored_positions:
+                            if 0 <= pos < len(canonical.content):
+                                new_content[pos] = canonical.content[pos]
+                                changed = True
+                        if changed:
+                            swept_msg.content = new_content
+                            invalidate_message_cache(swept_msg)
+                            rematerialized = True
+                    else:
+                        swept_msg.content = list(canonical.content)
+                        invalidate_message_cache(swept_msg)
+                        rematerialized = True
 
         # Every remaining duplicate anchored to ``output_pruned_anchors`` is
         # itself superseded: prune it in both canonical history and ``swept``.
@@ -38136,6 +44483,249 @@ class Session:
             ),
         )
         return rematerialized
+
+    @staticmethod
+    def _parse_read_range_span(range_key: str) -> tuple[int, int] | None:
+        """Parse finite ``range:<start>-<end>`` into inclusive ``(start, end)``, or ``None``."""
+        if not range_key.startswith("range:"):
+            return None
+        spec = range_key[len("range:") :]
+        start_s, sep, end_s = spec.partition("-")
+        if not sep or not end_s.strip():
+            return None
+        try:
+            start = int(start_s)
+            end = int(end_s)
+        except (TypeError, ValueError):
+            return None
+        if start < 1 or end < start:
+            return None
+        return start, end
+
+    def _canonical_superseded_read_text_indices(self, messages: Sequence[Message]) -> set[int]:
+        """Return indices in ``messages`` superseded under canonical ``_wire_read_text_target``.
+
+        Supplements ``compaction.pruning._superseded_indices`` so normalized
+        paths (``os.path.normpath``, ``details["file_path"]``) and tool-name
+        aliasing (``read`` / ``read_file``) never let an elided duplicate dodge
+        supersede detection when a newer read of the same canonical resource or
+        a covering full/wider read survives later in ``messages``.
+        """
+        seen_keys: set[tuple[str, str]] = set()
+        seen_full_paths: set[str] = set()
+        seen_spans: dict[str, list[tuple[int, int]]] = {}
+        superseded: set[int] = set()
+
+        for idx in range(len(messages) - 1, -1, -1):
+            target = self._wire_read_text_target(messages[idx])
+            if target is None:
+                continue
+            canonical_path, range_key, _ = target
+            key = (canonical_path, range_key)
+            span = self._parse_read_range_span(range_key)
+            is_sup = key in seen_keys or (range_key != "full" and canonical_path in seen_full_paths)
+            if not is_sup and span is not None:
+                start, end = span
+                for later_start, later_end in seen_spans.get(canonical_path, ()):
+                    if start >= later_start and end <= later_end:
+                        is_sup = True
+                        break
+            if is_sup:
+                superseded.add(idx)
+            seen_keys.add(key)
+            if range_key == "full":
+                seen_full_paths.add(canonical_path)
+            elif span is not None:
+                seen_spans.setdefault(canonical_path, []).append(span)
+        return superseded
+
+    def _elided_only_read_text_anchor_indices(
+        self, swept: Sequence[Message]
+    ) -> tuple[set[int], set[int]]:
+        """Return ``(warm_protected_dup_indices, elided_only_anchor_indices)`` in ``swept``.
+
+        An anchor in ``swept`` is "elided-only" when frozen duplicate-read
+        elisions point to it later in ``swept`` and removing all such elided
+        duplicates leaves that anchor NOT superseded by any remaining unpruned
+        read. Excluding these anchors (and their frozen elided duplicates) from
+        warm-cache ``stale_flush_due`` and ``oversized_supersede`` prevents
+        pointless prefix-cache wipes that would immediately rematerialize the
+        elided duplicate for ~0 net savings, while preserving real
+        ``v1 -> v1(elided) -> v2`` supersedes and cold/idle cleanup.
+        """
+        elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
+        if not elisions:
+            return set(), set()
+
+        elisions_by_msg_id: dict[str, set[str]] = {}
+        for (dup_msg_id, _pos), entry in elisions.items():
+            elisions_by_msg_id.setdefault(dup_msg_id, set()).add(entry[2])
+
+        live_anchor_idx_by_id: dict[str, int] = {}
+        for idx, msg in enumerate(swept):
+            if not msg.id or self._wire_read_text_target(msg) is None:
+                continue
+            if any(
+                isinstance(block, TextContent) and len(block.text) >= DUPLICATE_READ_TEXT_MIN_CHARS
+                for block in msg.content
+            ):
+                live_anchor_idx_by_id[msg.id] = idx
+
+        dup_anchors_by_idx: dict[int, set[int]] = {}
+        anchored_indices: set[int] = set()
+        for idx, msg in enumerate(swept):
+            if not msg.id or (msg.provider_payload or {}).get("pruned"):
+                continue
+            anchor_ids = elisions_by_msg_id.get(msg.id)
+            if not anchor_ids:
+                continue
+            resolved_anchors: set[int] = set()
+            all_live_prior = True
+            for anchor_id in anchor_ids:
+                anchor_idx = live_anchor_idx_by_id.get(anchor_id)
+                if anchor_idx is None or anchor_idx >= idx:
+                    all_live_prior = False
+                    break
+                resolved_anchors.add(anchor_idx)
+            if all_live_prior and resolved_anchors:
+                dup_anchors_by_idx[idx] = resolved_anchors
+                anchored_indices.update(resolved_anchors)
+
+        if not dup_anchors_by_idx:
+            return set(), set()
+
+        elided_dup_indices = set(dup_anchors_by_idx)
+        non_elided_pairs = [
+            (idx, msg) for idx, msg in enumerate(swept) if idx not in elided_dup_indices
+        ]
+        non_elided_msgs = [msg for _, msg in non_elided_pairs]
+
+        genuinely_superseded: set[int] = set()
+        try:
+            from local_operator.compaction.pruning import _superseded_indices
+
+            for pos in _superseded_indices(non_elided_msgs):
+                genuinely_superseded.add(non_elided_pairs[pos][0])
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            pass
+        for pos in self._canonical_superseded_read_text_indices(non_elided_msgs):
+            genuinely_superseded.add(non_elided_pairs[pos][0])
+
+        elided_only_anchor_indices = anchored_indices - genuinely_superseded
+        if not elided_only_anchor_indices:
+            return set(), set()
+
+        warm_protected_dup_indices = {
+            dup_idx
+            for dup_idx, anchor_idxs in dup_anchors_by_idx.items()
+            if anchor_idxs.issubset(elided_only_anchor_indices)
+        }
+        return warm_protected_dup_indices, elided_only_anchor_indices
+
+    def _reconcile_output_pruned_read_text_anchors(
+        self,
+        swept: Sequence[Message],
+        output_pruned_anchors: set[tuple[str, str, str]],
+        compaction_api: Any,
+    ) -> None:
+        """Reconcile elided duplicate text reads whose anchor was pruned by ``prune_tool_outputs``.
+
+        - If an elided duplicate is still superseded by a newer unpruned read
+          in ``swept`` (by raw ``_superseded_indices`` OR canonical
+          ``_wire_read_text_target`` path/range/tool-alias matching), prune it
+          in both canonical history and ``swept`` so stale content never
+          resurrects on a later render or session resume.
+        - If an elided duplicate IS itself the newest surviving (non-superseded)
+          read (e.g. an unchanged ``r1 -> r2 (elided) -> r3 (elided)`` chain
+          where ``r1`` was pruned on an idle sweep), pop its frozen elision and
+          restore canonical text onto ``swept`` so the newest read stays legible.
+        """
+        elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
+        if not elisions or not output_pruned_anchors:
+            return
+
+        swept_by_id = {m.id: m for m in swept if m.id}
+        swept_idx_by_id = {m.id: idx for idx, m in enumerate(swept) if m.id}
+        canonical_by_id = {
+            m.id: m for m in self._context.messages if isinstance(m, Message) and m.id
+        }
+
+        superseded_msg_ids: set[str] = set()
+        try:
+            from local_operator.compaction.pruning import _superseded_indices
+
+            superseded_msg_ids = {
+                swept[idx].id for idx in _superseded_indices(swept) if swept[idx].id
+            }
+        except Exception:  # noqa: BLE001 — optional pruning hook
+            superseded_msg_ids = set()
+
+        canonical_superseded_indices = self._canonical_superseded_read_text_indices(swept)
+
+        preserve_keys: list[tuple[str, int]] = []
+        prune_keys: list[tuple[str, int]] = []
+        for (msg_id, pos), entry in list(elisions.items()):
+            canonical_path, range_key, anchor_id = entry[0], entry[1], entry[2]
+            if (anchor_id, canonical_path, range_key) not in output_pruned_anchors:
+                continue
+            msg_idx = swept_idx_by_id.get(msg_id)
+            if msg_idx is None:
+                continue
+            is_superseded = msg_id in superseded_msg_ids or msg_idx in canonical_superseded_indices
+            if is_superseded:
+                prune_keys.append((msg_id, pos))
+            else:
+                preserve_keys.append((msg_id, pos))
+
+        if not preserve_keys and not prune_keys:
+            return
+
+        from local_operator.compaction.tokens import invalidate_message_cache
+
+        if preserve_keys:
+            restored_msg_ids: set[str] = set()
+            for msg_id, pos in preserve_keys:
+                elisions.pop((msg_id, pos), None)
+                restored_msg_ids.add(msg_id)
+            for msg_id in restored_msg_ids:
+                canonical = canonical_by_id.get(msg_id)
+                swept_msg = swept_by_id.get(msg_id)
+                if (
+                    canonical is not None
+                    and swept_msg is not None
+                    and canonical is not swept_msg
+                    and not (canonical.provider_payload or {}).get("pruned")
+                ):
+                    swept_msg.content = list(canonical.content)
+                    invalidate_message_cache(swept_msg)
+
+        if prune_keys:
+            notice = str(
+                getattr(
+                    compaction_api,
+                    "SUPERSEDED_NOTICE",
+                    "[Superseded by a newer result for the same resource]",
+                )
+            )
+            pruned_msg_ids: set[str] = set()
+            for msg_id, pos in prune_keys:
+                elisions.pop((msg_id, pos), None)
+                pruned_msg_ids.add(msg_id)
+            for msg_id in pruned_msg_ids:
+                canonical = canonical_by_id.get(msg_id)
+                swept_msg = swept_by_id.get(msg_id)
+                target_msg = canonical if canonical is not None else swept_msg
+                if target_msg is None or (target_msg.provider_payload or {}).get("pruned"):
+                    continue
+                new_content: list[Content] = [TextContent(text=notice)]
+                new_payload = {**(target_msg.provider_payload or {}), "pruned": True}
+                target_msg.content = new_content
+                target_msg.provider_payload = new_payload
+                invalidate_message_cache(target_msg)
+                if swept_msg is not None and swept_msg is not target_msg:
+                    swept_msg.content = list(new_content)
+                    swept_msg.provider_payload = dict(new_payload)
+                    invalidate_message_cache(swept_msg)
 
     def _prune_elided_duplicates_for_anchors(
         self,
@@ -39177,10 +45767,12 @@ class Session:
 
         if auto_capture_skipped(getattr(self._transcript, "directory", None)):
             return
+
         # The task returns data only. It is not a session background job and
         # cannot wake/continue a turn; stale speculative plans simply lose it.
-        task = asyncio.create_task(
-            asyncio.to_thread(
+        async def _extract_detached() -> Any:
+            self._clear_detached_guard_context()
+            return await asyncio.to_thread(
                 extract_messages,
                 # The carried tier is a LIVE-STATE projection, not history.
                 # Summarizing or mining a previous projection can assert an ask
@@ -39189,7 +45781,8 @@ class Session:
                 [m for m in plan.llm_history[: plan.cut] if not is_carried_tier(m)],
                 locators=enabled["locators"],
             )
-        )
+
+        task = asyncio.create_task(_extract_detached())
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
         plan.memory_capture.append(task)
 
@@ -39649,11 +46242,15 @@ class Session:
             if excerpt_memo is not None:
                 excerpt_memo.clear()
             # Compaction starts a new wire epoch: drop frozen duplicate-frame
-            # wire elisions so any canonical image that survived in ``kept``
-            # after its prior anchor was compacted away rematerializes cleanly.
+            # and duplicate-read wire elisions so any canonical content that
+            # survived in ``kept`` after its prior anchor was compacted away
+            # rematerializes cleanly.
             dup_elisions = getattr(self, "_duplicate_frame_wire_elisions", None)
             if dup_elisions is not None:
                 dup_elisions.clear()
+            dup_read_elisions = getattr(self, "_duplicate_read_text_wire_elisions", None)
+            if dup_read_elisions is not None:
+                dup_read_elisions.clear()
             # Compaction strips all unpersisted reminder CustomMessages from
             # ``_context.messages``; prune their pinned wire records too.
             self._prune_dispatched_reminders()
@@ -42691,13 +49288,15 @@ class Session:
         """
         try:
             from local_operator.aida import proactive, state
-            from local_operator.paths import config_dir
 
-            root = config_dir()
+            root = self._config_dir
+            just_delivered = self._aida_greeting_just_delivered
+            self._aida_greeting_just_delivered = False
             if not state.is_aida_session(root, self._session_id):
                 return
             if not (
-                state.escalate_path(root).exists()
+                just_delivered
+                or state.escalate_path(root).exists()
                 or proactive.has_pending_triggers(root, self._session_id)
             ):
                 return
@@ -44073,10 +50672,10 @@ class Session:
           page reads (the child panel, ``subagent_view``), never through the
           cold replay this row would bound, and a wide roster would pay one
           checkpoint per child per run for nothing.
-        * **A runtime that ended no turn is skipped.** ``dispose`` is reached by
-          runtimes that only looked at a conversation, and a session a user
-          merely opened must not gain a row for it (the same principle the cold
-          viewer states: opening a terminal is not work).
+        * **A read-only runtime is skipped.** A session a user merely opened
+          must not gain a row for it. Journaling a live STT charge is work
+          even if the user never sends the words: cold viewers read their
+          money from this checkpoint, not the channel journal.
         * **Nothing the durable row already holds richer is lowered.** Readers
           take the NEWEST row, so this write is replacement state: the row it read
           is merged UNDER this runtime's view field by field
@@ -44090,7 +50689,9 @@ class Session:
           closing row costs one open the cost this method exists to remove —
           never the conversation, which is already on disk.
         """
-        if self._job_id is not None or not self._turn_ended_since_engage:
+        if self._job_id is not None or not (
+            self._turn_ended_since_engage or self._stt_journaled_since_engage
+        ):
             return
         store = getattr(self, "_frontend_state_store", None)
         transcript = getattr(self, "_transcript", None)
@@ -44120,6 +50721,7 @@ class Session:
         from local_operator.session.frontend_state import (
             FRONTEND_CHECKPOINT_CUSTOM_TYPE,
             FrontendSessionState,
+            _fresh_usage,
             closing_state_overrides,
         )
         from local_operator.session.transcript import read_latest_custom_entry
@@ -44145,6 +50747,12 @@ class Session:
             if not isinstance(payload, dict):
                 return
             durable = FrontendSessionState.model_validate(payload)
+            # The closing merge takes the larger cumulative values. Without
+            # the same cut as restore it would reimport the parent on dispose.
+            if not owns_total(
+                details, self.session_id, getattr(transcript, "spend_boundary", None)
+            ):
+                durable = durable.model_copy(update=_fresh_usage())
             overrides = closing_state_overrides(store.state, durable)
             if overrides:
                 store.mutate(**overrides)
@@ -44505,17 +51113,11 @@ class Session:
 
     def _patience_rows(self, cutoff_ms: int) -> list[Any]:
         """Rows for the patience scan: the resident suffix when it reaches back
-        past ``cutoff_ms`` (the scan stops there), else the whole journal."""
-        from local_operator.session.transcript import resident_entries
+        past ``cutoff_ms`` (the scan stops there), else only the bounded prefix
+        slice strictly newer than the cutoff stop row."""
+        from local_operator.session.transcript import entries_since_ms
 
-        rows = resident_entries(self._transcript)
-        if (
-            getattr(self._transcript, "has_prefix", False) is True
-            and rows
-            and int(float(getattr(rows[0], "ts", 0) or 0) * 1000) > cutoff_ms
-        ):
-            return self._transcript.entries()
-        return rows
+        return entries_since_ms(self._transcript, cutoff_ms)
 
     def _restore_selected_model(self) -> None:
         """Restore conversation identity independently of today's defaults."""
@@ -44774,24 +51376,109 @@ class Session:
         """Full-list update from the monitor tool: persists then re-arms."""
         await self._monitors.update(schedules)
 
+    def _aida_has_user_exchange(self) -> bool:
+        """Whether this Aida session already has a real operator message."""
+        if any(
+            isinstance(m, Message)
+            and m.role == "user"
+            and not getattr(m, "_harness_injected", False)
+            for m in self._context.messages
+        ):
+            return True
+        try:
+            from local_operator.aida import onboarding
+
+            return onboarding.her_conversation_has_user_message(self._config_dir)
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _disarm_pending_aida_greeting_for_user_turn(self) -> None:
+        """Retire a pending ``aida-greeting`` wake when the operator speaks first."""
+        try:
+            from local_operator.aida import onboarding
+
+            state_word = onboarding.greeting_state(self._config_dir)
+            if state_word not in (onboarding.GREETING_REQUESTED, onboarding.GREETING_ARMED):
+                return
+            kept = [s for s in self._wake.schedules if s.id != onboarding.GREETING_WAKE_ID]
+            if len(kept) != len(self._wake.schedules):
+                await self.set_wake_schedules(kept)
+            onboarding.mark_skipped(self._config_dir)
+        except Exception:  # noqa: BLE001 — never block the operator's prompt
+            logger.debug("aida: could not disarm pending greeting on user prompt", exc_info=True)
+
+    def _settle_aida_greeting_turn(self, outcome: AgentEndEvent | None) -> None:
+        """Settle ``aida-greeting`` based on actual turn output, never prematurely.
+
+        Marks ``delivered`` ONLY when the turn completed cleanly (no error,
+        abort, involuntary cut-off, or mid-turn disposal) AND emitted non-empty
+        visible assistant text. Otherwise reverts ``armed -> requested`` with
+        a sanitized ``last_error``/``failed_at`` so the user is never stranded
+        with a burned greeting.
+        """
+        try:
+            from local_operator.aida import onboarding
+
+            if onboarding.GREETING_WAKE_ID not in self._run_wake_ids:
+                return
+            has_visible_reply = outcome is not None and any(
+                getattr(message, "role", None) == "assistant"
+                and str(getattr(message, "text", "") or "").strip()
+                for message in outcome.messages
+            )
+            clean = (
+                outcome is not None
+                and not outcome.error
+                and not outcome.aborted
+                and not outcome.cut_off_cause
+                and not self._disposed
+                and has_visible_reply
+            )
+            if clean:
+                onboarding.mark_delivered(self._config_dir)
+                self._aida_greeting_just_delivered = True
+                return
+            if outcome is not None and outcome.error:
+                reason = str(outcome.error)
+            elif outcome is not None and outcome.cut_off_cause:
+                reason = str(outcome.cut_off_cause)
+            elif outcome is not None and outcome.aborted:
+                reason = "greeting turn aborted"
+            elif self._disposed:
+                reason = "session closed before greeting finished"
+            else:
+                reason = "greeting turn produced no reply"
+            onboarding.record_greeting_failure(self._config_dir, reason=reason)
+        except Exception:  # noqa: BLE001 — ledger observation never fails teardown
+            logger.debug("aida: could not settle greeting turn outcome", exc_info=True)
+
+    async def _deliver_aida_greeting_turn(self, wake_message: CustomMessage) -> None:
+        """Run ``aida-greeting`` and revert the ledger if it never reaches settle."""
+        from local_operator.aida import onboarding
+
+        failure_reason = ""
+        try:
+            await self._prompt_messages([wake_message], opener="wake")
+        except asyncio.CancelledError:
+            failure_reason = "greeting turn cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            failure_reason = str(exc) or type(exc).__name__
+            logger.warning("aida: greeting turn failed before completion: %s", failure_reason)
+        finally:
+            try:
+                if onboarding.greeting_state(self._config_dir) == onboarding.GREETING_ARMED:
+                    onboarding.record_greeting_failure(
+                        self._config_dir,
+                        reason=failure_reason or "greeting turn did not run",
+                    )
+            except Exception:  # noqa: BLE001
+                logger.debug("aida: could not revert unsettled greeting state", exc_info=True)
+
     def _stamp_aida_greeting_delivered(self, due: DueWake) -> None:
-        """Move Aida's greeting ledger to ``delivered`` at the actual fire.
+        """Retained helper for direct callers.
 
-        The ledger used to stamp at ARM time, so a row armed and then lost (a
-        crash before the fire, a runtime that never came up) was reported as a
-        greeting the user had seen, and the cadence it now gates would have
-        started on the strength of it. Stamped HERE, after the hold guard has
-        let the fire through and before the turn is spawned, so the stamp
-        means "her greeting turn is running". Best-effort: the ledger is
-        observation, never the delivery's dependency.
-
-        Writes to ``self._config_dir`` (the root resolved when THIS session was
-        built), never to a fresh ``paths.config_dir()`` read: the row this
-        stamp settles was armed by an attended surface against the root that
-        surface named, and a host whose environment moved since (or that built
-        this session against an injected root) would otherwise stamp
-        ``delivered`` in a different root — leaving the arming root pinned at
-        ``armed`` forever, its cadence withheld and its ledger never settling.
+        Production settles via ``_settle_aida_greeting_turn``.
         """
         try:
             from local_operator.aida import onboarding
@@ -44951,11 +51638,10 @@ class Session:
             # and never announced. See :meth:`_deliver_patience_wake`.
             await self._deliver_patience_wake(due)
             return
+        is_aida_greeting = False
         if getattr(self, "_aida_duty", False):
-            # Two fire-time guards, both keyed on facts the ledger records and
-            # neither of which the state machine can express: the HOLD (a pause
-            # that landed in another process) and the ATTENDED gate (R-3 — the
-            # request was a person's, so the fire must reach a person).
+            # Fire-time guards: HOLD (paused), ATTENDED (R-3), and
+            # user-spoke-first collision (never interrupt or duplicate).
             try:
                 from local_operator.aida import onboarding, proactive
 
@@ -44964,19 +51650,28 @@ class Session:
                 ):
                     logger.info("aida: dropping held wake %s (%s)", due.schedule.id, "paused")
                     return
-                if (
-                    due.schedule.id == onboarding.GREETING_WAKE_ID
-                    and not self._aida_greeting_may_land()
-                ):
-                    # FIRE-TIME ATTENDANCE (R-3). Withheld BEFORE any text is
-                    # composed or any turn spawned: a greeting delivered into a
-                    # headless turn is both unreadable to the person who asked
-                    # for it and, until this guard, stamped ``delivered`` —
-                    # spending it where nobody could engage with her. Returning
-                    # here leaves the transcript untouched and re-owes the
-                    # ledger through ``_withhold_aida_greeting``.
-                    self._withhold_aida_greeting(due)
-                    return
+                if due.schedule.id == onboarding.GREETING_WAKE_ID:
+                    is_aida_greeting = True
+                    if not self._aida_greeting_may_land():
+                        # FIRE-TIME ATTENDANCE (R-3). Withheld BEFORE any text
+                        # is composed or any turn spawned.
+                        self._withhold_aida_greeting(due)
+                        return
+                    if (
+                        self._operator_turn_open
+                        or self._run_typed_user
+                        or self._aida_has_user_exchange()
+                    ):
+                        # The user already spoke to Aida (or has a user turn in
+                        # flight): settle as skipped rather than colliding
+                        # mid-turn or firing a duplicate unsolicited intro.
+                        onboarding.mark_skipped(self._config_dir)
+                        return
+                    if self._is_streaming or self._turn_lock.locked():
+                        # Another non-user turn is in flight: withhold cleanly
+                        # instead of injecting busy-resume text mid-turn.
+                        self._withhold_aida_greeting(due)
+                        return
             except Exception:  # noqa: BLE001 — fail OPEN: the wake is already due
                 logger.debug("aida: delivery guard could not read the hold", exc_info=True)
         elif getattr(self, "_librarian_duty", False):
@@ -45045,8 +51740,33 @@ class Session:
             attribution="user",
             details=details,
         )
+        if is_aida_greeting:
+            # Propagate the attended surface and inline-UI capability onto the
+            # hidden greeting trigger so Aida can emit interactive preference/
+            # action cards on turn 1 when the attached viewer supports them.
+            surface_info: tuple[str, bool] | None = None
+            probe = self._aida_inline_ui_probe
+            if callable(probe):
+                try:
+                    surface_info = probe()
+                except Exception:  # noqa: BLE001
+                    surface_info = None
+            if surface_info is None:
+                try:
+                    from local_operator.aida import onboarding
+
+                    recorded_surface = onboarding.greeting_record(self._config_dir).get("surface")
+                    if recorded_surface in {"desktop", "tui"}:
+                        surface_info = (str(recorded_surface), True)
+                except Exception:  # noqa: BLE001
+                    surface_info = None
+            if surface_info is not None:
+                wake_message._aida_greeting_surface = surface_info[0]
+                wake_message._inline_ui_viewer_capable = bool(surface_info[1])
         if getattr(self, "_aida_duty", False):
-            self._stamp_aida_greeting_delivered(due)
+            # Note: ``aida-greeting`` is NO LONGER stamped ``delivered`` here;
+            # it settles in ``_settle_aida_greeting_turn`` only after the turn
+            # completes cleanly with visible assistant output.
             if due.schedule.id == "aida-cadence":
                 # Aida-only accepted occurrence, consumed by the existing persist
                 # boundary after retirement. No generic fire/dedup behavior changes.
@@ -45119,6 +51839,9 @@ class Session:
             # last: the woken tool returns into a drain, and the drain must
             # find the message already queued.
             self._peer_arrival.mark(WAKE_PROMPT_MESSAGE_TYPE)
+            return
+        if is_aida_greeting:
+            self._spawn_background(self._deliver_aida_greeting_turn(wake_message))
             return
         self._spawn_background(self._prompt_messages([wake_message], opener="wake"))
 
@@ -47100,6 +53823,10 @@ class Session:
             # session already knows is unverified.
             complete = False
             errors.extend(descendant_failures)
+        scope_failures = self._scoped_cleanup_errors()
+        if scope_failures:
+            complete = False
+            errors.extend(scope_failures)
         pending_jobs = tuple(job.id for job in self.jobs.list() if job.status == "running")
         in_flight = bool(getattr(self._stream_fn, "child_model_requests_in_flight", False))
         if complete and pending_jobs:
@@ -47178,6 +53905,18 @@ class Session:
                 raise
             return
 
+    def _scoped_cleanup_errors(self) -> tuple[str, ...]:
+        # Only the native manager admits scoped bash. Settlement, even if the
+        # job row still exists, cannot stand in for the keeper's stop proof.
+        jobs = getattr(self, "jobs", None)
+        if not isinstance(jobs, AsyncJobManager):
+            return ()
+        return tuple(
+            # i18n: ignore structured eval-harness error (no product UI)
+            f"scoped bash job {job_id} teardown unverified"
+            for job_id in jobs.unresolved_scope_ids()
+        )
+
     def _cleanup_verdict_errors(self) -> tuple[str, ...]:
         """Proven-reason lines for cleanup this session cannot certify.
 
@@ -47187,10 +53926,9 @@ class Session:
         recorded hook failure reaches the ancestor's terminal receipt instead
         of dying with the child object (review round 2, R7-descendant; QA
         Q5). Deliberately reports only PROVEN states -- the cancelled/failed
-        canonical task and the two failure lists are exactly the ways the
-        cleanup is known not to have completed; nothing here invents an
-        "unverified" claim from a missing task, which cannot occur at the
-        read site (the finalizer has just awaited the disposal).
+        canonical task, recorded failures and unresolved scoped stops.
+        Nothing here invents an "unverified" claim from a missing task, which
+        cannot occur at the read site (the finalizer just awaited disposal).
         """
         reasons: list[str] = []
         task = self._disposal_task
@@ -47208,6 +53946,7 @@ class Session:
                     )
         reasons.extend(self._disposal_hook_failures)
         reasons.extend(self._descendant_cleanup_failures)
+        reasons.extend(self._scoped_cleanup_errors())
         return tuple(reasons)
 
     def _record_descendant_cleanup_failures(self, session_id: str, errors: tuple[str, ...]) -> None:
@@ -47677,8 +54416,8 @@ class Session:
                 # stay queued for the report below rather than abort teardown.
                 await self._flush_queued_before_release()
                 await self._report_unlanded_records()
-            # C3: THE CLOSING CHECKPOINT. Written once per runtime that ended a
-            # turn, UI or not — see :meth:`_write_closing_checkpoint` for why
+            # C3: THE CLOSING CHECKPOINT. Written once per working runtime,
+            # UI or not — see :meth:`_write_closing_checkpoint` for why
             # this is what keeps the next cold open bounded rather than O(file).
             await self._write_closing_checkpoint()
             self._transcript.flush()
@@ -47711,10 +54450,25 @@ class Session:
                 from local_operator.ui_console.backend import cleanup_owner_completed
 
                 await cleanup_owner_completed(self._session_id, self._config_dir)
+                # Cancel any running computer-use workers and release leases held
+                # by this session (best-effort; never masks primary teardown).
+                if getattr(self, "_computer_worker", None) is not None:
+                    try:
+                        await self._computer_worker.dispose()
+                    except Exception:  # noqa: BLE001
+                        logger.debug("computer-use controller disposal failed", exc_info=True)
+                    self._computer_worker = None
+                else:
+                    from local_operator.computer_use.backend import (
+                        release_session_lease_best_effort,
+                    )
+
+                    await release_session_lease_best_effort(self._session_id, root=self._config_dir)
             finally:
                 # Own finally: a fault in the notice flush or console cleanup must
                 # not leak this session's servers (the reap never raises itself).
                 await self._reap_session_process_groups()
+                await self._cleanup_turn_pre_mutation_backups_async()
                 # The manager can outlive this session (a borrowed parent
                 # manager, the server host): drop its ledger. Never raises.
                 self._forget_mcp_seen_urls()

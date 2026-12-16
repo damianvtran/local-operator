@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "relay.transcript",
-  "history_sha256": "9cd823183c339917d1390cee7b4b776bf68247606fb614c9db02f5d996d6bdac",
+  "history_sha256": "e65105d97b82e038d9aee747009e86c17b97de83cbafbc37d38c40ffe62370ae",
   "entries": [
     {
       "locale": "ru",
@@ -253,6 +253,73 @@
         "relay.transcript.tool_group.working"
       ],
       "note": "Wave 1 independent audit passed for 13 relay.transcript.tool_group.* keys (check.py 0 errors, cases/CLDR =1+one/few/many/other, задание/задача verified)."
+    },
+    {
+      "locale": "ru",
+      "namespace": "relay.transcript",
+      "source_sha256": "c53ef1667eddfd18b9505212ab9d780a336488a809946f44db7a37ebb1a7b163",
+      "context_sha256": "26742e1cb4c80b6bbe8e583f31f3b0d47f1fe4744ab9c418eea39a8ec50f09c2",
+      "target_sha256": "954f6cdee0d4272e06b2a32895813c5e5ebbf2c29ce9019ed0dd301243bbf6c9",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "0221b4360d42",
+        "job": "427b78c30ca5",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "provenance": "Translator identity and actual model from the assignment; no fallback reported."
+      },
+      "changed_keys": [
+        "relay.transcript.checklist_failed"
+      ],
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "a9e5b711fb6e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "independent": true,
+        "provenance": "Session runtime; no fallback indicated. One independent audit of changed copy only.",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "guide_revision": "e40c277b8b80026369773656fd7c77a453f5f120",
+      "note": "One addition vs 6607277d0268. Список задач is a task list, not a background job queue. Не удалось is impersonal; Повторите попытку uses the polite plural. Exact render_record; 57 Rich cells, no cap. No app layout claim."
+    },
+    {
+      "locale": "ru",
+      "namespace": "relay.transcript",
+      "source_sha256": "2fa2f42a4b0aff87d8630fffc796bb047b5f1028eed7913c271490efd16c9d27",
+      "target_sha256": "302dbca3d736c455641174e5bbe3cf4760c53ef2485c7af2e029d454396f1fb1",
+      "context_sha256": "7efb3e005f38758d9d3212482039e2786d016df03ffbb31fa38216c8c6dc1c2e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "1c709a16978f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "provenance": "Identity and actual model from manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "795366f6850e",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-14",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.transcript.todos.progress",
+        "relay.transcript.todos.active",
+        "relay.transcript.todos.paused",
+        "relay.transcript.todos.pending",
+        "relay.transcript.todos.done",
+        "relay.transcript.todos.blocked",
+        "relay.transcript.todos.dropped"
+      ],
+      "note": "R1: 7 new keys. Задача is the to-do, not a background задание. Correct задача / задачи / задач and fractional задачи. Снята removes it from the plan, unlike Выполнена. Evidence: i18n/audits/evidence/ru/relay.transcript/inline-relay-todos-795366f6850e/record.json"
     }
   ]
 }

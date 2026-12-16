@@ -370,3 +370,115 @@ def test_the_production_default_reads_the_desk_presence(
     harness.publish("default-path")
     assert harness.worker.tick() == [], "held on the desk report, not on focus"
     assert calls and not any(calls), "uncached: the decision is terminal"
+
+
+# -- ADR 0008 desk rule on parked gates (walk-away vs active interaction) --------
+
+
+def test_g2_attending_gate_emits_on_walk_away_even_without_os_banners(
+    desk: DeskHarness,
+) -> None:
+    """Under ADR 0008, a parked gate arriving while the window is left focused
+    on that session must defer (not immediately discard) so walking away still
+    pushes to the phone — even when the desk cannot raise OS banners."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(desk.root)
+    sid = "aaaabbbbcccc"
+    desk.desk.focused = True
+    desk.desk.viewing = sid
+    desk.desk.beat(idle_s=0)
+    desk.worker.tick()
+
+    # Case 1: OS banners enabled, user walked away right after t=0.
+    gate1 = notif.notify(
+        session_id=sid,
+        title="bash: deploy prod",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:walk-away-1",
+        agent_budget=False,
+    )
+    assert desk.worker.tick() == [], "held while desk is still inside away_after_s"
+    assert desk.worker.pending() == 1, "deferred, never discarded under ADR 0008"
+
+    desk.idle_beats(105)
+    assert desk.plane.calls == [], "still inside away_after_s"
+    desk.idle_beats(BEAT_S, since_input=105)
+    assert len(desk.plane.calls) == 1
+    assert desk.plane.calls[0][1]["kind"] == "approval"
+    assert desk.plane.calls[0][1]["urgency"] == "high"
+    assert desk.plane.calls[0][1]["completion_token"] == f"notif:{gate1.item_id}:r1"
+
+    # Case 2: OS banners disabled (not presence.delivers(None)), attending gate
+    # still defers while desk is active and emits once desk goes away unanswered.
+    desk.plane.calls.clear()
+    desk.desk.kinds = frozenset()
+    desk.desk.beat(idle_s=0)
+    desk.worker.tick()
+
+    gate2 = notif.notify(
+        session_id=sid,
+        title="bash: restart",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:walk-away-no-banners",
+        agent_budget=False,
+    )
+    assert desk.worker.tick() == [], "in-band gate card defers while attending"
+    assert desk.worker.pending() == 1
+    desk.idle_beats(120)
+    assert len(desk.plane.calls) == 1
+    assert desk.plane.calls[0][1]["completion_token"] == f"notif:{gate2.item_id}:r1"
+
+
+def test_g1_attending_gate_suppresses_after_active_input_or_gate_resolution(
+    desk: DeskHarness,
+) -> None:
+    """Actively interacting past ``SEEN_GRACE_S`` or settling the gate drops
+    the deferred gate push so walking away later never buzzes the phone."""
+    from local_operator.notifications.store import NotificationStore
+
+    notif = NotificationStore(desk.root)
+    sid = "dddd11112222"
+    desk.desk.focused = True
+    desk.desk.viewing = sid
+    desk.desk.kinds = frozenset()
+    desk.desk.beat(idle_s=0)
+    desk.worker.tick()
+
+    # Subcase A: active input strictly after surfaced_at + SEEN_GRACE_S drops it.
+    notif.notify(
+        session_id=sid,
+        title="bash: pytest",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:active-typing",
+        agent_budget=False,
+    )
+    assert desk.worker.tick() == []
+    assert desk.worker.pending() == 1
+    desk.clock.advance(SEEN_GRACE_S + 1)
+    desk.desk.beat(idle_s=0)
+    assert desk.worker.tick() == []
+    assert desk.worker.pending() == 0, "resolved once trusted input landed past grace"
+    desk.idle_beats(5 * 60)
+    assert desk.plane.calls == []
+
+    # Subcase B: dismissing/answering the gate resolves immediately.
+    desk.desk.beat(idle_s=0)
+    gate_settled = notif.notify(
+        session_id=sid,
+        title="bash: git status",
+        body_md="Input required",
+        priority="high",
+        key="gate:approval:settled",
+        agent_budget=False,
+    )
+    assert desk.worker.tick() == []
+    assert desk.worker.pending() == 1
+    notif.apply("dismiss", ids=[(gate_settled.item_id, gate_settled.revision)])
+    assert desk.worker.tick() == []
+    assert desk.worker.pending() == 0
+    desk.idle_beats(5 * 60)
+    assert desk.plane.calls == []

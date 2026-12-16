@@ -1,0 +1,13 @@
+{
+  "wire.guard_work_safety.choice.no": "không (cần phê duyệt; loại trừ)",
+  "wire.guard_work_safety.choice.unknown": "chưa rõ (không đếm lần tạm dừng)",
+  "wire.guard_work_safety.choice.yes": "có (được phép không cần hỏi)",
+  "wire.guard_work_safety.continue_in_scope.help": "Công việc nhiều bước đã được phép có thể tiếp tục mà không cần hỏi giữa các bước hay không. Chỉ dùng cục bộ; không bao giờ bỏ qua cổng kiểm soát thật.",
+  "wire.guard_work_safety.continue_in_scope.label": "Tiếp tục việc trong phạm vi",
+  "wire.guard_work_safety.deploy_autonomous.help": "Các lượt deploy và phát hành đã được phép có thể tiến hành mà không cần hỏi hay không. Chỉ dùng cục bộ; không bao giờ bỏ qua cổng kiểm soát thật.",
+  "wire.guard_work_safety.deploy_autonomous.label": "Tự động deploy",
+  "wire.guard_work_safety.merge_autonomous.help": "Các lượt merge PR/MR thường lệ có thể tiến hành mà không cần hỏi sau khi đánh giá và CI đều đạt hay không. Chỉ dùng cục bộ; không bao giờ bỏ qua cổng kiểm soát thật.",
+  "wire.guard_work_safety.merge_autonomous.label": "Tự động merge PR/MR",
+  "wire.guard_work_safety.section.description": "Mặc định thường trực chỉ lưu cục bộ để Radient Guard phát hiện các lần tạm dừng phê duyệt không cần thiết. Không bao giờ tải lên hay bị bỏ qua bởi tệp trong kho mã.",
+  "wire.guard_work_safety.section.title": "Chính sách an toàn công việc Guard"
+}

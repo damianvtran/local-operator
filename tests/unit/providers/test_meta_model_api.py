@@ -304,7 +304,16 @@ def _login_callbacks(paste: str | None):
 
 
 @pytest.mark.asyncio
-async def test_login_stores_a_payg_key_and_an_unfamiliar_spelling():
+async def test_login_stores_a_payg_key_and_an_unfamiliar_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from local_operator.providers import key_check
+
+    # Keep the local grammar check isolated from live Meta API 401 responses.
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     login = _login()
     callbacks, shown = _login_callbacks(f"  {PAYG_KEY}\n")
     assert await login(callbacks) == PAYG_KEY

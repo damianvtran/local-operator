@@ -1,6 +1,6 @@
 /**
  * THE COLLAPSE PLAN (Tier B), ported from the desktop.
- * Ported from `damianvtran/local-operator-ui` at sourceHash 4dcbdb1e7ab4f651…:src/renderer/src/features/chat/canonical/turn-collapse-model.ts
+ * Ported from `damianvtran/local-operator-ui` at sourceHash b7ecd2e1fdf6793f…:src/renderer/src/features/chat/canonical/turn-collapse-model.ts
  *
  * WHAT IT DECIDES: which rows of a settled turn stay on screen and which hide
  * behind ONE bar per contiguous span, what each bar states (duration, action
@@ -59,8 +59,10 @@ import {
 	EMPTY_SENDER,
 	isImageGenTool,
 	isMusicGenTool,
+	isVideoGenTool,
 	musicJobIdOf,
 	peerIdentity,
+	videoJobIdOf,
 } from "./condense-predicates";
 import type { FoldableAction, FoldCountSegment } from "./condense-fold";
 import { actionClass, bridgeOpOf, foldCountSegments, foldSummary, workedSeconds, workedSecondsOf } from "./condense-fold";
@@ -76,6 +78,9 @@ export function staysVisibleWhileCollapsed(record: CondenseRecord): boolean {
 	 * chronological order.
 	 */
 	if (record.kind === "ask_response" || record.kind === "ask_timeout") return true;
+	// A disabled, stalled or blind watch needs attention even in a long tool
+	// run. It still triggers the same turn; pin its explanation, not a new turn.
+	if (record.kind === "custom" && record.monitorAlert) return true;
 	// A linked user-action notice tells the operator a running tool is waiting on
 	// them; keep it visible outside collapsed tool groups until the tool settles.
 	if (record.kind === "notice" && record.userAction !== undefined) return true;
@@ -287,7 +292,12 @@ function groupSplitterOf(record: CondenseRecord): boolean {
 	if (record.kind === "user") return true;
 	if (record.kind === "compaction") return true;
 	if (staysVisibleWhileCollapsed(record)) return true;
-	if (ownsDetachedMusicJob(record)) return true;
+	if (
+		ownsDetachedMediaJob(record) ||
+		(record.kind === "custom" && Boolean(record.video))
+	) {
+		return true;
+	}
 	return record.kind === "assistant" && paintsSomething(record);
 }
 
@@ -314,7 +324,12 @@ function isInternalEpisodeOrigin(record: CondenseRecord): boolean {
 			record.id.length > "subagent:".length
 		);
 	}
-	if (record.kind !== "custom" || record.level === "error") return false;
+	if (
+		record.kind !== "custom" ||
+		record.level === "error" ||
+		record.monitorAlert
+	)
+		return false;
 	const trigger = triggerOf(record);
 	if (trigger === null || trigger === "user") return false;
 	if (trigger === "hub_message") {
@@ -333,14 +348,17 @@ function isInternalEpisodeOrigin(record: CondenseRecord): boolean {
 
 /** Both turn and action folds must retain actual material owners inline. */
 export function ownsMaterialArtifact(record: CondenseRecord): boolean {
-	if (record.kind === "custom" && (record.images?.length || record.videos?.length)) {
+	if (
+		record.kind === "custom" &&
+		(record.images?.length || record.videos?.length || record.music || record.video)
+	) {
 		return true;
 	}
 	if (record.kind !== "tool") return false;
 	// Before output bytes exist, the generating card already owns loading/error
 	// and cancellation UI; keep ALL phases, not only successful picture rows.
 	if (isImageGenTool(record.toolName)) return true;
-	if (ownsDetachedMusicJob(record)) return true;
+	if (ownsDetachedMediaJob(record)) return true;
 	// Non-picture media (video/audio) stays pinned inline because collapsed
 	// tool-group thumbnail strips preview pictures only. Picture-only tool calls
 	// (e.g. `read` inspecting an image) roll cleanly into their tool group.
@@ -348,20 +366,30 @@ export function ownsMaterialArtifact(record: CondenseRecord): boolean {
 	return false;
 }
 
-/** A music call that registered a detached job stays inline in every run. */
-export function ownsDetachedMusicJob(record: CondenseRecord): boolean {
+/** A media call that registered a detached job (or carries a video receipt) stays inline in every run. */
+export function ownsDetachedMediaJob(record: CondenseRecord): boolean {
 	return (
 		record.kind === "tool" &&
-		isMusicGenTool(record.toolName) &&
-		musicJobIdOf(record.details) !== null
+		((isMusicGenTool(record.toolName) &&
+			musicJobIdOf(record.details) !== null) ||
+			videoJobIdOf(record) !== null ||
+			Boolean(record.video))
 	);
 }
+
+/** Backwards-compatible alias for earlier callers. */
+export const ownsDetachedMusicJob = ownsDetachedMediaJob;
 
 /** Whether a record may join an action fold (`foldRuns` parity contract). */
 export function isTraceFoldable(record: CondenseRecord): boolean {
 	if (record.kind !== "tool") return false;
-	if (isMusicGenTool(record.toolName) && record.phase !== "done") return false;
-	return !isQuietTurnCall(record) && !ownsDetachedMusicJob(record);
+	if (
+		(isMusicGenTool(record.toolName) || isVideoGenTool(record.toolName)) &&
+		record.phase !== "done"
+	) {
+		return false;
+	}
+	return !isQuietTurnCall(record) && !ownsDetachedMediaJob(record);
 }
 
 function internalEpisodeBoundary(record: CondenseRecord): boolean {
@@ -3031,16 +3059,18 @@ function planRun(
 		 * still folds its pictures under its own bar with the strip, which is the
 		 * base behaviour six ruled design/UX tests pin. Pinning them globally
 		 * stopped those runs collapsing at all. The one exception is a detached
-		 * music job (`ownsDetachedMusicJob`) and an in-flight music generation
-		 * call before its `job_id` arrives: neither has a strip to fall back on.
+		 * media job (`ownsDetachedMediaJob`), its video result, and an in-flight
+		 * media generation call before its `job_id` arrives: none has a strip to
+		 * fall back on.
 		 */
 		pinned: (record) =>
 			staysVisibleWhileCollapsed(record) ||
 			internalContext.pins.has(record) ||
 			openingReceiptPin === record ||
-			ownsDetachedMusicJob(record) ||
+			ownsDetachedMediaJob(record) ||
+			(record.kind === "custom" && Boolean(record.video)) ||
 			(record.kind === "tool" &&
-				isMusicGenTool(record.toolName) &&
+				(isMusicGenTool(record.toolName) || isVideoGenTool(record.toolName)) &&
 				record.phase !== "done") ||
 			(pinExtra !== undefined && pinExtra(record)),
 		mode,

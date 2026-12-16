@@ -61,6 +61,7 @@ from local_operator.harness.types import (
     ModelSpec,
     StreamEndEvent,
     StreamEvent,
+    StreamProseEndEvent,
     StreamReasoningDelta,
     StreamStartEvent,
     StreamTextDelta,
@@ -108,6 +109,7 @@ from local_operator.providers.failover import (
     ProviderError,
     extract_radient_promo_code,
     is_radient_provider,
+    is_successful_terminal,
 )
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
@@ -122,6 +124,7 @@ from local_operator.stt import audio as stt_audio
 
 if TYPE_CHECKING:
     from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.providers.codex_funding import CodexFunding, CreditHistory
 
 
 #: "no payload supplied" — distinct from ``None``, which is the legitimate
@@ -413,6 +416,15 @@ def _reported_token_count(raw: Mapping[str, Any], key: str) -> bool:
     """A missing or malformed counter is not an explicitly reported zero."""
     value = raw.get(key)
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _metered_success(usage: Usage, stop_reason: str, error: str | None) -> bool:
+    """Keep partial counters as usage, but never treat them as proof of a draw."""
+    return (
+        is_successful_terminal(stop_reason, error)
+        and usage._token_counts_reported is True
+        and (usage.input_tokens > 0 or usage.output_tokens > 0)
+    )
 
 
 def _parse_reasoning_tokens(details: Any) -> tuple[int, bool]:
@@ -2324,6 +2336,34 @@ def _inline_ui_hint_tokens(request: ChatRequest) -> int:
     return (len(hint) + 3) // 4 if hint is not None else 0
 
 
+def _fold_radient_inline_ui_hint(messages: list[dict[str, Any]], hint: str) -> None:
+    """Fold ``hint`` into the leading system message for Radient Chat Completions.
+
+    Preserves strict ``system -> user`` role alternation (no trailing user row,
+    no mid-thread developer role) and leaves ``cache_control`` markers on
+    earlier cached system blocks intact. Combined with
+    :func:`inline_ui_hint_binds_head`, the system prefix stays byte-stable
+    across turns for upstream Anthropic prompt caching and signed thinking.
+    """
+    last_system_idx = -1
+    for idx, entry in enumerate(messages):
+        if entry.get("role") == "system":
+            last_system_idx = idx
+        else:
+            break
+    if last_system_idx < 0:
+        messages.insert(0, {"role": "system", "content": hint})
+        return
+    target = messages[last_system_idx]
+    content = target.get("content")
+    if isinstance(content, list):
+        target["content"] = [*content, {"type": "text", "text": f"\n\n{hint}"}]
+    elif isinstance(content, str) and content:
+        target["content"] = f"{content}\n\n{hint}"
+    else:
+        target["content"] = hint
+
+
 def thinking_binds_prefix(model: ModelSpec) -> bool:
     """Whether a request for ``model`` turns thinking on (signed blocks follow).
 
@@ -2339,14 +2379,22 @@ def thinking_binds_prefix(model: ModelSpec) -> bool:
 def inline_ui_hint_binds_head(model: ModelSpec) -> bool:
     """Whether the inline-UI hint must ride a FIXED head row for ``model``.
 
-    True on the Anthropic Messages body (first party and Bedrock invoke) with
-    thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
-    ``messages[0]``, and every signed thinking block is bound to all content
-    before it, so the head row is part of each signature's prefix. The session
-    therefore latches the hint per conversation for these models
+    True on:
+    - the Anthropic Messages body (first party and Bedrock invoke) with
+      thinking on: there :meth:`AnthropicClient._build_body` pins the hint at
+      ``messages[0]``, and every signed thinking block is bound to all content
+      before it, so the head row is part of each signature's prefix.
+    - Radient (``model.provider == "radient"``): ``OpenAICompatClient`` folds
+      the hint into the initial system message so strict chat templates keep
+      ``["system", "user", ...]`` alternation and upstream prompt caches and
+      Anthropic signed thinking stay byte-stable across turns.
+
+    The session therefore latches the hint per conversation for these models
     (``Session._inline_ui_head_hint``). Bedrock Converse never encodes the hint
     (``bedrock/converse.py``), so a latched hint reaching it is inert.
     """
+    if model.provider == "radient":
+        return True
     from local_operator.providers.registry import (
         get_provider_definition,
         is_anthropic_messages_wire,
@@ -4520,9 +4568,11 @@ class OpenAICompatClient:
         oauth_base_url: str | None = None,
         openrouter_provider_preferences: Mapping[str, Any] | None = None,
         provider: str | None = None,
+        codex_credits: CreditHistory | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._provider = provider
+        self._codex_credits: CreditHistory = codex_credits if codex_credits is not None else {}
         # The OpenRouter `provider` routing object, resolved by the CALLER from
         # settings (this class is deliberately settings-free) and stored as a
         # private copy: `_build_body` assigns it onto the request body
@@ -4772,6 +4822,16 @@ class OpenAICompatClient:
         )
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
+        # Radient routes over Chat Completions; folding the latched inline-UI
+        # discovery hint into the leading system block preserves strict
+        # ``system -> user`` alternation and leaves existing ``cache_control``
+        # markers on earlier system blocks untouched. Non-Radient Chat
+        # Completions gateways keep their wire body unchanged.
+        radient_inline_ui = (
+            request.model.provider == "radient" and request.inline_ui_hint is not None
+        )
+        if radient_inline_ui and request.inline_ui_hint is not None:
+            _fold_radient_inline_ui_hint(messages, request.inline_ui_hint)
         wire_messages = request.wire_messages()
         renderable_messages = _without_unrenderable_tool_calls(wire_messages)
 
@@ -4964,7 +5024,8 @@ class OpenAICompatClient:
             _estimate_slope(request.model),
             extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
             + google_boundary_tokens
-            + (_continuation_tokens() if relay_continuation else 0),
+            + (_continuation_tokens() if relay_continuation else 0)
+            + (_inline_ui_hint_tokens(request) if radient_inline_ui else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
@@ -5836,6 +5897,11 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
+                record_inline_ui_wire_receipt(
+                    1
+                    if (request.model.provider == "radient" and request.inline_ui_hint is not None)
+                    else None
+                )
                 if is_radient_provider:
                     if response.status_code != 200:
                         meta_header_invalid = True
@@ -6488,8 +6554,58 @@ class OpenAICompatClient:
         codex: bool,
     ) -> AsyncIterator[StreamEvent]:
         """Normalize public OpenAI and private ChatGPT Responses SSE."""
-        url = CODEX_RESPONSES_URL if codex else f"{self._base_url}/responses"
         scope = credential_scope(api_key, oauth_access)
+        credit = None
+        if (
+            codex
+            and oauth_access is not None
+            and self.codex_turn_state_scope(request, api_key, oauth_access) is not None
+        ):
+            from local_operator.providers.codex_funding import CodexFunding
+
+            credit = CodexFunding(
+                self._codex_credits, scope, oauth_access.org_id or "", request.model.model_id
+            )
+
+        # Codex can send rate_limits AFTER the terminal. Defer publication, not
+        # collection: a failed tail still owes the ledger the original receipt,
+        # but cannot draw credits or establish a baseline for the next attempt.
+        pending = None
+        try:
+            async for event in self._response_events(
+                request, api_key, oauth_access, codex=codex, scope=scope, credit=credit
+            ):
+                if credit is not None and isinstance(event, StreamUsageEvent):
+                    pending = event
+                    continue
+                if pending is not None and isinstance(event, StreamEndEvent):
+                    if (
+                        credit is not None
+                        and _metered_success(pending.usage, event.stop_reason, event.error)
+                        and credit.draw(event.served_model or request.model.model_id)
+                    ):
+                        pending.usage.funding = "extra_credits"
+                    receipt, pending = pending, None
+                    yield receipt
+                yield event
+        except (Exception, asyncio.CancelledError):
+            # Abort cancels the pump in the tail read. It still drains usage
+            # before cancellation propagates; GeneratorExit must never yield.
+            if pending is not None:
+                yield pending
+            raise
+
+    async def _response_events(
+        self,
+        request: ChatRequest,
+        api_key: str | None,
+        oauth_access: "OAuthAccess | None",
+        *,
+        codex: bool,
+        scope: str,
+        credit: CodexFunding | None,
+    ) -> AsyncIterator[StreamEvent]:
+        url = CODEX_RESPONSES_URL if codex else f"{self._base_url}/responses"
         body = (
             self._build_codex_responses_body(request, scope=scope)
             if codex
@@ -6534,6 +6650,10 @@ class OpenAICompatClient:
         # transcript must not read as if the model replied normally.
         refusal_parts: list[str] = []
         streamed_text = False
+        # Unlike streamed_text (ever sent, for terminal reconciliation), this
+        # latch re-arms for each burst of prose in the same Responses call.
+        prose_open = False
+        prose_item_id: str | None = None
         # Output item/call ids -> normalized tool-call index.
         call_indexes: dict[str, int] = {}
         output_items: dict[int, dict[str, Any]] = {}
@@ -6649,6 +6769,17 @@ class OpenAICompatClient:
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
+            # Reject both headers and SSE evidence from a redirected response.
+            # The attempt already consumed the previous sample at dispatch.
+            if credit is not None:
+                if (
+                    response.is_success
+                    and not response.history
+                    and response.url == CODEX_RESPONSES_URL
+                ):
+                    credit.headers(response.headers)
+                else:
+                    credit = None
             record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             async for data in _iter_sse_lines(response):
                 if data == "[DONE]":
@@ -6660,6 +6791,8 @@ class OpenAICompatClient:
                 if not isinstance(payload, dict):
                     continue
                 self._observe_responses_event(payload)
+                if credit is not None and payload.get("type") == "codex.rate_limits":
+                    credit.event(payload)
                 provider_candidate = _served_provider_name(payload.get("provider"))
                 if provider_candidate:
                     served_provider = provider_candidate
@@ -6701,10 +6834,18 @@ class OpenAICompatClient:
                         delta = payload.get("delta")
                         if delta:
                             envelope.charge(delta)
+                            # Some compatible streams omit the item opener. Only
+                            # the edge crosses this seam, never the reasoning.
+                            if prose_open:
+                                prose_open = False
+                                yield StreamProseEndEvent()
                     continue
                 if event_type == "response.output_item.added":
                     item = payload.get("item") or {}
                     if item.get("type") == "reasoning":
+                        if prose_open:
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         continue
                     for event in reconcile_item(
                         item, int(payload.get("output_index", tool_call_count))
@@ -6721,6 +6862,17 @@ class OpenAICompatClient:
                             )
                         )
                         output_items[index] = item
+                        # Only commentary promises a mid-call handoff. A final
+                        # answer (or an unphased item) must not flash thinking
+                        # while the provider sends its terminal metadata.
+                        if (
+                            prose_open
+                            and item.get("type") == "message"
+                            and item.get("phase") == "commentary"
+                            and (not prose_item_id or item.get("id") in (None, prose_item_id))
+                        ):
+                            prose_open = False
+                            yield StreamProseEndEvent()
                         for event in reconcile_item(item, index, final=True):
                             yield event
                 elif event_type == "response.function_call_arguments.done":
@@ -6750,6 +6902,8 @@ class OpenAICompatClient:
                     if delta:
                         envelope.charge(delta)
                         streamed_text = True
+                        prose_open = True
+                        prose_item_id = payload.get("item_id")
                         yield StreamTextDelta(delta=delta)
                 elif event_type == "response.refusal.delta":
                     delta = payload.get("delta")
@@ -7971,10 +8125,35 @@ class AnthropicClient:
         Uses the message's content blocks (never ``message.text``) so
         image-only results survive; an empty result is backfilled because
         Anthropic 400s on empty ``tool_result`` content.
+
+        When ``message.is_error`` is true, Anthropic's ``/v1/messages`` schema
+        strictly requires EVERY block in ``tool_result.content`` to have
+        ``type == "text"`` (HTTP 400: ``all content must be type 'text' if
+        'is_error' is true``). Defense-in-depth guard: disable native PDF
+        promotion (preserving extracted text without consuming document budget)
+        and coerce any remaining non-text blocks (e.g. ``image`` or ``document``)
+        into a concise text note so no tool can ever trigger this 400, while
+        leaving ``is_error=False`` multimodal results untouched.
         """
+        effective_doc_form = None if message.is_error else document_form_
+        effective_doc_budget = None if message.is_error else document_budget_
         blocks = AnthropicClient._message_blocks(
-            message, document_form_, document_budget_, document_text_cap_
+            message, effective_doc_form, effective_doc_budget, document_text_cap_
         )
+        if message.is_error:
+            sanitized: list[dict[str, Any]] = []
+            omitted_non_text = 0
+            for block in blocks:
+                if block.get("type") == "text":
+                    if str(block.get("text") or "").strip():
+                        sanitized.append(block)
+                else:
+                    omitted_non_text += 1
+            if omitted_non_text:
+                noun = "block" if omitted_non_text == 1 else "blocks"
+                note = f"[omitted {omitted_non_text} non-text {noun} on error tool_result]"
+                sanitized.append({"type": "text", "text": note})
+            blocks = sanitized
         if not blocks:
             return [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
         return blocks
@@ -8880,6 +9059,7 @@ class AnthropicClient:
         block_index_to_call: dict[int, tuple[str, str]] = {}
         oauth = self._is_oauth(oauth_access)
         overage_account = _overage_account(oauth_access) if oauth else ""
+        extra_credits = False
         # Thinking signatures are bound to the credential that produced them;
         # the scope is the opaque identity both the capture below and the
         # replay gate in ``_build_body`` compare.
@@ -8944,9 +9124,20 @@ class AnthropicClient:
                 # request's TTL must know. See ``anthropic_cache_ttl``.
                 from local_operator.providers.anthropic_cache_ttl import (
                     observe_unified_headers,
+                    unified_overage,
                 )
 
                 observe_unified_headers(overage_account, response.headers)
+                # TTL policy observes errors too; billing must only use this
+                # successful first-party response, never last account state.
+                extra_credits = (
+                    request.model.provider == "anthropic"
+                    and self._base_url == ANTHROPIC_API_URL
+                    and response.is_success
+                    and not response.history
+                    and response.url == f"{ANTHROPIC_API_URL}/v1/messages"
+                    and unified_overage(response.headers)
+                )
             if response.status_code >= 400:
                 await response.aread()
                 self._raise_for_status(response)
@@ -9153,6 +9344,8 @@ class AnthropicClient:
             # partially-streamed answer or produced nothing at all (D1).
             error = _refusal_error("stop_reason=refusal", "", streamed_text=streamed_text)
         usage._token_counts_reported = input_reported and output_reported
+        if extra_credits and terminal and _metered_success(usage, mapped, error):
+            usage.funding = "extra_credits"
         yield StreamUsageEvent(usage=usage)
         yield StreamEndEvent(
             stop_reason=mapped,
@@ -10547,6 +10740,7 @@ def client_for_spec(
     http_client: httpx.AsyncClient | None = None,
     openai_api: str = "responses",
     openrouter_api: str = "chat_completions",
+    codex_credits: CreditHistory | None = None,
     anthropic_cache_ttl_1h_min_context_tokens: int = 0,
     anthropic_subagent_cache_ttl_1h_min_context_tokens: int = 0,
     openrouter_provider_preferences: Mapping[str, Any] | None = None,
@@ -10680,6 +10874,7 @@ def client_for_spec(
             else (openrouter_api if spec.provider == "openrouter" else "chat_completions")
         ),
         openrouter_provider_preferences=routed_preferences,
+        codex_credits=codex_credits,
         provider=spec.provider,
         # Suppressed only when the spec names a base the registry did NOT
         # supply, which is a deliberate endpoint override (a gateway, a proxy)

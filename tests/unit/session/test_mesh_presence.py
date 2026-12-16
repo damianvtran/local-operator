@@ -47,6 +47,15 @@ from local_operator.tui.widgets.session_picker import WAITING_MARKER, row_state_
 SID = "c" * 12
 
 
+@pytest.fixture(autouse=True)
+def _fresh_peer_listing_cache(request: pytest.FixtureRequest) -> None:
+    """``peer_rows`` caches by root at module level: no test may inherit a read."""
+    from local_operator.session import peer_rows
+
+    request.addfinalizer(peer_rows.clear_cache)
+    peer_rows.clear_cache()
+
+
 def record(**values):  # noqa: ANN003, ANN201
     return SessionRecord(
         pid=os.getpid(),

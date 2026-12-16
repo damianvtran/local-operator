@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "relay.fork_point",
+  "history_sha256": "0e2acbc5eb27839dff3faad0c5e8527fe7ba0e366a43f55995c454eaa9bf1150",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "relay.fork_point",
+      "source_sha256": "20ac023136ef76c32eefad97df09667bf2aa6de29bc717ac0e607355ae6432cf",
+      "target_sha256": "369acb0e107f3abc3cbedfac1e39fd3a92e7cb5e1bdd7c6709a4d32591c92fe6",
+      "context_sha256": "97905eaeb5d6254a267969855e35084184d2c616661ea426504d976d7ec6689e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "aded610f75dc",
+        "job": "4a4f7492a49a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "provenance": "Session, job and actual model from the manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "b6bf24964100",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.fork_point.label"
+      ],
+      "note": "R1: 1 new status label. یہاں سے gives the origin; فورک کیا گیا is a completed passive. Logical RTL order, no Latin runs or manual controls. Evidence: i18n/audits/evidence/ur/relay.fork_point/fork-point-b6bf24964100/record.json"
+    }
+  ]
+}

@@ -69,10 +69,21 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, NamedTuple, cast, get_args, get_origin
+from typing import (
+    Any,
+    BinaryIO,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    TypedDict,
+    cast,
+    get_args,
+    get_origin,
+)
 from urllib.parse import parse_qsl, quote, urlparse, urlsplit, urlunsplit
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -100,6 +111,7 @@ from local_operator.harness.intent import (
     current_wire_intent_uncut,
     sanitize_uncut,
 )
+from local_operator.harness.jobs import AsyncJobManager, BashScopeReceipt
 from local_operator.harness.redaction import report_shape_hits
 from local_operator.harness.secret_sinks import refusal_text as _secret_sink_refusal
 from local_operator.harness.secret_sinks import scan_command as _scan_secret_sinks
@@ -205,12 +217,14 @@ from local_operator.scratchpad import (
     scratchpad_refusal,
     scratchpad_size_text,
 )
+from local_operator.session.goal_loop import MAX_LOOP_ITERATIONS
 from local_operator.supplements.pins import DELIVER_DESCRIPTION, with_deliver_notice
 from local_operator.text_bounds import OUTPUT_TRUNCATION_MARKER, clip_head_tail
 from local_operator.tools import (
     diff_archive,
     group_reaper,
     query_budget,
+    scoped_bash,
     search_guard,
     shell_env,
     sleep_guard,
@@ -1917,7 +1931,8 @@ def _describe_task_approval(args: dict[str, Any], cwd: str) -> str:
     hinge on prose the user is not going to read from a gate line. The label
     is a short name the caller chose precisely to stand in for the work.
     """
-    label = " ".join(str(args.get("label") or "").split())
+    name = args.get("display_name", args.get("label"))
+    label = " ".join(str(name or "").split())
     return f"subagent: {label}" if label else "subagent"
 
 
@@ -3416,11 +3431,16 @@ class BashParams(BaseModel):
     background: bool = Field(
         default=False,
         description=(
-            "Start the command and return a job id immediately instead of "
-            "waiting. Use for long work (builds, training, terraform apply, "
-            "pipeline polling); follow it with jobs(op='peek') to read new "
-            "output as it arrives, and jobs(op='cancel') to stop it. 'timeout' "
-            "still bounds the run."
+            "Long work: return a job id now. jobs(op='peek') reads output; "
+            "jobs(op='cancel') stops it. Timeout applies."
+        ),
+    )
+    scoped: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "QA (macOS/Linux, background=true): hold group past shell exit until timeout or "
+            "jobs(op='cancel', job_id=<full id>). No setsid/set -m."
         ),
     )
     # Terse on purpose, like every field here: the schema rides every request.
@@ -5403,6 +5423,25 @@ async def execute_bash(
             details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
         )
 
+    receipt = None
+    if params.scoped:
+        if (
+            args.get("background") is not True
+            or context is None
+            or not isinstance(context.jobs, AsyncJobManager)
+            or not context.session_id.strip()
+            or os.name != "posix"
+            or sys.platform not in {"linux", "darwin"}
+            or detached_popen_kwargs().get("start_new_session") is not True
+        ):
+            return _error(
+                tool_call_id,
+                "bash",
+                "scoped=true needs background=true and a session with native jobs on macOS/Linux",
+                details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+            )
+        receipt = BashScopeReceipt(context.session_id)
+
     # Unbounded-search interception: a recursive grep/find from the repository
     # root walks vendored and generated trees that cannot hold the answer.
     # Measured: one such call took 41 s in a repo whose root carries a 5 GB
@@ -5776,6 +5815,17 @@ async def execute_bash(
     # the kernel can. Decided here, after every refusal and the lease, so the
     # FINAL argv (sandbox/namespace wrappers included) runs inside the scope.
     scope_limits, bash_scope = await _plan_bash_scope(heavy_class, memory_budget)
+    if receipt is not None and scope_limits is not None:
+        # Never replace a planned kernel memory limit with userspace sampling.
+        if heavy_slot is not None:
+            heavy_slot.release()
+        return _error(
+            tool_call_id,
+            "bash",
+            "scoped=true is incompatible with this command's systemd scope",
+            details={FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+        )
+    service: scoped_bash.Lease | None = None
 
     async def _spawn(
         argv: Sequence[str], spawn_env: Mapping[str, str], report_fd: int | None = None
@@ -5787,22 +5837,25 @@ async def execute_bash(
             options["pass_fds"] = (*options.get("pass_fds", ()), report_fd)
         # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
         with guard_spawned.spawning():
-            spawned = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                env=dict(spawn_env),
-                # Detachment is platform-specific and `start_new_session=True`,
-                # which this used to pass unconditionally, is SILENTLY IGNORED on
-                # Windows (subprocess documents it "(POSIX only)" and names the
-                # Windows parameter `unused_start_new_session`) — so a Ctrl-C in
-                # the operator's console reached the command and a console close
-                # could take it down. procstate.detached_popen_kwargs() returns the
-                # kwargs that really detach on the host, and is exactly
-                # `start_new_session=True` on POSIX.
-                **options,
-            )
+            if service is not None:
+                spawned = await service.spawn(cwd, options)
+            else:
+                spawned = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=cwd,
+                    env=dict(spawn_env),
+                    # Detachment is platform-specific and `start_new_session=True`,
+                    # which this used to pass unconditionally, is SILENTLY IGNORED on
+                    # Windows (subprocess documents it "(POSIX only)" and names the
+                    # Windows parameter `unused_start_new_session`) — so a Ctrl-C in
+                    # the operator's console reached the command and a console close
+                    # could take it down. procstate.detached_popen_kwargs() returns the
+                    # kwargs that really detach on the host, and is exactly
+                    # `start_new_session=True` on POSIX.
+                    **options,
+                )
             # Which in-process session started this child (review m1, PR #3987):
             # subagents share the harness pid, so the delete guard needs this
             # runtime record to tell this session's shell from a sibling's.
@@ -6017,8 +6070,12 @@ async def execute_bash(
                         else {k: v for k, v in bash_scope.details().items() if v is not None}
                     ),
                 )
+        if receipt is not None:
+            service = scoped_bash.Lease(receipt)
         process = scoped if scoped is not None else await _spawn(shell_argv, env)
     except BaseException as exc:
+        if service is not None:
+            service.close()
         # Nothing was spawned, so the heavy slot must go back now; on success it
         # is released when the process exits (``_release_heavy_lease_on_exit``).
         if heavy_slot is not None:
@@ -6108,7 +6165,9 @@ async def execute_bash(
         heavy_slot.note_pgid(spawned_pgid if spawned_pgid is not None else process.pid)
     if heavy_slot is not None or (bash_scope is not None and bash_scope.contained == "scope"):
         _release_heavy_lease_on_exit(process, heavy_slot, bash_scope)
-    if spawned_pgid is not None:
+    # A service already has owner-death EOF. Never give the numeric reaper a
+    # second, potentially stale authority to act on a scope after it ends.
+    if spawned_pgid is not None and service is None:
         with contextlib.suppress(Exception):
             group_reaper.register_group(
                 spawned_pgid,
@@ -6150,7 +6209,7 @@ async def execute_bash(
         # no member remains (a zero-fork probe) and otherwise keeps it, with the
         # survivors recorded, for the session-end reap. Best-effort; a miss is
         # harmless.
-        if spawned_pgid is None:
+        if spawned_pgid is None or service is not None:
             return
         with contextlib.suppress(Exception):
             group_reaper.settle_group(spawned_pgid)
@@ -6289,6 +6348,9 @@ async def execute_bash(
         # call this, leaving the spawned tree alive with its pipes abandoned.
         # `contextlib.suppress(ProcessLookupError)` could not catch it. On
         # POSIX the call is exactly `killpg(getpgid(pid), SIGKILL)` as before.
+        if service is not None:
+            service.stop()
+            return
         terminate_process_tree(process.pid, force=True)
         # SIGKILL skips git's own cleanup of a `git worktree add` in flight,
         # stranding its "initializing" lock and a partial checkout. Do that
@@ -6601,13 +6663,29 @@ async def execute_bash(
                     bg_wait.cancel()
                     await asyncio.gather(bg_wait, return_exceptions=True)
                 transport = getattr(process, "_transport", None)
-                if transport is not None:
+                # asyncio transport.close() kills a still-running subprocess by
+                # PID. Never use that as a fallback for a missing acknowledgement.
+                if transport is not None and (service is None or process.returncode is not None):
                     transport.close()
                 # Clean group death: drop its ledger line (see _unregister_group).
                 _unregister_group()
 
             try:
-                while not bg_wait.done():
+                if service is not None:
+                    # Registration and ownership precede the only launch frame.
+                    # Include transfer in the existing wall-clock budget.
+                    try:
+                        async with asyncio.timeout_at(bg_deadline):
+                            await service.launch(shell_argv, env, spawn_options.get("pass_fds", ()))
+                    except TimeoutError:
+                        timed_out_bg = True
+                while not bg_wait.done() and not timed_out_bg:
+                    if service is not None:
+                        service.poll()
+                        if process.returncode is not None:
+                            # An escaped child may still hold inherited output
+                            # pipes. It is not a reason to wait for, or chase, it.
+                            break
                     if job_signal is not None and job_signal.aborted:
                         cancelled_bg = True
                         break
@@ -6665,10 +6743,18 @@ async def execute_bash(
                 # job row settles as cancelled rather than completed/failed.
                 await cleanup(kill=True)
                 raise
+            except Exception:
+                if service is not None:
+                    await cleanup(kill=True)
+                raise
             finally:
+                if service is not None:
+                    service.close(process.returncode)
                 if removal is not None:
                     removal.finish()
 
+            if receipt is not None and receipt.stop != "group signalled":
+                raise RuntimeError("scoped bash keeper lost; group teardown unverified")
             out, err = await asyncio.to_thread(
                 _decode_and_redact_streams, stdout_chunks, stderr_chunks, context
             )
@@ -6747,7 +6833,12 @@ async def execute_bash(
             # read (the same reason the stop is a result line and not a log entry).
             if query_advisory_bg is not None and not query_stopped_bg:
                 parts.append(query_advisory_bg)
-            parts.append(f"exit code: {code}")
+            if receipt is not None:
+                parts.append(f"scope: {receipt.stop}; keeper exit code: {code}")
+                if receipt.shell_exit is not None:
+                    parts.append(f"shell exit code: {receipt.shell_exit}")
+            else:
+                parts.append(f"exit code: {code}")
             if bash_scope is not None:
                 # The clamp / start-anomaly disclosures, one line each (S-1, S-4).
                 parts.extend(bash_scope.notes)
@@ -6765,6 +6856,10 @@ async def execute_bash(
             instant the runner starts, so the group is never killed twice.
             """
             _kill()
+            if service is not None:
+                # No runner entry => no launch frame. EOF releases the idle
+                # keeper even if the cancelling task is itself interrupted.
+                service.close()
             for reader in readers:
                 if not reader.done():
                     reader.cancel()
@@ -6787,9 +6882,13 @@ async def execute_bash(
                 # with a sink implementation, not before.
                 registrant_id=None,
                 on_cancel=_kill_unstarted,
+                **({"bash_scope": receipt} if receipt is not None else {}),
             )
         except Exception:  # noqa: BLE001 — no manager slot: kill, don't leak
-            _kill()
+            if service is not None:
+                _kill_unstarted()
+            else:
+                _kill()
             raise
         if removal is not None:
             removal.deferred = True
@@ -6811,7 +6910,11 @@ async def execute_bash(
             tool_call_id,
             "bash",
             f"job {bg_job_id}: {headline}\ncommand: {command}\n{partial}",
-            details={"job_id": bg_job_id, "backgrounded": True},
+            details={
+                "job_id": bg_job_id,
+                "backgrounded": True,
+                **({"scoped": True} if service else {}),
+            },
         )
 
     if params.background:
@@ -6838,6 +6941,25 @@ async def execute_bash(
                 "bash",
                 "background=true needs a job manager, which this session has "
                 "not attached; re-run without background.",
+            )
+        if service is not None:
+            if signal is not None and signal.aborted:
+                service.close()
+                wait_task.cancel()
+                if abort_waiter is not None:
+                    abort_waiter.cancel()
+                for reader in readers:
+                    reader.cancel()
+                return _error(
+                    tool_call_id,
+                    "bash",
+                    _scoped_start_abort_line(),
+                    details={FAULT_KEY: FAULT_ABORTED},
+                )
+            return _detach_to_job(
+                background_jobs,
+                "scoped group stays open after shell exit. Check jobs(op='peek'); "
+                "stop with jobs(op='cancel', job_id=<full id>) before timeout.",
             )
         return _detach_to_job(
             background_jobs,
@@ -7431,10 +7553,11 @@ def without_bash_background_schema(parameters: dict[str, Any]) -> dict[str, Any]
     if not isinstance(props, dict) or "background" not in props:
         return parameters
     updated = dict(parameters)
-    updated["properties"] = {key: value for key, value in props.items() if key != "background"}
+    hidden = {"background", "scoped"}
+    updated["properties"] = {key: value for key, value in props.items() if key not in hidden}
     required = parameters.get("required")
-    if isinstance(required, list) and "background" in required:
-        updated["required"] = [name for name in required if name != "background"]
+    if isinstance(required, list) and hidden.intersection(required):
+        updated["required"] = [name for name in required if name not in hidden]
     return updated
 
 
@@ -7576,6 +7699,10 @@ class ReadParams(BaseModel):
             "Return the verbatim text even where a structural summary is the "
             "default (Python files read without a range)."
         ),
+    )
+    visual: bool = Field(
+        default=False,
+        description="Render pages/slides/frames as images (PDF/Office/video).",
     )
 
 
@@ -9066,6 +9193,19 @@ async def execute_read(
     # ``read <file>`` — the regression guard those three keep working is exactly
     # what this ordering protects. Imported lazily to avoid a module cycle
     # (web_fetch.tool imports helpers from this module).
+    #
+    # Guarded against sessions whose active tool inventory omits ``web_fetch``
+    # (e.g. ``--tools read,edit,write,grep,glob``): refusing before importing or
+    # invoking ``run_fetch`` guarantees no network request and no host cache
+    # hit can bypass the declared tool boundary.
+    if target.lower().startswith(("http://", "https://")):
+        if context is not None and not getattr(context, "allow_web_fetch", True):
+            return _error(
+                tool_call_id,
+                "read",
+                "Cannot fetch HTTP(S) URL via read: web_fetch is not enabled in this "
+                "session's active tool inventory.",
+            )
     if target.startswith(("http://", "https://")):
         from local_operator.web_fetch.tool import run_fetch
 
@@ -11356,6 +11496,33 @@ async def _read_scratchpad(
     return _scratchpad_address(result, url, target.path)
 
 
+def _read_rich_document_locked(
+    tool_call_id: str,
+    path: Path,
+    params: ReadParams,
+    display_path: str | None,
+    context: ToolContext | None,
+) -> ToolResult | None:
+    """Classify and read a rich document under the per-path mutation stripe.
+
+    Runs inside ``asyncio.to_thread`` so PDF/OOXML parsing and visual rendering
+    never block the event loop, and holds ``_file_transaction(path)`` so a
+    concurrent in-process write cannot swap the file mid-read.
+    """
+    from local_operator.tools.rich_documents import read_rich_document
+
+    with _file_transaction(path):
+        return read_rich_document(
+            tool_call_id,
+            path,
+            range_spec=params.range,
+            raw=params.raw,
+            visual=params.visual,
+            display_path=display_path,
+            redact=lambda text: _redact_tool_text(text, context),
+        )
+
+
 async def _read_path(
     tool_call_id: str,
     params: ReadParams,
@@ -11433,6 +11600,25 @@ async def _read_path(
             listing,
             details={"path": str(path), **(spill_details or {})},
         )
+
+    # Rich documents (PDF, Office OOXML, video, ICS, plus visual SVG/BMP)
+    # dispatch BEFORE the ranged-text and 2 MiB whole-file snapshot paths so
+    # >2 MiB deliverables and page/slide ranges bypass the 2 MiB text cap and
+    # NUL-byte refusal while raster images (.png/.jpg/.gif/.webp/.heic) remain
+    # byte-identical on the standard ladder below.
+    try:
+        rich_result = await asyncio.to_thread(
+            _read_rich_document_locked,
+            tool_call_id,
+            path,
+            params,
+            display_path,
+            context,
+        )
+    except InvalidToolArgumentsError as exc:
+        return _invalid_arguments(tool_call_id, "read", str(exc))
+    if rich_result is not None:
+        return rich_result
 
     # A ranged read streams the window off disk instead of loading the file.
     # The 2 MiB cap below is a CONTEXT budget for a whole-file read, and a
@@ -11653,7 +11839,8 @@ def build_read_tool() -> AgentTool:
         description=(
             "Read a file, line range, or internal URL (skill://, guide://, mcp://, "
             "scratchpad://, tool://). "
-            "PNG/JPEG/GIF/WebP/HEIC files come back as a viewable image. "
+            "Images return viewable; PDF/Office/video/ICS extract text "
+            "(visual=true renders images). "
             "Python files read whole return a structural summary; use a "
             "range or raw=true for exact text."
         ),
@@ -12787,8 +12974,11 @@ async def execute_edit(
     where = f"{url} -> {path}" if is_scratchpad else str(path)
     text = f"Edited {where}: {len(hunks)} hunk(s), {total_replacements} replacement(s) applied."
     pad_advisory = details.pop(_SCRATCHPAD_ADVISORY_KEY, None)
+    syntax_advisory = details.pop(_SYNTAX_ADVISORY_KEY, None)
     if pad_advisory:
         text = f"{text}\n{pad_advisory}"
+    if syntax_advisory:
+        text = f"{text}\n{syntax_advisory}"
     hint = _temp_scratch_hint(path, context, is_scratchpad=is_scratchpad)
     return _diff_text_result(
         tool_call_id,
@@ -13013,6 +13203,9 @@ def _edit_file_result_locked(
         # The worker thread already returns ``details``; this private, popped key
         # carries the receipt line without changing that transaction's shape.
         details[_SCRATCHPAD_ADVISORY_KEY] = pad_advisory
+    syntax_advisory = _post_edit_syntax_advisory(path, current)
+    if syntax_advisory:
+        details[_SYNTAX_ADVISORY_KEY] = syntax_advisory
     return total_replacements, details
 
 
@@ -13127,6 +13320,168 @@ _DIFF_CONTEXT_LINES = 2
 #: The same one-way worker-to-receipt channel for a pad's soft crossing line.
 #: It is popped before rendering, so the structured diff remains unchanged.
 _SCRATCHPAD_ADVISORY_KEY = "_scratchpad_advisory"
+
+#: Private worker-to-receipt channel for immediate non-blocking post-edit syntax
+#: advisories. Popped before rendering so persisted diff details stay unchanged.
+_SYNTAX_ADVISORY_KEY = "_syntax_advisory"
+_SYNTAX_ADVISORY_MAX_BYTES = 1024 * 1024
+
+
+def _is_git_ignored(repo_root: Path, path: Path, *, timeout_s: float = 2.0) -> bool | None:
+    """Return True if ``path`` is gitignored in ``repo_root``, False if not, None on error.
+
+    Uses ``git check-ignore -q`` with isolated git environment and bounded
+    timeout (``2.0 s`` matches ``artifact_integrity._run_git_text`` so macOS's
+    ``/usr/bin/git`` shim never flakes under concurrent load while staying off
+    the hot path because this only runs after a literal credential matches).
+    Fails open (returns ``None``) if ``git`` is missing or errors so
+    non-blocking advisories never stall or break ``write``/``edit``.
+    """
+    import subprocess
+
+    env = {
+        key: val
+        for key, val in os.environ.items()
+        if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
+    }
+    env["GIT_CONFIG_SYSTEM"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "/bin/false"
+    try:
+        resolved_path = path.resolve()
+        rel_arg = resolved_path.relative_to(repo_root).as_posix()
+    except (OSError, ValueError):
+        rel_arg = str(path)
+    try:
+        completed = subprocess.run(
+            ["git", "check-ignore", "-q", "--", rel_arg],
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode == 0:
+        return True
+    if completed.returncode == 1:
+        return False
+    return None
+
+
+def _post_edit_credential_advisory(path: Path, content: str) -> str | None:
+    """Immediate non-blocking advisory when a hardcoded secret lands in a non-gitignored repo file.
+
+    Uses a pure-string anchor/assignment prefilter before UTF-8 encoding, git
+    root lookup, or ``git check-ignore`` so ordinary writes/edits pay zero
+    subprocess or encoding overhead. Never echoes the raw secret value.
+    """
+    if not content:
+        return None
+    try:
+        from local_operator import redaction_shapes
+        from local_operator.harness.artifact_integrity import (
+            _CREDENTIAL_KEY_ASSIGN_QUOTED_RE,
+            _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE,
+            _NON_TEXT_CREDENTIAL_EXTENSIONS,
+            DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+            _is_env_filename,
+            _is_test_fixture_path,
+            _locate_git_root,
+            check_text_for_credential_leaks,
+        )
+
+        if len(content) > DEFAULT_MAX_CREDENTIAL_FILE_BYTES:
+            return None
+        ext = path.suffix.lower()
+        if ext in _NON_TEXT_CREDENTIAL_EXTENSIONS or _is_env_filename(path.name):
+            return None
+        # Pure-string fast path: avoid UTF-8 encode, stat walk, and git subprocess
+        # on the ~99.9% of edits containing no credential shape or key assignment.
+        if not (
+            redaction_shapes.has_shape_anchor(content)
+            or _CREDENTIAL_KEY_ASSIGN_QUOTED_RE.search(content) is not None
+            or _CREDENTIAL_KEY_ASSIGN_UNQUOTED_RE.search(content) is not None
+        ):
+            return None
+        repo_root = _locate_git_root(path)
+        if repo_root is None:
+            return None
+        # Evaluate test-fixture exclusion against the repo-relative path so
+        # repositories checked out beneath an ancestor dir named ``tests/`` or
+        # ``fixtures/`` still receive advisories for non-test repo files.
+        try:
+            rel_path = path.resolve().relative_to(repo_root)
+        except (OSError, ValueError):
+            rel_path = Path(path.name)
+        if _is_test_fixture_path(rel_path):
+            return None
+        findings = check_text_for_credential_leaks(
+            rel_path,
+            content,
+            max_bytes=DEFAULT_MAX_CREDENTIAL_FILE_BYTES,
+        )
+        if not findings:
+            return None
+        if _is_git_ignored(repo_root, path) is not False:
+            return None
+        loc = (findings[0].location or "").strip()
+        loc_part = f" at {loc}" if loc else ""
+        return (  # i18n: ignore model-facing prompt
+            f"⚠ Credential check: possible hardcoded credential{loc_part} (value redacted) in a "
+            "non-gitignored git file. Externalize it to an env var or gitignored .env before "
+            "`git add`/`git commit`."
+        )
+    except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit
+        return None
+
+
+def _post_edit_syntax_advisory(path: Path, content: str) -> str | None:
+    """Fast (<2 ms), non-blocking syntax + git-credential advisory for writes/edits.
+
+    Runs directly on ``content`` already held in memory inside
+    ``_write_file_result_locked`` / ``_edit_file_result_locked`` (zero extra disk
+    reads; skips oversized payloads). Never raises, blocks, or refuses a write.
+    """
+    advisories: list[str] = []
+    ext = path.suffix.lower()
+    if ext and len(content) <= _SYNTAX_ADVISORY_MAX_BYTES:
+        try:
+            from local_operator.harness.artifact_integrity import (
+                TEXT_SYNTAX_EXTENSIONS,
+                check_text_syntax,
+            )
+
+            # Gate on supported extensions before UTF-8 encoding so writes/edits to
+            # non-checked types (.md, .txt, .ts, .rs, .csv, etc.) do zero allocation.
+            if ext in TEXT_SYNTAX_EXTENSIONS and (
+                len(content.encode("utf-8", errors="ignore")) <= _SYNTAX_ADVISORY_MAX_BYTES
+            ):
+                findings = check_text_syntax(path, content, max_bytes=_SYNTAX_ADVISORY_MAX_BYTES)
+                if findings:
+                    first = findings[0]
+                    loc = (first.location or "").strip()
+                    msg = (first.message or "").strip()
+                    if loc:
+                        advisories.append(
+                            f"⚠ Syntax check ({ext}): {loc}: {msg}"  # i18n: ignore model-facing
+                        )
+                    else:
+                        advisories.append(
+                            f"⚠ Syntax check ({ext}): {msg}"  # i18n: ignore model-facing
+                        )
+        except Exception:  # noqa: BLE001 — non-blocking advisory must never break write/edit
+            pass
+
+    cred_advisory = _post_edit_credential_advisory(path, content)
+    if cred_advisory:
+        advisories.append(cred_advisory)
+
+    return "\n".join(advisories) if advisories else None
+
 
 #: The same one-way worker-to-result channel for the complete raw file sides.
 #: Popped by ``_diff_text_result`` onto a private ``ToolResult`` attribute, so
@@ -14022,8 +14377,11 @@ async def execute_write(
         " — kept for this session (survives restarts)" if is_scratchpad and not existed else ""
     )
     text = f"{verb} {where} ({len(params.content)} chars){lifetime}."
+    syntax_advisory = details.pop(_SYNTAX_ADVISORY_KEY, None)
     if pad_advisory:
         text = f"{text}\n{pad_advisory}"
+    if syntax_advisory:
+        text = f"{text}\n{syntax_advisory}"
     # Appended, never substituted: the nudge rides the receipt the caller already
     # reads, and the file itself is written either way (see ``_temp_scratch_hint``).
     hint = _temp_scratch_hint(path, context, is_scratchpad=is_scratchpad)
@@ -14069,6 +14427,9 @@ def _write_file_result_locked(path: Path, content: str) -> tuple[bool, dict[str,
     path.write_text(content, encoding="utf-8")
     details, full = _diff_details_and_full(str(path), previous, content)
     details = _with_diff_source(details, previous, content, full)
+    syntax_advisory = _post_edit_syntax_advisory(path, content)
+    if syntax_advisory:
+        details[_SYNTAX_ADVISORY_KEY] = syntax_advisory
     return existed, details
 
 
@@ -16315,17 +16676,20 @@ def build_grep_tool() -> AgentTool:
 # todo
 # ---------------------------------------------------------------------------
 
-#: The persisted shape. An owner maps to a list of PHASES, each phase a
-#: ``{"name", "items"}`` dict whose ``items`` are the SAME item dicts the tool
-#: has always used (``{"text", "status"[, "reason"]}``). Keeping the item dict
-#: unchanged is the back-compat lever: ``_match_todos``, ``_todo_rows``,
-#: ``_TODO_MARKS`` and the panel's row builder all still operate on one item
-#: dict once a phase's ``items`` list is in hand. A flat ``init`` becomes ONE
-#: implicit phase named ``"Todos"`` (rendered headerless, so an existing
-#: caller sees the identical panel it saw before phases existed).
 # The marker identifies a producer receipt, not an arbitrary handle in prose.
 TODO_BLOCK_REF = re.compile(r"^\[(wake|monitor|ask):([A-Za-z0-9_-]+)\](?:\s|$)")
-TodoItem = dict[str, str]  # {"text", "status"[, "reason", "block_binding"]}
+
+
+class TodoItem(TypedDict):
+    text: str
+    status: str
+    reason: NotRequired[str]
+    block_binding: NotRequired[str]
+    # Activity is display metadata on pending rows, not resolution. It travels
+    # with the snapshot but deliberately never enters the continuation fingerprint.
+    active: NotRequired[Literal[True]]
+
+
 TodoPhase = dict[str, Any]  # {"name": str, "items": list[TodoItem]}
 
 
@@ -16359,9 +16723,8 @@ _CONTEXT_TODO_STORE: dict[str, list[TodoPhase]] = {}
 #: let a stalled list read as a finished one.
 _TODO_RESOLVED = ("done", "dropped")
 
-#: Checkbox marks per status, shared by ``view`` and the error path. The TUI
-#: panel renders the same four marks (tui/widgets/todo_panel.py) so the
-#: transcript receipt and the dock band cannot describe one list differently.
+#: Lifecycle marks shared with the TUI. Model receipts distinguish explicitly
+#: active work with ``[>]`` so an agent can recover the set after compaction.
 _TODO_MARKS = {"pending": " ", "done": "x", "blocked": "~", "dropped": "-"}
 
 
@@ -16386,15 +16749,14 @@ class TodoParams(BaseModel):
 
     # Per-op semantics live in ``read tool://todo`` (``TOOL_NOTES["todo"]``):
     # the enum literals are self-describing and this text rode every request.
-    op: Literal["init", "add", "done", "block", "drop", "view"] = Field(
+    op: Literal["init", "add", "start", "done", "block", "drop", "view"] = Field(
         description="init replaces the list; block needs 'reason'. Per-op: `read tool://todo`."
     )
     items: list[str] = Field(
         default_factory=list,
         description=(
-            "Todo texts. Required for every op except 'view'. For "
-            "done/block/drop each entry must repeat an existing item's text "
-            "exactly; several items may be resolved in one call."
+            "Todo texts. Use exact titles for start/done/block/drop. "
+            "'start': list ALL active pending items, no duplicates."
         ),
     )
     # NEW — phased init payload. Mutually exclusive with a flat ``items`` on
@@ -16408,16 +16770,12 @@ class TodoParams(BaseModel):
             "as headers with their items indented beneath."
         ),
     )
-    # NEW — phase target for add/done/drop/block. For 'add' it names the phase
-    # to append into (lazily created if new); for done/drop/block WITHOUT
-    # 'items' it resolves every open item in that phase at once.
     phase: str = Field(
         default="",
         description=(
-            "Phase to address. For 'add', append into this phase (lazily "
-            "created if new). For 'done'/'drop'/'block' with no 'items', "
-            "resolve EVERY open item in this phase. Omit to target the whole "
-            "list (add \u2192 implicit 'Todos' phase)."
+            "'add': append here (create if new; default 'Todos'). "
+            "'start': match titles here only. For done/drop/block without "
+            "items, resolve EVERY open item in this phase."
         ),
     )
     reason: str = Field(
@@ -16432,7 +16790,7 @@ class TodoParams(BaseModel):
 
 #: Every todo store — host-attached or module-level — maps one owner key to
 #: that owner's list of PHASES (``{"name", "items"}``); each phase's ``items``
-#: are ``{"text", "status"[, "reason"]}`` item dicts. A flat ``init`` still
+#: are ``TodoItem`` dicts. A flat ``init`` still
 #: works: it becomes one implicit ``"Todos"`` phase (see :func:`_as_phases`).
 TodoStore = dict[str, list[TodoPhase]]
 
@@ -16479,7 +16837,7 @@ def _todo_store_and_key(context: ToolContext | None) -> tuple[TodoStore, str]:
     return _CONTEXT_TODO_STORE, str(id(context))
 
 
-def open_todos(session_id: str) -> list[dict[str, str]]:
+def open_todos(session_id: str) -> list[TodoItem]:
     """Copies of the ``pending`` items for ``session_id`` (``[]`` when there
     are none, or the id is unknown).
 
@@ -16520,7 +16878,7 @@ def open_todos(session_id: str) -> list[dict[str, str]]:
     if not raw:
         return []
     return [
-        dict(item)
+        item.copy()
         for phase in _as_phases(raw)
         for item in phase["items"]
         if item.get("status") == "pending"
@@ -16672,7 +17030,7 @@ def todo_fingerprint(session_id: str) -> tuple[tuple[str, str, str, str], ...]:
     )
 
 
-def _todo_progress(current: list[dict[str, str]]) -> str:
+def _todo_progress(current: list[TodoItem]) -> str:
     """``n/total`` counting RESOLVED items (done or dropped).
 
     The TUI panel header counts the same way, so the receipt the model reads
@@ -16713,12 +17071,13 @@ def _todo_receipt_names(texts: list[str]) -> str:
     return f"{len(texts)} item(s): {listed}"
 
 
-def _todo_rows(items: list[dict[str, str]]) -> list[str]:
+def _todo_rows(items: list[TodoItem]) -> list[str]:
     """One ``- [mark] text`` row per item, blocked rows carrying their reason."""
     rows: list[str] = []
     for item in items:
         status = item.get("status", "pending")
-        row = f"- [{_TODO_MARKS.get(status, ' ')}] {item['text']}"
+        mark = ">" if status == "pending" and item.get("active") else _TODO_MARKS.get(status, " ")
+        row = f"- [{mark}] {item['text']}"
         if status == "blocked":
             reason = item.get("reason", "")
             row += f" — blocked: {reason}" if reason else " — blocked"
@@ -16781,7 +17140,7 @@ def _match_todos(
     *,
     target: str,
     select_scoped: Callable[[list[TodoItem]], list[TodoItem]] | None = None,
-) -> tuple[list[dict[str, str]], list[str]]:
+) -> tuple[list[TodoItem], list[str]]:
     """Resolve item texts to items: ``(matched, missing_texts)``.
 
     One lookup shared by done/block/drop so the three cannot drift in what
@@ -16791,7 +17150,7 @@ def _match_todos(
     — a retried tool call must not read as a mistake the model then tries to
     correct.
     """
-    matched: list[dict[str, str]] = []
+    matched: list[TodoItem] = []
     missing: list[str] = []
     for text in texts:
         candidates = [item for item in current if item["text"] == text]
@@ -16809,9 +17168,9 @@ def _match_todos(
 def _todo_miss_error(
     tool_call_id: str,
     op: str,
-    applied: list[dict[str, str]],
+    applied: list[TodoItem],
     missing: list[str],
-    current: list[dict[str, str]],
+    current: list[TodoItem],
 ) -> ToolResult:
     """The partial-match failure: name the texts that missed AND show what is
     still open.
@@ -16989,6 +17348,53 @@ async def execute_todo(
             f"Added {_todo_receipt_names(added)} ({_todo_progress(current)} resolved).",
         )
 
+    if params.op == "start":
+        requested = set(params.items)
+        if params.phases or not requested:
+            return _error(tool_call_id, "todo", "'start' requires nonempty `items`, not `phases`.")
+        if len(requested) != len(params.items) or any(not text.strip() for text in requested):
+            return _error(tool_call_id, "todo", "'start' requires distinct, nonblank titles.")
+        # Unlike resolution, this is one replacement, not a batch of independent
+        # edits. Validate the whole set before changing even a single row.
+        selected: dict[str, TodoItem] = {}
+        for phase in phases:
+            if params.phase and phase["name"] != params.phase:
+                continue
+            for row in phase["items"]:
+                text = row["text"]
+                if text not in requested or row.get("status") != "pending":
+                    continue
+                if text in selected:
+                    return _error(
+                        tool_call_id, "todo", f"Ambiguous pending todo {text!r}; specify `phase`."
+                    )
+                selected[text] = row
+        missing = [text for text in params.items if text not in selected]
+        if missing:
+            return _error(
+                tool_call_id, "todo", f"No pending match for {_todo_receipt_names(missing)}."
+            )
+
+        # Phase narrows lookup, not replacement. Compare by identity: two rows
+        # in different phases can have identical text and status.
+        updated = False
+        for row in current:
+            active = selected.get(row["text"]) is row
+            if active == row.get("active", False):
+                continue
+            if active:
+                row["active"] = True
+            else:
+                row.pop("active", None)
+            updated = True
+        if updated:
+            changed()
+        return _text(
+            tool_call_id,
+            "todo",
+            f"Active: {_todo_receipt_names(params.items)} ({_todo_progress(current)} resolved).",
+        )
+
     if params.op in ("done", "block", "drop"):
         reason = params.reason.strip()
         if params.op == "block" and not reason:
@@ -17045,6 +17451,7 @@ async def execute_todo(
             return matches
 
         def resolve_item(item: TodoItem) -> None:
+            item.pop("active", None)
             item["status"] = target
             if target == "blocked":
                 binding = bindings.get(id(item))
@@ -17144,7 +17551,7 @@ def build_todo_tool() -> AgentTool:
         name="todo",
         label="Todo",
         description=(
-            "Track a visible task list (init / add / done / block / drop / view), "
+            "Track a visible task list (init / add / start / done / block / drop / view), "
             "optionally grouped into named phases."
         ),
         parameters=TodoParams.model_json_schema(),
@@ -19300,32 +19707,22 @@ _SESSIONS_JOB_LINE_RE = re.compile(r"^Background job ([^:\s]+):", re.MULTILINE)
 # address is exactly one of ``session``/``target``/``pid``) are not expressible
 # in JSON Schema, so they are enforced at execute time by
 # :func:`_sessions_validation_error` — which refuses rather than silently
-# ignoring a field that does not belong to the call's op. The class docstring
-# is one line on purpose: pydantic renders it into ``model_json_schema()`` as
-# the schema's ``description``, and every token here rides every request in a
-# delegating session (design §3.4's budget).
+# ignoring a field that does not belong to the call's op. Don't duplicate the
+# per-op summary in the enum: both ride every request (§3.4's budget).
 class SessionsParams(BaseModel):
-    """Parameters for the ``sessions`` tool (see ``_SESSIONS_TOOL_DESCRIPTION``)."""
-
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["list", "info", "spawn", "resume", "stop", "park", "peek", "move", "help"] = Field(
-        description=(
-            "list; info; spawn (USER-requested work; listed by default); resume;"
-            " stop; park (keeps wakes/monitors armed); peek; move; help (per-op reference)."
-        )
-    )
-    session: str | None = Field(
-        default=None, description="info/resume/stop/peek: exact session id."
-    )
+    op: Literal[
+        "list", "info", "spawn", "resume", "stop", "park", "peek", "move", "goal", "loop", "help"
+    ] = Field(description="park keeps wakes/monitors armed.")
+    session: str | None = Field(default=None, description="Exact session id.")
     target: str | None = Field(
         default=None,
         description=(
-            "info/resume/stop/peek: exact name/id beats a name/id/cwd "
-            "substring (live, then stored); team role words are refused."
+            "Exact name/id beats name/id/cwd substring (live, then stored); no team roles."
         ),
     )
-    pid: int | None = Field(default=None, description="info/stop: exact pid.")
+    pid: int | None = Field(default=None, description="Exact pid.")
     # --- mesh: another device's sessions (design §3C; PR B) ------------------
     # `peer` is the device an address resolves ON for info/peek/spawn/resume/
     # stop, and the exclusive device selector on `list`; `scope` is the same
@@ -19333,15 +19730,15 @@ class SessionsParams(BaseModel):
     # Both sit with the ADDRESSES because they modify addressing, not content.
     peer: str | None = Field(
         default=None,
-        description=("Remote (mesh): the session's device (name/id); on `list`, only its rows."),
+        description="Mesh device name/id; list only its rows.",
     )
     scope: Literal["all", "local", "remote"] = Field(
         default="all",
-        description="list: all (default), local, or remote.",
+        description="list: devices.",
     )
     prompt: str | None = Field(
         default=None,
-        description="spawn/resume: message to run (required).",
+        description="spawn/resume: message; goal: standing objective; loop: temporary objective.",
     )
     cwd: str | None = Field(
         default=None,
@@ -19359,7 +19756,7 @@ class SessionsParams(BaseModel):
     model: str | None = Field(default=None, description="spawn: <provider>/<model-id>.")
     visibility: Literal["workstream", "ephemeral"] = Field(
         default="workstream",
-        description="spawn: 'workstream' lists the run (default); 'ephemeral' hides it.",
+        description="spawn: workstream listed; ephemeral hidden.",
     )
     background: bool = Field(
         default=True,
@@ -19420,6 +19817,10 @@ class SessionsParams(BaseModel):
     # ``force=true`` and when it is legitimate. The `peer`/`include_stored`
     # descriptions were tightened (same meaning) to pay for the rest.
     force: bool = Field(default=False, description="stop: signals even if busy.")
+    iterations: int | None = Field(
+        default=None, strict=True, ge=1, le=MAX_LOOP_ITERATIONS, description="loop: repeat goal."
+    )
+    stop: bool = Field(default=False, strict=True, description="loop: stop it.")
 
 
 #: The window fields, which only ``peek`` has a meaning for — ONE ordered
@@ -19484,6 +19885,8 @@ _SESSIONS_OP_FIELDS: dict[str, frozenset[str]] = {
     # cannot work (UX round 1, U6) — a stray one now earns the ordinary
     # wrong-field refusal, which names the field to use instead.
     "move": frozenset({"op", "cwd"}),
+    "goal": frozenset({"op", "prompt"}),
+    "loop": frozenset({"op", "prompt", "iterations", "stop"}),
     # ``help`` reads nothing: the reference is static, so an address or a
     # `prompt` beside it is a misspelled intent like any other stray field.
     "help": frozenset({"op"}),
@@ -19499,6 +19902,20 @@ _SESSIONS_TARGET_OPS = frozenset({"info", "resume", "stop", "peek"})
 #: a new op lands in the description, the ``op`` literal's text, the validation
 #: clauses and the ``help`` reference without a second list to update.
 _SESSIONS_OP_ORDER: tuple[str, ...] = tuple(_SESSIONS_OP_FIELDS)
+_SESSIONS_CONTROL_OPS = ("goal", "loop")
+_SESSIONS_BASE_OPS = tuple(op for op in _SESSIONS_OP_ORDER if op not in _SESSIONS_CONTROL_OPS)
+
+
+def _sessions_schema(*, controls: bool) -> dict[str, Any]:
+    # A fresh schema per build: advertising the callback on one runtime must
+    # never change what another (e.g. a delegated child) can see or call.
+    schema = SessionsParams.model_json_schema()
+    if not controls:
+        properties = schema["properties"]
+        properties["op"]["enum"] = list(_SESSIONS_BASE_OPS)
+        properties["prompt"]["description"] = "spawn/resume: message to run (required)."
+        del properties["iterations"], properties["stop"]
+    return schema
 
 
 def _sessions_op_accepted_fields(op: str) -> tuple[str, ...]:
@@ -19562,7 +19979,7 @@ def _sessions_stray_field_refusal(op: str, sentence: str) -> str:
     return f"{sentence} {_sessions_accepted_clause(op)} {_SESSIONS_HELP_POINTER}"
 
 
-def _sessions_tool_description() -> str:
+def _sessions_tool_description(*, controls: bool = True) -> str:
     """The always-loaded description, DERIVED from the op table (§3.4).
 
     The incident this text answers: thirteen ``resume`` calls carried a
@@ -19572,29 +19989,41 @@ def _sessions_tool_description() -> str:
     description against the table) and either every accepted input is named or
     the caller learns, in the same breath, where the full reference is.
     """
-    summary = "; ".join(
-        f"{op}: {_sessions_op_accepted_text(op) or 'none'}" for op in _SESSIONS_OP_ORDER
+    ops = _SESSIONS_OP_ORDER if controls else _SESSIONS_BASE_OPS
+    summary = "; ".join(f"{op}: {_sessions_op_accepted_text(op) or 'none'}" for op in ops)
+    # Smart hints use only the first sentence. A session without the callback
+    # must not offer controls, even as an advisory suggestion.
+    purpose = (
+        "Manage `lop` sessions (subagents: `hub`); change THIS session's goal or loop"
+        " only on user request; `move` acts on THIS one."
+        if controls
+        else "Manage local `lop` sessions (top-level and stored; subagents are"
+        " `hub`'s); `move` acts on THIS one."
+    )
+    usage = (
+        " Bare goal/loop reads; one input changes. Keep exact wording if asked;"
+        " else give outcome, constraints and stop criteria."
+        if controls
+        else ""
     )
     return (
-        "Manage local `lop` sessions (top-level and stored; subagents are"
-        " `hub`'s); `move` acts on THIS one."
-        f" Inputs per op (anything else is refused) — {summary}."
+        f"{purpose}{usage} Only these inputs — {summary}."
         # What each op DOES (spawn for user-requested work, resume's batch SET,
         # peek's window, the mesh `peer`) is the ``op='help'`` reference's
         # per-op summary; restating it here rode every request (context diet).
         # The per-op INPUTS above stay: they are the incident fix.
-        " `spawn` is for USER-requested work. Address exactly one of `session`"
-        " (id), `target` (name/cwd) or `pid`. What each op does: op='help'."
+        " `spawn`: USER-requested work only. Use one address (id, name/cwd or pid)."
+        " Details: op='help'."
         # The self-identity sentence: list renders the caller's own row, and
         # without the marker a model read it as a peer on the same topic.
-        " `list` marks your own row `(this session)` — that row is you, not a"
-        " duplicate."
+        " `list`: `(this session)` is you, not a duplicate."
     )
 
 
 #: The tool's description — one module constant so the builder, the budget
 #: guard, the drift test and the PR's measurement all read the same bytes (§3.4).
 _SESSIONS_TOOL_DESCRIPTION = _sessions_tool_description()
+_SESSIONS_BASE_DESCRIPTION = _sessions_tool_description(controls=False)
 
 
 def _sessions_peek_bounds_refusal() -> str:
@@ -19677,25 +20106,17 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         ),
     ),
     "stop": _SessionsOpDoc(
-        summary="end an IDLE local session and release its lease. It never signals"
-        " and never cuts work: a session that is working (a turn, an approval, a"
-        " subagent or a job), or one due a wake inside the hold window, is refused"
-        " with the reason. Its wakes and monitors go DORMANT until it is reopened —"
-        " to free memory and keep them armed, use `park`. With `peer`, the owner's"
-        " own idle-only stop (same refusals, never a signal) on a peer whose build"
-        " offers it; otherwise refused with nothing sent, and `force` is never sent"
-        " to a peer. A lost answer is reported unconfirmed, never retried. `force=true`:"
-        " operator-safety escalation, only when the operator asked for it to end or"
-        " it is a memory runaway — identity-checked SIGTERM, bounded drain, then"
-        " SIGKILL; cuts work in flight, never for tidying.",
+        summary="end an IDLE session without signals and release its lease; wakes and"
+        " monitors go DORMANT until reopened (use `park` to keep them armed). `peer`:"
+        " owner's idle-only stop if supported; lost reply means unconfirmed, never retry."
+        " `force=true`: local operator-safety escalation ONLY on operator request or a"
+        " memory runaway, never tidying. Identity-checked SIGTERM, bounded drain, then"
+        " SIGKILL; cuts work in flight.",
         example="sessions(op='stop', session='a1b2c3d4e5f6')",
         refusals=(
-            "needs an address; a stored (not running) session is refused; the"
-            " calling session cannot stop itself; a working or wake-due session is"
-            " refused; a remote (`peer`) target is always refused; an owner too old"
-            " to promise an idle-only stop is refused; an owner that does not answer"
-            " is refused rather than signalled. `force=true` lifts only the working,"
-            " wake-due, too-old and no-answer refusals; unproven identity stays refused.",
+            "needs another live session with verified identity. Busy (turn, approval,"
+            " subagent, job), wake due, old or unresponsive owner: refused unless forced."
+            " Never force a `peer`.",
         ),
     ),
     "park": _SessionsOpDoc(
@@ -19730,26 +20151,30 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         ),
     ),
     "move": _SessionsOpDoc(
-        summary="move THIS session's own working directory: queued, and it takes effect"
-        " when the session next runs in the destination; until then the working"
-        " directory is unchanged. WITH a viewer that can follow it (the desktop app or a"
-        " `lop` terminal) that is this session's next idle point: it restarts there and"
-        " carries on. With NOTHING attached it still moves: the destination is recorded,"
-        " the session stops at its next idle point, and the next engage — a message, a"
-        " wake, or `lop exec` — starts it there; it stays stopped until then. Nothing"
-        " expires; naming the current directory cancels a queued move. Write-tier,"
-        " approved like one where approval is required.",
+        summary="queue THIS session's directory change (write tier). At the next idle point"
+        " a following viewer (desktop or terminal) restarts it there; unattached, it stops"
+        " and the next engage — a message, a wake, or `lop exec` — starts it there."
+        " Nothing expires; the current directory cancels a queued move.",
         example="sessions(op='move', cwd='~/work/project'); back: cwd='.'",
         refusals=(
-            "`cwd` alone: a move acts on THIS runtime, so a `session`, `pid`,"
-            " `target` or `peer` field is refused, as is a delegated/background"
-            " child; the destination must already exist and be enterable; naming the"
-            " directory the session is already in cancels a queued move (with none"
-            " queued it is refused); `host_cannot_restart` when the program hosting"
-            " this session cannot restart it in another directory; and"
-            " `sessions_move_outside_confinement` when the session is confined and the"
-            " destination is outside its root.",
+            "`cwd` only; no addresses, delegated/background children, inaccessible"
+            " directories or empty cancellations. `host_cannot_restart`: host can't restart"
+            " elsewhere. `sessions_move_outside_confinement`: outside confinement root.",
         ),
+    ),
+    "goal": _SessionsOpDoc(
+        summary="read THIS session's standing goal. Only on user request, set/update with"
+        " `prompt`: preserve requested wording or specify outcome, constraints and stop"
+        " criteria. Does not start a loop.",
+        example="sessions(op='goal', prompt='Fix CSV export; preserve order; verify round-trip.')",
+        refusals=("no address or blank prompt.",),
+    ),
+    "loop": _SessionsOpDoc(
+        summary="read THIS session's loop. Only on user request, start with `prompt`"
+        " (temporary objective) or `iterations` (repeat standing goal), or stop with"
+        " `stop=True`. Keep the standing goal.",
+        example="sessions(op='loop', iterations=3)",
+        refusals=("no address; one nonblank prompt, positive integer count or stop, never mixed.",),
     ),
     "help": _SessionsOpDoc(
         summary="return this reference; no address, nothing beyond `op`.",
@@ -19782,20 +20207,21 @@ def _sessions_field_brief(name: str) -> str:
     return f"{text}, default {field.default!r}"
 
 
-def _sessions_reference_body() -> str:
-    """Render the full per-op reference; pure, deterministic, no I/O."""
+def _sessions_reference_body(*, controls: bool = False) -> str:
+    """Render the held ops only; pure, deterministic, no I/O."""
     lines: list[str] = [
-        "sessions — manage OTHER local `lop` sessions (top-level and stored;"
-        " subagents are `hub`'s).",
+        "sessions — manage local `lop` sessions (subagents: `hub`).",
         "Address a session with exactly one of `session` (exact id), `target`"
         " (name/id/cwd substring; live, then stored) or `pid`. Anything outside"
         " the accepted set below is refused, and the refusal names the set.",
         # Moved here from the tool description (context diet): the steer path
         # is a different tool, and this reference is where a caller looks.
         "Steering a session mid-turn is `send` with now=True, not this tool.",
+        "Cite a session inline as `[Build fix](session://a1b2c3d4e5f6)` using"
+        " `session_id` from `sessions(op='list')` (not a `task` `job_id`).",
         "",
     ]
-    for op in _SESSIONS_OP_ORDER:
+    for op in (_SESSIONS_OP_ORDER if controls else _SESSIONS_BASE_OPS):
         doc = _SESSIONS_OP_DOCS[op]
         inputs = ", ".join(
             f"{name} ({_sessions_field_brief(name)})" for name in _sessions_op_accepted_fields(op)
@@ -19819,7 +20245,7 @@ def _sessions_reference_body() -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_sessions_reference(tool: AgentTool | None = None) -> str:
+def render_sessions_reference(tool: AgentTool | None = None, *, controls: bool = False) -> str:
     """The full ``sessions`` reference — ONE renderer, two entry points.
 
     Here is the ``help`` op's payload; the audit lane's ``read tool://sessions``
@@ -19832,13 +20258,16 @@ def render_sessions_reference(tool: AgentTool | None = None) -> str:
     what makes the text drift-proof, and it is also the one place a future
     refactor could break: a failure degrades to the tool's own name and
     description with an explicit marker rather than surfacing into a tool
-    result. ``tool`` is optional and read only by that fallback.
+    result. The reader has the held tool schema; ``help`` has the live context.
     """
     try:
-        return _sessions_reference_body()
+        if tool is not None:
+            controls = "goal" in tool.parameters["properties"]["op"]["enum"]
+        return _sessions_reference_body(controls=controls)
     except Exception:  # noqa: BLE001 — degradation, not a raise; see docstring
         name = str(getattr(tool, "name", "") or "sessions")
-        description = str(getattr(tool, "description", "") or _SESSIONS_TOOL_DESCRIPTION)
+        default = _SESSIONS_TOOL_DESCRIPTION if controls else _SESSIONS_BASE_DESCRIPTION
+        description = str(getattr(tool, "description", "") or default)
         return (
             f"{name} — {description}\n\n"
             "reference unavailable: this build could not render the per-op reference."
@@ -19868,7 +20297,7 @@ def _sessions_peek_validation_error(params: SessionsParams, given: set[str]) -> 
     return peek_validation_error(params, given)
 
 
-def _sessions_validation_error(params: SessionsParams) -> str | None:
+def _sessions_validation_error(params: SessionsParams, *, controls: bool = False) -> str | None:
     """One legible refusal per op/field mismatch, or ``None``.
 
     Checked against ``model_fields_set`` rather than against values, because an
@@ -19887,6 +20316,24 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
     # a second personality past every check.
     batch = op == "resume" and (params.paused or params.failed or params.all)
     peer = str(params.peer or "").strip()
+
+    if op in _SESSIONS_CONTROL_OPS:
+        # Only an absent input means status. Explicit null/false/blank values
+        # must not read as a successful no-op, let alone clear saved state.
+        stray = sorted(given - _SESSIONS_OP_FIELDS[op])
+        if stray:
+            return _sessions_stray_field_refusal(
+                op, f"`{op}` is for THIS session only; drop `{stray[0]}`."
+            )
+        if len(given - {"op"}) > 1:
+            return "Use only one of `prompt`, `iterations` or `stop=True` for `loop`."
+        if "prompt" in given and not (params.prompt or "").strip():
+            return "`prompt` must be a non-empty objective; omit it to read status."
+        if "iterations" in given and params.iterations is None:
+            return "`iterations` must be a positive integer."
+        if "stop" in given and not params.stop:
+            return "Use `stop=True` to stop the loop, or omit `stop` to read status."
+        return None
 
     if op in ("spawn", "resume"):
         if batch:
@@ -19911,7 +20358,8 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
                 "is not a tool call."
             )
     elif "prompt" in given:
-        return _sessions_stray_field_refusal(op, "`prompt` applies to spawn/resume only.")
+        uses = "spawn/resume/goal/loop" if controls else "spawn/resume"
+        return _sessions_stray_field_refusal(op, f"`prompt` applies to {uses} only.")
 
     if batch:
         # A set and an address are two different requests; composing them is the
@@ -19975,6 +20423,8 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
 
     allowed = _SESSIONS_OP_FIELDS[op]
     for field in sorted(given - allowed):
+        if field in ("iterations", "stop"):
+            return _sessions_stray_field_refusal(op, f"`{field}` does not apply to op='{op}'.")
         if field in _SESSIONS_ADDRESS_FIELDS:
             if op == "spawn":
                 return _sessions_stray_field_refusal(
@@ -20099,6 +20549,9 @@ def _sessions_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
     on a guess.
     """
     op = str(args.get("op") or "")
+    if op in _SESSIONS_CONTROL_OPS:
+        # Only the bare op is a read. `i` is narration stripped by the host.
+        return "read" if args.keys() <= {"op", "i"} else "write"
     if op in ("list", "info", "peek", "help"):
         return "read"
     if op in ("spawn", "resume", "move"):
@@ -20116,7 +20569,7 @@ def _sessions_interruptible(args: dict[str, Any]) -> bool:
     fail closed to ``False``.
     """
     op = str(args.get("op") or "")
-    if op in ("list", "info", "peek", "help"):
+    if _sessions_tier(args) == "read":
         return True
     if op == "resume" and args.get("dry_run") is True:
         return True
@@ -20135,6 +20588,10 @@ def _describe_sessions_approval(args: dict[str, Any], cwd: str) -> str:
     op = str(args.get("op") or "")
     peer = " ".join(str(args.get("peer") or "").split())
     peer_on = f" on {peer}" if peer else ""
+    if op in _SESSIONS_CONTROL_OPS:
+        from local_operator.harness.rows import sessions_row_summary
+
+        return _truncate_approval_body(sessions_row_summary(args))
     if op == "spawn":
         name = " ".join(str(args.get("name") or "").split())
         prompt = _truncate_approval_body(" ".join(str(args.get("prompt") or "").split()))
@@ -24133,7 +24590,7 @@ async def _sessions_resume_batch(
 
 
 def _sessions_params_error(
-    tool_call_id: str, args: Mapping[str, Any], exc: ValidationError
+    tool_call_id: str, args: Mapping[str, Any], exc: ValidationError, *, controls: bool
 ) -> ToolResult:
     """A pydantic refusal that names the op's accepted inputs (the incident).
 
@@ -24163,7 +24620,7 @@ def _sessions_params_error(
     if op in _SESSIONS_OP_FIELDS:
         guidance = f"{head} {_sessions_accepted_clause(op)} {_SESSIONS_HELP_POINTER}"
     else:
-        ops = ", ".join(_SESSIONS_OP_ORDER)
+        ops = ", ".join(_SESSIONS_OP_ORDER if controls else _SESSIONS_BASE_OPS)
         guidance = f"{head} The ops are {ops}. {_SESSIONS_HELP_POINTER}"
     others = [error for error in exc.errors() if error.get("type") != "extra_forbidden"]
     if not others:
@@ -24493,19 +24950,49 @@ async def execute_sessions(
     context: ToolContext | None = None,
 ) -> ToolResult:
     """Run one ``sessions`` op and report what it produced."""
+    control: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(
+        context, "session_control", None
+    )
+    controls = callable(control)
+    # The harness checks primitive types, not enum membership. Never rely on
+    # the advertised schema for authority or leak unheld ops on a bad literal.
+    if not controls and "op" in args and args["op"] not in _SESSIONS_BASE_OPS:
+        return _invalid_arguments(
+            tool_call_id,
+            "sessions",
+            f"invalid arguments:\n- op: The ops are {', '.join(_SESSIONS_BASE_OPS)}. "
+            f"{_SESSIONS_HELP_POINTER}",
+        )
     try:
         params = SessionsParams(**args)
     except ValidationError as exc:
-        return _sessions_params_error(tool_call_id, args, exc)
+        return _sessions_params_error(tool_call_id, args, exc, controls=controls)
 
-    refusal = _sessions_validation_error(params)
+    refusal = _sessions_validation_error(params, controls=controls)
     if refusal is not None:
         return _error(tool_call_id, "sessions", refusal)
 
     if params.op == "help":
         # Read-tier, no address, no I/O: the reference is the renderer's own
         # output, so ``read tool://sessions`` and this op cannot disagree.
-        return _text(tool_call_id, "sessions", render_sessions_reference())
+        return _text(tool_call_id, "sessions", render_sessions_reference(controls=controls))
+    if params.op in _SESSIONS_CONTROL_OPS:
+        if not callable(control):
+            return _error(tool_call_id, "sessions", "This session has no goal or loop controls.")
+        action = "status"
+        if params.stop:
+            action = "stop"
+        elif params.prompt is not None or params.iterations is not None:
+            action = "set" if params.op == "goal" else "start"
+        try:
+            receipt = await control(
+                params.op, action, prompt=params.prompt, iterations=params.iterations
+            )
+        except ValueError as exc:
+            return _error(tool_call_id, "sessions", str(exc))
+        return _text(
+            tool_call_id, "sessions", json.dumps(receipt, ensure_ascii=False), details=receipt
+        )
     if params.op == "list":
         return await _sessions_list(tool_call_id, params, context)
     if params.op == "info":
@@ -24541,11 +25028,12 @@ def build_sessions_tool(context: ToolContext) -> AgentTool | None:
     """
     if getattr(context, "subagent_launcher", None) is None:
         return None
+    controls = callable(getattr(context, "session_control", None))
     return AgentTool(
         name="sessions",
         label="Sessions",
-        description=_SESSIONS_TOOL_DESCRIPTION,
-        parameters=SessionsParams.model_json_schema(),
+        description=_SESSIONS_TOOL_DESCRIPTION if controls else _SESSIONS_BASE_DESCRIPTION,
+        parameters=_sessions_schema(controls=controls),
         # Static tier is the highest any op needs (``stop`` ends a process);
         # the per-call hook downgrades the reads so list/info never prompt.
         approval_tier="exec",
@@ -37224,6 +37712,12 @@ def _advertise_task_model(parameters: dict[str, Any], model_choice: bool) -> dic
     return parameters
 
 
+# Advertise only display_name, but accept old calls and keep the exact label
+# used for job receipts and addressing. Supplying both is an extra field.
+_TASK_NAME = AliasChoices("display_name", "label")
+_TASK_NAME_HINT = "Short task in the user's language, e.g. 'Check media uploads'."
+
+
 class TaskItem(BaseModel):
     """One slice of a task batch."""
 
@@ -37250,8 +37744,8 @@ class TaskItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    label: str = Field(description="Short label for this subagent (shown in the jobs list).")
-    prompt: str = Field(description="The full instructions this subagent runs.")
+    label: str = Field(validation_alias=_TASK_NAME, description=_TASK_NAME_HINT)
+    prompt: str = Field(description="Full instructions.")
     # Free-form rather than a Literal: roles are user data, so the valid set is
     # whatever the operator's registry holds plus the packaged starters, and
     # baking today's names into the schema would make an operator-authored role
@@ -37321,15 +37815,11 @@ class TaskParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     label: str | None = Field(
-        default=None,
-        description="Single-task form: short label for the subagent.",
+        default=None, validation_alias=_TASK_NAME, description=_TASK_NAME_HINT
     )
-    prompt: str | None = Field(
-        default=None,
-        description="Single-task form: the instructions the subagent runs.",
-    )
+    prompt: str | None = Field(default=None, description="Single task: full instructions.")
     # Mirrors of the TaskItem fields for the SINGLE-task form. Without these,
-    # ``task(label=..., prompt=..., agent="reviewer")`` — the most natural way
+    # ``task(display_name=..., prompt=..., agent="reviewer")`` — the most natural way
     # to ask for one reviewer — fails schema validation (extra="forbid"), and
     # the caller has to discover that a role is only reachable through the
     # batch form. Observed live: a model hit exactly that error, then retried
@@ -37394,17 +37884,17 @@ class TaskParams(BaseModel):
         if self.model is not None and self.effort is not None:
             raise ValueError("pass either model or effort, not both")
         if (self.label is None) != (self.prompt is None):
-            raise ValueError("single-task form needs both label and prompt")
+            raise ValueError("single-task form needs both display_name and prompt")
         single = self.label is not None
         if single and self.tasks:
-            raise ValueError("pass either 'tasks' (batch) or label/prompt, not both")
+            raise ValueError("pass either 'tasks' (batch) or display_name/prompt, not both")
         if not single and (self.agent or self.effort or self.model):
             # Silently ignoring these would be worse than refusing: the caller
             # believes it asked for a role, and every child in the batch would
             # run without one.
             raise ValueError("in the batch form, set 'agent'/'effort'/'model' on each tasks[] item")
         if not single and not self.tasks:
-            raise ValueError("nothing to launch: pass 'tasks' or label/prompt")
+            raise ValueError("nothing to launch: pass 'tasks' or display_name/prompt")
         if not single and not self.context.strip() and len(self.tasks) == 1:
             # Allowed, but the batch-of-one without context is just the
             # single form with extra steps; no error, the model learns from
@@ -38985,6 +39475,11 @@ def _peek_job(
 
     status = job.status
     header = f"job {job.id} [{status}] seq={seq}"
+    scope = getattr(job, "_bash_scope", None)
+    if scope is not None:
+        header += " — scope open" if status == "running" else f" — scope: {scope.stop}"
+        if scope.shell_exit is not None:
+            header += f"; shell exited {scope.shell_exit}"
     if status != "running":
         # A settled job's full result is already on its way to the caller (or
         # readable through `wait`), so peek does not duplicate it; it says the
@@ -39038,6 +39533,9 @@ def _peek_job(
         "new_chars": len(text),
         "gap": gap,
     }
+    if scope is not None:
+        details["scoped"] = True
+        details["shell_exit"] = scope.shell_exit
     if collapsed_meta is not None:
         details["frames_elided"] = elided
         details["elided_chars"] = len(text) - len(frame)
@@ -39090,12 +39588,33 @@ async def execute_jobs(
         # there is no cross-session id to reach in the first place.
         comms = context.subagent_comms if context else None
         target = params.job_id
-        canonical_id, _err = _resolve_job_target(target, jobs, comms)
+        if (
+            params.op == "cancel"
+            and isinstance(jobs, AsyncJobManager)
+            and jobs.is_scoped_id(target.strip())
+        ):
+            # A retired scope id is not a label for another job. Do not let
+            # comms or label resolution turn a stale stop into a different one.
+            canonical_id = target.strip()
+        else:
+            canonical_id, _err = _resolve_job_target(target, jobs, comms)
         job = jobs.get(canonical_id) if canonical_id else None
         if job is None:
             return _error(tool_call_id, "jobs", f"unknown job {params.job_id}")
         effective_id = job.id
         if params.op == "cancel":
+            scope = getattr(job, "_bash_scope", None)
+            if scope is not None and (
+                args.get("job_id") != effective_id
+                or not isinstance(jobs, AsyncJobManager)
+                or context is None
+                or context.session_id != scope.session_id
+            ):
+                # No label, alias, stripped string or first item of a list. Those
+                # conveniences are still available for ordinary jobs and peeks.
+                return _error(
+                    tool_call_id, "jobs", "scoped cancel requires this session's full job id"
+                )
             # Attribute a stop issued through the tool, but ONLY when this call will
             # actually stop something:
             #   * a bash/eval row has no comms record, so a stamp would invent an
@@ -39138,6 +39657,14 @@ async def execute_jobs(
                     "jobs",
                     f"job {effective_id} was not cancelled (status: {job.status})",
                     details={"job_id": effective_id, "status": job.status, "cancelled": False},
+                )
+            if scope is not None:
+                result = _error if scope.stop == "unverified" else _text
+                return result(
+                    tool_call_id,
+                    "jobs",
+                    f"cancelled job {effective_id}; scope: {scope.stop}",
+                    details={"job_id": effective_id, "cancelled": True, "scope_stop": scope.stop},
                 )
             return _text(
                 tool_call_id,
@@ -40431,7 +40958,7 @@ class AskParams(BaseModel):
     questions: list[AskQuestion] | None = Field(
         default=None,
         min_length=1,
-        description="The questions to ask, put to the user one screen at a time.",
+        description="Questions to ask.",
     )
 
     # `relay` (#2520): re-raise another session's pending ask in THIS session's
@@ -40439,10 +40966,7 @@ class AskParams(BaseModel):
     # the ref must name the ask AND the session that owns it.
     relay: str | None = Field(
         default=None,
-        description=(
-            "Relay another session's pending ask instead of asking your own: "
-            "'<session_id>/<ask_id>'. One answer settles both."
-        ),
+        description="Relay pending ask '<session_id>/<ask_id>' (one answer settles both).",
     )
 
     # The `timeout` field ships with the queued-ask engine (design
@@ -40460,9 +40984,8 @@ class AskParams(BaseModel):
     timeout: int | str | None = Field(
         default=None,
         description=(
-            "How long to wait for an answer: seconds (int) or a duration string "
-            'like "30m"/"2h". Default 3600 (1 h); min 120 (2 min); max 86400 '
-            "(24 h). Out-of-range values are rejected, never clamped."
+            'Seconds or "30m"/"2h". Default 3600 (1 h); min 120 (2 min); '
+            "max 86400 (24 h); out-of-range rejected."
         ),
     )
 
@@ -40474,9 +40997,7 @@ class AskParams(BaseModel):
     # and only until that ask settles — never "any open ask holds any tab".
     browser_handoff: bool = Field(
         default=False,
-        description=(
-            "True for user action in your exact open tab. Check for the hold in the receipt."
-        ),
+        description="True when user must act in your already-open tab; verify hold in receipt.",
     )
 
     @model_validator(mode="after")
@@ -40700,9 +41221,9 @@ def _ask_report(
 #: them here cost ~1.8k chars on every call of every ask-holding session (wave 2,
 #: 2026-11-19); what stays is what system.md does not say.
 _ASK_DESCRIPTION_RESTRAINT = (
-    "Ask the user to decide, never for FYI: a last resort under the system "
-    'prompt\'s "Deciding and asking" rules. Asking notifies: never also `notify` '
-    "it or reply with it; mechanics: `read tool://ask`. "
+    "Ask the user to decide, never for FYI or passive clicks: a last resort under "
+    'the system prompt\'s "Deciding and asking" rules. Asking notifies: never '
+    "also `notify` or repeat it; `read tool://ask`. "
 )
 
 #: The tail for a host whose ``ask`` BLOCKS — the KILL-SWITCH arm.
@@ -40745,14 +41266,11 @@ _ASK_DESCRIPTION_INLINE = (
 #: nowhere else. Likewise ``relay``'s ref shape and "one answer settles both"
 #: are its field description verbatim (wave 2, 2026-11-19).
 _ASK_DESCRIPTION_QUEUED = (
-    "Ask everything you need in ONE call. It returns at once with a RECEIPT; the "
-    "ANSWER ARRIVES LATER, as its own turn. A RECEIPT IS NOT CONSENT: do not run "
-    "anything the ask was meant to authorise until the answer arrives — continue "
-    "other work, or end the turn without repeating the ask. `timeout`: 5-10 minutes "
-    "when someone should answer now. At most 8 asks can be open at once; "
-    "duplicates are refused. "
-    "Settle one with `ask_withdraw` the moment it stops mattering. "
-    "Credentials: secret=true on that question (see `read tool://ask`)."
+    "Returns a RECEIPT; the ANSWER ARRIVES LATER. A RECEIPT IS NOT CONSENT: do "
+    "not act on it until answered — continue other work, or end the turn without "
+    "repeating the ask. `timeout`: 5-10 minutes if urgent. At most 8 asks can be "
+    "open at once; duplicates refused. Settle via `ask_withdraw` once "
+    "moot/answered. Credentials: `secret=true`."
 )
 
 
@@ -41121,10 +41639,32 @@ async def execute_ask(
     # function is: the runtime package is not on the tool module's path.
     from local_operator.session.runtime.serving import AskUnavailableError
 
+    _guard_ask_start_ns = (
+        time.monotonic_ns() if "local_operator.guard.work_runtime" in sys.modules else None
+    )
+    _guard_ask_outcome = "answered"
     try:
         answers = await ask_user(questions)
     except AskUnavailableError as exc:
+        _guard_ask_outcome = "unavailable"
         return _error(tool_call_id, "ask", str(exc))
+    except asyncio.CancelledError:
+        _guard_ask_outcome = "cancelled"
+        raise
+    except BaseException:
+        _guard_ask_outcome = "error"
+        raise
+    finally:
+        if _guard_ask_start_ns is not None and _guard_ask_outcome != "unavailable":
+            _guard_rt = sys.modules.get("local_operator.guard.work_runtime")
+            if _guard_rt is not None:
+                _guard_rt.observe_blocking_ask_pause(
+                    questions,
+                    start_ns=_guard_ask_start_ns,
+                    end_ns=time.monotonic_ns(),
+                    outcome=_guard_ask_outcome,
+                    browser_handoff=bool(params.browser_handoff),
+                )
     if not answers or not any(any(text.strip() for text in chosen) for chosen in answers.values()):
         # One outcome, whether the host answered None (escaped) or handed back
         # a mapping with nothing in it (confirmed an empty multi-select): the
@@ -41768,3 +42308,10 @@ async def execute_notify(
         logger.exception("notify: the inbox write failed")
         return _error(tool_call_id, "notify", "the inbox could not be written; nothing was posted.")
     return _text(tool_call_id, "notify", sentence)
+
+
+def build_computer_tool(context: ToolContext | None) -> AgentTool | None:
+    """Advertise the ``computer`` tool when the native Computer host is advertisable."""
+    from local_operator.computer_use.tool import build_computer_tool as _build
+
+    return _build(context)

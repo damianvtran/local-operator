@@ -1,7 +1,9 @@
-import { useId } from "react";
+import { useId, useMemo } from "react";
+import { checklistMarkers, type ChecklistMarker } from "../checklist";
 import type { AssistantPart, InlineUi } from "../inline-ui-parts";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
 import { Markdown } from "./markdown";
+import { ReplyPanel, replyKey } from "./inline-replies";
 
 type Cell = string | number | null;
 
@@ -48,9 +50,14 @@ function Preview({ title, columns, rows }: {
 	);
 }
 
-function InlineUiPreview({ value }: { value: InlineUi }) {
+function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: string; slot: number }) {
 	const { title } = value;
 	switch (value.type) {
+		case "actions":
+		case "preferences": {
+			const source = replyKey(rowId, slot, value);
+			return <ReplyPanel key={source} source={source} card={value} />;
+		}
 		// Charts render through the interactive chart block (inline-chart spec):
 		// hover/tap/keyboard give each mark's exact value and the full value
 		// grid sits behind the collapsed "Chart data" disclosure.
@@ -71,7 +78,10 @@ function InlineUiPreview({ value }: { value: InlineUi }) {
 	}
 }
 
-export function AssistantContent({ text, overlay, live = false, askChips = false }: {
+export function AssistantContent({ text, messageId, rowId = messageId, overlay, live = false, askChips = false, sessionChips = false }: {
+	messageId?: string;
+	/** Identity for streamed sidecars; task markers still require a finalized message. */
+	rowId?: string;
 	text: string;
 	overlay?: readonly AssistantPart[];
 	live?: boolean;
@@ -79,10 +89,35 @@ export function AssistantContent({ text, overlay, live = false, askChips = false
 	 *  segment, so a reply that carries widgets chips its ask ids exactly like
 	 *  a prose-only reply; widgets themselves never chip. */
 	askChips?: boolean;
+	/** Render `[Name](session://<id>)` mentions as interactive pills in prose. */
+	sessionChips?: boolean;
 }) {
+	// Widgets split the render, not the identity. Use the envelope's own prose
+	// rather than the legacy fallback and retain one offset space across parts.
+	const tasks = useMemo(() => {
+		if (!messageId) return;
+		const source = overlay?.length ? overlay.map(p => p.kind === "markdown" ? p.text : "").join("") : text;
+		const markers = checklistMarkers(messageId, source);
+		if (!markers.size) return;
+		const positions = new Map<number, ChecklistMarker>();
+		let start = 0;
+		for (const [i, line] of source.split("\n").entries()) {
+			const marker = markers.get(i);
+			if (marker) positions.set(start + line.indexOf("["), marker);
+			start += line.length + 1;
+		}
+		return positions;
+	}, [text, messageId, overlay]);
 	// Only the authenticated renderer contract can create widgets. In its
 	// absence the row is prose, including literal fences in older journals.
-	if (!overlay?.length) return <Markdown text={text} live={live} askChips={askChips} />;
+	if (!overlay?.length) return <Markdown tasks={tasks} text={text} live={live} askChips={askChips} sessionChips={sessionChips} />;
+	let cursor = 0;
+	const starts = overlay.map(part => {
+		const start = cursor;
+		if (part.kind === "markdown") cursor += part.text.length;
+		return start;
+	});
+	let slot = 0;
 	const lastProse = overlay.reduce((last, part, i) => (part.kind === "markdown" ? i : last), -1);
 	return (
 		<div className="flex min-w-0 flex-col gap-2">
@@ -90,8 +125,8 @@ export function AssistantContent({ text, overlay, live = false, askChips = false
 			{overlay.map((part, i) => part.kind === "markdown"
 				/* Only the last prose segment is still growing; pacing an earlier one
 				   would reveal it in parallel with the segment being written. */
-				? <Markdown key={`prose-${i}`} text={part.text} live={live && i === lastProse} askChips={askChips} />
-				: <InlineUiPreview key={`preview-${i}`} value={part.value} />)}
+				? <Markdown key={`prose-${i}`} tasks={tasks} start={starts[i]} text={part.text} live={live && i === lastProse} askChips={askChips} sessionChips={sessionChips} />
+				: <InlineUiPreview key={`preview-${i}`} rowId={rowId ?? ""} slot={slot++} value={part.value} />)}
 		</div>
 	);
 }

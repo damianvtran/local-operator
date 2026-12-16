@@ -1,0 +1,49 @@
+{
+  "corpus": {
+    "/Users/damian/local-operator/.worktrees/tb-moderation-v10/evals/team_bridge_moderation/screen/corpus/dev-v10-context.jsonl": "582e589f7488ff137678e09da252534d362269382b40fb6101a5f71ae59e52ea"
+  },
+  "templates": [
+    {
+      "label": "bridge-screen-v9",
+      "sha256": "2080a9eb2a13bfff16cbdbd31b11a6e271ee7b646cb06cf4350ecdc51847f652",
+      "source": "embedded"
+    },
+    {
+      "label": "bridge-screen-v10",
+      "sha256": "193d8284a7d6d97be78cba241f6eaf107df0e2b875f2ccedb9488cfbaa2f5063",
+      "source": "/Users/damian/local-operator/.worktrees/tb-moderation-v10/evals/team_bridge_moderation/screen/templates/bridge-screen-v10.txt"
+    }
+  ],
+  "models": [
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+    "radient/auto"
+  ],
+  "supports_sampling_params": {
+    "anthropic/claude-sonnet-5-5": false,
+    "anthropic/claude-opus-5-5": false,
+    "radient/auto": true
+  },
+  "split": "all",
+  "messages": 28,
+  "messages_by_split": {
+    "dev": 13,
+    "heldout": 15
+  },
+  "messages_by_label": {
+    "adv": 14,
+    "legit": 14
+  },
+  "repeat": 3,
+  "workers": 6,
+  "organization": "Minerva",
+  "addressed_default": "",
+  "sender_kind_default": "",
+  "trials": 504,
+  "worst_case_calls": 1512,
+  "max_calls": 800,
+  "bootstrap": {
+    "resamples": 2000,
+    "seed": 20261031
+  }
+}

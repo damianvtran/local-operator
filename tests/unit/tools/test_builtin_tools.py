@@ -5183,6 +5183,97 @@ async def test_todo_lifecycle(tools, context) -> None:
 
 
 @pytest.mark.asyncio
+async def test_todo_start_replaces_activity_across_phases_without_resolving(tools, context) -> None:
+    phases = [
+        {"phase": "Build", "items": ["check", "api"]},
+        {"phase": "Design", "items": ["ui", "check"]},
+    ]
+    await _call(tools, "todo", {"op": "init", "phases": phases}, context)
+    sid = context.session_id
+    before = builtin.todo_fingerprint(sid)
+    changes = []
+    context.on_todos_changed = lambda: changes.append(builtin.todo_snapshot(sid))
+
+    start = await _call(tools, "todo", {"op": "start", "items": ["api", "ui"]}, context)
+    assert not start.is_error and "0/4" in start.text
+    assert len(changes) == 1
+    assert builtin.todo_fingerprint(sid) == before
+    assert [item["text"] for item in builtin.open_todos(sid)] == ["check", "api", "ui", "check"]
+    snapshot = builtin.todo_snapshot(sid)
+    assert snapshot == changes[0]
+    assert snapshot[0]["items"] == [
+        {"text": "check", "status": "pending"},
+        {"text": "api", "status": "pending", "active": True},
+    ]
+    assert snapshot[1]["items"][0]["active"] is True
+    view = await _call(tools, "todo", {"op": "view"}, context)
+    assert "[>] api" in view.text and "[>] ui" in view.text and "[ ] check" in view.text
+    retry = await _call(tools, "todo", {"op": "start", "items": ["ui", "api"]}, context)
+    assert not retry.is_error and len(changes) == 1
+
+    scoped = {"op": "start", "items": ["check"], "phase": "Design"}
+    assert not (await _call(tools, "todo", scoped, context)).is_error
+    assert len(changes) == 2
+    assert ["active" in row for phase in changes[-1] for row in phase["items"]] == [
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert changes[0][0]["items"][1]["active"] is True  # prior snapshot cannot drift
+    await _call(tools, "todo", {"op": "init", "items": ["check"]}, context)
+    assert changes[-1][0]["items"] == [{"text": "check", "status": "pending"}]
+
+
+@pytest.mark.asyncio
+async def test_todo_start_rejects_invalid_set_atomically(tools, context) -> None:
+    phases = [
+        {"phase": "A", "items": ["live", "other", "dup", "wait", "done", "omit"]},
+        {"phase": "B", "items": ["dup", " "]},
+    ]
+    await _call(tools, "todo", {"op": "init", "phases": phases}, context)
+    await _call(tools, "todo", {"op": "block", "items": ["wait"], "reason": "auth"}, context)
+    await _call(tools, "todo", {"op": "done", "items": ["done"]}, context)
+    await _call(tools, "todo", {"op": "drop", "items": ["omit"]}, context)
+    assert not (await _call(tools, "todo", {"op": "start", "items": ["live"]}, context)).is_error
+    before = builtin.todo_snapshot(context.session_id)
+    context.on_todos_changed = lambda: pytest.fail("rejected start must not publish a change")
+
+    for args in [
+        {},
+        {"phase": "A"},
+        {"items": []},
+        {"items": ["other", " "]},
+        {"items": ["other"], "phases": phases},
+        {"phase": "B", "items": ["other"]},
+        {"phase": "missing", "items": ["other"]},
+        *({"items": ["other", bad]} for bad in ("other", "dup", "wait", "done", "omit", "Live")),
+    ]:
+        result = await _call(tools, "todo", {"op": "start", **args}, context)
+        assert result.is_error, args
+        assert builtin.todo_snapshot(context.session_id) == before, args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("op", "status"), [("done", "done"), ("drop", "dropped"), ("block", "blocked")]
+)
+async def test_todo_start_clears_only_changed_rows_even_on_partial_error(
+    tools, context, op, status
+) -> None:
+    await _call(tools, "todo", {"op": "init", "items": ["a", "b"]}, context)
+    await _call(tools, "todo", {"op": "start", "items": ["a", "b"]}, context)
+    params = {"op": op, "reason": "waiting"}
+    result = await _call(tools, "todo", {**params, "items": ["a", "ghost"]}, context)
+    assert result.is_error
+    a, b = builtin.todo_snapshot(context.session_id)[0]["items"]
+    assert a["status"] == status and "active" not in a
+    assert b == {"text": "b", "status": "pending", "active": True}
+    await _call(tools, "todo", {**params, "phase": "Todos"}, context)
+    assert all("active" not in row for row in builtin.todo_snapshot(context.session_id)[0]["items"])
+
+
+@pytest.mark.asyncio
 async def test_todo_done_unknown_is_error(tools, context) -> None:
     await _call(tools, "todo", {"op": "init", "items": ["a"]}, context)
     result = await _call(tools, "todo", {"op": "done", "items": ["ghost"]}, context)

@@ -1975,7 +1975,13 @@ CHARS_PER_BILLED_TOKEN = 2.78
 #     = +158 chars = ~+57 billed; the ceiling moves by exactly that, keeping
 #     main's 16 of headroom. The child arm does not carry `ask`: unchanged at
 #     76,638 chars on both.
-BUDGET_BILLED_TOKENS = 32_217
+# RAISED 32,217 -> 32,322 (+105 billed) for the deferred ``computer`` tool's
+# inventory phrase and ``guide://computer`` entry (createIf-gated on host.json,
+# schema held off-wire via DEFERRED_TOOLS). Measured on this branch with both
+# prose lines trimmed:
+#   top head    89,812 chars = ~32,306 billed (keeps 16 tokens of headroom)
+#   child head  77,204 chars = ~27,771 billed (PASS under 27,815, 44 headroom)
+BUDGET_BILLED_TOKENS = 32_322
 
 #: The SUBAGENT ceiling (``--kind child``), in billed tokens. Same ratchet rules
 #: as ``BUDGET_BILLED_TOKENS`` above. It is a separate number because a child's
@@ -2227,7 +2233,17 @@ BUDGET_BILLED_TOKENS = 32_217
 # tools, so the R4 guide pointers cost it +192 chars (76,507 -> 76,699 =
 # ~27,590 billed); it has no ``ask_withdraw``. 144 of headroom stays, so the
 # ceiling keeps its wave-2 value rather than loosening.
-BUDGET_CHILD_BILLED_TOKENS = 27_734
+# RAISED 27,734 -> 27,815 (Gen 9 PR 1): positive upfront ``todo`` activation
+# inside ``{{#if has_todo}}`` (+66 chars), compact ``op='init', items=[...]``
+# hint in ``build_todo_tool`` (+13 chars), and the 1-sentence irreversible-verb
+# verification rule inside ``{{#if no_ask}}{{#if has_workspace}}`` (+148 chars).
+# Measured locally, isolated HOME:
+#   origin/main b72d1efe   77,016 chars = ~27,704 billed / 30 headroom
+#   this branch            77,243 chars = ~27,785 billed
+#     = +227 chars = ~+81 billed; raised by the exact delta so main's 30-token
+#     headroom stands. Top arm stays at 32,217 (158 headroom) and no_workspace
+#     sessions (automation_pipeline) receive 0 extra bytes.
+BUDGET_CHILD_BILLED_TOKENS = 27_815
 
 #: How much slack is allowed before the guard demands the ratchet be TIGHTENED.
 #:
@@ -2302,7 +2318,7 @@ def measure_start_context(
     total and are what this PR is about — not only the operator text, or
     "prove it can fail" demonstrates the guard over the wrong half.
     """
-    tools = build_real_tools(str(REPO))
+    tools = build_real_tools(str(REPO), child=kind == "child")
     if kind == "child":
         tools = [tool for tool in tools if tool.name not in CHILD_NEVER_HOLDS]
     # What a session withholds from the wire (``tools/deferral.py``). ONE set

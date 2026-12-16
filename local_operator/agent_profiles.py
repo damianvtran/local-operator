@@ -816,7 +816,7 @@ def agent_listing_facts(registry: Any | None) -> list[tuple[str, str, AgentFacts
 
 
 #: First-party engineering roles whose REGISTERED copies get the delivery
-#: pointer when a child is built from them (see :func:`with_delivery_pointer`). Names, not
+#: pointer at attach or child launch (see :func:`with_delivery_pointer`). Names, not
 #: ``seed:`` provenance: most operator rows of these roles predate that tag
 #: (one maintainer registry, 2026-11-03: six of seven untagged),
 #: so a provenance check would skip exactly the stale rows this exists for.
@@ -838,8 +838,9 @@ DELIVERY_POINTER_ROLES = frozenset(
 #: worktree rule too, and every extra clone/install a reader makes costs the
 #: shared disk; it names the default, the guide owns the exceptions.
 DELIVERY_POINTER = (
-    "Read guide://delivery before engineering work or review: it carries the "
-    "current scope, batched-remediation, review-economy and worktree rules. "
+    "Read guide://delivery before engineering work or review. Use the target project's "
+    "gates; Local Operator checks are not universal. Clean first round is terminal; "
+    "batch fixes, review affected deltas only. "
     "Reuse the manager-owned PR worktree; no clone, install or new worktree by default. "
     "One you must make goes in `<repo>/.worktrees/`, never a scratchpad; remove your "
     "own when the round ends."
@@ -858,8 +859,9 @@ def with_delivery_pointer(profile: AgentProfile) -> AgentProfile:
     guide (which ships with the runtime) lets new policy reach those children
     without touching the operator's text.
 
-    Constraints: applied only where a CHILD is built (``harness.subagent``),
-    never in :func:`resolve_profile`, because ``agent op=show``, the desktop
+    Constraints: applied on attach (``session.session``) and child launch
+    (``harness.subagent``), never in :func:`resolve_profile`, because
+    ``agent op=show``, the desktop
     profile routes and ``op='update'`` read that function and must show and
     round-trip the operator's exact stored text — an edit form seeded with the
     pointer would save it into the row. The row is never written; tools,

@@ -9,13 +9,14 @@ from local_operator.harness_import.sources.base import SourceAdapter
 from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
+from local_operator.harness_import.sources.grokbot import GrokBotAdapter
 from local_operator.harness_import.sources.omp import OmpAdapter
 from local_operator.harness_import.sources.opencode import OpenCodeAdapter
 from local_operator.harness_import.sources.pi import PiAdapter
 
 
 def build_adapters(config: Path) -> dict[str, SourceAdapter]:
-    """The config root anchors Codex's private snapshot and both export inboxes."""
+    """The config root anchors Codex's private snapshot and staged imports."""
     adapters: list[SourceAdapter] = [
         ClaudeAdapter(),
         CodexAdapter(config),
@@ -24,5 +25,6 @@ def build_adapters(config: Path) -> dict[str, SourceAdapter]:
         PiAdapter(),
         AntigravityAdapter(),
         ChatGPTAdapter(config),
+        GrokBotAdapter(config),
     ]
     return {adapter.source: adapter for adapter in adapters}

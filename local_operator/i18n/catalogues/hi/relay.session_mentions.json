@@ -1,0 +1,8 @@
+{
+  "relay.session_mentions.copy_id_label": "सत्र ID {id} कॉपी करें",
+  "relay.session_mentions.open_hint": "सत्र खोलने के लिए चुनें",
+  "relay.session_mentions.pill_label": "सत्र {name} खोलें ({status})",
+  "relay.session_mentions.pill_label_current": "{name} (मौजूदा सत्र)",
+  "relay.session_mentions.pill_label_unknown": "सत्र {name} खोलें",
+  "relay.session_mentions.remote_device": "{device} पर"
+}

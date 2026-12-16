@@ -1924,15 +1924,15 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
     tmp_path,
 ) -> None:
     """On a verified >=10x large-window route (max_frames=180), a thin visual
-    loop with minimal surviving uncached history flushes economically at ~64
+    loop with minimal surviving uncached history flushes economically at ~120
     stale frames rather than carrying 180 dead frames in cache reads, while an
     identical loop carrying a massive uncached user prompt (``BRIEF``) defers."""
     from local_operator.compaction.pruning import (
         SESSION_KEEP_RECENT_FRAMES,
-        STALE_FLUSH_ECONOMIC_MIN_FRAMES,
+        STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES,
     )
 
-    paths = [f"/scratch/econ-{i}.png" for i in range(135)]
+    paths = [f"/scratch/econ-{i}.png" for i in range(248)]
     _PIXELS.update({path: base64.b64encode(f"png:{path}".encode() * 8).decode() for path in paths})
     stream = RecordingStream(paths)
     session = _session(tmp_path / "econ-1m", stream, model=MODEL)
@@ -1942,12 +1942,15 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
         await session.dispose()
 
     broken = _divergences(stream.sent)
-    assert len(broken) >= 2, f"expected periodic economic flushes across 135 frames, got {broken}"
-    assert max(stream.frames_sent) <= STALE_FLUSH_ECONOMIC_MIN_FRAMES + SESSION_KEEP_RECENT_FRAMES
+    assert len(broken) >= 2, f"expected periodic economic flushes across 248 frames, got {broken}"
+    assert (
+        max(stream.frames_sent)
+        <= STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES + SESSION_KEEP_RECENT_FRAMES
+    )
 
     # Same loop with heavy uncached user prompt (BRIEF ~120k tokens) must defer
-    # because rewriting messages[0:] exceeds STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS.
-    heavy_paths = paths[:70]
+    # because rewriting messages[0:] exceeds the large-window breakeven cap.
+    heavy_paths = paths[:130]
     heavy_stream = RecordingStream(heavy_paths)
     heavy_session = _session(tmp_path / "econ-1m-heavy", heavy_stream, model=MODEL)
     try:
@@ -1991,7 +1994,7 @@ async def test_session_reclaims_excess_read_images_without_browser_or_captured_f
             ],
             provider_payload={"details": {"path": f"/tmp/page-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(72)  # 72 >= 48 -> 64 reclaimable (hits economic min 64), 8 kept
+        for i in range(128)  # 128 >= 48 -> 120 reclaimable (hits 1M economic min 120), 8 kept
     ]
     history: list[Message] = [user_msg]
     for i, msg in enumerate(read_msgs):
@@ -2086,7 +2089,7 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
             ],
             provider_payload={"details": {"path": f"/tmp/slice-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(72)
+        for i in range(128)  # 128 - 8 = 120 reclaimable (144,000 freed tokens)
     ]
     history: list[Message] = [Message.user("Inspect slices")]
     for i, msg in enumerate(read_msgs):
@@ -2112,9 +2115,9 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         compaction_settings=CompactionSettings(),
     )
     try:
-        # 174,800 - 10,800 = 164,000 wire growth vs 76,800 freed -> 87,200 surviving
-        # (breakeven ~28.4 turns at ratio=0.04 > 10.0) -> MUST defer.
-        session._last_usage = Usage(input_tokens=10, context_tokens=174_800)
+        # 250,800 - 10,800 = 240,000 wire growth vs 144,000 freed -> 96,000 surviving
+        # (breakeven ~8.33 turns at Sonnet 5.5 ratio=0.08 > 6.0) -> MUST defer.
+        session._last_usage = Usage(input_tokens=10, context_tokens=250_800)
         session._last_provider_request_ms = int(__import__("time").time() * 1000)
         flushed = await session._sweep_stale_outputs(
             compaction_api,
@@ -2124,9 +2127,9 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         )
         assert flushed is False
 
-        # Control: with low wire growth (100,800 - 10,800 = 90,000 -> 13,200 surviving,
-        # breakeven ~4.3 turns <= 10.0), the exact same history flushes cleanly!
-        session._last_usage = Usage(input_tokens=10, context_tokens=100_800)
+        # Control: with low wire growth (184,800 - 10,800 = 174,000 -> 30,000 surviving,
+        # breakeven ~2.60 turns <= 6.0), the exact same history flushes cleanly!
+        session._last_usage = Usage(input_tokens=10, context_tokens=184_800)
         flushed_control = await session._sweep_stale_outputs(
             compaction_api,
             CompactionSettings(),
@@ -2136,3 +2139,181 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         assert flushed_control is True
     finally:
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_session_forwards_cache_ratio_to_prune_tool_outputs_preventing_mid_turn_wipe(
+    tmp_path,
+) -> None:
+    """``Session._sweep_stale_outputs`` forwards the route's
+    ``cache_read_to_write_ratio`` to ``prune_tool_outputs``, preventing a
+    15k-token superseded read inside a warm sent prefix from wiping the cache on
+    a high-discount Sonnet 5.5 route."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.compaction.pruning import SUPERSEDED_NOTICE
+    from local_operator.harness.types import Message
+
+    old_read = Message(
+        id="big-read-1",
+        role="tool",
+        tool_call_id="call-big-1",
+        tool_name="read",
+        content=[TextContent(text="token " * 15_000)],
+        provider_payload={"details": {"path": "/repo/app.log"}},
+    )
+    new_read = Message(
+        id="big-read-2",
+        role="tool",
+        tool_call_id="call-big-2",
+        tool_name="read",
+        content=[TextContent(text="fresh summary")],
+        provider_payload={"details": {"path": "/repo/app.log"}},
+    )
+    history: list[Message] = [
+        Message.user("inspect app.log"),
+        old_read,
+        Message.assistant("word " * 4_000),
+        new_read,
+        Message.assistant("reviewed"),
+    ]
+    sonnet_1m = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-5-5",
+        context_window=1_000_000,
+        supports_images=True,
+    )
+    session = Session(
+        model=sonnet_1m,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=Transcript(tmp_path / "oversized-ratio"),
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+    )
+    try:
+        session._last_usage = Usage(input_tokens=20_000, context_tokens=20_000)
+        session._last_provider_request_ms = int(__import__("time").time() * 1000)
+        await session._sweep_stale_outputs(
+            compaction_api,
+            CompactionSettings(),
+            history,
+            only_if_due=False,
+        )
+        # 15k-token superseded read is preserved (no mid-turn warm prefix wipe on 12.5x/25x route).
+        assert old_read.text != SUPERSEDED_NOTICE
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_frames(
+    tmp_path, monkeypatch
+) -> None:
+    """Gen 16 PR 1 end-to-end Session proof (t002 + t029 Sol):
+    1. When live OpenRouter discovery is unavailable (clock-shifted host),
+       ``_stale_flush_cache_ratio`` and ``_wire_route_cache_ratio`` resolve
+       0.04 via shipped ``openai/gpt-6.2-sol`` fallback, unlocking large-window
+       ceilings (180 frames) instead of wiping at 24 frames (t002).
+    2. At 82 stale frames (~89k wire growth), OpenAI's calibrated 750 tok/img
+       and 120-frame large-window economic floor keep the warm cache intact
+       (t029), while hard ceilings (180 stale frames) still flush cleanly."""
+    from local_operator.compaction import api as compaction_api
+    from local_operator.harness.types import CapturedFrame, Message
+    from local_operator.model import configure as configure_mod
+    from local_operator.model import discovery as discovery_mod
+
+    configure_mod.invalidate_model_info_cache()
+    monkeypatch.setattr(configure_mod, "_from_price_catalogue", lambda p, m, info, **kw: info)
+    monkeypatch.setattr(configure_mod, "_from_aggregator_catalogue", lambda p, m, info, **kw: info)
+    monkeypatch.setattr(discovery_mod, "available_models", lambda provider_id, **kw: ([], "error"))
+
+    def _capture_history(stale_count: int) -> list[Message]:
+        msgs: list[Message] = [Message.user("Run GUI audit")]
+        for i in range(stale_count + 2):
+            msgs.append(Message.assistant(f"step {i}"))
+            msgs.append(
+                Message(
+                    id=f"cap-{i}",
+                    role="tool",
+                    tool_call_id=f"call-cap-{i}",
+                    tool_name="mcp__desktop_actions",
+                    content=[
+                        TextContent(text=f"frame {i}"),
+                        ImageContent(
+                            data="aGVsbG8=",
+                            mime_type="image/jpeg",
+                            captured_frame=CapturedFrame(
+                                producer_scope="mcp:desktop_actions",
+                                stream_id="screen",
+                                revision_id=f"rev-{i}",
+                            ),
+                        ),
+                    ],
+                )
+            )
+        return msgs
+
+    sol_spec = configure_mod.build_model_spec("openrouter", "openai/gpt-6.2-sol")
+    assert sol_spec.context_window == 1_050_000
+    assert sol_spec.model_id == "openai/gpt-6.2-sol"
+
+    transcript = Transcript(tmp_path / "openrouter-sol-offline")
+    await transcript.append_message(
+        Message(role="assistant", content=[], usage=Usage(input_tokens=5_717, context_tokens=5_717))
+    )
+    session = Session(
+        model=sol_spec,
+        stream_fn=RecordingStream([]),
+        tools=[],
+        transcript=transcript,
+        system_blocks_provider=lambda: ["stable"],
+        compaction_settings=CompactionSettings(),
+    )
+    try:
+        session._last_usage = Usage(
+            input_tokens=95_090,
+            cache_read_tokens=90_000,
+            context_tokens=95_090,
+            provider="openrouter",
+            model_id="openai/gpt-6.2-sol",
+        )
+        session._last_provider_request_ms = int(__import__("time").time() * 1000)
+
+        ratio_sync = session._wire_route_cache_ratio()
+        ratio_async = await session._stale_flush_cache_ratio()
+        assert ratio_sync == pytest.approx(0.04)
+        assert ratio_async == pytest.approx(0.04)
+
+        # t002 shape: 30 stale frames MUST NOT wipe cache (old bug wiped at 24).
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _capture_history(30),
+                only_if_due=True,
+            )
+            is False
+        )
+        # t029 shape: 82 stale frames (~89.4k wire growth) MUST NOT wipe cache.
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _capture_history(82),
+                only_if_due=True,
+            )
+            is False
+        )
+        # Hard ceiling (180 stale frames) still flushes cleanly.
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _capture_history(180),
+                only_if_due=True,
+            )
+            is True
+        )
+    finally:
+        await session.dispose()
+        configure_mod.invalidate_model_info_cache()

@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -32,7 +33,11 @@ from local_operator.atomic_files import atomic_write_text
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
 # every listing reader below: a compressed transcript is still a transcript, and
 # a plain-name probe or open would report it as absent or empty.
-from local_operator.notification_claims import NoticeClaim, RemoteTeamRestore
+from local_operator.notification_claims import (
+    NoticeClaim,
+    RemoteTeamRestore,
+    ReplyClaim,
+)
 from local_operator.procstate import is_zombie, pid_liveness, process_sample
 from local_operator.session import compression
 
@@ -2384,10 +2389,47 @@ def recent_sessions(
     ]
 
 
+# One search's observations, never shared between queries. A full directory
+# path, not just a session id, prevents mixing observations from two stores.
+class _SearchFiles(NamedTuple):
+    filename: str
+    info: os.stat_result
+    title: os.stat_result | None
+
+
+SearchScan = dict[Path, _SearchFiles]
+
+
+def _observe_search_files(
+    directory: str, seen: dict[str, os.stat_result], scan: SearchScan
+) -> None:
+    """Reuse the activity probes in the same order as compression's reader."""
+    for filename in (compression.PLAIN_FILENAME, *compression.ARCHIVE_FILENAMES):
+        info = seen.get(filename)
+        if info is None:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            # A plain path that isn't a regular file still wins over an
+            # archive in the reader. Don't substitute the archive here.
+            if filename == compression.PLAIN_FILENAME:
+                return
+            continue
+        try:
+            title = os.stat(os.path.join(directory, TITLE_SIDECAR_NAME))
+        except FileNotFoundError:
+            title = None
+        except OSError:
+            # An incomplete observation means a normal uncached lookup.
+            return
+        scan[Path(directory)] = _SearchFiles(filename, info, title)
+        return
+
+
 def _recent_sessions_with_origin(
     config_dir: Path,
     limit: int | None = None,
     *,
+    search_scan: SearchScan | None = None,
     revalidate: bool = False,
     strict: bool = False,
     include_archived: bool = False,
@@ -2424,6 +2466,7 @@ def _recent_sessions_with_origin(
     return _scan_sessions(
         config_dir,
         limit,
+        search_scan=search_scan,
         revalidate=revalidate,
         strict=strict,
         include_archived=include_archived,
@@ -2498,6 +2541,7 @@ def _scan_sessions_with_unlisted(
     config_dir: Path,
     limit: int | None = None,
     *,
+    search_scan: SearchScan | None = None,
     revalidate: bool = False,
     strict: bool = False,
     include_archived: bool = False,
@@ -2689,6 +2733,8 @@ def _scan_sessions_with_unlisted(
     # keeps the file bounded by the live store rather than by every session
     # that has ever existed.
     seen: set[str] = set()
+    from local_operator.session.side_conversations import is_side
+
     with scan:
         for entry in _scanned_entries(scan):
             previous = cached.get(entry.name)
@@ -2733,6 +2779,9 @@ def _scan_sessions_with_unlisted(
                 ino = None
             if (
                 not revalidate
+                # Polls can defer discovering a newly unhidden directory until
+                # their next epoch; an explicit search must see it immediately.
+                and search_scan is None
                 and ino is not None
                 and isinstance(previous, dict)
                 and previous.get("ino") == ino
@@ -2885,10 +2934,21 @@ def _scan_sessions_with_unlisted(
             is_temporary = _temporary_mark_present(entry.path)
             if is_temporary and not include_temporary:
                 continue
-            activity = session_activity_path(entry.path)
+            observed: dict[str, os.stat_result] | None = None
+            if search_scan is None:
+                activity = session_activity_path(entry.path)
+            else:
+                observed = {}
+                activity = session_activity_path(entry.path, observed, complete_only=True)
             if activity is None:
                 unlisted_names.append(entry.name)
                 continue
+            # Check AFTER finding activity: a concurrent snapshot writes its
+            # marker first. Never let an unpromoted fork enter search or ranks.
+            if is_side(entry.path):
+                continue
+            if search_scan is not None and observed:
+                _observe_search_files(entry.path, observed, search_scan)
             rows.append((entry.name, activity, origin, is_archived, is_temporary))
     merged = {
         name: entry for name, entry in cached.items() if name in seen and isinstance(entry, dict)
@@ -2935,6 +2995,7 @@ def _scan_sessions(
     config_dir: Path,
     limit: int | None = None,
     *,
+    search_scan: SearchScan | None = None,
     revalidate: bool = False,
     strict: bool = False,
     include_archived: bool = False,
@@ -2944,6 +3005,7 @@ def _scan_sessions(
     rows, hidden_names, _unlisted = _scan_sessions_with_unlisted(
         config_dir,
         limit,
+        search_scan=search_scan,
         revalidate=revalidate,
         strict=strict,
         include_archived=include_archived,
@@ -3281,6 +3343,7 @@ class SessionRow(NamedTuple):
     #: issuing-hop evidence, this is the row's binding state. Appended last and
     #: defaulted, the file's rule.
     team_attached: bool | None = None
+    remote_reply: ReplyClaim | None = None
 
     @property
     def is_remote(self) -> bool:
@@ -3549,6 +3612,15 @@ PEER_REASON_WORDS: dict[str, str] = {
     ),
     "peer_identity_mismatch": (
         "a different device answered at its address; the stored address is stale or redirected"
+    ),
+    "stepup_required": (
+        "this tunnel requires confirming it is you with a step-up code in the desktop app"
+    ),
+    "tunnel_billing_required": (
+        "this account is not eligible for tunnel billing so a tunnel grant could not be issued"
+    ),
+    "tunnel_grant_failed": (
+        "a tunnel grant could not be obtained before dialling this tunnel endpoint"
     ),
 }
 
@@ -3939,6 +4011,16 @@ DOCTOR_DETAIL_WORDS: dict[str, str] = {
     "peer_identity_mismatch": (
         "a different device answered at this address; nothing was sent to it, and this "
         "device now dials this address only after any other address the member has"
+    ),
+    "stepup_required": (
+        "this tunnel address was not dialled because it requires a step-up code in the desktop app"
+    ),
+    "tunnel_billing_required": (
+        "this account is not eligible for tunnel billing so no tunnel grant "
+        "can be issued for this address"
+    ),
+    "tunnel_grant_failed": (
+        "this tunnel address was not dialled because a tunnel grant could not be obtained"
     ),
 }
 
@@ -5057,6 +5139,64 @@ def _condense(text: str, max_chars: int) -> str:
     return cut.rstrip(" ,.;:") + "…"
 
 
+# A search in a new server process would otherwise open every title.json,
+# and decompress the head of every untitled archive, before its first hit.
+# Persist only the short name the UI already shows, never a full opener. Keep
+# this separate from the multi-MB digest cache and from the normal title memos:
+# a derived display name is not an authoritative title for another caller.
+_SEARCH_NAMES: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=_SESSION_MEMO_ROOTS)
+
+
+def _read_search_names(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _search_display_name(
+    directory: Path, files: _SearchFiles, previous: Any, fresh: dict[str, Any]
+) -> str:
+    """A sidecar wins; without one the physical transcript owns the name."""
+    info = files.title or files.info
+    source = TITLE_SIDECAR_NAME if files.title is not None else files.filename
+    key = (info.st_ino, info.st_mtime_ns, info.st_size, info.st_mode)
+    signature = [source, info.st_dev, *key]
+    sid = directory.name
+    if (
+        isinstance(previous, list)
+        and len(previous) == 2
+        and previous[0] == signature
+        and isinstance(previous[1], str)
+        and 0 < len(previous[1]) <= NAME_MAX_CHARS
+    ):
+        fresh[sid] = previous
+        return previous[1]
+
+    name = session_name(directory)
+    # Persist only answers the ordinary stat-keyed readers could confirm.
+    # In particular an unreadable or malformed sidecar can yield a perfectly
+    # good opener, but it must never pin that fallback to the sidecar's stamp.
+    root = str(directory.parent)
+    title = _TITLE_MEMO.get(root, {}).get(sid)
+    if not name or title is None:
+        return name
+    sidecar, from_sidecar, transcript, text = title
+    if files.title is not None:
+        verified = from_sidecar and sidecar == key
+    else:
+        opener = _OPENER_MEMO.get(root, {}).get(sid)
+        verified = (
+            sidecar is None
+            and transcript == key
+            and (bool(text) or (opener is not None and opener[0] == key))
+        )
+    if verified:
+        fresh[sid] = [signature, name]
+    return name
+
+
 def recent_session_rows(
     config_dir: Path,
     limit: int | None = None,
@@ -5064,6 +5204,8 @@ def recent_session_rows(
     strict: bool = False,
     include_archived: bool = False,
     include_temporary: bool = False,
+    include_opened_by: bool = True,
+    scan: SearchScan | None = None,
 ) -> list[SessionRow]:
     """:class:`SessionRow` per resumable session, newest first.
 
@@ -5124,23 +5266,49 @@ def recent_session_rows(
     toggle is revealing. A caller that only lists (the CLI's recovery listing,
     the phone's history, the search) leaves it off and so cannot offer an
     archived conversation at all.
+
+    ``include_opened_by=False`` skips the second read of each workstream's
+    origin marker for callers such as search that never display attribution.
+    The scan still checks the origin for visibility and fork marks as usual.
+
+    ``scan`` is a single search's output, consumed by ``build_index`` in
+    the same call. Only a full search refreshes the displayed-name cache,
+    and a listing that includes temporary sessions never contributes to it.
     """
-    rows: list[SessionRow] = []
-    seen_ids: set[str] = set()
-    for session_id, mtime, origin, archived, temporary in _recent_sessions_with_origin(
+    if scan is not None:
+        scan.clear()
+    candidates = _recent_sessions_with_origin(
         config_dir,
         limit,
+        search_scan=scan,
         strict=strict,
         include_archived=include_archived,
         include_temporary=include_temporary,
-    ):
+    )
+    names_path = (
+        config_dir / "cache" / "session_search_names.v1.json"
+        if scan is not None and limit is None and not include_temporary
+        else None
+    )
+    cached = (_SEARCH_NAMES.get_or_load(names_path, _read_search_names) or {}) if names_path else {}
+    fresh: dict[str, Any] = {}
+    rows: list[SessionRow] = []
+    seen_ids: set[str] = set()
+    sessions_root = config_dir / "sessions"
+    for session_id, mtime, origin, archived, temporary in candidates:
         seen_ids.add(session_id)
-        session_dir = config_dir / "sessions" / session_id
+        session_dir = sessions_root / session_id
+        files = scan.get(session_dir) if names_path and scan is not None else None
+        name = (
+            _search_display_name(session_dir, files, cached.get(session_id), fresh)
+            if files is not None
+            else session_name(session_dir)
+        )
         rows.append(
             SessionRow(
                 session_id,
                 mtime,
-                session_name(session_dir),
+                name,
                 # Gated on the origin the scan ALREADY parsed. Non-forks — every
                 # ordinary conversation — short-circuit here without touching
                 # the disk again.
@@ -5154,17 +5322,25 @@ def recent_session_rows(
                 # Gated on the origin the scan already parsed, exactly as the
                 # fork mark above is: only a workstream row pays the read.
                 opened_by=(
-                    workstream_opened_by(session_dir) if origin == ORIGIN_AGENT_WORKSTREAM else None
+                    workstream_opened_by(session_dir)
+                    if include_opened_by and origin == ORIGIN_AGENT_WORKSTREAM
+                    else None
                 ),
                 temporary=temporary,
             )
         )
+    if names_path and fresh != cached:
+        # Replace, don't merge: hidden, archived or deleted rows from an
+        # earlier search have no place in this scan's displayed names.
+        with contextlib.suppress(OSError):
+            names_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(names_path, json.dumps(fresh), mode=0o600)
     if limit is None:
         # A full scan is the one call that sees the store as it is, so it is
         # the call that prunes the title/opener memos to it (see
         # _SESSION_MEMO_ROOTS). A bounded listing sees a subset, and pruning to
         # THAT would evict entries the next call needs.
-        _prune_session_scan_memos(config_dir / "sessions", seen_ids)
+        _prune_session_scan_memos(sessions_root, seen_ids)
     return rows
 
 

@@ -1,0 +1,9 @@
+{
+  "cli.guard_help.days": "Số ngày lịch sử câu hỏi cục bộ cần phân tích (1-90, mặc định 14)",
+  "cli.guard_help.diagnose_asks": "Đối chiếu lịch sử câu hỏi cục bộ với tệp kho mã, nhóm, tác nhân và kỹ năng để tìm các chỉ dẫn gây tạm dừng phê duyệt không cần thiết",
+  "cli.guard_help.guard": "Chẩn đoán Radient Guard cục bộ (ngoại tuyến)",
+  "cli.guard_help.json": "In toàn bộ báo cáo chẩn đoán dưới dạng JSON",
+  "cli.guard_help.max_findings": "Số phát hiện xếp hạng tối đa cần hiển thị (1-200, mặc định 15)",
+  "cli.guard_help.repo": "Giới hạn quét kho mã và đối chiếu câu hỏi trong một thư mục cục bộ",
+  "cli.guard_help.team": "Giới hạn đối chiếu câu hỏi và quét nhóm theo một tên nhóm"
+}

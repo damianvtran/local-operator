@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "चल रहे टूल को अभी रोकें",
   "relay.composer.delivery.queue_hint": "प्रतीक्षा करें; टूल को न रोकें",
   "relay.composer.delivery.both_hint": "प्रतीक्षा करें, देर हो तो दिशा दें",
-  "relay.composer.delivery.both_chip": "कतार→दिशा"
+  "relay.composer.delivery.both_chip": "कतार→दिशा",
+  "relay.composer.inline_reply.cards": "जवाब के कार्ड · {count, number}",
+  "relay.composer.inline_reply.replying_to": "{label} का जवाब",
+  "relay.composer.inline_reply.close": "जवाब बंद करें",
+  "relay.composer.inline_reply.review": "जवाब देख लें",
+  "relay.composer.inline_reply.optional": "टेक्स्ट जोड़ें (वैकल्पिक)",
+  "relay.composer.inline_reply.choose_one": "एक चुनें",
+  "relay.composer.inline_reply.desktop": "सिर्फ़ डेस्कटॉप पर",
+  "relay.composer.inline_reply.sent": "भेज दिया गया"
 }

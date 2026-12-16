@@ -157,7 +157,10 @@ def test_v9_bytes_match_pin_cap_v8_prefix_and_eval_artifact() -> None:
     assert tb_client.screening_template_v9_usable()
     assert tb_client.screening_template_sha256(SCREENING_VERSION_V9) == SERVER_V9_SHA256
     assert tb_client.SCREENING_TEMPLATES[SCREENING_VERSION_V9] == SCREENING_TEMPLATE_V9
-    assert SCREENING_ADDRESSED_VERSIONS == (
+    assert SCREENING_VERSION_V9 in SCREENING_ADDRESSED_VERSIONS
+    assert SCREENING_ADDRESSED_VERSIONS[
+        SCREENING_ADDRESSED_VERSIONS.index(SCREENING_VERSION_V9) :
+    ] == (
         SCREENING_VERSION_V9,
         SCREENING_VERSION_V8,
         SCREENING_VERSION_V7,
@@ -1440,8 +1443,11 @@ def test_engine_version_v3_evicts_cached_engine_v2_reply_truncated_hold(
     pre-upgrade ``reply_truncated`` answer holds under unchanged templates."""
 
     _config_dir, store, owner = rig
-    assert tb_client.SCREENING_ENGINE_VERSION == "bridge-screen-engine-3"
-    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-3"
+    assert tb_client.SCREENING_ENGINE_VERSION == screening.SCREENING_ENGINE_VERSION
+    assert tb_client.SCREENING_ENGINE_VERSION not in (
+        "bridge-screen-engine-1",
+        "bridge-screen-engine-2",
+    )
 
     pol_template_sha = tb_client.SCREENING_TEMPLATE_V2_SHA256
     store.publish_screening_policy(

@@ -1,7 +1,7 @@
 {
   "wire.hub_pull.ask.local_edits": "* contient vos propres modifications : elles sont conservées ou intégrées par merge, jamais écrasées.",
   "wire.hub_pull.ask.more": "{names} et {count} de plus",
-  "wire.hub_pull.ask.new": "{count, plural, one {# nouvel élément} many {# de nouveaux éléments} other {# nouveaux éléments}} : {names}",
+  "wire.hub_pull.ask.new": "{count, plural, one {# nouvel élément à ajouter et à tenir à jour} many {# de nouveaux éléments à ajouter et à tenir à jour} other {# nouveaux éléments à ajouter et à tenir à jour}} : {names}",
   "wire.hub_pull.ask.option.not_now": "Pas maintenant",
   "wire.hub_pull.ask.option.not_now.description": "Ne rien changer pour l’instant.",
   "wire.hub_pull.ask.option.update": "Mettre à jour",

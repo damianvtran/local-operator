@@ -88,7 +88,7 @@ class _ConfigReading:
 
     def base_model(self) -> FrontendModelSpec:
         """:func:`configured_base_model` from this reading, without a second manager."""
-        return _configured_model(self.provider, self.model_id, self.effort)
+        return _configured_model(self.provider, self.model_id, self._config.config_dir, self.effort)
 
 
 def _pair_from(config: Any) -> tuple[str, str]:
@@ -217,29 +217,41 @@ def resolve_configured_model(provider: str, model_id: str, config_dir: Path) -> 
     here is the MODEL's own, exactly as ``build_model_spec`` reports it, and it can
     still differ from the first cold frame's on an account-scoped plan.
     """
-    return _configured_model(
-        provider, model_id, lambda: _configured_effort_without_writing(config_dir)
-    )
+    return _configured_model(provider, model_id, config_dir)
 
 
 def _configured_model(
-    provider: str, model_id: str, configured_of: Callable[[], str | None]
+    provider: str,
+    model_id: str,
+    config_dir: Path,
+    configured_of: Callable[[], str | None] | None = None,
 ) -> FrontendModelSpec:
     """:func:`resolve_configured_model` with the configured level supplied."""
     bare = FrontendModelSpec(provider=provider, model_id=model_id)
     if not provider or not model_id:
         return bare
     try:
-        from local_operator.model.configure import build_model_spec
+        from local_operator.model.configure import (
+            build_model_spec,
+            with_local_subscription_effort,
+        )
 
-        spec = build_model_spec(provider, model_id)
+        spec = with_local_subscription_effort(build_model_spec(provider, model_id), config_dir)
     except Exception:  # noqa: BLE001 — metadata is best-effort; the name is still an answer
         logger.debug("configured model metadata could not be resolved", exc_info=True)
         return bare
-    effort = _birth_effort(spec, None, configured_of)
+    configured = (
+        configured_of() if configured_of else _configured_effort_without_writing(config_dir)
+    )
+    effort = _birth_effort(spec, None, lambda: configured)
     if effort != spec.reasoning_effort:
         spec = spec.model_copy(update={"reasoning_effort": effort})
-    return FrontendModelSpec(**spec.model_dump())
+    # This private bit isn't in model_dump(), but a saved selection can use
+    # this spec as a carry source. Don't lend it another model's seed.
+    return FrontendModelSpec(
+        **spec.model_dump(),
+        reasoning_effort_model_only=spec.reasoning_effort_model_only and not configured,
+    )
 
 
 def configured_model_pair(config_dir: Path) -> tuple[str, str]:
@@ -299,16 +311,18 @@ def resolve_birth_model(birth: ModelSpec, config_dir: Path) -> FrontendModelSpec
     ones it left at a default are answered: the name, the effort LADDER, the
     LEVEL, and a window that is still ``ModelSpec``'s placeholder.
     """
-    return _birth_model(birth, lambda: _configured_effort_without_writing(config_dir))
+    return _birth_model(birth, config_dir)
 
 
-def _birth_model(birth: ModelSpec, configured_of: Callable[[], str | None]) -> FrontendModelSpec:
+def _birth_model(
+    birth: ModelSpec, config_dir: Path, configured_of: Callable[[], str | None] | None = None
+) -> FrontendModelSpec:
     """:func:`resolve_birth_model` with the configured level supplied."""
     carried = FrontendModelSpec(**birth.model_dump())
     if not carried.provider or not carried.model_id:
         return carried
     try:
-        resolved = _configured_model(carried.provider, carried.model_id, configured_of)
+        resolved = _configured_model(carried.provider, carried.model_id, config_dir, configured_of)
     except Exception:  # noqa: BLE001 — metadata is best-effort; the pair is still an answer
         logger.debug("birth model metadata could not be resolved", exc_info=True)
         return carried
@@ -496,7 +510,6 @@ def resolve_conversation_model(
     saved: StoredModelSelection | None = None
     try:
         config = _ConfigReading(config_dir)
-        provider, model_id = config.provider, config.model_id
         if selection is not None and selection.rules != selection_rules_fingerprint():
             # A reading made under other selection rules (a provider added,
             # removed or reclassified by an upgrade since the record was
@@ -509,7 +522,7 @@ def resolve_conversation_model(
         if selection_sink is not None:
             selection_sink(saved)
         if birth_model is not None and (saved is None or model_selection_override):
-            model = _birth_model(birth_model, config.effort)
+            model = _birth_model(birth_model, config_dir, config.effort)
         elif saved is not None:
             # The conversation's own pair, resolved through its OWN metadata — the
             # same treatment the configured pair below already gets, and for the
@@ -529,7 +542,7 @@ def resolve_conversation_model(
             # half of it). See ``resolve_configured_model`` for what is
             # model-derived here (the ladder, the level) and what is still the
             # account's to answer (the effective window).
-            model = _configured_model(provider, model_id, config.effort)
+            model = config.base_model()
     except Exception:  # noqa: BLE001 — an unreadable config is not fatal
         logger.debug("cold state could not read the configured model", exc_info=True)
         if selection_sink is not None and saved is None:

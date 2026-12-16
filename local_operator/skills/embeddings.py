@@ -412,9 +412,6 @@ class ApiEmbedder:
             await self._client.aclose()
 
 
-_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-
-
 def default_backend_from_env(
     get_credential: Callable[[str], str | None],
     base_url: str | None = None,
@@ -435,8 +432,10 @@ def default_backend_from_env(
         )
     openrouter_key = get_credential("OPENROUTER_API_KEY")
     if openrouter_key:
+        from local_operator.env import resolve_openrouter_api_base
+
         return ApiEmbedder(
-            base_url=base_url or _OPENROUTER_BASE_URL,
+            base_url=base_url or resolve_openrouter_api_base(),
             api_key=openrouter_key,
         )
     return LocalEmbedder()
