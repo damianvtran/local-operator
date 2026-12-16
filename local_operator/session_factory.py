@@ -2174,7 +2174,8 @@ class _KnowledgeHooks:
     #: transcript head is being rewritten anyway, so the prompt cache the
     #: freeze protects is already gone.
     frozen_compaction_id: str | None = None
-    #: The query ``frozen_block`` was selected with. Needed because the provider hands
+    #: The user query ``frozen_block`` was selected with; never a peer body.
+    #: Needed because the provider hands
     #: an EMPTY query to a render whose freeze it believes is unchanged (see its own
     #: comment), so a re-render that must supersede the block cannot re-derive it — and
     #: re-selecting with ``""`` would drop the skills the frozen block carried, which is
@@ -2188,7 +2189,7 @@ class _KnowledgeHooks:
     #: mid-turn invalidates it — so the skip of the classification leg keys on THIS rather
     #: than on ``frozen_block`` being present (review round 2, R2-2).
     classification_answered_task_id: str | None = None
-    # A new admitted user row is a task boundary, unlike tool continuations.
+    # A new admitted user or peer task is a boundary, unlike tool continuations.
     # Selection updates enter history as host state, so refreshing here no
     # longer rewrites the historical system prefix.
     frozen_task_id: str | None = None
@@ -2298,6 +2299,10 @@ class _KnowledgeHooks:
     #: cadences: the roster is per message, the block is frozen per task.
     skills_fingerprint: tuple[object, ...] | None = None
     knowledge_fingerprint: tuple[object, ...] | None = None
+    # The user roster can advance its fingerprint without rebuilding the
+    # primary vectors. Peer matches must instead reflect the actual live tree.
+    peer_index_fingerprint: tuple[object, ...] | None = None
+    peer_index: SkillIndex | None = None
     #: The block ``frozen_block`` held just before a skill-tree change invalidated it.
     #: Kept because a SUBAGENT's knowledge block is built synchronously from
     #: ``frozen_block``: without this, a child spawned in the window between the
@@ -2608,6 +2613,7 @@ async def _setup_knowledge(
         #: tree has just been walked: recording it at first use instead would make a
         #: session's first message look like a change and pay a second full scan.
         hooks.skills_fingerprint = _skills_fingerprint(hooks)
+        hooks.peer_index_fingerprint = hooks.skills_fingerprint
         skills, discovery_warnings = discover_skills(
             hooks.skill_roots, boundary=world_root, config_dir=config_dir
         )
@@ -4652,6 +4658,86 @@ async def _empty_selection() -> list[Skill]:
     return []
 
 
+async def _peer_recommendation(
+    hooks: _KnowledgeHooks, body: str, fingerprint: tuple[object, ...] | None
+) -> _DeterministicRecommendation:
+    """Match a peer task locally. Only receiver-owned URLs can enter the advice.
+
+    Explicit references outrank guesses, including when none are available
+    here. Never use a vendor roster/shortlist, project data, the configured
+    embedding backend, or a trigger intended to infer *operator* intent.
+    """
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+    from local_operator.skills.protocol import resource_url
+
+    # Reuse the startup index until the tree moves, then replace (never union)
+    # the peer snapshot. Both URL and semantic matches must honor edits, hides
+    # and removals even after a normal classification warmed its own roster.
+    # A failed scan leaves packaged guides only and is retried next task.
+    if hooks.skill_roots and (fingerprint is None or fingerprint != hooks.peer_index_fingerprint):
+        discovered = await asyncio.to_thread(
+            _discover_skills_for_roots,
+            list(hooks.skill_roots),
+            skill_config_dir=hooks.skill_config_dir,
+            world_root=hooks.world_root,
+        )
+        hooks.peer_index = SkillIndex(
+            [*hooks.guides_by_name.values(), *(discovered or ())], LocalEmbedder()
+        )
+        hooks.peer_index_fingerprint = fingerprint if discovered is not None else None
+    index = hooks.peer_index or hooks.index
+    inline_ui_ok = _resolve_inline_ui_eligible(hooks)
+
+    def eligible(item: Skill) -> bool:
+        return (
+            not item.hide
+            and (item.resource_type == "guide" or hooks.pinned_skill_manifest is None)
+            and _is_recommendation_eligible(
+                item,
+                query=body,
+                tool_names=hooks.tool_names,
+                inline_ui_eligible=inline_ui_ok,
+                hooks=hooks,
+            )
+        )
+
+    def candidate(item: Skill) -> _ClassificationCandidate:
+        return _ClassificationCandidate(
+            item.resource_type,
+            item.name,
+            item.description,
+            resource_url(item.resource_type, item.name),
+        )
+
+    refs = dict.fromkeys(
+        ref.rstrip(".")
+        for ref in re.findall(r"(?<![\w+.-])(?:guide|skill|mcp|tool)://[\w.%~-]+", body)
+    )
+    if refs:
+        by_url = {
+            row.resource_url: row
+            for row in hooks.tool_roster
+            if row.name in (hooks.tool_names or ())
+        }
+        for name in hooks.mcp_server_names:
+            url = resource_url("mcp", name)
+            by_url[url] = _ClassificationCandidate("mcp", name, "", url)
+        for item in index.skills if index is not None else ():
+            url = resource_url(item.resource_type, item.name)
+            if url in refs and eligible(item):
+                by_url[url] = candidate(item)
+        resources = tuple(by_url[url] for url in refs if url in by_url)
+    elif isinstance(index, SkillIndex):
+        selected = await index.select_local(
+            body, k=hooks.classification_max_recommendations, eligible=eligible
+        )
+        resources = tuple(candidate(item) for item in selected)
+    else:
+        resources = ()
+    return _DeterministicRecommendation(resources=resources)
+
+
 async def _select_knowledge_block(
     hooks: _KnowledgeHooks,
     query: str,
@@ -4659,10 +4745,11 @@ async def _select_knowledge_block(
     compaction_id: str | None = None,
     cwd: str | None = None,
     task_id: str | None = None,
+    peer_query: str | None = None,
 ) -> str:
-    """Reuse routing within a task, refresh for a new user or compaction row.
+    """Reuse routing within a task, refresh for a new task or compaction row.
 
-    ``task_id`` is an admitted USER message identity, never a tool-step ID, so
+    ``task_id`` is an admitted user or peer row identity, never a tool-step ID, so
     long tool loops pay one selection while a new task can discover different
     guidance. Production Session appends changes after history instead of
     changing the system prefix. Legacy callers omitting task_id retain their
@@ -4716,7 +4803,10 @@ async def _select_knowledge_block(
 
     picked: list[Skill] = []
     recommendation: Any | None = None
-    query = query.strip()
+    # A peer is a separate advisory owner, NOT a user query. In particular
+    # the ordinary gather, catalogue callbacks and deterministic user-intent
+    # routes below must see neither peer text nor an old user query.
+    query = query.strip() if peer_query is None else ""
     routing_query = _strip_generated_worker_preamble(query)
     active_routing_query = (
         routing_query if routing_query and not _is_verifier_challenge_text(routing_query) else ""
@@ -4749,6 +4839,8 @@ async def _select_knowledge_block(
             hooks=hooks,
         )
 
+    if peer_query and hooks.classifier is not None and hooks.classification_max_recommendations > 0:
+        recommendation = await _peer_recommendation(hooks, peer_query, fingerprint)
     if active_routing_query:
         # cwd rides as a keyword ONLY when set: test doubles and alternate
         # index shapes in the wild implement ``select(query, ...)`` with the
@@ -4927,9 +5019,10 @@ async def _select_knowledge_block(
                 resources=(deterministic_team_bridge,), inline_description=True
             )
         )
-    answers.extend(
-        answer for owner, answer in pending if _classification_owner_matches(owner, task_id)
-    )
+    if peer_query is None:
+        answers.extend(
+            answer for owner, answer in pending if _classification_owner_matches(owner, task_id)
+        )
     if recommendation is not None:
         answers.append(recommendation)
     carried: set[str] = set()
@@ -4943,7 +5036,7 @@ async def _select_knowledge_block(
             already=carried,
             limit=hooks.classification_max_recommendations - len(carried),
             rendered_urls=urls,
-            query=active_routing_query,
+            query=peer_query or active_routing_query,
         )
         if not block:
             # Nothing survived the dedupe or the cap: the prompt already carries
@@ -5121,10 +5214,10 @@ def _make_system_blocks_provider(
     cached_key: tuple[Any, ...] | None = None
     cached_blocks: list[str] = []
     indexed_user: Any = None
-    task_id: str | None = None
+    user_task_id: str | None = None
 
     async def provider(model_label: str = "") -> list[str]:
-        nonlocal cached_key, cached_blocks, identity_name, indexed_user, task_id
+        nonlocal cached_key, cached_blocks, identity_name, indexed_user, user_task_id
         # notify is wired only after Session construction. The factory's warm
         # roster lacks its door; inventory reconciliation cannot repair block
         # zero. Ask the owning Session, never infer from host type or a stub.
@@ -5178,7 +5271,10 @@ def _make_system_blocks_provider(
         # not rescan a long journal. A journal rewrite replaces its entries.
         if latest_user is not indexed_user:
             indexed_user = latest_user
-            task_id = _knowledge_task_id(transcript, indexed_user)
+            user_task_id = _knowledge_task_id(transcript, indexed_user)
+        peer_probe = getattr(provider, "peer_advice", None)
+        peer = cast("tuple[str, str] | None", peer_probe()) if callable(peer_probe) else None
+        task_id = peer[0] if peer is not None else user_task_id
         compaction_id = _latest_compaction_id(transcript)
         # BEFORE the freeze test, because this function is what decides whether
         # ``_select_knowledge_block`` is handed a QUERY at all: a frozen block means
@@ -5191,9 +5287,11 @@ def _make_system_blocks_provider(
             and hooks.frozen_task_id == task_id
             and hooks.frozen_compaction_id == compaction_id
         )
-        query = "" if unchanged else _latest_user_query(transcript)
+        query = "" if unchanged or peer is not None else _latest_user_query(transcript)
         if not unchanged:
-            hooks.image_routing_context = _image_routing_context(transcript)
+            hooks.image_routing_context = (
+                None if peer is not None else _image_routing_context(transcript)
+            )
         # Keep held/activatable tool inventory synced with live session tools so
         # eligibility gating sees the actual tool surface even before/without
         # ``set_knowledge_hooks``.
@@ -5207,6 +5305,7 @@ def _make_system_blocks_provider(
                 compaction_id=compaction_id,
                 cwd=cwd,
                 task_id=task_id,
+                peer_query=peer[1] if peer is not None else None,
             )
         except Exception:  # noqa: BLE001 — never break the turn
             knowledge_block = ""
@@ -5358,6 +5457,7 @@ def _make_system_blocks_provider(
     setattr(provider, "session_notify_membership", True)
     # Asks the owning Session to install ``live_tools`` (see ``provider``).
     setattr(provider, "session_tool_membership", True)
+    setattr(provider, "session_peer_advice", True)
     # Asks the owning Session to install ``cos_display_name`` (see above).
     setattr(provider, "session_cos_identity", True)
     setattr(provider, "repo_guidance", repo_guidance)
