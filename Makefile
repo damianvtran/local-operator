@@ -174,9 +174,41 @@ check-changed: ## Run the CI gates this branch's diff can affect
 AFFECTED_RESUME = $(if $(filter command line,$(origin RESUME)),$(RESUME))
 AFFECTED_MEMORY_MB = $(if $(filter command line,$(origin MEMORY_MB)),$(MEMORY_MB))
 AFFECTED_HEAVY = $(if $(filter command line,$(origin HEAVY)),$(HEAVY))
+#
+# ISOLATED=<abs dir> runs the selector in isolated HOST STATE (HOME, config,
+# XDG, TMPDIR, credential env; NOT a filesystem sandbox) under the node's one
+# heavy slot: scripts/affected_isolated.py. TIMEOUT=<s> sets its RuntimeMaxSec.
+# Branches on WHETHER ISOLATED was given on the command line, never on its
+# value: `ISOLATED=` (a borrowed, unset $ISO) must reach the launcher and be
+# refused, not silently run the host-env recipe. The values are DATA:
+# $(value ...) keeps make from expanding them, `unexport` stops make from
+# exporting (and so expanding, `$(shell ...)` included) the raw command-line
+# variables into the recipe env, and the shell sees them only as "$$VAR".
+AFFECTED_ISOLATED = $(filter command line,$(origin ISOLATED))
+ifneq ($(AFFECTED_ISOLATED),)
+unexport ISOLATED MEMORY_MB TIMEOUT
+test-affected: export LOP_AFFECTED_ISO_ROOT = $(value ISOLATED)
+test-affected: export LOP_AFFECTED_ISO_MEMORY_MB = $(if $(filter command line,$(origin MEMORY_MB)),$(value MEMORY_MB))
+test-affected: export LOP_AFFECTED_ISO_TIMEOUT = $(if $(filter command line,$(origin TIMEOUT)),$(value TIMEOUT))
+endif
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	$(if $(filter-out 0 1,$(AFFECTED_RESUME)),@echo "test-affected: RESUME must be 1 or 0 (got '$(AFFECTED_RESUME)')" >&2; exit 2)
 	$(if $(filter-out 0 1,$(AFFECTED_HEAVY)),@echo "test-affected: HEAVY must be 1 or 0 (got '$(AFFECTED_HEAVY)')" >&2; exit 2)
+ifneq ($(AFFECTED_ISOLATED),)
+	$(if $(filter 0,$(AFFECTED_HEAVY)),@echo "test-affected: ISOLATED= runs only under the node's heavy slot; HEAVY=0 is refused" >&2; exit 2)
+	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
+	launcher=python3; \
+	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
+		if [ -n "$$candidate" ] && command -v "$$candidate" >/dev/null 2>&1; then \
+			launcher="$$candidate"; break; \
+		fi; \
+	done; \
+	"$$launcher" scripts/affected_isolated.py launch --since "$$base" \
+		--iso-root "$$LOP_AFFECTED_ISO_ROOT" \
+		--memory-mb "$$LOP_AFFECTED_ISO_MEMORY_MB" \
+		--timeout "$$LOP_AFFECTED_ISO_TIMEOUT" \
+		$(if $(filter 1,$(AFFECTED_RESUME)),--resume)
+else
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
 	launcher=python3; \
 	for candidate in "$$TEST_PYTHON" .venv/bin/python; do \
@@ -188,6 +220,7 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 		$(if $(filter 1,$(AFFECTED_RESUME)),--resume) \
 		$(if $(filter 0,$(AFFECTED_HEAVY)),--no-heavy-run) \
 		$(if $(AFFECTED_MEMORY_MB),--memory-mb "$(AFFECTED_MEMORY_MB)")
+endif
 
 # Run unit tests with content-addressed cross-branch caching (shared across local
 # worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test

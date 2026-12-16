@@ -1951,6 +1951,10 @@ app.include_router(notification_sounds.router)
 # `/utterance` and `/text` children. Literal paths that no template above
 # declares, so declaration order cannot make one swallow them.
 app.include_router(desktop_voice.router)
+# Voice Lock Stage B's `WS /v1/desktop/voice/live`: its own router because the
+# voice router's `require_desktop` dependency cannot bind a WebSocket; the route
+# applies the same Host/Origin/bearer rules itself before accepting.
+app.include_router(desktop_voice.live_router)
 # Native Computer Use companion status, signed per-app approvals, and live worker peering.
 app.include_router(desktop_computer.router)
 
