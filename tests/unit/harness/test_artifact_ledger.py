@@ -1910,17 +1910,40 @@ def test_pre_mutation_ooxml_backups_bounded_collision_free_and_cleaned_up(
     scratchpad = tmp_path / "sessions" / "sess-1" / "scratchpad"
     scratchpad.mkdir(parents=True)
 
-    # Identically named decks in different subdirs + 3 more decks + a .tex file.
+    # 1a. Collision-free identical-basename backup across subdirs (strictly within
+    #     the 4-file cap so traversal order on Linux ext4 vs macOS APFS never drops
+    #     either file before testing collision freedom).
     deck_a = _write_minimal_pptx(ws / "Desktop" / "deck.pptx", "Deck A")
     deck_b = _write_minimal_pptx(ws / "Documents" / "deck.pptx", "Deck B")
-    deck_c = _write_minimal_pptx(ws / "Documents" / "deck_c.pptx", "Deck C")
-    deck_d = _write_minimal_pptx(ws / "Documents" / "deck_d.pptx", "Deck D")
-    deck_e = _write_minimal_pptx(ws / "Documents" / "deck_e.pptx", "Deck E")
     tex_file = ws / "Documents" / "paper.tex"
     tex_file.write_text(r"\begin{itemize}\item One\end{itemize}", encoding="utf-8")
 
-    # 1. capture_workspace_baseline backs up at most 4 OOXML files (skipping .tex)
-    #    and writes NOTHING inside ws/.
+    collision_out: dict[str, Path] = {}
+    collision_dir = scratchpad / "collision_check" / PRE_MUTATION_BACKUP_DIRNAME
+    _stats_c, fps_c = capture_workspace_baseline(
+        ws,
+        max_entries=500,
+        max_wall_ms=500.0,
+        backup_dir=collision_dir,
+        backups_out=collision_out,
+    )
+    assert len(fps_c) == 3
+    assert len(collision_out) == 2
+    assert not any(k.endswith(".tex") for k in collision_out)
+    canon_a = os.path.realpath(str(deck_a))
+    canon_b = os.path.realpath(str(deck_b))
+    assert canon_a in collision_out and canon_b in collision_out
+    assert collision_out[canon_a] != collision_out[canon_b]
+    assert collision_out[canon_a].read_bytes() == deck_a.read_bytes()
+    assert collision_out[canon_b].read_bytes() == deck_b.read_bytes()
+    assert collision_out[canon_a].parent == collision_dir
+    assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+
+    # 1b. Per-turn 4-file backup cap when >4 OOXML files exist in workspace.
+    deck_c = _write_minimal_pptx(ws / "Documents" / "deck_c.pptx", "Deck C")
+    deck_d = _write_minimal_pptx(ws / "Documents" / "deck_d.pptx", "Deck D")
+    deck_e = _write_minimal_pptx(ws / "Documents" / "deck_e.pptx", "Deck E")
+
     backups_out: dict[str, Path] = {}
     backup_dir = scratchpad / PRE_MUTATION_BACKUP_DIRNAME
     _stats, fps = capture_workspace_baseline(
@@ -1933,14 +1956,8 @@ def test_pre_mutation_ooxml_backups_bounded_collision_free_and_cleaned_up(
     assert len(fps) == 6
     assert len(backups_out) == PRE_MUTATION_BACKUP_MAX_COUNT == 4
     assert not any(k.endswith(".tex") for k in backups_out)
-    # Identically named Desktop/deck.pptx and Documents/deck.pptx get distinct files.
-    canon_a = os.path.realpath(str(deck_a))
-    canon_b = os.path.realpath(str(deck_b))
-    assert canon_a in backups_out and canon_b in backups_out
-    assert backups_out[canon_a] != backups_out[canon_b]
-    assert backups_out[canon_a].read_bytes() == deck_a.read_bytes()
-    assert backups_out[canon_b].read_bytes() == deck_b.read_bytes()
-    assert backups_out[canon_a].parent == backup_dir
+    assert all(p.parent == backup_dir and p.is_file() for p in backups_out.values())
+    assert len(set(backups_out.values())) == 4
     assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
 
     # 2. Size guard: files exceeding max_backup_bytes are skipped cleanly.
