@@ -412,13 +412,108 @@ async def test_peer_advice_rechecks_live_skill_opt_out(scratch: Any, model_wire:
         assert len(decisions.hosts) == 1
 
 
+async def _open_background_turn(session: Any, opener: str) -> None:
+    from local_operator.harness.message_types import TEAM_BRIDGE_MESSAGE_TYPE
+    from local_operator.harness.wake_types import DueWake, WakeSchedule
+    from local_operator.monitors.delivery import MonitorDelivery
+
+    mark = session.turns_settled
+    text = "Report toy inventory"
+    if opener == "bridge":
+        await _peer_wake(session, text, custom_type=TEAM_BRIDGE_MESSAGE_TYPE)
+        return
+    if opener == "monitor":
+        await session._deliver_monitor(
+            MonitorDelivery(
+                monitor_id="inventory",
+                name="watch",
+                tool="bash",
+                changes=1,
+                checks=2,
+                skipped=0,
+                delta_text=text,
+                at_ms=1_756_000_000_000,
+            )
+        )
+    elif opener == "resume_catchup":
+        session._resume_catchup_text = text
+        session._resume_grace_ends_ms = 0
+        session._handle_missed_wakes()
+    else:
+        assert opener == "wake"
+        # Hidden wakes open immediately even with a recently active operator.
+        schedule = WakeSchedule(
+            id="inventory", message=text, next_due_at=0, created_at=0, hidden=True
+        )
+        await session._deliver_wake(
+            DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+        )
+    await session.wait_turn_settled(mark)
+
+
+@pytest.mark.parametrize("opener", ["wake", "monitor", "resume_catchup", "bridge"])
+async def test_cold_background_turn_does_not_route_the_last_user(
+    scratch: Any, model_wire: Wire, opener: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator import sdk
+    from local_operator.session.transcript import Transcript
+    from local_operator.skills.index import SkillIndex
+
+    queries: list[str] = []
+    select = SkillIndex.select
+
+    async def record(index: SkillIndex, query: str, **kwargs: Any) -> Any:
+        queries.append(query)
+        return await select(index, query, **kwargs)
+
+    monkeypatch.setattr(SkillIndex, "select", record)
+    decisions = DecisionWire()
+    out = await _one_turn(scratch, decisions)
+    before = Transcript(out["directory"]).channel_spend_rows()
+    assert len(before) == len(decisions.hosts) == model_wire.requests == 1
+    assert PROMPT in queries
+    queries.clear()
+
+    async with sdk.open_session(
+        _spec(resume=out["session_id"], world_root=scratch.cwd_path), roots=scratch
+    ) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        await _open_background_turn(session, opener)
+        assert model_wire.requests == 2
+        assert not hooks.frozen_query and not hooks.classification_outstanding
+    assert not queries
+    assert decisions.hosts == ["api.radienthq.com"]
+    assert Transcript(out["directory"]).channel_spend_rows() == before
+
+
+async def test_catchup_folded_into_a_prompt_routes_only_the_new_user(
+    scratch: Any, model_wire: Wire
+) -> None:
+    """After an automation-only turn, a real user in the opening batch still wins."""
+    from local_operator import sdk
+
+    decisions = DecisionWire()
+    async with sdk.open_session(_spec(world_root=scratch.cwd_path), roots=scratch) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        await _open_background_turn(session, "monitor")
+        session._resume_catchup_text = "Report toy inventory"
+        session._resume_grace_ends_ms = 0
+        await session.prompt(PROMPT)
+        await _settle(session, decisions)
+        assert session._resume_catchup_sent
+        assert hooks.frozen_query == PROMPT
+        assert model_wire.requests == 2 and len(decisions.hosts) == 1
+
+
 @pytest.mark.parametrize("opener", ["wake", "bridge"])
 async def test_settled_peer_never_reroutes_on_unrelated_input(
     scratch: Any, model_wire: Wire, opener: str
 ) -> None:
     from local_operator import sdk
-    from local_operator.harness.message_types import TEAM_BRIDGE_MESSAGE_TYPE
-    from local_operator.harness.wake_types import DueWake, WakeSchedule
 
     decisions = DecisionWire()
     async with sdk.open_session(_spec(world_root=scratch.cwd_path), roots=scratch) as proto:
@@ -431,22 +526,7 @@ async def test_settled_peer_never_reroutes_on_unrelated_input(
         assert not session.is_streaming and "skill://other-test-one" not in hooks.frozen_block
         before = len(session._transcript.entries())
         _project_skill(scratch, "other-test-one", "Grafting apricots")
-        if opener == "bridge":
-            await _peer_wake(session, "Report toy inventory", custom_type=TEAM_BRIDGE_MESSAGE_TYPE)
-        else:
-            mark = session.turns_settled
-            # Hidden wakes open immediately even with a recently active operator.
-            schedule = WakeSchedule(
-                id="inventory",
-                message="Report toy inventory",
-                next_due_at=0,
-                created_at=0,
-                hidden=True,
-            )
-            await session._deliver_wake(
-                DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
-            )
-            await session.wait_turn_settled(mark)
+        await _open_background_turn(session, opener)
         assert model_wire.requests == 3
         assert not hooks.classification_outstanding and len(decisions.hosts) == 1
         assert not hooks.frozen_query  # No prior operator query, even on a decision cache hit.

@@ -30112,7 +30112,30 @@ class Session:
             # Only now are all opening rows durable. An abort or failed append
             # must not change advice for the next request. Include replayed
             # inputs the model still owes a response, not already answered rows.
-            self._note_advice_inputs((*held_opening, *initial))
+            opening = (*held_opening, *initial)
+            # Before this runtime has served a person, a delivery-only turn
+            # has no live user query to continue. The transcript's last user
+            # is history, not a new recommendation request. A warm user task
+            # can still harvest its late answer. Never do this on a steering
+            # drain: a courtesy delivery there belongs to the ongoing turn.
+            # Bridge body/fallback turns can carry their input in context alone.
+            if (
+                self._last_operator_turn_end is None
+                and (opening or opened_body is not None or self._turn_opener == "card_fallback")
+                and all(
+                    isinstance(m, CustomMessage)
+                    and m.custom_type
+                    in (
+                        WAKE_PROMPT_MESSAGE_TYPE,
+                        MONITOR_PROMPT_MESSAGE_TYPE,
+                        TEAM_BRIDGE_MESSAGE_TYPE,
+                    )
+                    for m in opening
+                )
+            ):
+                self._peer_advice = ("", "")
+            else:
+                self._note_advice_inputs(opening)
             # Hydrate deferred digest-ref images, announce USER MessageStartEvent
             # with hydrated bytes (never ``data=""`` since ``digest`` is excluded
             # on the wire), ensure selected model, and run the 90m+ idle sweep —
