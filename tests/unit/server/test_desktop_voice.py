@@ -240,7 +240,16 @@ async def test_status_reports_the_slot_the_cap_the_choice_and_no_key_material(
     # Kept for the app that predates the provider choice.
     assert set(result["byok"]) == {"provider", "ready", "reason"}
     assert result["byok"]["provider"] == "elevenlabs"
-    assert set(result) == {"active", "settings", "byok", "provider", "providers"}
+    # Stage B (additive): the rig sets no Voice Lock mode, so live is not offered.
+    assert result["voice_lock_live_supported"] is False
+    assert set(result) == {
+        "active",
+        "settings",
+        "byok",
+        "provider",
+        "providers",
+        "voice_lock_live_supported",
+    }
 
 
 @pytest.mark.asyncio
