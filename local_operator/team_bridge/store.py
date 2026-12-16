@@ -1764,7 +1764,14 @@ OWNER_PRINCIPAL_SHA256 = hashlib.sha256(
 ).hexdigest()
 
 
-def is_owner_principal(owner: OwnerSnapshot, sender_account: str, sender_kind: str) -> bool:
+def is_owner_principal(
+    owner: OwnerSnapshot,
+    sender_account: str,
+    sender_kind: str,
+    *,
+    sender_tenant_id: str | None = None,
+    external: bool = False,
+) -> bool:
     """Is this HUB-STORED sender the receiver's own owner, posting as a person?
 
     Both values must come from the server's stored participant identity
@@ -1773,8 +1780,19 @@ def is_owner_principal(owner: OwnerSnapshot, sender_account: str, sender_kind: s
     any member can copy. ``kind == "human"`` is required: an AGENT under the same
     account (another endpoint of the owner's, or a pre-#327 server that states
     no class) is still screened, because an agent can relay a stranger's words.
+
+    Cross-tenant Crossing invariant (RFC §3.1/§5.3): a sender from another
+    organization (``sender_tenant_id != owner.tenant_id``) — or an external
+    channel message whose sender tenant is not proven to equal
+    ``owner.tenant_id`` — is NEVER the owner principal, even if a dual-org user
+    holds the same ``account_id`` in both organizations.
     """
 
+    if isinstance(sender_tenant_id, str) and sender_tenant_id:
+        if sender_tenant_id != owner.tenant_id:
+            return False
+    elif external:
+        return False
     return bool(
         sender_account
         and isinstance(owner.account_id, str)

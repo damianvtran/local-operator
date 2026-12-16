@@ -6137,6 +6137,12 @@ class Session:
         self._run_owner_turn_admission: int | None = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        #: This run read content from an external (Crossing) channel (either a
+        #: ``bridge`` tool result carrying ``external_read_taint: True`` or an
+        #: external ``team_bridge_message`` card). Blocks mutating Crossing ops
+        #: and privileged owner actions in this run until explicit fresh owner
+        #: intent arrives in a new turn.
+        self._run_external_read_taint = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -22714,6 +22720,7 @@ class Session:
         return own, bool(
             self._spawn_untrusted
             or self._run_untrusted_input
+            or getattr(self, "_run_external_read_taint", False)
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
             or self._profile_episode_tainted()
@@ -22815,6 +22822,7 @@ class Session:
         before = self._profile_episode_tainted()
         if (
             self._run_untrusted_input
+            or getattr(self, "_run_external_read_taint", False)
             or self._run_untrusted_proposal_read
             or self._run_child_profile_taint
         ):
@@ -22958,6 +22966,12 @@ class Session:
             operator_opened=operator_opened,
             owner_rows=list(zip(self._run_owner_entry_ids, self._run_owner_texts, strict=False)),
             untrusted_input=self._run_untrusted_input,
+            external_read_taint=bool(
+                getattr(self, "_run_external_read_taint", False)
+                or getattr(
+                    getattr(self, "bridge_runtime", None), "run_external_read_tainted", False
+                )
+            ),
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
         )
@@ -28897,6 +28911,10 @@ class Session:
         self._run_owner_turn_admission = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
+        self._run_external_read_taint = False
+        _bridge_rt = getattr(self, "bridge_runtime", None)
+        if _bridge_rt is not None and hasattr(_bridge_rt, "run_external_read_tainted"):
+            _bridge_rt.run_external_read_tainted = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
         #: op=show``): its payload is now in the model's context, so the run's
         #: own autonomous writes (and children it spawns) must not launder it
@@ -29175,6 +29193,11 @@ class Session:
         except Exception:  # noqa: BLE001 — closed outcome, never an echo
             return None
         if not isinstance(fetched, Mapping) or fetched.get("message_id") != message_id:
+            return None
+        if (
+            fetched.get("hold_class") == "awaiting_review"
+            or fetched.get("agent_delivery_status") == "held"
+        ):
             return None
         body = fetched.get("body")
         body_hash = fetched.get("body_hash")
@@ -32332,8 +32355,14 @@ class Session:
         return self._bridge_taint.is_latched()
 
     def _on_bridge_taint_commit(self, entries: Any, _source: Any = None) -> None:
+        from local_operator.harness.bridge_egress import entry_has_external_read_taint
+
         latch = self._bridge_taint
-        latch.observe_entries((entry.type, entry.payload) for entry in entries)
+        rows = [(entry.type, entry.payload) for entry in entries]
+        latch.observe_entries(rows)
+        if any(entry_has_external_read_taint(entry_type, payload) for entry_type, payload in rows):
+            self._run_external_read_taint = True
+            self._taint_profile_episode()
         if latch.latched and not latch.row_present:
             self._schedule_bridge_latch_row()
 

@@ -205,6 +205,7 @@ from local_operator.community.agent_ops import (
     execute_community_op,
     extend_bridge_schema,
 )
+from local_operator.harness.bridge_egress import EXTERNAL_READ_TAINT_KEY
 from local_operator.harness.message_types import (
     BRIDGE_BODY_READ_HEAD,
     BRIDGE_UNTRUSTED_CLAUSE,
@@ -226,6 +227,16 @@ from .client import (
     BridgeSignInRequired,
     RosterReadBinding,
     TeamBridgeClient,
+    crossing_advertised,
+)
+from .crossing_ops import (
+    CROSSING_HUMAN_ONLY_OPS,
+    CROSSING_MUTATING_OPS,
+    CROSSING_OPS,
+    CROSSING_READ_OPS,
+    crossing_human_only_refusal,
+    execute_crossing_op,
+    extend_bridge_crossing_schema,
 )
 from .emoji_names import ACCEPTED_FORMS_HINT, normalize_reaction_emoji
 from .inline_data import bound_inline_data_payload, bound_inline_data_uris
@@ -255,6 +266,8 @@ from .types import (
     format_vault_item_hints,
     is_account_id,
     is_conversation_message_id,
+    is_outbound_approval_pending,
+    parse_outbound_approval_pending,
     parse_vault_item_pills,
     resolve_member_by_name,
     sender_class,
@@ -289,9 +302,10 @@ _CHANNEL_MEMBERS_OP = "channel_members"
 #: Ops that act AS THE HUMAN OWNER, not as this session's agent: they go
 #: through the owner's own client path with no ``actor_endpoint_id``, so they
 #: need no agent endpoint, take the STRICT fence, and run only on the
-#: operator's own typed turn (``_channel_rename``; operator decision
-#: 2026-11-21). Deliberately NOT in ``CHANNEL_OPS``: those act as the agent.
-OWNER_ACT_OPS: tuple[str, ...] = ("channel_rename",)
+#: operator's own typed turn (``_channel_rename`` and ``crossing_ops``;
+#: operator decision 2026-11-21 + Crossing RFC §5). Deliberately NOT in
+#: ``CHANNEL_OPS``: those act as the agent.
+OWNER_ACT_OPS: tuple[str, ...] = ("channel_rename", *CROSSING_MUTATING_OPS)
 BRIDGE_OPS: tuple[str, ...] = (
     "take_up",
     "ack",
@@ -300,7 +314,7 @@ BRIDGE_OPS: tuple[str, ...] = (
     "directory",
     *CHANNEL_OPS,
     _CHANNEL_MEMBERS_OP,
-    *OWNER_ACT_OPS,
+    "channel_rename",
 )
 #: Words a model might invent for B4b's owner release. Refused by name, never
 #: accepted: like ``decide``, release authority is the human's (DESIGN §4).
@@ -692,6 +706,17 @@ class BridgeRuntime:
     advised_guidance: dict[str, str] = field(default_factory=dict)
     # Host-resolved birth snapshot, never a model argument or endpoint identity.
     session_agent_display: str | None = None
+    #: Explicit Crossing capability override (``None`` falls back to the
+    #: origin-level ``crossing_advertised`` memo primed by ``client.status()``).
+    crossing_enabled: bool | None = None
+    #: Conversation IDs observed as ``external: true`` (Crossing channels) in
+    #: this session so subsequent history/thread/member reads taint fail-closed
+    #: even on pages containing only own-org rows.
+    external_conversation_ids: set[str] = field(default_factory=set)
+    #: Run-local external-read taint mirror, set immediately when a read from
+    #: an external Crossing channel completes and reset by ``Session`` at each
+    #: run boundary.
+    run_external_read_tainted: bool = False
 
     def note_presented(self, ref: Any) -> None:
         """Remember where a presented message lives, for default thread placement."""
@@ -2221,6 +2246,27 @@ async def _direct_message(
                 reply_guard.discard_outbound(runtime.config_dir, ledger)
             raise
         landed = True
+        if is_outbound_approval_pending(result):
+            reply_guard.discard_outbound(runtime.config_dir, ledger)
+            receipt = _pending_approval_receipt(
+                conversation_id,
+                result,
+                thread_root_id=thread_root_id,
+                lead=f"direct message to {label} in",
+                ref=ledger.ref if ledger is not None and ledger.ref else "",
+            )
+            receipt["destination_type"] = "conversation_dm"
+            if file_batch:
+                receipt["file_ids"] = list(file_batch.staged)
+            if normalized_vault_items:
+                receipt["vault_items"] = list(normalized_vault_items)
+            attachment_warning = _annotate_attachments(receipt, staged_images)
+            return _with_warnings(
+                receipt,
+                guard_warning,
+                slot.warning if slot is not None else None,
+                attachment_warning,
+            )
         posted_id, posted_seq = _posted_message(result)
         reply_guard.confirm_outbound(
             runtime.config_dir,
@@ -2337,6 +2383,79 @@ def _shared_read_fence(runtime: "BridgeRuntime") -> dict[str, Any] | None:
     return None
 
 
+def _tenant_connected(view: Mapping[str, Any], tenant_id: str) -> bool:
+    """Whether ``view`` is an external Crossing channel actively connected to ``tenant_id``."""
+    if view.get("external") is not True or not tenant_id:
+        return False
+    connected = view.get("connected_tenants")
+    if not isinstance(connected, list):
+        return False
+    return any(
+        isinstance(entry, Mapping)
+        and entry.get("tenant_id") == tenant_id
+        and entry.get("status") != "disconnected"
+        for entry in connected
+    )
+
+
+def _payload_is_external(runtime: BridgeRuntime, channel_id: str, payload: Any) -> bool:
+    """Detect whether a conversation list/history/thread payload touches an external channel.
+
+    Records every observed external ``bcv_`` id on ``runtime.external_conversation_ids``
+    and sets ``runtime.run_external_read_tainted = True`` when external content is
+    present so external text cannot drive mutating Crossing or owner-acting ops.
+    """
+    is_external = bool(channel_id and channel_id in runtime.external_conversation_ids)
+    viewer_tenant = str(getattr(runtime, "tenant_id", "") or "")
+    if isinstance(payload, Mapping):
+        if payload.get("external") is True:
+            is_external = True
+        conv = payload.get("conversation")
+        if isinstance(conv, Mapping) and conv.get("external") is True:
+            is_external = True
+            cid = conv.get("id")
+            if isinstance(cid, str) and _CONVERSATION_ID.fullmatch(cid):
+                runtime.external_conversation_ids.add(cid)
+        convs = payload.get("conversations")
+        if isinstance(convs, list):
+            for row in convs:
+                if isinstance(row, Mapping) and row.get("external") is True:
+                    is_external = True
+                    cid = row.get("id")
+                    if isinstance(cid, str) and _CONVERSATION_ID.fullmatch(cid):
+                        runtime.external_conversation_ids.add(cid)
+        msg_rows: list[Any] = []
+        for key in ("messages", "replies"):
+            items = payload.get(key)
+            if isinstance(items, list):
+                msg_rows.extend(items)
+        if isinstance(payload.get("root"), Mapping):
+            msg_rows.append(payload["root"])
+        for row in msg_rows:
+            if not isinstance(row, Mapping):
+                continue
+            if row.get("external") is True:
+                is_external = True
+            sender_tid = row.get("sender_tenant_id")
+            if (
+                isinstance(sender_tid, str)
+                and sender_tid
+                and viewer_tenant
+                and sender_tid != viewer_tenant
+            ):
+                is_external = True
+            sender = row.get("sender")
+            if isinstance(sender, Mapping):
+                stid = sender.get("tenant_id")
+                if isinstance(stid, str) and stid and viewer_tenant and stid != viewer_tenant:
+                    is_external = True
+    if is_external:
+        if channel_id and _CONVERSATION_ID.fullmatch(channel_id):
+            runtime.external_conversation_ids.add(channel_id)
+        runtime.run_external_read_tainted = True
+    return is_external
+
+
 def _roster_room_kinds(page: Mapping[str, Any], tenant_id: str) -> dict[str, str]:
     """Only immutable classification from the existing human list, never roster data."""
 
@@ -2349,7 +2468,7 @@ def _roster_room_kinds(page: Mapping[str, Any], tenant_id: str) -> dict[str, str
         if isinstance(row, dict)
         and isinstance(row.get("id"), str)
         and _CONVERSATION_ID.fullmatch(row["id"])
-        and row.get("tenant_id") == tenant_id
+        and (row.get("tenant_id") == tenant_id or _tenant_connected(row, tenant_id))
         and row.get("kind") in ("group", "channel")
         and "builtin" not in row  # omitted on ordinary rooms by BridgeConversationView
     }
@@ -2398,7 +2517,12 @@ def _roster_destination_refused() -> dict[str, Any]:
 
 
 async def _channel_members(
-    client: TeamBridgeClient, binding: RosterReadBinding, conversation_id: str, kind: str
+    client: TeamBridgeClient,
+    binding: RosterReadBinding,
+    conversation_id: str,
+    kind: str,
+    *,
+    runtime: BridgeRuntime | None = None,
 ) -> dict[str, Any]:
     account_id = binding.owner.account_id
     tenant_id = binding.owner.tenant_id
@@ -2430,9 +2554,11 @@ async def _channel_members(
     # The kind/ID/tenant receipt prevents built-in lookup side effects. It does
     # NOT authorize disclosure: only this fresh human Get and its active caller
     # row do. No raw conversation data (labels can even be emails) reaches the model.
+    is_external_channel = view.get("external") is True
+    tenant_ok = view.get("tenant_id") == tenant_id or _tenant_connected(view, tenant_id)
     if (
         view.get("id") != conversation_id
-        or view.get("tenant_id") != tenant_id
+        or not tenant_ok
         or view.get("kind") != kind
         or "builtin" in view
         or view.get("status") != "open"
@@ -2480,13 +2606,28 @@ async def _channel_members(
         }
         if endpoint:
             member["endpoint_id"] = endpoint
+        if is_external_channel:
+            row_tid = row.get("tenant_id")
+            if isinstance(row_tid, str) and row_tid:
+                member["tenant_id"] = row_tid
+            row_tname = row.get("tenant_name")
+            if isinstance(row_tname, str) and row_tname:
+                member["tenant_name"] = row_tname
         members.append(member)
     if not caller_active:
         return _roster_not_found()
+    external_taint = is_external_channel or any(
+        isinstance(m.get("tenant_id"), str) and m["tenant_id"] and m["tenant_id"] != tenant_id
+        for m in members
+    )
+    if external_taint and runtime is not None:
+        runtime.external_conversation_ids.add(conversation_id)
+        runtime.run_external_read_tainted = True
     return {
         "ok": True,
         "state": "ok",
         "conversation_id": conversation_id,
+        **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
         "content": json.dumps({"conversation_id": conversation_id, "members": members}),
     }
 
@@ -2569,9 +2710,11 @@ async def _shared_history(
             shared_rows.append(result["root"])
         _mark_non_member_senders(shared_rows)
     vault_note = _vault_items_note(result)
+    external_taint = _payload_is_external(runtime, channel_id, result)
     return {
         "ok": True,
         "state": "ok",
+        **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
         # ``content`` stays the RAW page: it persists in ``details`` and is what a
         # human's renderer reads. The bounded copy is the private key, popped by
         # ``_execute`` before details is built — exactly the ``_IMAGES_KEY`` rule.
@@ -2742,6 +2885,65 @@ def _begin_outbound(
         thread_root_id=thread_root_id,
         ask=ask,
     )
+
+
+def _pending_approval_receipt(
+    conversation_id: str,
+    result: Any,
+    *,
+    thread_root_id: str = "",
+    lead: str = "staged for",
+    mention_account_id: str = "",
+    ref: str = "",
+) -> dict[str, Any]:
+    """Structured receipt when a Crossing channel stages an outbound post (HTTP 202).
+
+    Preserves ``receipt_stage`` (``"pending_approval"``) so the taint predicate
+    still recognises this as a write receipt carrying no teammate body, while
+    making clear that the message has NOT been posted yet and awaits owner review
+    in Team Bridge -> Approvals.
+    """
+    pending = parse_outbound_approval_pending(result)
+    approval_id = pending.approval_id if pending is not None else ""
+    expires_at = pending.expires_at if pending is not None else ""
+    content = (
+        f"staged for owner approval ({lead} {conversation_id}): "  # i18n: ignore
+        f"status=pending_approval"
+    )
+    if approval_id:
+        content += f", approval_id={approval_id}"
+    if thread_root_id:
+        content += f" (reply in thread {thread_root_id})"
+    if mention_account_id:
+        content += f" (mentioning {mention_account_id})"
+    if expires_at:
+        content += f", expires_at={expires_at}"
+    if ref:
+        content += f"; tracking ref {ref} (not part of the message)"
+    content += (
+        ". Not delivered yet — your owner must review and approve it in "  # i18n: ignore
+        "Team Bridge -> Approvals or the Radient Console."
+    )
+    receipt: dict[str, Any] = {
+        "ok": True,
+        "state": "pending_approval",
+        "status": "pending_approval",
+        "conversation_id": conversation_id,
+        "approval_id": approval_id,
+        "expires_at": expires_at,
+        "message_id": "",
+        "seq": None,
+        "destination_type": "conversation",
+        "conversation_history": False,
+        "receipt_stage": "pending_approval",
+        "execution_confirmed": False,
+        "content": content,
+    }
+    if mention_account_id:
+        receipt["resolved_account_id"] = mention_account_id
+    if ref:
+        receipt["ref"] = ref
+    return receipt
 
 
 def _post_receipt(
@@ -3572,6 +3774,12 @@ async def _resolve_channel_name(
         row_name = row.get("name")
         row_id = row.get("id")
         if (
+            row.get("external") is True
+            and isinstance(row_id, str)
+            and _CONVERSATION_ID.fullmatch(row_id)
+        ):
+            runtime.external_conversation_ids.add(row_id)
+        if (
             _is_tenant_visible_channel(row)
             and isinstance(row_name, str)
             and isinstance(row_id, str)
@@ -4163,6 +4371,13 @@ async def execute_bridge(
             "app — this tool cannot release a held message",
             code="not_permitted",
         )
+    if op in CROSSING_HUMAN_ONLY_OPS:
+        return crossing_human_only_refusal(op)
+    if op in CROSSING_OPS:
+        # Owner-session Crossing ops (``crossing_ops.py``): routed before
+        # ``BridgeToolParams`` validation so Crossing fields never bloat the
+        # base schema billed to child subagents or non-Crossing sessions.
+        return await execute_crossing_op(runtime, args, owner_turn)
     if op and op not in BRIDGE_OPS:
         return _error(f"unknown bridge op {op!r}", code="invalid_request")
     if op in OWNER_ACT_OPS:
@@ -4596,7 +4811,7 @@ async def execute_bridge(
     if params.op == _CHANNEL_MEMBERS_OP:
         assert roster_binding is not None  # admitted only by the strict read above
         return await _channel_members(
-            roster_client, roster_binding, params.channel_id, roster_room_kind
+            roster_client, roster_binding, params.channel_id, roster_room_kind, runtime=runtime
         )
 
     if params.op == "channels":
@@ -4646,9 +4861,11 @@ async def execute_bridge(
         # Pass-through, deliberately: ``discoverable``/``member``/``member_count``
         # are the server's answer for a caller who may not be a human member, and
         # re-deriving them here would be a second, wrong authorization opinion.
+        external_taint = _payload_is_external(runtime, "", result)
         return {
             "ok": True,
             "state": "ok",
+            **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
             "content": json.dumps(result, ensure_ascii=False),
         }
 
@@ -5040,22 +5257,26 @@ async def execute_bridge(
                     reply_guard.discard_outbound(runtime.config_dir, ledger)
                 raise
             landed = True
-            posted_id, posted_seq = _posted_message(result)
-            reply_guard.confirm_outbound(
-                runtime.config_dir,
-                ledger,
-                message_id=posted_id,
-                seq=posted_seq,
-            )
-            _record_outbound_context(
-                runtime,
-                conversation_id=channel_id,
-                message_id=posted_id,
-                seq=posted_seq,
-                body=params.body,
-                result=result,
-                thread_root_id=thread_root_id,
-            )
+            pending_approval = is_outbound_approval_pending(result)
+            if pending_approval:
+                reply_guard.discard_outbound(runtime.config_dir, ledger)
+            else:
+                posted_id, posted_seq = _posted_message(result)
+                reply_guard.confirm_outbound(
+                    runtime.config_dir,
+                    ledger,
+                    message_id=posted_id,
+                    seq=posted_seq,
+                )
+                _record_outbound_context(
+                    runtime,
+                    conversation_id=channel_id,
+                    message_id=posted_id,
+                    seq=posted_seq,
+                    body=params.body,
+                    result=result,
+                    thread_root_id=thread_root_id,
+                )
         finally:
             if not landed:
                 if file_batch:
@@ -5064,6 +5285,32 @@ async def execute_bridge(
                     await agent_attachments.discard_attachments(
                         runtime, channel_id, endpoint_id, staged_images
                     )
+        if pending_approval:
+            receipt = _pending_approval_receipt(
+                channel_id,
+                result,
+                thread_root_id=thread_root_id,
+                lead="post to",
+                mention_account_id=recipient_account_id,
+                ref=ledger.ref if ledger is not None and ledger.ref else "",
+            )
+            if file_batch:
+                receipt["file_ids"] = list(file_batch.staged)
+            if validated_vault_items:
+                receipt["vault_items"] = list(validated_vault_items)
+            receipt["channel_name"] = _result_channel_name(
+                runtime, channel_id, resolution, conversation_view
+            )
+            if resolution is not None:
+                receipt.update(resolution.result_keys(resolved_from_name))
+            attachment_warning = _annotate_attachments(receipt, staged_images)
+            return _with_warnings(
+                receipt,
+                guard_warning,
+                slot.warning if slot is not None else None,
+                attachment_warning,
+                placement_warning,
+            )
         # ONE receipt shape for every conversation write (main's `_post_receipt`,
         # shared with `dm`), EXTENDED with the resolved recipient rather than
         # rebuilt here: a second construction site is how the two lanes drift.
@@ -5196,11 +5443,13 @@ async def execute_bridge(
         resolved_keys: dict[str, Any] = (
             resolution.result_keys(resolved_from_name) if resolution is not None else {}
         )
+        external_taint = _payload_is_external(runtime, channel_id, result)
         return {
             "ok": True,
             "state": "ok",
             "channel_name": _result_channel_name(runtime, channel_id, resolution, None),
             **resolved_keys,
+            **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
             # See _shared_history: content is the RAW page (details keeps it, for a
             # human's renderer) and the model-facing copy rides the private key. File
             # blocks go on the MODEL copy only: they are fetched sender content, and
@@ -5273,9 +5522,11 @@ async def execute_bridge(
         files = await _history_files(
             runtime, channel_id, {"messages": thread_rows}, endpoint_id, file_states
         )
+        external_taint = _payload_is_external(runtime, channel_id, result)
         return {
             "ok": True,
             "state": "ok",
+            **({EXTERNAL_READ_TAINT_KEY: True} if external_taint else {}),
             # See _shared_history: content is the RAW page (details keeps it, for a
             # human's renderer) and the model-facing copy rides the private key. File
             # blocks go on the MODEL copy only: they are fetched sender content, and
@@ -6358,12 +6609,42 @@ def _roster_tool_context(context: object, runtime: BridgeRuntime) -> bool:
     )
 
 
+def _crossing_owner_context(context: object, runtime: BridgeRuntime) -> bool:
+    """Whether ``context`` is an owner-facing main session (NEVER a child subagent).
+
+    Crossing schema definitions are injected ONLY on owner-facing main sessions
+    when ``crossing_enabled`` is true so child subagent arms pay zero tokens.
+    """
+    if not isinstance(context, ToolContext):
+        return False
+    if getattr(context, "ancestor_session_ids", ()):
+        return False
+    if getattr(context, "is_subagent", False):
+        return False
+    return callable(getattr(context, "owner_turn_witness", None))
+
+
+def _crossing_enabled_for_runtime(runtime: BridgeRuntime) -> bool:
+    """Whether Team Bridge Crossing is enabled for ``runtime``'s hub origin."""
+    explicit = getattr(runtime, "crossing_enabled", None)
+    if isinstance(explicit, bool):
+        return explicit
+    base_url = str(
+        getattr(getattr(runtime, "client", None), "base_url", "")
+        or getattr(getattr(runtime, "owner", None), "canonical_base_url", "")
+        or ""
+    )
+    return bool(crossing_advertised(base_url))
+
+
 def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
     """Register ordinary Bridge with a runtime; only ToolContext can add the roster."""
     runtime = getattr(context, "bridge_runtime", None)
     if runtime is None:
         return None
     roster_audience = _roster_tool_context(context, runtime)
+    crossing_owner = _crossing_owner_context(context, runtime)
+    crossing_enabled = _crossing_enabled_for_runtime(runtime)
 
     async def _execute(
         tool_call_id: str,
@@ -6379,6 +6660,14 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
             outcome = _error(
                 "room rosters belong only to the designated chief of staff",
                 code="not_chief_of_staff",
+            )
+        elif op in CROSSING_OPS and (
+            not crossing_owner or not _crossing_owner_context(context, runtime)
+        ):
+            outcome = _error(
+                "Crossing operations are available only on owner-facing main "  # i18n: ignore
+                "sessions, never child subagents",
+                code="not_owner_session",
             )
         elif op in COMMUNITY_OPS:
             # The chief's community ops (RFC v2.4 §5.9, ``community/agent_ops.py``):
@@ -6528,6 +6817,11 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         op_schema = schema["properties"]["op"]
         op_schema["enum"] = [op for op in op_schema["enum"] if op != _CHANNEL_MEMBERS_OP]
     parameters = extend_bridge_schema(schema)
+    parameters = extend_bridge_crossing_schema(
+        parameters,
+        crossing_enabled=crossing_enabled,
+        is_owner_session=crossing_owner,
+    )
     try:
         from local_operator.vault_agent.eligibility import is_open as _vault_gate_open
 
@@ -6577,7 +6871,9 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         call_approval_tier=lambda args: (
             community_approval_tier(str(args.get("op")))
             if str(args.get("op")) in COMMUNITY_OPS
-            else "read" if str(args.get("op")) in (*READ_OPS, "ack") else "write"
+            else "read"
+            if str(args.get("op")) in (*READ_OPS, *CROSSING_READ_OPS, "ack")
+            else "write"
         ),
         concurrency="exclusive",
         interruptible=True,
@@ -6600,6 +6896,11 @@ __all__ = [
     "BRIDGE_OPS",
     "READ_OPS",
     "CHANNEL_OPS",
+    "OWNER_ACT_OPS",
+    "CROSSING_OPS",
+    "CROSSING_READ_OPS",
+    "CROSSING_MUTATING_OPS",
+    "CROSSING_HUMAN_ONLY_OPS",
     "CLAIM_TTL_S",
     "CONVERSATION_PAGE_MAX",
     "BridgeRuntime",
@@ -6608,4 +6909,5 @@ __all__ = [
     "body_digest",
     "build_bridge_tool",
     "execute_bridge",
+    "extend_bridge_crossing_schema",
 ]

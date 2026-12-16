@@ -125,8 +125,20 @@ from local_operator.team_bridge.settings import (
 )
 from local_operator.team_bridge.types import (
     ATTACHMENT_ID_PATTERN,
+    CONVERSATION_ID_PATTERN,
+    CROSSING_INBOUND_APPROVAL_ID_PATTERN,
+    CROSSING_INBOUND_POLICIES,
+    CROSSING_OUTBOUND_APPROVAL_ID_PATTERN,
+    CROSSING_OUTBOUND_POLICIES,
+    CROSSING_REQUEST_DIRECTIONS,
+    CROSSING_REQUEST_ID_PATTERN,
+    CROSSING_REQUEST_MODES,
     OwnerSnapshot,
     ScreeningObservation,
+    crossing_enabled_from_status,
+    is_account_id,
+    parse_avatar_version,
+    parse_outbound_approval_pending,
     reply_window_params,
     validate_member_mention,
     validate_send_recipient,
@@ -2942,6 +2954,92 @@ def message_edit_advertised(base_url: str) -> bool | None:
         return _MESSAGE_EDIT_SUPPORT.get(_observation.hub_origin(base_url))
 
 
+# Per-hub-origin memo of ``GET /messaging/status``'s ``crossing_enabled`` flag
+# (RFC §5.1/§5.3). Primed by every status read this process already makes so
+# ``build_bridge_tool`` / ``extend_bridge_crossing_schema`` know whether
+# Crossing is enabled without adding a network round trip at session start.
+_CROSSING_LOCK = threading.Lock()
+_CROSSING_SUPPORT: dict[str, bool] = {}
+
+
+def note_crossing_status(base_url: str, payload: Any) -> None:
+    """Record whether ``payload`` advertises ``crossing_enabled: true`` for this hub origin."""
+
+    supported = crossing_enabled_from_status(payload)
+    with _CROSSING_LOCK:
+        _CROSSING_SUPPORT[_observation.hub_origin(base_url)] = supported
+
+
+def crossing_advertised(base_url: str) -> bool | None:
+    """The memo for this origin: ``True``/``False`` from the last status, ``None`` unknown."""
+
+    with _CROSSING_LOCK:
+        return _CROSSING_SUPPORT.get(_observation.hub_origin(base_url))
+
+
+_CROSSING_CONVERSATION_ID_RE = re.compile(CONVERSATION_ID_PATTERN)
+_CROSSING_REQUEST_ID_RE = re.compile(CROSSING_REQUEST_ID_PATTERN)
+_CROSSING_OUTBOUND_ID_RE = re.compile(CROSSING_OUTBOUND_APPROVAL_ID_PATTERN)
+_CROSSING_INBOUND_ID_RE = re.compile(CROSSING_INBOUND_APPROVAL_ID_PATTERN)
+
+
+def _require_crossing_conversation_id(conversation_id: str) -> str:
+    if not isinstance(conversation_id, str) or _CROSSING_CONVERSATION_ID_RE.fullmatch(
+        conversation_id
+    ) is None:
+        raise ValueError("invalid conversation_id")
+    return conversation_id
+
+
+def _require_crossing_request_id(request_id: str) -> str:
+    if not isinstance(request_id, str) or _CROSSING_REQUEST_ID_RE.fullmatch(request_id) is None:
+        raise ValueError("invalid crossing request_id")
+    return request_id
+
+
+def _require_crossing_outbound_id(approval_id: str) -> str:
+    if (
+        not isinstance(approval_id, str)
+        or _CROSSING_OUTBOUND_ID_RE.fullmatch(approval_id) is None
+    ):
+        raise ValueError("invalid crossing outbound approval_id")
+    return approval_id
+
+
+def _require_crossing_inbound_id(approval_id: str) -> str:
+    if not isinstance(approval_id, str) or _CROSSING_INBOUND_ID_RE.fullmatch(approval_id) is None:
+        raise ValueError("invalid crossing inbound approval_id")
+    return approval_id
+
+
+def _conversation_binds_endpoint_avatar(
+    conversation: Any, sender_account_id: str, endpoint: tuple[str, str]
+) -> bool:
+    """Whether a conversation's ``members`` view publishes ``endpoint`` for this sender.
+
+    Used as the cross-tenant fallback in :meth:`TeamBridgeClient._endpoint_belongs_to`
+    when an external agent sender in a Crossing shared channel is not present in
+    the viewer's single-organization directory.
+    """
+
+    members = conversation.get("members") if isinstance(conversation, Mapping) else None
+    if not isinstance(members, list):
+        return False
+    for member in members:
+        if not isinstance(member, Mapping):
+            continue
+        if member.get("kind") != "agent" or member.get("account_id") != sender_account_id:
+            continue
+        if member.get("endpoint_id") != endpoint[0]:
+            continue
+        v = parse_avatar_version(
+            member.get("avatar_url"), kind="endpoint", target_id=endpoint[0]
+        )
+        if v == endpoint[1]:
+            return True
+    return False
+
+
 #: An EDGE refusal: the request never reached agent-server (2026-11-04). The
 #: AWS WAF in front of ``api.radienthq.com`` (radient-infra
 #: ``pulumi/radient_infra/waf.py``, managed rule ``GenericLFI_Body``) answers a
@@ -3787,8 +3885,10 @@ class TeamBridgeClient:
         refresh_on_401: bool = True,
         observe_first_attempt_only: bool = False,
         content: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
         pre_http_guard: Callable[[], None] | None = None,
         roster_binding: RosterReadBinding | None = None,
+        accept_pending_approval: bool = False,
     ) -> dict[str, Any]:
         """One authenticated request: resolve, send, refresh-once-on-401, map refusals.
 
@@ -3808,6 +3908,7 @@ class TeamBridgeClient:
             body=body,
             access=access,
             content=content,
+            extra_headers=extra_headers,
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
             refresh_on_401=refresh_on_401,
@@ -3823,6 +3924,23 @@ class TeamBridgeClient:
                 # decides whether the request is resent without the block.
                 _observation.note_hub_refused(self.base_url)
             raise _refusal(response)
+        if accept_pending_approval and response.status_code == 202:
+            # Team Bridge Crossing outbound agent staging (RFC §3.3, agent-server
+            # PR #745): HTTP 202 Accepted returns ``{msg, result: {status:
+            # "pending_approval", approval_id, expires_at}}`` (or flat JSON).
+            try:
+                raw = response.json()
+            except ValueError:
+                raw = None
+            candidate = raw.get("result") if isinstance(raw, dict) and "result" in raw else raw
+            pending = parse_outbound_approval_pending(candidate)
+            if pending is None:
+                raise BridgeRefusal(
+                    "bridge_invalid_response",
+                    "Radient returned an invalid response.",  # i18n: ignore, no code
+                    http_status=502,
+                )
+            return pending.to_dict()
         if empty_result and response.status_code == 204:
             # The responder Stop and claim release answer 204 with no body (agent-server
             # #451); opt-in only, so every other route keeps refusing an empty 2xx.
@@ -4068,6 +4186,7 @@ class TeamBridgeClient:
         # for it, and the payload is returned untouched.
         _observation.note_hub_status(self.base_url, payload)
         note_message_edit_status(self.base_url, payload)
+        note_crossing_status(self.base_url, payload)
         return payload
 
     async def settings(self, *, tenant_id: str | None = None) -> dict[str, Any]:
@@ -5989,6 +6108,7 @@ class TeamBridgeClient:
             access=access,
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
+            accept_pending_approval=True,
         )
 
     async def conversation_replies(
@@ -6945,6 +7065,45 @@ class TeamBridgeClient:
             mime_types=ENDPOINT_AVATAR_MIME_TYPES,
         )
 
+    async def fetch_avatar_by_url(
+        self,
+        avatar_url: str,
+        *,
+        size: int = 64,
+        expected_account_id: str,
+    ) -> tuple[bytes, str]:
+        """Fetch a cross-tenant human or agent avatar from a relative hub ``avatar_url``.
+
+        Accepts only the closed hub paths ``/v1/accounts/<account_id>/avatar?v=<16-hex>``
+        and ``/v1/messaging/endpoints/<endpoint_id>/avatar?v=<16-hex>``, routing
+        straight through :meth:`fetch_avatar` or :meth:`fetch_endpoint_avatar` so
+        login-incarnation fencing, MIME sniffing, and ETag caching are preserved.
+        """
+
+        if not isinstance(avatar_url, str) or not avatar_url.startswith("/"):
+            raise ValueError("invalid avatar_url")
+        parts = urllib.parse.urlsplit(avatar_url)
+        if parts.scheme or parts.netloc:
+            raise ValueError("avatar_url must be a relative hub path")
+        path = parts.path
+        if path.startswith("/v1/accounts/") and path.endswith("/avatar"):
+            account_id = path[len("/v1/accounts/") : -len("/avatar")]
+            v = parse_avatar_version(avatar_url, kind="account", target_id=account_id)
+            if v is None:
+                raise ValueError("invalid account avatar_url")
+            return await self.fetch_avatar(
+                account_id, v=v, size=size, expected_account_id=expected_account_id
+            )
+        if path.startswith("/v1/messaging/endpoints/") and path.endswith("/avatar"):
+            endpoint_id = path[len("/v1/messaging/endpoints/") : -len("/avatar")]
+            v = parse_avatar_version(avatar_url, kind="endpoint", target_id=endpoint_id)
+            if v is None:
+                raise ValueError("invalid endpoint avatar_url")
+            return await self.fetch_endpoint_avatar(
+                endpoint_id, v=v, size=size, expected_account_id=expected_account_id
+            )
+        raise ValueError("unsupported avatar_url path")
+
     async def _avatar_read(
         self,
         path: str,
@@ -7200,6 +7359,7 @@ class TeamBridgeClient:
         v: str | None,
         expected_account_id: str,
         endpoint: tuple[str, str] | None = None,
+        conversation_id: str | None = None,
         on_fallback: Callable[[], None] | None = None,
     ) -> bytes:
         """Render only after current-avatar authorization, never from stale bytes.
@@ -7253,6 +7413,10 @@ class TeamBridgeClient:
             or (v is not None and re.fullmatch(r"[0-9a-f]{16}", v) is None)
             or (endpoint is not None and kind != "person_agent")
             or (endpoint is not None and re.fullmatch(r"[0-9a-f]{16}", endpoint[1]) is None)
+            or (
+                conversation_id is not None
+                and _CROSSING_CONVERSATION_ID_RE.fullmatch(conversation_id) is None
+            )
         ):
             raise ValueError("invalid notification avatar request")
         if endpoint is not None:
@@ -7290,6 +7454,7 @@ class TeamBridgeClient:
                     endpoint,
                     tenant_id=tenant_id,
                     expected_account_id=expected_account_id,
+                    conversation_id=conversation_id,
                 ):
                     agent_picture, _mime = await self.fetch_endpoint_avatar(
                         endpoint[0],
@@ -7325,8 +7490,10 @@ class TeamBridgeClient:
         *,
         tenant_id: str,
         expected_account_id: str,
+        conversation_id: str | None = None,
     ) -> bool:
-        """Whether the tenant directory publishes THIS picture for THIS sender.
+        """Whether the tenant directory (or shared external conversation) publishes
+        THIS picture for THIS sender.
 
         The directory is the same hub answer the desktop derived the endpoint
         from, read under the same viewer fence. Binding key is
@@ -7335,15 +7502,11 @@ class TeamBridgeClient:
         current version — cannot paint it, and a malformed or missing directory
         is "not bound" (the glyph), never a pass.
 
-        The version is read from ``agent.avatar.hash``, the documented field the
-        hub itself renders into ``?v=``, and NOT from the ``avatar_url`` string
-        (security review round 2, S-3): the URL is agent-server's rendering
-        detail, so keying on it makes any future reshuffle there silently glyph
-        every agent face — fail-closed, and invisible to both repos' tests. A
-        hub that publishes no structured hash still binds through an exactly
-        equal ``avatar_url``, which pins the same version; a row that publishes
-        a structured hash is judged on it alone, so the two can never disagree
-        about whether this is the picture.
+        For cross-tenant Crossing agents whose owner is outside ``tenant_id``'s
+        directory, when ``conversation_id`` is supplied and the directory has no
+        matching row, this checks the live conversation member view under the
+        same viewer fence for an active agent member matching
+        ``(sender_account_id, endpoint_id, avatar_url?v=...)``.
         """
 
         # Deliberately NOT ``directory_cached``: this is a fence, and a cached
@@ -7351,7 +7514,16 @@ class TeamBridgeClient:
         # since the read would still paint until the entry expires. The fence
         # reads the hub's current answer every time.
         directory = await self.directory(tenant_id, expected_account_id=expected_account_id)
-        return _directory_binds_avatar(directory, sender_account_id, endpoint)
+        if _directory_binds_avatar(directory, sender_account_id, endpoint):
+            return True
+        if conversation_id is not None:
+            conv = await self.conversation(
+                conversation_id,
+                tenant_id=tenant_id,
+                expected_account_id=expected_account_id,
+            )
+            return _conversation_binds_endpoint_avatar(conv, sender_account_id, endpoint)
+        return False
 
     async def fetch_attachment(
         self,
@@ -7932,6 +8104,559 @@ class TeamBridgeClient:
         if scope:
             params["scope"] = scope
         return await self._send("GET", "/messaging/unread", params=params or None, access=access)
+
+    # -- Team Bridge Crossing (RFC §5.1, agent-server PR #745) ---------------
+
+    async def get_crossing_summary(
+        self,
+        *,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Pending incoming Crossing requests and outbound/inbound approval counts."""
+
+        return await self._send(
+            "GET",
+            "/messaging/crossing/summary",
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def list_crossing_requests(
+        self,
+        *,
+        direction: str | None = None,
+        tenant_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """List incoming and/or outgoing Team Bridge Crossing requests."""
+
+        params: dict[str, Any] = {}
+        if direction is not None:
+            if direction not in CROSSING_REQUEST_DIRECTIONS:
+                raise ValueError(f"invalid crossing direction {direction!r}")
+            params["direction"] = direction
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if status:
+            params["status"] = status
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                raise ValueError("limit must be 1..200")
+            params["limit"] = limit
+        return await self._send(
+            "GET",
+            "/messaging/crossing/requests",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def create_crossing_request(
+        self,
+        *,
+        mode: str,
+        target_email: str,
+        idempotency_key: str | None = None,
+        tenant_id: str | None = None,
+        conversation_id: str | None = None,
+        proposed_channel_name: str | None = None,
+        proposed_topic: str | None = None,
+        note: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Create an outgoing Team Bridge Crossing request (requires Idempotency-Key)."""
+
+        if mode not in CROSSING_REQUEST_MODES:
+            raise ValueError(f"invalid crossing mode {mode!r}")
+        email = target_email.strip() if isinstance(target_email, str) else ""
+        if not email or len(email) > 320:
+            raise ValueError("target_email is required")
+        body: dict[str, Any] = {"mode": mode, "target_email": email}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
+        if conversation_id:
+            body["conversation_id"] = _require_crossing_conversation_id(conversation_id)
+        elif mode == "existing_channel":
+            raise ValueError("conversation_id is required when mode='existing_channel'")
+        if proposed_channel_name is not None and proposed_channel_name != "":
+            body["proposed_channel_name"] = proposed_channel_name
+        if proposed_topic is not None and proposed_topic != "":
+            body["proposed_topic"] = proposed_topic
+        if note is not None and note != "":
+            body["note"] = note
+        key = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else secrets.token_hex(16)
+        )
+        return await self._send(
+            "POST",
+            "/messaging/crossing/requests",
+            body=body,
+            extra_headers={"Idempotency-Key": key},
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def accept_crossing_request(
+        self,
+        request_id: str,
+        *,
+        tenant_id: str,
+        channel_name: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Accept an incoming Crossing request into a Team-entitled organization."""
+
+        rid = _require_crossing_request_id(request_id)
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("tenant_id is required to accept a crossing request")
+        body: dict[str, Any] = {"tenant_id": tenant_id.strip()}
+        if channel_name is not None and channel_name != "":
+            body["channel_name"] = channel_name
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/requests/{rid}/accept",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def decline_crossing_request(
+        self,
+        request_id: str,
+        *,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Decline a pending incoming Crossing request."""
+
+        rid = _require_crossing_request_id(request_id)
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/requests/{rid}/decline",
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def withdraw_crossing_request(
+        self,
+        request_id: str,
+        *,
+        tenant_id: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Withdraw a pending outgoing Crossing request."""
+
+        rid = _require_crossing_request_id(request_id)
+        params = {"tenant_id": tenant_id} if tenant_id else None
+        return await self._send(
+            "DELETE",
+            f"/messaging/crossing/requests/{rid}",
+            params=params,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def resend_crossing_request(
+        self,
+        request_id: str,
+        *,
+        tenant_id: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Resend an outgoing Crossing request (rotates unbound invite token)."""
+
+        rid = _require_crossing_request_id(request_id)
+        body = {"tenant_id": tenant_id} if tenant_id else None
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/requests/{rid}/resend",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def list_crossing_channels(
+        self,
+        *,
+        tenant_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """List connected external Crossing channels for an organization."""
+
+        params: dict[str, Any] = {}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if status:
+            params["status"] = status
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                raise ValueError("limit must be 1..200")
+            params["limit"] = limit
+        return await self._send(
+            "GET",
+            "/messaging/crossing/channels",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def get_crossing_channel(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch metadata and rosters for one external Crossing channel."""
+
+        cid = _require_crossing_conversation_id(conversation_id)
+        params = {"tenant_id": tenant_id} if tenant_id else None
+        return await self._send(
+            "GET",
+            f"/messaging/crossing/channels/{cid}",
+            params=params,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def update_crossing_channel(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str | None = None,
+        local_name: str | EllipsisType = ...,
+        topic: str | None | EllipsisType = ...,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Update local channel name and/or shared topic (Host org only) on a Crossing channel."""
+
+        cid = _require_crossing_conversation_id(conversation_id)
+        body: dict[str, Any] = {}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
+        if local_name is not ...:
+            body["local_name"] = local_name
+        if topic is not ...:
+            body["topic"] = topic
+        if "local_name" not in body and "topic" not in body:
+            raise ValueError("update_crossing_channel requires local_name and/or topic")
+        return await self._send(
+            "PATCH",
+            f"/messaging/crossing/channels/{cid}",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def update_crossing_channel_policy(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str | None = None,
+        agent_outbound_policy: str | None = None,
+        agent_inbound_policy: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Update per-org outbound and/or inbound agent governance policies."""
+
+        cid = _require_crossing_conversation_id(conversation_id)
+        body: dict[str, Any] = {}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
+        if agent_outbound_policy is not None:
+            if agent_outbound_policy not in CROSSING_OUTBOUND_POLICIES:
+                raise ValueError(f"invalid agent_outbound_policy {agent_outbound_policy!r}")
+            body["agent_outbound_policy"] = agent_outbound_policy
+        if agent_inbound_policy is not None:
+            if agent_inbound_policy not in CROSSING_INBOUND_POLICIES:
+                raise ValueError(f"invalid agent_inbound_policy {agent_inbound_policy!r}")
+            body["agent_inbound_policy"] = agent_inbound_policy
+        if "agent_outbound_policy" not in body and "agent_inbound_policy" not in body:
+            raise ValueError(
+                "update_crossing_channel_policy requires agent_outbound_policy and/or "
+                "agent_inbound_policy"
+            )
+        return await self._send(
+            "PATCH",
+            f"/messaging/crossing/channels/{cid}/policy",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def add_crossing_channel_members(
+        self,
+        conversation_id: str,
+        members: Sequence[Mapping[str, Any]],
+        *,
+        tenant_id: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Add own-organization human/agent members to an external Crossing channel."""
+
+        cid = _require_crossing_conversation_id(conversation_id)
+        member_list = [dict(m) for m in members]
+        if not member_list:
+            raise ValueError("members must be non-empty")
+        body: dict[str, Any] = {"members": member_list}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/channels/{cid}/members",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def remove_crossing_channel_member(
+        self,
+        conversation_id: str,
+        account_id: str,
+        *,
+        tenant_id: str | None = None,
+        endpoint_id: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Remove an own-organization member from an external Crossing channel."""
+
+        cid = _require_crossing_conversation_id(conversation_id)
+        if not is_account_id(account_id):
+            raise ValueError("invalid account_id")
+        params: dict[str, Any] = {}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if endpoint_id:
+            _require_endpoint_id(endpoint_id)
+            params["endpoint_id"] = endpoint_id
+        return await self._send(
+            "DELETE",
+            f"/messaging/crossing/channels/{cid}/members/{account_id}",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def disconnect_crossing_channel(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str | None = None,
+        target_tenant_id: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Disconnect caller's own org (or Host disconnecting ``target_tenant_id``)."""
+
+        cid = _require_crossing_conversation_id(conversation_id)
+        body: dict[str, Any] = {}
+        if tenant_id:
+            body["tenant_id"] = tenant_id
+        if target_tenant_id:
+            body["target_tenant_id"] = target_tenant_id
+        # Upstream route lives on ``/v1/messaging/conversations/:id/disconnect``
+        # behind BridgeCrossingGate (agent-server routes/bridge.go:212).
+        return await self._send(
+            "POST",
+            f"/messaging/conversations/{cid}/disconnect",
+            body=body or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    # Human-only login-JWT Crossing outbound & inbound approval queues.
+    # NEVER invoked from the agent ``bridge`` tool (RFC §1/§5.1).
+
+    async def list_crossing_outbound_approvals(
+        self,
+        *,
+        tenant_id: str | None = None,
+        conversation_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Human-only: list staged outbound agent/MCP messages awaiting owner review."""
+
+        params: dict[str, Any] = {}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if conversation_id:
+            params["conversation_id"] = _require_crossing_conversation_id(conversation_id)
+        if status:
+            params["status"] = status
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                raise ValueError("limit must be 1..200")
+            params["limit"] = limit
+        return await self._send(
+            "GET",
+            "/messaging/crossing/outbound-approvals",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def approve_crossing_outbound(
+        self,
+        approval_id: str,
+        *,
+        body: str | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Human-only: approve and commit a staged outbound Crossing message."""
+
+        aid = _require_crossing_outbound_id(approval_id)
+        payload = {"body": body} if body is not None else None
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/outbound-approvals/{aid}/approve",
+            body=payload,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def reject_crossing_outbound(
+        self,
+        approval_id: str,
+        *,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Human-only: reject a staged outbound Crossing message."""
+
+        aid = _require_crossing_outbound_id(approval_id)
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/outbound-approvals/{aid}/reject",
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def list_crossing_inbound_approvals(
+        self,
+        *,
+        tenant_id: str | None = None,
+        conversation_id: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Human-only: list held incoming external messages awaiting owner release."""
+
+        params: dict[str, Any] = {}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        if conversation_id:
+            params["conversation_id"] = _require_crossing_conversation_id(conversation_id)
+        if status:
+            params["status"] = status
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                raise ValueError("limit must be 1..200")
+            params["limit"] = limit
+        return await self._send(
+            "GET",
+            "/messaging/crossing/inbound-approvals",
+            params=params or None,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def release_crossing_inbound(
+        self,
+        approval_id: str,
+        *,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Human-only: release a held inbound Crossing message to the owner's agents."""
+
+        aid = _require_crossing_inbound_id(approval_id)
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/inbound-approvals/{aid}/release",
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def discard_crossing_inbound(
+        self,
+        approval_id: str,
+        *,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Human-only: discard a held inbound Crossing message so agents never see it."""
+
+        aid = _require_crossing_inbound_id(approval_id)
+        return await self._send(
+            "POST",
+            f"/messaging/crossing/inbound-approvals/{aid}/discard",
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
 
 
 def _require_body_within(body: Mapping[str, Any], cap: int) -> None:
