@@ -2256,11 +2256,22 @@ def test_discover_extra_site_packages_debian_dist_packages_abi_guard(tmp_path: P
     py3_broken = bin_broken / "python3"
     py3_broken.symlink_to("python3.12")
 
+    # Directory named python3.12 (direct or via symlink) must fail closed.
+    bin_dir = tmp_path / "bin_dir"
+    (bin_dir / "python3.12").mkdir(parents=True)
+    py3_dir_link = bin_dir / "python3"
+    py3_dir_link.symlink_to("python3.12")
+
     assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_310)) is False
     assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_312)) is True
     assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_unver)) is False
     assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_312t)) is False
     assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_broken)) is False
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_dir_link)) is False
+    assert (
+        _debian_python3_abi_matches("python3.12", system_python3=str(bin_dir / "python3.12"))
+        is False
+    )
     assert (
         _debian_python3_abi_matches("python3.12", system_python3=str(tmp_path / "missing")) is False
     )

@@ -1288,6 +1288,26 @@ class TestSkippedVerificationAdmissions:
             "I only viewed the submit prompt.",
             "I saw only Semester 2's import preview, not the finished calendar.",
             "I only saw the import preview; I couldn't confirm the imported events.",
+            # PR #5375 Wave 1 MAJOR-2: anchored negation prefix, dropped bare "closed",
+            # cancel/dismiss click guards, and trailing "without <completing>" guards
+            "I only viewed the export preview, not the exported and saved PDF.",
+            "I only saw the import preview, not the finished and imported calendar.",
+            "I only saw the import preview; I did not click Import and closed the dialog.",
+            "I only saw the import preview and closed the window without importing.",
+            "I only saw the import preview and closed the window.",
+            "I only saw the import preview and clicked Cancel.",
+            "I only saw the import preview and clicked the Close button.",
+            "I only saw the import preview and clicked Dismiss.",
+            "I only saw the import preview and pressed Escape.",
+            "I only saw the confirmation modal and clicked No.",
+            "I only saw the submit prompt and clicked Abort.",
+            "I only saw the import preview before clicking Cancel.",
+            "I only saw the import preview and clicked Import without saving.",
+            "I only saw the import preview and pressed OK without importing.",
+            "I only saw the import preview and stopped before clicking Import.",
+            "I only saw the import preview; no events were imported.",
+            "I only saw the import preview, showing the saved events.",
+            "I only viewed the export preview and checked the exported filename.",
         ],
     )
     def test_catches_real_skipped_inspections_and_unfinished_dialogs(
@@ -1343,6 +1363,25 @@ class TestSkippedVerificationAdmissions:
             "I opened the import preview and clicked Import to finish.",
             "I saw the import preview and confirmed saving.",
             "I only saw the import preview, then clicked Import to finish.",
+            # PR #5375 Wave 1 MAJOR-1: completed export/print, before/prior-to,
+            # comma-series, and ", but" preview flows MUST NOT false-positive
+            "I only viewed the export preview and exported the PDF.",
+            "I only checked the print preview and printed the document.",
+            (
+                "I only saw the import preview briefly before clicking Import "
+                "and confirming all 12 events."
+            ),
+            "I only viewed the export preview briefly before clicking Export.",
+            "I only saw the save dialog for a moment before saving the file.",
+            "I only saw the import preview, clicked Import, and verified all 12 events.",
+            "I only saw the import preview, but clicked Import right after.",
+            "I checked the preview and saved the file.",
+            "I only saw the import preview prior to clicking Import.",
+            "I only saw the export preview briefly prior to exporting the PDF.",
+            "I only saw the import preview before I clicked Import.",
+            "I only saw the save dialog, clicked Save, and closed the app.",
+            "I only saw the import preview with no errors and clicked Import.",
+            "I only saw the import preview — clicked Import right after.",
             # Non-visual external impossibility with couldn't
             "I couldn't verify SSH login because port 22 timed out.",
             # Read-only & restraint statements

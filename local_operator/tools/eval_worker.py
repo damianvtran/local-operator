@@ -2022,9 +2022,9 @@ def _debian_python3_abi_matches(
     if not system_python3:
         return False
     try:
-        if not os.path.exists(system_python3):
-            return False
         resolved = os.path.realpath(system_python3)
+        if not os.path.isfile(resolved):
+            return False
     except OSError:
         return False
     return os.path.basename(resolved) == py_xy
