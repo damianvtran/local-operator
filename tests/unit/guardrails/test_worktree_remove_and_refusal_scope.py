@@ -302,6 +302,51 @@ def test_status_probe_gets_the_measured_bound_and_a_timeout_fails_closed(
     assert _verdict(home, f"git -C {repo} worktree remove {wt}").risk is Risk.HIGH
 
 
+@pytest.mark.parametrize("timeout", [False, True], ids=["slow", "timeout"])
+def test_strict_ignored_status_uses_worktree_budget_or_holds(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, timeout: bool
+) -> None:
+    from local_operator.guardrails.classify import HOLD_IGNORED_UNREADABLE
+
+    # A sibling checkout takes the strict inventory route, not the direct
+    # clean .worktrees/ shortcut. Model slow I/O only for that second walk.
+    wt = _add(repo, home / "slow-sibling", "slow-sibling")
+    prov.write_records(
+        [(str(wt), "worktree")], owners=[SID], creator=SID, command="git worktree add"
+    )
+    real_run = subprocess.run
+    seen: list[float] = []
+
+    def run(cmd, *args, **kwargs):
+        if "--ignored=matching" in cmd:
+            seen.append(kwargs["timeout"])
+            if timeout or kwargs["timeout"] < 34.3:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(prov.subprocess, "run", run)
+    verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
+    if timeout:
+        assert verdict.risk is Risk.HIGH and verdict.targets[0].cleanup_hold
+        assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNREADABLE,)
+    else:
+        assert verdict.risk is Risk.LOW, verdict.reasons
+    assert seen == [prov._WORKTREE_STATUS_TIMEOUT_S]
+
+
+def test_fresh_strict_status_keeps_direct_checks_and_worktree_budget(repo: Path) -> None:
+    from unittest.mock import patch
+
+    with patch.object(prov.subprocess, "run", wraps=subprocess.run) as run:
+        assert prov._strict_cleanup_status(str(repo), fresh=True) == ""
+    run.assert_called_once()
+    cmd = run.call_args.args[0]
+    direct = ["-c", "core.untrackedCache=false", "-c", "core.fileMode=true"]
+    expected = [*direct, *prov._CLEANUP_STATUS_ARGS, "--ignored=matching"]
+    assert cmd[-len(expected) :] == expected
+    assert run.call_args.kwargs["timeout"] == prov._WORKTREE_STATUS_TIMEOUT_S
+
+
 # -- refusal scope wording ----------------------------------------------------------
 
 
