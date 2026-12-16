@@ -286,8 +286,8 @@ def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> No
 
 
 def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queued: str) -> None:
-    """Gen 12 PR 12-A: optional 6+-item ``todo`` activation and lean workspace-gated
-    ``Inspect rendered visuals.`` stay pinned while
+    """Gen 16: optional 6+-item ``todo`` activation and workspace-gated
+    multi-step self-check stay pinned while
     ``no_workspace=True, has_todo=False`` (``automation_pipeline``) stays
     100% byte-identical."""
     import hashlib
@@ -298,7 +298,9 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
     assert "for requests with 3+ distinct requirements" not in queued
     assert (
         "Claim success only when observable; otherwise state the uncertainty. "
-        "Inspect rendered visuals."
+        "End multi-step tasks with one fast check confirming every requested "
+        "output path, exact constraint, and rendered visual state matches the "
+        "request before finishing."
     ) in queued
     assert "On selection/optimization, compare all viable candidates" not in queued
 
@@ -313,6 +315,7 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
         },
     )
     assert "Inspect rendered visuals." not in no_ws
+    assert "End multi-step tasks with one fast check" not in no_ws
     assert "compare all viable candidates" not in no_ws
     assert "fully diff saved deliverables" not in no_ws
     assert "6+ items or long multi-stage work" not in no_ws
