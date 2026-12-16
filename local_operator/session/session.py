@@ -1081,6 +1081,19 @@ def _git_repo_head_and_turn_committed_paths(
     return True, paths
 
 
+def _scoped_budget_hit(budget: Any) -> bool:
+    """Return True when a ScopedRequestBudget reached its cap or handoff refusal limit."""
+    if budget is None:
+        return False
+    if bool(getattr(budget, "exhausted", False)):
+        return True
+    if int(getattr(budget, "tool_calls_refused", 0) or 0) > 0:
+        return True
+    max_reqs = int(getattr(budget, "max_requests", 0) or 0)
+    used_reqs = int(getattr(budget, "used", 0) or 0)
+    return max_reqs > 0 and used_reqs >= max_reqs
+
+
 def _run_step225_checks_sync(
     *,
     candidate_entries: Sequence[tuple[str, Path]],
@@ -1092,13 +1105,18 @@ def _run_step225_checks_sync(
     subdir_git_start_heads: Mapping[Path, str | None] | None = None,
     turn_start_ns: int = 0,
     extra_git_mutated_paths: Sequence[Path] = (),
+    source_files_read: Sequence[str] = (),
+    baseline_stats: Mapping[str, Any] | None = None,
+    request_text: str = "",
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
         _locate_git_root,
         check_artifacts_batch,
         check_git_tracked_credentials,
+        check_orphan_deliverable_renames,
         check_structural_preservation,
+        check_xlsx_formula_cache,
     )
 
     candidate_paths = [resolved for _raw, resolved in candidate_entries]
@@ -1110,22 +1128,57 @@ def _run_step225_checks_sync(
             max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
             max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
         )
-        integrity_blocking = [f for f in batch_findings if getattr(f, "blocking", False)]
+        # Filter raw XLSX_UNCACHED_FORMULAS from check_artifacts_batch in Step 2.25
+        # (keeping inspect_xlsx intact for the read tool) so check_xlsx_formula_cache
+        # is the sole Step 2.25 uncached-formula authority (differential on edits and
+        # blocking iff soffice/libreoffice is available on PATH).
+        integrity_blocking = [
+            f
+            for f in batch_findings
+            if getattr(f, "blocking", False) and getattr(f, "code", "") != "XLSX_UNCACHED_FORMULAS"
+        ]
 
     struct_blocking: list[Any] = []
-    if pre_fingerprints and candidate_entries:
+    if candidate_entries:
         for raw_path, resolved in candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]:
-            pre_fp = _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
-            if pre_fp is None:
-                continue
-            struct_findings = check_structural_preservation(
-                resolved,
-                pre_fp,
-                max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+            pre_fp = (
+                _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
+                if pre_fingerprints
+                else None
             )
-            for finding in struct_findings:
-                if getattr(finding, "blocking", False):
-                    struct_blocking.append(finding)
+            if pre_fp is not None:
+                struct_findings = check_structural_preservation(
+                    resolved,
+                    pre_fp,
+                    max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                )
+                for finding in struct_findings:
+                    if getattr(finding, "blocking", False):
+                        struct_blocking.append(finding)
+            elif resolved.suffix.lower() in (".xlsx", ".xlsm"):
+                # Brand-new workbook (pre is None): route blocking XLSX_FORMULA_CACHE_STALE
+                # into integrity_blocking rather than struct_blocking so structural_diff_defects
+                # only counts true pre-vs-post structural regressions.
+                cache_findings = check_xlsx_formula_cache(
+                    resolved,
+                    pre=None,
+                    max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                )
+                for finding in cache_findings:
+                    if getattr(finding, "blocking", False):
+                        integrity_blocking.append(finding)
+
+    if source_files_read and candidate_paths:
+        orphan_findings = check_orphan_deliverable_renames(
+            source_files_read,
+            candidate_paths,
+            cwd=cwd,
+            request_text=request_text,
+            baseline_stats=baseline_stats,
+        )
+        for finding in orphan_findings:
+            if getattr(finding, "blocking", False):
+                struct_blocking.append(finding)
 
     git_blocking: list[Any] = []
     cwd_git_root = _locate_git_root(cwd) if cwd is not None else None
@@ -6150,16 +6203,15 @@ class Session:
         # auxiliary calls); workspace interactive sessions (via
         # ``session_factory``), ``lop exec``, and ``guest_worker`` enable
         # ``"auto"`` or ``"on"`` via :meth:`set_completion_verification`.
-        # Default strategy is ``"verified"`` (Gen 15 zero-FP Step 2.25
-        # integrity + structural diff + git credential gate, Step 2.30 visual
-        # inspection gate, Step 2.5 self-confession fix, and Step 2.75 adaptive
-        # warm adversarial verification on substantive mutating turns, skipping
-        # Step 3 cold LLM subagent); ``"deterministic"`` skips Step 2.75 & 3,
-        # while ``"finisher"`` and ``"critic"`` remain opt-in rollbacks.
+        # Default strategy is ``"deterministic"`` (Gen 16 zero-cost Step 2.25
+        # integrity + structural preservation + orphan-rename + git credential
+        # gate and Step 2.30 visual inspection gate ONLY — skipping prose-regex
+        # Step 2.5, Step 2.75 warm verify, and Step 3 cold LLM subagent);
+        # ``"verified"``, ``"finisher"``, and ``"critic"`` remain opt-in.
         self._completion_verification_mode: Literal["off", "auto", "on"] = "off"
         self._completion_verification_strategy: Literal[
             "verified", "deterministic", "finisher", "critic"
-        ] = "verified"
+        ] = "deterministic"
         self._completion_verification_effort: str | None = "adaptive"
         self._completion_finisher_max_requests: int = 12
         self._completion_finisher_wall_s: float = 180.0
@@ -21634,18 +21686,19 @@ class Session:
         """Configure core completion verification at turn yield.
 
         ``"off"`` (default on bare ``Session``) incurs zero filesystem scans and
-        zero auxiliary LLM calls. ``"auto"`` activates deterministic local gates
-        (Steps 2.25/2.30/2.5), Step 2.75 adaptive warm adversarial verification
-        when ``strategy == "verified"``, and fresh-context Step 3 verification
-        when ``strategy`` is ``"finisher"`` or ``"critic"``. ``"on"`` runs
-        active gates on every clean turn whose remaining budget permits.
+        zero auxiliary LLM calls. ``"auto"`` activates zero-cost deterministic
+        local gates (Steps 2.25/2.30), plus prose Step 2.5 and Step 2.75
+        adaptive warm adversarial verification when ``strategy == "verified"``,
+        and fresh-context Step 3 verification when ``strategy`` is ``"finisher"``
+        or ``"critic"``. ``"on"`` runs active gates on every clean turn whose
+        remaining budget permits.
 
-        ``strategy`` selects between the default Gen 15 verified mode
-        (``"verified"`` — Steps 2.25/2.30/2.5 + gated Step 2.75 warm verify,
-        skipping Step 3 cold LLM subagent), ``"deterministic"`` (Steps
-        2.25/2.30/2.5 only, zero extra LLM calls on clean runs), the opt-in
-        Gen 13 Independent Finisher (``"finisher"``), and the opt-in read-only
-        Critic v5 (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
+        ``strategy`` selects between the default Gen 16 deterministic mode
+        (``"deterministic"`` — machine-verified Steps 2.25 + 2.30 only, zero
+        extra LLM calls on clean runs), opt-in ``"verified"`` (Steps
+        2.25/2.30/2.5 + gated Step 2.75 warm verify), opt-in Gen 13 Independent
+        Finisher (``"finisher"``), and opt-in read-only Critic v5
+        (``"critic"``). Omitting ``effort``, ``screenshot_provider``,
         ``strategy``, ``finisher_max_requests``, or ``finisher_wall_s`` (or
         passing ``None`` for strategy/finisher limits) preserves existing
         configuration. Passing ``effort=None`` or ``effort="inherit"``
@@ -21960,11 +22013,7 @@ class Session:
             ),
             "warm_verify_nudge_sent": self._warm_verify_nudge_sent,
             "warm_verify_budget_hit": bool(
-                self._warm_verify_budget_hit
-                or (
-                    self._turn_warm_verify_budget is not None
-                    and getattr(self._turn_warm_verify_budget, "exhausted", False)
-                )
+                self._warm_verify_budget_hit or _scoped_budget_hit(self._turn_warm_verify_budget)
             ),
             "structural_diff_defects": self._structural_diff_defects,
             "git_secret_leak_defects": self._git_secret_leak_defects,
@@ -38078,8 +38127,8 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("warm verify budget uninstall failed", exc_info=True)
 
-        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
-        if exhausted:
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
             self._warm_verify_budget_hit = True
         was_active = bool(
             self._turn_in_warm_verify or budget is not None or self._turn_warm_verify_requests > 0
@@ -38100,7 +38149,7 @@ class Session:
         self._turn_in_warm_verify = False
         self._turn_warm_verify_requests = 0
         self._turn_warm_verify_tool_calls = 0
-        return exhausted
+        return budget_hit
 
     def _finalize_completion_verification_turn(self) -> None:
         """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
@@ -38840,6 +38889,8 @@ class Session:
         effective_git_start_head = self._turn_git_start_head or getattr(
             ledger, "git_start_head", None
         )
+        source_files_read = tuple(getattr(ledger, "source_files_read", ()) or ())
+        baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
         try:
             integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
                 _run_step225_checks_sync,
@@ -38852,6 +38903,9 @@ class Session:
                 subdir_git_start_heads=dict(self._turn_subdir_git_start_heads),
                 turn_start_ns=self._turn_start_ns,
                 extra_git_mutated_paths=extra_git_mutated_paths,
+                source_files_read=source_files_read,
+                baseline_stats=baseline_stats,
+                request_text=request_text,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -39069,7 +39123,14 @@ class Session:
         """
         if self._completion_verification_mode == "off":
             return []
+        if self._completion_verification_strategy == "deterministic":
+            # Deterministic strategy runs strictly machine-verified local gates
+            # (Steps 2.25 + 2.30) with zero prose-regex continuations.
+            return []
         if not self.has_workspace_tools():
+            return []
+        if self._turn_warm_verify_ran:
+            # Never re-fire Step 2.5 on Step 2.75's own closing caveats.
             return []
         if self._turn_self_confession_fix_attempted:
             self._finalize_active_self_confession_fix()

@@ -1792,3 +1792,60 @@ def test_detect_git_write_activity_multiline_continuations_and_heredoc() -> None
     assert not _detect_git_write_activity('grep commit <<< "git commit"')
     # Real mutation on line 2 after a read-only line 1 is detected.
     assert _is_mutating_shell_command("ls -la\nrm -f scratch.tmp")
+
+
+def test_readonly_inspection_after_external_mtime_bump_does_not_retrigger_step230(
+    tmp_path: Path,
+) -> None:
+    """Gen 16 Step 2.30 FP fix (``t080`` Sol): a read-only ``bash``/``eval`` check
+    referencing an already-tracked deliverable after an external GUI ``Ctrl+S``
+    mtime bump updates ``_mutated_file_mtimes`` without bumping ``mutated_file_seqs``,
+    while real mutating edits and brand-new files still bump ``mutated_file_seqs``."""
+    model_xlsx = tmp_path / "model.xlsx"
+    turn_start_ns = time.time_ns()
+    time.sleep(0.02)
+    model_xlsx.write_bytes(b"v1")
+
+    ledger = ExecutionArtifactLedger(cwd=tmp_path, turn_start_ns=turn_start_ns)
+
+    # Step 1: mutating bash writes model.xlsx -> mutated_file_seqs == 1.
+    ledger.record_tool_execution("bash", {"command": "python3 build.py -o model.xlsx"}, "ok", False)
+    assert ledger.mutated_file_seqs["model.xlsx"] == 1
+
+    # Step 2: visual inspection via eval show_image -> last_image_inspection_seq == 2.
+    ledger.record_tool_execution(
+        "eval",
+        {"code": "show_image('preview.png')"},
+        "rendered",
+        False,
+        has_image_content=True,
+    )
+    assert ledger.last_image_inspection_seq == 2
+
+    # External GUI Ctrl+S bumps mtime on disk without a tool write.
+    bumped_ns = model_xlsx.stat().st_mtime_ns + 5_000_000_000
+    os.utime(model_xlsx, ns=(bumped_ns, bumped_ns))
+
+    # Step 3 & 4: read-only bash & read-only eval referencing model.xlsx MUST NOT bump seq!
+    ledger.record_tool_execution("bash", {"command": "ls -la model.xlsx"}, "ok", False)
+    ledger.record_tool_execution(
+        "eval", {"code": "print(open('model.xlsx', 'rb').read(4))"}, "b'v1'", False
+    )
+    assert ledger.mutated_file_seqs["model.xlsx"] == 1
+    assert ledger.mutated_file_seqs["model.xlsx"] <= ledger.last_image_inspection_seq
+    assert ledger._mutated_file_mtimes["model.xlsx"] == bumped_ns
+
+    # Step 5: a genuinely NEW file observed via read-only bash DOES get recorded with seq 5.
+    new_png = tmp_path / "new_chart.png"
+    new_png.write_bytes(b"\x89PNG")
+    ledger.record_tool_execution("bash", {"command": "ls -la new_chart.png"}, "ok", False)
+    assert ledger.mutated_file_seqs["new_chart.png"] == 5
+
+    # Step 6: a real post-inspection mutating bash edit advancing mtime DOES bump seq to 6!
+    bumped_again_ns = bumped_ns + 5_000_000_000
+    os.utime(model_xlsx, ns=(bumped_again_ns, bumped_again_ns))
+    ledger.record_tool_execution(
+        "bash", {"command": "python3 patch.py model.xlsx"}, "patched", False
+    )
+    assert ledger.mutated_file_seqs["model.xlsx"] == 6
+    assert ledger.mutated_file_seqs["model.xlsx"] > ledger.last_image_inspection_seq

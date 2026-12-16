@@ -42,16 +42,18 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from local_operator import redaction_shapes
@@ -524,14 +526,17 @@ class StructuralFingerprint:
     kind: str
     slide_count: int = 0
     slide_metrics: tuple[tuple[int, int, int, int], ...] = ()
+    slide_shape_ids: tuple[tuple[str, ...], ...] = ()
     sheet_names: tuple[str, ...] = ()
     total_charts: int = 0
     chart_types: tuple[str, ...] = ()
+    missing_cached_formula_count: int = 0
     env_counts: tuple[tuple[str, int], ...] = ()
     table_count: int = 0
     heading_count: int = 0
     image_count: int = 0
     placeholder_count: int = 0
+    is_libreoffice_saved: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -3252,20 +3257,230 @@ def _count_tex_placeholders(cleaned_tex: str) -> int:
     return count
 
 
+#: Direct PPTX slide element tags whose identities are tracked to detect
+#: destructive slide shape wipes/rebuilds.
+_PPTX_SHAPE_ELEMENT_TAGS: frozenset[str] = frozenset(
+    {"sp", "pic", "graphicFrame", "grpSp", "cxnSp"}
+)
+#: Non-visual property container tags carrying ``<p:cNvPr>`` on slide elements.
+_PPTX_NV_PR_TAGS: frozenset[str] = frozenset(
+    {"nvSpPr", "nvPicPr", "nvGraphicFramePr", "nvGrpSpPr", "nvCxnSpPr"}
+)
+#: Generator substrings in ``docProps/app.xml`` ``<Application>`` indicating a
+#: LibreOffice / OpenOffice Impress export (which monotonically renumbers
+#: ``cNvPr/@id`` attributes via ``ShapeExport::GetNewShapeID``).
+_LIBREOFFICE_APP_MARKERS: tuple[str, ...] = ("libreoffice", "impress", "openoffice")
+#: Request phrasing explicitly asking for a brand-new/separate deliverable file
+#: or forbidding mutation of the original input (exempts ``DELIVERABLE_ORPHAN_RENAME``).
+#: Deliberately excludes bare singular ``slide``/``sheet``/``chart`` so requests
+#: like "add a new slide" still enforce in-place updates of the existing file.
+_REQUEST_NEW_DELIVERABLE_RE = re.compile(
+    r"\b(?:"
+    r"(?:create|make|build|generate|write|save|output|produce)\s+"
+    r"(?:a\s+|an\s+)?(?:new|separate|fresh|standalone)\s+"
+    r"(?:[\w-]+\s+){0,2}"
+    r"(?:file|workbook|spreadsheet|deck|presentation|slide\s+deck|document|doc|report|copy)"
+    r"|save\s+(?:a\s+)?copy"
+    r"|do\s+not\s+(?:modify|edit|overwrite|touch|change|alter)"
+    r"|don't\s+(?:modify|edit|overwrite|touch|change|alter)"
+    r"|leave\s+(?:the\s+)?(?:original|existing|source)\s+"
+    r"(?:[\w-]+\s+)?(?:untouched|intact|unchanged)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _iter_active_ooxml_children(container: ET.Element) -> Iterable[ET.Element]:
+    """Yield direct child elements while unwrapping ``<mc:AlternateContent>``.
+
+    For each ``<mc:AlternateContent>`` branch, selects the first ``<mc:Choice>``
+    containing a ``chart`` element (e.g. Office 2016+ ``<cx:chart>``), otherwise
+    the first ``<mc:Choice>``, falling back to ``<mc:Fallback>`` only when no
+    ``<mc:Choice>`` exists. Never yields both ``Choice`` and ``Fallback``,
+    preventing double-counting shapes or charts.
+    """
+    for child in container:
+        if _local_name(child.tag) == "AlternateContent":
+            choices = [c for c in child if _local_name(c.tag) == "Choice"]
+            if choices:
+                selected = next(
+                    (
+                        choice
+                        for choice in choices
+                        if any(_local_name(el.tag) == "chart" for el in choice.iter())
+                    ),
+                    choices[0],
+                )
+                yield from _iter_active_ooxml_children(selected)
+            else:
+                fallback = next((c for c in child if _local_name(c.tag) == "Fallback"), None)
+                if fallback is not None:
+                    yield from _iter_active_ooxml_children(fallback)
+        else:
+            yield child
+
+
+def _iter_active_ooxml_descendants(root: ET.Element) -> Iterable[ET.Element]:
+    """Depth-first walk over ``root`` respecting active ``<mc:AlternateContent>`` branches."""
+    for child in _iter_active_ooxml_children(root):
+        yield child
+        yield from _iter_active_ooxml_descendants(child)
+
+
+def _extract_pptx_element_shape_identity(elem: ET.Element) -> str | None:
+    """Return ``"<kind>|<id>|<geom>|<ph_type>|<name>"`` for a PPTX slide element.
+
+    Encoding tag kind, preset geometry / ``txBox`` / frame kind, and placeholder
+    type alongside ``cNvPr/@id`` and ``cNvPr/@name`` prevents collisions when
+    wiping template shapes and redrawing synthetic rectangles/ovals/lines while
+    keeping in-place text/table/chart edits 100% preserved. Placing ``name``
+    last makes ``split("|", 4)`` lossless even if ``name`` contains ``|``.
+    """
+    kind = _local_name(elem.tag)
+    id_attr = ""
+    name_attr = ""
+    geom = ""
+    ph_type = ""
+
+    nv_pr_container: ET.Element | None = None
+    sp_pr: ET.Element | None = None
+    for child in elem:
+        clocal = _local_name(child.tag)
+        if clocal in _PPTX_NV_PR_TAGS and nv_pr_container is None:
+            nv_pr_container = child
+        elif clocal == "spPr" and sp_pr is None:
+            sp_pr = child
+
+    if nv_pr_container is not None:
+        for sub in nv_pr_container:
+            slocal = _local_name(sub.tag)
+            if slocal == "cNvPr":
+                id_attr = (sub.attrib.get("id") or "").strip()
+                name_attr = (sub.attrib.get("name") or "").strip()
+            elif slocal == "cNvSpPr":
+                tx_box = (sub.attrib.get("txBox") or "").strip().lower()
+                if tx_box in ("1", "true"):
+                    geom = "textBox"
+            elif slocal == "nvPr":
+                ph = next((c for c in sub if _local_name(c.tag) == "ph"), None)
+                if ph is not None:
+                    p_type = (ph.attrib.get("type") or "").strip().lower()
+                    p_idx = (ph.attrib.get("idx") or "").strip()
+                    if p_type and p_idx:
+                        ph_type = f"{p_type}:{p_idx}"
+                    elif p_type:
+                        ph_type = p_type
+                    elif p_idx:
+                        ph_type = f"idx{p_idx}"
+                    else:
+                        ph_type = "ph"
+
+    if not id_attr and not name_attr:
+        return None
+
+    if not geom and kind in ("sp", "cxnSp") and sp_pr is not None:
+        prst = next((c for c in sp_pr if _local_name(c.tag) == "prstGeom"), None)
+        if prst is not None:
+            geom = (prst.attrib.get("prst") or "").strip()
+        elif any(_local_name(c.tag) == "custGeom" for c in sp_pr):
+            geom = "custGeom"
+    elif kind == "graphicFrame":
+        for sub in _iter_active_ooxml_descendants(elem):
+            slocal = _local_name(sub.tag)
+            if slocal == "chart":
+                geom = "chart"
+                break
+            if slocal == "tbl":
+                geom = "tbl"
+                break
+
+    return f"{kind}|{id_attr}|{geom}|{ph_type}|{name_attr}"
+
+
+def _pptx_shape_idless_key(ident: str) -> tuple[str, str, str, str]:
+    """Return ``(kind, geom, ph_type, normalized_name)`` stripping ``cNvPr/@id``."""
+    parts = ident.split("|", 4)
+    if len(parts) == 5:
+        return (parts[0], parts[2], parts[3], parts[4].strip().lower())
+    # Backwards-compatible fallback for legacy ``"<id>:<name>"`` fingerprints.
+    name = ident.split(":", 1)[1].strip().lower() if ":" in ident else ident.strip().lower()
+    return ("", "", "", name)
+
+
+def _pptx_shape_nonempty_name(ident: str) -> str:
+    """Return normalized non-empty shape name from a tracked PPTX shape identity."""
+    parts = ident.split("|", 4)
+    if len(parts) == 5:
+        return parts[4].strip().lower()
+    return ident.split(":", 1)[1].strip().lower() if ":" in ident else ""
+
+
+def _collect_pptx_slide_shape_ids(sp_tree: ET.Element) -> tuple[str, ...]:
+    """Collect structured shape identities for all active direct and nested slide shapes.
+
+    Skips the root ``<p:spTree>/<p:nvGrpSpPr>`` container (``id="1"``) because
+    only direct/nested ``<p:sp>``, ``<p:pic>``, ``<p:graphicFrame>``,
+    ``<p:grpSp>``, and ``<p:cxnSp>`` elements (including active
+    ``<mc:AlternateContent>`` branches) are inspected.
+    """
+    ids: list[str] = []
+
+    def _walk(container: ET.Element) -> None:
+        for child in _iter_active_ooxml_children(container):
+            local = _local_name(child.tag)
+            if local not in _PPTX_SHAPE_ELEMENT_TAGS:
+                continue
+            ident = _extract_pptx_element_shape_identity(child)
+            if ident is not None:
+                ids.append(ident)
+            if local == "grpSp":
+                _walk(child)
+
+    _walk(sp_tree)
+    return tuple(ids)
+
+
 def _count_pptx_slide_metrics(
     sp_tree: ET.Element,
     slide_rels: Sequence[_OoxmlRel],
 ) -> tuple[int, int, int, int, int]:
-    """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``."""
+    """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``.
+
+    Counts ONLY active chart and image references inside ``sp_tree`` (including
+    nested ``<p:grpSp>`` and active ``<mc:AlternateContent>`` branches). Does
+    NOT take ``max(xml_count, rel_count)`` against ``slide_rels``, because
+    deleting a chart or picture in ``python-pptx`` via ``el.getparent().remove(el)``
+    removes the XML shape from ``slideN.xml`` while leaving an orphaned
+    relationship entry in ``slideN.xml.rels``.
+    """
     shape_count = 0
-    xml_charts = 0
-    xml_pics = 0
+    active_charts = 0
+    active_images = 0
     table_count = 0
     placeholder_count = 0
 
+    chart_rel_ids: set[str] = {
+        rel.rel_id
+        for rel in slide_rels
+        if not rel.external
+        and rel.rel_id
+        and (rel.rel_type.lower().endswith("/chart") or rel.rel_type.lower().endswith("/chartex"))
+    }
+    all_rel_ids: set[str] = {rel.rel_id for rel in slide_rels if rel.rel_id}
+    image_rel_ids: set[str] = {
+        rel.rel_id
+        for rel in slide_rels
+        if not rel.external
+        and rel.rel_id
+        and (
+            rel.rel_type.lower().endswith("/image")
+            or rel.resolved_target.lower().startswith("ppt/media/")
+        )
+    }
+
     def _walk(container: ET.Element) -> None:
-        nonlocal shape_count, xml_charts, xml_pics, table_count, placeholder_count
-        for child in container:
+        nonlocal shape_count, active_charts, active_images, table_count, placeholder_count
+        for child in _iter_active_ooxml_children(container):
             local = _local_name(child.tag)
             if local == "sp":
                 shape_count += 1
@@ -3273,43 +3488,58 @@ def _count_pptx_slide_metrics(
                 if tx_body is not None:
                     for para in _extract_txbody_paragraphs(tx_body):
                         placeholder_count += _count_text_placeholders(para)
+                if image_rel_ids:
+                    for sub in _iter_active_ooxml_descendants(child):
+                        if _local_name(sub.tag) != "blip":
+                            continue
+                        embed_id = _attr_by_local(sub, "embed") or _attr_by_local(sub, "link") or ""
+                        if embed_id in image_rel_ids:
+                            active_images += 1
             elif local == "cxnSp":
                 shape_count += 1
             elif local == "pic":
                 shape_count += 1
-                xml_pics += 1
+                active_images += 1
             elif local == "graphicFrame":
                 shape_count += 1
-                for sub in child.iter():
+                frame_charts = 0
+                graphic_data_nodes: list[ET.Element] = []
+                for sub in _iter_active_ooxml_descendants(child):
                     slocal = _local_name(sub.tag)
                     if slocal == "chart":
-                        xml_charts += 1
+                        rid = _rel_id_attr(sub)
+                        if (
+                            not rid
+                            or not slide_rels
+                            or rid in chart_rel_ids
+                            or rid not in all_rel_ids
+                        ):
+                            frame_charts += 1
+                    elif slocal == "graphicData":
+                        graphic_data_nodes.append(sub)
                     elif slocal == "tbl":
                         table_count += 1
                         for row in _extract_pptx_table(sub):
                             for cell in row:
                                 placeholder_count += _count_text_placeholders(cell)
+                if frame_charts == 0 and chart_rel_ids:
+                    # Fallback for graphicData children that reference a chart rel directly.
+                    matched_rids: set[str] = set()
+                    for gdata in graphic_data_nodes:
+                        for sub in _iter_active_ooxml_descendants(gdata):
+                            rid = _rel_id_attr(sub)
+                            if rid and rid in chart_rel_ids and rid not in matched_rids:
+                                matched_rids.add(rid)
+                                frame_charts += 1
+                active_charts += frame_charts
             elif local == "grpSp":
                 _walk(child)
 
     _walk(sp_tree)
-
-    rel_charts = sum(
-        1 for rel in slide_rels if not rel.external and rel.rel_type.lower().endswith("/chart")
-    )
-    rel_images = sum(
-        1
-        for rel in slide_rels
-        if not rel.external
-        and (
-            rel.rel_type.lower().endswith("/image")
-            or rel.resolved_target.lower().startswith("ppt/media/")
-        )
-    )
     return (
         shape_count,
-        max(xml_charts, rel_charts),
-        max(xml_pics, rel_images),
+        active_charts,
+        active_images,
         table_count,
         placeholder_count,
     )
@@ -3346,12 +3576,32 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
                 key=_natural_sort_key,
             )
 
+        is_libreoffice_saved = False
+        app_info = _lookup_member(member_map, "docProps/app.xml")
+        if app_info is not None:
+            try:
+                app_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, app_info, budget=budget),
+                    context="docProps/app.xml",
+                )
+            except ET.ParseError:
+                app_root = None
+            if app_root is not None:
+                for elem in app_root.iter():
+                    if _local_name(elem.tag) == "Application":
+                        app_text = (elem.text or "").strip().lower()
+                        if any(marker in app_text for marker in _LIBREOFFICE_APP_MARKERS):
+                            is_libreoffice_saved = True
+                        break
+
         metrics: list[tuple[int, int, int, int]] = []
+        shape_ids_per_slide: list[tuple[str, ...]] = []
         total_placeholders = 0
         for slide_member in slide_members:
             slide_info = _lookup_member(member_map, slide_member)
             if slide_info is None:
                 metrics.append((0, 0, 0, 0))
+                shape_ids_per_slide.append(())
                 continue
             slide_root = safe_parse_xml_bytes(
                 safe_read_zip_member(zf, slide_info, budget=budget),
@@ -3361,21 +3611,25 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
             sp_tree = next((e for e in slide_root.iter() if _local_name(e.tag) == "spTree"), None)
             if sp_tree is None:
                 metrics.append((0, 0, 0, 0))
+                shape_ids_per_slide.append(())
                 continue
             shapes, charts, images, tables, placeholders = _count_pptx_slide_metrics(
                 sp_tree, slide_rels
             )
             metrics.append((shapes, charts, images, tables))
+            shape_ids_per_slide.append(_collect_pptx_slide_shape_ids(sp_tree))
             total_placeholders += placeholders
 
     return StructuralFingerprint(
         kind="pptx",
         slide_count=len(metrics),
         slide_metrics=tuple(metrics),
+        slide_shape_ids=tuple(shape_ids_per_slide),
         total_charts=sum(m[1] for m in metrics),
         image_count=sum(m[2] for m in metrics),
         table_count=sum(m[3] for m in metrics),
         placeholder_count=total_placeholders,
+        is_libreoffice_saved=is_libreoffice_saved,
     )
 
 
@@ -3390,11 +3644,64 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
             safe_read_zip_member(zf, wb_info, budget=budget),
             context="xl/workbook.xml",
         )
-        sheet_names = tuple(
-            elem.attrib.get("name", "Sheet")
-            for elem in wb_root.iter()
-            if _local_name(elem.tag) == "sheet"
-        )
+        wb_rels = _parse_rels(zf, member_map, "xl/workbook.xml", budget)
+        rel_by_id = {r.rel_id: r for r in wb_rels if not r.external}
+
+        sheet_names_list: list[str] = []
+        sheet_members: list[str] = []
+        for elem in wb_root.iter():
+            if _local_name(elem.tag) != "sheet":
+                continue
+            sheet_names_list.append(elem.attrib.get("name", "Sheet"))
+            rel = rel_by_id.get(_rel_id_attr(elem))
+            if rel is not None:
+                sheet_members.append(rel.resolved_target)
+        sheet_names = tuple(sheet_names_list)
+        if not sheet_members:
+            sheet_members = sorted(
+                (
+                    name
+                    for name in member_map
+                    if re.match(r"^xl/worksheets/sheet\d+\.xml$", name, re.IGNORECASE)
+                ),
+                key=_natural_sort_key,
+            )
+
+        # Count <c> cells carrying an <f> formula child without a cached <v> value
+        # (matching ECMA-376 empty-string t="str" handling in inspect_xlsx).
+        missing_cached_formula_count = 0
+        for sheet_member in sheet_members:
+            sheet_info = _lookup_member(member_map, sheet_member)
+            if sheet_info is None:
+                continue
+            sheet_root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, sheet_info, budget=budget),
+                context=sheet_member,
+            )
+            sheet_data = next((c for c in sheet_root if _local_name(c.tag) == "sheetData"), None)
+            if sheet_data is None:
+                continue
+            for row_elem in sheet_data:
+                if _local_name(row_elem.tag) != "row":
+                    continue
+                for c_elem in row_elem:
+                    if _local_name(c_elem.tag) != "c":
+                        continue
+                    cell_type = c_elem.attrib.get("t", "")
+                    f_elem: ET.Element | None = None
+                    v_elem: ET.Element | None = None
+                    for sub in c_elem:
+                        slocal = _local_name(sub.tag)
+                        if slocal == "f":
+                            f_elem = sub
+                        elif slocal == "v":
+                            v_elem = sub
+                    if f_elem is None:
+                        continue
+                    v_stripped = ((v_elem.text or "") if v_elem is not None else "").strip()
+                    if v_elem is None or (v_stripped == "" and cell_type != "str"):
+                        missing_cached_formula_count += 1
+
         chart_members = sorted(
             (name for name in member_map if _XLSX_CHART_RE.match(name)),
             key=_natural_sort_key,
@@ -3418,6 +3725,7 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
         sheet_names=sheet_names,
         total_charts=len(chart_members),
         chart_types=tuple(chart_types),
+        missing_cached_formula_count=missing_cached_formula_count,
     )
 
 
@@ -3526,6 +3834,208 @@ def capture_structural_fingerprint(
     return None
 
 
+def check_xlsx_formula_cache(
+    path: Path,
+    *,
+    pre: StructuralFingerprint | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    post: StructuralFingerprint | None = None,
+) -> list[IntegrityFinding]:
+    """Check whether an ``.xlsx``/``.xlsm`` workbook has uncached ``<f>`` formula cells.
+
+    Strictly differential when ``pre`` is supplied (fires only when
+    ``post.missing_cached_formula_count > pre.missing_cached_formula_count``) so
+    untouched pre-existing spreadsheets produce zero false positives. For newly
+    created workbooks (``pre is None``), fires whenever any formula cell lacks a
+    cached ``<v>`` value. Blocking (``severity="error"``) iff ``soffice`` or
+    ``libreoffice`` is on ``PATH``; advisory ``warning`` otherwise.
+    """
+    target = Path(path)
+    if target.suffix.lower() not in (".xlsx", ".xlsm"):
+        return []
+    post_fp = (
+        post
+        if post is not None
+        else capture_structural_fingerprint(target, max_file_bytes=max_file_bytes)
+    )
+    if post_fp is None or post_fp.kind != "xlsx":
+        return []
+    if post_fp.missing_cached_formula_count <= 0:
+        return []
+    if pre is not None and pre.kind == "xlsx":
+        if post_fp.missing_cached_formula_count <= pre.missing_cached_formula_count:
+            return []
+        loc = (
+            f"{pre.missing_cached_formula_count} -> "
+            f"{post_fp.missing_cached_formula_count} uncached formula(s)"
+        )
+    else:
+        loc = f"{post_fp.missing_cached_formula_count} uncached formula(s)"
+
+    has_libreoffice = bool(shutil.which("soffice") or shutil.which("libreoffice"))
+    recalc_hint = format_libreoffice_recalc_hint(target)
+    return [
+        IntegrityFinding(
+            code="XLSX_FORMULA_CACHE_STALE",
+            severity="error" if has_libreoffice else "warning",
+            path=str(target),
+            location=loc,
+            message=(  # i18n: ignore model-facing prompt
+                f"Workbook has {post_fp.missing_cached_formula_count} formula cell(s) "
+                "missing cached <v> values (e.g. after saving with openpyxl). Recalculate "
+                "via LibreOffice so downstream readers see evaluated values."
+            ),
+            remediation_hint=(  # i18n: ignore model-facing prompt
+                f"Recalculate and populate cached formula values via: {recalc_hint}"
+            ),
+            blocking=has_libreoffice,
+        )
+    ]
+
+
+def check_orphan_deliverable_renames(
+    source_files_read: Sequence[str | Path],
+    mutated_files: Sequence[str | Path],
+    *,
+    cwd: Path | str | None = None,
+    request_text: str = "",
+    baseline_stats: Mapping[str, Any] | None = None,
+) -> list[IntegrityFinding]:
+    """Detect unrequested sibling copies created while leaving the read source file untouched.
+
+    Strictly zero-FP: only fires for structured deliverables
+    (``.pptx``, ``.xlsx``, ``.xlsm``, ``.docx``, ``.tex``) when an existing
+    source file in ``source_files_read`` remains untouched on disk, a brand-new
+    file (neither in ``source_files_read`` nor in ``baseline_stats``) was
+    written in the exact same parent directory with the exact same suffix, AND
+    neither the new filename nor its stem appears case-insensitively in
+    ``request_text``.
+    """
+    if not source_files_read or not mutated_files:
+        return []
+    if request_text and _REQUEST_NEW_DELIVERABLE_RE.search(request_text):
+        return []
+    cwd_path = Path(cwd).expanduser() if cwd is not None and str(cwd).strip() else None
+
+    def _resolve_real(raw: str | Path) -> tuple[Path, str] | None:
+        text = str(raw).strip()
+        if not text:
+            return None
+        p = Path(text).expanduser()
+        if not p.is_absolute() and cwd_path is not None:
+            p = cwd_path / p
+        try:
+            real = os.path.realpath(str(p))
+            return Path(real), real
+        except OSError:
+            return p, str(p)
+
+    baseline_realpaths: set[str] = set()
+    baseline_stat_by_real: dict[str, tuple[int, int]] = {}
+    if baseline_stats:
+        for raw_key, raw_val in baseline_stats.items():
+            resolved = _resolve_real(raw_key)
+            if resolved is None:
+                continue
+            baseline_realpaths.add(resolved[1])
+            if (
+                isinstance(raw_val, tuple)
+                and len(raw_val) == 2
+                and isinstance(raw_val[0], int)
+                and isinstance(raw_val[1], int)
+            ):
+                baseline_stat_by_real[resolved[1]] = (raw_val[0], raw_val[1])
+
+    mutated_entries: list[tuple[Path, str]] = []
+    mutated_realpaths: set[str] = set()
+    for raw_mut in mutated_files:
+        resolved = _resolve_real(raw_mut)
+        if resolved is None:
+            continue
+        path_obj, real = resolved
+        if real in mutated_realpaths:
+            continue
+        try:
+            if not path_obj.is_file():
+                continue
+        except OSError:
+            continue
+        mutated_realpaths.add(real)
+        mutated_entries.append((path_obj, real))
+
+    if not mutated_entries:
+        return []
+
+    source_realpaths: set[str] = set()
+    untouched_by_dir_ext: dict[tuple[str, str], list[Path]] = {}
+    seen_untouched: set[str] = set()
+    for raw_src in source_files_read:
+        resolved = _resolve_real(raw_src)
+        if resolved is None:
+            continue
+        path_obj, real = resolved
+        source_realpaths.add(real)
+        ext = path_obj.suffix.lower()
+        if ext not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            continue
+        if real in mutated_realpaths or real in seen_untouched:
+            continue
+        try:
+            if not path_obj.is_file():
+                continue
+            st = path_obj.stat()
+        except OSError:
+            continue
+        base_stat = baseline_stat_by_real.get(real)
+        if base_stat is not None and (st.st_mtime_ns, st.st_size) != base_stat:
+            # Indirect in-place update: source file changed on disk since the
+            # turn-start baseline even though it was omitted from mutated_files.
+            continue
+        seen_untouched.add(real)
+        untouched_by_dir_ext.setdefault((str(path_obj.parent), ext), []).append(path_obj)
+
+    if not untouched_by_dir_ext:
+        return []
+
+    req_lower = (request_text or "").lower()
+    findings: list[IntegrityFinding] = []
+    for new_path, new_real in mutated_entries:
+        ext = new_path.suffix.lower()
+        if ext not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            continue
+        if new_real in source_realpaths or new_real in baseline_realpaths:
+            continue
+        if new_path.name.startswith((".", "~$")):
+            continue
+        untouched_siblings = untouched_by_dir_ext.get((str(new_path.parent), ext))
+        if not untouched_siblings:
+            continue
+        name_lower = new_path.name.lower()
+        stem_lower = new_path.stem.lower()
+        if name_lower in req_lower or (bool(stem_lower) and stem_lower in req_lower):
+            continue
+        orig = untouched_siblings[0]
+        findings.append(
+            IntegrityFinding(
+                code="DELIVERABLE_ORPHAN_RENAME",
+                severity="error",
+                path=str(new_path),
+                location=f"{orig.name} -> {new_path.name}",
+                message=(  # i18n: ignore model-facing prompt
+                    f"Created new deliverable '{new_path.name}' in the same directory while "
+                    f"leaving existing '{orig.name}' untouched, even though '{new_path.name}' "
+                    "was not requested as a new filename."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    f"Update '{orig.name}' in place and remove the stray copy '{new_path.name}' "
+                    "unless a new filename was explicitly requested."
+                ),
+                blocking=True,
+            )
+        )
+    return findings
+
+
 def check_structural_preservation(
     path: Path,
     pre: StructuralFingerprint,
@@ -3545,8 +4055,13 @@ def check_structural_preservation(
 
     findings: list[IntegrityFinding] = []
 
-    # 1. PPTX_TEMPLATE_WIPED (blocking): >= max(2, ceil(0.35 * pre.slide_count))
-    #    slides dropped or lost >=50% non-text visuals (when >=1) or >=60% shapes (when >=5).
+    # 1. PPTX_TEMPLATE_WIPED (blocking):
+    #    (a) >= max(2, ceil(0.35 * pre.slide_count)) slides dropped or lost >=50%
+    #        non-text visuals (when >=1) or >=60% shapes (when >=5); OR
+    #    (b) shape-ID turnover: when pre.slide_count >= 4 and slide count is unchanged,
+    #        >= 2 slides with >= 4 original shape IDs retain < 40% of those IDs
+    #        (catches `reset()` + redrawing synthetic shapes even when shape count stays high).
+    template_wiped_emitted = False
     if pre.kind == "pptx" and pre.slide_count >= 3:
         min_affected = max(2, math.ceil(0.35 * pre.slide_count))
         paired = min(len(pre.slide_metrics), len(post.slide_metrics))
@@ -3584,6 +4099,123 @@ def check_structural_preservation(
                     blocking=True,
                 )
             )
+            template_wiped_emitted = True
+
+    if (
+        pre.kind == "pptx"
+        and not template_wiped_emitted
+        and pre.slide_count >= 4
+        and post.slide_count == pre.slide_count
+        and len(pre.slide_shape_ids) == pre.slide_count
+        and len(post.slide_shape_ids) == post.slide_count
+    ):
+        rebuilt_slides: list[str] = []
+        for idx in range(pre.slide_count):
+            pre_ids = pre.slide_shape_ids[idx]
+            post_ids = post.slide_shape_ids[idx]
+            pre_set = set(pre_ids)
+            if len(pre_set) < 4:
+                continue
+            post_set = set(post_ids)
+
+            if post.is_libreoffice_saved:
+                # LibreOffice Impress renumbers ``cNvPr/@id`` monotonically on
+                # export (``ShapeExport::GetNewShapeID``). Preserve zero-FP on
+                # round-trip saves while still catching structural drops (Rule 1a)
+                # and wholesale template shape replacement.
+                slide_counts_intact = True
+                if idx < len(pre.slide_metrics) and idx < len(post.slide_metrics):
+                    pre_shapes, pre_charts, pre_imgs, _pre_tables = pre.slide_metrics[idx]
+                    post_shapes, post_charts, post_imgs, _post_tables = post.slide_metrics[idx]
+                    pre_visuals = pre_charts + pre_imgs
+                    post_visuals = post_charts + post_imgs
+                    slide_counts_intact = (pre_visuals == 0 or post_visuals * 2 > pre_visuals) and (
+                        pre_shapes < 5 or post_shapes * 5 > pre_shapes * 2
+                    )
+                pre_names = {n for ident in pre_ids if (n := _pptx_shape_nonempty_name(ident))}
+                post_names = {n for ident in post_ids if (n := _pptx_shape_nonempty_name(ident))}
+                names_preserved = bool(pre_names) and (
+                    len(pre_names & post_names) * 10 >= len(pre_names) * 4
+                )
+                pre_idless = Counter(_pptx_shape_idless_key(ident) for ident in pre_ids)
+                post_idless = Counter(_pptx_shape_idless_key(ident) for ident in post_ids)
+                idless_preserved = sum((pre_idless & post_idless).values())
+                idless_ok = idless_preserved * 10 >= len(pre_ids) * 4
+                if (
+                    idless_ok
+                    or names_preserved
+                    or (not pre.is_libreoffice_saved and slide_counts_intact)
+                ):
+                    continue
+                rebuilt_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({idless_preserved}/{len(pre_ids)} original shapes preserved)"
+                )
+                continue
+
+            preserved = len(pre_set & post_set)
+            if preserved * 10 < len(pre_set) * 4:
+                rebuilt_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({preserved}/{len(pre_set)} original shape IDs preserved)"
+                )
+        if len(rebuilt_slides) >= 2:
+            samples = rebuilt_slides[:MAX_FINDING_SAMPLES]
+            findings.append(
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location="; ".join(samples),
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Original slide template shapes were wiped and replaced on "
+                        f"{len(rebuilt_slides)}/{pre.slide_count} slide(s): {'; '.join(samples)}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the original template slides and edit existing shapes in place "
+                        "instead of clearing slide spTrees and redrawing shapes from scratch."
+                    ),
+                    blocking=True,
+                )
+            )
+
+    # 1b. PPTX_CHART_DROPPED (blocking): any native PowerPoint chart lost.
+    if pre.kind == "pptx" and pre.total_charts >= 1 and post.total_charts < pre.total_charts:
+        lost_chart_slides: list[str] = []
+        paired = min(len(pre.slide_metrics), len(post.slide_metrics))
+        for idx in range(paired):
+            pre_c = pre.slide_metrics[idx][1]
+            post_c = post.slide_metrics[idx][1]
+            if post_c < pre_c:
+                lost_chart_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({pre_c}->{post_c})"
+                )
+        for idx in range(paired, len(pre.slide_metrics)):
+            pre_c = pre.slide_metrics[idx][1]
+            if pre_c >= 1:
+                lost_chart_slides.append(  # i18n: ignore model-facing prompt
+                    f"Slide {idx + 1} ({pre_c}->0, dropped)"
+                )
+        if lost_chart_slides:
+            loc = "; ".join(lost_chart_slides[:MAX_FINDING_SAMPLES])
+        else:
+            loc = f"{pre.total_charts} -> {post.total_charts} chart(s)"
+        findings.append(
+            IntegrityFinding(
+                code="PPTX_CHART_DROPPED",
+                severity="error",
+                path=path_str,
+                location=loc,
+                message=(  # i18n: ignore model-facing prompt
+                    f"Presentation dropped {pre.total_charts - post.total_charts} of "
+                    f"{pre.total_charts} native PowerPoint chart(s) ({loc})."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Preserve and update the native PowerPoint chart XML "
+                    "(ppt/charts/chart*.xml) in place rather than deleting it or redrawing "
+                    "it with raw shapes or polygons."
+                ),
+                blocking=True,
+            )
+        )
 
     # 2. TEX_STRUCTURE_DROPPED (blocking): any tracked structural env went >=1 -> 0.
     if pre.kind == "tex":
@@ -3658,6 +4290,17 @@ def check_structural_preservation(
                     "(avoid saves that silently drop xl/charts/ XML parts)."
                 ),
                 blocking=all_dropped,
+            )
+        )
+
+    # 4b. XLSX_FORMULA_CACHE_STALE (differential, blocking iff soffice/libreoffice on PATH).
+    if pre.kind == "xlsx":
+        findings.extend(
+            check_xlsx_formula_cache(
+                target,
+                pre=pre,
+                max_file_bytes=max_file_bytes,
+                post=post,
             )
         )
 

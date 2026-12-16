@@ -36,6 +36,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -221,9 +223,14 @@ def test_artifact_ledger_step_seq_image_inspection_and_mutation_seqs(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cleanly(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     ws = tmp_path / "ws_xlsx_uncached"
     ws.mkdir()
     xlsx_path = ws / "model.xlsx"
@@ -287,7 +294,7 @@ async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cle
         return _usage_text_turn("Recalculated and verified model.xlsx.")
 
     session = _make_session(tmp_path / "sess_xlsx", _ScopedTreeStream(reply), tools=tools, cwd=ws)
-    assert session.completion_verification_strategy == "verified"
+    assert session.completion_verification_strategy == "deterministic"
     session.set_completion_verification("auto")
     session.set_completion_verification_context(secrets=[secret_token])
 
@@ -311,11 +318,13 @@ async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cle
     assert len(injected_msgs) == 1
 
     tel = session.completion_verification_telemetry
-    assert tel["strategy"] == "verified"
+    assert tel["strategy"] == "deterministic"
     assert tel["triggered"] is False
     assert tel["integrity_gate_triggered_count"] == 1
     assert tel["integrity_gate_requests"] == 2
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
+    assert tel["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
     assert tel["visual_gate_triggered_count"] == 0
 
 
@@ -1114,7 +1123,12 @@ async def test_step230_guards_vision_wall_usd_and_exclusions(
 async def test_guardrail_continuations_exact_order_and_strategy_dispatch(
     tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     ws = tmp_path / "ws_order"
     ws.mkdir()
 
@@ -1214,7 +1228,9 @@ async def test_guardrail_continuations_exact_order_and_strategy_dispatch(
         ],
         cwd=ws,
     )
-    session.set_completion_verification("auto")
+    # Opt-in strategy="verified" exercises Step 2.25 -> Step 2.30 -> Step 2.5 in exact order
+    # while skipping Step 3 Critic / Finisher.
+    session.set_completion_verification("auto", strategy="verified")
     monkeypatch.setattr(
         session,
         "verify_completion",
@@ -1308,7 +1324,7 @@ async def test_session_factory_workspace_defaults_and_automation_pipeline_invari
         "adaptive",
     )
 
-    # Bare Session(...) and SessionSpec() keep mode="off" + strategy="verified".
+    # Bare Session(...) and SessionSpec() keep mode="off" + strategy="deterministic".
     ws = tmp_path / "ws_bare"
     ws.mkdir()
     bare = _make_session(
@@ -1318,9 +1334,9 @@ async def test_session_factory_workspace_defaults_and_automation_pipeline_invari
         cwd=ws,
     )
     assert bare.completion_verification_mode == "off"
-    assert bare.completion_verification_strategy == "verified"
+    assert bare.completion_verification_strategy == "deterministic"
     assert SessionSpec().completion_verification == "off"
-    assert SessionSpec().completion_verification_strategy == "verified"
+    assert SessionSpec().completion_verification_strategy == "deterministic"
     await bare.dispose()
 
     # automation_pipeline hard invariance: no_workspace=True, mode="off" -> 0 scans, aux==[], 1:1.
@@ -1449,14 +1465,14 @@ async def test_guest_worker_default_deterministic_emits_gate_telemetry_in_outcom
             "wall_s": 600.0,
         }
     )
-    assert cfg.completion_verification_strategy == "verified"
+    assert cfg.completion_verification_strategy == "deterministic"
     outcome = await run_guest_worker(cfg, session_opener=opener)
     assert len(seen_specs) == 1
-    assert seen_specs[0].completion_verification_strategy == "verified"
+    assert seen_specs[0].completion_verification_strategy == "deterministic"
     persisted = json.loads((out_dir / "outcome.json").read_text(encoding="utf-8"))
 
     for target in (outcome, persisted):
-        assert target["completion_verification_strategy"] == "verified"
+        assert target["completion_verification_strategy"] == "deterministic"
         assert target["completion_verification_triggered"] is False
         assert target["integrity_gate_triggered_count"] == 1
         assert target["integrity_gate_requests"] == 2
@@ -1595,7 +1611,7 @@ async def test_create_session_real_workspace_defaults_and_config_overrides(
             train=False,
         )
 
-    # 1. Default config -> workspace session gets mode="auto", strategy="verified".
+    # 1. Default config -> workspace session gets mode="auto", strategy="deterministic".
     cfg1 = tmp_path / "cfg_default"
     cfg1.mkdir()
     s1 = await create_session(_ns(), ConfigManager(cfg1), AgentRegistry(cfg1), cwd=str(ws))
@@ -1603,7 +1619,7 @@ async def test_create_session_real_workspace_defaults_and_config_overrides(
         assert isinstance(s1, Session)
         assert s1.has_workspace_tools() is True
         assert s1.completion_verification_mode == "auto"
-        assert s1.completion_verification_strategy == "verified"
+        assert s1.completion_verification_strategy == "deterministic"
     finally:
         await s1.dispose()
 
@@ -1619,7 +1635,7 @@ async def test_create_session_real_workspace_defaults_and_config_overrides(
     try:
         assert isinstance(s2, Session)
         assert s2.completion_verification_mode == "off"
-        assert s2.completion_verification_strategy == "verified"
+        assert s2.completion_verification_strategy == "deterministic"
     finally:
         await s2.dispose()
 
@@ -1698,16 +1714,20 @@ async def test_step225_and_step230_exclude_tmp_scratchpad_and_hidden_dotdirs(
 
 @pytest.mark.asyncio
 async def test_step1_eval_variable_path_uses_turn_start_ns_and_triggers_step225(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MAJOR-1 regression: Step-1 ``eval`` writing via a variable path
     (``out = "budget.xlsx"; zipfile.ZipFile(out, "w")``) with NO prior tool calls
     must compare file ``mtime_ns`` against ``session._turn_start_ns`` rather than
     the post-Step-1 lazy ledger allocation timestamp."""
+    import shutil
     import time
     import zipfile
 
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     ws = tmp_path / "ws_step1_var_path"
     ws.mkdir()
     budget_path = ws / "budget.xlsx"
@@ -1817,12 +1837,14 @@ async def test_step1_eval_variable_path_uses_turn_start_ns_and_triggers_step225(
     assert "budget.xlsx" in ledger.explicit_mutated_files
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered_count"] == 1
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
+    assert tel["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
 
 
 @pytest.mark.asyncio
 async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MAJOR-2 regression: ``.xlsm`` and ``.tex`` must be tracked from ``eval``/``bash``.
 
@@ -1831,12 +1853,17 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
       (NOT false-positive Step 2.30).
     - Broken ``.tex`` written via ``eval`` triggers Step 2.25 (NOT Step 2.30).
     """
+    import shutil
+
     from local_operator.harness.artifact_ledger import (
         PRIMARY_SOURCE_EXTENSIONS,
         VISUAL_DELIVERABLE_EXTENSIONS,
     )
 
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     assert ".xlsm" in PRIMARY_SOURCE_EXTENSIONS
     assert ".xlsm" in VISUAL_DELIVERABLE_EXTENSIONS
     assert ".tex" in PRIMARY_SOURCE_EXTENSIONS
@@ -1938,7 +1965,9 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
     assert c_step == 6
     tel_chart = s_chart.completion_verification_telemetry
     assert tel_chart["integrity_gate_triggered_count"] == 1
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel_chart["integrity_gate_defects"])
+    assert tel_chart["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel_chart["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel_chart["integrity_gate_defects"])
     assert tel_chart["visual_gate_triggered_count"] == 1
     assert tel_chart["visual_gate_paths"] == ["macro_budget.xlsm"]
 
@@ -1999,7 +2028,9 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
     assert p_step == 4
     tel_plain = s_plain.completion_verification_telemetry
     assert tel_plain["integrity_gate_triggered_count"] == 1
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel_plain["integrity_gate_defects"])
+    assert tel_plain["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel_plain["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel_plain["integrity_gate_defects"])
     assert tel_plain["visual_gate_triggered_count"] == 0
 
     # (c) Broken .tex generated via eval -> tracked and caught by Step 2.25 (not Step 2.30).
@@ -3846,3 +3877,664 @@ async def test_gen15_step275_zero_tool_nudge_requires_budget_remaining_at_least_
         assert sess_rem3._turn_in_warm_verify is True
     finally:
         await sess_rem3.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 16:
+    1. Default ``strategy='deterministic'`` skips BOTH Step 2.5 self-confession AND
+       Step 2.75 warm verify (0 extra LLM requests even when the final draft has caveats).
+    2. Opt-in ``strategy='verified'`` runs Step 2.75 and NEVER re-triggers Step 2.5
+       on Step 2.75's own closing caveats (fixing the ``t077``/``t029`` bug)."""
+    del config_dir
+
+    # Part 1: default strategy="deterministic" with substantive mutations + caveats -> 0 extra reqs!
+    ws1 = tmp_path / "ws_det_clean"
+    ws1.mkdir()
+    step1 = 0
+
+    def reply1(_r: ChatRequest) -> list[Any]:
+        nonlocal step1
+        step1 += 1
+        if step1 <= 12:
+            return _usage_tool_turn(
+                "write",
+                {"path": f"file_{step1}.txt", "content": f"val={step1}\n"},
+                call_id=f"d{step1}",
+            )
+        return _usage_text_turn(
+            "Done, though I did not verify the remaining footer and left one item unchecked."
+        )
+
+    s_det = _make_session(
+        tmp_path / "sess_det_skip",
+        _ScopedTreeStream(reply1),
+        tools=_make_workspace_tools(ws1),
+        cwd=ws1,
+    )
+    assert s_det.completion_verification_strategy == "deterministic"
+    s_det.set_completion_verification("auto")
+    s_det._turn_start_monotonic = time.monotonic() - 120.0
+    try:
+        await s_det.prompt("Write 12 summary files.")
+    finally:
+        await s_det.dispose()
+
+    assert step1 == 13
+    tel1 = s_det.completion_verification_telemetry
+    assert tel1["strategy"] == "deterministic"
+    assert tel1["self_confession_fix_triggered"] is False
+    assert tel1["self_confession_fix_requests"] == 0
+    assert tel1["warm_verify_triggered"] is False
+    assert tel1["warm_verify_requests"] == 0
+
+    # Part 2: opt-in strategy="verified" -> Step 2.75 finishes with a closing caveat ->
+    # Step 2.5 MUST NOT re-fire after Step 2.75!
+    ws2 = tmp_path / "ws_ver_no_re25"
+    ws2.mkdir()
+    step2 = 0
+
+    def reply2(request: ChatRequest) -> list[Any]:
+        nonlocal step2
+        step2 += 1
+        if step2 <= 12:
+            return _usage_tool_turn(
+                "write",
+                {"path": f"doc_{step2}.txt", "content": f"ok={step2}\n"},
+                call_id=f"v{step2}",
+            )
+        if step2 == 13:
+            # Clean main draft with NO caveats -> Step 2.5 skipped, Step 2.75 fires!
+            return _usage_text_turn("Completed all 12 documents cleanly.")
+        if step2 == 14:
+            # Inside Step 2.75: run 1 read tool call so no anti-rubber-stamp nudge fires.
+            prompt_lower = _last_user_text(request).lower()
+            assert "adversarial" in prompt_lower or "verify" in prompt_lower
+            return _usage_tool_turn("read", {"path": "doc_1.txt"}, call_id="v-read")
+        if step2 == 15:
+            # Step 2.75 concludes with an explicit caveat phrase that Step 2.5 would match!
+            return _usage_text_turn(
+                "Verified outputs; note I did not verify the optional appendix "
+                "since no data existed."
+            )
+        raise AssertionError(f"Step 2.5 must NOT re-fire after Step 2.75 (unexpected step {step2})")
+
+    s_ver = _make_session(
+        tmp_path / "sess_ver_no_re25",
+        _ScopedTreeStream(reply2),
+        tools=_make_workspace_tools(ws2),
+        cwd=ws2,
+    )
+    s_ver.set_completion_verification("auto", strategy="verified")
+    # Simulate >= 60s elapsed turn so Step 2.75 eligibility passes deterministically.
+    orig_monotonic = time.monotonic
+    fake_now = [orig_monotonic()]
+
+    def _advancing_monotonic() -> float:
+        return fake_now[0] + (120.0 if step2 >= 12 else 0.0)
+
+    monkeypatch.setattr("local_operator.session.session.time.monotonic", _advancing_monotonic)
+    try:
+        await s_ver.prompt("Generate 12 report docs.")
+    finally:
+        await s_ver.dispose()
+
+    assert step2 == 15
+    tel2 = s_ver.completion_verification_telemetry
+    assert tel2["warm_verify_triggered"] is True
+    assert tel2["warm_verify_requests"] == 2
+    assert tel2["self_confession_fix_triggered"] is False
+    assert tel2["self_confession_fix_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen16_warm_verify_budget_hit_latches_true_at_handoff_reserve(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 16 telemetry fix (``t082`` Sonnet & ``t031`` Sol): hitting Step 2.75's 7/8
+    handoff tool refusal and completing final summary on request 8/8 MUST latch
+    ``warm_verify_budget_hit == True`` even though ``ScopedRequestBudgetExceeded`` is
+    never raised."""
+    del config_dir
+    ws = tmp_path / "ws_wv_hit"
+    ws.mkdir()
+    step = 0
+    saw_refusal = False
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step, saw_refusal
+        step += 1
+        for msg in request.messages:
+            if msg.role == "tool" and "Warm adversarial verification request budget reached" in (
+                msg.text or ""
+            ):
+                saw_refusal = True
+        if step <= 12:
+            return _usage_tool_turn(
+                "write", {"path": f"item_{step}.txt", "content": "ok\n"}, call_id=f"w{step}"
+            )
+        if step == 13:
+            return _usage_text_turn("Finished all items.")
+        # Step 2.75 requests 1..7 (steps 14..20): keep issuing tool calls; step 20 (req 7/8)
+        # triggers tool_refusal_message()!
+        if 14 <= step <= 20:
+            return _usage_tool_turn("read", {"path": "item_1.txt"}, call_id=f"wv-{step}")
+        # Step 21 (req 8/8): honors the refusal cue and finishes cleanly without calling tools!
+        if step == 21:
+            return _usage_text_turn("Final verified summary at request 8 of 8.")
+        raise AssertionError(f"Unexpected step {step}")
+
+    sess = _make_session(
+        tmp_path / "sess_wv_hit",
+        _ScopedTreeStream(reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto", strategy="verified")
+    orig_monotonic = time.monotonic
+    base_now = orig_monotonic()
+    monkeypatch.setattr(
+        "local_operator.session.session.time.monotonic",
+        lambda: base_now + (120.0 if step >= 12 else 0.0),
+    )
+    try:
+        await sess.prompt("Create 12 items.")
+    finally:
+        await sess.dispose()
+
+    assert saw_refusal is True
+    assert step == 21
+    tel = sess.completion_verification_telemetry
+    assert tel["warm_verify_triggered"] is True
+    assert tel["warm_verify_requests"] == 8
+    assert tel["warm_verify_budget_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_gen16_step225_blocks_pptx_chart_drop_shape_turnover_and_orphan_rename(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16 Step 2.25 end-to-end: catches Slide 4 chart drop, shape-ID turnover,
+    and unrequested sibling deliverable rename (``q1_board_deck.pptx`` -> ``q2``)."""
+    del config_dir
+    import zipfile
+
+    ws = tmp_path / "ws_pptx_gen16"
+    desktop = ws / "Desktop"
+    desktop.mkdir(parents=True)
+    orig_deck = desktop / "q1_board_deck.pptx"
+    orphan_deck = desktop / "q2_board_deck.pptx"
+
+    def _build_deck(
+        dest: Path, *, keep_chart: bool = True, wipe_slides: set[int] | None = None
+    ) -> None:
+        wipe = wipe_slides or set()
+        slide_names = [f"slide{i}.xml" for i in range(1, 7)]
+        sld_ids = "".join(
+            f'<p:sldId id="{256 + i}" r:id="rId{i}"/>' for i in range(1, len(slide_names) + 1)
+        )
+        pres_rels = "".join(
+            f'<Relationship Id="rId{i}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            f'Target="slides/{name}"/>'
+            for i, name in enumerate(slide_names, start=1)
+        )
+        ns_p = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        ns_a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+        ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        ns_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+        ns_c = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+        root_nv = (
+            '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            "<p:grpSpPr/>"
+        )
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "ppt/presentation.xml",
+                f'<p:presentation xmlns:p="{ns_p}" xmlns:r="{ns_r}">'
+                f"<p:sldIdLst>{sld_ids}</p:sldIdLst></p:presentation>",
+            )
+            zf.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                f'<Relationships xmlns="{ns_rel}">{pres_rels}</Relationships>',
+            )
+            for idx, name in enumerate(slide_names, start=1):
+                if idx in wipe:
+                    shapes = "".join(
+                        f'<p:sp><p:nvSpPr><p:cNvPr id="{500 + k}" name="NewRect {k}"/>'
+                        "<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>"
+                        "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>New</a:t></a:r></a:p>"
+                        "</p:txBody></p:sp>"
+                        for k in range(8)
+                    )
+                else:
+                    shapes = "".join(
+                        f'<p:sp><p:nvSpPr><p:cNvPr id="{10 + k}" name="Orig {idx}_{k}"/>'
+                        "<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>"
+                        "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Q2</a:t></a:r></a:p>"
+                        "</p:txBody></p:sp>"
+                        for k in range(5)
+                    )
+                if idx == 4 and keep_chart:
+                    shapes += (
+                        "<p:graphicFrame><p:nvGraphicFramePr>"
+                        '<p:cNvPr id="99" name="Chart 4"/><p:cNvGraphicFramePr/><p:nvPr/>'
+                        "</p:nvGraphicFramePr><a:graphic>"
+                        f'<a:graphicData uri="{ns_c}">'
+                        f'<c:chart xmlns:c="{ns_c}" xmlns:r="{ns_r}" r:id="rId1"/>'
+                        "</a:graphicData></a:graphic></p:graphicFrame>"
+                    )
+                zf.writestr(
+                    f"ppt/slides/{name}",
+                    f'<p:sld xmlns:p="{ns_p}" xmlns:a="{ns_a}">'
+                    f"<p:cSld><p:spTree>{root_nv}{shapes}</p:spTree></p:cSld></p:sld>",
+                )
+            if keep_chart:
+                zf.writestr(
+                    "ppt/slides/_rels/slide4.xml.rels",
+                    f'<Relationships xmlns="{ns_rel}">'
+                    f'<Relationship Id="rId1" Type="{ns_r}/chart" '
+                    'Target="../charts/chart1.xml"/></Relationships>',
+                )
+                zf.writestr(
+                    "ppt/charts/chart1.xml",
+                    f'<c:chartSpace xmlns:c="{ns_c}">'
+                    "<c:chart><c:plotArea><c:doughnutChart/></c:plotArea></c:chart>"
+                    "</c:chartSpace>",
+                )
+
+    _build_deck(orig_deck, keep_chart=True)
+
+    # Case A: Drop Slide 4 chart AND wipe Slides 2, 3, 5 shapes -> Step 2.25 blocks both!
+    async def bash_a(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        if "break" in cmd:
+            _build_deck(orig_deck, keep_chart=False, wipe_slides={2, 3, 5})
+        elif "restore" in cmd:
+            _build_deck(orig_deck, keep_chart=True, wipe_slides=set())
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    step_a = 0
+    gate_prompt_a = ""
+
+    def reply_a(req: ChatRequest) -> list[Any]:
+        nonlocal step_a, gate_prompt_a
+        step_a += 1
+        if step_a == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 break.py {orig_deck}"}, call_id="pa1"
+            )
+        if step_a == 2:
+            return _usage_text_turn("Updated deck.")
+        if step_a == 3:
+            gate_prompt_a = _last_user_text(req)
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 restore.py {orig_deck}"}, call_id="pa2"
+            )
+        return _usage_text_turn("Restored chart and template shapes in place.")
+
+    sess_a = _make_session(
+        tmp_path / "sess_pptx_a",
+        _ScopedTreeStream(reply_a),
+        tools=[
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_a,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess_a.set_completion_verification("auto")
+    try:
+        await sess_a.prompt("Update Desktop/q1_board_deck.pptx for Q2.")
+    finally:
+        await sess_a.dispose()
+
+    tel_a = sess_a.completion_verification_telemetry
+    assert tel_a["integrity_gate_triggered_count"] == 1
+    assert any(
+        "PPTX_CHART_DROPPED" in d and "Slide 4" in d for d in tel_a["integrity_gate_defects"]
+    )
+    assert any("PPTX_TEMPLATE_WIPED" in d for d in tel_a["integrity_gate_defects"])
+    assert "Slide 4" in gate_prompt_a
+
+    # Case B: Read orig_deck, leave untouched, and write unrequested sibling q2_board_deck.pptx!
+    _build_deck(orig_deck, keep_chart=True)
+
+    async def bash_b(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        if "copy_new" in cmd:
+            _build_deck(orphan_deck, keep_chart=True)
+        elif "inplace" in cmd:
+            _build_deck(orig_deck, keep_chart=True)
+            if orphan_deck.exists():
+                orphan_deck.unlink()
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    step_b = 0
+
+    def reply_b(req: ChatRequest) -> list[Any]:
+        nonlocal step_b
+        step_b += 1
+        if step_b == 1:
+            return _usage_tool_turn(
+                "bash",
+                {"command": f"ls -l {orig_deck} && python3 copy_new.py -o {orphan_deck}"},
+                call_id="pb1",
+            )
+        if step_b == 2:
+            return _usage_text_turn("Created Q2 deck.")
+        if step_b == 3:
+            assert "q1_board_deck.pptx" in _last_user_text(req)
+            assert "q2_board_deck.pptx" in _last_user_text(req)
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 inplace.py {orig_deck}"}, call_id="pb2"
+            )
+        return _usage_text_turn("Updated q1_board_deck.pptx in place and removed copy.")
+
+    sess_b = _make_session(
+        tmp_path / "sess_pptx_b",
+        _ScopedTreeStream(reply_b),
+        tools=[
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_b,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess_b.set_completion_verification("auto")
+    try:
+        await sess_b.prompt("Update the Q1 board deck on Desktop with Q2 metrics.")
+    finally:
+        await sess_b.dispose()
+
+    tel_b = sess_b.completion_verification_telemetry
+    assert tel_b["integrity_gate_triggered_count"] == 1
+    assert any("DELIVERABLE_ORPHAN_RENAME" in d for d in tel_b["integrity_gate_defects"])
+
+
+@pytest.mark.asyncio
+async def test_gen16_step230_ctrl_s_external_mtime_bump_does_not_false_trigger(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16 Step 2.30 FP fix (``t080`` Sol): mutating a chart-bearing ``.xlsx``,
+    visually inspecting it via ``eval`` image return, then having an external GUI ``Ctrl+S``
+    advance mtime before a read-only ``bash`` check MUST NOT re-trigger Step 2.30."""
+    del config_dir
+    ws = tmp_path / "ws_ctrl_s"
+    ws.mkdir()
+    xlsx_path = ws / "report.xlsx"
+    cached_rows = '<row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>A1+1</f><v>6</v></c></row>'
+
+    async def bash_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        if "build" in cmd:
+            _make_xlsx(
+                xlsx_path,
+                sheets=[("Summary", _sheet_xml(cached_rows))],
+                charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+            )
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    async def eval_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        # Simulate external GUI Ctrl+S advancing mtime right after visual inspection.
+        bumped_ns = xlsx_path.stat().st_mtime_ns + 5_000_000_000
+        os.utime(xlsx_path, ns=(bumped_ns, bumped_ns))
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="eval",
+            content=[TextContent(text="previewed"), _png_image_content()],
+        )
+
+    step = 0
+
+    def reply(_r: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 build.py -o {xlsx_path}"}, call_id="cs1"
+            )
+        if step == 2:
+            return _usage_tool_turn("eval", {"code": "show_image('sheet.png')"}, call_id="cs2")
+        if step == 3:
+            # Read-only bash check after external Ctrl+S mtime bump.
+            return _usage_tool_turn("bash", {"command": f"ls -la {xlsx_path}"}, call_id="cs3")
+        if step == 4:
+            return _usage_text_turn("Verified report.xlsx visually and saved.")
+        raise AssertionError(f"Step 2.30 must NOT false-trigger (unexpected step {step})")
+
+    sess = _make_session(
+        tmp_path / "sess_ctrl_s",
+        _ScopedTreeStream(reply),
+        tools=[
+            *_make_workspace_tools(ws),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_exec,
+            ),
+            AgentTool(
+                name="eval",
+                label="Eval",
+                description="eval",
+                parameters={"type": "object", "properties": {"code": {"type": "string"}}},
+                approval_tier="write",
+                execute=eval_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Update report.xlsx with charts.")
+    finally:
+        await sess.dispose()
+
+    assert step == 4
+    tel = sess.completion_verification_telemetry
+    assert tel["visual_gate_triggered_count"] == 0
+    assert tel["visual_gate_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen16_step225_xlsx_formula_cache_single_authority_matrix(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-2 regression: ``check_xlsx_formula_cache`` is the SOLE Step 2.25
+    authority for uncached ``.xlsx``/``.xlsm`` formulas (while ``inspect_xlsx``
+    remains intact for the ``read`` tool).
+
+    Verifies all 5 cases directly via ``_run_step225_checks_sync`` and end-to-end
+    via ``Session.prompt``:
+    - Case A (new ``.xlsx``, WITH LibreOffice): ONLY ``XLSX_FORMULA_CACHE_STALE`` in
+      ``integrity_blocking`` (``struct_blocking == []``, zero duplicate
+      ``XLSX_UNCACHED_FORMULAS``, zero ``structural_diff_defects`` inflation).
+    - Case B (new ``.xlsx``, NO LibreOffice): non-blocking only (never traps user).
+    - Case C (legacy ``pre=1 -> post=1``, WITH LibreOffice): 0 FP (does not block).
+    - Case D (edit ``pre=0 -> post=1``, WITH LibreOffice): ONLY
+      ``XLSX_FORMULA_CACHE_STALE`` in ``struct_blocking`` (zero duplicate).
+    - Case E (edit ``pre=0 -> post=1``, NO LibreOffice): non-blocking only.
+    """
+    import shutil
+
+    from local_operator.harness.artifact_integrity import (
+        capture_structural_fingerprint,
+        inspect_xlsx,
+    )
+    from local_operator.session.session import _run_step225_checks_sync
+
+    del config_dir
+    ws = tmp_path / "ws_xlsx_matrix"
+    ws.mkdir()
+    xlsx_path = ws / "sales.xlsx"
+    cached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f><v>10</v></c></row>'
+    uncached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f></c></row>'
+
+    _make_xlsx(xlsx_path, sheets=[("Summary", _sheet_xml(cached_rows))])
+    pre_clean = capture_structural_fingerprint(xlsx_path)
+    assert pre_clean is not None and pre_clean.missing_cached_formula_count == 0
+
+    _make_xlsx(xlsx_path, sheets=[("Summary", _sheet_xml(uncached_rows))])
+    pre_legacy = capture_structural_fingerprint(xlsx_path)
+    assert pre_legacy is not None and pre_legacy.missing_cached_formula_count == 1
+
+    # Direct inspect_xlsx (used by the read tool) MUST still emit XLSX_UNCACHED_FORMULAS.
+    insp = inspect_xlsx(xlsx_path, collect_preview_rows=False)
+    assert any(f.code == "XLSX_UNCACHED_FORMULAS" for f in insp.findings)
+
+    # Case A: Brand-new xlsx (pre=None) WITH soffice -> ONLY XLSX_FORMULA_CACHE_STALE
+    # in integrity_blocking!
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
+    ib_a, sb_a, gb_a = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert [f.code for f in ib_a] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert sb_a == []
+    assert gb_a == []
+
+    # Case B: Brand-new xlsx (pre=None) WITHOUT soffice/libreoffice -> does NOT block!
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    ib_b, sb_b, gb_b = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_b == []
+    assert sb_b == []
+    assert gb_b == []
+
+    # Case C: Legacy workbook (pre=1 -> post=1) WITH soffice -> 0 FP!
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
+    ib_c, sb_c, gb_c = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={str(xlsx_path): pre_legacy},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_c == []
+    assert sb_c == []
+    assert gb_c == []
+
+    # Case D: Edited workbook introducing uncached formula (pre=0 -> post=1) WITH soffice ->
+    # ONLY XLSX_FORMULA_CACHE_STALE in struct_blocking (zero duplicate XLSX_UNCACHED_FORMULAS)!
+    ib_d, sb_d, gb_d = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={str(xlsx_path): pre_clean},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_d == []
+    assert [f.code for f in sb_d] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert gb_d == []
+
+    # Case E: Edited workbook (pre=0 -> post=1) WITHOUT soffice/libreoffice -> does NOT block!
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    ib_e, sb_e, gb_e = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={str(xlsx_path): pre_clean},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_e == []
+    assert sb_e == []
+    assert gb_e == []
+
+    # End-to-end Session.prompt WITHOUT LibreOffice on PATH: new uncached .xlsx MUST NOT trap!
+    ws_no_lo = tmp_path / "ws_no_lo"
+    ws_no_lo.mkdir()
+    no_lo_xl = ws_no_lo / "fresh.xlsx"
+
+    async def bash_no_lo(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        _make_xlsx(no_lo_xl, sheets=[("Summary", _sheet_xml(uncached_rows))])
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    no_lo_step = 0
+
+    def reply_no_lo(_r: ChatRequest) -> list[Any]:
+        nonlocal no_lo_step
+        no_lo_step += 1
+        if no_lo_step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 mk.py -o {no_lo_xl}"}, call_id="nl1"
+            )
+        if no_lo_step == 2:
+            return _usage_text_turn("Created fresh.xlsx.")
+        raise AssertionError(f"Step 2.25 must not block without LibreOffice (step {no_lo_step})")
+
+    sess_no_lo = _make_session(
+        tmp_path / "sess_no_lo",
+        _ScopedTreeStream(reply_no_lo),
+        tools=[
+            *_make_workspace_tools(ws_no_lo),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_no_lo,
+            ),
+        ],
+        cwd=ws_no_lo,
+    )
+    sess_no_lo.set_completion_verification("auto")
+    try:
+        await sess_no_lo.prompt("Create fresh.xlsx.")
+    finally:
+        await sess_no_lo.dispose()
+
+    assert no_lo_step == 2
+    tel_no_lo = sess_no_lo.completion_verification_telemetry
+    assert tel_no_lo["integrity_gate_triggered_count"] == 0
+    assert tel_no_lo["structural_diff_defects"] == 0

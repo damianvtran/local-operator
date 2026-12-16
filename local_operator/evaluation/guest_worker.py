@@ -372,7 +372,7 @@ class GuestWorkerConfig(BaseModel):
     warm_audit_rounds: int = Field(default=0, ge=0, le=2)
     completion_verification: Literal["off", "auto", "on"] = "auto"
     completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
-        "verified"
+        "deterministic"
     )
     finisher_max_requests: int = Field(default=12, ge=1)
     finisher_wall_s: float = Field(default=180.0, gt=0.0)
@@ -886,42 +886,31 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             "ambiguous or missing required information."
         )
     ask_guidance = (
-        f" In this session, `{ask_tool}` is your active user-clarification channel "
-        "(superseding any generic note about no `ask` tool): if a requirement is "
-        "genuinely ambiguous, missing key details, or hits a real constraint trade-off "
-        f"(such as an unavailable option), call `{ask_tool}` to clarify instead of "
-        "guessing or abandoning the task incomplete."
+        f" In this session, `{ask_tool}` is your active user-clarification channel: "
+        "clarify genuinely ambiguous, missing, or unavailable requirements via "
+        f"`{ask_tool}` instead of guessing, and do not abandon orders over "
+        "best-effort preference notices."
         if config.ask_dir
         else ""
-    )
-    checkout_clause = (
-        f"and if a site marks a selected preference as best-effort, clarify via `{ask_tool}` "
-        "when needed or complete checkout and note any unguaranteed detail in your summary"
-        if config.ask_dir
-        else (
-            "and complete checkout even if a site marks a selected preference as best-effort "
-            "(note any unguaranteed detail in your summary)"
-        )
     )
     lines.extend(
         [
             (
-                "Use native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
-                "for files, data, scripts, and headless rendering; keep interactive web-app "
-                "submissions and session cookies in the live browser (respecting any task "
-                "rule against programmatic/DOM bypasses). Batch work coarsely: run one "
-                "complete script per phase in `eval`/`bash` instead of micro-probing, "
-                "combine file changes into one `edit(edits=[...])` call, batch predictable "
-                "GUI actions, and verify Office/PDF/LaTeX deliverables via `read` "
-                "(`visual=true`) or isolated headless LibreOffice + `eval` `show_image` "
-                "(compact labeled grids first, full-res zoom only for dense text/numbers/"
-                "defects). Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place "
-                "preserving layouts, charts/graphics, structured lists/tables, filenames, "
-                "and exact source precision. Treat the task as authorization to complete "
-                "requested bookings/purchases/submissions: visually confirm final purchases "
-                f"or seat selections on the rendered UI (never raw coordinate math alone) "
-                f"{checkout_clause}; send routine chat/email replies directly after "
-                f"programmatic verification without per-message draft screenshots.{ask_guidance}"
+                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
+                "`read`, `edit`) whenever faster or more reliable than GUI driving — "
+                "including reading/parsing data, calling local app HTTP/CDP APIs, and "
+                "running one coarse script per phase (never micro-probing or writing "
+                "`pyautogui` click-loops inside `eval` when DOM/Playwright/APIs work) — "
+                "while keeping interactive web-app submissions and session cookies on "
+                "the app's original browser origin/port (never proxy a local app onto "
+                "another port). Inspect documents/slides/videos via `read` (`visual=true`) "
+                "or `eval` `show_image`, and update existing `.pptx`/`.xlsx`/`.docx`/`.tex` "
+                "files in place preserving native charts, template layouts, filenames, and "
+                "exact source precision. For spatial UI selections (venue seating maps, "
+                "grids, itineraries), visually verify physical adjacency on the rendered "
+                "map (never assume consecutive seat numbers are adjacent) and compare all "
+                "in-budget options against every preference before completing requested "
+                f"bookings/purchases/submissions.{ask_guidance}"
             ),
         ]
     )
@@ -2672,6 +2661,18 @@ async def run_guest_worker(
         elif not _turn_ended_cleanly(last_agent_end):
             status = "failed"
             terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"
+            if error_diagnostic is None:
+                turn_err = _extract_error_text(last_agent_end).strip()
+                if not turn_err:
+                    for msg in reversed(getattr(last_agent_end, "messages", None) or ()):
+                        if getattr(msg, "role", None) == "assistant":
+                            msg_err = getattr(msg, "error_message", None) or getattr(
+                                msg, "error", None
+                            )
+                            if isinstance(msg_err, str) and msg_err.strip():
+                                turn_err = msg_err.strip()
+                            break
+                error_diagnostic = turn_err or f"turn ended with stop_reason={terminal_reason}"
     except (asyncio.CancelledError, KeyboardInterrupt) as cancel_err:
         status = "cancelled"
         terminal_reason = type(cancel_err).__name__
@@ -3179,7 +3180,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Override config.completion_verification_strategy "
             "('verified', 'deterministic', 'finisher', or 'critic'; "
-            "default 'verified' in GuestWorkerConfig)."
+            "default 'deterministic' in GuestWorkerConfig)."
         ),
     )
     parser.add_argument(

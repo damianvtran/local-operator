@@ -641,7 +641,7 @@ def apply_startup(session: Any, args: Any, team: Any) -> None:
     # defaults to ``"auto"`` on workspace runs and ``"off"`` on no-workspace runs,
     # with ``--verify`` -> ``"on"`` and ``--no-verify`` -> ``"off"`` overrides.
     # Omit ``effort`` and ``strategy`` so any ``completion_verification_effort``
-    # or ``completion_verification_strategy`` (default ``"verified"``)
+    # or ``completion_verification_strategy`` (default ``"deterministic"``)
     # loaded from ``config.yml`` by ``session_factory.create_session`` is preserved.
     set_cv = getattr(session, "set_completion_verification", None)
     if callable(set_cv):

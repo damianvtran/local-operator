@@ -3542,11 +3542,11 @@ class ExecutionArtifactLedger:
             # Only bump ``mutated_file_seqs`` on non-error steps that actually
             # mutated this file: either this path is an explicit write target of
             # a mutating call, or the file was modified this turn and either has
-            # not yet been recorded or its on-disk mtime strictly advanced since
-            # last observation. This prevents both read-only shell/eval checks
-            # (e.g. ``ls -l chart.png``) and mutating calls that merely read an
-            # already-inspected deliverable (e.g. summarizing ``deck.pptx`` into
-            # ``notes.md``) from falsely invalidating a prior visual inspection.
+            # not yet been recorded or its on-disk mtime strictly advanced during
+            # a mutating/write call. Read-only shell/eval inspections referencing
+            # an already-tracked file keep ``_mutated_file_mtimes`` fresh without
+            # bumping ``mutated_file_seqs`` (avoiding Step 2.30 false positives
+            # after an external GUI Ctrl+S save following visual inspection).
             record_seq: int | None = None
             if not is_error:
                 prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
@@ -3555,7 +3555,10 @@ class ExecutionArtifactLedger:
                 )
                 if (is_write_target and is_mutating_call) or (
                     modified_this_turn
-                    and (scrubbed_norm not in self._mutated_file_seqs or mtime_advanced)
+                    and (
+                        scrubbed_norm not in self._mutated_file_seqs
+                        or (mtime_advanced and (is_mutating_call or is_write_target))
+                    )
                 ):
                     record_seq = self._step_seq
             self._add_mutated_file(

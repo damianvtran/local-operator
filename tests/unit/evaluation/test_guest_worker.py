@@ -4918,39 +4918,32 @@ class TestMatchedEvaluationHooks:
         cfg = _base_config(tmp_path / "kickoff_guidance")
         kickoff = build_kickoff_prompt(cfg)
         assert (
-            "Use native tools (`read`, `write`, `edit`, `glob`, `grep`, `bash`, `eval`) "
-            "for files, data, scripts, and headless rendering"
+            "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
+            "`read`, `edit`) whenever faster or more reliable than GUI driving"
         ) in kickoff
-        assert (
-            "keep interactive web-app submissions and session cookies in the live browser "
-            "(respecting any task rule against programmatic/DOM bypasses)"
-        ) in kickoff
-        assert "Batch work coarsely:" in kickoff
-        assert "edit(edits=[...])" in kickoff
+        assert "calling local app HTTP/CDP APIs" in kickoff
+        assert "`pyautogui` click-loops inside `eval`" in kickoff
+        assert "never proxy a local app onto another port" in kickoff
         assert "`visual=true`" in kickoff
         assert "`eval` `show_image`" in kickoff
-        assert "compact labeled grids first, full-res zoom only for dense text/numbers/defects" in (
-            kickoff
-        )
-        assert "Update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
-        assert "exact source precision" in kickoff
-        assert "complete checkout even if a site marks a selected preference as best-effort" in (
-            kickoff
-        )
+        assert "update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in place" in kickoff
         assert (
-            "send routine chat/email replies directly after programmatic verification "
-            "without per-message draft screenshots"
-        ) in kickoff
+            "preserving native charts, template layouts, filenames, and exact source precision"
+            in (kickoff)
+        )
+        assert "visually verify physical adjacency on the rendered map" in kickoff
+        assert "never assume consecutive seat numbers are adjacent" in kickoff
+        assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
         assert "todo" not in kickoff.lower()
         assert "Before irreversible commits" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
-        assert "save and update a script file via `write`/`edit`" not in kickoff
-        assert "Playwright/CDP" not in kickoff
         guidance_line = next(
-            line for line in kickoff.splitlines() if line.startswith("Use native tools (")
+            line
+            for line in kickoff.splitlines()
+            if line.startswith("Prefer direct native file/shell/Python tools")
         )
-        assert 125 <= len(guidance_line.split()) <= 175
+        assert 90 <= len(guidance_line.split()) <= 145
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -5480,15 +5473,10 @@ class TestMatchedEvaluationHooks:
         with_ask = build_kickoff_prompt(
             _base_config(tmp_path / "with_ask", ask_dir=str(tmp_path / "ask_dir"))
         )
-        assert "clarify instead of guessing" not in without_ask
-        assert "clarify instead of guessing" in with_ask
+        assert "active user-clarification channel" not in without_ask
         assert "active user-clarification channel" in with_ask
-        assert "abandoning the task incomplete" in with_ask
-        assert "complete checkout even if a site marks a selected preference as best-effort" in (
-            without_ask
-        )
-        assert "clarify via `mcp__desktop_ask_user` when needed or complete checkout" in with_ask
-        assert "full-res zoom" in without_ask
+        assert "via `mcp__desktop_ask_user` instead of guessing" in with_ask
+        assert "do not abandon orders over best-effort preference notices" in with_ask
         assert "`visual=true`" in without_ask
         assert "in place" in without_ask
 
@@ -6651,7 +6639,7 @@ class TestMatchedEvaluationHooks:
             }
         )
         assert cfg_default.completion_verification == "auto"
-        assert cfg_default.completion_verification_strategy == "verified"
+        assert cfg_default.completion_verification_strategy == "deterministic"
         assert cfg_default.finisher_max_requests == 12
         assert cfg_default.finisher_wall_s == 180.0
 
@@ -7116,3 +7104,38 @@ class TestMatchedEvaluationHooks:
             for txt in seen_tool_results
         )
         assert not any("Subagent request budget reached" in txt for txt in seen_tool_results)
+
+    @pytest.mark.asyncio
+    async def test_failed_turn_populates_outcome_error_diagnostic(self, tmp_path: Path) -> None:
+        """Gen 16 telemetry fix (``t077`` Sonnet): when a turn terminates with
+        ``stop_reason='error'``, ``outcome['error']`` records the turn error rather
+        than ``None``."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            err_msg = Message(role="assistant", content=[], stop_reason="error")
+            sess.emit_event(MessageEndEvent(message=err_msg))
+            sess.emit_event(
+                AgentEndEvent(
+                    messages=[err_msg],
+                    error="invalid request (HTTP 400): bad tool_result payload",
+                )
+            )
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "failed_turn_err")
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "error"
+        assert outcome["error"] is not None
+        assert "HTTP 400" in outcome["error"]
