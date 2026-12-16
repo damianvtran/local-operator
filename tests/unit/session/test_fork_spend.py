@@ -112,6 +112,13 @@ async def test_branch_bills_full_new_calls_once_across_resume(tmp_path: Path, ki
     first.cache_read_tokens = 3000
     first.cache_write_tokens = 700
     branch = owner(tmp_path, child, first)
+    # A refresh or ledger rebuild must not be needed to clear the parent's charges.
+    frame = branch.frontend_state
+    assert frame.session_id == child != PARENT
+    assert frame.context_tokens == 4000
+    assert frame.last_usage is None
+    assert frame.cumulative_parent_cost is None
+    assert frame.active_duration_s == 0
     store = branch._frontend_state_store
     store.refresh_restored_usage(branch)
     store.refresh_from_session(branch)

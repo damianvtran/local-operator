@@ -251,7 +251,8 @@ async def test_headless_turn_preserves_a_rich_frontend_checkpoint(tmp_path: Path
         Message(role="assistant", content=[TextContent(text="prior")], stop_reason="stop")
     )
     rich = FrontendSessionState(
-        session_id="conv",
+        # The headless owner resumes this same transcript, not a fork of it.
+        session_id=directory.name,
         epoch="tui-epoch",
         conversation_title="Real title",
         conversation_title_user_set=True,
@@ -278,6 +279,8 @@ async def test_headless_turn_preserves_a_rich_frontend_checkpoint(tmp_path: Path
     )
     try:
         # The headless store itself restored the rich durable state.
+        assert session.frontend_state.session_id == rich.session_id == directory.name
+        assert session.frontend_state.active_duration_s == 300.0
         assert session.frontend_state.cumulative_parent_cost == 12.34
         assert session.frontend_state.conversation_title == "Real title"
         await session.prompt("do the scheduled thing")
@@ -287,6 +290,7 @@ async def test_headless_turn_preserves_a_rich_frontend_checkpoint(tmp_path: Path
     restored = Transcript(directory).latest_custom(FRONTEND_CHECKPOINT_CUSTOM_TYPE)
     assert isinstance(restored, dict)
     state = FrontendSessionState.model_validate(restored["state"])
+    assert state.session_id == directory.name
     assert state.cumulative_parent_cost == 12.34
     # Not EXACTLY 300.0 any more (review round 2, F8): the merge takes the larger
     # of the two figures, so the headless runtime's own turn time adds to the
