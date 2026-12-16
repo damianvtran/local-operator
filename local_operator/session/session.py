@@ -6806,6 +6806,10 @@ class Session:
         # transcript's user index. Child providers can share their parent's
         # knowledge hooks; the admitted task belongs to this Session alone.
         self._peer_advice: tuple[str, str] | None = None
+        # No peer override can mean either cold replay or a live user task.
+        # Only routing admission distinguishes them: retrying an unanswered row
+        # or quoting harness text can own advice without deferring any wakes.
+        self._has_live_user_advice = False
         if getattr(system_blocks_provider, "session_peer_advice", False):
             setattr(system_blocks_provider, "peer_advice", lambda: self._peer_advice)
         if getattr(system_blocks_provider, "session_notify_membership", False):
@@ -30112,7 +30116,29 @@ class Session:
             # Only now are all opening rows durable. An abort or failed append
             # must not change advice for the next request. Include replayed
             # inputs the model still owes a response, not already answered rows.
-            self._note_advice_inputs((*held_opening, *initial))
+            opening = (*held_opening, *initial)
+            # Without a live routing owner, the transcript's last user is
+            # history, not a new recommendation request. A warm user task
+            # can still harvest its late answer. Never do this on a steering
+            # drain: a courtesy delivery there belongs to the ongoing turn.
+            # Bridge body/fallback turns can carry their input in context alone.
+            if (
+                not self._has_live_user_advice
+                and (opening or opened_body is not None or self._turn_opener == "card_fallback")
+                and all(
+                    isinstance(m, CustomMessage)
+                    and m.custom_type
+                    in (
+                        WAKE_PROMPT_MESSAGE_TYPE,
+                        MONITOR_PROMPT_MESSAGE_TYPE,
+                        TEAM_BRIDGE_MESSAGE_TYPE,
+                    )
+                    for m in opening
+                )
+            ):
+                self._peer_advice = ("", "")
+            else:
+                self._note_advice_inputs(opening)
             # Hydrate deferred digest-ref images, announce USER MessageStartEvent
             # with hydrated bytes (never ``data=""`` since ``digest`` is excluded
             # on the wire), ensure selected model, and run the 90m+ idle sweep —
@@ -36951,7 +36977,9 @@ class Session:
             ),
             None,
         )
-        if peer is None and self._peer_advice is None:
+        if peer is None and self._has_live_user_advice:
+            # The provider follows the durable user index from here; no need
+            # to resolve it again until a peer takes ownership.
             return
         if any(isinstance(m, Message) and m.role == "user" for m in messages):
             # Use exactly the provider's provenance rule: a real user wins a
@@ -36960,6 +36988,7 @@ class Session:
 
             owner = _knowledge_task_id(self._transcript, self._transcript.latest_user_entry())
             if any(m.id == owner for m in messages):
+                self._has_live_user_advice = True
                 self._peer_advice = None
                 return
         if peer is None:
@@ -36977,6 +37006,7 @@ class Session:
             and not self._origin_parent_session_id
             and not self._side_conversation
         )
+        self._has_live_user_advice = False
         self._peer_advice = (peer.id, body if local and isinstance(body, str) else "")
 
     async def _drain_steering(self) -> list[AgentMessage]:
