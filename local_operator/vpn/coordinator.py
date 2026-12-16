@@ -22,6 +22,14 @@ SAFETY INVARIANTS:
 - Never tears down ``degraded`` or ``paused`` tunnels.
 - Never spawns a second SAML transaction when ``WaitingForIdentity`` is already
   in flight.
+- A ``WaitingForIdentity`` this coordinator did not start is cancelled before
+  its breaker in one case only: the attempt is older than the host's last wake
+  (``kern.waketime``), so a system sleep suspended it and its browser hand-off
+  may never have run. At the auth timeout it is cancelled once (same guarded
+  ``cancel_waiting_for_identity`` path) and the normal reconnect runs once; a
+  second timeout trips the breaker and alerts. Missing or unreadable wake
+  evidence keeps the breaker at the first timeout (see
+  ``_signin_predates_last_wake``).
 - Active-user focus deferral (``HIDIdleTime < defer_while_active_s``) prevents
   stealing browser focus while the operator is actively typing, unless forced.
   It is bounded per continuous episode (see ``_FOCUS_DEFER_CAP_S``) so constant
@@ -64,6 +72,7 @@ from local_operator.i18n.keys import wire_vpn as _vpn_keys
 from local_operator.i18n.text import tr
 from local_operator.vpn.probes import (
     get_hid_idle_seconds,
+    get_last_wake_time,
     get_scoped_etc_resolvers,
     get_scutil_primary_resolvers,
     get_utun_routes,
@@ -100,6 +109,20 @@ _UNKNOWN_IDLE_DEFER_DETAIL = (
 )
 _CANCELLED_ORPHAN_IDENTITY_DETAIL = (
     "Cancelled orphaned WaitingForIdentity after failed CLI connect; retrying automatically"
+)
+# Report detail for the one cancel of a sign-in that a system sleep suspended.
+# Incident 2026-12-16 (AWS VPN Client 6.3.3): the client's own reconnect reached
+# WaitingForIdentity at 16:37:30 inside a brief maintenance wake and the Mac
+# slept again ~3s later (kern.sleeptime 16:37:33), so the browser hand-off never
+# ran. After the real wake (kern.waketime 16:39:03) the attempt sat through the
+# whole 35s auth wait, tripped a permanent identity breaker with a
+# high-priority alert, and held the single sign-in slot until the 180s cancel,
+# so the sibling profile's connect was not requested until 16:43:19. A plain
+# retry then signed in with no interaction in 4.1s (sibling: 8.3s): no person
+# was needed at any point.
+_CANCELLED_ASLEEP_IDENTITY_DETAIL = (
+    "Cancelled WaitingForIdentity left over from before the last system wake; "
+    "retrying automatically"
 )
 _DISCONNECTED = frozenset({"NotConnected", "Disconnected"})
 _READ_ERRORS = frozenset({"Error", "Unavailable"})
@@ -349,6 +372,7 @@ class VpnCoordinator:
         notify_fn: Callable[[str, str, str], bool] | None = None,
         idle_fn: Callable[[], float | None] = get_hid_idle_seconds,
         lock_screen_fn: Callable[[], bool | None] = is_screen_locked,
+        last_wake_fn: Callable[[], dt.datetime | None] = get_last_wake_time,
         resolvers_fn: Callable[[], list[str]] = get_scutil_primary_resolvers,
         scoped_resolvers_fn: Callable[[], list[str]] = get_scoped_etc_resolvers,
         routes_fn: Callable[[], list[tuple[str, str]]] = get_utun_routes,
@@ -369,6 +393,9 @@ class VpnCoordinator:
         self.notify_fn = notify_fn
         self.idle_fn = idle_fn
         self.lock_screen_fn = lock_screen_fn
+        # When the host last woke from sleep, or None when unknown (off macOS,
+        # probe failure). Only _signin_predates_last_wake reads it.
+        self.last_wake_fn = last_wake_fn
         self.resolvers_fn = resolvers_fn
         self.scoped_resolvers_fn = scoped_resolvers_fn
         self.routes_fn = routes_fn
@@ -1407,8 +1434,10 @@ class VpnCoordinator:
                 )[0]
 
             # If a SAML transaction is already in flight, wait on it — NEVER spawn a second one.
+            # This call did not start it (adopted), so it may be one a system
+            # sleep suspended (see _signin_predates_last_wake).
             if rep.verdict == "waiting_for_identity":
-                return self._await_identity(req, auth_timeout_s, observed)
+                return self._await_identity(req, auth_timeout_s, observed, adopted=True)
 
             # Run host posture queries BEFORE acquiring the state serialization lock
             # (B2a) so any concurrent set_paused arriving during idle_fn/lock_screen_fn
@@ -1535,7 +1564,8 @@ class VpnCoordinator:
             if early_obs is not None:
                 rep = self._report_from_observation(req, early_obs, pstate, locked_now=locked_now)
                 if rep.verdict == "waiting_for_identity":
-                    return self._await_identity(req, auth_timeout_s, observed)
+                    # No connect was requested above: also an adopted sign-in.
+                    return self._await_identity(req, auth_timeout_s, observed, adopted=True)
                 return rep
 
             if not (connect_res or {}).get("ok"):
@@ -1851,9 +1881,75 @@ class VpnCoordinator:
 
         return self._observe(req, track_recovery=True)[0]
 
+    def _identity_retry_open(self, pstate: dict[str, Any], observed: tuple[Any, ...]) -> bool:
+        """Return True while this handoff may still use the incident's one cancel-and-retry."""
+        return bool(
+            self._observation_identity(pstate) == observed
+            and not pstate.get("paused")
+            and not pstate.get("breaker_open")
+            and not pstate.get("stale_identity_retry_used")
+        )
+
+    def _signin_predates_last_wake(
+        self, adapter: VpnProviderAdapter, req: ProfileRequirement
+    ) -> tuple[dt.datetime, dt.datetime] | None:
+        """Return ``(began, woke)`` if a live sign-in provably began before the last wake.
+
+        A sign-in older than the host's last wake was suspended by a system
+        sleep: its browser hand-off may never have run, so the auth timeout
+        says nothing about whether a person is needed (2026-12-16: a plain
+        retry of such an attempt signed in with no interaction in 4.1s). A
+        sign-in that began after the last wake has been awake the whole time,
+        and a person may be completing MFA in it, so it must keep the breaker
+        at the cutoff and the 180s stale rule untouched.
+
+        The wake stamp alone is the signal, on purpose. It needs no sleep
+        stamp: a sign-in that already existed at the wake was necessarily
+        suspended across the sleep before it, wherever in the sleep transition
+        it started. The lock screen cannot stand in for it: it is sampled only
+        at the cutoff, and in the incident it was already unlocked by then.
+
+        Anything short of positive evidence returns ``None`` and keeps the
+        pre-existing behavior: status no longer ``WaitingForIdentity``, no
+        attempt timestamp or one without a UTC offset (a naive local time read
+        as UTC would make a fresh sign-in look hours old), no wake time (off
+        macOS, probe failure), or a wake time after ``now`` (clock rollback).
+        Costs one extra ``observe`` only at an elapsed cutoff of a sign-in this
+        coordinator did not start; that read also re-verifies the live status.
+        """
+        obs = adapter.observe(req.profile_name)
+        if not isinstance(obs, dict) or str(obs.get("status", "")) != "WaitingForIdentity":
+            return None
+        raw_began = obs.get("updated_at")
+        began = parse_iso_timestamp(raw_began if isinstance(raw_began, str) else None)
+        if began is None or began.tzinfo is None:
+            return None
+        woke = self.last_wake_fn()
+        now = self.now_fn()
+        if (
+            not isinstance(woke, dt.datetime)
+            or woke.tzinfo is None
+            or now.tzinfo is None
+            or not began < woke <= now
+        ):
+            return None
+        return began, woke
+
     def _await_identity(
-        self, req: ProfileRequirement, timeout_s: float, observed: tuple[Any, ...]
+        self,
+        req: ProfileRequirement,
+        timeout_s: float,
+        observed: tuple[Any, ...],
+        *,
+        adopted: bool = False,
     ) -> ProbeReport:
+        """Wait out one sign-in; at the deadline trip the breaker or cancel-and-retry once.
+
+        ``adopted`` marks a ``WaitingForIdentity`` this ``ensure()`` found in
+        flight rather than requested. Only an adopted sign-in can be older than
+        the last system wake without this coordinator knowing why, so only it
+        consults ``_signin_predates_last_wake``.
+        """
         deadline = self.monotonic_fn() + max(0.0, timeout_s)
         last_status = "WaitingForIdentity"
         while True:
@@ -1889,14 +1985,40 @@ class VpnCoordinator:
                         else None
                     )
                     pstate_now = self._profile_state(self.store.load(), req.name)
+                    # (what was cancelled, report detail) when this timeout may
+                    # be answered with one cancel and one retry instead of the
+                    # breaker. Both causes share stale_identity_retry_used, so
+                    # an incident gets at most one such retry in total, across
+                    # restarts, until Connected, reset-breaker, resume or --force.
+                    retry: tuple[str, str] | None = None
                     if (
-                        callable(cancel_fn)
-                        and self._observation_identity(pstate_now) == observed
-                        and not pstate_now.get("paused")
-                        and not pstate_now.get("breaker_open")
-                        and pstate_now.get("connect_failed_before_identity") is True
-                        and not pstate_now.get("stale_identity_retry_used")
+                        adapter is not None
+                        and callable(cancel_fn)
+                        and self._identity_retry_open(pstate_now, observed)
                     ):
+                        if pstate_now.get("connect_failed_before_identity") is True:
+                            retry = (
+                                "orphaned WaitingForIdentity after failed CLI connect",
+                                _CANCELLED_ORPHAN_IDENTITY_DETAIL,
+                            )
+                        elif adopted and req.allow_auto_reconnect:
+                            # Observe-only profiles get no automatic reconnect,
+                            # so cancelling for one would only drop the sign-in.
+                            slept = self._signin_predates_last_wake(adapter, req)
+                            # That read queried the vendor, so a pause, reset
+                            # or breaker may have committed meanwhile: re-read
+                            # control state before the cancel can act on it.
+                            if slept is not None and self._identity_retry_open(
+                                self._profile_state(self.store.load(), req.name), observed
+                            ):
+                                retry = (
+                                    "WaitingForIdentity that began before the last system "
+                                    f"wake (began={slept[0].isoformat()} "
+                                    f"woke={slept[1].isoformat()})",
+                                    _CANCELLED_ASLEEP_IDENTITY_DETAIL,
+                                )
+                    if retry is not None and callable(cancel_fn):
+                        cancelled_what, cancelled_detail = retry
                         cancel_res = cancel_fn(req.profile_name)
                         cancel_ok = bool(isinstance(cancel_res, dict) and cancel_res.get("ok"))
                         cas_matched = False
@@ -1915,11 +2037,9 @@ class VpnCoordinator:
                                     "stale_identity_cancelled",
                                     req.name,
                                     (
-                                        "Cancelled orphaned WaitingForIdentity after "
-                                        "failed CLI connect"
+                                        f"Cancelled {cancelled_what}"
                                         if cancel_ok
-                                        else "Failed to cancel orphaned WaitingForIdentity after "
-                                        "failed CLI connect"
+                                        else f"Failed to cancel {cancelled_what}"
                                     ),
                                 )
                                 self._save_observed_state(data, req.name, pstate)
@@ -1932,7 +2052,7 @@ class VpnCoordinator:
                             and rep.verdict == "disconnected"
                             and rep.vendor_status in _DISCONNECTED
                         ):
-                            rep.detail = _CANCELLED_ORPHAN_IDENTITY_DETAIL
+                            rep.detail = cancelled_detail
                             return rep
                         if rep.verdict in ("ready", "connected_unverified", "degraded"):
                             self._record_connect_succeeded(req, rep.verdict)
