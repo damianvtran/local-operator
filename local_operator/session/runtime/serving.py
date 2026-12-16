@@ -2130,6 +2130,8 @@ class ServingSessionHandle(SessionHandle):
         # lets tests (and any future direct caller) exercise the exact closure
         # the harness will await, rather than a re-implementation of it.
         self._approval_gate = approval_gate
+        # A closed owner gate stays closed even to a previously granted purpose.
+        setattr(approval_gate, "guard_friction_allowed", lambda: not self._gates_closed_for_exit)
         self._session.set_approval_handler(approval_gate)
         self._watch_bridge_latch()
         self._install_ask_surface(ask_gate)

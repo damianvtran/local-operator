@@ -2619,6 +2619,10 @@ def run_subagent(
         # Before the runner can settle it: a delivery that raced this line
         # would inject the result the launcher is about to interpret itself.
         jobs_manager.mark_consumed(job_id)
+    if friction := getattr(parent_session, "_work_friction", None):
+        # Registration itself cuts outstanding content checks. Until the
+        # child is fully attached the family cannot prove complete coverage.
+        friction.family.generation += 1
     job = jobs_manager.get(job_id)
     launch_message_id = f"subagent-launch:{job_id}"
     if job is not None:

@@ -132,7 +132,7 @@ def _process_lock(config_dir: Path | str) -> threading.RLock:
 
 
 @contextlib.contextmanager
-def handoff_lock(config_dir: Path | str) -> Iterator[None]:
+def handoff_lock(config_dir: Path | str, *, require_process: bool = False) -> Iterator[None]:
     """Serialize pause/resume, privacy vetoes, promotion, and pre-transport handoff.
 
     Acquires an in-process reentrant lock plus a cross-process advisory file
@@ -143,18 +143,35 @@ def handoff_lock(config_dir: Path | str) -> Iterator[None]:
     proc_lock = _process_lock(config_dir)
     with proc_lock:
         lock_file = _handoff_lock_path(config_dir)
+        if require_process and (not hasattr(os, "O_NOFOLLOW") or lock_file.parent.is_symlink()):
+            raise OSError("cannot verify handoff root")
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(lock_file.parent, 0o700)
-        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        flags = os.O_CREAT | os.O_RDWR
+        if require_process:
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(lock_file), flags, 0o600)
         try:
-            os.chmod(lock_file, 0o600)
+            if require_process:
+                import stat
+
+                info = os.fstat(fd)
+                if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                    raise OSError("cannot verify handoff lock")
+                os.fchmod(fd, 0o600)
+            else:
+                os.chmod(lock_file, 0o600)
             try:
                 import fcntl
 
                 fcntl.flock(fd, fcntl.LOCK_EX)
+                if require_process and not os.path.samestat(os.fstat(fd), lock_file.lstat()):
+                    raise OSError("handoff lock was replaced")
             except (ImportError, OSError):
-                # Windows or non-flock filesystem: process lock still holds.
-                pass
+                # Existing Finish queues can still use their process lock. An
+                # immediate report must prove cross-process ordering instead.
+                if require_process:
+                    raise
             try:
                 yield
             finally:

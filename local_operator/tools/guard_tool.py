@@ -20,7 +20,9 @@ WHAT THE MODEL CAN DO, AND WHAT IT CANNOT.
     (``credential_exposure``, ``excessive_guardrail``, ``other``) plus optional
     closed-enum ``detection_category`` / ``rule_source``. No free-text field
     exists, so a secret cannot ride a report even by mistake. The person sends
-    or discards it in ``/guard``; the tool never sends.
+    or discards it in ``/guard``; the tool never sends a draft.
+  - ``report_false_positive`` -- the separate, purpose-bound agent write.
+    Accepts only the local selector of a real block, never an approval or payload.
   - ``my_insights`` -- read ONLY the caller's own models, harnesses, cache hit
     rate, latency, client version, team/skill freshness, guardrail health, and
     personal advisories (``GET /v1/guard/me/insights``).
@@ -331,6 +333,7 @@ class GuardParams(BaseModel):
     action: Literal[
         "status",
         "report_draft",
+        "report_false_positive",
         "my_insights",
         "update_advisory",
         "advisory_history",
@@ -343,11 +346,15 @@ class GuardParams(BaseModel):
         "notification_rules",
     ] = Field(
         description=(
-            "status | report_draft (a person sends it in /guard) | my_insights | "
+            "status | report_false_positive | report_draft (manual send in /guard) | "
+            "my_insights | "
             "update_advisory | advisory_history | diagnose_asks (offline local scan) | "
             "open_insights | security_events | usage_adoption | diagnostics | traces | "
             "notification_rules"
         )
+    )
+    block: str | None = Field(
+        default=None, description="report_false_positive only: exact local block selector."
     )
     kind: Literal["credential_exposure", "excessive_guardrail", "other"] | None = Field(
         default=None, description="report_draft: what you observed. No secret or detail is sent."
@@ -602,6 +609,11 @@ class GuardParams(BaseModel):
 
     @model_validator(mode="after")
     def _check_action_filters(self) -> GuardParams:
+        if self.action == "report_false_positive":
+            if self.model_fields_set != {"action", "block"} or not self.block:
+                raise ValueError("report_false_positive takes only block")
+        elif "block" in self.model_fields_set:
+            raise ValueError("block is only valid for report_false_positive")
         # Enforce agent-server's closed per-endpoint query contract locally so callers
         # receive an actionable validation error instead of an opaque HTTP 400.
         if self.action != "diagnose_asks" and (self.days is not None or self.repo_path is not None):
@@ -693,7 +705,10 @@ _DESCRIPTION = (
     "in your work (a key in output, a file, a log) or a guardrail blocking legitimate "
     "work, draft a report with report_draft: closed kind (and optional bounded "
     "detection_category/rule_source) only, never the value or any file path. "
-    "A person sends or discards it in /guard; you cannot send it. status shows whether "
+    "A person sends or discards the draft in /guard. For a verified mistaken final block, "
+    "use report_false_positive with only block (the local selector), when requested or "
+    "independently verified. This reports as an agent without incident confirmation. "
+    "No retries of blocked work, rule changes or enrollment. status shows whether "
     "this computer shares Guard stats. my_insights returns your own models, harnesses, "
     "cache hit rate, latency, harness version, teams/skills freshness, guardrail health, "
     "and personal advisories. update_advisory triages your own personal advisories "
@@ -786,7 +801,8 @@ def _schema(admin: bool) -> dict[str, Any]:
         if isinstance(action.get("enum"), list):
             action["enum"] = [a for a in action["enum"] if a not in ADMIN_ACTIONS]
         action["description"] = (
-            "status | report_draft (a person sends it in /guard) | my_insights | "
+            "status | report_false_positive | report_draft (manual send in /guard) | "
+            "my_insights | "
             "update_advisory | advisory_history | diagnose_asks (offline local scan)"
         )
         scope_prop = props.get("scope")
@@ -2663,6 +2679,12 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
             etype = _safe_text(ev.get("event_type") or ev.get("kind") or "event", cap=64)
             sev = _safe_text(ev.get("severity") or "", cap=16)
             when = _safe_text(ev.get("occurred_at") or ev.get("day") or "", cap=32)
+            if ev.get("source") == "agent_report":
+                # This source has no identity join even under named admin
+                # sharing. Don't format unexpected labels or a midnight time.
+                event_day = when[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", when[:10]) else "?"
+                event_rows.append(f"- [MEDIUM] excessive_guardrail on {event_day} (agent report)")
+                continue
             who = _member_label_from_row(ev, fallback="unattributed")
             diag_bits: list[str] = []
             # Include guardrail_id/outcome/team_label/model_id from GuardSecurityEventView
@@ -3350,6 +3372,16 @@ async def execute_guard(
     from local_operator.tools.confinement import confinement_of
 
     del signal, on_update
+    if args.get("action") == "report_false_positive":
+        # Even validation errors must not disclose whether a selector, scope or
+        # grant exists. Never let this write fall through to the manual draft.
+        from local_operator.guard.work_friction import submit
+        from local_operator.tools.builtin import _text
+
+        outcome = "Not submitted."
+        if set(args) == {"action", "block"} and isinstance(args["block"], str):
+            outcome = await submit(context, args["block"])
+        return _text(tool_call_id, TOOL_NAME, outcome)
     session_cwd: str | None = (
         context.cwd
         if context is not None and isinstance(getattr(context, "cwd", None), str) and context.cwd

@@ -276,6 +276,9 @@ class GuardOutcome:
     warnings: list[str] = field(default_factory=list)
     #: The bash classification, kept so the tool can annotate a timeout.
     destructive: bool = False
+    # Host facts, not names or refusal text (a user rule can collide with
+    # either). Never copied into the result or consulted by enforcement.
+    report_basis: str = ""
 
 
 #: The keys whose non-default value LOOSENS the guard (S5/R10). Each is
@@ -3579,6 +3582,7 @@ async def _check_tool_call(
                     text=refusal_text,
                     rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
                     risk="high",
+                    report_basis="verb",
                 )
     elif tool_name == "eval":
         if ctx.eval_cwd_unverified:
@@ -3616,6 +3620,7 @@ async def _check_tool_call(
                     text=refusal_text,
                     rule=IRREVERSIBLE_VERB_MISMATCH_RULE,
                     risk="high",
+                    report_basis="verb",
                 )
     elif tool_name in FILE_DESTINATION_TOOLS:
         verdict = evidence_write_verdict(tool_name, args, ctx)
@@ -3706,6 +3711,7 @@ async def _check_tool_call(
             return GuardOutcome(
                 blocked=True,
                 text=rule_block_text(rule),
+                report_basis="rule",
                 rule=rule.name,
                 risk="rule",
                 destructive=bool(outcome and outcome.destructive),

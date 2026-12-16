@@ -1,0 +1,33 @@
+zh-CN/tui.guard: 143 keys, unchanged 114 vs ec7208ce721be70cfa2e2a7da06411e14db079aa; added 29 fp_*
+CLDR ['other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_accept 14/33 开启智能体报告
+tui.guard.fp_active 48/101 智能体报告 · 已在这台电脑上为Example Labs 42开启
+tui.guard.fp_already_submitted 8/21 已提交过
+tui.guard.fp_busy 28/61 正在检查你的智能体报告选择……
+tui.guard.fp_cancel 8/21 保持关闭
+tui.guard.fp_check 22/49 查看智能体报告设置状态
+tui.guard.fp_delivery 40/85 最近一份智能体报告 · 2030-04-19 · 已提交
+tui.guard.fp_delivery_unknown 12/29 投递结果未知
+tui.guard.fp_expired 6/17 已过期
+tui.guard.fp_failed 4/13 失败
+tui.guard.fp_granting 76/157 智能体报告 · 正在等待Radient确认。在你的选择得到确认之前，不会发送任何内容。
+tui.guard.fp_intro 101/207 Guard会检查这台电脑上所选的工作会话。共享不包括未选择的团队和临时会话。将会话设为私密会停止新的发送。
+tui.guard.fp_label 28/61 允许智能体报告被误阻止的情况
+tui.guard.fp_limit 114/233 启用后，智能体可以在你结束会话之前报告被误阻止的情况。隐私设置更改、暂停或停止都无法撤回已发送或正在传输中的报告。
+tui.guard.fp_off 31/67 智能体报告 · 在这台电脑上已关闭
+tui.guard.fp_pending 66/137 智能体报告 · 在这台电脑上已关闭。正在等待Radient确认撤销此项授权。
+tui.guard.fp_private 21/47 私密 · 此会话不再共享
+tui.guard.fp_quota 12/29 已达每日上限
+tui.guard.fp_receipt 29/63 智能体报告选择 · 回执SYN-0042
+tui.guard.fp_refused 6/17 未提交
+tui.guard.fp_report_receipt 16/37 报告回执SYN-0042
+tui.guard.fp_retry 22/49 重试撤销智能体报告授权
+tui.guard.fp_review 20/45 查看智能体报告设置……
+tui.guard.fp_sending 10/25 正在发送……
+tui.guard.fp_separate 119/243 智能体的误阻止报告默认关闭，需在/guard work中单独选择才会开启。即使你为其他事件共享了姓名，管理员也只能看到类别和日期。
+tui.guard.fp_submitted 6/17 已提交
+tui.guard.fp_terms 524/1053 在这台电脑上，智能体可以就你所选的工作团队，向Example Labs 42报告Guard的误阻止。智能体可以自行报告，也可以在你要求时报告，无需每次征求确认。报告可以立即发送，不必等到你结束会话。Guard会先在这台电脑上检查对话及其委派的工作，该检查不会发送任何内容。管理员能看到每份智能体报告的类别和日期，即使只有一人提交。报告不会显示你的姓名、团队、命令或聊天，但如果组内人数较少，管理员仍可能猜出谁参与了这项工作。报告在上报日之后最多保留180天。将会话设为私密、暂停共享或关闭此功能，会停止产生新的报告，但无法撤回已发送或正在传输中的报告。
+tui.guard.fp_unavailable 22/49 智能体报告目前不可用。
+tui.guard.fp_withdraw 14/33 关闭智能体报告
+OK zh-CN: 143 ICU renders and signatures, zero plural arms/manual bidi controls, 29 expanded previews

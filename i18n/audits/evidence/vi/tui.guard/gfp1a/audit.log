@@ -1,0 +1,33 @@
+vi/tui.guard: 143 keys, unchanged 114 vs ec7208ce721be70cfa2e2a7da06411e14db079aa; added 29 fp_*
+CLDR ['other']; 209 integer samples verified via synthetic plural. Scratch ru request, en-only fixture: '21 items' (en); missing arg and unknown key -> code/None; malformed ICU rejected
+Offline runtime.render_message; Rich cells raw / pseudo (doubled text); not terminal layout or shaping.
+tui.guard.fp_accept 24/53 Bật báo cáo của tác nhân
+tui.guard.fp_active 64/133 Báo cáo của tác nhân · Bật cho Example Labs 42 trên máy tính này
+tui.guard.fp_already_submitted 15/35 Đã gửi trước đó
+tui.guard.fp_busy 44/93 Đang kiểm tra lựa chọn báo cáo của tác nhân…
+tui.guard.fp_cancel 20/45 Giữ ở trạng thái tắt
+tui.guard.fp_check 40/85 Kiểm tra trạng thái báo cáo của tác nhân
+tui.guard.fp_delivery 51/107 Báo cáo gần nhất của tác nhân · 2030-04-19 · Đã gửi
+tui.guard.fp_delivery_unknown 19/43 Chưa rõ kết quả gửi
+tui.guard.fp_expired 10/25 Đã hết hạn
+tui.guard.fp_failed 8/21 Thất bại
+tui.guard.fp_granting 117/239 Báo cáo của tác nhân · Đang chờ Radient xác nhận. Sẽ không có gì được gửi cho đến khi lựa chọn của bạn được xác nhận.
+tui.guard.fp_intro 173/351 Guard kiểm tra các phiên làm việc đã chọn trên máy tính này. Việc chia sẻ loại trừ các nhóm chưa chọn và phiên tạm thời. Đặt phiên ở chế độ riêng tư sẽ dừng các lần gửi mới.
+tui.guard.fp_label 44/93 Cho phép tác nhân báo cáo các lượt chặn nhầm
+tui.guard.fp_limit 182/369 Nếu bật, tác nhân có thể báo cáo các lượt chặn nhầm trước khi bạn kết thúc. Thay đổi quyền riêng tư, tạm dừng hoặc dừng không thể thu hồi các báo cáo đã gửi hoặc đang được chuyển đi.
+tui.guard.fp_off 44/93 Báo cáo của tác nhân · Tắt trên máy tính này
+tui.guard.fp_pending 85/175 Báo cáo của tác nhân · Tắt trên máy tính này. Việc rút lại đang chờ Radient xác nhận.
+tui.guard.fp_private 42/89 Riêng tư · Không chia sẻ thêm từ phiên này
+tui.guard.fp_quota 25/55 Đã đạt giới hạn hằng ngày
+tui.guard.fp_receipt 50/105 Lựa chọn báo cáo của tác nhân · Biên nhận SYN-0042
+tui.guard.fp_refused 14/33 Không được gửi
+tui.guard.fp_report_receipt 26/57 Biên nhận báo cáo SYN-0042
+tui.guard.fp_retry 19/43 Thử rút lại lần nữa
+tui.guard.fp_review 33/71 Xem cài đặt báo cáo của tác nhân…
+tui.guard.fp_sending 9/23 Đang gửi…
+tui.guard.fp_separate 188/381 Báo cáo của tác nhân về các lượt chặn nhầm đang tắt, trừ khi bạn chọn riêng trong /guard work. Quản trị viên chỉ thấy loại và ngày, kể cả khi bạn chia sẻ tên của mình cho các sự kiện khác.
+tui.guard.fp_submitted 6/17 Đã gửi
+tui.guard.fp_terms 855/1715 Trên máy tính này, tác nhân có thể báo cáo cho Example Labs 42 các lượt chặn nhầm của Guard đối với những nhóm làm việc bạn đã chọn. Tác nhân có thể tự báo cáo hoặc báo cáo khi bạn yêu cầu, mà không hỏi xác nhận mỗi lần. Báo cáo có thể được gửi ngay, trước khi bạn kết thúc phiên. Guard kiểm tra trước cuộc trò chuyện và công việc được ủy quyền trên máy tính này. Bước kiểm tra này không gửi nội dung nào. Quản trị viên thấy loại và ngày của mỗi báo cáo từ tác nhân, kể cả khi chỉ có một người đóng góp. Báo cáo không hiển thị tên, nhóm, lệnh hay cuộc trò chuyện của bạn, nhưng quản trị viên có thể đoán được ai liên quan trong một nhóm nhỏ. Báo cáo được lưu tối đa 180 ngày sau ngày báo cáo. Đặt phiên ở chế độ riêng tư, tạm dừng chia sẻ hoặc tắt tính năng này sẽ dừng các báo cáo mới, nhưng không thể thu hồi các báo cáo đã gửi hoặc đang được chuyển đi.
+tui.guard.fp_unavailable 41/87 Báo cáo của tác nhân hiện không khả dụng.
+tui.guard.fp_withdraw 24/53 Tắt báo cáo của tác nhân
+OK vi: 143 ICU renders and signatures, zero plural arms/manual bidi controls, 29 expanded previews

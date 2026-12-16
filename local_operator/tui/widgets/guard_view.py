@@ -322,6 +322,8 @@ def prompt_lines(row: Any) -> tuple[str, list[str]]:
         else:
             continue
         lines.append(f"  • {text}")
+        if scope == "reports":
+            lines.append(_t(_keys.fp_separate()))
     lines.append("")
     lines.append(_t(_keys.prompt_never_sent()))
     offered = set(row.grant_scopes)
@@ -618,7 +620,12 @@ class GuardScreen(ModalScreen[str]):
                 if "trace_detail" in consent and surface.BACKUP_DAYS is not None
                 else _t(_keys.revoke_body())
             )
-            return lines + [body, _t(_keys.revoke_retained()), _t(_keys.revoke_totals())]
+            return lines + [
+                body,
+                _t(_keys.fp_limit()),
+                _t(_keys.revoke_retained()),
+                _t(_keys.revoke_totals()),
+            ]
         if self._mode == "card":
             lines += [_t(_keys.card_body())]
             if self._card is not None and self._card.org:
@@ -1257,7 +1264,6 @@ WORK_SHARE_STATUS_LABELS: Mapping[str, str] = {
     "queued": "Finished · Checked; waiting to send",
     "shared": "Usage data shared",
     "not_shared": "Not shared",
-    "private": "Private · Never shared",
 }
 
 _LOCAL_CHECKER_LABELS: Mapping[str, str] = {
@@ -1295,7 +1301,7 @@ def format_work_status(status: Mapping[str, Any]) -> str:
             else "Finished · Checked; waiting to send"
         )
     if state == "private":
-        return "Private · Never shared"
+        return _t(_keys.fp_private())
     return WORK_SHARE_STATUS_LABELS.get(state, state)
 
 
@@ -1337,6 +1343,22 @@ def parse_guard_work_command(arg: str) -> tuple[str, list[str]]:
     return "unknown", tokens
 
 
+def work_report_limit() -> str:
+    return _t(_keys.fp_limit())
+
+
+_DELIVERY = {
+    "submitted": _keys.fp_submitted,
+    "already_submitted": _keys.fp_already_submitted,
+    "delivery_unknown": _keys.fp_delivery_unknown,
+    "pending": _keys.fp_sending,
+    "expired": _keys.fp_expired,
+    "quota": _keys.fp_quota,
+    "refused": _keys.fp_refused,
+    "failed": _keys.fp_failed,
+}
+
+
 class GuardWorkScreen(ModalScreen[str]):
     """``/guard work``: view & manage C4 work-session settings (teams, pause/resume, reports)."""
 
@@ -1360,6 +1382,8 @@ class GuardWorkScreen(ModalScreen[str]):
         self._busy = False
         self._focus_id = "guard-work-close"
         self._report_step = False
+        self._fp: dict[str, Any] = {}
+        self._offer: dict[str, Any] | None = None
         self._report_kind = "credential_exposure"
         self._tenant: str | None = None
         self._scope: dict[str, Any] | None = None
@@ -1381,6 +1405,60 @@ class GuardWorkScreen(ModalScreen[str]):
             sharing = next((o for o in self._orgs if surface.is_sharing(o)), self._orgs[0])
             self._tenant = sharing.tenant
         self._scope = _dg.work_scope(self._config_dir, self._tenant)
+        self._fp = _dg.false_positive_settings(
+            self._config_dir, self._tenant, can_answer=self._capable
+        )
+        if self._offer and self._offer["tenant_id"] != self._tenant:
+            self._offer = None
+
+    def _purpose_controls(self) -> ComposeResult:
+        state = self._fp.get("state")
+        if state == "unavailable":
+            return
+        if state == "active":
+            label = _keys.fp_active(org=self._org_label())
+            action, button = "withdraw", _keys.fp_withdraw()
+        elif state == "granting":
+            label = _keys.fp_granting()
+            action, button = "withdraw", _keys.fp_withdraw()
+        elif state == "withdrawal_pending":
+            label = _keys.fp_pending()
+            action, button = "withdraw", _keys.fp_retry()
+        else:
+            label = _keys.fp_off()
+            action, button = "offer", _keys.fp_review()
+        yield Static(Content(_t(label)), classes="guard-line gap-above", markup=False)
+        if state == "granting":
+            yield Button(
+                Content(_t(_keys.fp_check())),
+                id="guard-fp-offer",
+                classes="guard-work-team gap-above",
+                disabled=self._busy,
+            )
+        if receipt := self._fp.get("receipt_id"):
+            yield Static(
+                Content(_t(_keys.fp_receipt(receipt=receipt))), classes="guard-line", markup=False
+            )
+        delivery = self._fp.get("delivery")
+        if delivery and delivery.get("status") in _DELIVERY:
+            status = _t(_DELIVERY[delivery["status"]]())
+            yield Static(
+                Content(_t(_keys.fp_delivery(day=delivery["day"], status=status))),
+                classes="guard-line",
+                markup=False,
+            )
+            if receipt := delivery.get("receipt_id"):
+                yield Static(
+                    Content(_t(_keys.fp_report_receipt(receipt=receipt))),
+                    classes="guard-line",
+                    markup=False,
+                )
+        yield Button(
+            Content(_t(button)),
+            id=f"guard-fp-{action}",
+            classes="guard-work-team gap-above",
+            disabled=self._busy or (action == "offer" and bool(self._fp.get("paused"))),
+        )
 
     def _org_label(self) -> str:
         if self._tenant is None:
@@ -1388,6 +1466,8 @@ class GuardWorkScreen(ModalScreen[str]):
         return next((o.org for o in self._orgs if o.tenant == self._tenant), self._tenant)
 
     def _screen_title(self) -> str:
+        if self._offer:
+            return _t(_keys.fp_label())
         if self._report_step and self._tenant is not None:
             return f"Send a report to {self._org_label()}"
         return "Radient Guard · Work sessions"
@@ -1424,6 +1504,22 @@ class GuardWorkScreen(ModalScreen[str]):
                         Content("No Radient Guard organization is active on this computer."),
                         classes="guard-line",
                         markup=False,
+                    )
+                elif self._offer:
+                    # The signed protocol text is authoritative and shown in
+                    # full as well as the translation, never a truncated label.
+                    localized = _t(_keys.fp_terms(org=self._org_label()))
+                    canonical = self._offer["disclosure"]
+                    yield Static(Content(localized), classes="guard-line", markup=False)
+                    if localized != canonical.partition("\n")[2]:
+                        yield Static(
+                            Content(canonical), classes="guard-line gap-above", markup=False
+                        )
+                    yield Button(
+                        Content(_t(_keys.fp_accept())),
+                        id="guard-fp-accept",
+                        classes="guard-work-team gap-above",
+                        disabled=busy,
                     )
                 elif self._report_step:
                     org_label = self._org_label()
@@ -1497,9 +1593,12 @@ class GuardWorkScreen(ModalScreen[str]):
                     yield Static(Content(""), classes="guard-line", markup=False)
                     yield Static(
                         Content(
-                            "Only sessions you start for a selected work team and finish are "
-                            "checked on this device. Unshared, private, and temporary sessions "
-                            "are never shared."
+                            _t(_keys.fp_intro())
+                            + (
+                                ""
+                                if work_report_limit() in self._message
+                                else " " + work_report_limit()
+                            )
                         ),
                         classes="guard-line",
                         markup=False,
@@ -1536,6 +1635,7 @@ class GuardWorkScreen(ModalScreen[str]):
                                     Content(f"  {label}"), classes="guard-line", markup=False
                                 )
                     if available and self._capable:
+                        yield from self._purpose_controls()
                         yield Static(Content(""), classes="guard-line", markup=False)
                         yield Static(
                             Content("One-shot report (sends category only; no session content):"),
@@ -1549,7 +1649,11 @@ class GuardWorkScreen(ModalScreen[str]):
                             disabled=busy,
                         )
             with Horizontal(id="guard-buttons", classes="gap-above"):
-                if self._report_step:
+                if self._offer:
+                    yield Button(
+                        Content(_t(_keys.fp_cancel())), id="guard-fp-cancel", disabled=busy
+                    )
+                elif self._report_step:
                     yield Button(
                         Content("Cancel"),
                         id="guard-work-report-cancel",
@@ -1623,6 +1727,11 @@ class GuardWorkScreen(ModalScreen[str]):
     def action_close(self) -> None:
         if self._busy:
             return
+        if self._offer:
+            self._offer = None
+            self._focus_id = "guard-fp-offer"
+            self.run_worker(self._rerender(), exclusive=True, group="guard-work-ui")
+            return
         if self._report_step:
             self._report_step = False
             self._focus_id = "guard-work-report-open"
@@ -1652,8 +1761,50 @@ class GuardWorkScreen(ModalScreen[str]):
         if self._busy or self._clock() < self._armed_at:
             return
         bid = event.button.id or ""
-        if bid == "guard-work-close":
+        if bid in {"guard-work-close", "guard-fp-cancel"}:
             self.action_close()
+            return
+        if (
+            bid in {"guard-fp-offer", "guard-fp-accept", "guard-fp-withdraw"}
+            and self._tenant
+            and self._capable
+        ):
+            from local_operator.server.utils import desktop_guard as _dg
+
+            action = bid.removeprefix("guard-fp-")
+            offer, self._offer = self._offer or {}, None
+            self._busy = True
+            self._show_working(_t(_keys.fp_busy()))
+            try:
+                result = await asyncio.to_thread(
+                    _dg.false_positive_settings,
+                    self._config_dir,
+                    self._tenant,
+                    action=action,
+                    can_answer=self._capable,
+                    offer_id=offer.get("offer_id", ""),
+                    disclosure_digest=offer.get("disclosure_digest", ""),
+                )
+                self._offer = result if result.get("offer_id") else None
+                self._focus_id = "guard-fp-cancel" if self._offer else "guard-work-close"
+                self._message = (
+                    _t(_keys.fp_unavailable()) if result["state"] == "unavailable" else ""
+                )
+                if not self._offer and result["state"] != "unavailable":
+                    self._message = _t(
+                        {
+                            "active": _keys.fp_active(org=self._org_label()),
+                            "off": _keys.fp_off(),
+                            "withdrawal_pending": _keys.fp_pending(),
+                            "granting": _keys.fp_granting(),
+                        }[result["state"]]
+                    )
+                    if receipt := result.get("receipt_id"):
+                        self._message += "\n" + _t(_keys.fp_receipt(receipt=receipt))
+                    self._message += "\n" + work_report_limit()
+            finally:
+                self._busy = False
+            await self._rerender()
             return
         if bid == "guard-work-next-org" and len(self._orgs) > 1:
             idx = next((i for i, o in enumerate(self._orgs) if o.tenant == self._tenant), 0)

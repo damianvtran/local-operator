@@ -1531,6 +1531,7 @@ def _stamp_input_surface(message: Any, surface: str) -> None:
 def stamp_tui_composer_steer(message: Message) -> None:
     """Only the actual local composer can give Message-shaped steering this default."""
     _stamp_input_surface(message, "tui")
+    message._guard_direct_input = True
     message._inline_ui_viewer_capable = True
 
 
@@ -12181,6 +12182,9 @@ class Session:
         # true. Review round 1 caught a bare ``/team clear`` (no team attached)
         # wiping an attached profile through ``_release_team_agent_slot``.
         had_team = self.active_team is not None
+        if friction := getattr(self, "_work_friction", None):
+            # Detach and reattach is a discontinuity even for the same team.
+            friction.family.invalidate()
         self.active_team = team
         try:
             from local_operator.guard import work_runtime as _guard_rt
@@ -15063,6 +15067,8 @@ class Session:
             # pipeline head classifies it as delegated rather than as a person
             # typing (``_note_run_input``). Popped so a later prompt reusing
             # the id cannot inherit the mark.
+            if friction := getattr(self, "_work_friction", None):
+                friction.family.generation += 1
             delegated_prompt = self._delegated_prompts.pop(user.id, None)
             if delegated_prompt is not None:
                 user._delegated_input = delegated_prompt
@@ -15082,6 +15088,10 @@ class Session:
             # the run inherits the conversation's last driver.
             if not harness_injected:
                 _stamp_input_surface(user, input_surface)
+                user._guard_direct_input = bool(
+                    owner_typed and not machine_input and not mesh_origin and not delegated_prompt
+                    and input_surface in {"desktop", "tui"} and not (images or audio or documents)
+                )
                 if inline_ui is True or (inline_ui is None and input_surface == "tui"):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
@@ -15303,10 +15313,16 @@ class Session:
         if not owner_typed or machine_input:
             _stamp_remote_prompt(message, machine_input=machine_input)
         _stamp_mesh_origin(message, mesh_origin)
+        if friction := getattr(self, "_work_friction", None):
+            friction.family.generation += 1
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
         if not harness_injected:
             _stamp_input_surface(message, input_surface)
+            message._guard_direct_input = bool(
+                owner_typed and not machine_input and not mesh_origin
+                and input_surface in {"desktop", "tui"} and not (images or audio or documents)
+            )
             if inline_ui is True or (inline_ui is None and input_surface == "tui"):
                 message._inline_ui_viewer_capable = True
         if harness_injected:
@@ -19741,6 +19757,14 @@ class Session:
             return False
         if len(self._user_messages) == _USER_MESSAGE_STAMP_CAP:
             self._user_message_stamp_truncated = True
+        if (
+            message._guard_direct_input
+            and not message._delegated_input
+            and getattr(self, "_work_friction", None)
+        ):
+            from local_operator.guard.work_friction import member_correction
+
+            member_correction(self, message.text)
         self._user_messages.append((key, self._operator_message_stamp_ms(message)))
         return True
 
@@ -29774,6 +29798,11 @@ class Session:
         _guard_ctx_token: Any = None
         _guard_team_token: Any = None
         _guard_turn_entered = False
+        from local_operator.guard import work_friction as _friction
+
+        # Pin before the first initial row reaches the transcript. A host
+        # launched without authority cannot acquire it by changing teams later.
+        _friction.begin(self)
         _guard_team_id = ""
         _guard_team_label = ""
         _guard_turn_tool_calls = 0
@@ -29993,6 +30022,7 @@ class Session:
             ):
                 self._queue_team_restore_update(self._unresolved_team_notice)
             self._context.tool_context = self._build_tool_context()
+            _friction.bind_turn(self)
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
             # (see ``_attention_run_has_evidence``): mark the run when the
@@ -30551,6 +30581,8 @@ class Session:
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
+                if isinstance(event, (MessageStartEvent, MessageUpdateEvent, MessageEndEvent)):
+                    _friction.changed(self, streaming=not isinstance(event, MessageEndEvent))
                 if isinstance(event, RetryStartEvent):
                     _guard_last_retry_error = str(getattr(event, "error", "") or "")
                 elif isinstance(event, RetryEndEvent):
@@ -30947,6 +30979,7 @@ class Session:
             # ended. The inner ``finally`` runs that teardown exactly once whether the
             # join returns, raises or is cancelled, and a pending ``CancelledError``
             # still propagates to the caller afterwards (it is never swallowed here).
+            _friction.end_turn(self)
             try:
                 await self._stop_in_turn_keepalive(clear_tools=True)
             finally:
@@ -53206,6 +53239,8 @@ class Session:
         task = self._disposal_task
         if task is None:
             self._disposed = True
+            if friction := getattr(self, "_work_friction", None):
+                friction.family.invalidate()
             task = asyncio.ensure_future(self._dispose_impl())
             self._disposal_task = task
         return task

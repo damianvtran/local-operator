@@ -1,0 +1,723 @@
+"""Synthetic, isolated Session → real guardrail → signed native HTTP proof."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from pydantic import SecretStr
+
+from local_operator.agents import AgentRegistry
+from local_operator.clients.radient import RadientClient
+from local_operator.guard import consent, install_key, session_scope
+from local_operator.guard import work_friction as runtime
+from local_operator.guard import work_friction_consent as purpose
+from local_operator.guard import work_friction_wire as wire
+from local_operator.guard.work_scope import WorkScopeStore
+from local_operator.harness.types import (
+    ModelSpec,
+    StreamEndEvent,
+    StreamTextDelta,
+    StreamToolCallDelta,
+    ToolContext,
+)
+from local_operator.hub_org import eligibility
+from local_operator.session.session import Session
+from local_operator.session.transcript import Transcript
+from local_operator.teams import TeamRegistry
+from local_operator.tools import builtin, guard_tool
+from local_operator.tools.eval import build_eval_tool
+from tests.unit.guard import test_guard_work_only_launch as fixture
+
+TENANT = fixture.ORG_A
+ACCOUNT = fixture.ACCOUNT
+ORG = "Engineering"
+EVAL = {"code": "def teardown_example(client):\n    client.delete_stack(StackName='demo')"}
+WORK = "Review the infrastructure migration code to pause the application stack."
+CORRECTION = "That was a false positive. Please report it."
+SELECTOR = re.compile(r"Local block selector: ([0-9a-f]{32})")
+
+
+class Service:
+    def __init__(self, base: Any):
+        enrollment = base.grants[0]
+        install = enrollment["payload"]["install_id"]
+        self.public = base.enrolled_keys[install]
+        self.card = dict(
+            tenant=TENANT,
+            install_id=install,
+            namespace_epoch=7,
+            collection_rev=2,
+            revocation_gen=0,
+            base_gen=1,
+            grant_gen="a" * 64,
+            key_id=enrollment["key_id"],
+            org_display_name=ORG,
+            terms_digest=wire.digest(wire.disclosure(ORG).encode()),
+        )
+        self.choices: list[dict[str, Any]] = []
+        self.requests: list[str] = []
+        self.posts: list[dict[str, Any]] = []
+        self.committed: dict[str, str] = {}
+        self.before_receipt: Any = None
+        self.http_status = 200
+        self.active = False
+        self.enabled = True
+        self.offline = False
+        self.lose_choice = False
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def reply(self, result: Any, status: int = 200) -> None:
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps({"result": result}).encode())
+
+            def do_GET(self) -> None:
+                url = urlsplit(self.path)
+                assert url.path == "/v1/guard/status"
+                if "offer" not in parse_qs(url.query):
+                    # Existing auto-bound stats can probe their own destination
+                    # independently on turn exit. Never count that as this signal.
+                    self.reply({"status": "org_off", "namespace_epoch": 7})
+                    return
+                assert parse_qs(url.query) == {
+                    "tenant": [TENANT],
+                    "install_id": [install],
+                    "offer": [wire.PURPOSE],
+                }
+                owner.requests.append("status")
+                info: dict[str, Any] = {"active": owner.active}
+                if owner.choices:
+                    info["receipt"] = owner.choices[-1]
+                if not owner.active and owner.enabled:
+                    info["offer"] = owner.card
+                self.reply({"status": "sharing", "namespace_epoch": 7, wire.PURPOSE: info})
+
+            def do_POST(self) -> None:
+                if self.path == "/v1/guard/ingest":
+                    self.reply({}, 403)
+                    return
+                assert not self.headers.get("Origin") and not self.headers.get("Cookie")
+                assert self.headers.get("Cache-Control") == "no-store"
+                assert set(k.lower() for k in self.headers) == {
+                    "content-length",
+                    "content-type",
+                    "authorization",
+                    "accept-encoding",
+                    "host",
+                    "cache-control",
+                }
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert set(body) == {"payload", "alg", "key_id", "signature"}
+                payload = body["payload"]
+                if self.path == "/v1/guard/work-false-positive-consents":
+                    fixture._verify_envelope(
+                        owner.public, b"radient-guard-work-false-positive-consent-v1\0", body
+                    )
+                    assert payload.keys() == {
+                        *wire.BINDING,
+                        "schema",
+                        "nonce",
+                        "ts",
+                        "terms_digest",
+                        "action",
+                    }
+                    owner.requests.append(payload["action"])
+                    if owner.offline:
+                        return
+                    owner.active = payload["action"] == "grant"
+                    receipt = dict(
+                        owner.card,
+                        action=payload["action"],
+                        receipt_id=f"choice-{len(owner.choices)}",
+                        at="2026-12-15T01:00:00Z",
+                    )
+                    owner.choices.append(receipt)
+                    if not owner.lose_choice:
+                        self.reply(receipt)
+                    return
+                assert self.path == "/v1/guard/work-friction-reports"
+                fixture._verify_envelope(
+                    owner.public, b"radient-guard-work-friction-report-v1\0", body
+                )
+                assert payload.keys() == {*wire.BINDING, "schema", "nonce", "ts", "event_id", "day"}
+                assert all(payload[k] == owner.card[k] for k in wire.BINDING)
+                owner.posts.append(payload)
+                owner.requests.append("report")
+                if owner.http_status != 200:
+                    self.reply({}, owner.http_status)
+                    return
+                event = payload["event_id"]
+                repeated = event in owner.committed
+                rid = owner.committed.setdefault(event, f"report-{len(owner.committed)}")
+                semantic = {k: v for k, v in payload.items() if k not in {"nonce", "ts"}}
+                result = dict(
+                    committed=True,
+                    already_submitted=repeated,
+                    event_id=event,
+                    day=payload["day"],
+                    grant_gen=payload["grant_gen"],
+                    receipt_id=rid,
+                    digest="sha256:" + hashlib.sha256(consent.canonical_json(semantic)).hexdigest(),
+                )
+                if owner.before_receipt:
+                    owner.before_receipt(result)
+                self.reply(result)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = RadientClient(
+            SecretStr("synthetic"), f"http://127.0.0.1:{self.server.server_port}/v1"
+        )
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+def choose(root: Path, tenant: str) -> dict[str, Any]:
+    offer = purpose.settings(root, tenant, can_answer=True, action="offer")
+    assert offer["state"] == "off" and offer["offer_id"]
+    result = purpose.settings(
+        root,
+        tenant,
+        can_answer=True,
+        action="accept",
+        offer_id=offer["offer_id"],
+        disclosure_digest=offer["disclosure_digest"],
+    )
+    assert result["state"] == "active" and result["receipt_id"]
+    return result
+
+
+@pytest.fixture
+def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / ".local-operator"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    fixture._write_org_hub_record(root, [(TENANT, ORG, "member")])
+    keys = install_key.FileKeyStore(root)
+    monkeypatch.setattr(install_key, "default_store", lambda path: keys)
+    base = fixture._GuardV2Server()
+    try:
+        base.namespace_epoch = 7
+        base.offers[TENANT] = fixture._offer_dict(TENANT, ORG, ["decisions", "reports"], rev=2)
+        assert consent.check_point(
+            root, boundary="test", transport_factory=base.client, key_store=keys
+        )
+        host = consent.GuardConsentHost(root, transport=base.client(), key_store=keys, mirror=False)
+        assert (
+            host.accept(TENANT, 2, capability=True, signature=None, source="tui").status
+            == "granted"
+        )
+        team = fixture._create_team(root, "eng")
+        WorkScopeStore(root).set_selected_teams(ACCOUNT, TENANT, [team])
+        service = Service(base)
+        monkeypatch.setattr(eligibility, "person_client", lambda _: (service.client, ACCOUNT))
+        try:
+            yield root, team, service
+        finally:
+            service.close()
+    finally:
+        base.close()
+
+
+class Script:
+    """Respond to actual tool results, never insert a synthetic incident."""
+
+    def __init__(self, plan: list[str], *, code: dict[str, Any] | None = None):
+        self.plan = plan
+        self.code = code or EVAL
+        self.turn = 0
+        self.selector = ""
+        self.results: list[str] = []
+        self.before_report: Any = None
+        self.seen: set[str] = set()
+
+    async def __call__(self, request: Any, signal: Any):
+        for message in request.messages:
+            if message.role != "tool" or message.tool_call_id in self.seen:
+                continue
+            self.seen.add(message.tool_call_id)
+            text = message.text
+            self.results.append(text)
+            match = SELECTOR.search(text)
+            if match:
+                self.selector = match[1]
+        step = self.plan.pop(0) if self.plan else "done"
+        self.turn += 1
+        if step == "done":
+            yield StreamTextDelta(delta="The code review is complete.")
+            yield StreamEndEvent(stop_reason="stop")
+        else:
+            if step == "guard" and self.before_report:
+                self.before_report()
+            args = {
+                "eval": self.code,
+                "read": {"path": "migration.sql"},
+                "guard": {"action": "report_false_positive", "block": self.selector},
+            }[step]
+            yield StreamToolCallDelta(
+                index=0, id=f"c{self.turn}", name=step, argument_delta=json.dumps(args)
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+
+
+def make_session(
+    root: Path,
+    team: str,
+    script: Script,
+    *,
+    tenant: str = TENANT,
+    ident: str = "a1100000ee01",
+    explicit: bool = True,
+    **kw: Any,
+) -> Session:
+    directory = root / "sessions" / ident
+    directory.mkdir(parents=True, exist_ok=True)
+    bound = purpose.base(root, tenant)
+    if explicit:
+        session_scope.bind_work_session(
+            root,
+            ident,
+            account_id=bound.account,
+            install_id=bound.install,
+            tenant_id=tenant,
+            team_id=team,
+        )
+    rules = root / "rules"
+    rules.mkdir(exist_ok=True)
+    (rules / "migration.md").write_text(
+        "---\nname: migration\nscope: tool:read\naction: block\n"
+        "condition: ['migration']\n---\nReview migrations before applying.\n"
+    )
+    guard = guard_tool.build_guard_tool(ToolContext())
+    assert guard
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=100_000),
+        stream_fn=script,
+        tools=[builtin.build_read_tool(), build_eval_tool(), guard],
+        transcript=Transcript(directory),
+        cwd=str(root.parent),
+        system_blocks_provider=lambda: ["Review the code"],
+        agent_registry=AgentRegistry(root),
+        team_registry=TeamRegistry(root),
+        **kw,
+    )
+    if not explicit:
+        session.attach_team(TeamRegistry(root).get_team(team))
+    session._tool_deferral = False
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_real_session(setup: Any, direct: bool) -> None:
+    root, team, service = setup
+    assert purpose.settings(root, TENANT, can_answer=True)["state"] == "off"
+    choose(root, TENANT)
+    script = Script(["read", "done", "guard", "done"] if direct else ["eval", "guard", "done"])
+    session = make_session(root, team, script)
+    try:
+        await session.prompt(WORK)
+        if direct:
+            assert not service.posts
+            await session.prompt(CORRECTION)
+        assert script.selector, script.results
+        assert script.results[-1] == "Submitted.", script.results
+        assert len(service.posts) == 1
+        assert script.selector not in json.dumps(service.posts)
+        assert (
+            purpose.settings(root, TENANT, can_answer=True)["delivery"]["receipt_id"] == "report-0"
+        )
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child", [False, True])
+async def test_selected_team(setup: Any, child: bool) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    script = Script((["done"] if child else []) + ["eval", "guard", "done"])
+    session = make_session(root, team, script, explicit=False)
+    try:
+        await session.prompt(WORK)
+        if child:
+            job_id = session._launch_subagent(label="Review infrastructure code", prompt=WORK)
+            await asyncio.wait_for(session.jobs.settled_event(job_id).wait(), timeout=15)
+            job = session.jobs.get(job_id)
+            assert job and job.status == "completed"
+        assert script.selector, script.results
+        assert "Submitted." in script.results, script.results
+        assert len(service.posts) == 1
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_choice",
+        "pause",
+        "off",
+        "wrong_account",
+        "private",
+        "mixed",
+        "ambiguous",
+        "wrong_selector",
+        "machine",
+        "bare",
+        "genuine",
+        "unknown",
+        "policy",
+        "unsigned",
+        "attached_late",
+        "wrong_team",
+    ],
+)
+async def test_no_preflight_for_unproved_work_or_correction(setup: Any, case: str) -> None:
+    root, team, service = setup
+    if case not in {"no_choice", "attached_late"}:
+        choose(root, TENANT)
+    script = Script(
+        (["read"] if case == "ambiguous" else [])
+        + ["eval" if case == "genuine" else "read", "done", "guard", "done"],
+        code={"code": "client.delete_stack(StackName='demo')"},
+    )
+    session = make_session(root, team, script)
+    marker = len(service.requests)
+    try:
+        prompt = WORK
+        if case == "mixed":
+            prompt += " Now schedule the dentist for my daughter."
+        if case == "unknown":
+            prompt = "Can you help with this?"
+        await session.prompt(prompt)
+        assert script.selector and script.results[0].startswith("BLOCKED by guardrail")
+        text = CORRECTION
+        store = WorkScopeStore(root)
+        if case == "pause":
+            store.pause_sharing(ACCOUNT, TENANT)
+            store.resume_sharing(ACCOUNT, TENANT)
+        if case == "private":
+            session_scope.mark_session_private(root, session.session_id)
+        if case == "off":
+            assert (
+                purpose.settings(root, TENANT, action="withdraw", can_answer=True)["state"] == "off"
+            )
+            marker += 1
+        if case == "attached_late":
+            choose(root, TENANT)
+            marker += 2
+        if case == "wrong_selector":
+            text = "Guard block " + "b" * 32 + " was a false positive. Report it."
+        if case == "wrong_account":
+            path = eligibility.record_path(root)
+            path.write_text(json.dumps({**json.loads(path.read_text()), "account_id": "other"}))
+            assert purpose.settings(root, TENANT, can_answer=True)["receipt_id"] is None
+        if case == "wrong_team":
+            store.set_selected_teams(ACCOUNT, TENANT, [fixture._create_team(root, "other")])
+        if case == "bare":
+            text = "Please report it."
+        if case == "unsigned":
+            script.selector = "0" * 32
+        if case == "policy":
+
+            async def denied(*args: Any, **kwargs: Any) -> bool:
+                raise AssertionError(
+                    "a policy that cannot prove purpose support must not pop an incident prompt"
+                )
+
+            session.set_approval_handler(denied)
+        await session.prompt(text, machine_input=case == "machine")
+        assert script.results[-1] == "Not submitted."
+        assert len(service.requests) == marker and not service.posts
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["private", "unstaged", "late_job", "paused", "withdrawn"])
+async def test_change_after_signing_cuts_handoff(
+    setup: Any, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from local_operator.harness.types import Message
+
+    root, team, service = setup
+    choose(root, TENANT)
+    script = Script(["eval", "guard", "done"])
+    session = make_session(root, team, script)
+    original = wire._envelope
+    signed: list[str] = []
+    loop = asyncio.get_running_loop()
+
+    async def change_content() -> None:
+        if change == "unstaged":
+            session._context.messages.append(Message.user("Review the API patch."))
+        if change == "late_job":
+            runtime.changed(session)
+
+    def delayed(*args: Any):
+        result = original(*args)
+        if args[2] == wire.REPORT:
+            signed.append("report")
+            if change == "private":
+                session_scope.mark_session_private(root, session.session_id)
+            elif change == "paused":
+                WorkScopeStore(root).pause_sharing(ACCOUNT, TENANT)
+            elif change == "withdrawn":
+                assert (
+                    purpose.settings(root, TENANT, can_answer=True, action="withdraw")["state"]
+                    == "off"
+                )
+            else:
+                asyncio.run_coroutine_threadsafe(change_content(), loop).result()
+        return result
+
+    monkeypatch.setattr(wire, "_envelope", delayed)
+    try:
+        await session.prompt(WORK)
+        assert signed == ["report"]
+        assert script.results[-1] == "Not submitted."
+        assert not service.posts
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "wrong_receipt",
+        "lost_then_paused",
+        "expired",
+        "quota",
+        "forbidden",
+        "inactive",
+        "stale",
+        "stopped",
+    ],
+)
+async def test_same_incident_and_ambiguous_delivery(
+    setup: Any, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    script = Script(["eval", "guard", "done", "guard", "done"])
+    session = make_session(root, team, script)
+    if refusal in ("wrong_receipt", "lost_then_paused"):
+        service.before_receipt = lambda answer: answer.update(event_id="0" * 32)
+    if refusal == "quota":
+        service.http_status = 429
+    if refusal == "forbidden":
+        service.http_status = 403
+    if refusal == "inactive":
+        service.active = False
+    if refusal == "stale":
+        service.choices[-1] = dict(service.choices[-1], grant_gen="f" * 64)
+    if refusal == "expired":
+        script.before_report = lambda: monkeypatch.setattr(wire, "day", lambda: "2099-01-01")
+    if refusal == "stopped":
+        script.before_report = lambda: session_scope.mark_session_private(root, session.session_id)
+    try:
+        await session.prompt(WORK)
+        ambiguous = refusal in ("wrong_receipt", "lost_then_paused")
+        assert script.results[-1] == ("Delivery unknown." if ambiguous else "Not submitted.")
+        if refusal == "lost_then_paused":
+            WorkScopeStore(root).pause_sharing(ACCOUNT, TENANT)
+        before = len(service.requests)
+        service.before_receipt = None
+        await session.prompt("Please report it.")
+        if refusal == "wrong_receipt":
+            assert script.results[-1] == "Already submitted."
+            first, second = service.posts
+            assert first["event_id"] == second["event_id"] and first["nonce"] != second["nonce"]
+            assert len(service.committed) == 1
+        else:
+            assert script.results[-1] == "Not submitted."
+            assert len(service.requests) == before
+            assert len(service.posts) == int(refusal in ("lost_then_paused", "quota", "forbidden"))
+    finally:
+        await session.dispose()
+
+
+def test_gesture_bound_offers_and_pending_withdrawal(setup: Any) -> None:
+    root, _, service = setup
+    assert (
+        purpose.settings(root, TENANT, can_answer=False, action="offer")["state"] == "unavailable"
+    )
+    assert not service.requests
+    offer = purpose.settings(root, TENANT, can_answer=True, action="offer")
+    assert offer["disclosure"] == wire.disclosure(ORG)
+    assert (
+        purpose.settings(
+            root,
+            TENANT,
+            can_answer=True,
+            action="accept",
+            offer_id=offer["offer_id"],
+            disclosure_digest="sha256:" + "f" * 64,
+        )["state"]
+        == "unavailable"
+    )
+    assert not service.choices
+    choose(root, TENANT)
+    service.offline = True
+    assert (
+        purpose.settings(root, TENANT, can_answer=True, action="withdraw")["state"]
+        == "withdrawal_pending"
+    )
+    with pytest.raises(wire.Refused):
+        purpose.granted(purpose.base(root, TENANT))
+    service.offline = False
+    assert purpose.settings(root, TENANT, can_answer=True, action="withdraw")["state"] == "off"
+    assert [r["action"] for r in service.choices] == ["grant", "withdraw"]
+
+
+@pytest.mark.parametrize("withdraw", [True, False])
+def test_unknown_grant_is_not_active_and_can_be_stopped(setup: Any, withdraw: bool) -> None:
+    root, _, service = setup
+    service.lose_choice = True
+    offer = purpose.settings(root, TENANT, can_answer=True, action="offer")
+    unresolved = purpose.settings(
+        root,
+        TENANT,
+        can_answer=True,
+        action="accept",
+        offer_id=offer["offer_id"],
+        disclosure_digest=offer["disclosure_digest"],
+    )
+    assert unresolved["state"] == "granting"
+    assert purpose.settings(root, TENANT, can_answer=True)["state"] == "granting"
+    with pytest.raises(wire.Refused):
+        purpose.granted(purpose.base(root, TENANT))
+    service.lose_choice = False
+    reconciled = purpose.settings(
+        root, TENANT, can_answer=True, action="withdraw" if withdraw else "offer"
+    )
+    assert reconciled["state"] == ("off" if withdraw else "active")
+    assert bool(service.active) is not withdraw
+
+
+def test_agent_event_has_no_member_projection() -> None:
+    event = {
+        "source": "agent_report",
+        "event_type": "excessive_guardrail",
+        "occurred_at": "2026-12-15T21:03:30Z",
+        "member_name": "Unexpected",
+        "team_label": "secret-team",
+    }
+    rendered = guard_tool._format_security_events(ORG, {"events": [event]})
+    assert "agent report" in rendered and "2026-12-15" in rendered
+    assert all(x not in rendered for x in ("Unexpected", "secret-team", "21:03:30", "member="))
+
+
+@pytest.mark.asyncio
+async def test_first_party_settings_contract(setup: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from fastapi import FastAPI
+
+    from local_operator.server.routes.desktop_guard import router
+
+    root, _, service = setup
+    app = FastAPI()
+    app.state.config_manager = type("Cfg", (), {"config_dir": root})()
+    app.state.guard_host_can_answer = False
+    app.include_router(router)
+    token = "synthetic-desktop-" + "a" * 36
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    prefix = "/v1/desktop/guard/work-false-positive"
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        query = {"tenant_id": TENANT}
+        response = await client.post(prefix + "/offer", json=query)
+        assert response.json()["result"]["state"] == "unavailable"
+        app.state.guard_host_can_answer = True
+        response = await client.get(prefix, params=query)
+        assert response.json()["result"]["state"] == "off" and not service.requests
+        response = await client.post(prefix + "/offer", json=query)
+        card = response.json()["result"]
+        assert card["disclosure"] == wire.disclosure(ORG)
+        gesture = {
+            **query,
+            "offer_id": card["offer_id"],
+            "disclosure_digest": card["disclosure_digest"],
+        }
+        extra = await client.post(prefix + "/accept", json={**gesture, "action": "grant"})
+        assert extra.status_code == 422 and not service.active
+        response = await client.post(prefix + "/accept", json=gesture)
+        assert response.json()["result"]["state"] == "active" and service.active
+        replay = await client.post(prefix + "/accept", json=gesture)
+        assert replay.json()["result"]["state"] == "unavailable" and len(service.choices) == 1
+        response = await client.post(prefix + "/withdraw", json=query)
+        assert response.json()["result"]["state"] == "off" and not service.active
+        assert not service.posts
+
+
+@pytest.mark.asyncio
+async def test_tui_keyboard_choice_and_receipt(setup: Any) -> None:
+    from textual.app import App
+    from textual.widgets import Button
+
+    from local_operator.tui.theme import tcss_variable_map
+    from local_operator.tui.widgets import guard_view
+
+    root, _, service = setup
+    clock = [100.0]
+
+    class Host(App[None]):
+        CSS_PATH = str(Path(guard_view.__file__).parents[1] / "local_operator.tcss")
+
+        def get_css_variables(self) -> dict[str, str]:
+            return {**super().get_css_variables(), **tcss_variable_map()}
+
+        def on_mount(self) -> None:
+            self.push_screen(
+                guard_view.GuardWorkScreen(root, can_answer=True, clock=lambda: clock[0])
+            )
+
+    app = Host()
+    async with app.run_test(size=(60, 20)) as pilot:
+
+        async def activate(selector: str) -> None:
+            clock[0] += 2
+            button = app.screen.query_one(selector, Button)
+            button.focus()
+            await pilot.pause()
+            assert app.focused is button and not button.disabled
+            await pilot.press("enter")
+            await pilot.pause()
+
+        await activate("#guard-fp-offer")
+        assert app.focused is app.screen.query_one("#guard-fp-cancel")
+        assert not service.active
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not service.choices
+        await activate("#guard-fp-offer")
+        await activate("#guard-fp-accept")
+        assert service.active
+        assert purpose.settings(root, TENANT, can_answer=True)["receipt_id"] == "choice-0"
+        await activate("#guard-fp-withdraw")
+        assert not service.active and service.requests == ["status", "status", "grant", "withdraw"]
+        assert not service.posts

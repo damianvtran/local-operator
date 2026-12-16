@@ -9,13 +9,10 @@ wire models are ``server/models/desktop_guard.py``.
 
 THE AUTHORISATION RULE. ``require_desktop`` (the app-wide desktop bearer plus
 the Origin allowlist, the same dependency ``desktop_approvals`` uses) gates the
-whole router. Nothing here can GRANT: a first grant or a widening is answered
-only by the typed ``guard_consent`` card under ``GET /v1/desktop/approvals``
-(signed, digest-bound, verified by the engine), and a report is never
-confirmed from here. The writes below are the safe directions (stop sharing,
-discard a draft, mark a receipt shown) plus ``share-again``, which only lifts
-a sticky "no" so the org's prompt can come back -- and is refused wherever the
-TUI's own person-only gate refuses.
+whole router. A first base grant or widening requires the ``guard_consent``
+card under ``GET /v1/desktop/approvals``; no existing draft can be confirmed
+here. The separate ``guard_work_false_positive`` feature exposes only member
+settings, never an incident action. The TUI and desktop share one host gate.
 
 ADDITIVE, AND THE FEATURE KEY IS THE GATE. Every route is new, so a renderer
 that predates them never calls one; ``features.guard`` is how a renderer learns
@@ -41,6 +38,8 @@ from local_operator.guard import surface
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.desktop_guard import (
+    GuardFalsePositive,
+    GuardFalsePositiveAccept,
     GuardNonTeamCard,
     GuardNoticeDue,
     GuardNoticeDueRequest,
@@ -214,6 +213,50 @@ async def guard_notice_due(request: Request, body: GuardNoticeDueRequest):
 
 _TENANT_QUERY = Query(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
 _SESSION_ID = PathParam(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+_FP = "/v1/desktop/guard/work-false-positive"
+
+
+async def _purpose(request: Request, tenant_id: str, action: str, **fields: str):
+    return reply(
+        await _local(
+            request,
+            lambda: guard.false_positive_settings(
+                _root(request),
+                tenant_id,
+                action=action,
+                can_answer=_can_answer(request),
+                **fields,
+            ),
+        )
+    )
+
+
+@router.get(_FP, response_model=CRUDResponse[GuardFalsePositive])
+async def guard_false_positive(request: Request, tenant_id: str = _TENANT_QUERY):
+    return await _purpose(request, tenant_id, "get")
+
+
+@router.post(_FP + "/offer", response_model=CRUDResponse[GuardFalsePositive])
+async def guard_false_positive_offer(request: Request, body: GuardTenantRequest):
+    return await _purpose(request, body.tenant_id, "offer")
+
+
+@router.post(_FP + "/accept", response_model=CRUDResponse[GuardFalsePositive])
+async def guard_false_positive_accept(request: Request, body: GuardFalsePositiveAccept):
+    return await _purpose(
+        request,
+        body.tenant_id,
+        "accept",
+        offer_id=body.offer_id,
+        disclosure_digest=body.disclosure_digest,
+    )
+
+
+@router.post(_FP + "/withdraw", response_model=CRUDResponse[GuardFalsePositive])
+async def guard_false_positive_withdraw(request: Request, body: GuardTenantRequest):
+    return await _purpose(request, body.tenant_id, "withdraw")
 
 
 @router.get("/v1/desktop/guard/work-scope", response_model=CRUDResponse[GuardWorkScope])

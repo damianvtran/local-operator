@@ -1543,9 +1543,12 @@ def test_guard_tool_member_my_insights_and_admin_action_refusal(
     assert tool is not None
     # Non-admin schema hides every admin action and admin-only filter!
     actions = tool.parameters["properties"]["action"]["enum"]
+    assert tool.call_approval_tier is not None
+    assert tool.call_approval_tier({"action": "report_false_positive"}) == "write"
     assert actions == [
         "status",
         "report_draft",
+        "report_false_positive",
         "my_insights",
         "update_advisory",
         "advisory_history",

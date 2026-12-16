@@ -568,5 +568,150 @@
     "role": "Overview status line when a safety-signals offer is pending in /guard",
     "tone": "plain, calm, factual",
     "note": "{org} is the workspace display name, verbatim. Keep /guard verbatim."
+  },
+  "tui.guard.fp_label": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Separate unchecked purpose; not enrollment in base sharing."
+  },
+  "tui.guard.fp_terms": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Full consent disclosure. {org} is the exact destination name. Preserve timing, limits, small-group risk and retention."
+  },
+  "tui.guard.fp_limit": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Show at privacy, Pause, Stop, Finish and on the receipt."
+  },
+  "tui.guard.fp_private": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Status after marking private; earlier sends are not recalled."
+  },
+  "tui.guard.fp_intro": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Work team picker guidance, includes auto-bound work."
+  },
+  "tui.guard.fp_separate": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Base scope and receipt clarification; keep /guard work verbatim."
+  },
+  "tui.guard.fp_off": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Current local choice, not proof that a server has withdrawn it."
+  },
+  "tui.guard.fp_active": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "{org} is the workspace name, verbatim. A separate pause may apply."
+  },
+  "tui.guard.fp_pending": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Local cutoff took effect but server confirmation is pending."
+  },
+  "tui.guard.fp_unavailable": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "No valid offer or proof. Not an invitation to enroll."
+  },
+  "tui.guard.fp_review": {
+    "role": "Guard work sharing · button",
+    "tone": "plain, calm, factual",
+    "note": "Opens a separate choice. Does not authorize anything."
+  },
+  "tui.guard.fp_cancel": {
+    "role": "Guard work sharing · button",
+    "tone": "plain, calm, factual",
+    "note": "Decline choice without further prompts."
+  },
+  "tui.guard.fp_accept": {
+    "role": "Guard work sharing · button",
+    "tone": "plain, calm, factual",
+    "note": "Explicit positive grant on this device after reviewing disclosure."
+  },
+  "tui.guard.fp_withdraw": {
+    "role": "Guard work sharing · button",
+    "tone": "plain, calm, factual",
+    "note": "Stop locally and request withdrawal from Radient."
+  },
+  "tui.guard.fp_retry": {
+    "role": "Guard work sharing · button",
+    "tone": "plain, calm, factual",
+    "note": "Retry revocation only; never retries sending a report."
+  },
+  "tui.guard.fp_receipt": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "{receipt} is an opaque receipt reference, not a person or a report."
+  },
+  "tui.guard.fp_delivery": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "{day} UTC calendar date, {status} localized delivery result. No identity."
+  },
+  "tui.guard.fp_report_receipt": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "{receipt} is an opaque verified delivery receipt for this account."
+  },
+  "tui.guard.fp_busy": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Status during an explicit settings action."
+  },
+  "tui.guard.fp_submitted": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Server confirmed receipt."
+  },
+  "tui.guard.fp_already_submitted": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Same event and receipt; not a new report."
+  },
+  "tui.guard.fp_sending": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Only for an in-memory attempt underway."
+  },
+  "tui.guard.fp_delivery_unknown": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "May have been delivered; not a failure or a success."
+  },
+  "tui.guard.fp_refused": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "No receipt, refusal."
+  },
+  "tui.guard.fp_expired": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "The report can no longer be sent."
+  },
+  "tui.guard.fp_quota": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Organization or member reporting limit reached."
+  },
+  "tui.guard.fp_failed": {
+    "role": "Guard work sharing · member privacy and delivery information",
+    "tone": "plain, calm, factual",
+    "note": "Local failure before handoff."
+  },
+  "tui.guard.fp_granting": {
+    "role": "Receipt state for unresolved agent reporting choice",
+    "tone": "plain, calm, factual",
+    "note": "The initial grant may have arrived but is not confirmed. Refreshing is not itself a grant."
+  },
+  "tui.guard.fp_check": {
+    "role": "Button to refresh agent reporting status",
+    "tone": "plain, calm, factual",
+    "note": "The initial grant may have arrived but is not confirmed. Refreshing is not itself a grant."
   }
 }
