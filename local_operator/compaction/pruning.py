@@ -110,8 +110,11 @@ __all__ = [
     "CaptureElision",
     "CapturePartition",
     "MIN_PRUNE_TOKENS",
+    "OPENAI_IMAGE_TOKEN_ESTIMATE",
     "PROVIDER_IMAGE_LIMIT_OPENAI",
     "SESSION_KEEP_RECENT_FRAMES",
+    "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS",
+    "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES",
     "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS",
     "STALE_FLUSH_ECONOMIC_MIN_FRAMES",
     "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS",
@@ -361,27 +364,41 @@ STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES = 200
 #: for a full-prefix rewrite on large contexts.
 STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES = 512_000
 
+#: Calibrated per-image token estimate for OpenAI routes (direct OpenAI or
+#: aggregator ``openai/*``). Empirically measured on ``gpt-6.2-sol`` via
+#: ``/v1/responses`` (Gen 15 forensics: ``59,722`` actual tokens freed across
+#: ``82`` flushed screenshots = ``728 tok/img`` vs ``1,200 tok/img`` for
+#: Anthropic). Using 1,200 overestimated freed tokens by 65% and collapsed
+#: ``wire_surviving_floor`` to 0, triggering unprofitable cache wipes whose real
+#: payback was ~13 turns.
+OPENAI_IMAGE_TOKEN_ESTIMATE = 750
+
 #: Minimum stale image count before the economic breakeven flush check
 #: evaluates whether blanking stale images repays rewriting the uncached
-#: conversation history. Set to 80 (raised from 64 based on measured 25x
-#: write-to-read cache economics on long visual runs) so normal and medium-long
-#: visual sessions stay prefix-stable without premature cache wipes, while
-#: extreme 80+ frame GUI sessions can still shed dead screenshots once.
+#: conversation history on default / <=200k-window or non-high-discount routes.
 STALE_FLUSH_ECONOMIC_MIN_FRAMES = 80
 
-#: Minimum estimated image tokens freed (``stale_images * IMAGE_TOKEN_ESTIMATE``)
+#: Minimum stale image count before the economic breakeven flush check fires on
+#: verified high-discount large-window routes (``context_window >= 400_000`` and
+#: ``cache_read_to_write_ratio <= 0.10``). Raised from 80 to 120 so long visual
+#: runs on 1M-window 25x write/read models do not wipe a warm 95k-token prompt
+#: cache late in an episode for marginal or negative net payback.
+STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES = 120
+
+#: Minimum estimated image tokens freed (``stale_images * per_image_tokens``)
 #: before an economic stale-image flush may fire.
 STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
 
-#: Maximum payback horizon (in turns) for an economic stale-image flush:
-#: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) / freed_image_tokens``.
-#: Blanking stale images deletes their ~1,200-token image payload BEFORE cache
-#: rewrite, while leaving all surviving uncached messages (and any server-side
-#: retained thinking tokens captured in ``measured_conversation_tokens``) to be
-#: rewritten at the cache-write rate. Tightened from 10.0 to 8.0 so late-run
-#: visual episodes do not trigger unprofitable full-prefix rewrites on 25x
-#: write-to-read routes.
+#: Maximum payback horizon (in turns) for an economic stale-image flush on
+#: default routes: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) /
+#: freed_image_tokens``.
 STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 8.0
+
+#: Stricter payback horizon (in turns) on verified high-discount large-window
+#: routes (``context_window >= 400_000`` and ``cache_read_to_write_ratio <=
+#: 0.10``). Ensures a mid/late-episode full-prefix rewrite only fires when the
+#: remaining turns can decisively repay the 10x-25x cache-write penalty.
+STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 6.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding extreme visual
@@ -405,6 +422,28 @@ def _is_openai_provider(model: Any | None) -> bool:
         return False
     provider = str(getattr(model, "provider", "") or "").strip().casefold()
     return provider in {"openai", "openai-device", "openai-api-key"}
+
+
+def _is_openai_model_route(model: Any | None) -> bool:
+    """Whether ``model`` targets an OpenAI model (direct or via an aggregator).
+
+    Used strictly for OpenAI vision-token calibration (~750 tok/img vs ~1,200
+    on Anthropic), distinct from :func:`_is_openai_provider` which governs
+    first-party OpenAI request image limits.
+    """
+    if _is_openai_provider(model):
+        return True
+    if model is None:
+        return False
+    model_id = str(getattr(model, "model_id", "") or "").strip().casefold()
+    return model_id.startswith("openai/")
+
+
+def _economic_image_token_estimate(model: Any | None) -> int:
+    """Per-image token estimate used by the economic stale-frame flush check."""
+    if _is_openai_model_route(model):
+        return OPENAI_IMAGE_TOKEN_ESTIMATE
+    return IMAGE_TOKEN_ESTIMATE
 
 
 def _is_gemini_4_or_later_model(model: Any | None) -> bool:
@@ -1585,53 +1624,83 @@ def _stale_flush_diagnosis(
         cache_read_to_write_ratio is not None
         and math.isfinite(cache_read_to_write_ratio)
         and 0.0 < cache_read_to_write_ratio <= 1.0
-        and stale_images >= STALE_FLUSH_ECONOMIC_MIN_FRAMES
         and stale_image_counts
     ):
-        # A batch flush lifts the sent-prefix guard for BOTH superseded reads
-        # and stale frames. Because providers without a frozen cache breakpoint
-        # immediately before ``earliest_victim`` re-write the entire uncached
-        # message list back to the system prefix (measured live on both
-        # Anthropic and OpenAI/OpenRouter routes), charge ALL surviving tokens
-        # in ``messages[0:]`` rather than only ``messages[earliest_victim:]``.
-        # When ``measured_conversation_tokens`` (actual wire prompt growth above
-        # the static turn-1 prefix) is supplied, floor surviving rewrite tokens
-        # with it so hidden server-retained thinking tokens (e.g. Anthropic
-        # ``clear_thinking_20251015`` with ``keep="all"``) are not ignored.
-        earliest_victim = victim_indices[0]
-        freed_image_tokens = stale_images * IMAGE_TOKEN_ESTIMATE
-        if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
-            surviving_rewrite_tokens = 0
-            freed_read_text_tokens = 0
-            for idx in range(len(messages)):
-                msg_tokens = estimate_tokens(messages[idx])
-                freed_img_here = stale_image_counts.get(idx, 0) * IMAGE_TOKEN_ESTIMATE
-                if idx in read_indices:
-                    # Superseded reads are completely blanked to
-                    # ``SUPERSEDED_NOTICE`` (both images and text removed).
-                    freed_read_text_tokens += max(0, msg_tokens - freed_img_here)
-                    continue
-                surviving_rewrite_tokens += max(0, msg_tokens - freed_img_here)
-            if (
-                isinstance(measured_conversation_tokens, int)
-                and not isinstance(measured_conversation_tokens, bool)
-                and measured_conversation_tokens > 0
-            ):
-                wire_surviving_floor = max(
-                    0,
-                    measured_conversation_tokens - freed_image_tokens - freed_read_text_tokens,
-                )
-                surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
-            write_to_read = 1.0 / cache_read_to_write_ratio
-            breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
-            if breakeven_turns <= STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS:
-                return "stale_frames_economic", {
-                    "stale_frames": stale_images,
-                    "freed_image_tokens": freed_image_tokens,
-                    "surviving_rewrite_tokens": surviving_rewrite_tokens,
-                    "breakeven_turns_x100": int(round(breakeven_turns * 100)),
-                    "earliest_victim": earliest_victim,
-                }
+        is_large_high_discount = (
+            context_window is not None
+            and context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN
+            and cache_read_to_write_ratio
+            <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
+        )
+        econ_min_frames = (
+            STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES
+            if is_large_high_discount
+            else STALE_FLUSH_ECONOMIC_MIN_FRAMES
+        )
+        econ_max_breakeven = (
+            STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS
+            if is_large_high_discount
+            else STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS
+        )
+        if stale_images >= econ_min_frames:
+            # A batch flush lifts the sent-prefix guard for BOTH superseded
+            # reads and stale frames. Because providers without a frozen cache
+            # breakpoint immediately before ``earliest_victim`` re-write the
+            # entire uncached message list back to the system prefix (measured
+            # live on both Anthropic and OpenAI/OpenRouter routes), charge ALL
+            # surviving tokens in ``messages[0:]`` rather than only
+            # ``messages[earliest_victim:]``. When
+            # ``measured_conversation_tokens`` (actual wire prompt growth above
+            # the static turn-1 prefix) is supplied, floor surviving rewrite
+            # tokens with it so hidden server-retained thinking tokens (e.g.
+            # Anthropic ``clear_thinking_20251015`` with ``keep="all"``) are
+            # not ignored.
+            earliest_victim = victim_indices[0]
+            image_tok = _economic_image_token_estimate(model)
+            freed_image_tokens = stale_images * image_tok
+            if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
+                surviving_rewrite_tokens = 0
+                freed_read_text_tokens = 0
+                for idx in range(len(messages)):
+                    msg_tokens = estimate_tokens(messages[idx])
+                    stale_img_here = stale_image_counts.get(idx, 0)
+                    total_img_here = sum(
+                        1 for block in messages[idx].content if isinstance(block, ImageContent)
+                    )
+                    surviving_img_here = max(0, total_img_here - stale_img_here)
+                    # ``estimate_tokens`` prices every image at flat
+                    # ``IMAGE_TOKEN_ESTIMATE``; strip that flat charge to
+                    # isolate text tokens, then re-add only surviving images at
+                    # the route-calibrated ``image_tok`` rate so OpenAI's lower
+                    # image cost neither leaves phantom freed tokens nor
+                    # collapses ``wire_surviving_floor`` below.
+                    text_tokens_here = max(0, msg_tokens - total_img_here * IMAGE_TOKEN_ESTIMATE)
+                    if idx in read_indices:
+                        # Superseded reads are completely blanked to
+                        # ``SUPERSEDED_NOTICE`` (both images and text removed).
+                        freed_read_text_tokens += text_tokens_here
+                        continue
+                    surviving_rewrite_tokens += text_tokens_here + surviving_img_here * image_tok
+                if (
+                    isinstance(measured_conversation_tokens, int)
+                    and not isinstance(measured_conversation_tokens, bool)
+                    and measured_conversation_tokens > 0
+                ):
+                    wire_surviving_floor = max(
+                        0,
+                        measured_conversation_tokens - freed_image_tokens - freed_read_text_tokens,
+                    )
+                    surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
+                write_to_read = 1.0 / cache_read_to_write_ratio
+                breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
+                if breakeven_turns <= econ_max_breakeven:
+                    return "stale_frames_economic", {
+                        "stale_frames": stale_images,
+                        "freed_image_tokens": freed_image_tokens,
+                        "surviving_rewrite_tokens": surviving_rewrite_tokens,
+                        "breakeven_turns_x100": int(round(breakeven_turns * 100)),
+                        "earliest_victim": earliest_victim,
+                    }
     if stale_images:
         images = sum(
             1
@@ -1755,11 +1824,17 @@ def stale_flush_due(
         reason ``"stale_frames"``);
     (b) economic breakeven (reason ``"stale_frames_economic"``): when
         ``cache_read_to_write_ratio`` is in ``(0.0, 1.0]``, stale images >=
-        :data:`STALE_FLUSH_ECONOMIC_MIN_FRAMES`, freed image tokens >=
+        :data:`STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES` (on routes with
+        ``context_window >= 400_000`` and ``cache_read_to_write_ratio <= 0.10``)
+        or :data:`STALE_FLUSH_ECONOMIC_MIN_FRAMES` (otherwise), freed image
+        tokens (using :data:`OPENAI_IMAGE_TOKEN_ESTIMATE` on OpenAI routes and
+        :data:`IMAGE_TOKEN_ESTIMATE` elsewhere) >=
         :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS`, and rewriting all
         surviving uncached conversation tokens (floored by
         ``measured_conversation_tokens`` minus freed tokens when supplied)
-        repays within :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` turns;
+        repays within :data:`STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS`
+        (large-window high-discount) or
+        :data:`STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS` (default) turns;
     (c) images in the request >= min(provider limit - margin,
         ``max_request_images``), where the provider limit is
         :func:`provider_image_limit` of ``(context_window, model)`` and
