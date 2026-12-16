@@ -269,6 +269,8 @@ def _cmd_permissions(args: argparse.Namespace) -> int:
 def _cmd_observe(args: argparse.Namespace) -> int:
     import asyncio
 
+    from pydantic import ValidationError
+
     from local_operator.computer_use.backend import (
         ComputerHostClient,
         ComputerHostError,
@@ -279,7 +281,11 @@ def _cmd_observe(args: argparse.Namespace) -> int:
     from local_operator.computer_use.tool import format_ax_tree
 
     policy = ComputerPolicyStore()
-    target = Target(app_id=args.app, window_id=getattr(args, "window", None))
+    try:
+        target = Target(app_id=args.app, window_id=getattr(args, "window", None))
+    except ValidationError as exc:
+        print(f"Invalid target: {exc}", file=sys.stderr)
+        return 2
     decision = policy.evaluate_target(target, session_id="cli-observe")
     if not decision.allowed:
         print(f"Policy denied: {decision.reason}", file=sys.stderr)
@@ -334,6 +340,8 @@ def _cmd_observe(args: argparse.Namespace) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     import asyncio
 
+    from pydantic import ValidationError
+
     from local_operator.computer_use.backend import (
         ComputerHostClient,
         ComputerHostError,
@@ -343,7 +351,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from local_operator.computer_use.protocol import Target, validate_action
 
     policy = ComputerPolicyStore()
-    target = Target(app_id=args.app, window_id=getattr(args, "window", None))
+    try:
+        target = Target(app_id=args.app, window_id=getattr(args, "window", None))
+    except ValidationError as exc:
+        print(f"Invalid target: {exc}", file=sys.stderr)
+        return 2
     decision = policy.evaluate_target(target, session_id="cli-run")
     if not decision.allowed:
         print(f"Policy denied: {decision.reason}", file=sys.stderr)

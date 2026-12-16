@@ -114,16 +114,41 @@ def test_blocklist_routes_crud_v7_and_hard_denied_protection(
         ]
         assert r_add2.json()["result"]["count"] == 2
 
-        # 7. Hard-denied app cannot be removed via DELETE (HTTP 403 hard_denied_surface)
+        # 7. Hard-denied apps cannot be added via POST OR removed via DELETE (HTTP 403)
         for denied_app in (
             "com.1password.1password",
             "com.apple.systempreferences",
             "com.apple.keychainaccess",
             "com.apple.SecurityAgent",
         ):
+            r_add_hard = client.post(
+                "/v1/desktop/computer/blocklist",
+                json={"app_id": denied_app},
+            )
+            assert r_add_hard.status_code == 403
+            assert r_add_hard.json()["detail"]["code"] == "hard_denied_surface"
+
             r_hard = client.delete(f"/v1/desktop/computer/blocklist/{denied_app}")
             assert r_hard.status_code == 403
             assert r_hard.json()["detail"]["code"] == "hard_denied_surface"
+
+        # 7b. DELETE enforces V7 voice 403 and non-operator_ui 400 parity with POST (MINOR-1)
+        for voice_auth in ("voice", "voice_copilot"):
+            r_del_voice = client.delete(
+                f"/v1/desktop/computer/blocklist/com.example.Notes?authority={voice_auth}"
+            )
+            assert r_del_voice.status_code == 403
+            assert r_del_voice.json()["detail"]["code"] == "voice_policy_forbidden"
+        r_del_cli = client.delete(
+            "/v1/desktop/computer/blocklist/com.example.Notes?authority=operator_cli"
+        )
+        assert r_del_cli.status_code == 400
+        assert r_del_cli.json()["detail"]["code"] == "policy_denied"
+        # Entry is still intact after refused DELETEs
+        assert (
+            "com.example.notes"
+            in client.get("/v1/desktop/computer/blocklist").json()["result"]["blocked_apps"]
+        )
 
         # 8. Remove blocked app -> removed=True, second remove -> removed=False
         r_del1 = client.delete("/v1/desktop/computer/blocklist/com.example.Notes")
@@ -239,6 +264,76 @@ def test_approve_and_guide_compat_alias_refuses_hard_denied_apps_with_403(
     # Must NOT open guide or write policy file for hard-denied apps
     assert mock_host.guide_calls == []
     assert not ComputerPolicyStore(mock_host.config_root).policy_path.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_app",
+    [
+        "com.apple.SecurityAgent\x00",
+        "com.apple.SecurityAgent\n",
+        "com.example.Notes\r",
+        "com.example.Notes\x1f",
+        "com.example.Notes\x7f",
+        "   ",
+    ],
+)
+def test_approve_and_guide_rejects_control_char_and_blank_app_ids_with_400(
+    mock_host: MockComputerHostServer,
+    bad_app: str,
+) -> None:
+    """BLOCKER-1: control-char / NUL / blank app_ids fail with HTTP 400 before guidance."""
+    mock_host.permissions["accessibility"] = "denied"
+    app = _make_app(mock_host.config_root, control_key=mock_host.control_key)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/desktop/computer/permissions/approve-and-guide",
+            json={
+                "app_id": bad_app,
+                "session_id": "sess-bad-app",
+                "scope": "persistent",
+                "required_permissions": ["accessibility"],
+            },
+        )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["code"] == "invalid_request"
+    assert mock_host.guide_calls == []
+    assert not ComputerPolicyStore(mock_host.config_root).policy_path.exists()
+
+
+def test_permission_handoff_advertised_approve_and_guide_route_accepts_legacy_payload(
+    mock_host: MockComputerHostServer,
+) -> None:
+    """MAJOR-2: handoff approve_and_guide_route matches compat route accepting app_id/scope."""
+    from local_operator.computer_use.tool import _build_permission_handoff
+
+    handoff = _build_permission_handoff(
+        reason="os_permission_missing",
+        missing_permissions=["accessibility"],
+        app_id="com.example.Notes",
+        session_id="sess-legacy-wire",
+    )
+    assert handoff["guide_route"] == "/v1/desktop/computer/permissions/guide"
+    assert (
+        handoff["approve_and_guide_route"] == "/v1/desktop/computer/permissions/approve-and-guide"
+    )
+
+    mock_host.permissions["accessibility"] = "denied"
+    app = _make_app(mock_host.config_root, control_key=mock_host.control_key)
+    with TestClient(app) as client:
+        resp = client.post(
+            handoff["approve_and_guide_route"],
+            json={
+                "app_id": "com.example.Notes",
+                "session_id": "sess-legacy-wire",
+                "scope": "persistent",
+                "required_permissions": ["accessibility"],
+            },
+        )
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["approved"] is True
+    assert result["app_id"] == "com.example.notes"
+    assert result["guide_opened"] is True
 
 
 def test_approve_and_guide_compat_alias_guides_without_writing_app_approvals(

@@ -56,6 +56,7 @@ from local_operator.computer_use.policy import (
     VoicePolicyForbiddenError,
     is_hard_denied_app,
     normalize_app_id,
+    validate_app_id,
 )
 from local_operator.computer_use.protocol import ErrorCode, PermissionName
 from local_operator.computer_use.worker import (
@@ -232,8 +233,9 @@ async def add_computer_blocklist_app(
             detail={"code": "voice_policy_forbidden", "message": str(exc)},
         ) from exc
     except PolicyError as exc:
+        status_code = 403 if exc.code == ErrorCode.HARD_DENIED_SURFACE else 400
         raise HTTPException(
-            status_code=400,
+            status_code=status_code,
             detail={"code": exc.code.value, "message": str(exc)},
         ) from exc
 
@@ -255,13 +257,29 @@ async def add_computer_blocklist_app(
 async def remove_computer_blocklist_app(
     request: Request,
     app_id: str,
+    authority: str = Query(default="operator_ui"),
 ) -> CRUDResponse[dict[str, Any]]:
     """Remove an app ID from the user-configured Computer block list."""
     store = ComputerPolicyStore(_config_root(request))
     try:
+        # Preserve V7 403 parity with POST /v1/desktop/computer/blocklist.
+        normalized_authority = authority.strip().lower()
+        if normalized_authority == "voice" or normalized_authority.startswith("voice"):
+            raise VoicePolicyForbiddenError()
+        if authority != "operator_ui":
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                "desktop blocklist route only accepts authority='operator_ui', "
+                f"got {authority!r}",
+            )
         removed = store.unblock_app(app_id, authority="operator_ui")
         blocked = store.list_blocked_apps()
         norm = normalize_app_id(app_id)
+    except VoicePolicyForbiddenError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "voice_policy_forbidden", "message": str(exc)},
+        ) from exc
     except PolicyError as exc:
         status_code = 403 if exc.code == ErrorCode.HARD_DENIED_SURFACE else 400
         raise HTTPException(
@@ -426,7 +444,13 @@ async def approve_and_guide_computer_permissions(
     root = _config_root(request)
     resolved_app_id: str | None = None
     if body.app_id is not None:
-        norm_app = normalize_app_id(body.app_id)
+        try:
+            norm_app = validate_app_id(body.app_id)
+        except PolicyError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": exc.code.value, "message": str(exc)},
+            ) from exc
         if is_hard_denied_app(norm_app):
             raise HTTPException(
                 status_code=403,

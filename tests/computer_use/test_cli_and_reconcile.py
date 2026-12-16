@@ -71,12 +71,25 @@ def test_lop_computer_cli_status_blocklist_and_observe(
     assert computer_cli.main(args_obs) == 1
     assert "block list" in capsys.readouterr().err
 
-    # 5. Attempting to remove a hard-denied app fails with exit code 2
+    # 5. Attempting to add or remove a hard-denied app fails with exit code 2
+    args_add_hard = parser.parse_args(
+        ["computer", "blocklist", "add", "com.1password.1password", "--json"]
+    )
+    assert computer_cli.main(args_add_hard) == 2
+    assert "non-overridable" in capsys.readouterr().err
+
     args_rm_hard = parser.parse_args(
         ["computer", "blocklist", "remove", "com.1password.1password", "--json"]
     )
     assert computer_cli.main(args_rm_hard) == 2
     assert "non-overridable" in capsys.readouterr().err
+
+    # 5b. Observe with control-char / NUL app_id fails cleanly with exit code 2
+    args_obs_nul = parser.parse_args(
+        ["computer", "observe", "--app", "com.apple.securityagent\x00", "--json"]
+    )
+    assert computer_cli.main(args_obs_nul) == 2
+    assert "Invalid target" in capsys.readouterr().err
 
     # 6. `lop computer blocklist remove` restores blanket access
     args_rm = parser.parse_args(["computer", "blocklist", "remove", "com.example.Notes", "--json"])

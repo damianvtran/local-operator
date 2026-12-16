@@ -272,6 +272,29 @@ async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
             assert res_hard.details["code"] == "hard_denied_surface"
             assert "permission_handoff" not in res_hard.details
 
+        # 3b. Control-char / NUL suffixes cannot bypass hard-deny or user block list (BLOCKER-1)
+        obs_count_before = len(mock_host.requests)
+        for bad_app in (
+            "com.apple.securityagent\x00",
+            "com.apple.securityagent\n",
+            "com.example.Blocked\x00",
+            "com.example.Blocked\r",
+            "com.example.Notes\x1f",
+            "com.example.Notes\x7f",
+        ):
+            res_bad = await tool.execute(
+                "c-bad",
+                {"op": "observe", "app_id": bad_app, "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert res_bad.is_error is True, bad_app
+            assert res_bad.details is not None
+            assert res_bad.details["code"] == "invalid_request"
+            assert "permission_handoff" not in res_bad.details
+        assert len(mock_host.requests) == obs_count_before
+
         # 4. Companion returning policy_denied with legacy requires_approval emits NO handoff!
         mock_host.next_observe_error = (
             403,
@@ -316,7 +339,7 @@ async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
             "app_id": "com.example.Notes",
             "session_id": "sess-handoff",
             "guide_route": "/v1/desktop/computer/permissions/guide",
-            "approve_and_guide_route": "/v1/desktop/computer/permissions/guide",
+            "approve_and_guide_route": "/v1/desktop/computer/permissions/approve-and-guide",
             "wizard_command": "lop permissions wizard",
             "can_resume_after_grant": True,
         }

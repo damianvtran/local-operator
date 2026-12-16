@@ -70,6 +70,7 @@ from local_operator.computer_use.protocol import (
     Target,
     Tree,
     apply_tree_diff,
+    has_forbidden_app_id_chars,
     validate_action,
     validate_action_for_observation,
 )
@@ -429,12 +430,26 @@ def _effective_allowed_app_ids(
     if closure_allowed is None and param_allowed is None:
         return None
     if closure_allowed is not None and param_allowed is not None:
-        base = {normalize_app_id(item) for item in closure_allowed if item.strip()}
-        narrow = {normalize_app_id(item) for item in param_allowed if item.strip()}
+        base = {
+            normalize_app_id(item)
+            for item in closure_allowed
+            if not has_forbidden_app_id_chars(item) and item.strip()
+        }
+        narrow = {
+            normalize_app_id(item)
+            for item in param_allowed
+            if not has_forbidden_app_id_chars(item) and item.strip()
+        }
         return sorted(base & narrow)
     chosen = closure_allowed if closure_allowed is not None else param_allowed
     assert chosen is not None
-    return sorted({normalize_app_id(item) for item in chosen if item.strip()})
+    return sorted(
+        {
+            normalize_app_id(item)
+            for item in chosen
+            if not has_forbidden_app_id_chars(item) and item.strip()
+        }
+    )
 
 
 def _cache_merged_observation(
@@ -502,7 +517,7 @@ def _build_permission_handoff(
         "app_id": app_id,
         "session_id": session_id,
         "guide_route": "/v1/desktop/computer/permissions/guide",
-        "approve_and_guide_route": "/v1/desktop/computer/permissions/guide",
+        "approve_and_guide_route": "/v1/desktop/computer/permissions/approve-and-guide",
         "wizard_command": "lop permissions wizard",
         "can_resume_after_grant": True,
     }
@@ -672,7 +687,7 @@ def _check_policy_for_action(
         if isinstance(obs_target, Mapping):
             maybe_app = obs_target.get("app_id")
             if isinstance(maybe_app, str) and maybe_app.strip():
-                obs_app_id = maybe_app.strip()
+                obs_app_id = maybe_app
             maybe_win = obs_target.get("window_id")
             if isinstance(maybe_win, str) and maybe_win.strip():
                 obs_window_id = maybe_win.strip()
@@ -691,6 +706,13 @@ def _check_policy_for_action(
                             target_node = None
                         break
 
+    if target_app_id is not None and has_forbidden_app_id_chars(target_app_id):
+        return None, _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "app_id must not contain control characters, NUL bytes, "
+            "or invisible format characters.",
+        )
+
     # Anti-spoofing check: if caller supplies app_id AND cached observation names
     # a target app_id, they MUST match (fail closed).
     if (
@@ -707,7 +729,7 @@ def _check_policy_for_action(
         )
 
     resolved_app = (
-        target_app_id.strip() if isinstance(target_app_id, str) and target_app_id.strip() else None
+        target_app_id if isinstance(target_app_id, str) and target_app_id.strip() else None
     ) or obs_app_id
     if not resolved_app:
         return None, _error_result(
@@ -1183,6 +1205,12 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
         assert cached_frame is not None
         resolved_app = cached_frame.app_id or target_app
     else:
+        if params.app_id is not None and has_forbidden_app_id_chars(params.app_id):
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "app_id must not contain control characters, NUL bytes, "
+                "or invisible format characters.",
+            )
         # Enforce policy & anti-spoofing on cached frames too (fail-closed).
         if (
             params.app_id
@@ -1199,14 +1227,10 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 },
             )
         resolved_app = (
-            cached_frame.app_id.strip()
+            cached_frame.app_id
             if isinstance(cached_frame.app_id, str) and cached_frame.app_id.strip()
             else None
-        ) or (
-            params.app_id.strip()
-            if isinstance(params.app_id, str) and params.app_id.strip()
-            else None
-        )
+        ) or (params.app_id if isinstance(params.app_id, str) and params.app_id.strip() else None)
         if not resolved_app:
             return _error_result(
                 ErrorCode.POLICY_DENIED.value,

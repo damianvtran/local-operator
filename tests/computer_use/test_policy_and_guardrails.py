@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
@@ -963,3 +964,89 @@ async def test_minors_formatting_none_target_post_observe_policy_and_key_hardeni
         assert res_title.details["code"] == "hard_denied_surface"
     finally:
         await controller.dispose()
+
+
+def test_wave1_control_char_bypass_hard_deny_block_app_and_strict_version(
+    isolated_config_root: Path,
+) -> None:
+    """Regression coverage for BLOCKER-1, MAJOR-1, and MINOR-2."""
+    store = ComputerPolicyStore(isolated_config_root)
+    store.block_app("com.apple.iWork.Numbers", authority="operator_ui")
+
+    # BLOCKER-1: NUL, C0/DEL/C1 control chars, and invisible format chars fail closed
+    # across is_hard_denied_app(), Target, and ComputerPolicyStore.evaluate().
+    malicious_ids = (
+        "com.apple.securityagent\x00",
+        "com.apple.securityagent\n",
+        "com.apple.securityagent\r",
+        "com.apple.securityagent\x1f",
+        "com.apple.securityagent\x7f",
+        "com.apple.securityagent\u200b",
+        "com.apple.iwork.numbers\x00",
+        "com.apple.iwork.numbers\n",
+        "com.apple.iwork.numbers\r",
+        "com.apple.iwork.numbers\x1f",
+        "com.apple.iwork.numbers\x7f",
+        "com.bitwarden.desktop\x00",
+        "consent.exe\x00",
+        "   ",
+        "a" * 257,
+    )
+    for bad_id in malicious_ids:
+        assert is_hard_denied_app(bad_id) is True, bad_id
+        with pytest.raises(ValidationError):
+            Target(app_id=bad_id)
+        decision = store.evaluate(
+            bad_id,
+            session_id="s-sec",
+            allowed_app_ids=[bad_id, "com.apple.iwork.numbers"],
+        )
+        assert decision.allowed is False, bad_id
+        assert decision.code is ErrorCode.POLICY_DENIED, bad_id
+
+    # MAJOR-1: block_app() refuses hard-denied apps with HARD_DENIED_SURFACE
+    for denied in (
+        "com.1password.1password",
+        "com.apple.SecurityAgent",
+        "com.apple.systemsettings",
+        "com.local-operator.computer",
+    ):
+        with pytest.raises(PolicyError) as exc_info:
+            store.block_app(denied, authority="operator_ui")
+        assert exc_info.value.code is ErrorCode.HARD_DENIED_SURFACE
+    assert store.list_blocked_apps() == ["com.apple.iwork.numbers"]
+
+    # MAJOR-1: legacy v1 denied_apps containing hard-denied entries are filtered
+    # from list_blocked_apps() while remaining unconditionally enforced.
+    store.policy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "denied_apps": [
+                    "Com.Example.BlockedLegacy",
+                    "com.1password.1password",
+                    "com.apple.SecurityAgent",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert store.list_blocked_apps() == ["com.example.blockedlegacy"]
+    d_hard = store.evaluate("com.1password.1password", session_id="s-sec")
+    assert d_hard.allowed is False
+    assert d_hard.code is ErrorCode.HARD_DENIED_SURFACE
+
+    # MINOR-2: boolean version (e.g. {"version": true}) fails closed as corrupt policy
+    for bad_payload in (
+        {"version": True, "blocked_apps": []},
+        {"version": False, "blocked_apps": []},
+        {"version": "2", "blocked_apps": []},
+        {"version": 2, "blocked_apps": ["com.example.notes\x00"]},
+    ):
+        store.policy_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(PolicyError) as bad_pol_exc:
+            store.list_blocked_apps()
+        assert bad_pol_exc.value.code is ErrorCode.POLICY_DENIED
+        d_corrupt = store.evaluate("com.example.Notes", session_id="s-sec")
+        assert d_corrupt.allowed is False
+        assert d_corrupt.code is ErrorCode.POLICY_DENIED

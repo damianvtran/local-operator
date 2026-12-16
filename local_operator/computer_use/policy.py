@@ -33,9 +33,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from local_operator.computer_use.protocol import ErrorCode, Node, Target
+from local_operator.computer_use.protocol import (
+    ErrorCode,
+    Node,
+    Target,
+    has_forbidden_app_id_chars,
+)
 from local_operator.paths import config_dir
 
 POLICY_FILENAME = "computer-use-policy.json"
@@ -178,17 +183,22 @@ def _validate_operator_authority(authority: str) -> None:
         )
 
 
-def _validate_app_id(app_id: str) -> str:
-    """Validate and normalize an application identifier for the user block list."""
+def validate_app_id(app_id: str) -> str:
+    """Validate and normalize an application identifier."""
     if not isinstance(app_id, str):
         raise PolicyError(
             ErrorCode.INVALID_REQUEST,
             "app_id must be a non-empty string",
         )
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in app_id):
+    if has_forbidden_app_id_chars(app_id):
         raise PolicyError(
             ErrorCode.INVALID_REQUEST,
-            "app_id must not contain control characters or NUL bytes",
+            "app_id must not contain control characters, NUL bytes, or invisible format characters",
+        )
+    if len(app_id) > MAX_APP_ID_LENGTH:
+        raise PolicyError(
+            ErrorCode.INVALID_REQUEST,
+            f"app_id exceeds maximum length of {MAX_APP_ID_LENGTH} characters",
         )
     norm = normalize_app_id(app_id)
     if not norm:
@@ -204,8 +214,22 @@ def _validate_app_id(app_id: str) -> str:
     return norm
 
 
+_validate_app_id = validate_app_id
+
+
 def is_hard_denied_app(app_id: str) -> bool:
-    """Return True if ``app_id`` is on the non-overridable security deny-list."""
+    """Return True if ``app_id`` is on the non-overridable security deny-list.
+
+    Fails closed (returns ``True``) for non-strings, empty/oversized IDs, or
+    identifiers containing control characters, NUL bytes, or invisible format
+    characters so malformed inputs can never bypass deny-list matching.
+    """
+    if (
+        not isinstance(app_id, str)
+        or has_forbidden_app_id_chars(app_id)
+        or len(app_id) > MAX_APP_ID_LENGTH
+    ):
+        return True
     norm = normalize_app_id(app_id)
     if not norm:
         return True
@@ -249,6 +273,26 @@ class PolicyFile(BaseModel):
     version: Literal[1, 2] = 2
     blocked_apps: list[str] = Field(default_factory=list)
     denied_apps: list[str] = Field(default_factory=list)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _validate_strict_version(cls, value: Any) -> Any:
+        # Reject booleans (True/False coerce to 1/0 under non-strict Literal)
+        # and non-integer representations so corrupt policy files fail closed.
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (1, 2):
+            raise ValueError(f"policy version must be integer 1 or 2, got {value!r}")
+        return value
+
+    @field_validator("blocked_apps", "denied_apps")
+    @classmethod
+    def _reject_malformed_app_entries(cls, entries: list[str]) -> list[str]:
+        for item in entries:
+            if has_forbidden_app_id_chars(item) or len(item) > MAX_APP_ID_LENGTH:
+                raise ValueError(
+                    f"policy entry {item!r} contains forbidden characters "
+                    f"or exceeds {MAX_APP_ID_LENGTH} characters"
+                )
+        return entries
 
 
 @dataclass(frozen=True)
@@ -407,7 +451,10 @@ class ComputerPolicyStore:
         merged: set[str] = set()
         for item in (*policy.blocked_apps, *policy.denied_apps):
             norm = normalize_app_id(item)
-            if norm:
+            # Filter out built-in hard-denied entries (e.g. from legacy v1
+            # denied_apps) so they cannot stay trapped in the user-removable
+            # block list; hard-denied apps remain unconditionally enforced.
+            if norm and not is_hard_denied_app(norm):
                 merged.add(norm)
         return sorted(merged)
 
@@ -421,7 +468,13 @@ class ComputerPolicyStore:
     def block_app(self, app_id: str, *, authority: str = "operator_ui") -> list[str]:
         """Add ``app_id`` to the user-configured block list and persist v2 policy."""
         _validate_operator_authority(authority)
-        norm = _validate_app_id(app_id)
+        norm = validate_app_id(app_id)
+        if is_hard_denied_app(norm):
+            raise PolicyError(
+                ErrorCode.HARD_DENIED_SURFACE,
+                f"application {app_id!r} is already blocked by the non-overridable "
+                "security deny-list.",
+            )
         current = self.list_blocked_apps()
         updated = sorted(set(current) | {norm})
         self._write_blocked_apps(updated)
@@ -435,7 +488,7 @@ class ComputerPolicyStore:
         Returns ``True`` if an entry was removed, else ``False``.
         """
         _validate_operator_authority(authority)
-        norm = _validate_app_id(app_id)
+        norm = validate_app_id(app_id)
         if is_hard_denied_app(norm):
             raise PolicyError(
                 ErrorCode.HARD_DENIED_SURFACE,
@@ -464,13 +517,15 @@ class ComputerPolicyStore:
 
         Evaluation order (fail-closed at every security layer):
         1. Active Secure Input -> ``SECURE_INPUT_ACTIVE``
-        2. Built-in hard security deny-list app -> ``HARD_DENIED_SURFACE``
-        3. Protected OS security/consent window title -> ``HARD_DENIED_SURFACE``
-        4. Password / redacted AX node -> ``HARD_DENIED_SURFACE``
-        5. Corrupt or symlinked policy file -> ``POLICY_DENIED``
-        6. User-configured block list -> ``POLICY_DENIED`` (``blocked_by_user=True``)
-        7. Narrowing ``allowed_app_ids`` scope -> ``POLICY_DENIED``
-        8. Otherwise -> allowed (blanket access once OS permissions are granted)
+        2. Malformed target ``app_id`` (control/NUL/invisible chars, empty,
+           oversized) -> ``POLICY_DENIED``
+        3. Built-in hard security deny-list app -> ``HARD_DENIED_SURFACE``
+        4. Protected OS security/consent window title -> ``HARD_DENIED_SURFACE``
+        5. Password / redacted AX node -> ``HARD_DENIED_SURFACE``
+        6. Corrupt or symlinked policy file -> ``POLICY_DENIED``
+        7. User-configured block list -> ``POLICY_DENIED`` (``blocked_by_user=True``)
+        8. Narrowing ``allowed_app_ids`` scope -> ``POLICY_DENIED``
+        9. Otherwise -> allowed (blanket access once OS permissions are granted)
         """
         del session_id, now
         raw_app_id = target.app_id if isinstance(target, Target) else str(target)
@@ -484,6 +539,16 @@ class ComputerPolicyStore:
                     "Secure Input is active (password or sensitive field); "
                     "desktop input refused."
                 ),
+                app_id=norm_app,
+            )
+
+        try:
+            norm_app = validate_app_id(raw_app_id)
+        except PolicyError as exc:
+            return PolicyDecision(
+                allowed=False,
+                code=ErrorCode.POLICY_DENIED,
+                reason=f"invalid target application identifier: {exc.message}",
                 app_id=norm_app,
             )
 
@@ -539,7 +604,14 @@ class ComputerPolicyStore:
 
         # Narrowing filter: `app_ids` can only restrict, NEVER override denials.
         if allowed_app_ids is not None:
-            narrowed = {normalize_app_id(item) for item in allowed_app_ids if item.strip()}
+            narrowed = {
+                normalize_app_id(item)
+                for item in allowed_app_ids
+                if isinstance(item, str)
+                and not has_forbidden_app_id_chars(item)
+                and len(item) <= MAX_APP_ID_LENGTH
+                and item.strip()
+            }
             if norm_app not in narrowed:
                 return PolicyDecision(
                     allowed=False,
@@ -579,4 +651,5 @@ __all__ = [
     "is_hard_denied_node",
     "is_hard_denied_window_title",
     "normalize_app_id",
+    "validate_app_id",
 ]
