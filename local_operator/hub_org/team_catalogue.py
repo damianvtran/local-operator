@@ -36,6 +36,10 @@ def desktop_login(store: Any | None) -> Iterator[None]:
     """Use the desktop's live login choice through gate refresh and actual delivery."""
     token = el._desktop_store.set(store)
     try:
+        # A new /me can precede a preference edit (or need none). Do this
+        # before either cadence reads the gate, even when the old list is empty.
+        if store is not None:
+            el.refresh_displayed_login(store)
         yield
     finally:
         el._desktop_store.reset(token)

@@ -417,6 +417,40 @@ def _fetch_memberships(config_dir: Path, base_url: str) -> tuple[str | None, lis
     return account_id, client.list_memberships()
 
 
+def refresh_displayed_login(store: Any) -> None:
+    """A fresh membership record is only fresh for the person who fetched it."""
+    account = store.displayed_oauth_account("radient")
+    if not account:
+        return
+    root = store.db_path.parent
+    base = _configured_base_url(root)
+
+    def matches() -> bool:
+        data = read_record(root) or {}
+        return (data.get("base_url"), data.get("account_id")) == (base, account)
+
+    if not matches():
+        with refresh_lock(root) as held:
+            if held and not matches():
+                selected = person_client(root, base)
+                if selected is None or selected[1] != account:
+                    return
+
+                def current() -> bool:
+                    return (
+                        _configured_base_url(root) == base
+                        and store.displayed_oauth_account("radient") == account
+                    )
+
+                # Recheck even a refused GET before publishing: the display
+                # may have changed again while the request was in flight.
+                if current():
+                    with contextlib.suppress(PermissionError):
+                        refresh_memberships_locked(
+                            root, boundary="desktop-login", selected=selected, admit=current
+                        )
+
+
 def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:
     refresh_memberships_locked(config_dir, boundary=boundary)
     return eligible_orgs(config_dir)
@@ -444,9 +478,27 @@ def refresh_memberships_locked(
         )
     except Exception as exc:  # noqa: BLE001 - classified below, never re-raised
         status, _code = _api_error_status(exc)
+
+        def bind_failure(data: dict[str, Any]) -> None:
+            # Backoff/refusal belongs to the newly verified login. Never leave
+            # the previous person's memberships open or retry on every poll.
+            if boundary == "desktop-login" and selected is not None:
+                data.update(
+                    base_url=base_url,
+                    account_id=selected[1],
+                    orgs=[],
+                    checked_at=None,
+                    seen={},
+                    next_catalogue_at={},
+                    last_enrol={},
+                )
+                for key in _CATALOGUE_KEYS:
+                    data.pop(key, None)
+
         if status in (401, 403):
             # The hub refused this person outright: close the gate now.
             def _close(data: dict[str, Any]) -> None:
+                bind_failure(data)
                 data.update(base_url=base_url, checked_at=now, orgs=[], last_error_at=None)
                 for key in _CATALOGUE_KEYS:
                     data.pop(key, None)
@@ -455,6 +507,7 @@ def refresh_memberships_locked(
         else:
 
             def _mark_failed(data: dict[str, Any]) -> None:
+                bind_failure(data)
                 data["last_error_at"] = now
 
             update_record(config_dir, _mark_failed, guard=admit)

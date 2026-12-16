@@ -44,6 +44,7 @@ the batch.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -58,6 +59,7 @@ from local_operator.hub_org.catalogue import (
 )
 
 if TYPE_CHECKING:
+    from local_operator.hub_org.settings import TeamSubscription
     from local_operator.hub_org.team_dependencies import PreparedTeams
 
 logger = logging.getLogger(__name__)
@@ -135,6 +137,7 @@ class _Run:
         self.prepared_teams: PreparedTeams | None = None
         self.pinned = False
         self.automatic_subscribe: bool | None = None
+        self.automatic_binding: str | None = None
         if agent_registry is None:
             from local_operator.agents import AgentRegistry
 
@@ -209,7 +212,7 @@ def _pull_agent(run: _Run, item: CatalogueItem) -> PullOutcome:
 
         extra["timeout"] = REQUEST_TIMEOUT
     if run.automatic_subscribe is not None:
-        extra["before_stamp"] = lambda local_id: _initial_link(run, item, local_id, "pull")
+        extra["register_agent"] = lambda local_id: _initial_link(run, item, local_id, "pull")
     if run.ctx.admit is not None:
         extra["admit"] = run.ctx.admit
     if run.pinned:
@@ -376,13 +379,82 @@ def _same(kind: str, local: dict[str, Any], remote: dict[str, Any]) -> bool:
     return fingerprint(kind, local) == fingerprint(kind, remote)  # type: ignore[arg-type]
 
 
+def _agent_generation(agents: Any, local_id: str) -> list[int]:
+    # A stamp atomically replaces agent.yml. Even if a later edit removes
+    # every Hub tag and restores identical text, it isn't the pre-stamp file.
+    metadata = (agents.agents_dir / local_id / "agent.yml").lstat()
+    return [metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mtime_ns]
+
+
+def recover_agent_stamps(
+    config_dir: Path, ref: TeamSubscription, *, admit: Callable[[], bool], deferred: set[str]
+) -> set[str]:
+    """Finish only interrupted registrations, never infer one from a missing tag."""
+    from local_operator.agents import AgentRegistry, hub_origin
+    from local_operator.config import read_config_values
+    from local_operator.config_writer import config_write_lock
+    from local_operator.definition_transaction import definition_lock
+    from local_operator.hub_sync import policies
+    from local_operator.hub_sync import provenance as prov
+    from local_operator.hub_sync.identity import link_origin
+
+    directory = prov.hub_root(config_dir) / "pending-agent-stamps"
+    binding = ref.binding_key()
+    failed: set[str] = set()
+    for path in directory.glob(f"{binding}-*.json"):
+        with definition_lock(config_dir), config_write_lock(config_dir):
+            if not admit():
+                raise PermissionError("the signed-in Team account or subscription changed")
+            prov._refuse_links(path)
+            pending = json.loads(path.read_text(encoding="utf-8"))
+            record = prov.read_baseline(config_dir, "agent", pending["local_id"])
+            if record is None:
+                # A stop before baseline publication leaves an ordinary
+                # unlinked import. Its next adoption starts from scratch.
+                if not prov.baseline_path(config_dir, "agent", pending["local_id"]).exists():
+                    path.unlink()
+                continue
+            if record.hub_id in deferred:
+                continue
+            identity = record.identity
+            if (
+                identity is None
+                or path.name != f"{binding}-{identity.link_id}.json"
+                or identity
+                != prov.link_identity(
+                    "agent",
+                    record.local_id,
+                    record.hub_id,
+                    origin=link_origin(ref.base_url, "org", ref.tenant_id),
+                )
+                or pending["recorded_at"] != record.recorded_at
+            ):
+                continue
+            try:
+                agents = AgentRegistry(config_dir)
+                if _agent_generation(agents, record.local_id) == pending["generation"]:
+                    agent = agents.get_agent(record.local_id)
+                    if hub_origin(agent) is None:
+                        values = read_config_values(config_dir) or {}
+                        if policies.stored_link_policy(values, identity.link_id) is None:
+                            raise ValueError("missing private agent import policy")
+                        stamped = agents._stamp_hub_provenance(agent, record.hub_id)
+                        if hub_origin(stamped) != record.hub_id:
+                            raise ValueError("agent registration did not publish its Hub tag")
+                path.unlink()
+            except Exception:  # noqa: BLE001 - retain the proof and retry this item only
+                logger.debug("agent registration not yet complete", exc_info=True)
+                failed.add(record.hub_id)
+    return failed
+
+
 def _initial_link(
     run: _Run,
     item: CatalogueItem,
     local_id: str,
     recorded_by: str,
     baseline: dict[str, Any] | None = None,
-) -> None:
+) -> Any:
     """Publish a private agent/team link only after its policy is durable.
 
     Neither a post-install PATCH nor a creation default is sufficient: a crash
@@ -390,6 +462,7 @@ def _initial_link(
     failed policy write instead leaves an unlinked local copy for the retry.
     """
     from local_operator.config_writer import config_write_lock
+    from local_operator.definition_transaction import definition_lock
     from local_operator.hub_sync import policies
     from local_operator.hub_sync import provenance as prov
 
@@ -402,7 +475,7 @@ def _initial_link(
     if identity is None or run.automatic_subscribe is None:
         raise ValueError("cannot confirm the private import origin and policy")
     record = prov.make_record(item.kind, local_id, item.hub_id, run.tenant, fields, recorded_by)
-    with config_write_lock(run.config_dir):
+    with definition_lock(run.config_dir), config_write_lock(run.config_dir):
         run.ctx.require_admission(policy_commit=True)
         if prov.read_baseline(run.config_dir, item.kind, local_id) is not None:
             raise ValueError("the local item is already linked")
@@ -411,10 +484,36 @@ def _initial_link(
         )
         if snapshot.policy.subscribe != run.automatic_subscribe or snapshot.policy.auto_push:
             raise ValueError("existing link policy differs from the requested import")
+        pending = None
+        if item.kind == "agent":
+            # The runner discovers agents by tag, but the catalogue trusts
+            # the baseline. Publish replay proof BEFORE those can disagree.
+            pending = (
+                prov.hub_root(run.config_dir)
+                / "pending-agent-stamps"
+                / f"{run.automatic_binding}-{identity.link_id}.json"
+            )
+            prov._refuse_links(pending)
+            prov._atomic_write(
+                pending,
+                {
+                    "local_id": local_id,
+                    "recorded_at": record.recorded_at,
+                    "generation": _agent_generation(run.agents, local_id),
+                },
+            )
         prov.write_baseline(
             run.config_dir,
             replace(record, identity=identity, legacy_subscribe_hint=run.automatic_subscribe),
         )
+        if pending is not None:
+            from local_operator.agents import hub_origin
+
+            stamped = run.agents._stamp_hub_provenance(run.agents.get_agent(local_id), item.hub_id)
+            if hub_origin(stamped) != item.hub_id:
+                raise ValueError("agent registration did not publish its Hub tag")
+            pending.unlink()
+            return stamped
 
 
 def _link_row(
@@ -443,8 +542,6 @@ def _link_row(
     run.ctx.require_admission()
     if run.automatic_subscribe is not None:
         _initial_link(run, item, local_id, recorded_by, baseline)
-        if item.kind == "agent":
-            run.agents._stamp_hub_provenance(run.agents.get_agent(local_id), item.hub_id)
         return
     if item.kind == "agent":
         agent = run.agents.get_agent(local_id)
@@ -784,7 +881,7 @@ def pull_all(
     *,
     kinds: Sequence[str] = ("agent", "skill", "team"),
     names: Sequence[str] | None = None,
-    automatic: bool = False,
+    automatic: TeamSubscription | None = None,
     subscribe: bool = True,
     auto_push: bool = False,
     on_conflict: OnConflict = "adopt-link",
@@ -840,6 +937,7 @@ def pull_all(
         if auto_push or on_conflict != "adopt-link" or admit is None or policy_commit_admit is None:
             raise ValueError("automatic imports require a guarded, download-only pull")
         run.automatic_subscribe = subscribe
+        run.automatic_binding = automatic.binding_key()
     run.prepared_teams = prepared_teams
     run.pinned = planned_items is not None
     if prepared_teams is None and "skill" in kinds and (admit is None or admit()):

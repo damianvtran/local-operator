@@ -272,6 +272,19 @@ def _enrol_kind(
         for row in rows
         if row["id"] not in seen and now >= (retries.get(row["id"]) or {}).get("after", 0)
     }
+    # A team's required agent may have become locally present just before
+    # its registration stopped, so the next roster plan won't request it.
+    unfinished: set[str] = set()
+    if kind == "agent" or (kind == "team" and not choices["agent"]):
+        from local_operator.hub_org.pull import recover_agent_stamps
+
+        agent_retries = (record.get("agent_pull_retries") or {}).get(tenant) or {}
+        unfinished = recover_agent_stamps(
+            config_dir,
+            ref,
+            admit=lambda: admitted(local_only=True),
+            deferred={key for key, value in agent_retries.items() if now < value.get("after", 0)},
+        )
     if not due_ids or not admitted():
         return next_at
 
@@ -284,6 +297,8 @@ def _enrol_kind(
     # evidence of delivery. Only confirmed outcomes can advance `seen`.
     outcomes: dict[str, str] = {item.hub_id: item.local for item in due}
     outcomes.update({item.hub_id: "failed" for item in wanted})
+    if kind == "agent":
+        outcomes.update({hub_id: "failed" for hub_id in unfinished & due_ids})
     dependencies: set[str] = set()
     if wanted:
         prepared = None
@@ -320,7 +335,7 @@ def _enrol_kind(
             client=client,
             allow_llm=False,
             on_conflict="adopt-link",
-            automatic=True,
+            automatic=ref,
             subscribe=choices["subscribe"],
             auto_push=False,
             prepared_teams=prepared,

@@ -45,6 +45,8 @@ class TeamHub:
         self.agent_archives: list[str] = []
         self.agents: dict[str, dict[str, Any]] = {}
         self.fail_membership_at: set[int] = set()
+        self.nonmembers: set[str] = set()
+        self.skill_downloads: list[tuple[str, str]] = []
         self.detail_pause: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self.skills: dict[str, dict[str, Any]] = {}
         self.teams: dict[str, dict[str, Any]] = {}
@@ -63,6 +65,8 @@ class TeamHub:
                     entered, release = self.detail_pause[path]
                     entered.set()
                     await release.wait()
+                if bearer[-1] in self.nonmembers:
+                    return {"result": {"memberships": []}}
                 if self.calls.count(path) in self.fail_membership_at:
                     return JSONResponse({"code": "temporarily_unavailable"}, status_code=503)
                 return {
@@ -84,6 +88,7 @@ class TeamHub:
                     }
                 }
             if path.startswith("skills/") and (skill_id := path.split("/", 1)[1]) in self.skills:
+                self.skill_downloads.append((skill_id, bearer))
                 if skill_id in self.detail_pause:
                     entered, release = self.detail_pause[skill_id]
                     entered.set()
@@ -304,18 +309,26 @@ async def test_auto_sync_selection_is_private_strict_and_legacy_compatible(
                 path, json={**change, "payload": {**change["payload"], "agent": True}}
             )
             assert conflict.status_code == 409
-            stale = await client.post(
-                path,
-                json={
-                    **change,
-                    "request_id": request_id(),
-                    "payload": {**skills, "agent": True, "expected": skills},
-                },
-            )
-            assert stale.status_code == 409
-            assert stale.json()["detail"]["code"] == "org_auto_sync_changed"
+            stale = {
+                **change,
+                "request_id": request_id(),
+                "payload": {**skills, "agent": True, "expected": skills},
+            }
+
+            async def assert_changed():
+                response = await client.post(path, json=stale)
+                assert response.status_code == 409
+                assert response.json()["detail"]["code"] == "org_auto_sync_changed"
+
+            await assert_changed()
+            await assert_changed()  # Lost 409: replay the refusal, not an unresolved claim.
             assert await data(get) == {**skills, "team": True}
             assert len(wakes) == 2
+            # The request is spent even if another writer restores its expected values.
+            await data(_set(False))
+            await assert_changed()
+            assert await data(get) == skills and len(wakes) == 2
+            await data(_set(True))
 
             # The displayed account can change while the network verdict is in flight.
             entered, release = stub.detail_pause["me/memberships"] = (
@@ -1151,6 +1164,108 @@ async def test_exact_private_resubscribe_rechecks_authority_after_waiting_for_co
             store.close()
 
 
+@pytest.mark.parametrize(
+    "case", ["member", "empty", "empty-timer", "off", "switched-back", "transient"]
+)
+async def test_displayed_login_change_refreshes_fresh_gate_without_an_edit(
+    headless_tui_env, monkeypatch, case
+) -> None:
+    from local_operator.hub_org import enrol
+
+    root = headless_tui_env
+    stub = TeamHub()
+    stub.teams.clear()
+    if case.startswith("empty"):
+        stub.nonmembers.add("a")
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    loop = asyncio.get_running_loop()
+    completed = asyncio.Event()
+    sync = enrol.sync_new_teams
+
+    def observe(config_dir):
+        try:
+            return sync(config_dir)
+        finally:
+            loop.call_soon_threadsafe(completed.set)
+
+    monkeypatch.setattr(enrol, "sync_new_teams", observe)
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        monkeypatch.setattr(desktop_radient, "base_url", lambda: hub)
+        async with (
+            serve(app) as desktop,
+            httpx.AsyncClient(
+                base_url=desktop, headers={"Authorization": "Bearer " + token}
+            ) as client,
+        ):
+            await client.get("/v1/auth/status")
+            store = app.state.desktop_auth.store
+            _login(store, "a")
+            _login(store, "b")
+            runner = app.state.hub_sync
+
+            async def show(account):
+                response = await client.post("/v1/desktop/radient", json={"operation": "account"})
+                assert response.json()["result"]["data"]["result"]["account"]["id"] == account
+
+            async def poll():
+                completed.clear()
+                runner._team_wake.set()
+                await asyncio.wait_for(completed.wait(), 5)
+
+            await show("a")
+            orgs = await asyncio.to_thread(el.refresh, root, boundary="test", force=True)
+            assert bool(orgs) == (not case.startswith("empty"))
+            await poll()
+            assert (el.read_record(root) or {})["account_id"] == "a"
+            off = {"team": False, "agent": False, "skill": False, "subscribe": True}
+            if case == "off":
+                TeamSubscription(hub, "b", T1).set_selection(root, off)
+            await show("b")
+            stub.add_skill(SKILL_ONE, "only-after-switch")
+            stub.calls.clear()
+            if case == "transient":
+                stub.fail_membership_at.add(1)
+                await poll()
+                await poll()
+                assert stub.calls == ["me/memberships"]
+                assert not el.eligible_orgs(root)  # A's prior grant is not B's fallback.
+                return
+            if case == "switched-back":
+                entered, release = stub.detail_pause["me/memberships"] = (
+                    asyncio.Event(),
+                    asyncio.Event(),
+                )
+                checking = asyncio.create_task(poll())
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    await show("a")
+                finally:
+                    release.set()
+                    await checking
+                assert (el.read_record(root) or {})["account_id"] == "a"
+                assert not stub.skill_downloads
+                return
+            # Both the minute check and the slow timer must notice the switch,
+            # including a previous empty gate. Only the first needs a new GET.
+            if case == "empty-timer":
+                await runner.tick(reason="timer")
+            else:
+                await poll()
+            assert (el.read_record(root) or {})["account_id"] == "b"
+            await poll()
+            assert stub.calls.count("me/memberships") == 1
+            if case == "off":
+                assert not any(path.startswith("tenants/") for path in stub.calls)
+                assert not stub.skill_downloads
+            else:
+                assert stub.skill_downloads == [(SKILL_ONE, "Bearer member-b")]
+                assert (root / "skills" / "only-after-switch" / "SKILL.md").is_file()
+
+
 async def test_dual_login_tracks_displayed_person_through_worker_and_lock(
     headless_tui_env, monkeypatch
 ) -> None:
@@ -1203,7 +1318,8 @@ async def test_dual_login_tracks_displayed_person_through_worker_and_lock(
                 assert (await client.post(path, json=_get(account=other))).status_code == 409
                 assert stub.calls == before
 
-            assert (await asyncio.to_thread(el.person_client, root))[1] == "a"
+            active = await asyncio.to_thread(el.person_client, root)
+            assert active is not None and active[1] == "a"
             get = {**_get(account="b"), "operation": "org_auto_sync.get"}
             off = {"team": False, "agent": False, "skill": False, "subscribe": False}
             assert (await client.post(path, json=get)).json()["result"]["data"] == off
@@ -1235,7 +1351,8 @@ async def test_dual_login_tracks_displayed_person_through_worker_and_lock(
             assert (el.read_record(root) or {})["account_id"] == "b"
             assert stub.team_reads[-1] == (TEAM_TWO, "Bearer member-b")
             assert TeamRegistry(root).get_team_by_name("next-crew") is not None
-            assert (await asyncio.to_thread(el.person_client, root))[1] == "a"
+            active = await asyncio.to_thread(el.person_client, root)
+            assert active is not None and active[1] == "a"
 
             # A demotion while the writer queues changes authority without deleting
             # either login. A stale preference must not land even in that gap.

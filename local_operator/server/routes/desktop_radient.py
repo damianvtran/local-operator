@@ -1574,8 +1574,10 @@ async def _org_team_subscription(
                 expected=body.payload.get("expected"),
                 admit=still_signed_in,
             )
-        except SelectionChanged as error:
-            raise _failure(409, "org_auto_sync_changed", REFUSAL_MESSAGE) from error
+        except SelectionChanged:
+            # A known no-write is terminal too. Finish the receipt before
+            # rendering the 409 so a lost response can never reapply this edit.
+            return {"conflict": "org_auto_sync_changed"}
         except PermissionError as error:
             raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE) from error
         if wake:
@@ -1598,6 +1600,8 @@ async def _org_team_subscription(
     if result.get("replayed") and not still_signed_in():
         raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
     if body.operation == "org_auto_sync.set":
+        if result.get("conflict") == "org_auto_sync_changed":
+            raise _failure(409, "org_auto_sync_changed", REFUSAL_MESSAGE)
         # The selection itself is the strict payload, even on receipt replay.
         return {key: result[key] for key in AUTO_SYNC_FIELDS}
     return result

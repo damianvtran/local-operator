@@ -7009,6 +7009,17 @@ class AuthStore:
                 return
         self._desktop_login.pop(provider, None)
 
+    def displayed_oauth_account(self, provider: str) -> str | None:
+        """Only a verified /me row still selected by live routing, never its fallback."""
+        shown = self._desktop_login.get(provider)
+        if shown is None:
+            return None
+        row = self.current_local_oauth_credential(provider, allow_refresh=True)
+        if row is None or (row.id, row.created_at) != shown:
+            return None
+        account = row.data.get("account_id")
+        return account if isinstance(account, str) and account else None
+
     def current_local_oauth_credential(
         self, provider: str, *, allow_refresh: bool = False
     ) -> StoredCredential | None:

@@ -94,6 +94,86 @@ def _detail(bundle, revision):
     }
 
 
+@pytest.mark.parametrize("mode", ["stop", "retry", "adopt", "roster", "removed"])
+async def test_interrupted_agent_stamp_is_recovered_only_while_pending(
+    headless_tui_env, monkeypatch, mode
+):
+    from local_operator.agents import AgentRegistry, hub_origin
+    from local_operator.hub_sync.check import list_links
+    from tests.unit.hub_org.test_pull import _local_agent
+
+    class Stop(BaseException):
+        pass
+
+    root = headless_tui_env
+    stub = TeamHub()
+    _add_role(stub)
+    roster = mode == "roster"
+    if roster:
+        stub.teams[TEAM_ONE]["manager"] = "review-pilot"
+    else:
+        stub.teams.clear()
+    if mode == "adopt":
+        _local_agent(AgentRegistry(root), "review-pilot", "My original instructions.")
+    original = AgentRegistry._stamp_hub_provenance
+
+    def fail(self, agent, hub_id):
+        if mode == "removed":
+            original(self, agent, hub_id)
+        if mode == "retry":
+            raise OSError("transient metadata error")
+        raise Stop
+
+    async with serve(stub.app) as upstream:
+        ref = await _member(root, monkeypatch, upstream)
+        subscribe = mode != "retry"
+        choices = {"team": roster, "agent": not roster, "skill": False, "subscribe": subscribe}
+        ref.set_selection(root, choices)
+        with monkeypatch.context() as m:
+            m.setattr(AgentRegistry, "_stamp_hub_provenance", fail)
+            if mode == "retry":
+                await asyncio.to_thread(enrol.sync_new_teams, root)
+                # Even a second failed attempt must not promote the mere
+                # existence of a baseline to a completed installation.
+                for failures in (1, 2):
+                    retry = (el.read_record(root) or {})["agent_pull_retries"][T1][ROLE_ONE]
+                    assert retry["failures"] == failures
+                    el.update_record(
+                        root, lambda data: data["agent_pull_retries"][T1][ROLE_ONE].update(after=0)
+                    )
+                    if failures == 1:
+                        await asyncio.to_thread(enrol.sync_new_teams, root)
+            else:
+                with pytest.raises(Stop):
+                    await asyncio.to_thread(enrol.sync_new_teams, root)
+        [record] = provenance.iter_baselines(root)
+        assert _stored(root, record).subscribe is subscribe
+        assert ROLE_ONE not in (el.read_record(root) or {}).get("seen", {}).get(T1, {}).get(
+            "agent", []
+        )
+        agents = AgentRegistry(root)
+        agent = agents.get_agent(record.local_id)
+        if mode == "removed":
+            assert hub_origin(agent) == ROLE_ONE
+            agents.save_agent(agent.model_copy(update={"tags": []}))
+        else:
+            assert hub_origin(agent) is None
+        agents.set_agent_system_prompt(agent.id, "Edited while interrupted.")
+        ref.set_selection(root, {**choices, "subscribe": not subscribe})
+        await asyncio.to_thread(enrol.sync_new_teams, root)
+        agents = AgentRegistry(root)
+        assert agents.get_agent_system_prompt(agent.id) == "Edited while interrupted."
+        assert _stored(root, record).subscribe is subscribe
+        assert hub_origin(agents.get_agent(agent.id)) == (None if mode == "removed" else ROLE_ONE)
+        assert [link.hub_id for link in list_links(agents, None)] == (
+            [] if mode == "removed" else [ROLE_ONE]
+        )
+        assert stub.agent_archives == [ROLE_ONE]
+        if not roster:
+            assert ROLE_ONE in (el.read_record(root) or {})["seen"][T1]["agent"]
+        assert not list((root / "hub" / "pending-agent-stamps").glob("*.json"))
+
+
 @pytest.mark.parametrize("subscribe", [False, True])
 async def test_policy_precedes_link_even_for_exact_roster(headless_tui_env, monkeypatch, subscribe):
     root = headless_tui_env
