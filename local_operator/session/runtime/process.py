@@ -6012,6 +6012,15 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             pass
         if getattr(handle, "_updating", "") or getattr(handle, "_retiring_cause", ""):
             continue
+        # The same owner-only cadence drains a second daemon handoff. An
+        # idle, already-attached composer may have no messages or frontend
+        # ticks at all after dictation. Never wake/engage it just to journal.
+        ingest: Callable[[], Awaitable[None]] | None = getattr(session, "ingest_stt_handoffs", None)
+        if ingest is not None:
+            try:
+                await ingest()
+            except Exception:  # noqa: BLE001 — never delay a real inbox on a bad sidecar
+                logger.warning("STT handoff failed; retrying next tick", exc_info=True)
         try:
             info = path.stat()
         except OSError:

@@ -518,24 +518,37 @@ async def test_the_cascade_route_records_the_envelope_provider_and_correlates(
                 }
             )
 
+    async def not_reached(*args, **kwargs):
+        pytest.fail("a signed-in successful Radient take must not reach the BYOK rung")
+
     monkeypatch.setattr(cascade, "RadientClient", FakeRadient)
-    store_override(FakeStore({"radient": "stub"}))
+    monkeypatch.setattr(cascade, "_run_elevenlabs_rung", not_reached)
+    store_override(FakeStore({"radient": "stub", "elevenlabs": "fallback"}))
     captured: list[Any] = []
     monkeypatch.setattr(
         "local_operator.server.utils.voice_spend.enqueue_channel_record",
         captured.append,
     )
 
+    from local_operator.session.channel_spend import read_pending_records
+
+    directory = app.state.config_manager.config_dir / "sessions" / "sess-qa-cascade"
+    directory.mkdir(parents=True)
     response = await test_app_client.post(
         "/v1/stt/transcriptions",
         files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
-        data={"session_id": "sess-qa-cascade"},
+        data={"session_id": "sess-qa-cascade", "composer": "true", "audio_duration_s": "56"},
     )
 
     assert response.status_code == 200, response.text
     assert response.json()["result"]["path"] == "provider_stt_radient"
     assert captured, "the route must record the hub's charge"
     record = captured[0]
+    assert response.json()["result"]["spend"] == record.to_details()
+    assert response.json()["result"]["stt_receipt_id"] is None
+    assert read_pending_records(directory)[0]["record"] == record.to_details()
+    assert record.record_id == "stt:qa-cascade-0001"
+    assert record.funding == "usage_based"
     assert record.provider == "elevenlabs", "Q3: the envelope's own provider field"
     assert record.units == 3.0 and record.unit == "seconds"
     assert record.amount_micro == 1000 and record.billing_basis == "billed"
@@ -644,3 +657,93 @@ async def test_paths_never_lists_groq_even_with_a_stored_groq_key(
     with_key = (await test_app_client.get("/v1/stt/paths")).json()
     assert with_key == baseline
     assert "groq" not in str(with_key).lower()
+    composer = (await test_app_client.get("/v1/stt/paths?composer=true")).json()["result"]
+    assert composer["path"] == "provider_stt_groq"
+    assert [rung["path"] for rung in composer["rungs"]][:4] == [
+        "provider_stt_radient",
+        "provider_stt_elevenlabs",
+        "provider_stt_openai",
+        "provider_stt_groq",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, model, payload, duration, units, micros",
+    [
+        ("elevenlabs", "scribe_v2", {}, "18", 18, 1000),
+        ("openai-key", "gpt-4o-transcribe", {"usage": {"seconds": 7}}, "18", 7, 700),
+        ("openai-key", "whisper-1", {"duration": 2.5}, "18", 2.5, 250),
+        ("groq", "whisper-large-v3-turbo", {}, "1.2", 10, 111),
+        ("elevenlabs", "scribe_v2", {}, "NaN", 0, None),
+        ("openai-key", "gpt-4o-transcribe", {"usage": {"seconds": 0}}, "18", 0, None),
+    ],
+)
+async def test_composer_prices_only_the_serving_byok_model(
+    test_app_client,
+    store_override,
+    elevenlabs_upstream,
+    monkeypatch,
+    key,
+    model,
+    payload,
+    duration,
+    units,
+    micros,
+) -> None:
+    from local_operator.stt import cascade, clients
+
+    def respond(request):
+        if model == "whisper-1" and b"gpt-4o-transcribe" in request["body"]:
+            return 404, {"error": {"code": "model_not_found"}}
+        return 200, {"text": "a draft", **payload}
+
+    upstream = elevenlabs_upstream(respond)
+    monkeypatch.setattr(clients, "OPENAI_STT_BASE_URL", upstream.base_url)
+    monkeypatch.setattr(cascade, "GROQ_STT_BASE_URL", upstream.base_url)
+    store_override(FakeStore({key: "synthetic"}))
+    response = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true", "audio_duration_s": duration, "amount_micro": "100000000"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    spend = result["spend"]
+    assert result["stt_receipt_id"] and not spend["session_id"]
+    assert spend["provider"] == key.removesuffix("-key")
+    assert (spend["model"], spend["funding"]) == (model, "api_key")
+    assert (spend["amount_micro"], spend["units"], spend["unit"]) == (micros, units, "seconds")
+    assert spend["billing_basis"] == ("estimated" if micros else "not_tracked")
+    assert spend["cost_source"] == ("catalogue" if micros else "none")
+
+
+@pytest.mark.asyncio
+async def test_composer_falls_forward_only_after_radient_fails(
+    test_app_client, store_override, elevenlabs_upstream, monkeypatch
+) -> None:
+    from local_operator.clients._http import APIError
+    from local_operator.stt import cascade
+
+    async def available(*args, **kwargs):
+        return True
+
+    async def refused(*args, **kwargs):
+        raise APIError("insufficient credits", status_code=402)
+
+    monkeypatch.setattr(cascade, "has_persisted_radient_credential", available)
+    monkeypatch.setattr(cascade, "_run_radient_rung", refused)
+    store_override(FakeStore({"elevenlabs": "synthetic"}))
+    elevenlabs_upstream(lambda request: (200, {"text": "fallback"}))
+    response = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true", "audio_duration_s": "9"},
+    )
+    result = response.json()["result"]
+    assert [(a["path"], a["outcome"]) for a in result["attempts"]] == [
+        ("provider_stt_radient", "failed"),
+        ("provider_stt_elevenlabs", "ok"),
+    ]
+    assert result["spend"]["amount_micro"] == 500
+    assert result["spend"]["funding"] == "api_key"

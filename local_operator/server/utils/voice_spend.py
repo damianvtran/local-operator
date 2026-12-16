@@ -13,12 +13,9 @@ operation lands these routes emit the way the design's fallback says:
    provider, model and time for the analytics retention window;
 2. when the session id names a LOCAL session directory, a marker line is
    appended to that directory's ``channel_pending.jsonl`` sidecar, which the
-   session's own fold reads when it publishes ``spend_channels`` and reports
-   as ``pending: {voice: pending_owner_append, ...}`` — the session's total on
-   every surface excludes the record, and the published object says why. The
-   marker is the copy the owning session is guaranteed to see; it stands even
-   when the mirror dropped its copy, because the charge is real and its
-   exclusion from the total is the fact the note tells.
+   session's own fold reads when it publishes ``spend_channels``. Desktop
+   composer STT includes the canonical record for the runtime to journal.
+   Legacy markers and TTS remain pending; they carry no recoverable amount.
 
 One module rather than a copy per route, because a second entry point that
 diverged on the marker rule would make voice money visible on one route and
@@ -33,6 +30,8 @@ served, and every step here is best-effort by contract.
 from __future__ import annotations
 
 import logging
+import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -40,6 +39,10 @@ from local_operator.analytics import enqueue_channel_record
 from local_operator.clients.radient_cost import RadientCost, channel_record_from_cost
 from local_operator.config import ConfigManager
 from local_operator.session.channel_spend import (
+    BASIS_ESTIMATED,
+    BASIS_SUBSCRIPTION,
+    COST_SOURCE_CATALOGUE,
+    ChannelSpendRecord,
     new_record_id,
     now_ms,
     write_pending_record,
@@ -65,7 +68,65 @@ def session_spend_dir(config_manager: ConfigManager, session_id: str) -> Optiona
     if not session_directory_name(session_id):
         return None
     directory = Path(str(config_manager.config_dir)) / "sessions" / session_id
-    return directory if directory.is_dir() else None
+    return directory if directory.is_dir() and not directory.is_symlink() else None
+
+
+def handoff_stt(directory: Path, record: ChannelSpendRecord) -> bool:
+    """Transfer, don't duplicate, an already-mirrored draft event."""
+    if record.channel != "stt" or record.session_id:
+        return False
+    # Analytics upgrades by strictly higher revision. The eventual runtime
+    # append mirrors the same upgrade, so either delivery order converges.
+    bound = replace(record, session_id=directory.name, rev=record.rev + 1)
+    if not write_pending_record(directory, bound, handoff=True):
+        return False
+    try:
+        enqueue_channel_record(bound)
+    except Exception:  # noqa: BLE001 — the durable handoff already succeeded
+        logger.debug("draft STT analytics update failed", exc_info=True)
+    return True
+
+
+def _composer_record(
+    record: ChannelSpendRecord, *, radient: bool, model: str
+) -> ChannelSpendRecord:
+    """Payer is the route, NOT the upstream vendor in a Radient receipt."""
+    funding = "usage_based" if radient else "api_key"
+    if record.billing_basis == BASIS_SUBSCRIPTION:
+        funding = "subscription"
+    record = replace(record, model=record.model or model, funding=funding)
+    if radient or record.amount_micro is not None or record.units <= 0:
+        # The hub owns its tariff. In particular, an older hub naming
+        # ElevenLabs is not evidence of a purchase at ElevenLabs' BYOK rate.
+        return record
+    # Published batch list prices, verified 2026-12-15. An API key does not
+    # reveal discounts or included credits. These are estimates, not invoices.
+    # https://elevenlabs.io/pricing/api (Scribe v2: $0.20/hour)
+    # https://developers.openai.com/api/docs/pricing ($0.006/min estimated)
+    # https://console.groq.com/docs/speech-to-text ($0.04/hour, 10 s minimum)
+    rates = {
+        ("elevenlabs", "scribe_v2"): (200_000, 3600),
+        ("openai", "gpt-4o-transcribe"): (6_000, 60),
+        ("openai", "whisper-1"): (6_000, 60),
+        ("groq", "whisper-large-v3-turbo"): (40_000, 3600),
+    }
+    rate = rates.get((record.provider, record.model))
+    if rate is None:
+        return record
+    units = max(10.0, record.units) if record.provider == "groq" else record.units
+    micros = units * rate[0] / rate[1]
+    # Don't publish an unrepresentable amount (SQLite INTEGER), or make a
+    # sub-micro estimate look like the vendor explicitly reported a free call.
+    if not math.isfinite(micros) or not 0 < round(micros) < 2**63:
+        return record
+    return replace(
+        record,
+        units=units,
+        amount_micro=round(micros),
+        billing_basis=BASIS_ESTIMATED,
+        cost_source=COST_SOURCE_CATALOGUE,
+        price_version="stt-api-list@2026-12-15",
+    )
 
 
 def emit_voice_spend(
@@ -78,7 +139,9 @@ def emit_voice_spend(
     cost: Optional[RadientCost],
     session_id: str,
     request_id: str,
-) -> None:
+    composer_radient: bool | None = None,
+    model: str = "",
+) -> ChannelSpendRecord | None:
     """Record ONE successful voice call: analytics always, pending marker if owned.
 
     ``channel`` is ``tts`` or ``stt``; ``cost`` is the parsed hub object (or
@@ -104,10 +167,21 @@ def emit_voice_spend(
             request_id=request_id,
             ts_ms=now_ms(),
         )
+        if composer_radient is not None:
+            record = _composer_record(record, radient=composer_radient, model=model)
+    except Exception:  # noqa: BLE001 — bookkeeping never fails a paid call
+        logger.debug("voice spend construction failed", exc_info=True)
+        return None
+    # A failed analytics mirror must not discard the owner's copy, or vice versa.
+    try:
         enqueue_channel_record(record)
+    except Exception:  # noqa: BLE001
+        logger.debug("voice spend analytics failed", exc_info=True)
+    try:
         if session_id:
             directory = session_spend_dir(config_manager, session_id)
             if directory is not None:
-                write_pending_record(directory, record)
-    except Exception:  # noqa: BLE001 — bookkeeping never fails a paid call
-        logger.debug("voice spend emission failed", exc_info=True)
+                write_pending_record(directory, record, handoff=composer_radient is not None)
+    except Exception:  # noqa: BLE001
+        logger.debug("voice spend handoff failed", exc_info=True)
+    return record

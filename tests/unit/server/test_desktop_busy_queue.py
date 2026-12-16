@@ -148,6 +148,155 @@ async def test_a_busy_owner_that_drains_live_gets_the_message_queued(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_only_local_admission_claims_the_draft_stt_receipts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    """Real HTTP cascade → daemon restart → desktop admit/spool → owner journal."""
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from local_operator.analytics import recorder as recorder_module
+    from local_operator.analytics.store import AnalyticsStore
+    from local_operator.server import dependencies as deps
+    from local_operator.server.routes import stt
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.session.channel_spend import read_pending_records
+    from local_operator.stt import cascade
+    from tests.unit.server.test_server_stt import _WAV_BYTES, FakeStore, FakeUpstream
+    from tests.unit.session.test_channel_spend_session import (
+        _settle,
+        make_session,
+        published,
+    )
+
+    async def available(*args, **kwargs):
+        return True
+
+    async def keyed(*args, **kwargs):
+        return SecretStr("synthetic")
+
+    monkeypatch.setattr(cascade, "has_persisted_radient_credential", available)
+    monkeypatch.setattr(cascade, "resolve_radient_credential", keyed)
+    hub = FakeUpstream(
+        lambda request: (
+            200,
+            {
+                "result": {
+                    "text": "dictated words",
+                    "provider": "elevenlabs",
+                    "status": "completed",
+                    "model": "scribe_v2",
+                    "duration": 2.21,
+                    "cost": {
+                        "v": 1,
+                        "unit": "second",
+                        "amount_usd": "0.000183",
+                        "basis": "subscription-api-equivalent",
+                        "usage_record_id": "synthetic-use",
+                    },
+                }
+            },
+        )
+    )
+    db = tmp_path / "analytics.db"
+    recorder = recorder_module.reset_recorder_for_test(AnalyticsStore(db_path=db))
+    park = asyncio.Event()
+    try:
+        async with _Harness(tmp_path) as harness:
+            harness.app.include_router(stt.router)
+            harness.app.state.env_config = SimpleNamespace(radient_api_base_url=hub.base_url)
+            harness.app.dependency_overrides[deps.get_provider_auth_store] = lambda: FakeStore()
+            client = harness.client
+            assert client is not None
+            sessions = tmp_path / "sessions"
+            directory = sessions / harness.session_id
+            # Exercise both a cold draft and a viewer that named a speculative
+            # warm (its residual directory does NOT prove materialisation).
+            form = {"composer": "true", "audio_duration_s": "59", "amount_micro": "42"}
+            warm = await harness.pool.mint_draft(str(harness.inputs))
+            if busy:
+                (sessions / warm).mkdir()
+                form["session_id"] = warm
+            before = set(sessions.iterdir())
+            response = await client.post(
+                "/v1/stt/transcriptions",
+                files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+                data=form,
+            )
+            assert response.status_code == 200, response.text
+            take = response.json()["result"]
+            spend, key = take["spend"], take["stt_receipt_id"]
+            assert take["path"] == "provider_stt_radient"
+            assert len(key) == 32 and key != spend["record_id"]
+            assert spend["funding"] == "subscription" and spend["session_id"] == ""
+            assert spend["billing_basis"] == "subscription_api_equivalent"
+            assert spend["units"] == 3 and spend["amount_micro"] == 183
+            assert set(sessions.iterdir()) == before and not read_pending_records(directory)
+            assert not read_pending_records(sessions / warm)
+            assert len(hub.requests) == 1 and hub.requests[0]["path"].endswith(
+                "/tools/transcriptions"
+            )
+            harness.app.state.desktop_receipts.close()
+            harness.app.state.desktop_receipts = DesktopReceipts(tmp_path)
+            owner = _FakeOwner(
+                harness.session_id,
+                tmp_path,
+                sync_on_connect=True,
+                answer_prompts=True,
+                park_prompts=park if busy else None,
+            )
+            await owner.start()
+            _publish(tmp_path, owner, harness.session_id, live_inbox=True)
+            try:
+                url = f"/v1/desktop/sessions/{harness.session_id}/messages"
+                body = {
+                    "request_id": str(uuid.uuid4()),
+                    "text": "edited words",
+                    "stt_receipt_ids": [key, key, "missing"],
+                }
+                denied = await client.post(
+                    url, json=body, headers={"Authorization": "Bearer wrong"}
+                )
+                assert denied.status_code in {401, 403} and not read_pending_records(directory)
+                sent = await client.post(url, json=body)
+                assert sent.status_code == 200, sent.text
+                assert sent.json()["result"]["status"] == ("queued" if busy else "admitted")
+                assert "stt_receipt_ids" not in owner.prompts[0]
+                again = await client.post(url, json=body)
+                assert again.json()["result"]["replayed"] is True
+                changed = await client.post(url, json={**body, "stt_receipt_ids": []})
+                assert changed.status_code == 409
+                assert len(read_pending_records(directory)) == 1
+                other = sessions / "other"
+                other.mkdir()
+                harness.app.state.desktop_receipts.claim_stt("other", [key])
+                assert read_pending_records(other) == []
+            finally:
+                park.set()
+                await owner.stop()
+            session = make_session(sessions, session_name=harness.session_id)
+            await session.ingest_stt_handoffs()
+            await _settle(session)
+            payload = published(session._frontend_state_store)
+            assert payload.total_micro == 183 and payload.pending is None
+            assert payload.by_funding == {"subscription": 183}
+            assert len(session.transcript.channel_spend_rows()) == 1
+            session.transcript.close()
+            recorder.flush_for_test()
+            with closing(sqlite3.connect(db)) as conn:
+                assert conn.execute(
+                    "SELECT record_id, rev, session_id, amount_micro FROM channel_calls"
+                ).fetchall() == [(spend["record_id"], 1, harness.session_id, 183)]
+    finally:
+        hub.stop()
+        recorder_module.reset_recorder_for_test()
+
+
+@pytest.mark.asyncio
 async def test_an_owner_that_does_not_drain_live_keeps_the_busy_refusal(tmp_path: Path) -> None:
     """No ``live-inbox-v1`` -> nothing would read the row; the honest answer stays 503."""
     park = asyncio.Event()

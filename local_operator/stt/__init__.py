@@ -156,3 +156,7 @@ class SttOutcome:
     #: transcript is verbatim": provider-native cleanup may have removed text
     #: upstream (see ``raw_unavailable``).
     removed: tuple[RemovedSpan, ...] = ()
+    #: The serving model (which can be a fallback), and audio seconds stated
+    #: by the provider. Never substitute the route's processing time.
+    model: str = ""
+    audio_duration_s: float | None = None

@@ -16,6 +16,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import closing
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.server.utils.executors import run_interactive
+from local_operator.session.channel_spend import ChannelSpendRecord
 from local_operator.session.store_failures import BUSY_ERRONAMES
 
 #: How long a lock wait on this store's connections may last, in milliseconds.
@@ -216,6 +218,78 @@ class DesktopReceipts:
         finalizer.atexit = False
         self._conn_finalizer = finalizer
         return db
+
+    def issue_stt(self, record: ChannelSpendRecord) -> str | None:
+        """Keep only a daemon-issued charge, never audio, words or a client price.
+
+        A draft can outlive this daemon. Reuse the protected receipt store, not
+        an in-memory mapping or a speculative session directory. A repeated
+        upstream usage ID also has just one transferable receipt.
+        """
+        if record.channel != "stt" or record.session_id:
+            return None
+        with self._lock:
+            db = self._ensure_conn_locked()
+            with db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS stt_receipts (id TEXT PRIMARY KEY, "
+                    "record_id TEXT UNIQUE NOT NULL, details TEXT NOT NULL, session_id TEXT, "
+                    "delivered INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO stt_receipts(id, record_id, details) VALUES (?, ?, ?)",
+                    (uuid.uuid4().hex, record.record_id, json.dumps(record.to_details())),
+                )
+                row = db.execute(
+                    "SELECT id FROM stt_receipts WHERE record_id = ? AND session_id IS NULL",
+                    (record.record_id,),
+                ).fetchone()
+                return row[0] if row else None
+
+    def claim_stt(self, session_id: str, receipt_ids: list[str]) -> None:
+        """Bind on local admission only. Commit the one-owner decision FIRST.
+
+        A retry after a crash between the binding and handoff may redeliver to
+        that owner (record_id + rev dedup), never to another conversation.
+        """
+        from local_operator.server.utils.voice_spend import handoff_stt
+        from local_operator.session.catalog import session_directory_name
+
+        if not session_directory_name(session_id):
+            return
+        directory = self.path.parent / "sessions" / session_id
+        if not directory.is_dir() or directory.is_symlink():
+            return
+        with self._lock:
+            db = self._ensure_conn_locked()
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stt_receipts'"
+            ).fetchone():
+                return  # An expired/missing store cannot manufacture a charge.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                rows = []
+                for key in dict.fromkeys(receipt_ids):
+                    row = db.execute(
+                        "SELECT details FROM stt_receipts WHERE id = ? AND delivered = 0 "
+                        "AND (session_id IS NULL OR session_id = ?)",
+                        (key, session_id),
+                    ).fetchone()
+                    if row:
+                        db.execute(
+                            "UPDATE stt_receipts SET session_id = ? WHERE id = ?", (session_id, key)
+                        )
+                        rows.append((key, row[0]))
+        delivered = []
+        for key, details in rows:
+            record = ChannelSpendRecord.from_details(json.loads(details))
+            if record is not None and handoff_stt(directory, record):
+                delivered.append((key,))
+        if delivered:
+            with self._lock:
+                db = self._ensure_conn_locked()
+                with db:
+                    db.executemany("UPDATE stt_receipts SET delivered = 1 WHERE id = ?", delivered)
 
     def _claim(
         self, key: str, fingerprint: str, retry_safe: bool, equivalent: tuple[str, ...]

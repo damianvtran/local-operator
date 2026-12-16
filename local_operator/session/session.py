@@ -320,6 +320,7 @@ from local_operator.session.attachment_hints import with_attachment_hints
 from local_operator.session.channel_spend import (
     CHANNEL_SPEND_CUSTOM_TYPE,
     CHANNEL_SPEND_VERSION,
+    PENDING_SIDECAR_NAME,
     ChannelSpend,
     ChannelSpendRecord,
     fold_records,
@@ -327,6 +328,7 @@ from local_operator.session.channel_spend import (
 from local_operator.session.channel_spend import now_ms as channel_now_ms
 from local_operator.session.channel_spend import (
     read_pending_records,
+    read_stt_handoffs,
     records_from_details,
 )
 from local_operator.session.credential_binding import (
@@ -24053,6 +24055,28 @@ class Session:
                 publish(self)
             except Exception:  # noqa: BLE001 — a publish must never break a turn
                 logger.debug("channel spend publish failed", exc_info=True)
+
+    async def ingest_stt_handoffs(self) -> None:
+        """Runtime-owner only: fold the daemon's durable composer charges.
+
+        Never append from a daemon, display reader or speculative open. The
+        owner already serializes transcript compaction with record_channel_spend;
+        that same entry point retires the marker and publishes the money edge.
+        """
+        path = self._transcript.directory / PENDING_SIDECAR_NAME
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return
+        inode, offset = getattr(self, "_stt_handoff_cursor", (None, 0))
+        if info.st_ino != inode or info.st_size < offset:
+            offset = 0
+        if info.st_size == offset:
+            return
+        end, records = await asyncio.to_thread(read_stt_handoffs, path, offset, self._session_id)
+        for record in records:
+            self.record_channel_spend(record)
+        self._stt_handoff_cursor = (info.st_ino, end)
 
     def pending_channel_records(self) -> list[dict[str, Any]]:
         """The §4.2 fallback markers this fold does NOT already hold.
