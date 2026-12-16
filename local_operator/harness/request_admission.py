@@ -98,6 +98,24 @@ class ScopedRequestBudget:
                 f"{self.max_requests} requests used): stop calling tools and present your "
                 "concise final summary now."
             )
+        if self.scope.startswith("artifact-integrity-gate"):
+            return (
+                f"Artifact integrity repair request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
+        if self.scope.startswith("visual-inspection-gate"):
+            return (
+                f"Visual inspection request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
+        if self.scope.startswith("skipped-verification-gate"):
+            return (
+                f"Skipped-verification check request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
         return (
             f"Subagent request budget reached ({self.used} of {self.max_requests} "
             "requests used): stop calling tools and return your final concise handoff "

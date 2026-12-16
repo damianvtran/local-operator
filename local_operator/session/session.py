@@ -720,7 +720,9 @@ def _needs_visual_audit(
 
 
 #: Step 2.25 deterministic artifact integrity gate bounds & request cap.
-ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 6
+# 12 requests gives complex multi-slide/workbook template restorations enough
+# headroom to complete cleanly while costing 0 requests on clean runs.
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 12
 ARTIFACT_INTEGRITY_GATE_MAX_FILES = 16
 ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES = 50 * 1024 * 1024
 ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
@@ -6234,9 +6236,15 @@ class Session:
         self._integrity_gate_triggered_count: int = 0
         self._integrity_gate_defects: list[str] = []
         self._integrity_gate_completed_requests: int = 0
+        self._integrity_gate_budget_hit: bool = False
         self._visual_gate_triggered_count: int = 0
         self._visual_gate_paths: list[str] = []
         self._visual_gate_completed_requests: int = 0
+        self._visual_gate_budget_hit: bool = False
+        self._skipped_verification_triggered: bool = False
+        self._skipped_verification_snippets: list[str] = []
+        self._skipped_verification_completed_requests: int = 0
+        self._skipped_verification_budget_hit: bool = False
         self._warm_verify_triggered: bool = False
         self._warm_verify_completed_requests: int = 0
         self._warm_verify_completed_tool_calls: int = 0
@@ -7799,6 +7807,11 @@ class Session:
         self._turn_visual_gate_budget: Any = None
         self._turn_visual_gate_uninstall: Callable[[], None] | None = None
         self._turn_visual_gate_requests: int = 0
+        self._turn_skipped_verification_attempted: bool = False
+        self._turn_in_skipped_verification: bool = False
+        self._turn_skipped_verification_budget: Any = None
+        self._turn_skipped_verification_uninstall: Callable[[], None] | None = None
+        self._turn_skipped_verification_requests: int = 0
         self._turn_integrity_gate_checked_watermark: tuple[int, int, bool] | None = None
         self._turn_warm_verify_ran: bool = False
         self._turn_in_warm_verify: bool = False
@@ -21788,6 +21801,24 @@ class Session:
         held = {getattr(tool, "name", "") for tool in self._tools}
         return bool(CAPABILITY_CLASS_FLAGS["has_workspace"] & held)
 
+    def _is_no_ask_session(self) -> bool:
+        """Whether this session has no interactive human chat/clarification channel.
+
+        Mirrors :data:`local_operator.prompts_api.TOOL_GATED_PROSE_FLAGS["has_ask"]`
+        (native ``"ask"`` tool) plus interactive ``self._ask_user`` callbacks so
+        TUI/Desktop/Web sessions evaluate ``False`` (never forcing real checkout
+        when a human can reply in chat), while headless single-shot
+        ``guest_worker`` sessions evaluate ``True`` even when ``ask_dir`` mounts
+        ``mcp__desktop_ask_user`` (where ending the turn terminates the episode
+        with no turn-2 human reply loop).
+        """
+        if self._ask_user is not None:
+            return False
+        from local_operator.prompts_api import TOOL_GATED_PROSE_FLAGS
+
+        held = {str(getattr(tool, "name", "") or "").strip().lower() for tool in self._tools}
+        return not bool(TOOL_GATED_PROSE_FLAGS["has_ask"] & held)
+
     @property
     def completion_verification_mode(self) -> Literal["off", "auto", "on"]:
         return self._completion_verification_mode
@@ -21891,6 +21922,16 @@ class Session:
             )
             active_visual_gate_requests = max(
                 active_vg_budget_used, self._turn_visual_gate_requests
+            )
+        active_skipped_verification_requests = 0
+        if self._turn_in_skipped_verification:
+            active_sv_budget_used = (
+                int(getattr(self._turn_skipped_verification_budget, "used", 0) or 0)
+                if self._turn_skipped_verification_budget is not None
+                else 0
+            )
+            active_skipped_verification_requests = max(
+                active_sv_budget_used, self._turn_skipped_verification_requests
             )
         active_warm_verify_requests = 0
         active_warm_verify_tool_calls = 0
@@ -21999,10 +22040,26 @@ class Session:
             "integrity_gate_requests": (
                 self._integrity_gate_completed_requests + active_integrity_gate_requests
             ),
+            "integrity_gate_budget_hit": bool(
+                self._integrity_gate_budget_hit
+                or _scoped_budget_hit(self._turn_integrity_gate_budget)
+            ),
             "visual_gate_triggered_count": self._visual_gate_triggered_count,
             "visual_gate_paths": list(self._visual_gate_paths),
             "visual_gate_requests": (
                 self._visual_gate_completed_requests + active_visual_gate_requests
+            ),
+            "visual_gate_budget_hit": bool(
+                self._visual_gate_budget_hit or _scoped_budget_hit(self._turn_visual_gate_budget)
+            ),
+            "skipped_verification_triggered": self._skipped_verification_triggered,
+            "skipped_verification_snippets": list(self._skipped_verification_snippets),
+            "skipped_verification_requests": (
+                self._skipped_verification_completed_requests + active_skipped_verification_requests
+            ),
+            "skipped_verification_budget_hit": bool(
+                self._skipped_verification_budget_hit
+                or _scoped_budget_hit(self._turn_skipped_verification_budget)
             ),
             "warm_verify_triggered": self._warm_verify_triggered,
             "warm_verify_requests": (
@@ -30906,6 +30963,12 @@ class Session:
                     ):
                         self._turn_visual_gate_requests += 1
                     if (
+                        self._turn_in_skipped_verification
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_skipped_verification_requests += 1
+                    if (
                         self._turn_in_warm_verify
                         and isinstance(event.message, Message)
                         and event.message.usage is not None
@@ -37715,11 +37778,19 @@ class Session:
         self._turn_integrity_gate_budget = None
         self._turn_integrity_gate_uninstall = None
         self._turn_integrity_gate_requests = 0
+        self._integrity_gate_budget_hit = False
         self._turn_visual_gate_attempted = False
         self._turn_in_visual_gate = False
         self._turn_visual_gate_budget = None
         self._turn_visual_gate_uninstall = None
         self._turn_visual_gate_requests = 0
+        self._visual_gate_budget_hit = False
+        self._turn_skipped_verification_attempted = False
+        self._turn_in_skipped_verification = False
+        self._turn_skipped_verification_budget = None
+        self._turn_skipped_verification_uninstall = None
+        self._turn_skipped_verification_requests = 0
+        self._skipped_verification_budget_hit = False
         self._turn_integrity_gate_checked_watermark = None
         self._turn_warm_verify_ran = False
         self._turn_in_warm_verify = False
@@ -38075,7 +38146,9 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("integrity gate budget uninstall failed", exc_info=True)
 
-        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._integrity_gate_budget_hit = True
         was_active = bool(
             self._turn_in_integrity_gate
             or budget is not None
@@ -38088,7 +38161,7 @@ class Session:
             )
         self._turn_in_integrity_gate = False
         self._turn_integrity_gate_requests = 0
-        return exhausted
+        return budget_hit
 
     def _finalize_active_visual_gate(self) -> bool:
         """Uninstall any active Step 2.30 visual gate budget and fold its request count once."""
@@ -38102,7 +38175,9 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("visual gate budget uninstall failed", exc_info=True)
 
-        exhausted = bool(budget is not None and getattr(budget, "exhausted", False))
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._visual_gate_budget_hit = True
         was_active = bool(
             self._turn_in_visual_gate or budget is not None or self._turn_visual_gate_requests > 0
         )
@@ -38113,7 +38188,36 @@ class Session:
             )
         self._turn_in_visual_gate = False
         self._turn_visual_gate_requests = 0
-        return exhausted
+        return budget_hit
+
+    def _finalize_active_skipped_verification_gate(self) -> bool:
+        """Uninstall any active Step 2.45 skipped-verification budget and fold telemetry once."""
+        budget = self._turn_skipped_verification_budget
+        uninstall = self._turn_skipped_verification_uninstall
+        self._turn_skipped_verification_budget = None
+        self._turn_skipped_verification_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("skipped verification gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._skipped_verification_budget_hit = True
+        was_active = bool(
+            self._turn_in_skipped_verification
+            or budget is not None
+            or self._turn_skipped_verification_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._skipped_verification_completed_requests += max(
+                budget_used, self._turn_skipped_verification_requests
+            )
+        self._turn_in_skipped_verification = False
+        self._turn_skipped_verification_requests = 0
+        return budget_hit
 
     def _finalize_active_warm_verify(self) -> bool:
         """Uninstall any active Step 2.75 warm verify budget and fold its telemetry once."""
@@ -38155,6 +38259,7 @@ class Session:
         """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
         self._finalize_active_integrity_gate()
         self._finalize_active_visual_gate()
+        self._finalize_active_skipped_verification_gate()
         self._finalize_active_self_confession_fix()
         self._finalize_active_warm_verify()
         self._finalize_active_completion_repair()
@@ -38725,7 +38830,7 @@ class Session:
         :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
         (strictly filtering to ``blocking=True`` findings for zero false
         positives) and, only when blocking structural defects exist, issues ONE
-        bounded warm continuation (``ScopedRequestBudget(6,
+        bounded warm continuation (``ScopedRequestBudget(12,
         scope="artifact-integrity-gate")``, hard 1/turn latch).
         """
         if self._completion_verification_mode == "off":
@@ -38993,6 +39098,7 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -39022,7 +39128,12 @@ class Session:
             return []
         raw_seqs = getattr(ledger, "mutated_file_seqs", None)
         mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
+        raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
+        explicit_write_file_seqs: Mapping[str, int] = (
+            raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
         last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+        last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
 
         from local_operator.harness.artifact_integrity import xlsx_has_charts
         from local_operator.harness.verifier import MAX_REQUEST_CHARS
@@ -39046,7 +39157,23 @@ class Session:
             if resolved is None:
                 continue
             try:
-                if resolved.stat().st_size <= 0:
+                st = resolved.stat()
+                if st.st_size <= 0:
+                    continue
+                # If on-disk mtime has not advanced since the last successful
+                # image-returning tool call AND no direct write tool/sink ran
+                # for this path after that visual inspection, a conservatively-
+                # mutating command (e.g. ``python verify.py file.xlsx`` after a
+                # GUI Ctrl+S + screenshot) did not modify the file — skip cleanly.
+                # Requiring ``direct_write_seq <= last_img_seq`` closes the
+                # 1s-coarse-mtime / same-4ms-tick race where an explicit write
+                # immediately after a screenshot has ``st_mtime_ns <= last_img_ns``.
+                direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                if (
+                    last_img_ns > 0
+                    and st.st_mtime_ns <= last_img_ns
+                    and (direct_write_seq is None or int(direct_write_seq) <= last_img_seq)
+                ):
                     continue
                 real_key = os.path.realpath(str(resolved))
             except OSError:
@@ -39110,6 +39237,106 @@ class Session:
             )
         ]
 
+    async def _skipped_verification_continuation(self) -> list[AgentMessage]:
+        """Step 2.45 of ``_guardrail_continuations``: laser-precision skipped-verification gate.
+
+        Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.30
+        and before Step 2.5) with a hard 1/turn latch and
+        ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+        scope="skipped-verification-gate")``. Fires ONLY on mutating or GUI
+        turns when the final summary explicitly admits skipping an observable
+        check, stopping on a preview/import dialog, or (in no-ask sessions)
+        abandoning a requested booking/order/payment.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "deterministic":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_skipped_verification_attempted:
+            self._finalize_active_skipped_verification_gate()
+            return []
+        if (
+            self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
+            or self._visual_gate_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+        mutation_count = int(getattr(ledger, "mutation_count", 0) or 0)
+        gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        if mutation_count < 1 and gui_tool_calls < 1:
+            return []
+
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            SKIPPED_VERIFICATION_GATE_MIN_USD,
+            SKIPPED_VERIFICATION_GATE_MIN_WALL_S,
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < SKIPPED_VERIFICATION_GATE_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < SKIPPED_VERIFICATION_GATE_MIN_USD
+        ):
+            return []
+
+        final_text = self._last_turn_assistant_text() or ""
+        if not final_text.strip():
+            return []
+
+        from local_operator.redaction_shapes import scrub_secrets
+
+        secrets = self._verification_secrets()
+        scrubbed_final_text = scrub_secrets(final_text, secrets)
+        snippets = detect_skipped_verification_admissions(
+            scrubbed_final_text,
+            no_ask=self._is_no_ask_session(),
+        )
+        if not snippets:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.45 in this turn.
+        self._turn_skipped_verification_attempted = True
+        scrubbed_snippets = [scrub_secrets(snippet, secrets) for snippet in snippets]
+        self._skipped_verification_triggered = True
+        self._skipped_verification_snippets.extend(scrubbed_snippets)
+
+        skipped_budget = ScopedRequestBudget(
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            scope="skipped-verification-gate",
+        )
+        uninstall = self.install_scoped_request_budget(skipped_budget)
+        self._turn_skipped_verification_budget = skipped_budget
+        self._turn_skipped_verification_uninstall = uninstall
+        self._turn_in_skipped_verification = True
+        self._turn_skipped_verification_requests = 0
+
+        return [
+            Message.user(
+                build_skipped_verification_prompt(scrubbed_snippets),
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _self_confession_continuation(self) -> list[AgentMessage]:
         """Step 2.5 of ``_guardrail_continuations``: zero-cost warm self-confession fix.
 
@@ -39124,8 +39351,8 @@ class Session:
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy == "deterministic":
-            # Deterministic strategy runs strictly machine-verified local gates
-            # (Steps 2.25 + 2.30) with zero prose-regex continuations.
+            # Deterministic strategy runs the local precision gates (Steps 2.25
+            # + 2.30 + 2.45) rather than the broader Step 2.5 caveat fixer.
             return []
         if not self.has_workspace_tools():
             return []
@@ -40066,7 +40293,9 @@ class Session:
         budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
         (Step 1), projects (Step 2), deterministic artifact integrity +
         structural diff + git secret gate (Step 2.25), post-mutation visual
-        inspection gate (Step 2.30), warm self-confession auto-fix (Step 2.5),
+        inspection gate (Step 2.30), laser-precision skipped-verification gate
+        (Step 2.45 under ``strategy == "deterministic"``), warm self-confession
+        auto-fix (Step 2.5),
         adaptive warm adversarial verification (Step 2.75 when
         ``strategy == "verified"``), then Step 3 fresh-context completion
         verification (only for ``strategy in ("finisher", "critic")``).
@@ -40075,6 +40304,8 @@ class Session:
             self._finalize_active_integrity_gate()
         if self._turn_in_visual_gate:
             self._finalize_active_visual_gate()
+        if self._turn_in_skipped_verification:
+            self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:
             # Uninstall the Step 2.5 scoped budget and fold its request count
             # before evaluating open todos, projects, Step 2.75, or Step 3.
@@ -40093,6 +40324,9 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
+        skipped_check = await self._skipped_verification_continuation()
+        if skipped_check:
+            return skipped_check
         confession_fix = await self._self_confession_continuation()
         if confession_fix:
             return confession_fix

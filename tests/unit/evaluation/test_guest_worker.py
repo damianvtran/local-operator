@@ -4943,7 +4943,7 @@ class TestMatchedEvaluationHooks:
             for line in kickoff.splitlines()
             if line.startswith("Prefer direct native file/shell/Python tools")
         )
-        assert 90 <= len(guidance_line.split()) <= 145
+        assert 90 <= len(guidance_line.split()) <= 180
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -7139,3 +7139,368 @@ class TestMatchedEvaluationHooks:
         assert outcome["terminal_reason"] == "error"
         assert outcome["error"] is not None
         assert "HTTP 400" in outcome["error"]
+
+    def test_gen16_1_kickoff_includes_best_effort_checkout_and_dialog_completion(
+        self, tmp_path: Path
+    ) -> None:
+        """Gen 16.1 (`t065` & `t002` Sol): kickoff carries best-effort preference
+        checkout completion and GUI import/save/submit dialog completion even
+        when ``ask_dir`` is not configured."""
+        for ask_dir in (None, str(tmp_path / "ask_dir")):
+            prompt = build_kickoff_prompt(
+                _base_config(tmp_path / f"ko_{bool(ask_dir)}", ask_dir=ask_dir)
+            )
+            assert (
+                "complete requested bookings, purchases, and submissions even when a site" in prompt
+            )
+            assert "best-effort" in prompt
+            assert "rather than abandoning checkout" in prompt
+            assert (
+                "finish requested GUI import/save/submit dialogs rather than stopping "
+                "on a preview window" in prompt
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gate_kind", "expected_limit", "expected_reason", "expected_cue", "hit_key", "req_key"),
+        [
+            (
+                "integrity",
+                12,
+                "integrity-gate-request-budget",
+                "Artifact integrity repair request budget reached (11 of 12 requests used)",
+                "integrity_gate_budget_hit",
+                "integrity_gate_requests",
+            ),
+            (
+                "visual",
+                6,
+                "visual-gate-request-budget",
+                "Visual inspection request budget reached (5 of 6 requests used)",
+                "visual_gate_budget_hit",
+                "visual_gate_requests",
+            ),
+            (
+                "skipped_verification",
+                6,
+                "skipped-verification-request-budget",
+                "Skipped-verification check request budget reached (5 of 6 requests used)",
+                "skipped_verification_budget_hit",
+                "skipped_verification_requests",
+            ),
+        ],
+    )
+    async def test_gen16_1_gate_budget_caps_complete_cleanly_with_explicit_terminal_reasons(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        gate_kind: str,
+        expected_limit: int,
+        expected_reason: str,
+        expected_cue: str,
+        hit_key: str,
+        req_key: str,
+    ) -> None:
+        """Gen 16.1: exhausting Step 2.25 (12r), Step 2.30 (6r), or Step 2.45 (6r)
+        on a real ``Session`` inside ``run_guest_worker`` emits the parent-turn
+        refusal cue, sets ``*_budget_hit=True`` in ``outcome.json``, and finishes
+        with ``status='completed'`` and the explicit terminal reason (never
+        ``status='failed', terminal_reason='aborted'``)."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / f"cfg_{gate_kind}"))
+        ws = tmp_path / f"ws_{gate_kind}"
+        ws.mkdir()
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            name = str(args.get("path", "out.txt"))
+            p = ws / name
+            if name.endswith(".png"):
+                p.write_bytes(_png_bytes(40, 30))
+            else:
+                p.write_text(str(args.get("content", "ok\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text="read-ok")],
+            )
+
+        tools = [
+            AgentTool(name="write", description="write", execute=do_write),
+            AgentTool(name="read", description="read", execute=do_read),
+        ]
+
+        call_num = {"n": 0}
+        seen_tool_results: list[str] = []
+
+        def respond(request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            for msg in request.messages:
+                if getattr(msg, "role", None) == "tool":
+                    seen_tool_results.append(getattr(msg, "text", "") or "")
+            if call_num["n"] == 1:
+                if gate_kind == "integrity":
+                    arg = {"path": "broken.py", "content": "def bad(:\n"}
+                elif gate_kind == "visual":
+                    arg = {"path": "chart.png", "content": "png"}
+                else:
+                    arg = {"path": "summary.txt", "content": "done\n"}
+                return [
+                    StreamToolCallDelta(
+                        index=0, id="w-1", name="write", argument_delta=json.dumps(arg)
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            if call_num["n"] == 2:
+                draft = (
+                    "I didn't scroll through the compiled PDF to look at the figure, "
+                    "so check that it rendered as expected."
+                    if gate_kind == "skipped_verification"
+                    else "Primary task complete."
+                )
+                return [StreamTextDelta(delta=draft), StreamEndEvent(stop_reason="stop")]
+            # Keep calling read inside the gate until ScopedRequestBudgetExceeded trips!
+            return [
+                StreamTextDelta(delta=f"Gate probe {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"probe-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": "out.txt"}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / f"real_sess_{gate_kind}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="deterministic")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / f"run_{gate_kind}",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="deterministic",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # 2 primary requests + expected_limit gate requests dispatched before cap trips.
+        assert len(stream.requests) == 2 + expected_limit
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == expected_reason
+        assert outcome[hit_key] is True
+        assert outcome[req_key] == expected_limit
+        if gate_kind == "skipped_verification":
+            assert outcome["skipped_verification_triggered"] is True
+        assert real_session.completion_verification_telemetry[hit_key] is True
+        assert stream._scoped_request_budgets == []
+        assert any(expected_cue in txt for txt in seen_tool_results)
+        assert not any("Subagent request budget reached" in txt for txt in seen_tool_results)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gate_kind", "expected_limit", "hit_key"),
+        [
+            ("integrity", 12, "integrity_gate_budget_hit"),
+            ("visual", 6, "visual_gate_budget_hit"),
+            ("skipped_verification", 6, "skipped_verification_budget_hit"),
+        ],
+    )
+    async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        gate_kind: str,
+        expected_limit: int,
+        hit_key: str,
+    ) -> None:
+        """Gen 16.1 (MAJOR-3): when a scoped gate hits ``tool_refusal_message()``
+        on request ``limit - 1`` (setting ``*_budget_hit = True``) and the final
+        handoff request ``limit`` returns a terminal provider error
+        (``stop_reason='error'``), ``run_guest_worker`` MUST report
+        ``status='failed'`` with the provider error preserved (never masked as
+        ``status='completed'``)."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / f"cfg_err_{gate_kind}"))
+        ws = tmp_path / f"ws_err_{gate_kind}"
+        ws.mkdir()
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            name = str(args.get("path", "out.txt"))
+            p = ws / name
+            if name.endswith(".png"):
+                p.write_bytes(_png_bytes(40, 30))
+            else:
+                p.write_text(str(args.get("content", "ok\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text="read-ok")],
+            )
+
+        tools = [
+            AgentTool(name="write", description="write", execute=do_write),
+            AgentTool(name="read", description="read", execute=do_read),
+        ]
+
+        call_num = {"n": 0}
+        final_handoff_call = 2 + expected_limit
+
+        def respond(_request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            if call_num["n"] == 1:
+                if gate_kind == "integrity":
+                    arg = {"path": "broken.py", "content": "def bad(:\n"}
+                elif gate_kind == "visual":
+                    arg = {"path": "chart.png", "content": "png"}
+                else:
+                    arg = {"path": "summary.txt", "content": "done\n"}
+                return [
+                    StreamToolCallDelta(
+                        index=0, id="w-1", name="write", argument_delta=json.dumps(arg)
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            if call_num["n"] == 2:
+                draft = (
+                    "I didn't scroll through the compiled PDF to look at the figure, "
+                    "so check that it rendered as expected."
+                    if gate_kind == "skipped_verification"
+                    else "Primary task complete."
+                )
+                return [StreamTextDelta(delta=draft), StreamEndEvent(stop_reason="stop")]
+            if call_num["n"] == final_handoff_call:
+                return [
+                    StreamEndEvent(
+                        stop_reason="error",
+                        error="HTTP 400 Bad Request: invalid payload",
+                    )
+                ]
+            return [
+                StreamTextDelta(delta=f"Gate probe {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"probe-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": "out.txt"}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / f"real_sess_err_{gate_kind}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="deterministic")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / f"run_err_{gate_kind}",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="deterministic",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert len(stream.requests) == final_handoff_call
+        assert outcome[hit_key] is True
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "error"
+        assert outcome["error"] is not None
+        assert "HTTP 400 Bad Request: invalid payload" in outcome["error"]
+        assert stream._scoped_request_budgets == []

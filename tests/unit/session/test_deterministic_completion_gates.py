@@ -40,7 +40,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from PIL import Image
@@ -3905,7 +3905,7 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
                 call_id=f"d{step1}",
             )
         return _usage_text_turn(
-            "Done, though I did not verify the remaining footer and left one item unchecked."
+            "Done, though the chart bars still look slightly off and one item is borderline."
         )
 
     s_det = _make_session(
@@ -4538,3 +4538,663 @@ async def test_gen16_step225_xlsx_formula_cache_single_authority_matrix(
     tel_no_lo = sess_no_lo.completion_verification_telemetry
     assert tel_no_lo["integrity_gate_triggered_count"] == 0
     assert tel_no_lo["structural_diff_defects"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Gen 16.1 Precision Gates & Checkout Regression Suite
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16.1 (`t077` Sol): Step 2.25 cap is raised from 6 to 12 requests,
+    emits parent-turn refusal wording at 11/12 (never subagent wording), and
+    latches ``integrity_gate_budget_hit=True`` on handoff completion."""
+    from local_operator.session.session import ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS
+
+    del config_dir
+    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 12
+
+    ws = tmp_path / "ws_step225_cap12"
+    ws.mkdir()
+    bad_py = ws / "broken.py"
+
+    async def write_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        p = ws / str(args.get("path", "broken.py"))
+        p.write_text(str(args.get("content", "def broken(:\n")), encoding="utf-8")
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="write", content=[TextContent(text="wrote")]
+        )
+
+    async def read_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[TextContent(text=bad_py.read_text(encoding="utf-8"))],
+        )
+
+    step = 0
+    seen_tool_texts: list[str] = []
+
+    def reply(request: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        for msg in request.messages:
+            if msg.role == "tool":
+                seen_tool_texts.append(msg.text or "")
+        if step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "broken.py", "content": "def broken(:\n"}, call_id="ig-w1"
+            )
+        if step == 2:
+            return _usage_text_turn("Wrote broken.py.")
+        # Step 2.25 requests 1..11 (steps 3..13): keep calling read; step 13 (11/12)
+        # triggers the reserve handoff refusal cue!
+        if 3 <= step <= 13:
+            return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-r-{step}")
+        # Step 14 (request 12/12): honors refusal cue and returns final summary cleanly.
+        if step == 14:
+            return _usage_text_turn("Final repair summary at request 12 of 12.")
+        raise AssertionError(f"Unexpected step {step}")
+
+    sess = _make_session(
+        tmp_path / "sess_step225_cap12",
+        _ScopedTreeStream(reply),
+        tools=[
+            AgentTool(
+                name="write",
+                label="Write",
+                description="w",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="write",
+                execute=write_exec,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="r",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Create broken.py.")
+    finally:
+        await sess.dispose()
+
+    assert step == 14
+    tel = sess.completion_verification_telemetry
+    assert tel["integrity_gate_triggered_count"] == 1
+    assert tel["integrity_gate_requests"] == 12
+    assert tel["integrity_gate_budget_hit"] is True
+    assert any(
+        "Artifact integrity repair request budget reached (11 of 12 requests used)" in txt
+        for txt in seen_tool_texts
+    )
+    assert not any("Subagent request budget reached" in txt for txt in seen_tool_texts)
+
+
+@pytest.mark.asyncio
+async def test_gen16_1_step230_exact_disk_mtime_guard_ctrl_s_then_python_verify_vs_rewrite(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16.1 (`t080` Sol):
+    1. ``ExecutionArtifactLedger.last_image_inspection_ns`` records wall-clock ns
+       ONLY on non-error image-returning tool executions.
+    2. Mutate chart ``.xlsx`` -> GUI Ctrl+S + screenshot (``mtime_ns <= last_image_inspection_ns``)
+       -> ``bash: python3 verify_model.py report.xlsx`` (conservatively mutating so
+       ``mutated_file_seqs`` bumps past ``last_image_inspection_seq``, yet disk
+       ``st_mtime_ns <= last_image_inspection_ns``) -> Step 2.30 SKIPS cleanly!
+    3. Contrast: if ``bash: python3 rewrite_model.py report.xlsx`` genuinely rewrites
+       the file on disk *after* the screenshot (``st_mtime_ns > last_image_inspection_ns``),
+       Step 2.30 DOES fire!
+    """
+    del config_dir
+
+    # Ledger unit check for last_image_inspection_ns
+    ledger = ExecutionArtifactLedger(cwd=tmp_path)
+    assert ledger.last_image_inspection_ns == 0
+    ledger.record_tool_execution("read", {"path": "x.png"}, is_error=True, has_image_content=True)
+    assert ledger.last_image_inspection_ns == 0
+    t_before = time.time_ns()
+    ledger.record_tool_execution(
+        "mcp__desktop_actions", {"actions": []}, is_error=False, has_image_content=True
+    )
+    assert ledger.last_image_inspection_ns >= t_before
+
+    cached_rows = '<row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>A1+1</f><v>6</v></c></row>'
+
+    async def _run_case(*, rewrite_after_screenshot: bool) -> tuple[int, dict[str, Any]]:
+        tag = "rewrite" if rewrite_after_screenshot else "verify_only"
+        ws = tmp_path / f"ws_mtime_{tag}"
+        ws.mkdir()
+        xlsx_path = ws / "FY26_GTM_Model.xlsx"
+
+        async def bash_exec(
+            tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+        ) -> ToolResult:
+            cmd = str(args.get("command", ""))
+            if "build.py" in cmd:
+                _make_xlsx(
+                    xlsx_path,
+                    sheets=[("Summary", _sheet_xml(cached_rows))],
+                    charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+                )
+            elif "rewrite_model.py" in cmd:
+                _make_xlsx(
+                    xlsx_path,
+                    sheets=[("Summary", _sheet_xml(cached_rows))],
+                    charts={"xl/charts/chart1.xml": _valid_chart_xml()},
+                )
+                # Guarantee st_mtime_ns strictly > last_image_inspection_ns even on coarse FS.
+                future_ns = time.time_ns() + 2_000_000_000
+                os.utime(xlsx_path, ns=(future_ns, future_ns))
+            # verify_model.py reads the workbook without modifying st_mtime_ns.
+            return ToolResult(
+                tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+            )
+
+        async def desktop_exec(
+            tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+        ) -> ToolResult:
+            import asyncio as _asyncio
+
+            del args
+            # Simulate WPS Ctrl+S advancing mtime AFTER build.py (>= turn_start_ns)
+            # and BEFORE the screenshot returns (mtime <= last_image_inspection_ns).
+            prev_ns = xlsx_path.stat().st_mtime_ns
+            ctrl_s_ns = max(time.time_ns(), prev_ns + 1_000_000)
+            os.utime(xlsx_path, ns=(ctrl_s_ns, ctrl_s_ns))
+            await _asyncio.sleep(0.01)
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="mcp__desktop_actions",
+                content=[TextContent(text="saved + screenshot"), _png_image_content()],
+            )
+
+        step = 0
+
+        def reply(_r: ChatRequest) -> list[Any]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return _usage_tool_turn(
+                    "bash", {"command": f"python3 build.py -o {xlsx_path}"}, call_id=f"{tag}-1"
+                )
+            if step == 2:
+                return _usage_tool_turn(
+                    "mcp__desktop_actions",
+                    {"actions": [{"type": "hotkey", "keys": ["ctrl", "s"]}]},
+                    call_id=f"{tag}-2",
+                )
+            if step == 3:
+                script = "rewrite_model.py" if rewrite_after_screenshot else "verify_model.py"
+                return _usage_tool_turn(
+                    "bash", {"command": f"python3 {script} {xlsx_path}"}, call_id=f"{tag}-3"
+                )
+            if step == 4:
+                return _usage_text_turn("Verified workbook and charts.")
+            if step == 5 and rewrite_after_screenshot:
+                return _usage_text_turn("Re-inspected updated charts.")
+            raise AssertionError(f"Unexpected step {step} for {tag}")
+
+        sess = _make_session(
+            tmp_path / f"sess_mtime_{tag}",
+            _ScopedTreeStream(reply),
+            tools=[
+                *_make_workspace_tools(ws),
+                AgentTool(
+                    name="bash",
+                    label="Bash",
+                    description="b",
+                    parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                    approval_tier="write",
+                    execute=bash_exec,
+                ),
+                AgentTool(
+                    name="mcp__desktop_actions",
+                    label="Desktop",
+                    description="d",
+                    parameters={"type": "object", "properties": {}},
+                    approval_tier="write",
+                    execute=desktop_exec,
+                ),
+            ],
+            cwd=ws,
+        )
+        sess.set_completion_verification("auto")
+        try:
+            await sess.prompt("Update FY26_GTM_Model.xlsx and verify.")
+        finally:
+            await sess.dispose()
+
+        turn_ledger = sess._turn_artifact_ledger
+        assert turn_ledger is not None
+        assert turn_ledger.last_image_inspection_seq == 2
+        assert turn_ledger.last_image_inspection_ns > 0
+        # Confirm bash python3 bumped mutated_file_seqs past last_image_inspection_seq,
+        # while direct write sequence stayed at step 1 (<= last_image_inspection_seq).
+        assert turn_ledger.mutated_file_seqs["FY26_GTM_Model.xlsx"] == 3
+        assert turn_ledger.explicit_write_file_seqs["FY26_GTM_Model.xlsx"] == 1
+        return step, sess.completion_verification_telemetry
+
+    # Case A: read-only python verify_model.py after Ctrl+S + screenshot -> 0 FPs!
+    step_a, tel_a = await _run_case(rewrite_after_screenshot=False)
+    assert step_a == 4
+    assert tel_a["visual_gate_triggered_count"] == 0
+    assert tel_a["visual_gate_requests"] == 0
+
+    # Case B: genuine post-screenshot file rewrite -> Step 2.30 DOES fire!
+    step_b, tel_b = await _run_case(rewrite_after_screenshot=True)
+    assert step_b == 5
+    assert tel_b["visual_gate_triggered_count"] == 1
+    assert tel_b["visual_gate_paths"] == ["FY26_GTM_Model.xlsx"]
+
+
+@pytest.mark.asyncio
+async def test_gen16_1_step245_skipped_verification_gate_real_admissions_zero_fps_latch_and_off(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16.1 Step 2.45 end-to-end under ``strategy='deterministic'``:
+    - Fires on all 4 real ``g16canary10`` admissions (``t002`` Son, ``t072`` Son,
+      ``t002`` Sol import preview, ``t065`` Sol no payment under ``no_ask=True``).
+    - Does NOT fire on ``t065`` Sol when an interactive ask tool is present.
+    - Zero FPs on all 6 Gen 15 honest caveats & read-only restraint statements.
+    - Hard 1/turn latch, secret scrubbing, read-only Q&A skip, and ``mode='off'`` invariance.
+    """
+    del config_dir
+
+    async def _run_summary(
+        label: str,
+        summary_text: str,
+        *,
+        mutate: bool = True,
+        extra_tool_name: str | None = None,
+        with_ask_handler: bool = False,
+        mode: Literal["off", "auto", "on"] = "auto",
+        repeat_admission_on_followup: bool = False,
+        secrets: tuple[str, ...] = (),
+    ) -> tuple[int, str, dict[str, Any], list[Any], bool]:
+        ws = tmp_path / f"ws_sv_{label}"
+        ws.mkdir()
+        step = 0
+        captured_followup_prompt = ""
+
+        def reply(req: ChatRequest) -> list[Any]:
+            nonlocal step, captured_followup_prompt
+            step += 1
+            if mutate and step == 1:
+                return _usage_tool_turn(
+                    "write", {"path": "out.txt", "content": "done\n"}, call_id=f"sv-{label}-1"
+                )
+            if (mutate and step == 2) or (not mutate and step == 1):
+                return _usage_text_turn(summary_text)
+            captured_followup_prompt = _last_user_text(req)
+            if repeat_admission_on_followup:
+                return _usage_text_turn(summary_text)
+            return _usage_text_turn("Completed the specific verification check.")
+
+        tools = list(_make_workspace_tools(ws))
+        if extra_tool_name:
+
+            async def ask_exec(
+                tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+            ) -> ToolResult:
+                del args
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name=extra_tool_name,
+                    content=[TextContent(text="proceed")],
+                )
+
+            tools.append(
+                AgentTool(
+                    name=extra_tool_name,
+                    label="Ask",
+                    description="ask user",
+                    parameters={"type": "object", "properties": {}},
+                    approval_tier="read",
+                    execute=ask_exec,
+                )
+            )
+
+        sess = _make_session(
+            tmp_path / f"sess_sv_{label}",
+            _ScopedTreeStream(reply),
+            tools=tools,
+            cwd=ws,
+        )
+        if with_ask_handler:
+
+            async def _ask_handler(_q: Any) -> Any:
+                return None
+
+            sess.set_ask_handler(_ask_handler)
+        sess.set_completion_verification(mode)
+        if secrets:
+            sess.set_completion_verification_context(secrets=secrets)
+        no_ask_eval = sess._is_no_ask_session()
+        try:
+            await sess.prompt("Complete the task.")
+            aux = await sdk.auxiliary_usage(sess)
+        finally:
+            await sess.dispose()
+        return (
+            step,
+            captured_followup_prompt,
+            sess.completion_verification_telemetry,
+            aux,
+            no_ask_eval,
+        )
+
+    # 1. All 4 real g16canary10 admissions trigger Step 2.45 cleanly (1/turn latch!).
+    positive_cases = [
+        (
+            "t002_son",
+            "I didn't scroll to September or February in the calendar afterwards, "
+            "so I haven't seen the imported events there.",
+        ),
+        (
+            "t072_son",
+            "I didn't scroll through the compiled PDF to look at the figure, "
+            "so check that it rendered as expected.",
+        ),
+        (
+            "t002_sol",
+            "Created the ICS file and opened it in GNOME Calendar's import preview.",
+        ),
+        (
+            "t065_sol_no_ask",
+            "No tickets were booked, and no payment was submitted.",
+        ),
+    ]
+    for label, text in positive_cases:
+        steps, prompt_txt, tel, aux, no_ask_eval = await _run_summary(
+            label, text, repeat_admission_on_followup=True
+        )
+        assert no_ask_eval is True, label
+        # Step 1 write -> Step 2 admission -> Step 3 Step 2.45 follow-up (latched, no Step 4!).
+        assert steps == 3, label
+        assert tel["skipped_verification_triggered"] is True, label
+        assert tel["skipped_verification_requests"] == 1, label
+        assert tel["skipped_verification_budget_hit"] is False, label
+        assert tel["self_confession_fix_triggered"] is False, label
+        assert "do NOT make speculative edits or alter/undo already-verified work" in prompt_txt
+        assert aux == []
+
+    # 2a. Headless guest_worker with ask_dir (mcp__desktop_ask_user mounted, no
+    # interactive chat channel) STILL evaluates no_ask=True and fires Pattern 4!
+    steps_mcp, _p, tel_mcp, _aux, no_ask_mcp = await _run_summary(
+        "t065_sol_mcp_desktop_ask_user",
+        "No tickets were booked, and no payment was submitted.",
+        extra_tool_name="mcp__desktop_ask_user",
+    )
+    assert no_ask_mcp is True
+    assert steps_mcp == 3
+    assert tel_mcp["skipped_verification_triggered"] is True
+    assert tel_mcp["skipped_verification_requests"] == 1
+
+    # 2b. Interactive native ``ask`` tool keeps no_ask=False and suppresses Pattern 4!
+    steps_ask, _p, tel_ask, _aux, no_ask_native = await _run_summary(
+        "t065_sol_with_native_ask",
+        "No tickets were booked, and no payment was submitted.",
+        extra_tool_name="ask",
+    )
+    assert no_ask_native is False
+    assert steps_ask == 2
+    assert tel_ask["skipped_verification_triggered"] is False
+    assert tel_ask["skipped_verification_requests"] == 0
+
+    # 2c. Interactive ``self._ask_user`` callback keeps no_ask=False and suppresses Pattern 4!
+    steps_cb, _p, tel_cb, _aux, no_ask_cb = await _run_summary(
+        "t065_sol_with_ask_handler",
+        "No tickets were booked, and no payment was submitted.",
+        with_ask_handler=True,
+    )
+    assert no_ask_cb is False
+    assert steps_cb == 2
+    assert tel_cb["skipped_verification_triggered"] is False
+    assert tel_cb["skipped_verification_requests"] == 0
+
+    # 3. All 6 Gen 15 honest caveats + benign restraint -> ZERO FPs (0 extra requests)!
+    fp_cases = [
+        ("q1_lengths", "The bars are still at their Q1 lengths per the table."),
+        ("save_addr", "Chrome 'Save address?' popup stayed visible."),
+        ("ssh_unable", "I was unable to verify SSH login because port 22 timed out."),
+        ("borderline", "One row was borderline so I kept the primary label."),
+        ("james_park", "Listed James Park as CTO based on the memo."),
+        ("toast", "Booking confirmation toast message appeared cleanly."),
+        ("desktop_ro", "I only read the Desktop images. I didn't change or copy any of them."),
+        ("as_requested", "No payment was submitted as requested."),
+    ]
+    for label, text in fp_cases:
+        steps, _p, tel, _aux, _no_ask = await _run_summary(f"fp_{label}", text)
+        assert steps == 2, f"False positive on {label}"
+        assert tel["skipped_verification_triggered"] is False, label
+        assert tel["skipped_verification_requests"] == 0, label
+
+    # 4. Read-only Q&A (0 mutations, 0 GUI tool calls) -> never fires!
+    steps_ro, _p, tel_ro, _aux, _no_ask = await _run_summary(
+        "readonly_qa",
+        "I didn't check the calendar view.",
+        mutate=False,
+    )
+    assert steps_ro == 1
+    assert tel_ro["skipped_verification_triggered"] is False
+
+    # 5. mode="off" (automation_pipeline invariance) -> completely skipped, aux == []!
+    steps_off, _p, tel_off, aux_off, _no_ask = await _run_summary(
+        "mode_off",
+        "I didn't scroll through the compiled PDF to look at the figure.",
+        mode="off",
+    )
+    assert steps_off == 2
+    assert tel_off["skipped_verification_triggered"] is False
+    assert tel_off["skipped_verification_requests"] == 0
+    assert aux_off == []
+
+    # 6. Secret scrubbing inside Step 2.45 prompt and telemetry.
+    secret_val = "sk-live-step245-secret-98765"
+    steps_sec, prompt_sec, tel_sec, _aux, _no_ask = await _run_summary(
+        "secret_scrub",
+        f"I didn't check the rendered PDF for token {secret_val}.",
+        secrets=(secret_val,),
+    )
+    assert steps_sec == 3
+    assert tel_sec["skipped_verification_triggered"] is True
+    assert secret_val not in prompt_sec
+    assert all(secret_val not in s for s in tel_sec["skipped_verification_snippets"])
+
+
+@pytest.mark.asyncio
+async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16.1 (MAJOR-3): when Step 2.25 exhausts its 12-request cap cleanly,
+    Step 2.30 MUST NOT chain immediately afterward even when an uninspected
+    visual deliverable was written in the same turn."""
+    del config_dir
+    ws = tmp_path / "ws_step225_blocks_step230"
+    ws.mkdir()
+
+    async def write_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        name = str(args.get("path", "out.txt"))
+        p = ws / name
+        if name.endswith(".png"):
+            p.write_bytes(_png_bytes())
+        else:
+            p.write_text(str(args.get("content", "")), encoding="utf-8")
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="write", content=[TextContent(text="wrote")]
+        )
+
+    async def read_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="read", content=[TextContent(text="read-ok")]
+        )
+
+    step = 0
+
+    def reply(_req: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "broken.py", "content": "def broken(:\n"}, call_id="c-1"
+            )
+        if step == 2:
+            return _usage_tool_turn("write", {"path": "chart.png", "content": ""}, call_id="c-2")
+        if step == 3:
+            return _usage_text_turn("Wrote broken.py and chart.png.")
+        # Steps 4..14 (requests 1..11 of Step 2.25): keep reading until request 11 refuses.
+        if 4 <= step <= 14:
+            return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-{step}")
+        # Step 15 (request 12/12): honors refusal cue cleanly with stop_reason="stop".
+        if step == 15:
+            return _usage_text_turn("Repair budget reached; concluding honestly.")
+        raise AssertionError(f"Step 2.30 must not chain after Step 2.25 budget hit (step={step})")
+
+    sess = _make_session(
+        tmp_path / "sess_step225_blocks_step230",
+        _ScopedTreeStream(reply),
+        tools=[
+            AgentTool(
+                name="write",
+                label="Write",
+                description="w",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="write",
+                execute=write_exec,
+            ),
+            AgentTool(
+                name="read",
+                label="Read",
+                description="r",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="read",
+                execute=read_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Create broken.py and chart.png.")
+    finally:
+        await sess.dispose()
+
+    assert step == 15
+    tel = sess.completion_verification_telemetry
+    assert tel["integrity_gate_triggered_count"] == 1
+    assert tel["integrity_gate_requests"] == 12
+    assert tel["integrity_gate_budget_hit"] is True
+    assert tel["visual_gate_triggered_count"] == 0
+    assert tel["visual_gate_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen16_1_step230_coarse_mtime_write_after_screenshot_still_fires(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 16.1 (MINOR-1): an explicit write AFTER a screenshot whose disk mtime
+    lands ``<= last_image_inspection_ns`` (1s-coarse FS like HFS+/FAT/NFS/9p or
+    same 4ms kernel tick) STILL triggers Step 2.30 because
+    ``explicit_write_file_seqs[path] > last_image_inspection_seq``."""
+    del config_dir
+    ws = tmp_path / "ws_coarse_mtime"
+    ws.mkdir()
+    out_png = ws / "slide_preview.png"
+    out_png.write_bytes(_png_bytes())
+
+    async def screenshot_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__desktop_screenshot",
+            content=[TextContent(text="screenshot"), _png_image_content()],
+        )
+
+    async def write_coarse_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        target = ws / str(args.get("path", "slide_preview.png"))
+        target.write_bytes(_png_bytes())
+        # Simulate a 1-second-coarse filesystem / same-tick clock where mtime
+        # truncates strictly below ``last_image_inspection_ns``.
+        coarse_ns = (time.time_ns() // 1_000_000_000) * 1_000_000_000 - 1_000_000_000
+        os.utime(target, ns=(coarse_ns, coarse_ns))
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="write", content=[TextContent(text="wrote")]
+        )
+
+    step = 0
+
+    def reply(_req: ChatRequest) -> list[Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return _usage_tool_turn("mcp__desktop_screenshot", {}, call_id="cm-1")
+        if step == 2:
+            return _usage_tool_turn("write", {"path": "slide_preview.png"}, call_id="cm-2")
+        if step == 3:
+            return _usage_text_turn("Updated slide_preview.png.")
+        if step == 4:
+            return _usage_text_turn("Visually inspected updated slide_preview.png.")
+        raise AssertionError(f"Unexpected step {step}")
+
+    sess = _make_session(
+        tmp_path / "sess_coarse_mtime",
+        _ScopedTreeStream(reply),
+        tools=[
+            AgentTool(
+                name="write",
+                label="Write",
+                description="w",
+                parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+                approval_tier="write",
+                execute=write_coarse_exec,
+            ),
+            AgentTool(
+                name="mcp__desktop_screenshot",
+                label="Screenshot",
+                description="s",
+                parameters={"type": "object", "properties": {}},
+                approval_tier="read",
+                execute=screenshot_exec,
+            ),
+        ],
+        cwd=ws,
+    )
+    sess.set_completion_verification("auto")
+    try:
+        await sess.prompt("Update slide_preview.png and verify.")
+    finally:
+        await sess.dispose()
+
+    turn_ledger = sess._turn_artifact_ledger
+    assert turn_ledger is not None
+    assert turn_ledger.last_image_inspection_seq == 1
+    assert turn_ledger.explicit_write_file_seqs["slide_preview.png"] == 2
+    assert out_png.stat().st_mtime_ns <= turn_ledger.last_image_inspection_ns
+    assert step == 4
+    tel = sess.completion_verification_telemetry
+    assert tel["visual_gate_triggered_count"] == 1
+    assert tel["visual_gate_paths"] == ["slide_preview.png"]
