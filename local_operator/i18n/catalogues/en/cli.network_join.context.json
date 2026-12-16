@@ -1,0 +1,12 @@
+{
+  "cli.network_join.attestation_requires_automated": {
+    "role": "CLI usage error on stderr when `lop network join` is called with `--attestation` without `--automated`",
+    "tone": "factual and terse; explain why the combination is invalid and name the missing flag",
+    "note": "Keep `--attestation` and `--automated` verbatim. 'pool member' refers to a compute-pool member admitted via a provisioning-plane attestation (no interactive verification code is shown). No final period."
+  },
+  "cli.network_join.flag_attestation": {
+    "role": "Argparse flag help text for `--attestation PATH` on `lop network join`",
+    "tone": "factual and terse; standard CLI flag help",
+    "note": "Keep `JSON`, `payload_b64`, `signature`, `key_id`, and `--automated` verbatim (protocol/JSON field names and CLI flag). Do not translate identifiers or flag names. No final period."
+  }
+}

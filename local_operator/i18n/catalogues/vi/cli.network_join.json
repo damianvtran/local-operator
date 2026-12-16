@@ -1,0 +1,4 @@
+{
+  "cli.network_join.attestation_requires_automated": "--attestation chấp nhận một thành viên pool, vốn không có mã để chờ; thêm --automated",
+  "cli.network_join.flag_attestation": "Chứng thực của một cấp quyền pool: tệp do mặt phẳng cấp phát ghi (JSON gồm payload_b64, signature và key_id). Cần --automated"
+}
