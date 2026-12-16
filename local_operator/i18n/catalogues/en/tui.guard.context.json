@@ -589,6 +589,21 @@
     "tone": "plain, calm, factual",
     "note": "Status after marking private; earlier sends are not recalled."
   },
+  "tui.guard.fp_usage_unshared": {
+    "role": "Guard work session · compact status badge",
+    "tone": "plain, calm, factual",
+    "note": "Session usage sharing is off. Do not imply an immediate agent report could not have been sent."
+  },
+  "tui.guard.fp_usage_not_shared": {
+    "role": "Guard work session · compact status badge",
+    "tone": "plain, calm, factual",
+    "note": "The session usage data was not shared. This says nothing about earlier agent reports."
+  },
+  "tui.guard.fp_usage_finished": {
+    "role": "Guard work session · Finish result and status badge",
+    "tone": "plain, calm, factual",
+    "note": "The session is finished and read-only. Only the usage data is known not to have been shared."
+  },
   "tui.guard.fp_intro": {
     "role": "Guard work sharing · member privacy and delivery information",
     "tone": "plain, calm, factual",

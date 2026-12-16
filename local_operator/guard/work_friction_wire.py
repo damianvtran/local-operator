@@ -175,7 +175,9 @@ def _request(
             require(offered)
             response = conn.getresponse()
             status_code = response.status
-            raw = response.read()
+            # Once a refusal arrives, an interrupted error body must not turn
+            # quota or an authority denial into a retryable ambiguous write.
+            raw = response.read() if status_code == 200 else b""
         except Exception:
             if offered:
                 raise Unknown from None

@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import json
 import re
+import sqlite3
 import threading
+from contextlib import closing
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -16,10 +19,12 @@ import pytest
 from pydantic import SecretStr
 
 from local_operator.agents import AgentRegistry
+from local_operator.analytics import recorder
 from local_operator.clients.radient import RadientClient
 from local_operator.guard import consent, install_key, session_scope
 from local_operator.guard import work_friction as runtime
 from local_operator.guard import work_friction_consent as purpose
+from local_operator.guard import work_friction_evidence as evidence
 from local_operator.guard import work_friction_wire as wire
 from local_operator.guard.work_scope import WorkScopeStore
 from local_operator.harness.types import (
@@ -69,6 +74,7 @@ class Service:
         self.committed: dict[str, str] = {}
         self.before_receipt: Any = None
         self.http_status = 200
+        self.status_http = 200
         self.active = False
         self.enabled = True
         self.offline = False
@@ -98,6 +104,9 @@ class Service:
                     "offer": [wire.PURPOSE],
                 }
                 owner.requests.append("status")
+                if owner.status_http != 200:
+                    self.reply({}, owner.status_http)
+                    return
                 info: dict[str, Any] = {"active": owner.active}
                 if owner.choices:
                     info["receipt"] = owner.choices[-1]
@@ -209,6 +218,29 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / ".local-operator"
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Never borrow the process recorder (possibly opened for another root).
+    # A real child also schedules a parent delivery turn; settle it before
+    # returning the fixture so no late tool sample reopens the old database.
+    from local_operator.harness import subagent, wip_checkpoint
+    from local_operator.session import subagent_ledger
+    from local_operator.session.coalescing_writer import CoalescingWriter
+
+    class IsolatedRecorder(recorder.AnalyticsRecorder):
+        def _run(self) -> None:
+            try:
+                super()._run()
+            finally:
+                # AnalyticsStore connections belong to the opening thread.
+                self.store.close()
+
+    analytics = IsolatedRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    # The global ledger writer is process-lifetime. Use its normal inline
+    # drain mode for the disposable child ledger instead of leaking a daemon.
+    writer = CoalescingWriter("fixture-evidence")
+    monkeypatch.setattr(writer, "_ensure_thread", lambda: None)
+    for module in (subagent, subagent_ledger, wip_checkpoint):
+        monkeypatch.setattr(module, "EVIDENCE_WRITER", writer)
     fixture._write_org_hub_record(root, [(TENANT, ORG, "member")])
     keys = install_key.FileKeyStore(root)
     monkeypatch.setattr(install_key, "default_store", lambda path: keys)
@@ -234,6 +266,8 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             service.close()
     finally:
         base.close()
+        analytics.close()
+        assert writer.flush()
 
 
 class Script:
@@ -247,6 +281,8 @@ class Script:
         self.results: list[str] = []
         self.before_report: Any = None
         self.seen: set[str] = set()
+        self.waiting = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def __call__(self, request: Any, signal: Any):
         for message in request.messages:
@@ -260,6 +296,10 @@ class Script:
                 self.selector = match[1]
         step = self.plan.pop(0) if self.plan else "done"
         self.turn += 1
+        if step == "hold":
+            self.waiting.set()
+            await self.release.wait()
+            step = "guard"
         if step == "done":
             yield StreamTextDelta(delta="The code review is complete.")
             yield StreamEndEvent(stop_reason="stop")
@@ -285,6 +325,7 @@ def make_session(
     tenant: str = TENANT,
     ident: str = "a1100000ee01",
     explicit: bool = True,
+    warm: bool = False,
     **kw: Any,
 ) -> Session:
     directory = root / "sessions" / ident
@@ -318,7 +359,14 @@ def make_session(
         team_registry=TeamRegistry(root),
         **kw,
     )
-    if not explicit:
+    if warm:
+        from local_operator.resume import write_session_attachment
+
+        assert not explicit and session.active_team is None
+        write_session_attachment(
+            directory, team=TeamRegistry(root).get_team(team).name, agent="", goal=""
+        )
+    elif not explicit:
         session.attach_team(TeamRegistry(root).get_team(team))
     session._tool_deferral = False
     return session
@@ -348,6 +396,104 @@ async def test_real_session(setup: Any, direct: bool) -> None:
         await session.dispose()
 
 
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "Please review the database migration.",
+        "Inspect the API schema.",
+        "Check the deployment scripts for regressions.",
+        "Could you run the unit tests and verify the CI pipeline?",
+        "Review the infrastructure code to restore the backend service.",
+    ],
+)
+def test_whole_software_request(request_text: str) -> None:
+    assert evidence.work_request(request_text)
+    for other in ("visiting relatives", "an engagement ring", "the train service", "Morse code"):
+        assert not evidence.work_request(request_text + " " + other)
+        assert not evidence.work_request(request_text.rstrip(".?") + " for " + other)
+        assert not evidence.work_request("Check " + other + " and " + request_text)
+
+
+def test_attention_uuid_is_revision_data_only_in_host_identity_fields() -> None:
+    # This synthetic v4 UUID ends in a Luhn-valid digit run, just as an
+    # occasional random attention turn did in the signed child fixture.
+    token = "ffffffff-ffff-4fff-8000-000000000003"
+    assert evidence.checker._scan_text_deterministic(token) == "pii_credit_card_detected"
+    coverage = evidence.Coverage()
+    coverage.message({"role": "user", "content": [{"text": "Inspect the API schema."}]})
+    before = coverage.revision()
+    coverage.journal_metadata({"custom_type": "attention_started", "details": {"token": token}})
+    assert coverage.revision() != before
+    with pytest.raises(wire.Refused):
+        coverage.include({"details": {"token": token}})
+    with pytest.raises(wire.Refused):
+        coverage.journal_metadata(
+            {"custom_type": "attention_started", "details": {"token": token, "opener": token}}
+        )
+
+
+@pytest.mark.parametrize("subject", ["code", "service", "Python", "deployment", "infrastructure"])
+def test_ambiguous_bare_objects_are_not_work(subject: str) -> None:
+    assert not evidence.work_request(f"Check the {subject}.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejoin", [False, True])
+async def test_warm_attachment_and_membership_refresh(setup: Any, rejoin: bool) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    script = Script(["read", "done", "guard", "done"])
+    session = make_session(root, team, script, explicit=False, warm=True)
+    marker = len(service.requests)
+    try:
+        await session.prompt("Please review the database migration.")
+        assert script.selector and session.active_team and session.active_team.id == team
+        with eligibility.refresh_lock(root) as held:
+            assert held
+            if rejoin:
+                original = eligibility.read_record(root)
+                assert original
+                eligibility.update_record(root, lambda data: data.update(orgs=[]))
+                eligibility.update_record(root, lambda data: data.update(orgs=original["orgs"]))
+            eligibility.update_record(root, lambda data: data.update(next_catalogue_at={TENANT: 1}))
+        await session.prompt(CORRECTION)
+        assert script.results[-1] == ("Not submitted." if rejoin else "Submitted.")
+        assert service.requests[marker:] == ([] if rejoin else ["status", "report"])
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["named", "deictic", "unrelated", "mixed", "report_only"])
+async def test_live_child_requires_work_and_named_owner_correction(setup: Any, case: str) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    script = Script(["done", "read", "hold", "done", "done"])
+    session = make_session(root, team, script, explicit=False)
+    marker = len(service.requests)
+    try:
+        await session.prompt("Inspect the API schema.")
+        prompt = {
+            "mixed": "Review the database migration and check the train service to visit grandma.",
+            "report_only": "Please report it.",
+        }.get(case, "Check the deployment scripts for regressions.")
+        job = session._launch_subagent(label="Review infrastructure code", prompt=prompt)
+        await asyncio.wait_for(script.waiting.wait(), timeout=15)
+        assert script.selector and script.results[0].startswith("BLOCKED by guardrail")
+        selector = "f" * 32 if case == "unrelated" else script.selector
+        named = f"Guard block {selector} was a false positive. Please report it."
+        await session.prompt(CORRECTION if case == "deictic" else named)
+        mark = session.turns_settled
+        script.release.set()
+        await asyncio.wait_for(session.jobs.settled_event(job).wait(), timeout=15)
+        await asyncio.wait_for(session.wait_turn_settled(mark), timeout=15)
+        assert ("Submitted." if case == "named" else "Not submitted.") in script.results
+        assert service.requests[marker:] == (["status", "report"] if case == "named" else [])
+    finally:
+        script.release.set()
+        await session.dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child", [False, True])
 async def test_selected_team(setup: Any, child: bool) -> None:
@@ -358,8 +504,10 @@ async def test_selected_team(setup: Any, child: bool) -> None:
     try:
         await session.prompt(WORK)
         if child:
+            mark = session.turns_settled
             job_id = session._launch_subagent(label="Review infrastructure code", prompt=WORK)
             await asyncio.wait_for(session.jobs.settled_event(job_id).wait(), timeout=15)
+            await asyncio.wait_for(session.wait_turn_settled(mark), timeout=15)
             job = session.jobs.get(job_id)
             assert job and job.status == "completed"
         assert script.selector, script.results
@@ -379,6 +527,12 @@ async def test_selected_team(setup: Any, child: bool) -> None:
         "wrong_account",
         "private",
         "mixed",
+        "letter",
+        "train",
+        "mixed_suffix",
+        "mixed_prefix",
+        "report_opening",
+        "correction_opening",
         "ambiguous",
         "wrong_selector",
         "machine",
@@ -406,8 +560,15 @@ async def test_no_preflight_for_unproved_work_or_correction(setup: Any, case: st
         prompt = WORK
         if case == "mixed":
             prompt += " Now schedule the dentist for my daughter."
-        if case == "unknown":
-            prompt = "Can you help with this?"
+        prompt = {
+            "unknown": "Can you help with this?",
+            "letter": "Write a love letter in Morse code.",
+            "train": "Check the train service to visit grandma.",
+            "mixed_suffix": "Inspect the API schema for a surprise anniversary.",
+            "mixed_prefix": "Review the adoption paperwork and inspect the API schema.",
+            "report_opening": "Please report it.",
+            "correction_opening": CORRECTION,
+        }.get(case, prompt)
         await session.prompt(prompt)
         assert script.selector and script.results[0].startswith("BLOCKED by guardrail")
         text = CORRECTION
@@ -557,6 +718,111 @@ async def test_same_incident_and_ambiguous_delivery(
         await session.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "later", ["transient", "inactive", "quota", "forbidden", "day", "committed"]
+)
+async def test_retry_authority_is_not_delivery_evidence(
+    setup: Any, monkeypatch: pytest.MonkeyPatch, later: str
+) -> None:
+    root, team, service = setup
+    choose(root, TENANT)
+    script = Script(["eval", "guard", "done", "guard", "done", "guard", "done"])
+    session = make_session(root, team, script)
+    today = date.fromisoformat(wire.day())
+    lost = later != "committed"
+    if lost:
+        service.before_receipt = lambda answer: answer.update(event_id="0" * 32)
+    try:
+        await session.prompt(WORK)
+        assert script.results[-1] == ("Delivery unknown." if lost else "Submitted.")
+        assert len(service.committed) == 1
+        service.before_receipt = None
+        if later in ("day", "committed"):
+            monkeypatch.setattr(wire, "day", lambda: (today + timedelta(days=1)).isoformat())
+        if later == "transient":
+            service.status_http = 503
+        if later == "inactive":
+            service.active = False
+        if later in ("quota", "forbidden"):
+            service.http_status = 429 if later == "quota" else 403
+        await session.prompt("Please report it.")
+        assert script.results[-1] == ("Delivery unknown." if lost else "Already submitted.")
+        stored = purpose.settings(root, TENANT, can_answer=True)["delivery"]
+        assert stored["status"] == ("delivery_unknown" if lost else "submitted")
+        assert stored["receipt_id"] == (None if lost else "report-0")
+        assert len(service.posts) == (2 if later in ("quota", "forbidden") else 1)
+        marker = len(service.requests)
+        service.active = True
+        service.http_status = service.status_http = 200
+        await session.prompt("Please report it.")
+        if later == "transient":
+            assert service.requests[marker:] == ["status", "report"]
+            assert script.results[-1] == "Already submitted."
+            assert (
+                purpose.settings(root, TENANT, can_answer=True)["delivery"]["receipt_id"]
+                == "report-0"
+            )
+        else:
+            assert len(service.requests) == marker
+            assert script.results[-1] == ("Delivery unknown." if lost else "Already submitted.")
+        assert len({p["event_id"] for p in service.posts}) == 1
+        assert len({p["nonce"] for p in service.posts}) == len(service.posts)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.parametrize("cut", ["expiry", "reset", "revoke", "device"])
+def test_durable_receipt_retirement(setup: Any, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    root, _, _ = setup
+    choose(root, TENANT)
+    bound = purpose.base(root, TENANT)
+    grant = purpose.granted(bound)
+    receipt = "unique-synthetic-delivery-receipt"
+    today = date.fromisoformat(wire.day())
+    purpose.remember(bound, grant, wire.Delivery("submitted", wire.day(), receipt))
+    assert receipt.encode() in bound.path.read_bytes()
+    host = consent.GuardConsentHost(root, transport=None, mirror=False)
+    if cut == "expiry":
+        monkeypatch.setattr(wire, "day", lambda: (today + timedelta(days=29)).isoformat())
+        assert purpose.settings(root, TENANT, can_answer=True)["delivery"]["receipt_id"] == receipt
+        monkeypatch.setattr(wire, "day", lambda: (today + timedelta(days=31)).isoformat())
+        # A periodic offline checkpoint must erase the bytes even before
+        # anyone reopens settings. A stale late acknowledgement cannot undo it.
+        assert not consent.check_point(root, boundary="test", transport_factory=lambda: None)
+        assert receipt.encode() not in bound.path.read_bytes()
+        purpose.remember(bound, grant, wire.Delivery("submitted", today.isoformat(), receipt))
+        assert receipt.encode() not in bound.path.read_bytes()
+        assert purpose.settings(root, TENANT, can_answer=True)["delivery"] is None
+        assert purpose.granted(bound) == grant
+    elif cut == "reset":
+        assert host._observe_namespace(consent._AuthenticatedNamespaceStatus(8))
+    elif cut == "device":
+        host.observe_device_revoked(namespace_epoch=7)
+    else:
+        host.observe_console_revoke(TENANT, namespace_epoch=7)
+    with closing(sqlite3.connect(bound.path)) as conn:
+        assert conn.execute("SELECT delivery FROM purpose").fetchall() == (
+            [(None,)] if cut == "expiry" else []
+        )
+    assert receipt.encode() not in bound.path.read_bytes()
+
+
+def test_renamed_destination_cannot_revive_and_can_be_withdrawn(setup: Any) -> None:
+    root, _, service = setup
+    choose(root, TENANT)
+    fixture._write_org_hub_record(root, [(TENANT, "New name", "member")])
+    pending = purpose.settings(root, TENANT, can_answer=True)
+    assert pending["state"] == "withdrawal_pending" and pending["receipt_id"] is None
+    fixture._write_org_hub_record(root, [(TENANT, ORG, "member")])
+    with pytest.raises(wire.Refused):
+        purpose.granted(purpose.base(root, TENANT))
+    fixture._write_org_hub_record(root, [(TENANT, "New name", "member")])
+    off = purpose.settings(root, TENANT, can_answer=True, action="withdraw")
+    assert off["state"] == "off" and off["receipt_id"] == "choice-1"
+    assert service.requests == ["status", "grant", "withdraw"]
+
+
 def test_gesture_bound_offers_and_pending_withdrawal(setup: Any) -> None:
     root, _, service = setup
     assert (
@@ -613,6 +879,32 @@ def test_unknown_grant_is_not_active_and_can_be_stopped(setup: Any, withdraw: bo
     )
     assert reconciled["state"] == ("off" if withdraw else "active")
     assert bool(service.active) is not withdraw
+
+
+def test_lost_grant_status_cannot_reoffer_or_revive_after_withdrawal(setup: Any) -> None:
+    root, _, service = setup
+    service.lose_choice = True
+    offer = purpose.settings(root, TENANT, can_answer=True, action="offer")
+    waiting = purpose.settings(
+        root,
+        TENANT,
+        can_answer=True,
+        action="accept",
+        offer_id=offer["offer_id"],
+        disclosure_digest=offer["disclosure_digest"],
+    )
+    assert waiting["state"] == "granting"
+    late = service.choices.pop()
+    service.lose_choice = service.active = False
+    checked = purpose.settings(root, TENANT, can_answer=True, action="offer")
+    assert checked["state"] == "granting" and not checked["offer_id"]
+    stopped = purpose.settings(root, TENANT, can_answer=True, action="withdraw")
+    assert stopped["state"] == "withdrawal_pending" and not stopped["receipt_id"]
+    service.choices.append(late)
+    service.active = True
+    assert purpose.settings(root, TENANT, can_answer=True)["state"] == "withdrawal_pending"
+    assert purpose.settings(root, TENANT, can_answer=True, action="withdraw")["state"] == "off"
+    assert service.requests.count("grant") == 1 and service.requests.count("withdraw") == 1
 
 
 def test_agent_event_has_no_member_projection() -> None:
@@ -674,11 +966,35 @@ async def test_first_party_settings_contract(setup: Any, monkeypatch: pytest.Mon
         assert not service.posts
 
 
-@pytest.mark.asyncio
-async def test_tui_keyboard_choice_and_receipt(setup: Any) -> None:
-    from textual.app import App
-    from textual.widgets import Button
+def test_work_status_scopes_usage_in_shipped_locales() -> None:
+    from local_operator.i18n import text
+    from local_operator.i18n.keys import tui_guard as keys
+    from local_operator.tui.widgets import guard_view
 
+    previous = text.active_locale()
+    try:
+        for locale in ("en", "es", "fr", "hi", "ru", "ur", "vi", "zh-CN"):
+            text.set_active_locale(locale)
+            assert text.active_locale() == locale
+            for state, sealed, expected in (
+                ("unshared", False, keys.fp_usage_unshared()),
+                ("not_shared", False, keys.fp_usage_not_shared()),
+                ("not_shared", True, keys.fp_usage_finished()),
+            ):
+                value = guard_view.format_work_status({"share_state": state, "sealed": sealed})
+                assert value == guard_view._t(expected)
+                assert value not in ("Unshared", "Not shared", "Finished · Not shared (read-only)")
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
+async def test_tui_keyboard_choice_and_receipt(setup: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from textual.app import App
+    from textual.containers import VerticalScroll
+    from textual.widgets import Button, Static
+
+    from local_operator.server.utils import desktop_guard
     from local_operator.tui.theme import tcss_variable_map
     from local_operator.tui.widgets import guard_view
 
@@ -718,6 +1034,49 @@ async def test_tui_keyboard_choice_and_receipt(setup: Any) -> None:
         await activate("#guard-fp-accept")
         assert service.active
         assert purpose.settings(root, TENANT, can_answer=True)["receipt_id"] == "choice-0"
+        screen = app.screen
+        assert isinstance(screen, guard_view.GuardWorkScreen)
+        bound = purpose.base(root, TENANT)
+        grant = purpose.granted(bound)
+        withdraw = screen.query_one("#guard-fp-withdraw", Button)
+        withdraw.focus()
+        with purpose.sending(bound, grant):
+            await screen._refresh_delivery()
+            await pilot.pause()
+            line = screen.query_one("#guard-fp-delivery", Static)
+            assert "Sending" in str(line.content)
+            scroll = screen.query_one("#guard-body", VerticalScroll)
+            await pilot.wait_for_scheduled_animations()
+            position = scroll.scroll_y
+        purpose.remember(bound, grant, wire.Delivery("submitted", wire.day(), "report-live"))
+        await screen._refresh_delivery()
+        await pilot.pause()
+        assert "Submitted" in str(screen.query_one("#guard-title", Static).content)
+        assert "report-live" in str(line.content) and "Sending" not in str(line.content)
+        await pilot.wait_for_scheduled_animations()
+        assert app.focused is withdraw and scroll.scroll_y == position
+
+        # Same tenant and name, different account between action completion
+        # and rerender. Neither the old receipt nor its announcement survives.
+        settings = desktop_guard.false_positive_settings
+
+        def switch_after_action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = settings(*args, **kwargs)
+            if kwargs.get("action") == "withdraw":
+                assert result["receipt_id"] == "choice-1"
+                with eligibility.refresh_lock(root) as held:
+                    assert held
+                    eligibility.update_record(root, lambda data: data.update(account_id="other"))
+            return result
+
+        monkeypatch.setattr(desktop_guard, "false_positive_settings", switch_after_action)
         await activate("#guard-fp-withdraw")
         assert not service.active and service.requests == ["status", "status", "grant", "withdraw"]
         assert not service.posts
+        rendered = " ".join(str(item.content) for item in screen.query(Static))
+        assert not any(r in rendered for r in ("choice-0", "choice-1", "report-live", "Submitted"))
+        assert not screen._message and not screen._offer
+        assert (
+            settings(root, TENANT, can_answer=True, action="offer", expected_viewer=bound)["state"]
+            == "unavailable"
+        )

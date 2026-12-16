@@ -701,14 +701,14 @@ class GuardParams(BaseModel):
 #: "Never put the value anywhere" matters because the natural next step after
 #: spotting a leaked key is quoting it; the report needs only the closed enums.
 _DESCRIPTION = (
-    "Radient Guard for this member's Team org. When you notice a credential exposed "
-    "in your work (a key in output, a file, a log) or a guardrail blocking legitimate "
-    "work, draft a report with report_draft: closed kind (and optional bounded "
-    "detection_category/rule_source) only, never the value or any file path. "
-    "A person sends or discards the draft in /guard. For a verified mistaken final block, "
+    "Radient Guard for this member's Team org. For a verified mistaken final block, "
     "use report_false_positive with only block (the local selector), when requested or "
     "independently verified. This reports as an agent without incident confirmation. "
-    "No retries of blocked work, rule changes or enrollment. status shows whether "
+    "Never draft the same incident, even on refusal or unknown delivery. No retries "
+    "of blocked work, rule changes or enrollment. For credential exposure in your work "
+    "or other guardrail friction, draft a report with report_draft: closed kind (and "
+    "optional bounded detection_category/rule_source) only, never the value or any "
+    "file path. A person sends or discards the draft in /guard. status shows whether "
     "this computer shares Guard stats. my_insights returns your own models, harnesses, "
     "cache hit rate, latency, harness version, teams/skills freshness, guardrail health, "
     "and personal advisories. update_advisory triages your own personal advisories "

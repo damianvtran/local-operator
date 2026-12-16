@@ -1,0 +1,63 @@
+{
+  "artifacts": [
+    "record.json",
+    "report.md",
+    "audit.log",
+    "receipt.json"
+  ],
+  "audit_date": "2026-12-15",
+  "audit_id": "gfp2b",
+  "auditor": {
+    "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+    "agent": "i18n-auditor",
+    "audit_instance": "second-independent",
+    "date": "2026-12-15",
+    "fallback": "None observed on this remediation.",
+    "findings": 0,
+    "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+    "independent_from_first_auditor_session": "fd093f2c9331",
+    "independent_from_translator_session": "3149b34dd38c",
+    "model": "openai/gpt-6.3-astra",
+    "result": "passed",
+    "session": "528c13fd7537",
+    "unresolved_blocker_major": 0
+  },
+  "changed_key_count": 3,
+  "comparison_base": "a4a3adaf21c2305381be253d0d66798cf5eff675",
+  "current_report_verdict": "pass",
+  "disposition": "PR #5333 audit B, 3 fp_usage_* / 146; 143 unchanged. “Partage désactivé” versus “Aucun partage effectué” clearly separates state and outcome.",
+  "input_hashes": {
+    "context": "35d0c22100e72ea50e119cbb5dba7063f2885b1717d0f3fe7519762874876eb2",
+    "en": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+    "glossary": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_guide": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7",
+    "target": "981244396b9e282c017e0b8aa8de2b6b1714ad9675dd325bd7f8cf69558e9098"
+  },
+  "input_paths": {
+    "context": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+    "en": "local_operator/i18n/catalogues/en/tui.guard.json",
+    "glossary": "i18n/glossary.md",
+    "style_guide": "i18n/style-guides/fr.md",
+    "target": "local_operator/i18n/catalogues/fr/tui.guard.json"
+  },
+  "key_count": 146,
+  "locale": "fr",
+  "namespace": "tui.guard",
+  "note": "i18n/audits/evidence/fr/tui.guard/gfp2b/record.json PR #5333 audit B, 3 fp_usage_* / 146; 143 unchanged. “Partage désactivé” versus “Aucun partage effectué” clearly separates state and outcome.",
+  "previous_record": "i18n/audits/evidence/fr/tui.guard/gfp2a/record.json",
+  "record": "i18n/audits/evidence/fr/tui.guard/gfp2b/record.json",
+  "schema": 1,
+  "source_sha256": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+  "status": "passed",
+  "target_sha256": "981244396b9e282c017e0b8aa8de2b6b1714ad9675dd325bd7f8cf69558e9098",
+  "translator": {
+    "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+    "agent": "i18n-translator",
+    "date": "2026-12-15",
+    "fallback": "None observed on this remediation.",
+    "model": "openai/gpt-6.3-astra",
+    "scope": "3 fp_usage_* additions only; the previous 143 keys are unchanged.",
+    "session": "3149b34dd38c"
+  },
+  "unresolved_blocker_major": 0
+}

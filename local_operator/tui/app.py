@@ -60108,7 +60108,10 @@ class OperatorApp(App[None]):
                     )
                     if verb == "work_pause":
                         await asyncio.to_thread(_dg.pause_work_scope, root, tenant)
-                        emit("Work-session sharing paused; pending queue discarded.")
+                        emit(
+                            "Work-session sharing paused; pending queue discarded. "
+                            + work_report_limit()
+                        )
                     else:
                         await asyncio.to_thread(
                             _dg.resume_work_scope, root, tenant, can_answer=can_answer

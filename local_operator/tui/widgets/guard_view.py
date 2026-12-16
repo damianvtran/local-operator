@@ -1258,12 +1258,10 @@ def load_trial_eligibility(config_dir: Path | str) -> Mapping[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 WORK_SHARE_STATUS_LABELS: Mapping[str, str] = {
-    "unshared": "Unshared",
     "eligible": "Eligible",
     "checking": "Finished · Checking on this device.",
     "queued": "Finished · Checked; waiting to send",
     "shared": "Usage data shared",
-    "not_shared": "Not shared",
 }
 
 _LOCAL_CHECKER_LABELS: Mapping[str, str] = {
@@ -1292,8 +1290,10 @@ def format_work_status(status: Mapping[str, Any]) -> str:
     if state == "shared":
         base = f"Usage data shared with {org_name}" if org_name else "Usage data shared"
         return f"Finished · {base} (read-only)" if sealed else base
+    if state == "unshared":
+        return _t(_keys.fp_usage_unshared())
     if state == "not_shared":
-        return "Finished · Not shared (read-only)" if sealed else "Not shared"
+        return _t(_keys.fp_usage_finished() if sealed else _keys.fp_usage_not_shared())
     if state == "queued":
         return (
             "Finished · Checked; waiting to send (read-only)"
@@ -1383,12 +1383,31 @@ class GuardWorkScreen(ModalScreen[str]):
         self._focus_id = "guard-work-close"
         self._report_step = False
         self._fp: dict[str, Any] = {}
+        self._viewer: object | None = None
+        self._announcement = ""
         self._offer: dict[str, Any] | None = None
         self._report_kind = "credential_exposure"
         self._tenant: str | None = None
         self._scope: dict[str, Any] | None = None
         self._orgs: list[surface.OrgState] = []
         self._load_work()
+
+    def _current_viewer(self) -> object | None:
+        from local_operator.guard import work_friction_consent as purpose
+
+        if self._tenant:
+            try:
+                return purpose.base(self._config_dir, self._tenant)
+            except Exception:  # noqa: BLE001 — no identity, no retained feedback
+                return None
+        return None
+
+    def _clear_feedback(self) -> None:
+        self._announcement = ""
+        self._message = ""
+        self._offer = None
+        self._report_step = False
+        self._focus_id = "guard-work-close"
 
     def _load_work(self) -> None:
         from local_operator.server.utils import desktop_guard as _dg
@@ -1400,16 +1419,76 @@ class GuardWorkScreen(ModalScreen[str]):
         if not self._orgs:
             self._tenant = None
             self._scope = None
+            self._viewer = None
+            self._fp = {}
+            self._clear_feedback()
             return
         if self._tenant is None or not any(o.tenant == self._tenant for o in self._orgs):
             sharing = next((o for o in self._orgs if surface.is_sharing(o)), self._orgs[0])
             self._tenant = sharing.tenant
+        viewer = self._current_viewer()
+        if viewer != self._viewer:
+            self._clear_feedback()
+        self._viewer = viewer
         self._scope = _dg.work_scope(self._config_dir, self._tenant)
         self._fp = _dg.false_positive_settings(
             self._config_dir, self._tenant, can_answer=self._capable
         )
-        if self._offer and self._offer["tenant_id"] != self._tenant:
-            self._offer = None
+        if viewer != self._current_viewer():
+            self._fp = {"state": "unavailable"}
+            self._clear_feedback()
+        elif self._offer and (
+            self._offer["tenant_id"] != self._tenant or self._fp.get("state") != "off"
+        ):
+            self._clear_feedback()
+
+    def _delivery_text(self) -> str:
+        delivery = self._fp.get("delivery")
+        if not delivery or delivery.get("status") not in _DELIVERY:
+            return ""
+        status = _t(_DELIVERY[delivery["status"]]())
+        text = _t(_keys.fp_delivery(day=delivery["day"], status=status))
+        if receipt := delivery.get("receipt_id"):
+            text += "\n" + _t(_keys.fp_report_receipt(receipt=receipt))
+        return text
+
+    async def _refresh_delivery(self) -> None:
+        """Observe local state only. A report may finish while this screen is open."""
+        from local_operator.server.utils import desktop_guard as _dg
+
+        if self._busy or not self._tenant or self.app.screen is not self:
+            return
+        if self._current_viewer() != self._viewer:
+            await self._rerender()
+            return
+        if self._offer or self._report_step or self._fp.get("state") == "unavailable":
+            return
+        current = _dg.false_positive_settings(
+            self._config_dir, self._tenant, can_answer=self._capable
+        )
+        if self._current_viewer() != self._viewer or any(
+            current.get(k) != self._fp.get(k) for k in ("state", "receipt_id", "paused")
+        ):
+            self._clear_feedback()
+            await self._rerender()
+            return
+        if current.get("delivery") == self._fp.get("delivery"):
+            return
+        # Update the existing live line. Remounting the whole modal would
+        # reset keyboard focus, debounce and the member's scroll position.
+        found = self.query("#guard-fp-delivery")
+        if found:
+            self._fp = current
+            line = found.first(Static)
+            text = self._delivery_text()
+            line.update(Content(text))
+            line.display = bool(text)
+            # A global toast could outlive this account or modal. Announce
+            # in the always-visible heading, including when the member has
+            # scrolled away from the receipt. Never move keyboard focus.
+            self._announcement = text.splitlines()[0] if text else ""
+            self.query_one("#guard-title", Static).update(Content(self._screen_title()))
+            self._fit(self.app.size)
 
     def _purpose_controls(self) -> ComposeResult:
         state = self._fp.get("state")
@@ -1435,24 +1514,14 @@ class GuardWorkScreen(ModalScreen[str]):
                 classes="guard-work-team gap-above",
                 disabled=self._busy,
             )
-        if receipt := self._fp.get("receipt_id"):
+        if state in ("active", "off") and (receipt := self._fp.get("receipt_id")):
             yield Static(
                 Content(_t(_keys.fp_receipt(receipt=receipt))), classes="guard-line", markup=False
             )
-        delivery = self._fp.get("delivery")
-        if delivery and delivery.get("status") in _DELIVERY:
-            status = _t(_DELIVERY[delivery["status"]]())
-            yield Static(
-                Content(_t(_keys.fp_delivery(day=delivery["day"], status=status))),
-                classes="guard-line",
-                markup=False,
-            )
-            if receipt := delivery.get("receipt_id"):
-                yield Static(
-                    Content(_t(_keys.fp_report_receipt(receipt=receipt))),
-                    classes="guard-line",
-                    markup=False,
-                )
+        text = self._delivery_text()
+        line = Static(Content(text), id="guard-fp-delivery", classes="guard-line", markup=False)
+        line.display = bool(text)
+        yield line
         yield Button(
             Content(_t(button)),
             id=f"guard-fp-{action}",
@@ -1470,7 +1539,7 @@ class GuardWorkScreen(ModalScreen[str]):
             return _t(_keys.fp_label())
         if self._report_step and self._tenant is not None:
             return f"Send a report to {self._org_label()}"
-        return "Radient Guard · Work sessions"
+        return self._announcement or "Radient Guard · Work sessions"
 
     def _footer_button_count(self) -> int:
         if self._report_step:
@@ -1720,6 +1789,7 @@ class GuardWorkScreen(ModalScreen[str]):
         self._fit(self.app.size)
         self._armed_at = self._clock() + DEBOUNCE_S
         self._restore_focus()
+        self.set_interval(DEBOUNCE_S, self._refresh_delivery)
 
     def on_resize(self, event: Resize) -> None:
         self._fit(event.size)
@@ -1750,6 +1820,7 @@ class GuardWorkScreen(ModalScreen[str]):
             )
 
     async def _rerender(self) -> None:
+        self._announcement = ""
         self._load_work()
         await self.recompose()
         self._fit(self.app.size)
@@ -1771,6 +1842,10 @@ class GuardWorkScreen(ModalScreen[str]):
         ):
             from local_operator.server.utils import desktop_guard as _dg
 
+            if self._viewer != self._current_viewer():
+                self._clear_feedback()
+                await self._rerender()
+                return
             action = bid.removeprefix("guard-fp-")
             offer, self._offer = self._offer or {}, None
             self._busy = True
@@ -1784,6 +1859,7 @@ class GuardWorkScreen(ModalScreen[str]):
                     can_answer=self._capable,
                     offer_id=offer.get("offer_id", ""),
                     disclosure_digest=offer.get("disclosure_digest", ""),
+                    expected_viewer=self._viewer,
                 )
                 self._offer = result if result.get("offer_id") else None
                 self._focus_id = "guard-fp-cancel" if self._offer else "guard-work-close"
@@ -1799,7 +1875,9 @@ class GuardWorkScreen(ModalScreen[str]):
                             "granting": _keys.fp_granting(),
                         }[result["state"]]
                     )
-                    if receipt := result.get("receipt_id"):
+                    if result["state"] in ("active", "off") and (
+                        receipt := result.get("receipt_id")
+                    ):
                         self._message += "\n" + _t(_keys.fp_receipt(receipt=receipt))
                     self._message += "\n" + work_report_limit()
             finally:

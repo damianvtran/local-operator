@@ -911,6 +911,16 @@ class GuardConsentHost:
             return None
         return _NamespaceAdmission(epoch, self._store.path)
 
+    def _retire_agent_reports(self, tenant: str | None = None) -> None:
+        # Under the base writer lock, before a fresh choice could be admitted.
+        # Never let damage in this independent store prevent a base Stop.
+        try:
+            from local_operator.guard.work_friction_consent import purge
+
+            purge(self._config_dir, tenant)
+        except Exception:  # noqa: BLE001
+            logger.warning("Guard could not retire local agent report receipts")
+
     def _reconcile_namespace(self, epoch: int) -> bool:
         from local_operator.guard.producers import GuardProducers
 
@@ -939,6 +949,7 @@ class GuardConsentHost:
                 return False
             if not state.pending:
                 return True
+            self._retire_agent_reports()
             denied = self._retire_namespace_mirrors(conn)
             GuardProducers(self._config_dir, install_sinks=False).namespace_reset()
             for row in denied:
@@ -1241,6 +1252,7 @@ class GuardConsentHost:
             found = conn.execute("SELECT install_id FROM install WHERE id = 1").fetchone()
             conn.execute("UPDATE install SET enrolled = 0 WHERE id = 1")
             conn.execute("UPDATE consents SET state = 'device_revoked' WHERE state = 'live'")
+            self._retire_agent_reports()
             if state is not None:
                 conn.execute("DELETE FROM guard_optional_cards")
                 conn.execute("DELETE FROM guard_active_grants")
@@ -2120,6 +2132,7 @@ class GuardConsentHost:
             if namespace is not None:
                 conn.execute("DELETE FROM guard_optional_cards WHERE tenant = ?", (tenant,))
                 conn.execute("DELETE FROM guard_active_grants WHERE tenant = ?", (tenant,))
+            self._retire_agent_reports(tenant)
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
@@ -2281,6 +2294,7 @@ class GuardConsentHost:
             if self._store._namespace(conn) != expected_ns:
                 return  # An old or stale-epoch reply must not create stop history or a receipt.
             conn.execute("UPDATE consents SET state = 'revoked' WHERE tenant = ?", (row.tenant,))
+            self._retire_agent_reports(row.tenant)
             conn.execute("DELETE FROM declined_scopes WHERE tenant = ?", (row.tenant,))
             conn.execute(
                 "INSERT OR REPLACE INTO sticky (tenant, state, origin, at) VALUES (?, ?, ?, ?)",
@@ -3597,14 +3611,21 @@ def check_point(
 ) -> list[OfferOutcome]:
     """One admission point (sign-in, daemon start, the 6 h tick). Never raises.
 
-    Returns BEFORE any network call, file or credential-store access for an
-    account with no Team membership (§5.1, the L2a zero-call row). The one
-    exception is an install that already HAS a consent store with a pending
+    Returns BEFORE any network call or credential-store access for an
+    account with no Team membership (§5.1, the L2a zero-call row). Local
+    receipt expiry only runs for an existing store. The network exception
+    is an install that already HAS a consent store with a pending
     stop (a member who lapsed after a failed revoke): that revoke is retried
     if still admitted, because revoke has no membership precondition (§5.4).
     A never-Team install has no store, so it still makes zero calls.
     """
 
+    try:
+        from local_operator.guard.work_friction_consent import expire_deliveries
+
+        expire_deliveries(Path(config_dir))
+    except Exception:  # noqa: BLE001 — maintenance must not delay other Stops
+        logger.warning("Guard could not expire local agent report receipts")
     try:
         factory = transport_factory or (lambda: default_transport(config_dir))
         tenants = team_tenants(config_dir)

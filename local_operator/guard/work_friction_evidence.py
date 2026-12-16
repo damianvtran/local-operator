@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from typing import Any, Literal
+from uuid import UUID
 
 from local_operator.guard import local_checker as checker
 from local_operator.guard.work_friction_wire import require
@@ -97,17 +98,8 @@ def basis(tool: Any, args: dict[str, Any], outcome: Any) -> Basis | None:
 
 
 # Stage one of the existing work-only checker is a veto, not positive proof.
-# This smaller, deterministic lane supports explicit software/project work. A
-# mixed or unrecognised request, even in an otherwise clear thread, stays local.
-_WORK = re.compile(
-    r"\b(?:api|backend|frontend|service|repository|repo|database|schema|sql|migration|"
-    r"release|build|deployment|implementation|patch|pull request|merge request|pr|ci|"
-    r"unit tests?|tests?|regression|code|docs?|documentation|project|source|bug|"
-    r"compiler|runtime|server|sdk|guardrail|work(?:space|flow|tree)|refactor|"
-    r"integration|ticket|issue|sprint|branch|commit|pipeline|cluster|infrastructure|"
-    r"application|module|table|python|package|kubernetes|terraform|typescript)\b",
-    re.I,
-)
+# Keep vetoes for the whole local view, including tool results and preambles.
+# Absence of a veto does NOT admit a request.
 _MIXED = re.compile(
     r"\b(?:personal (?:plans?|life|matters?|notes?|emails?|messages?|spending|finances?)|"
     r"homework|nonwork|family|grocer\w*|vacation|holiday|"
@@ -120,35 +112,55 @@ _MIXED = re.compile(
 )
 
 
-_ACTION = re.compile(
-    r"^(?:(?:please|can you|could you|let’s|let's|we need to|help me|i need you to)\s+)*"
+# A deliberately small, closed language. Every object has an unambiguous
+# software anchor; words like "code", "service" or "test" alone do not.
+# No arbitrary identifiers, relative clauses, quoted text or ignored suffixes.
+# Match one bounded production at a time rather than backtracking over a turn.
+_SOFTWARE = r"(?:api|sdk|repository|repo|database|sql|compiler|kubernetes|terraform|typescript|ci)"
+_COMPONENT = rf"(?:{_SOFTWARE}|backend|frontend|runtime|python|infrastructure|deployment)"
+_ARTIFACT = (
+    r"(?:schema|migration(?: code| tests?| scripts?)?|code|patch|tests?|scripts?|pipeline|"
+    r"workflow|module|implementation|documentation|docs|dependencies|configuration|endpoints?|"
+    r"regression|build|bug|release|deployment|service|stack)"
+)
+_OBJECT = (
+    rf"(?:{_SOFTWARE}|{_COMPONENT} {_ARTIFACT}|application stack|source code|"
+    r"pull request|merge request|unit tests?|integration tests?|regression tests?|"
+    r"test suite|build pipeline|git (?:branch|commit))"
+)
+_VERB = (
     r"(?:review|fix|inspect|check|debug|investigate|compare|improve|document|update|"
     r"build|write|run|test|validate|verify|find|list|read|search|look at|implement|"
     r"deploy|prepare|create|explain|add|refactor|audit|analy[sz]e|resolve|restore|"
-    r"pause|stop|archive|design|show|trace|describe|assess|reproduce|diagnose)\b",
-    re.I,
+    r"pause|stop|archive|design|show|trace|describe|assess|reproduce|diagnose)"
 )
+_TASK = rf"{_VERB} (?:the |a |an |our )?{_OBJECT}"
+_CLAUSE = re.compile(
+    r"(?:(?:can you|could you|let’s|let's|we need to|help me|i need you to) )?"
+    rf"(?:please )?{_TASK}(?: to {_TASK})?"
+    r"(?: for (?:regressions|bugs|errors|breaking changes|compatibility))?",
+    re.I | re.ASCII,
+)
+_SEPARATOR = re.compile(r"(?:[.,;!?]\s*|\n+| (?:and then|and|then) )", re.I | re.ASCII)
 
 
-def _work_text(text: str) -> bool:
-    if correction(text) or re.fullmatch(
-        r"(?:please )?report (?:it|this|that|this (?:guard )?block)[.!]?", text.strip(), re.I
-    ):
-        return True
-    if re.search(
-        r"\b(?:personal|private|my|health|non-work|cat|dog|mine|our family)\b", text, re.I
-    ):
-        return False
-    clauses = [
-        part.strip()
-        for part in re.split(
-            r"[,;!?\n]|\.\s+|\b(?:and then|and|also|plus|meanwhile|then|but|afterwards)\b",
-            text,
-            flags=re.I,
+def work_request(text: str) -> bool:
+    request = text.strip()
+    if request.endswith((".", "?", "!")):
+        request = request[:-1]
+    clauses = _SEPARATOR.split(request)
+    return all(_CLAUSE.fullmatch(part.strip()) for part in clauses)
+
+
+def _follow_up(text: str) -> bool:
+    return bool(
+        correction(text)
+        or re.fullmatch(
+            r"(?:please )?report (?:it|this|that|this (?:guard )?block)[.!]?",
+            text.strip(),
+            re.I | re.ASCII,
         )
-        if part.strip()
-    ]
-    return bool(clauses) and all(_ACTION.match(part) and _WORK.search(part) for part in clauses)
+    )
 
 
 class Coverage:
@@ -157,6 +169,7 @@ class Coverage:
     def __init__(self) -> None:
         self._hash = hashlib.sha256()
         self._count = self._chars = self.users = 0
+        self.begin_history()
 
     def stamp(self, data: Any) -> None:
         # Writer timestamps and inode numbers are revision facts, not numbers
@@ -173,7 +186,26 @@ class Coverage:
         self.stamp(data)
         self._inspect(data)
 
-    def _inspect(self, data: Any) -> None:
+    def journal_metadata(self, row: dict[str, Any]) -> None:
+        # Only the host's typed attention ledger owns these UUIDs. Their
+        # hyphenated digit runs can pass Luhn by chance. Keep them in the
+        # revision, not the text view. This does NOT apply to any message,
+        # tool argument, arbitrary token field or malformed identifier.
+        self.stamp(row)
+        paths = {
+            "attention_started": ("details", "token"),
+            "completion_attention": ("details", "token"),
+            "frontend_state_checkpoint_v1": (
+                "details",
+                "state",
+                "attention",
+                "human_unread",
+                "completion_token",
+            ),
+        }
+        self._inspect(row, paths.get(row.get("custom_type"), ()))
+
+    def _inspect(self, data: Any, identity_path: tuple[str, ...] = ()) -> None:
         if isinstance(data, dict):
             require(data.get("type") not in {"image", "audio", "document", "attachment", "file"})
             for key, value in data.items():
@@ -187,13 +219,25 @@ class Coverage:
                     "inline_data",
                 }:
                     require(not value)
-                self._inspect(value)
+                if identity_path and key == identity_path[0]:
+                    if len(identity_path) == 1 and isinstance(value, str):
+                        uid = UUID(value)
+                        require(uid.version == 4 and str(uid) == value)
+                    else:
+                        self._inspect(value, identity_path[1:])
+                else:
+                    self._inspect(value)
         elif isinstance(data, (list, tuple)):
             for value in data:
                 self._inspect(value)
         elif isinstance(data, str):
             require(not _MIXED.search(data) and checker._scan_text_deterministic(data) is None)
             require(not re.search(r"data:[^;]+;base64,", data, re.I))
+
+    def begin_history(self) -> None:
+        # Root, child, journal and live views must each start with affirmative
+        # work. A correction in one cannot borrow an opener from another.
+        self._has_work = False
 
     def message(self, row: dict[str, Any], *, launch: Any = None) -> None:
         self._count += 1
@@ -228,7 +272,10 @@ class Coverage:
                 # original delegated instruction, never a preamble as work.
                 require(text == launch.effective_prompt and text.endswith(launch.prompt))
                 text = launch.prompt
-            require(_work_text(text))
+            if work_request(text):
+                self._has_work = True
+            else:
+                require(launch is None and self._has_work and _follow_up(text))
             self.users += 1
         # Stable message identity belongs to the revision, not the detector's
         # text view. App-generated UUIDs can contain a Luhn-valid digit run.

@@ -48,6 +48,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +286,20 @@ def refresh_lock(config_dir: Path) -> Iterator[bool]:
         os.close(fd)
 
 
+def _memberships(data: Mapping[str, Any]) -> dict[str, str]:
+    """Compare authority, not catalogue metadata or the order of tenants."""
+    orgs = data.get("orgs")
+    if not isinstance(orgs, list):
+        return {}
+    return {
+        org["tenant_id"]: json.dumps(
+            (data.get("base_url"), data.get("account_id"), org), sort_keys=True
+        )
+        for org in orgs
+        if isinstance(org, dict) and isinstance(org.get("tenant_id"), str)
+    }
+
+
 def update_record(
     config_dir: Path,
     mutate: Callable[[dict[str, Any]], None],
@@ -309,7 +324,22 @@ def update_record(
             raise PermissionError("org hub eligibility changed before recording the result")
 
     check()
+    before = _memberships(data)
+    generations = data.get("membership_generations", {})
     mutate(data)
+    after = _memberships(data)
+    if before != after:
+        # A leave and rejoin between two local checks must not be invisible.
+        # Preserve legacy members' empty generation until a real transition;
+        # refreshing checked_at, enrol or catalogue data changes no authority.
+        data["membership_generations"] = {
+            tenant: (
+                generations.get(tenant, "")
+                if isinstance(generations, dict) and before.get(tenant) == authority
+                else str(uuid4())
+            )
+            for tenant, authority in after.items()
+        }
     _atomic_write(
         record_path(config_dir), data, before_replace=check if guard is not None else None
     )

@@ -467,6 +467,7 @@ def false_positive_settings(
     action: str = "get",
     offer_id: str = "",
     disclosure_digest: str = "",
+    expected_viewer: object | None = None,
 ) -> dict[str, Any]:
     """Member settings only: no incident endpoint on the desktop or paired plane."""
     from local_operator.guard.work_friction_consent import settings
@@ -478,6 +479,7 @@ def false_positive_settings(
         action=action,
         offer_id=offer_id,
         disclosure_digest=disclosure_digest,
+        expected_viewer=expected_viewer,
     )
 
 

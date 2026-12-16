@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tui.guard",
-  "history_sha256": "1426062af625619820a8ef591572314f8ed4093a0779eefce2f9b0293580f708",
+  "history_sha256": "448b7528f515da8645790910e00831cc2db4b442cce7ab8478472d788838c204",
   "entries": [
     {
       "locale": "zh-CN",
@@ -474,6 +474,73 @@
         "fallback": "None observed; model history shown in model field.",
         "model": "anthropic/claude-sonnet-5-5 (initial); openai/gpt-6.3-astra (resumed final)",
         "scope": "27 original fp_* translations, 16 refinements and 2 grant-status additions on resume; prior 114 unchanged.",
+        "session": "3149b34dd38c"
+      }
+    },
+    {
+      "auditor": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-auditor",
+        "audit_instance": "first-independent",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "findings": 0,
+        "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+        "independent_from_translator_session": "3149b34dd38c",
+        "model": "openai/gpt-6.3-astra",
+        "result": "passed",
+        "session": "fd093f2c9331",
+        "unresolved_blocker_major": 0
+      },
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "note": "i18n/audits/evidence/zh-CN/tui.guard/gfp2a/record.json PR #5333 audit A, 3 fp_usage_* / 146; 143 unchanged. “共享已关闭” versus “未共享”; concise, unambiguous “会话已结束（只读）”.",
+      "previous_record": "i18n/audits/evidence/zh-CN/tui.guard/gfp1b/record.json",
+      "record": "i18n/audits/evidence/zh-CN/tui.guard/gfp2a/record.json",
+      "source_sha256": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+      "status": "passed",
+      "target_sha256": "8dbafc042cdd340cb74d712b6f0e949050c0ba0afed9f8496dc69e779127d530",
+      "translator": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-translator",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "model": "openai/gpt-6.3-astra",
+        "scope": "3 fp_usage_* additions only; the previous 143 keys are unchanged.",
+        "session": "3149b34dd38c"
+      }
+    },
+    {
+      "auditor": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-auditor",
+        "audit_instance": "second-independent",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "findings": 0,
+        "independence": "Distinct translator and auditor session IDs; independent reports supplied by manager.",
+        "independent_from_first_auditor_session": "fd093f2c9331",
+        "independent_from_translator_session": "3149b34dd38c",
+        "model": "openai/gpt-6.3-astra",
+        "result": "passed",
+        "session": "528c13fd7537",
+        "unresolved_blocker_major": 0
+      },
+      "locale": "zh-CN",
+      "namespace": "tui.guard",
+      "note": "i18n/audits/evidence/zh-CN/tui.guard/gfp2b/record.json PR #5333 audit B, 3 fp_usage_* / 146; 143 unchanged. Compact “共享已关闭” versus “未共享”, correct full-width parentheses and 只读.",
+      "previous_record": "i18n/audits/evidence/zh-CN/tui.guard/gfp2a/record.json",
+      "record": "i18n/audits/evidence/zh-CN/tui.guard/gfp2b/record.json",
+      "source_sha256": "fc4b64cb2c87b65fe26f5a0ac3bb5fcb0763149e5f90648acac995470c69f32b",
+      "status": "passed",
+      "target_sha256": "8dbafc042cdd340cb74d712b6f0e949050c0ba0afed9f8496dc69e779127d530",
+      "translator": {
+        "actual_model_source": "Task resume receipt and agent disclosure for PR #5333 remediation",
+        "agent": "i18n-translator",
+        "date": "2026-12-15",
+        "fallback": "None observed on this remediation.",
+        "model": "openai/gpt-6.3-astra",
+        "scope": "3 fp_usage_* additions only; the previous 143 keys are unchanged.",
         "session": "3149b34dd38c"
       }
     }

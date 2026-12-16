@@ -15089,8 +15089,12 @@ class Session:
             if not harness_injected:
                 _stamp_input_surface(user, input_surface)
                 user._guard_direct_input = bool(
-                    owner_typed and not machine_input and not mesh_origin and not delegated_prompt
-                    and input_surface in {"desktop", "tui"} and not (images or audio or documents)
+                    owner_typed
+                    and not machine_input
+                    and not mesh_origin
+                    and not delegated_prompt
+                    and input_surface in {"desktop", "tui"}
+                    and not (images or audio or documents)
                 )
                 if inline_ui is True or (inline_ui is None and input_surface == "tui"):
                     user._inline_ui_viewer_capable = True
@@ -15320,8 +15324,11 @@ class Session:
         if not harness_injected:
             _stamp_input_surface(message, input_surface)
             message._guard_direct_input = bool(
-                owner_typed and not machine_input and not mesh_origin
-                and input_surface in {"desktop", "tui"} and not (images or audio or documents)
+                owner_typed
+                and not machine_input
+                and not mesh_origin
+                and input_surface in {"desktop", "tui"}
+                and not (images or audio or documents)
             )
             if inline_ui is True or (inline_ui is None and input_surface == "tui"):
                 message._inline_ui_viewer_capable = True
@@ -29800,9 +29807,6 @@ class Session:
         _guard_turn_entered = False
         from local_operator.guard import work_friction as _friction
 
-        # Pin before the first initial row reaches the transcript. A host
-        # launched without authority cannot acquire it by changing teams later.
-        _friction.begin(self)
         _guard_team_id = ""
         _guard_team_label = ""
         _guard_turn_tool_calls = 0
@@ -29819,6 +29823,11 @@ class Session:
         _guard_turn_settled_normally = False
         new_messages: list[AgentMessage] = []
         try:
+            # A pre-engaged desktop draft predates the initial recorded
+            # attachment. Adopt it once, before pinning or staging any input.
+            # A later restore/selection must never confer retroactive authority.
+            self._adopt_stored_attachment()
+            _friction.begin(self)
             # Imported HERE, once per real turn, rather than at module scope:
             # `harness.rows` gathers the chrome prompts from
             # `session.goal_loop`/`session.session` behind a function precisely
@@ -30003,14 +30012,12 @@ class Session:
             # boundary, so a transient detach inside a turn publishes no
             # ``[session-state]`` row (see ``GoalState.latch_interactivity``).
             self._goal_state.latch_interactivity()
-            # Adopt any stored attachment (e.g. a draft pre-engage whose
-            # ``attachment.json`` landed on send) before building
-            # ``tool_context`` so team/agent ids are current on turn 1. Full
+            # Retry unresolved attachments before building ``tool_context``.
+            # This cannot change the first-input pin established above. Full
             # ``_prepare_system_blocks`` (skill/memory/classification) runs ONCE
             # inside ``Loop._model_turn`` AFTER ``AgentStartEvent`` is emitted
             # so viewers transition immediately to thinking and never pay
             # system-block assembly twice per turn.
-            self._adopt_stored_attachment()
             self._reresolve_unresolved_attachment()
             # Decide only after existing restore retries, and never wait for
             # inbox/SQLite work on the dispatch path.

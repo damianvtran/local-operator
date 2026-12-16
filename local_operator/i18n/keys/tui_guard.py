@@ -217,6 +217,18 @@ def fp_unavailable() -> Msg:
     return Msg("tui.guard.fp_unavailable", {})
 
 
+def fp_usage_finished() -> Msg:
+    return Msg("tui.guard.fp_usage_finished", {})
+
+
+def fp_usage_not_shared() -> Msg:
+    return Msg("tui.guard.fp_usage_not_shared", {})
+
+
+def fp_usage_unshared() -> Msg:
+    return Msg("tui.guard.fp_usage_unshared", {})
+
+
 def fp_withdraw() -> Msg:
     return Msg("tui.guard.fp_withdraw", {})
 

@@ -7909,7 +7909,8 @@ class AgentLoop:
 
             selector = capture(tool_context, item, guard)
             return self._synthetic_result(
-                call, f"{guard.text}\nLocal block selector: {selector}",
+                call,
+                f"{guard.text}\nLocal block selector: {selector}",
                 details={FAULT_KEY: FAULT_DENIED, "__guardrail": guard.rule},
             )
 

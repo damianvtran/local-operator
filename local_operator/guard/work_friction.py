@@ -27,7 +27,6 @@ from local_operator.guard.local_checker import MAX_MESSAGES
 from local_operator.guard.work_friction_wire import require
 from local_operator.guard.work_runtime import resolve_auto_work_destination
 from local_operator.guard.work_scope import WorkScopeStore
-from local_operator.hub_org import eligibility
 
 _NO = "Not submitted."
 _RESULT = {
@@ -45,7 +44,6 @@ class Pin:
     team: str
     created: str
     generation: int
-    membership: tuple[int, ...]
     grant: dict[str, Any]
 
 
@@ -136,7 +134,6 @@ def _authority(session: Any, parent: Any = None) -> tuple[Pin, Any]:
         team_id,
         str(live.created_date),
         destination.policy_gen,
-        _stamp(eligibility.record_path(root)),
         purpose.granted(bound),
     )
     return pin, binding
@@ -151,7 +148,7 @@ class Incident:
     day: str = field(default_factory=wire.day)
     corrected: bool = False
     status: str = ""
-    uncertain: bool = False
+    retryable: bool = True
 
 
 @dataclass(eq=False)
@@ -242,14 +239,16 @@ class Family:
             def admission(message_id: str) -> Any:
                 return job if job and message_id == job.launch_message_id else None
 
+            coverage.begin_history()
             for entry in writer.iter_entries():
                 if entry.type == "message":
                     coverage.message(entry.payload, launch=admission(entry.id))
                 else:
                     require(entry.type == "custom" and not entry.payload.get("attachments"))
-                    coverage.include(entry.payload)
+                    coverage.journal_metadata(entry.payload)
             for row in rows or ():
                 coverage.include(row)
+            coverage.begin_history()
             for message in session._context.messages:
                 # Same id does not imply same content: the loop may replace a
                 # provider row before the journal catches up.
@@ -268,6 +267,9 @@ class Family:
                     require(
                         child and job.child_jobs is child.session().jobs and job.status == "running"
                     )
+                    # Check even a newly registered delegation whose first
+                    # journal row has not yet reached the content view.
+                    require(evidence.work_request(job.prompt))
                     coverage.include((job.prompt, job.effective_prompt))
                     live_jobs.add(job.id)
                 else:
@@ -366,7 +368,14 @@ def member_correction(session: Any, text: str) -> None:
     node.ambiguous = False
     if selector and served_host_can_answer():
         incident = node.family.incidents.get(selector)
-        if incident and incident.producer is node:
+        if incident and node in incident.producer.ancestors():
+            # A named selector may identify a still-live delegate. A bare
+            # “that” only refers to the owner's own unambiguous block.
+            try:
+                for ancestor in incident.producer.ancestors():
+                    ancestor.verify()
+            except Exception:
+                return
             incident.corrected = True
 
 
@@ -392,6 +401,8 @@ def capture(context: Any, item: Any, outcome: Any) -> str:
         node = _owner(context)
         node.ambiguous |= bool(node.recent)
         node.recent = selector
+        for ancestor in node.ancestors()[1:]:
+            ancestor.ambiguous = True
         proof = evidence.basis(item.tool, item.args, outcome)
         if proof and item.call.id and len(node.family.incidents) < MAX_MESSAGES:
             node.family.check()
@@ -407,7 +418,6 @@ def _check(context: Any, selector: str, incident: Incident) -> tuple[int, bytes]
     require(node.family.incidents.get(selector) is incident)
     require(node in incident.producer.ancestors() or incident.producer in node.ancestors())
     require(incident.proof == "independent" or incident.corrected)
-    require(incident.day == wire.day())
     return node.family.check()
 
 
@@ -417,8 +427,16 @@ async def submit(context: Any, selector: str) -> str:
         node = _owner(context)
         family = node.family
         incident = family.incidents[selector]
+        revision = _check(context, selector, incident)
+        if incident.status in ("submitted", "already_submitted"):
+            return _RESULT["already_submitted"]
+        if not incident.retryable or incident.status == "pending":
+            return _RESULT.get(incident.status, _NO)
         if incident.day != wire.day():
-            family.incidents.pop(selector)
+            incident.retryable = False
+            if incident.status == "delivery_unknown":
+                return _RESULT[incident.status]
+            incident.status = "expired"
             await asyncio.to_thread(
                 purpose.remember,
                 family.pin.base,
@@ -426,11 +444,7 @@ async def submit(context: Any, selector: str) -> str:
                 wire.Delivery("expired", incident.day),
             )
             return _NO
-        revision = _check(context, selector, incident)
-        if incident.status in ("submitted", "already_submitted"):
-            return _RESULT["already_submitted"]
-        if incident.status not in ("", "delivery_unknown", "failed"):
-            return _RESULT.get(incident.status, _NO)
+        uncertain = incident.status == "delivery_unknown"
         incident.status = "pending"
     except Exception:
         return _NO
@@ -446,7 +460,8 @@ async def submit(context: Any, selector: str) -> str:
             async def on_owner() -> None:
                 nonlocal handed_off
                 with purpose.fence(bound):
-                    require(not cancelled and revision == _check(context, selector, incident))
+                    require(not cancelled and incident.day == wire.day())
+                    require(revision == _check(context, selector, incident))
                     if incident_write:
                         handed_off = True
                     send()
@@ -458,6 +473,10 @@ async def submit(context: Any, selector: str) -> str:
             require(info["active"] and info.get("receipt") == pin.grant)
             # Recheck after remote I/O even before preparing a fresh signature.
             handoff(lambda: None)
+        except (wire.Unknown, OSError):
+            # A transient status failure tells us nothing about an earlier
+            # write. A later invocation must start with a fresh preflight.
+            return wire.Delivery("failed", incident.day)
         except Exception:
             return wire.Delivery("refused", incident.day)
         try:
@@ -476,23 +495,30 @@ async def submit(context: Any, selector: str) -> str:
         except wire.Refused:
             return wire.Delivery("refused", incident.day)
         except Exception:
-            return wire.Delivery("failed", incident.day)
+            return wire.Delivery("delivery_unknown" if handed_off else "failed", incident.day)
 
-    try:
-        with purpose.sending(bound, pin.grant):
-            result = await asyncio.to_thread(attempt)
-        incident.status = result.status
-        incident.uncertain |= result.status == "delivery_unknown"
-        if incident.uncertain and not result.receipt_id:
-            result = wire.Delivery("delivery_unknown", incident.day)
+    async def remember(result: wire.Delivery) -> None:
         try:
             await asyncio.to_thread(purpose.remember, bound, pin.grant, result)
         except Exception:
             pass  # A local receipt failure cannot undo a verified server commit.
-        return _RESULT.get(result.status, _NO)
-    finally:
-        cancelled = True
-        if incident.status == "pending":
-            # Cancellation is not an acknowledgement. Nor should it leave an
-            # orphan 'pending' row after the coroutine is gone.
-            incident.status = "delivery_unknown" if handed_off else "refused"
+
+    with purpose.sending(bound, pin.grant):
+        try:
+            result = await asyncio.to_thread(attempt)
+            # Terminal refusals stop further attempts but cannot establish
+            # whether an earlier POST committed. Only a bound receipt can.
+            incident.retryable = result.status in ("failed", "delivery_unknown")
+            if uncertain and not result.receipt_id:
+                result = wire.Delivery("delivery_unknown", incident.day)
+            incident.status = result.status
+            await remember(result)
+            if result.status == "failed" and not handed_off:
+                return _NO
+            return _RESULT.get(result.status, _NO)
+        finally:
+            cancelled = True
+            if incident.status == "pending":
+                incident.status = "delivery_unknown" if uncertain or handed_off else "refused"
+                incident.retryable = incident.status == "delivery_unknown"
+                await remember(wire.Delivery(incident.status, incident.day))

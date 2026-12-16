@@ -184,8 +184,9 @@ enrollment, or fall back to another route or a draft. Never upgrade an old draft
 
 ## When to draft a report
 
-Draft one as soon as you notice either of these in your own work. Don't wait
-to be asked:
+Use the direct action above for a verified mistaken final block. Never draft
+that incident as well, even if delivery is unknown or refused. For other
+incidents in your own work, draft as soon as you notice either of these:
 
 - `credential_exposure`: a credential is exposed, for example an API key, token,
   password or private key printed in command output, committed to a file,
