@@ -45,17 +45,25 @@ _WAV_BYTES = b"RIFF\x00\x00\x00\x00WAVEfmt " + b"\x00" * 64
 
 
 class FakeStore:
-    def __init__(self, keys: dict[str, str] | None = None):
+    def __init__(self, keys: dict[str, str] | None = None, *, oauth_access: Any = None):
         self.keys = dict(keys or {})
+        self.oauth_access = oauth_access
 
     async def get_api_key(self, provider, session_id=None, *, read_only=False, **kwargs):
         return self.keys.get(provider)
 
     async def has_persisted_credential(self, provider, session_id=None):
-        return bool(self.keys.get(provider))
+        return bool(self.keys.get(provider)) or (
+            provider == "radient" and self.oauth_access is not None
+        )
 
     async def get_persisted_api_key(self, provider, session_id=None, *, kinds=None):
         return self.keys.get(provider)
+
+    async def get_oauth_access(self, provider, session_id=None, *, read_only=False):
+        if provider == "radient":
+            return self.oauth_access
+        return None
 
 
 @pytest.fixture
@@ -877,3 +885,200 @@ async def test_composer_falls_forward_only_after_radient_fails(
     ]
     assert result["spend"]["amount_micro"] == 500
     assert result["spend"]["funding"] == "api_key"
+
+
+# -- Voice profile enrollment error promotion & sample_index propagation -----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream_code,details,expected_code,expected_sample_index",
+    [
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_too_short", "sample_index": 1},
+            "enrollment_too_short",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_low_snr", "sample_index": 0},
+            "enrollment_low_snr",
+            0,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_clipped", "sample_index": 1},
+            "enrollment_clipped",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_too_long", "sample_index": 0},
+            "enrollment_too_long",
+            0,
+        ),
+        (
+            "enrollment_multi_speaker_detected",
+            {"sample_index": 1},
+            "enrollment_multi_speaker_detected",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "unknown_untrusted_reason"},
+            "enrollment_audio_invalid",
+            None,
+        ),
+        (
+            "enrollment_audio_invalid",
+            None,
+            "enrollment_audio_invalid",
+            None,
+        ),
+    ],
+)
+async def test_voice_profile_enrollment_route_propagates_reason_and_sample_index(
+    test_app_client,
+    store_override,
+    monkeypatch,
+    upstream_code: str,
+    details: dict[str, Any] | None,
+    expected_code: str,
+    expected_sample_index: int | None,
+) -> None:
+    """``POST /v1/stt/voice-profiles`` promotes known quality reasons and ``sample_index``."""
+    from local_operator.env import EnvConfig
+    from local_operator.providers.auth_store import OAuthAccess
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    payload: dict[str, Any] = {
+        "error": "Sample failed quality validation.",
+        "code": upstream_code,
+    }
+    if details is not None:
+        payload["details"] = details
+
+    upstream = FakeUpstream(lambda _req: (400, payload))
+    try:
+        base_url = f"{upstream.base_url}/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", base_url)
+        app.state.env_config = EnvConfig(radient_api_base_url=base_url)
+        store_override(
+            FakeStore(
+                oauth_access=OAuthAccess(
+                    access_token="synthetic-personal-jwt",
+                    credential_id=1,
+                    kind="oauth",
+                    account_id="acct_human_1",
+                )
+            )
+        )
+
+        response = await test_app_client.post(
+            "/v1/stt/voice-profiles",
+            files=[
+                ("files", ("phrase-1.wav", _WAV_BYTES, "audio/wav")),
+                ("files", ("phrase-2.wav", _WAV_BYTES, "audio/wav")),
+            ],
+            data={
+                "consent_accepted": "true",
+                "consent_version": "voice-lock-consent@2026-12-15",
+            },
+        )
+    finally:
+        upstream.stop()
+
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == expected_code
+    assert detail["text"] == "Sample failed quality validation."
+    assert detail["params"]["error"] == "Sample failed quality validation."
+    if expected_sample_index is None:
+        assert "sample_index" not in detail["params"]
+    else:
+        assert detail["params"]["sample_index"] == expected_sample_index
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream_code,details,expected_code,expected_sample_index",
+    [
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_too_short", "sample_index": 1},
+            "enrollment_too_short",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_clipped", "sample_index": 0},
+            "enrollment_clipped",
+            0,
+        ),
+        (
+            "enrollment_multi_speaker_detected",
+            {"sample_index": 0},
+            "enrollment_multi_speaker_detected",
+            0,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_low_snr"},
+            "enrollment_low_snr",
+            None,
+        ),
+    ],
+)
+async def test_voice_profile_add_sample_route_propagates_reason_and_sample_index(
+    test_app_client,
+    store_override,
+    monkeypatch,
+    upstream_code: str,
+    details: dict[str, Any],
+    expected_code: str,
+    expected_sample_index: int | None,
+) -> None:
+    """``POST /v1/stt/voice-profiles/{id}/samples`` promotes reasons and ``sample_index``."""
+    from local_operator.env import EnvConfig
+    from local_operator.providers.auth_store import OAuthAccess
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    payload: dict[str, Any] = {
+        "error": "Calibration clip rejected.",
+        "code": upstream_code,
+        "details": details,
+    }
+
+    upstream = FakeUpstream(lambda _req: (400, payload))
+    try:
+        base_url = f"{upstream.base_url}/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", base_url)
+        app.state.env_config = EnvConfig(radient_api_base_url=base_url)
+        store_override(
+            FakeStore(
+                oauth_access=OAuthAccess(
+                    access_token="synthetic-personal-jwt",
+                    credential_id=1,
+                    kind="oauth",
+                    account_id="acct_human_1",
+                )
+            )
+        )
+
+        response = await test_app_client.post(
+            "/v1/stt/voice-profiles/vp_test_1/samples",
+            files={"file": ("calibration.wav", _WAV_BYTES, "audio/wav")},
+        )
+    finally:
+        upstream.stop()
+
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == expected_code
+    assert detail["text"] == "Calibration clip rejected."
+    assert detail["params"]["error"] == "Calibration clip rejected."
+    if expected_sample_index is None:
+        assert "sample_index" not in detail["params"]
+    else:
+        assert detail["params"]["sample_index"] == expected_sample_index

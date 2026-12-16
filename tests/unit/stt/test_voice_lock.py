@@ -44,17 +44,21 @@ from local_operator.server.app import _legacy_desktop_gated, app
 from local_operator.stt import AudioPath, VoiceLockConfig, cascade, clients
 from local_operator.stt.voice_lock import (
     CODE_ENROLLMENT_AUDIO_INVALID,
+    CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
     CODE_ISOLATION_UNACKNOWLEDGED,
     CODE_ISOLATION_UNAVAILABLE,
     CODE_PERSONAL_AUTH_REQUIRED,
     CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
     CODE_VOICE_PROFILE_NOT_FOUND,
     CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED,
+    ENROLLMENT_QUALITY_REASON_CODES,
     RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED,
     RAW_UNAVAILABLE_VOICE_LOCK_FILTERED,
     InvalidVoiceLockConfig,
     VoiceLockRejection,
     configured_voice_lock,
+    extract_radient_enrollment_error,
+    extract_radient_error_code,
     reconstruct_first_speaker,
     resolve_voice_lock_config,
     validate_voiceprint_response,
@@ -1689,3 +1693,174 @@ async def test_m1_minor_voiceprint_value_error_is_400_bad_request_and_scrubs_sec
     assert caught.value.code == CODE_ISOLATION_UNAVAILABLE
     assert secret_tok not in (caught.value.detail or "")
     assert secret_tok not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "enrollment_too_short",
+        "enrollment_too_long",
+        "enrollment_low_snr",
+        "enrollment_clipped",
+        "enrollment_multi_speaker_detected",
+    ],
+)
+@pytest.mark.parametrize("sample_index", [0, 1])
+def test_extract_radient_enrollment_error_promotes_known_reasons_and_sample_index(
+    reason: str, sample_index: int
+) -> None:
+    """Known ``details.reason`` tokens promote from ``enrollment_audio_invalid`` with index."""
+    assert reason in ENROLLMENT_QUALITY_REASON_CODES
+
+    # 1. Structured ``APIError.details`` attribute.
+    err_attr = APIError(
+        "Sample rejected",
+        status_code=400,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        details={"reason": reason, "sample_index": sample_index},
+    )
+    assert extract_radient_error_code(err_attr) == CODE_ENROLLMENT_AUDIO_INVALID
+    assert extract_radient_enrollment_error(err_attr) == (reason, sample_index)
+
+    # 2. Raw JSON ``APIError.body`` (the shape ``_voice_profile_request_error`` produces).
+    payload = {
+        "error": "Sample rejected",
+        "code": CODE_ENROLLMENT_AUDIO_INVALID,
+        "details": {"reason": reason, "sample_index": sample_index},
+    }
+    err_body = APIError(
+        "Sample rejected",
+        status_code=400,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        body=json.dumps(payload),
+    )
+    assert extract_radient_error_code(err_body) == CODE_ENROLLMENT_AUDIO_INVALID
+    assert extract_radient_enrollment_error(err_body) == (reason, sample_index)
+
+    # 3. Nested ``detail.details`` and ``error.details`` envelopes in JSON body.
+    for container in ("detail", "error"):
+        nested = {
+            container: {
+                "code": CODE_ENROLLMENT_AUDIO_INVALID,
+                "details": {"reason": reason, "sample_index": sample_index},
+            }
+        }
+        err_nested = APIError("Sample rejected", status_code=400, body=json.dumps(nested))
+        assert extract_radient_enrollment_error(err_nested) == (reason, sample_index)
+
+
+@pytest.mark.parametrize("sample_index", [0, 1])
+def test_extract_radient_enrollment_error_preserves_sample_index_on_multi_speaker(
+    sample_index: int,
+) -> None:
+    """Top-level ``enrollment_multi_speaker_detected`` keeps its code and ``sample_index``."""
+    err_attr = APIError(
+        "Multiple speakers detected",
+        status_code=400,
+        code=CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
+        details={"sample_index": sample_index},
+    )
+    assert extract_radient_enrollment_error(err_attr) == (
+        CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
+        sample_index,
+    )
+
+    err_body = APIError(
+        "Multiple speakers detected",
+        status_code=400,
+        body=json.dumps(
+            {
+                "error": "Multiple speakers detected",
+                "code": CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
+                "details": {"sample_index": sample_index},
+            }
+        ),
+    )
+    assert extract_radient_enrollment_error(err_body) == (
+        CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
+        sample_index,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_reason",
+    [
+        "arbitrary_upstream_token",
+        "enrollment_too_short_extra",
+        "",
+        "   ",
+        None,
+        42,
+        True,
+    ],
+)
+def test_extract_radient_enrollment_error_ignores_unknown_or_invalid_reasons(
+    bad_reason: Any,
+) -> None:
+    """Unknown or non-string ``details.reason`` never leaks as a promoted machine code."""
+    err = APIError(
+        "Invalid enrollment audio",
+        status_code=400,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        body=json.dumps(
+            {
+                "error": "Invalid enrollment audio",
+                "code": CODE_ENROLLMENT_AUDIO_INVALID,
+                "details": {"reason": bad_reason, "sample_index": 1},
+            }
+        ),
+    )
+    assert extract_radient_enrollment_error(err) == (CODE_ENROLLMENT_AUDIO_INVALID, 1)
+
+
+def test_extract_radient_enrollment_error_does_not_promote_reason_for_other_codes() -> None:
+    """``details.reason`` only promotes when top-level code is ``enrollment_audio_invalid``."""
+    err = APIError(
+        "Consent required",
+        status_code=400,
+        code="consent_required",
+        details={"reason": "enrollment_too_short", "sample_index": 0},
+    )
+    assert extract_radient_enrollment_error(err) == ("consent_required", 0)
+
+
+@pytest.mark.parametrize(
+    "bad_index",
+    [True, False, -1, 11, 100, "0", "1", 1.0, None, [0], {"index": 0}],
+)
+def test_extract_radient_enrollment_error_ignores_invalid_sample_index(bad_index: Any) -> None:
+    """Boolean, negative, out-of-range, string, float, and missing ``sample_index`` yield None."""
+    err = APIError(
+        "Sample too quiet",
+        status_code=400,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        details={"reason": "enrollment_low_snr", "sample_index": bad_index},
+    )
+    assert extract_radient_enrollment_error(err) == ("enrollment_low_snr", None)
+
+
+def test_extract_radient_enrollment_error_bounds_and_missing_details() -> None:
+    """Boundary ``sample_index=10`` is accepted; missing/malformed details return ``None``."""
+    err_bound = APIError(
+        "Sample clipped",
+        status_code=400,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        details={"reason": "enrollment_clipped", "sample_index": 10},
+    )
+    assert extract_radient_enrollment_error(err_bound) == ("enrollment_clipped", 10)
+
+    err_missing = APIError(
+        "Sample rejected",
+        status_code=400,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        body=json.dumps({"error": "Sample rejected", "code": CODE_ENROLLMENT_AUDIO_INVALID}),
+    )
+    assert extract_radient_enrollment_error(err_missing) == (CODE_ENROLLMENT_AUDIO_INVALID, None)
+
+    err_malformed = APIError(
+        "Gateway HTML",
+        status_code=502,
+        code=CODE_ENROLLMENT_AUDIO_INVALID,
+        body="<html>bad gateway</html>",
+    )
+    assert extract_radient_enrollment_error(err_malformed) == (CODE_ENROLLMENT_AUDIO_INVALID, None)
