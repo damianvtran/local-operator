@@ -101,7 +101,7 @@ from local_operator.stt.voice_lock import (
     CODE_PERSONAL_AUTH_REQUIRED,
     InvalidVoiceLockConfig,
     configured_voice_lock,
-    extract_radient_error_code,
+    extract_radient_enrollment_error,
     resolve_voice_lock_config,
 )
 
@@ -616,7 +616,7 @@ def _upstream_error_message(exc: APIError) -> str:
 
 def _raise_voice_profile_api_error(exc: APIError) -> NoReturn:
     """Map an upstream Radient voice-profile ``APIError`` onto an ``HTTPException``."""
-    code = extract_radient_error_code(exc)
+    code, sample_index = extract_radient_enrollment_error(exc)
     raw_status = exc.status_code
     if raw_status in _VOICE_PROFILE_PASSTHROUGH_STATUSES:
         status_code = raw_status
@@ -632,6 +632,10 @@ def _raise_voice_profile_api_error(exc: APIError) -> NoReturn:
         if effective_code
         else _wm.media_refusal(error=_upstream_error_message(exc)).envelope()
     )
+    if sample_index is not None:
+        # Forward the 0-based failing sample index so Desktop/Mobile enrollment
+        # walkthroughs can point to the exact phrase alongside the promoted code.
+        envelope.setdefault("params", {})["sample_index"] = sample_index
     raise HTTPException(status_code=status_code, detail=envelope)
 
 

@@ -46,6 +46,7 @@ __all__ = [
     "DEFAULT_VOICE_LOCK_PROFILE_ID",
     "DEFAULT_VOICE_LOCK_SENSITIVITY",
     "DEGRADED_PASSTHROUGH_OUTCOME",
+    "ENROLLMENT_QUALITY_REASON_CODES",
     "RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED",
     "RAW_UNAVAILABLE_VOICE_LOCK_FILTERED",
     "TERMINAL_EMPTY_OUTCOMES",
@@ -66,6 +67,7 @@ __all__ = [
     "VoiceLockSensitivity",
     "classify_voiceprint_api_error",
     "configured_voice_lock",
+    "extract_radient_enrollment_error",
     "extract_radient_error_code",
     "reconstruct_first_speaker",
     "resolve_voice_lock_config",
@@ -120,6 +122,21 @@ CODE_CONSENT_REQUIRED = "consent_required"
 CODE_CONSENT_VERSION_STALE = "consent_version_stale"
 CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED = "enrollment_multi_speaker_detected"
 CODE_ENROLLMENT_AUDIO_INVALID = "enrollment_audio_invalid"
+
+#: Bounded allowlist of enrollment audio quality reason codes that
+#: ``agent-server`` nests under ``details.reason`` when returning top-level
+#: ``code="enrollment_audio_invalid"``. Only tokens in this set are promoted to
+#: the wire ``detail.code`` so arbitrary upstream strings can never be
+#: reflected as machine codes.
+ENROLLMENT_QUALITY_REASON_CODES: frozenset[str] = frozenset(
+    (
+        "enrollment_too_short",
+        "enrollment_too_long",
+        "enrollment_low_snr",
+        "enrollment_clipped",
+        CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED,
+    )
+)
 
 #: Small container rounding slack beyond reported audio duration (RFC §5.4).
 _TIMESTAMP_SLACK_S = 0.25
@@ -581,6 +598,64 @@ def extract_radient_error_code(exc: Any) -> str:
                         if isinstance(val, str) and val.strip():
                             return val.strip()
     return ""
+
+
+def _extract_radient_error_details(exc: Any) -> Mapping[str, Any] | None:
+    """Pull the structured ``details`` mapping off an ``APIError`` or its JSON body."""
+    # ``APIError`` initializes ``self.details`` to ``{}`` when built from a raw
+    # response body (``api_error_from_exception``), so require a non-empty
+    # mapping before skipping JSON body inspection.
+    direct = getattr(exc, "details", None)
+    if isinstance(direct, Mapping) and direct:
+        return direct
+    body = getattr(exc, "body", None)
+    if isinstance(body, str) and body.strip():
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            top = parsed.get("details")
+            if isinstance(top, Mapping) and top:
+                return top
+            for container_key in ("detail", "error"):
+                nested = parsed.get(container_key)
+                if isinstance(nested, Mapping):
+                    nested_details = nested.get("details")
+                    if isinstance(nested_details, Mapping) and nested_details:
+                        return nested_details
+    return None
+
+
+def extract_radient_enrollment_error(exc: Any) -> tuple[str, int | None]:
+    """Extract ``(effective_code, sample_index)`` from a Radient enrollment ``APIError``.
+
+    When ``agent-server`` rejects an enrollment or calibration sample with
+    top-level ``code="enrollment_audio_invalid"``, it reports the specific audio
+    quality cause in ``details.reason`` (such as ``enrollment_too_short`` or
+    ``enrollment_low_snr``) and the 0-based clip index in ``details.sample_index``.
+    Promoting only reasons in :data:`ENROLLMENT_QUALITY_REASON_CODES` lets UI
+    walkthroughs render targeted guidance for the failing phrase without ever
+    reflecting untrusted upstream strings as machine error codes.
+    """
+    code = extract_radient_error_code(exc)
+    details = _extract_radient_error_details(exc)
+    if details is None:
+        return code, None
+
+    if code == CODE_ENROLLMENT_AUDIO_INVALID:
+        raw_reason = details.get("reason")
+        if isinstance(raw_reason, str):
+            reason = raw_reason.strip()
+            if reason in ENROLLMENT_QUALITY_REASON_CODES:
+                code = reason
+
+    sample_index: int | None = None
+    raw_index = details.get("sample_index")
+    if isinstance(raw_index, int) and not isinstance(raw_index, bool) and 0 <= raw_index <= 10:
+        sample_index = raw_index
+
+    return code, sample_index
 
 
 def _default_code_for_status(status_code: int) -> str:
