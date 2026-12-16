@@ -909,8 +909,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "exact source precision. For spatial UI selections (venue seating maps, "
                 "grids, itineraries), visually verify physical adjacency on the rendered "
                 "map (never assume consecutive seat numbers are adjacent) and compare all "
-                "in-budget options against every preference before completing requested "
-                f"bookings/purchases/submissions.{ask_guidance}"
+                "in-budget options against every preference; complete requested bookings, "
+                "purchases, and submissions even when a site marks a selected preference "
+                "(such as seat letters) as best-effort (report any unguaranteed detail in "
+                "your summary rather than abandoning checkout), and finish requested GUI "
+                "import/save/submit dialogs rather than stopping on a preview window."
+                f"{ask_guidance}"
             ),
         ]
     )
@@ -2230,6 +2234,9 @@ async def run_guest_worker(
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
             unverified_check_stopped_at_budget = False
+            integrity_gate_stopped_at_budget = False
+            visual_gate_stopped_at_budget = False
+            skipped_verification_stopped_at_budget = False
             warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
             try:
@@ -2585,6 +2592,12 @@ async def run_guest_worker(
                         repair_stopped_at_budget = True
                     if core_cv_telemetry.get("unverified_check_budget_hit"):
                         unverified_check_stopped_at_budget = True
+                    if core_cv_telemetry.get("integrity_gate_budget_hit"):
+                        integrity_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("visual_gate_budget_hit"):
+                        visual_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("skipped_verification_budget_hit"):
+                        skipped_verification_stopped_at_budget = True
                     if core_cv_telemetry.get("warm_verify_budget_hit"):
                         warm_verify_stopped_at_budget = True
                 if convergence_timer is not None:
@@ -2652,6 +2665,15 @@ async def run_guest_worker(
         elif unverified_check_stopped_at_budget:
             status = "completed"
             terminal_reason = "unverified-check-request-budget"
+        elif integrity_gate_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "integrity-gate-request-budget"
+        elif visual_gate_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "visual-gate-request-budget"
+        elif skipped_verification_stopped_at_budget:
+            status = "completed"
+            terminal_reason = "skipped-verification-request-budget"
         elif warm_verify_stopped_at_budget:
             status = "completed"
             terminal_reason = "warm-verify-request-budget"
@@ -2957,6 +2979,9 @@ async def run_guest_worker(
                 if isinstance(raw_integrity_reqs, int) and not isinstance(raw_integrity_reqs, bool)
                 else 0
             )
+            core_integrity_gate_budget_hit = bool(
+                core_cv_telemetry.get("integrity_gate_budget_hit", False)
+            )
             raw_visual_count = core_cv_telemetry.get("visual_gate_triggered_count", 0)
             core_visual_gate_triggered_count = (
                 int(raw_visual_count)
@@ -2975,6 +3000,28 @@ async def run_guest_worker(
                 int(raw_visual_reqs)
                 if isinstance(raw_visual_reqs, int) and not isinstance(raw_visual_reqs, bool)
                 else 0
+            )
+            core_visual_gate_budget_hit = bool(
+                core_cv_telemetry.get("visual_gate_budget_hit", False)
+            )
+            core_skipped_verification_triggered = bool(
+                core_cv_telemetry.get("skipped_verification_triggered", False)
+            )
+            raw_skipped_snippets = core_cv_telemetry.get("skipped_verification_snippets")
+            core_skipped_verification_snippets = (
+                [str(item) for item in raw_skipped_snippets if item]
+                if isinstance(raw_skipped_snippets, Sequence)
+                and not isinstance(raw_skipped_snippets, (str, bytes))
+                else []
+            )
+            raw_skipped_reqs = core_cv_telemetry.get("skipped_verification_requests", 0)
+            core_skipped_verification_requests = (
+                int(raw_skipped_reqs)
+                if isinstance(raw_skipped_reqs, int) and not isinstance(raw_skipped_reqs, bool)
+                else 0
+            )
+            core_skipped_verification_budget_hit = bool(
+                core_cv_telemetry.get("skipped_verification_budget_hit", False)
             )
             core_warm_verify_triggered = bool(core_cv_telemetry.get("warm_verify_triggered", False))
             raw_warm_verify_reqs = core_cv_telemetry.get("warm_verify_requests", 0)
@@ -3072,9 +3119,15 @@ async def run_guest_worker(
                 "integrity_gate_triggered_count": core_integrity_gate_triggered_count,
                 "integrity_gate_defects": core_integrity_gate_defects,
                 "integrity_gate_requests": core_integrity_gate_requests,
+                "integrity_gate_budget_hit": core_integrity_gate_budget_hit,
                 "visual_gate_triggered_count": core_visual_gate_triggered_count,
                 "visual_gate_paths": core_visual_gate_paths,
                 "visual_gate_requests": core_visual_gate_requests,
+                "visual_gate_budget_hit": core_visual_gate_budget_hit,
+                "skipped_verification_triggered": core_skipped_verification_triggered,
+                "skipped_verification_snippets": core_skipped_verification_snippets,
+                "skipped_verification_requests": core_skipped_verification_requests,
+                "skipped_verification_budget_hit": core_skipped_verification_budget_hit,
                 "warm_verify_triggered": core_warm_verify_triggered,
                 "warm_verify_requests": core_warm_verify_requests,
                 "warm_verify_tool_calls": core_warm_verify_tool_calls,

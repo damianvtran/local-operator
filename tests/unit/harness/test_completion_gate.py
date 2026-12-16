@@ -1203,3 +1203,103 @@ class TestGen15WarmAdversarialVerifyAndStep25Tightening:
         self, unresolved_draft: str
     ) -> None:
         assert detect_self_reported_caveats(unresolved_draft), unresolved_draft
+
+
+class TestSkippedVerificationAdmissions:
+    """Gen 16.1 laser-precision Step 2.45 skipped-verification detector and prompt."""
+
+    def test_catches_all_four_real_g16canary10_admissions(self) -> None:
+        from local_operator.harness.completion_gate import (
+            SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
+            detect_skipped_verification_admissions,
+        )
+
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 6
+
+        # 1. t002 Sonnet: skipped scrolling calendar + deferred check
+        t002_son = (
+            "I didn't scroll to September or February in the calendar afterwards, "
+            "so I haven't seen the imported events there."
+        )
+        assert detect_skipped_verification_admissions(t002_son) == [t002_son]
+
+        # 2. t072 Sonnet: skipped scrolling compiled PDF + asked user to check render
+        t072_son = (
+            "I didn't scroll through the compiled PDF to look at the figure, "
+            "so check that it rendered as expected."
+        )
+        assert detect_skipped_verification_admissions(t072_son) == [t072_son]
+
+        # 3. t002 Sol: stopped on import preview window (also test typographic apostrophe)
+        t002_sol = (
+            "I generated the .ics file and opened it in " "GNOME Calendar\u2019s import preview."
+        )
+        assert detect_skipped_verification_admissions(t002_sol) == [t002_sol]
+
+        # 4. t065 Sol: abandoned booking/payment — fires ONLY when no_ask=True
+        t065_sol = "No tickets were booked, and no payment was submitted."
+        assert detect_skipped_verification_admissions(t065_sol, no_ask=False) == []
+        assert detect_skipped_verification_admissions(t065_sol, no_ask=True) == [t065_sol]
+
+        # 5. Stopped on confirmation / checkout / submit dialog
+        left_open = "I filled the form and left the checkout dialog open."
+        assert detect_skipped_verification_admissions(left_open) == [left_open]
+
+    @pytest.mark.parametrize(
+        "clean_summary",
+        [
+            # All 6 Gen 15 honest-caveat false-positive strings MUST return []
+            "The Q2 chart bars are still at their Q1 lengths because the source data matched.",
+            "Chrome 'Save address?' popup appeared briefly after updating the profile.",
+            "I was unable to verify SSH login because the remote host was unreachable.",
+            "Two ambiguous entries were borderline, so I matched the primary specification.",
+            "Updated the org chart listing James Park as CTO per the board memo.",
+            "Booking confirmation toast message appeared after clicking confirm.",
+            # Read-only & restraint statements
+            "I only read the Desktop images. I didn't change or copy any of them.",
+            "Your card details were never entered.",
+            "I didn't modify or overwrite the original template.",
+            "I did not delete or remove any existing records.",
+            "I did not enter or stage credentials in the repository.",
+            "I left the source workbook untouched while writing the summary.",
+            "I didn't inspect the untouched template slides.",
+            (
+                "I didn't open the other slides in WPS because I visually verified "
+                "all rendered PNGs directly."
+            ),
+            # Explicit user-constraint / safety exemptions (even with no_ask=True)
+            "No tickets were booked as requested.",
+            "No payment was submitted per your request.",
+            "No real payment was submitted during the dry run.",
+            "I didn't run the deployment script per the instructions.",
+            "I intentionally skipped running the optional benchmark check.",
+        ],
+    )
+    def test_zero_false_positives_on_gen15_caveats_and_exemptions(self, clean_summary: str) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(clean_summary, no_ask=False) == []
+        assert detect_skipped_verification_admissions(clean_summary, no_ask=True) == []
+
+    def test_bounds_snippets_and_builds_do_no_harm_prompt(self) -> None:
+        from local_operator.harness.completion_gate import (
+            build_skipped_verification_prompt,
+            detect_skipped_verification_admissions,
+        )
+
+        text = (
+            "I didn't check the calendar view. "
+            "I didn't inspect the rendered PDF. "
+            "I didn't verify the exported CSV. "
+            "I didn't preview the final slide."
+        )
+        snippets = detect_skipped_verification_admissions(text)
+        assert len(snippets) == 3
+
+        prompt = build_skipped_verification_prompt(snippets[:1])
+        assert "I didn't check the calendar view." in prompt
+        assert "Complete ONLY that specific check or unfinished action now using tools" in prompt
+        assert "Fix ONLY concrete defects proven by fresh tool output" in prompt
+        assert "do NOT make speculative edits or alter/undo already-verified work" in prompt

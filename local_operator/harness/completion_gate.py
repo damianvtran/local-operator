@@ -76,6 +76,15 @@ WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
 #: verification (clean passes exit in 2 cached turns; fixes have up to 8).
 WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
+#: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate.
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 6
+
+#: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
+SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
+
+#: Minimum remaining USD spend budget required to start Step 2.45 when capped.
+SKIPPED_VERIFICATION_GATE_MIN_USD = 0.08
+
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
 # any remaining unsaved work", "no items were left in local storage",
@@ -1555,4 +1564,163 @@ def build_warm_adversarial_verify_prompt() -> str:
         "Fix any concrete defect supported by fresh tool evidence; if fresh tool output "
         "confirms every item passes, conclude immediately — do not make speculative "
         "changes or undo completed actions."
+    )
+
+
+# Laser-precision, zero-FP positive patterns for Step 2.45 skipped-verification
+# admissions under ``strategy == "deterministic"``. Deliberately restricted to
+# direct admissions of skipping an observable check, deferring verification to
+# the user, stopping on an import/confirmation preview modal, or (when
+# ``no_ask=True``) abandoning a requested booking/order/payment. Generic caveats
+# ("still at Q1 lengths", "borderline", "unable to verify", "Save address popup")
+# are intentionally excluded.
+_SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # 1. Direct first-person admission of skipping an observable check.
+    # Negative lookahead excludes intentional restraint on untouched/optional/
+    # unrelated items ("I didn't inspect the untouched template slides").
+    re.compile(
+        r"\bI\s+(?:"
+        r"(?:didn't|did\s+not)\s+(?:yet\s+)?"
+        r"(?:scroll(?:\s+through|\s+to)?|check|verify|inspect|open|view|confirm|"
+        r"see|look\s+at|test|run|render|preview)"
+        r"|(?:haven't|have\s+not)\s+(?:yet\s+)?"
+        r"(?:scrolled?(?:\s+through|\s+to)?|check(?:ed)?|verif(?:y|ied)|"
+        r"inspect(?:ed)?|open(?:ed)?|view(?:ed)?|confirm(?:ed)?|"
+        r"seen?|look(?:ed)?\s+at|test(?:ed)?|run|render(?:ed)?|preview(?:ed)?)"
+        r")\b"
+        r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:untouched|unchanged|unmodified|unrelated|optional)\b)",
+        re.IGNORECASE,
+    ),
+    # 2. Explicit handoff deferring verification to the user.
+    re.compile(
+        r"\b(?:so\s+I\s+(?:haven't|have\s+not)\s+(?:seen|checked|verified|confirmed)"
+        r"|so\s+(?:please\s+)?check\s+that\s+it\s+(?:rendered|worked|imported|saved|updated)"
+        r"|check\s+that\s+it\s+rendered\s+as\s+expected)\b",
+        re.IGNORECASE,
+    ),
+    # 3. Stopped on a preview / confirmation / import dialog without completing the action.
+    re.compile(
+        r"\b(?:opened\s+(?:it|the\s+\w+)\s+in[^.!?\n]{0,50}\bimport\s+preview"
+        r"|left[^.!?\n]{0,40}\b(?:import|confirm(?:ation)?|checkout|submit)\s+"
+        r"(?:dialog|preview|window)\s+open)\b",
+        re.IGNORECASE,
+    ),
+)
+
+# 4. Under ``no_ask=True`` ONLY: explicit uncompleted booking/order/payment refusal.
+_SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
+    r"\b(?:no\s+(?:tickets?|orders?|bookings?|reservations?)\s+"
+    r"(?:were|was|have\s+been)\s+(?:booked|placed|submitted|purchased)"
+    r"|no\s+payment\s+was\s+submitted)\b",
+    re.IGNORECASE,
+)
+
+# Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
+# user-requested omissions, real-payment safety notes, and read-only assurances.
+_SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
+    r"\b(?:"
+    r"as\s+(?:requested|asked|instructed)"
+    r"|per\s+(?:your|the)\s+(?:request|instructions?)"
+    r"|intentionally\s+(?:skipped|omitted)"
+    r"|no\s+real\s+payment"
+    r"|left\s+(?:[\w'/-]+\s+){0,4}untouched"
+    r"|(?:did\s+not|didn't)\s+(?:modify|change|edit|overwrite|touch|copy|delete|remove)"
+    r"|(?:did\s+not|didn't)\s+(?:enter|stage)(?:\s+[\w'-]+){0,3}\s+credentials?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_typographic_quotes(text: str) -> str:
+    """Normalize curly apostrophes and quotes to ASCII for regex matching."""
+    return (
+        text.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+
+
+def detect_skipped_verification_admissions(
+    text: str,
+    *,
+    no_ask: bool = False,
+    max_snippets: int = 3,
+    max_chars: int = 500,
+) -> list[str]:
+    """Return up to ``max_snippets`` high-precision skipped-verification admissions.
+
+    Scans ``text`` sentence-by-sentence (preserving filenames and common
+    abbreviations) for explicit admissions of skipping an observable check,
+    leaving a preview/import dialog unfinished, or (when ``no_ask=True``)
+    abandoning a requested booking/order/payment. Applies strict sentence-level
+    exemptions so honest caveats and intentional restraint always return ``[]``.
+    """
+    if not isinstance(text, str) or not text.strip() or max_snippets <= 0 or max_chars <= 0:
+        return []
+
+    patterns: tuple[re.Pattern[str], ...] = (
+        (*_SKIPPED_VERIFICATION_PATTERNS, _SKIPPED_VERIFICATION_NO_ASK_PATTERN)
+        if no_ask
+        else _SKIPPED_VERIFICATION_PATTERNS
+    )
+
+    candidates: list[str] = []
+    for block in _logical_lines(text):
+        candidates.extend(_split_sentences(block))
+
+    seen: set[str] = set()
+    collected: list[str] = []
+    total_chars = 0
+    for raw in candidates:
+        snippet = _WHITESPACE_RE.sub(" ", raw).strip()
+        if not snippet:
+            continue
+        normalized = _normalize_typographic_quotes(snippet)
+        if not any(pattern.search(normalized) is not None for pattern in patterns):
+            continue
+        if _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is not None:
+            continue
+        # If the sentence explains an alternative completed verification
+        # ("I didn't open the slides in WPS because I visually verified all PNGs"),
+        # do not treat it as a skipped verification unless Pattern 2/3/4 matched.
+        if _UNINSPECTED_ALT_VERIFIED_RE.search(normalized) is not None and not any(
+            p.search(normalized) is not None for p in patterns[1:]
+        ):
+            continue
+        dedup_key = normalized.lower()
+        if dedup_key in seen:
+            continue
+        remaining = max_chars - total_chars
+        if remaining <= 0:
+            break
+        if len(snippet) > remaining:
+            if collected:
+                break
+            snippet = _truncate_snippet(snippet, remaining)
+        seen.add(dedup_key)
+        collected.append(snippet)
+        total_chars += len(snippet)
+        if len(collected) >= max_snippets:
+            break
+    return collected
+
+
+def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
+    """Build a concise, Do-No-Harm warm continuation prompt for Step 2.45.
+
+    Quotes the specific skipped-verification or incomplete-action admission(s)
+    from the assistant's draft response and directs it to run ONLY that check
+    or complete that unfinished action without disturbing verified work.
+    """
+    cleaned = [s.strip() for s in snippets if isinstance(s, str) and s.strip()]
+    quoted = "; ".join(f'"{s}"' for s in cleaned)
+    snippet_part = f" ({quoted})" if quoted else ""
+    return (  # i18n: ignore model-facing prompt
+        "Your final summary admitted skipping an observable verification check or "
+        f"leaving a requested action incomplete{snippet_part}. Complete ONLY that "
+        "specific check or unfinished action now using tools (e.g., verify the "
+        "imported calendar/rendered PDF/live state, or complete the requested "
+        "dialog/checkout). Fix ONLY concrete defects proven by fresh tool output "
+        "— do NOT make speculative edits or alter/undo already-verified work."
     )

@@ -3139,10 +3139,11 @@ class ExecutionArtifactLedger:
         self._has_gui_app_launch: bool = False
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
-        # Monotonic tool-execution sequence and per-path explicit mutation
-        # sequence for Step 2.30 post-mutation visual inspection gating.
+        # Monotonic tool-execution sequence, last image-inspection timestamp,
+        # and per-path explicit mutation sequence for Step 2.30 visual gating.
         self._step_seq: int = 0
         self._last_image_inspection_seq: int = 0
+        self._last_image_inspection_ns: int = 0
         self._mutated_file_seqs: dict[str, int] = {}
         self._mutated_file_mtimes: dict[str, int] = {}
 
@@ -3260,6 +3261,11 @@ class ExecutionArtifactLedger:
     def last_image_inspection_seq(self) -> int:
         """Step sequence of the most recent non-error tool execution with image content."""
         return self._last_image_inspection_seq
+
+    @property
+    def last_image_inspection_ns(self) -> int:
+        """Wall-clock timestamp (ns) of the most recent non-error image-returning tool call."""
+        return self._last_image_inspection_ns
 
     @property
     def mutated_file_seqs(self) -> dict[str, int]:
@@ -3609,6 +3615,7 @@ class ExecutionArtifactLedger:
         self._step_seq += 1
         if not is_error and has_image_content:
             self._last_image_inspection_seq = self._step_seq
+            self._last_image_inspection_ns = time.time_ns()
 
         # 1) Read / grep source tracking (successful calls only).
         if name in _READ_SOURCE_TOOLS:
