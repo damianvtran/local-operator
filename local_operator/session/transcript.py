@@ -767,6 +767,8 @@ def _skeleton(entry: "TranscriptEntry") -> "TranscriptEntry | None":
         for key in ("role", "kind", "custom_type", "tool_name", "tool_call_id", "usage")
         if key in payload
     }
+    if "spend_session_id" in payload:
+        kept["spend_session_id"] = payload["spend_session_id"]
     if payload.get(LOST_USAGE_KEY):
         kept[LOST_USAGE_KEY] = payload[LOST_USAGE_KEY]
     small_provider: dict[str, Any] = {}
@@ -1385,7 +1387,7 @@ def _entry_from_raw_bytes(
             id=str(raw["id"]),
             ts=float(raw.get("ts", 0.0)),
             type=str(raw["type"]),
-            payload=dict(raw.get("payload", {})),
+            payload=_decoded_payload(raw),
             inline_ui_source_version=_parse_inline_ui_version(raw.get("inline_ui_source_version")),
             inline_ui_source_blocks=_read_inline_ui_blocks(raw.get("inline_ui_source_blocks")),
         )
@@ -1536,6 +1538,17 @@ def _is_loadable_custom_row(line: str, custom_type: str) -> bool:
     return isinstance(payload, dict) and payload.get("custom_type") == custom_type
 
 
+def _decoded_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    # The prefix cache stores (id, ts, type, payload). Carry the writer in
+    # that in-memory projection, but never in the strict on-disk Message
+    # schema: older readers ignore new envelope fields, not message fields.
+    payload = dict(raw.get("payload", {}))
+    writer = raw.get("spend_session_id")
+    if isinstance(writer, str):
+        payload["spend_session_id"] = writer
+    return payload
+
+
 @dataclass
 class TranscriptEntry:
     """One line of the transcript. ``id`` is stable and referenced by
@@ -1559,6 +1572,10 @@ class TranscriptEntry:
             "type": self.type,
             "payload": self.payload,
         }
+        if "spend_session_id" in self.payload:
+            payload = dict(self.payload)
+            row["spend_session_id"] = payload.pop("spend_session_id")
+            row["payload"] = payload
         if self.inline_ui_source_version is not None:
             row["inline_ui_source_version"] = self.inline_ui_source_version
             if self.inline_ui_source_blocks:
@@ -1579,7 +1596,7 @@ class TranscriptEntry:
                 id=str(raw["id"]),
                 ts=float(raw.get("ts", 0.0)),
                 type=str(raw["type"]),
-                payload=dict(raw.get("payload", {})),
+                payload=_decoded_payload(raw),
                 inline_ui_source_version=_parse_inline_ui_version(
                     raw.get("inline_ui_source_version")
                 ),
@@ -5069,6 +5086,17 @@ class Transcript:
 
             def write() -> tuple[list[TranscriptEntry], tuple[int, int, float]]:
                 rows = build()
+                # Stamp only new commits, never replay or rewrites: the copied
+                # prefix stays byte-identical, and compaction cannot turn old
+                # purchases into local ones. Keep the tag outside model/tool
+                # details and don't mutate callers' prebuilt import rows.
+                if self.spend_boundary is not None:
+                    rows = [
+                        replace(
+                            row, payload={**row.payload, "spend_session_id": self.directory.name}
+                        )
+                        for row in rows
+                    ]
                 source = self._write_entries(rows, preserve_mtime=preserve_mtime)
                 if _file_finish is not None:
                     # Same worker/shield/order lock: cancellation cannot expose
@@ -6501,12 +6529,10 @@ class Transcript:
         return usages_since_newest_shrink(self._entries)
 
     def spend_projection(self) -> list[TranscriptEntry]:
-        """All local receipts, even pre-compaction. Use journal write time, not
-        provider clocks or a line count that a later journal rewrite can shift.
-        """
+        """All local receipts, even pre-compaction, without loading old bodies."""
         entries = self.history_projection()
         cut = self.spend_boundary
-        return entries if cut is None else [entry for entry in entries if entry.ts > cut]
+        return entries if cut is None else [entry for entry in entries if cut.owns_entry(entry)]
 
     def all_usage_rows(self) -> list[dict[str, Any]]:
         """Every message entry's ``usage``, oldest first, with NO boundary.
@@ -6637,14 +6663,27 @@ class Transcript:
         journal deliberately has rows but no marker — recovered history is
         partial by definition, and the combiner degrades it.
         """
-        for entry in self.spend_projection():
+        # Older forks relied on an inherited start marker and wrote no local
+        # one. It proves tracking, not payment. Losing it would backfill a
+        # second purchase from every natively recorded search's tool result.
+        cut = self.spend_boundary
+        inherited_start = False
+        for entry in self.history_projection():
             if entry.type != ENTRY_CUSTOM:
                 continue
             payload = entry.payload
             if payload.get("custom_type") != CHANNEL_SPEND_CUSTOM_TYPE:
                 continue
             details = payload.get("details")
-            if isinstance(details, dict) and details.get("kind") == "start":
+            if not isinstance(details, dict):
+                continue
+            if details.get("kind") == "start":
+                if cut is None or cut.legacy_cut is not None or cut.owns_entry(entry):
+                    return True
+                inherited_start = True
+            elif inherited_start and cut is not None and cut.owns_entry(entry):
+                # A newly created branch still writes its own marker. If it
+                # already has native purchases, the copied marker suffices.
                 return True
         return False
 
@@ -7181,7 +7220,10 @@ def _pruned_entry(entry: TranscriptEntry, notice: str | dict[str, Any]) -> Trans
             and entry.payload.get("tool_call_id") == notice.get("tool_call_id")
             and entry.payload.get("tool_name") == notice.get("tool_name")
         ):
-            return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=dict(notice))
+            replacement = dict(notice)
+            if "spend_session_id" in entry.payload:
+                replacement["spend_session_id"] = entry.payload["spend_session_id"]
+            return TranscriptEntry(id=entry.id, ts=entry.ts, type=entry.type, payload=replacement)
         return entry
     payload = dict(entry.payload)
     payload["content"] = [TextContent(text=notice).model_dump()]
@@ -8450,10 +8492,11 @@ def _entry_to_message(
         return None
     payload = dict(entry.payload)
     kind = payload.pop("kind", CUSTOM_KIND_MESSAGE)
-    # Producer identity belongs to the transcript envelope, never the Message
+    # Producer and spend identity belong to the transcript, never the Message
     # schema. Leaving it in makes strict Message decoding reject every valid
     # producer row as an unknown field during both replay and admission checks.
     payload.pop("producer_command_id", None)
+    payload.pop("spend_session_id", None)
     # The entry id IS the message id for BOTH kinds — the writer passes
     # ``message.id`` as the entry id and the encoder omits it from the
     # payload, so a custom entry that read its id from the payload would come

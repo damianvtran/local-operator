@@ -790,9 +790,14 @@ not what the parent paid. `/fork` and durable `/btw` branches start at zero
 spend and active duration, even though the transcript retains the parent's
 receipts. Only calls made in the branch count, including the **full** first
 request (history, cache reads and writes, and the new message). The fork's
-own later checkpoints and spend records survive a resume. Legacy fork totals
-may include parent money: rebuild from receipts journalled after the fork,
-not by subtracting today's parent balance. Old combined active-duration
+own later checkpoints and spend records survive a resume. New branches mark
+their origin and their own appended rows with `spend_session_id`. The copied
+prefix is unchanged. A receipt's writer survives compaction and cached replay;
+neither a future-dated import nor a clock rollback changes its owner. Legacy
+fork totals may include parent money: rebuild from local receipts, using the
+fork timestamp only for unmarked rows on those old branches. A copied channel
+start marker on a legacy fork still proves tracking, not payment, so native
+searches aren't also backfilled. Old combined active-duration
 snapshots cannot reliably be split; duration restarts at the first scoped
 checkpoint. A move is not a fork boundary.
 

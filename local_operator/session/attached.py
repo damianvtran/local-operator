@@ -105,6 +105,7 @@ from local_operator.providers.local import LOCAL_PROVIDER_IDS
 from local_operator.session import open_trace
 from local_operator.session.attachments import AttachmentStore, store_for_transcript_dir
 from local_operator.session.cold_metadata import (
+    ColdMetadata,
     read_cold_metadata,
     safe_metadata_path,
     witness_for,
@@ -179,6 +180,7 @@ from local_operator.session.runtime.types import (
 from local_operator.session.spend import (
     SESSION_SPEND_CUSTOM_TYPE,
     SessionSpend,
+    SpendBoundary,
     owns_total,
     spend_boundary,
 )
@@ -1811,7 +1813,7 @@ class AttachedSession:
         #: entries the suffix read already had; there is no second parse and no
         #: second read of a file that is 103 MB at the top end.
         self._cold_seed_usage: Usage | None = None
-        self._cold_seed_ts: float | None = None
+        self._cold_boundary: SpendBoundary | None = None
         self._cold_seed_inherited = False
         #: The durable per-session spend record, stashed during the SAME suffix
         #: read (the reader was widened to serve both custom types in one pass).
@@ -2397,7 +2399,9 @@ class AttachedSession:
             from local_operator.session import compression as _compression
 
             with trace.phase("transcript_exists") if trace else contextlib.nullcontext():
-                has_transcript = _compression.has_transcript(config_dir / "sessions" / session_id)
+                directory = config_dir / "sessions" / session_id
+                has_transcript = _compression.has_transcript(directory)
+                self._cold_boundary = await asyncio.to_thread(spend_boundary, directory)
             # THE DEFERRED RECORD IS READ BEFORE THE SYNTHESIS, so a HIT can hand the
             # model resolution the journal's selection the record already proved
             # (``ColdMetadata.selection``) instead of re-scanning the journal for it —
@@ -2684,15 +2688,7 @@ class AttachedSession:
         """
         from local_operator.wakes.store import scheduled_rows
 
-        # Eager replay, deferred tail and cache hits converge here. A copied
-        # record/receipt must not seed the band even with NO checkpoint.
-        directory = self._config_dir / "sessions" / self._session_id
-        cut = await asyncio.to_thread(spend_boundary, directory)
-        self._cold_seed_inherited = cut is not None and not (
-            self._cold_seed_ts is not None and self._cold_seed_ts > cut
-        )
-        if not owns_total(self._cold_spend, self._session_id, cut):
-            self._cold_spend = None
+        cut = self._cold_boundary
         checkpoint = self._cold_checkpoint
         if checkpoint is None:
             return self._seed_cold_usage(self._restore_cold_subagents(state))
@@ -8045,18 +8041,25 @@ class AttachedSession:
                 ),
             )
         if want_checkpoint:
-            # The cold fields are installed from the replay's own facts, so a
-            # CACHE HIT populates them exactly as a fresh parse does. They are
-            # per-facade state even when the parse is shared.
-            self._cold_checkpoint = replay.checkpoint
-            self._cold_spend = replay.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
-            self._cold_order = dict(replay.order)
-            self._cold_seed_usage = replay.seed_usage
-            self._cold_seed_ts = replay.seed_ts
+            self._install_cold_record(replay)
         # A LIST over the shared messages, never the tuple: the facade PREPENDS
         # older pages to ``self._history`` in place, and a shared list would
         # leak one viewer's scrollback into the next.
         return list(replay.messages)
+
+    def _install_cold_record(self, record: ColdMetadata | ColdReplay) -> None:
+        # Hydration can read a newer journal than the open and replaces the
+        # diagnostics ledger even though it does not rerun frontend restore.
+        # Validate every install, without filtering the shared replay itself.
+        cut = self._cold_boundary
+        spend = record.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
+        self._cold_spend = spend if owns_total(spend, self._session_id, cut) else None
+        self._cold_checkpoint = record.checkpoint
+        self._cold_order = dict(record.order)
+        self._cold_seed_usage = record.seed_usage
+        self._cold_seed_inherited = cut is not None and not cut.owns(
+            record.seed_ts, record.seed_writer
+        )
 
     def _cold_replay(
         self,
@@ -8133,11 +8136,7 @@ class AttachedSession:
                 trace.fields.update(stats)
         if record is None:
             return None
-        self._cold_checkpoint = record.checkpoint
-        self._cold_spend = record.checkpoints.get(SESSION_SPEND_CUSTOM_TYPE)
-        self._cold_order = dict(record.order)
-        self._cold_seed_usage = record.seed_usage
-        self._cold_seed_ts = record.seed_ts
+        self._install_cold_record(record)
         return _DeferredHistory(witness, record.selection)
 
     async def hydrate_deferred_history(self) -> None:

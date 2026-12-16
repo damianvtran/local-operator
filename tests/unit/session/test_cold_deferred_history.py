@@ -283,6 +283,7 @@ async def test_the_record_carries_no_message_list(
         "order",
         "seed_usage",
         "seed_ts",
+        "seed_writer",
         "bytes_read",
         "selection",
     }

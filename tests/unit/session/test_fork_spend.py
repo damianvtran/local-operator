@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from pathlib import Path
 
 import pytest
 
 from local_operator.fork import fork_session
-from local_operator.harness.types import Message, StreamEndEvent, StreamTextDelta, Usage
+from local_operator.harness.types import (
+    Message,
+    StreamEndEvent,
+    StreamTextDelta,
+    StreamToolCallDelta,
+    TextContent,
+    Usage,
+)
 from local_operator.research_evidence import RECEIPT_TYPE, AuxiliaryUsageReceipt
 from local_operator.session.attached import AttachedSession
 from local_operator.session.frontend_state import (
@@ -18,10 +27,15 @@ from local_operator.session.frontend_state import (
 from local_operator.session.session import Session
 from local_operator.session.side_conversations import SideSnapshot
 from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE, SessionSpend
-from local_operator.session.transcript import Transcript
+from local_operator.session.transcript import (
+    CHANNEL_SPEND_CUSTOM_TYPE,
+    ENTRY_MESSAGE,
+    Transcript,
+    TranscriptEntry,
+)
 
 from .test_channel_spend_session import search_record
-from .test_session import ScriptedStream
+from .test_session import ScriptedStream, echo_tool
 from .test_spend_ledger import MODEL, receipt
 
 PARENT = "aaaabbbb0001"
@@ -67,6 +81,8 @@ async def cold(root: Path, sid: str, *, deferred: bool) -> AttachedSession:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["fork", "cut", "btw"])
 async def test_branch_bills_full_new_calls_once_across_resume(tmp_path: Path, kind: str) -> None:
+    from local_operator.tui.widgets.session_panel import SessionDiagnostics
+
     parent = owner(tmp_path, PARENT, receipt("openrouter", "x", 3.0, 4000))
     await parent.prompt("shared question")
     await settle(parent)
@@ -81,9 +97,13 @@ async def test_branch_bills_full_new_calls_once_across_resume(tmp_path: Path, ki
         through_entry_id=cut if kind == "cut" else None,
         side=SideSnapshot(require_approval=False) if kind == "btw" else None,
     )
-    for deferred in (False, True):
+    for deferred in (True, True, False):
         viewer = await cold(tmp_path, child, deferred=deferred)
         assert viewer.restored_spend() is viewer.restored_usage() is None
+        await viewer.hydrate_deferred_history()
+        assert viewer.history()[-1].text == "answer"
+        assert viewer.restored_spend() is viewer.restored_usage() is None
+        assert SessionDiagnostics.capture(viewer).spend_micro is None
         assert viewer.frontend_state.cumulative_parent_cost is None
         assert viewer.frontend_state.active_duration_s == 0
         await viewer.dispose()
@@ -138,6 +158,171 @@ async def test_branch_bills_full_new_calls_once_across_resume(tmp_path: Path, ki
     assert (parent.spend.micro, parent.spend.calls) == (3_000_000, 1)
     await nested.dispose()
     await parent.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unmetered_tool_turn_cannot_readopt_an_inherited_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("local_operator.analytics.record_tool_call", lambda *args: None)
+    parent = owner(tmp_path, PARENT, receipt("openrouter", "x", 8.75, 4500))
+    await parent.prompt("shared")
+    await settle(parent)
+    child = fork_session(tmp_path, PARENT)
+    await parent.dispose()
+    executed: list[str] = []
+    branch = Session(
+        model=MODEL,
+        stream_fn=ScriptedStream(
+            [
+                [
+                    StreamToolCallDelta(index=0, id="c1", name="echo", argument_delta="{}"),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ],
+                [StreamTextDelta(delta="done"), StreamEndEvent(stop_reason="stop")],
+            ]
+        ),
+        tools=[echo_tool(executed)],
+        transcript=Transcript(tmp_path / "sessions" / child),
+        system_blocks_provider=lambda: [],
+    )
+    branch.refresh_frontend_usage()
+    await branch.prompt("echo")
+    await settle(branch)
+    assert executed == ["echo"]
+    assert branch.restored_usage() is branch.frontend_state.last_usage is None
+    assert (branch.spend.micro, branch.spend.calls) == (0, 0)
+    await branch.dispose()
+    resumed = owner(tmp_path, child, receipt("openrouter", "x", 0.003))
+    await resumed.prompt("first metered request")
+    await settle(resumed)
+    await resumed.dispose()
+    reopened = owner(tmp_path, child)
+    assert (reopened.spend.micro, reopened.spend.calls) == (3000, 1)
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_inherited_channel_marker_prevents_duplicate_search(
+    tmp_path: Path, legacy: bool
+) -> None:
+    from local_operator.resume import ORIGIN_FORK, mark_session_origin
+
+    parent = owner(tmp_path, PARENT, receipt("openrouter", "x", 8.75))
+    await parent.prompt("shared")
+    await settle(parent)
+    assert parent.transcript.channel_spend_tracked()
+    child = fork_session(tmp_path, PARENT)
+    await parent.dispose()
+    directory = tmp_path / "sessions" / child
+    # Pre-upgrade forks reused the copied marker. A native record and the
+    # web_search result are two views of ONE purchase, with unrelated IDs.
+    if legacy:
+        mark_session_origin(directory, ORIGIN_FORK, parent=PARENT, forked_at=time.time())
+    journal = Transcript(directory)
+    await journal.append_message(Message.assistant("local", usage=receipt("openrouter", "x", 0.05)))
+    await journal.append_message(
+        Message(
+            role="tool",
+            tool_call_id="c1",
+            tool_name="web_search",
+            provider_payload={"details": {"provider": "tavily", "search_cost": {"usd": 0.01}}},
+        )
+    )
+    await journal.append_custom(
+        CHANNEL_SPEND_CUSTOM_TYPE,
+        search_record("search:one", session_id=child, amount_micro=10_000).to_details(),
+    )
+    journal.close()
+    for _ in range(2):
+        resumed = owner(tmp_path, child)
+        assert resumed.channels.total_known_micro() == 10_000
+        resumed.refresh_frontend_usage()
+        await settle(resumed)
+        assert resumed.channels.total_known_micro() == 10_000
+        channels = resumed.frontend_state.spend_channels
+        assert channels is not None and channels.total_micro == 60_000
+        await resumed.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", [False, True])
+async def test_branch_owns_receipts_by_writer_not_clock(tmp_path: Path, side: bool) -> None:
+    parent = Transcript(tmp_path / "sessions" / PARENT)
+    old = Message.assistant("imported", usage=receipt(MODEL.provider, MODEL.model_id, 8.75, 4500))
+    await parent.append_imported(
+        [TranscriptEntry(old.id, time.time() + 3600, ENTRY_MESSAGE)], messages={old.id: old}
+    )
+    child, _, _ = await parent.fork_snapshot(
+        side=SideSnapshot(require_approval=False) if side else None,
+    )
+    parent.close()
+    for deferred in (True, True, False):
+        viewer = await cold(tmp_path, child, deferred=deferred)
+        assert viewer.frontend_state.context_tokens == 4500
+        assert viewer.restored_usage() is viewer.frontend_state.cumulative_parent_cost is None
+        await viewer.dispose()
+    branch = owner(tmp_path, child)
+    await branch._rebuild_spend()
+    assert (branch.spend.micro, branch.spend.calls) == (0, 0)
+    assert branch.restored_usage() is None
+    # The reverse skew is just as important: a local receipt dated before
+    # the cut is still ours, including after it becomes a prefix skeleton.
+    local = Message.assistant("local", usage=receipt(MODEL.provider, MODEL.model_id, 0.003, 5300))
+    await branch.transcript.append_imported(
+        [TranscriptEntry(local.id, 1.0, ENTRY_MESSAGE)], messages={local.id: local}
+    )
+    await branch.dispose()
+    # Older builds reject unknown Message fields. The writer must stay in
+    # the envelope, and only the child may carry this branch's stamp.
+    path = tmp_path / "sessions" / child / "transcript.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert next(row for row in rows if row["id"] == old.id).get("spend_session_id") is None
+    written = next(row for row in rows if row["id"] == local.id)
+    assert written["spend_session_id"] == child and "spend_session_id" not in written["payload"]
+    for deferred in (True, True, False):
+        viewer = await cold(tmp_path, child, deferred=deferred)
+        assert viewer.frontend_state.cumulative_parent_cost == 0.003
+        await viewer.dispose()
+    journal = Transcript(tmp_path / "sessions" / child)
+    kept = await journal.append_message(Message.user("kept"))
+    await journal.append_compaction("summary", kept.id, 10)
+    journal.close()
+    resumed = owner(tmp_path, child, receipt("openrouter", "x", 0.005))
+    await resumed.prompt("new")
+    await settle(resumed)
+    await resumed.dispose()
+    reopened = owner(tmp_path, child)
+    assert (reopened.spend.micro, reopened.spend.calls) == (8000, 2)
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rewriting_tool_results_preserves_the_original_owner(tmp_path: Path) -> None:
+    def result(name: str, text: str) -> Message:
+        return Message(
+            role="tool",
+            tool_call_id=name,
+            tool_name="web_search",
+            content=[TextContent(text=text)],
+            provider_payload={"details": {"provider": name, "search_cost": {"usd": 0.01}}},
+        )
+
+    parent = Transcript(tmp_path / "sessions" / PARENT)
+    old = await parent.append_message(result("old", "large" * 1000))
+    parent.close()
+    child = fork_session(tmp_path, PARENT)
+    directory = tmp_path / "sessions" / child
+    journal = Transcript(directory)
+    new = await journal.append_message(result("new", "large" * 1000))
+    for entry, name in ((old, "old"), (new, "new")):
+        await journal.append_prune(entry.id, "folded", replacement=result(name, "folded"))
+    assert await journal.compact_file(min_reclaim_bytes=0) > 0
+    journal.close()
+    reopened = Transcript(directory)
+    assert [row["provider"] for row in reopened.search_spend_rows()] == ["new"]
+    reopened.close()
 
 
 @pytest.mark.asyncio
@@ -247,6 +432,33 @@ async def test_legacy_fork_rebuild_uses_only_local_receipts(
     assert reopened.frontend_state.cumulative_parent_cost == 0.23
     await reopened.dispose()
     await parent.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [True, 10**400, float("inf"), -1])
+async def test_invalid_legacy_cut_cannot_break_owner_or_viewer(
+    tmp_path: Path, invalid: object
+) -> None:
+    from local_operator.resume import ORIGIN_FORK, mark_session_origin
+
+    directory = tmp_path / "sessions" / PARENT
+    journal = Transcript(directory)
+    await journal.append_message(Message.assistant("old", usage=receipt("openrouter", "x", 1.5)))
+    await journal.append_custom(
+        SESSION_SPEND_CUSTOM_TYPE,
+        SessionSpend(micro=1_500_000, calls=1, priced_calls=1).to_details(),
+    )
+    journal.close()
+    mark_session_origin(directory, ORIGIN_FORK, parent="other-node", forked_at=invalid)
+    reopened = owner(tmp_path, PARENT)
+    assert reopened.transcript.spend_boundary is None
+    assert reopened.spend.micro == 1_500_000
+    viewer = await cold(tmp_path, PARENT, deferred=True)
+    await viewer.hydrate_deferred_history()
+    restored = viewer.restored_spend()
+    assert restored is not None and restored.micro == 1_500_000
+    await viewer.dispose()
+    await reopened.dispose()
 
 
 @pytest.mark.asyncio

@@ -114,8 +114,10 @@ def seed_reported_usage(payloads: Iterable[Mapping[str, Any]]) -> Usage | None:
     return last_reported_usage([parse_usage(payload) for payload in payloads])
 
 
-def journal_seed(entries: Sequence[TranscriptEntry]) -> tuple[Usage | None, float | None]:
-    """Keep the timestamp of the *same* usable receipt that seeded occupancy.
+def journal_seed(
+    entries: Sequence[TranscriptEntry],
+) -> tuple[Usage | None, float | None, str | None]:
+    """Keep the time and writer of the *same* usable receipt that seeded occupancy.
 
     A fork still needs this reading for context, even when it must not seed
     spend. A later malformed usage must not turn a parent reading into a bill.
@@ -125,8 +127,9 @@ def journal_seed(entries: Sequence[TranscriptEntry]) -> tuple[Usage | None, floa
     for entry in reversed(usage_entries_since_newest_shrink(entries)):
         usage = parse_usage(entry.payload["usage"])
         if usage is not None:
-            return usage, entry.ts
-    return None, None
+            writer = entry.payload.get("spend_session_id")
+            return usage, entry.ts, writer if isinstance(writer, str) else None
+    return None, None, None
 
 
 def reading_identity(

@@ -7183,14 +7183,21 @@ class Session:
         # ``Transcript.usages_since_compaction`` and
         # ``usage_seed.last_reported_usage``).
         self._inherited_usage: Usage | None = None
+        self._inherited_usage_ids: set[str] = set()
         cut = getattr(transcript, "spend_boundary", None)
         if cut is None:
             self._last_usage: Usage | None = seed_reported_usage(
                 transcript.usages_since_compaction()
             )
         else:
-            self._last_usage, seed_ts = journal_seed(transcript.live_entries())
-            if seed_ts is not None and not seed_ts > cut:
+            entries = transcript.live_entries()
+            self._inherited_usage_ids = {
+                entry.id
+                for entry in entries
+                if entry.payload.get("usage") is not None and not cut.owns_entry(entry)
+            }
+            self._last_usage, seed_ts, seed_writer = journal_seed(entries)
+            if not cut.owns(seed_ts, seed_writer):
                 # Keep the real reading for compaction/cache routing, but never
                 # give a status or legacy pricing fallback the parent's receipt.
                 self._inherited_usage = self._last_usage
@@ -23410,6 +23417,12 @@ class Session:
         """
         for message in reversed(messages):
             if isinstance(message, Message) and message.usage is not None:
+                # A tool boundary rescans the entire context. When this turn
+                # reported no usage, replay's copy of an inherited receipt is
+                # still not a local call, even though it is a new Usage object.
+                if message.id in self._inherited_usage_ids:
+                    return
+                self._inherited_usage = None
                 self._last_usage = message.usage
                 if message.usage.context_tokens:
                     self._context_tokens_hint = int(message.usage.context_tokens)
@@ -23458,6 +23471,7 @@ class Session:
         figures describe a different, write-once request and would poison both
         the trigger and the cache-TTL hint.
         """
+        self._inherited_usage = None
         self._last_usage = usage
         if usage.context_tokens:
             self._context_tokens_hint = int(usage.context_tokens)
@@ -23483,7 +23497,7 @@ class Session:
         Read-only and synchronous: it serves an already-parsed field off the
         replayed history, so a front end may call it on the paint path.
         """
-        if self._last_usage is getattr(self, "_inherited_usage", None):
+        if getattr(self, "_inherited_usage", None) is not None:
             return None
         return self._last_usage
 
@@ -23787,8 +23801,8 @@ class Session:
         )
 
         if getattr(transcript, "spend_boundary", None) is not None:
-            # The parent's start marker and pre-tracking activity are equally
-            # irrelevant. Even a fork of a legacy journal starts tracked.
+            # New forks start tracked, even from pre-tracking parents. The
+            # legacy marker check above also accepts a copied tracking marker.
             return (
                 "legacy"
                 if any(

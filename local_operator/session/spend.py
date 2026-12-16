@@ -36,7 +36,6 @@ is shaped the way it is:
 from __future__ import annotations
 
 import logging
-import math
 import os
 import time
 from collections.abc import Mapping, Sequence
@@ -53,6 +52,7 @@ from local_operator.session.channel_spend import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.session.frontend_state import CostKnowledge
+    from local_operator.session.transcript import TranscriptEntry
 
 logger = logging.getLogger(__name__)
 
@@ -724,15 +724,42 @@ def _parse_identity_split(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
-def spend_boundary(directory: Path) -> float | None:
+@dataclass(frozen=True)
+class SpendBoundary:
+    """A branch owns its writes, never a range on a wall clock.
+
+    Only forks created before writer stamps existed need a time approximation
+    for unmarked rows. New writes on those old branches are stamped too.
+    """
+
+    session_id: str
+    legacy_cut: float | None = None
+
+    def owns(self, ts: float | None, writer: object) -> bool:
+        if writer is not None:
+            return writer == self.session_id
+        return self.legacy_cut is not None and ts is not None and ts > self.legacy_cut
+
+    def owns_entry(self, entry: TranscriptEntry) -> bool:
+        return self.owns(entry.ts, entry.payload.get("spend_session_id"))
+
+
+def spend_boundary(directory: Path) -> SpendBoundary | None:
     """Only real branches have a cut. A replica or move can also say 'fork'."""
-    from local_operator.fork import fork_instant
+    from local_operator.fork import _origin_payload, fork_instant
 
+    origin = _origin_payload(directory)
+    if origin is None:
+        return None
+    if origin.get("spend_session_id") == directory.name:
+        return SpendBoundary(directory.name)
+    # Only the legacy path needs the validated epoch. In particular, a JSON
+    # boolean or an arbitrarily large integer is not proof of a real cut.
     cut = fork_instant(directory)
-    return cut if cut is not None and math.isfinite(cut) and cut > 0 else None
+    return SpendBoundary(directory.name, cut) if cut is not None else None
 
 
-def owns_total(details: Any, session_id: str, boundary: float | None) -> bool:
+def owns_total(details: Any, session_id: str, boundary: SpendBoundary | None) -> bool:
     """A legacy fork's *own* later snapshots still included the parent's money.
 
     Only trust aggregates written under the new rule. Rebuild older forks from

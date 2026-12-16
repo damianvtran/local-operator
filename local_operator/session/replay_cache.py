@@ -186,6 +186,7 @@ class ColdReplay:
     #: retained by the cache.
     seed_usage: Any = None
     seed_ts: float | None = None
+    seed_writer: str | None = None
     #: Bytes of journal this result read (``ReplaySuffix.bytes_read``), for the
     #: caller's own evidence; not a contract.
     bytes_read: int = 0
@@ -399,8 +400,8 @@ def build_cold_replay(
     # window this viewer is not showing — and a second implementation of the cut
     # rule here is exactly the second-boundary defect the shared scan exists to
     # prevent.
-    seed_usage, seed_ts = (
-        journal_seed(suffix.entries) if want_checkpoint and cut is None else (None, None)
+    seed_usage, seed_ts, seed_writer = (
+        journal_seed(suffix.entries) if want_checkpoint and cut is None else (None, None, None)
     )
     # Resolve externalized media against the store that OWNED this journal
     # (``<config>/attachments``), derived from the session directory rather than
@@ -418,6 +419,7 @@ def build_cold_replay(
         "order": suffix.checkpoint_order,
         "seed_usage": seed_usage,
         "seed_ts": seed_ts,
+        "seed_writer": seed_writer,
         "bytes_read": suffix.bytes_read,
     }
     if key is None:
@@ -744,7 +746,7 @@ def _cold_metadata_from_index(
     else:
         met_offsets.sort(key=lambda pair: pair[0], reverse=True)
         order = {name: rank for rank, (_, name, _) in enumerate(met_offsets, start=1)}
-    seed, seed_ts = journal_seed([usage_entry]) if usage_entry is not None else (None, None)
+    seed, seed_ts, seed_writer = journal_seed([usage_entry] if usage_entry is not None else [])
 
     # Resolve model selection without rescanning ONLY when ``tail_facts`` proves
     # complete coverage of ``selected_model`` rows (so >32-switch journals or
@@ -808,6 +810,7 @@ def _cold_metadata_from_index(
         order=order,
         seed_usage=seed,
         seed_ts=seed_ts,
+        seed_writer=seed_writer,
         bytes_read=bytes_read,
         selection=selection,
     )
@@ -866,7 +869,7 @@ def build_cold_tail_metadata(
         stats["absence_scan_bytes"] = suffix.absence_scan_bytes if suffix is not None else None
     if suffix is None:
         return decline()
-    seed, seed_ts = journal_seed(suffix.entries)
+    seed, seed_ts, seed_writer = journal_seed(suffix.entries)
     # ``None`` has two meanings. With usage PROVEN ABSENT from the whole journal
     # it is eager's own answer (no receipt anywhere to seed from). Otherwise it
     # means the tail met no parseable receipt, so eager might seed from an older
@@ -906,6 +909,7 @@ def build_cold_tail_metadata(
         order=suffix.checkpoint_order,
         seed_usage=seed,
         seed_ts=seed_ts,
+        seed_writer=seed_writer,
         bytes_read=suffix.bytes_read,
         selection=selection,
     )
@@ -972,6 +976,7 @@ def _record_cold_metadata(path: Path | None, key: "ReplayKey", values: dict[str,
             order=values.get("order") or {},
             seed_usage=values.get("seed_usage"),
             seed_ts=values.get("seed_ts"),
+            seed_writer=values.get("seed_writer"),
             bytes_read=int(values.get("bytes_read") or 0),
             selection=selection,
         ),
