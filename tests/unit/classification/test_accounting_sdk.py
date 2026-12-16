@@ -47,9 +47,11 @@ class Wire:
 
     def __init__(self) -> None:
         self.requests = 0
+        self.last_messages = ""
 
     async def stream(self, request: Any, api_key: Any, oauth_access: Any = None):
         self.requests += 1
+        self.last_messages = "\n".join(m.text for m in request.messages)
         yield StreamTextDelta(delta="done")
         yield StreamEndEvent(stop_reason="stop", usage=Usage(input_tokens=10, output_tokens=5))
 
@@ -486,6 +488,58 @@ async def test_cold_background_turn_does_not_route_the_last_user(
     assert not queries
     assert decisions.hosts == ["api.radienthq.com"]
     assert Transcript(out["directory"]).channel_spend_rows() == before
+
+
+@pytest.mark.parametrize("door", ["held-prompt", "held-steer", "typed-quote"])
+async def test_wake_harvests_paid_advice_even_without_a_wake_deferral_stamp(
+    scratch: Any, model_wire: Wire, door: str
+) -> None:
+    from local_operator import sdk
+    from local_operator.harness.types import Message
+    from local_operator.session.goal_judge import goal_continuation_prompt
+    from local_operator.session.transcript import Transcript
+    from tests.unit.classification.test_accounting import answer_body
+
+    out = await _one_turn(scratch, DecisionWire())
+    text = "Tell a peer about the inventory"
+    if door == "typed-quote":
+        # Genuine TUI input can quote the exact text of a harness continuation.
+        text = goal_continuation_prompt(text)
+    else:
+        # The interruption left the user row durable but unanswered. On resume
+        # a same-ID retry is already in live context, not a second append.
+        await Transcript(out["directory"]).append_message(Message.user(text, id="u42"))
+
+    release = asyncio.Event()
+
+    async def delayed(req: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return httpx.Response(200, json=answer_body(question="recommend_tool", choice="send"))
+
+    async with sdk.open_session(
+        _spec(resume=out["session_id"], world_root=scratch.cwd_path), roots=scratch
+    ) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(delayed))
+        if door == "held-steer":
+            mark = session.turns_settled
+            session.steer(text, message_id="u42")
+            await session.wait_turn_settled(mark)
+        else:
+            await session.prompt(text, message_id="u42")
+        assert session._last_operator_turn_end is None
+        assert "tool://send" not in model_wire.last_messages
+        (pending,) = hooks.classification_outstanding
+        assert pending.task_id == "u42"
+        release.set()
+        assert "tool://send" in (await pending.task).block
+        await _open_background_turn(session, "wake")
+        assert model_wire.requests == 3
+        assert "tool://send" in model_wire.last_messages
+        assert hooks.classification_answered_task_id == "u42"
+    rows = Transcript(out["directory"]).channel_spend_rows()
+    assert [(r["status"], r["amount_micro"]) for r in rows] == [("ok", 27), ("ok", 27)]
 
 
 async def test_catchup_folded_into_a_prompt_routes_only_the_new_user(
