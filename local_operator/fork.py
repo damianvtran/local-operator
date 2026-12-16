@@ -968,7 +968,15 @@ def fork_instant(session_dir: Path) -> float | None:
     if payload is None:
         return None
     forked_at = payload.get("forked_at")
-    return float(forked_at) if isinstance(forked_at, (int, float)) else None
+    # JSON booleans are ints in Python, and its decoder accepts non-finite
+    # numbers. Neither is a clock reading we can order by or send as JSON.
+    if isinstance(forked_at, bool) or not isinstance(forked_at, (int, float)):
+        return None
+    try:
+        instant = float(forked_at)
+    except OverflowError:  # A JSON integer can exceed the range of a float.
+        return None
+    return instant if instant > 0 and math.isfinite(instant) else None
 
 
 def _origin_payload(session_dir: Path) -> dict[str, object] | None:
@@ -982,7 +990,7 @@ def _origin_payload(session_dir: Path) -> dict[str, object] | None:
     try:
         raw = (session_dir / ORIGIN_NAME).read_text(encoding="utf-8", errors="replace")
         payload = json.loads(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict) or payload.get("origin") != ORIGIN_FORK:
         return None

@@ -969,6 +969,9 @@ class HistorySpanPage(BaseModel):
 
 
 class HistoryPage(BaseModel):
+    #: This conversation's own fork boundary in Unix seconds, independent of
+    #: which rows the page contains. Never infer one from a title or a row.
+    forked_at: float | None = Field(default=None, exclude_if=lambda value: value is None)
     #: THE COMPLETE PEER-SOURCE FACTS (docs/DESKTOP_API.md "Complete peer-source
     #: contract"), each ABSENT unless the request declared
     #: ``peer_journal_source`` and the authenticated owner ACKed: an old

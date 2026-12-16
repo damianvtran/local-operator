@@ -1708,6 +1708,16 @@ envelope: it is the pause before the next attempt, and the retry spends its own
 3 s waiting for the owner, so refuse + pause cycles keep three attempts inside
 a 20 s client deadline.
 
+### Fork boundary on history pages
+
+Local `/history` pages (raw, open frame and condensed) and the history page in
+`snapshot` may include `forked_at`: the positive, finite Unix time in seconds,
+including fractional seconds, when **this conversation** was forked. A nested
+fork carries only its own boundary. The field is page metadata, not a journal
+row: it remains the same across pages and renames, even before the first new
+user message. It is absent for the original, peers, older servers and missing
+or invalid origin stamps. Do not infer it from the title or session start time.
+
 ### The history entry envelope: where a row's `ts` came from
 
 A `snapshot` or `/history` page is a list of entries, and every entry is

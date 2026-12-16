@@ -39,6 +39,7 @@ from anyio import CancelScope
 from fastapi import HTTPException
 
 from local_operator.agent_avatar import session_row_fields
+from local_operator.fork import fork_instant
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
 
 # The row-visibility predicate lives in ``harness/rows.py`` beside the three row
@@ -116,7 +117,9 @@ from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.condensed_reader import (
     CONDENSED_DEFAULT_LIMIT,
+    CONDENSED_HISTORY_MAX_WIRE_BYTES,
     CONDENSED_MAX_LIMIT,
+    CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
     SPAN_DEFAULT_LIMIT,
     SPAN_DEFAULT_MAX_BYTES,
     read_condensed_page,
@@ -5154,7 +5157,8 @@ class DesktopSessionBridge:
         async def _read_history() -> tuple[dict[str, Any], float | None]:
             nonlocal pre_read_cold_stat
             if not want_history:
-                return {"entries": [], "has_more": False, "cursor_missing": False}, None
+                empty = {"entries": [], "has_more": False, "cursor_missing": False}
+                return {**empty, **await self._fork_metadata()}, None
             if (
                 opening_cut is None
                 and self.remote_row is None
@@ -5247,9 +5251,13 @@ class DesktopSessionBridge:
             except BaseException:
                 probe.cancel()  # Nobody will read the verdict; don't leak the task.
                 raise
+            # A failed cut invalidates rows, not the conversation's origin.
+            missing: dict[str, Any] = {"entries": [], "has_more": False, "cursor_missing": True}
+            if "forked_at" in history:
+                missing["forked_at"] = history["forked_at"]
             if await opening_cut.settle(probe):
                 opening_cut.appended_size = None
-                history = {"entries": [], "has_more": False, "cursor_missing": True}
+                history = missing
             elif opening_cut.appended_size is not None and opening_cut.signature is not None:
                 # Same-inode append-only growth during snapshot assembly: splice
                 # only when bounded (<= COLD_GAP_MAX_BYTES), clean line boundary,
@@ -5267,7 +5275,7 @@ class DesktopSessionBridge:
                 )
                 if appended is None:
                     opening_cut.appended_size = None
-                    history = {"entries": [], "has_more": False, "cursor_missing": True}
+                    history = missing
                 else:
                     new_entries, _ino, new_offset = appended
                     spliced = self._splice_appended_snapshot_entries(
@@ -5282,7 +5290,7 @@ class DesktopSessionBridge:
                     )
                     if spliced is None:
                         opening_cut.appended_size = None
-                        history = {"entries": [], "has_more": False, "cursor_missing": True}
+                        history = missing
                     else:
                         opening_cut.appended_size = new_offset
                         history = spliced
@@ -5633,6 +5641,14 @@ class DesktopSessionBridge:
             return True
         return False
 
+    async def _fork_metadata(self) -> dict[str, float]:
+        # Origin belongs to the viewed session, not its cached transcript rows.
+        # A peer's id may also exist on this disk; never consult that copy.
+        if self.remote_row is not None:
+            return {}
+        instant = await asyncio.to_thread(fork_instant, self.root / "sessions" / self.session_id)
+        return {"forked_at": instant} if instant is not None else {}
+
     async def _condensed_history(
         self,
         *,
@@ -5665,6 +5681,17 @@ class DesktopSessionBridge:
             tail_live = await asyncio.to_thread(self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
+        origin = await self._fork_metadata()
+        # Condensed reads bound the *whole* page. Reserve the added field and
+        # its comma, not the two braces of a standalone object.
+        budget = None
+        if origin:
+            cap = (
+                CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                if snapshot_budget
+                else CONDENSED_HISTORY_MAX_WIRE_BYTES
+            )
+            budget = cap - (_row_clip.wire_size(origin) - 1)
         result = await asyncio.to_thread(
             read_condensed_page,
             self.root / "sessions" / self.session_id,
@@ -5681,6 +5708,7 @@ class DesktopSessionBridge:
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
             snapshot_budget=snapshot_budget,
+            max_wire_bytes=budget,
         )
         if opening_cut is not None:
             opening_cut.attempted = True
@@ -5689,6 +5717,7 @@ class DesktopSessionBridge:
             opening_cut.signature = result.source_signature
             opening_cut.archive_generation = result.archive_generation
         answer: dict[str, Any] = {
+            **origin,
             "entries": result.entries,
             "has_more": result.has_more,
             "cursor_missing": result.cursor_missing,
@@ -6029,7 +6058,7 @@ class DesktopSessionBridge:
                     **inline_ui_opt_in(inline_ui),
                 )
                 return {**page, "runs": [], "runs_state": "unsupported", "head_cut": False}
-            return await self._open_frame_history(
+            frame = await self._open_frame_history(
                 before_id=before_id,
                 through_id=through_id,
                 around_id=around_id,
@@ -6062,6 +6091,7 @@ class DesktopSessionBridge:
                     else time.monotonic() + OPEN_FRAME_SNAPSHOT_BUDGET_S
                 ),
             )
+            return {**frame, **await self._fork_metadata()}
         if self.remote_row is not None:
             if around_id is not None:
                 # V1 CANNOT ANCHOR A PEER'S WINDOW (design §D4; the exact remote
@@ -6090,6 +6120,7 @@ class DesktopSessionBridge:
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
             )
+        origin = await self._fork_metadata()
         try:
             page = await load_transcript_page(
                 self.root / "sessions" / self.session_id,
@@ -6103,6 +6134,7 @@ class DesktopSessionBridge:
             )
         except FileNotFoundError:
             return {
+                **origin,
                 "entries": [],
                 "has_more": False,
                 "cursor_missing": bool(before_id or through_id or around_id),
@@ -6119,6 +6151,7 @@ class DesktopSessionBridge:
             _bounded_page, page.entries, self.session_id, around_id
         )
         answer = {
+            **origin,
             # EVERY ROW HERE IS A JOURNAL ENTRY, so its ``ts`` is the entry time by
             # construction — the ``entry`` value of the closed vocabulary, and the
             # reason a LOCAL page needs no negotiation to be honest. Stamped here
