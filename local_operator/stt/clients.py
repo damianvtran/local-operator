@@ -30,6 +30,12 @@ from local_operator.clients._http import APIError, scrub_secrets
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.cleanup import RAW_UNAVAILABLE_PROVIDER_NO_VERBATIM
 from local_operator.stt.errors import api_error_from_httpx_response
+from local_operator.stt.voice_lock import (
+    RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED,
+    RAW_UNAVAILABLE_VOICE_LOCK_FILTERED,
+    SpeakerIsolationResult,
+    reconstruct_first_speaker,
+)
 
 #: The hosts. Overridable per instance for tests; the OpenAI default carries
 #: the ``/v1`` the API reference uses, the ElevenLabs default does not (its
@@ -39,10 +45,12 @@ OPENAI_STT_BASE_URL = "https://api.openai.com/v1"
 #: Groq serves the OpenAI audio wire at its own host (session-voice-groq D1).
 GROQ_STT_BASE_URL = "https://api.groq.com/openai/v1"
 
-#: The models. Scribe v2 is the current transcription model (the research POC
-#: measured both; the daemon must not choose silently per request, so the
-#: constant is the default and the caller may pin another id).
-ELEVENLABS_STT_MODEL = "scribe_v2"
+#: The models. Scribe v3 is the default transcription model for the BYO
+#: ElevenLabs rung (Voice Lock Stage A RFC §10.1): identical $0.20/hr batch
+#: pricing to v2 with improved diarization and quiet/overlapping speaker recall.
+#: The daemon must not choose silently per request, so the constant is the
+#: default and the caller may pin another id.
+ELEVENLABS_STT_MODEL = "scribe_v3"
 OPENAI_STT_MODEL = "gpt-4o-transcribe"
 
 #: The long-lived OpenAI transcription model, used ONLY when the primary id is
@@ -87,6 +95,8 @@ class SttClientResult:
     #: Provider-side cleanup provenance (``"none"`` when no switch was sent).
     cleanup: str = "none"
     audio_duration_s: float | None = None
+    #: Stage A speaker isolation metadata when BYOK ``first_speaker`` filtering ran.
+    speaker_isolation: SpeakerIsolationResult | None = None
 
 
 def _audio_seconds(payload: dict[str, Any]) -> float | None:
@@ -214,6 +224,9 @@ class ElevenLabsSttClient:
         prompt: str | None = None,
         no_verbatim: bool | None = None,
         tag_audio_events: bool | None = None,
+        diarize: bool | None = None,
+        timestamps_granularity: str | None = None,
+        first_speaker_only: bool = False,
         timeout_s: float = DEFAULT_TRANSCRIBE_TIMEOUT_S,
     ) -> SttClientResult:
         """Transcribe ``audio``; raise :class:`APIError` on any upstream refusal.
@@ -225,22 +238,40 @@ class ElevenLabsSttClient:
         disable the fallback chain for a nicety, so the hint is simply not
         forwarded.
 
-        ``no_verbatim`` is Scribe v2's native filler/disfluency switch. It is
-        only sent for a ``scribe_v2*`` model (the provider documents support
-        there and only there); a caller that pinned another model gets no
-        field rather than an upstream 422. ``tag_audio_events`` is sent only
-        when explicitly asked for: the field has no documented default, so a
-        verbatim caller must not inherit a value we guessed.
+        ``no_verbatim`` is Scribe v2/v3's native filler/disfluency switch. It is
+        only sent for ``scribe_v2*`` / ``scribe_v3*`` models; a caller that
+        pinned ``scribe_v1`` gets no field rather than an upstream 422.
+        ``tag_audio_events`` is sent only when explicitly asked for: the field
+        has no documented default, so a verbatim caller must not inherit a value
+        we guessed.
+
+        When ``first_speaker_only=True`` (Voice Lock ``first_speaker`` mode on
+        BYOK ElevenLabs), this requests ``diarize=true`` and
+        ``timestamps_granularity="word"`` and reconstructs only the first
+        detected speaker's tokens in original token order, suppressing
+        ``raw_text`` so bystander speech never leaks back in the payload.
         """
         model_id = model or ELEVENLABS_STT_MODEL
         data: dict[str, str] = {"model_id": model_id}
         if language:
             data["language_code"] = language
-        sends_no_verbatim = no_verbatim is not None and model_id.startswith("scribe_v2")
+        sends_no_verbatim = no_verbatim is not None and model_id.startswith(
+            ("scribe_v2", "scribe_v3")
+        )
         if sends_no_verbatim:
             data["no_verbatim"] = "true" if no_verbatim else "false"
         if tag_audio_events is not None:
             data["tag_audio_events"] = "true" if tag_audio_events else "false"
+        effective_diarize = True if first_speaker_only else diarize
+        if effective_diarize is not None:
+            data["diarize"] = "true" if effective_diarize else "false"
+        effective_granularity = (
+            timestamps_granularity
+            if timestamps_granularity is not None
+            else ("word" if first_speaker_only else None)
+        )
+        if effective_granularity:
+            data["timestamps_granularity"] = effective_granularity
         files = {"file": (stt_audio.filename_for_mime(mime), audio, mime)}
         response, payload = await _post_owned(
             self._client,
@@ -266,18 +297,55 @@ class ElevenLabsSttClient:
         provider_removed = bool(sends_no_verbatim and no_verbatim)
         detected = payload.get("language_code")
         probability = payload.get("language_probability")
+        duration_s = _audio_seconds(payload)
+
+        speaker_isolation: SpeakerIsolationResult | None = None
+        raw_text: str | None = None if provider_removed else text
+        raw_unavailable = RAW_UNAVAILABLE_PROVIDER_NO_VERBATIM if provider_removed else ""
+
+        if first_speaker_only:
+            words = payload.get("words")
+            if isinstance(words, list):
+                text, speaker_isolation = reconstruct_first_speaker(
+                    words,
+                    include_audio_events=bool(tag_audio_events),
+                    audio_duration_s=duration_s,
+                )
+            elif not text.strip():
+                text = ""
+                speaker_isolation = SpeakerIsolationResult(
+                    applied=True,
+                    mode="first_speaker",
+                    outcome="no_target_speech",
+                    degraded=False,
+                )
+            else:
+                raise APIError(
+                    "ElevenLabs returned no diarized word tokens for first_speaker isolation.",
+                    status_code=response.status_code,
+                )
+            # Suppress raw_text whenever speaker isolation filtered the take so
+            # unfiltered bystander words never ride back in the payload (RFC §5.3).
+            raw_text = None
+            raw_unavailable = (
+                RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED
+                if provider_removed
+                else RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+            )
+
         return SttClientResult(
             text=text,
             model=model_id,
             provider="elevenlabs",
-            audio_duration_s=_audio_seconds(payload),
-            raw_text=None if provider_removed else text,
-            raw_unavailable=(RAW_UNAVAILABLE_PROVIDER_NO_VERBATIM if provider_removed else ""),
+            audio_duration_s=duration_s,
+            raw_text=raw_text,
+            raw_unavailable=raw_unavailable,
             language=detected if isinstance(detected, str) else None,
             language_probability=(
                 float(probability) if isinstance(probability, (int, float)) else None
             ),
             cleanup="elevenlabs.no_verbatim" if provider_removed else "none",
+            speaker_isolation=speaker_isolation,
         )
 
 

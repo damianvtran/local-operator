@@ -77,6 +77,12 @@ DEFERRED_MAX_BYTES = 160 * 1024
 #: wire.errors.desktop (+282 B in hi), which cannot be deferred. Plain-string
 #: wire.providers.connect (1,601 B in hi) was deferred first, leaving hi at
 #: 78,088 B (264 B over 76 KiB) with 3,832 B headroom under 80 KiB.
+#:
+#: NOT raised for wire.voice_lock (PR #5347): its 26 settings-only keys
+#: (5,345 B in hi) put hi at 86,903 B, 4,983 B over 80 KiB. Every key is
+#: rendered in-process by settings_io._t into plain strings for /settings and
+#: /v1/settings with zero envelope-identity consumers, so it was deferred
+#: alongside wire.settings, returning hi to 81,558 B (362 B headroom).
 EAGER_TOTAL_MAX_BYTES = 80 * 1024
 
 
@@ -114,6 +120,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.settings.transcript_display",
         "wire.language_receipts",
         "wire.voice_availability",
+        "wire.voice_lock",
         "wire.harness_import_detail",
         "wire.wakes_supervisor",
         "wire.session_status",

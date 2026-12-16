@@ -22,14 +22,18 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+from local_operator.stt.voice_lock import SpeakerIsolationResult, VoiceLockConfig
+
 __all__ = [
     "AttemptOutcome",
     "AudioPath",
     "AudioPathResolution",
     "RungAvailability",
+    "SpeakerIsolationResult",
     "SttAttempt",
     "SttOutcome",
     "RemovedSpan",
+    "VoiceLockConfig",
 ]
 
 
@@ -160,3 +164,6 @@ class SttOutcome:
     #: by the provider. Never substitute the route's processing time.
     model: str = ""
     audio_duration_s: float | None = None
+    #: Stage A Voice Lock verification/filtering metadata when speaker isolation
+    #: ran (``voiceprint`` or ``first_speaker``); ``None`` when ``off``.
+    speaker_isolation: SpeakerIsolationResult | None = None

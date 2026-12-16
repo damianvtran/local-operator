@@ -235,6 +235,7 @@ if TYPE_CHECKING:
         wire_tunnel_setup,
         wire_voice,
         wire_voice_availability,
+        wire_voice_lock,
         wire_vpn,
         wire_wakes_supervisor,
     )
@@ -463,6 +464,7 @@ __all__ = [
     "wire_tunnel_setup",
     "wire_voice",
     "wire_voice_availability",
+    "wire_voice_lock",
     "wire_vpn",
     "wire_wakes_supervisor",
 ]

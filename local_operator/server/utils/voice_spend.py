@@ -118,11 +118,12 @@ def _composer_record(
         return record
     # Published batch list prices, verified 2026-12-15. An API key does not
     # reveal discounts or included credits. These are estimates, not invoices.
-    # https://elevenlabs.io/pricing/api (Scribe v2: $0.20/hour)
+    # https://elevenlabs.io/pricing/api (Scribe v2 & v3: $0.20/hour; diarize $0)
     # https://developers.openai.com/api/docs/pricing ($0.006/min estimated)
     # https://console.groq.com/docs/speech-to-text ($0.04/hour, 10 s minimum)
     rates = {
         ("elevenlabs", "scribe_v2"): (200_000, 3600),
+        ("elevenlabs", "scribe_v3"): (200_000, 3600),
         ("openai", "gpt-4o-transcribe"): (6_000, 60),
         ("openai", "whisper-1"): (6_000, 60),
         ("groq", "whisper-large-v3-turbo"): (40_000, 3600),

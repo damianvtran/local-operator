@@ -1,0 +1,749 @@
+"""Radient Voice Lock Stage A policy, fail-closed verification, and token filtering.
+
+This module is deliberately **import-light** (standard library only, matching
+``local_operator.stt.__init__`` and ``local_operator.stt.cleanup``) so the
+cascade, HTTP clients, FastAPI routes, mobile bridge, and settings tests all
+share ONE single source of truth for:
+
+* the four ``stt.voice_lock.*`` settings keys, choices, defaults, and live
+  config-file reader (:func:`configured_voice_lock`);
+* the wire representation of ``speaker_isolation`` metadata
+  (:class:`SpeakerIsolationResult`);
+* the strict RFC §10.1 fail-closed response acceptance contract
+  (:func:`validate_voiceprint_response`) and terminal error classification
+  (:func:`classify_voiceprint_api_error`);
+* token-faithful first-speaker word reconstruction
+  (:func:`reconstruct_first_speaker`) for BYOK ``first_speaker`` mode.
+
+Zero ML weights, models, or neural runtimes belong here or anywhere in the
+client package (RFC §2, §10.2).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+__all__ = [
+    "CODE_AUDIO_DURATION_EXCEEDED",
+    "CODE_CONSENT_REQUIRED",
+    "CODE_CONSENT_VERSION_STALE",
+    "CODE_ENROLLMENT_AUDIO_INVALID",
+    "CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED",
+    "CODE_ISOLATION_UNACKNOWLEDGED",
+    "CODE_ISOLATION_UNAVAILABLE",
+    "CODE_PERSONAL_AUTH_REQUIRED",
+    "CODE_SPEAKER_ISOLATION_UNSUPPORTED_MODEL",
+    "CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER",
+    "CODE_VOICE_PROFILE_NOT_FOUND",
+    "CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED",
+    "DEFAULT_VOICE_LOCK_FAIL_MODE",
+    "DEFAULT_VOICE_LOCK_MODE",
+    "DEFAULT_VOICE_LOCK_PROFILE_ID",
+    "DEFAULT_VOICE_LOCK_SENSITIVITY",
+    "DEGRADED_PASSTHROUGH_OUTCOME",
+    "RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED",
+    "RAW_UNAVAILABLE_VOICE_LOCK_FILTERED",
+    "TERMINAL_EMPTY_OUTCOMES",
+    "VERIFIED_VOICEPRINT_OUTCOMES",
+    "VOICE_LOCK_FAIL_MODES",
+    "VOICE_LOCK_FAIL_MODE_KEY",
+    "VOICE_LOCK_MODES",
+    "VOICE_LOCK_MODE_KEY",
+    "VOICE_LOCK_PROFILE_ID_KEY",
+    "VOICE_LOCK_SENSITIVITIES",
+    "VOICE_LOCK_SENSITIVITY_KEY",
+    "InvalidVoiceLockConfig",
+    "SpeakerIsolationResult",
+    "VoiceLockConfig",
+    "VoiceLockFailMode",
+    "VoiceLockMode",
+    "VoiceLockRejection",
+    "VoiceLockSensitivity",
+    "classify_voiceprint_api_error",
+    "configured_voice_lock",
+    "extract_radient_error_code",
+    "reconstruct_first_speaker",
+    "resolve_voice_lock_config",
+    "resolve_voice_lock_fail_mode",
+    "resolve_voice_lock_mode",
+    "resolve_voice_lock_profile_id",
+    "resolve_voice_lock_sensitivity",
+    "validate_voiceprint_response",
+]
+
+VoiceLockMode = Literal["off", "first_speaker", "voiceprint"]
+VoiceLockSensitivity = Literal["relaxed", "standard", "strict"]
+VoiceLockFailMode = Literal["closed", "degraded_passthrough"]
+
+#: The four ``/settings`` keys owned by Stage A Voice Lock (RFC §10.2).
+VOICE_LOCK_MODE_KEY = "stt.voice_lock.mode"
+VOICE_LOCK_PROFILE_ID_KEY = "stt.voice_lock.profile_id"
+VOICE_LOCK_SENSITIVITY_KEY = "stt.voice_lock.sensitivity"
+VOICE_LOCK_FAIL_MODE_KEY = "stt.voice_lock.fail_mode"
+
+VOICE_LOCK_MODES: tuple[VoiceLockMode, ...] = ("off", "first_speaker", "voiceprint")
+VOICE_LOCK_SENSITIVITIES: tuple[VoiceLockSensitivity, ...] = ("relaxed", "standard", "strict")
+VOICE_LOCK_FAIL_MODES: tuple[VoiceLockFailMode, ...] = ("closed", "degraded_passthrough")
+
+DEFAULT_VOICE_LOCK_MODE: VoiceLockMode = "off"
+DEFAULT_VOICE_LOCK_PROFILE_ID: str = "default"
+DEFAULT_VOICE_LOCK_SENSITIVITY: VoiceLockSensitivity = "standard"
+DEFAULT_VOICE_LOCK_FAIL_MODE: VoiceLockFailMode = "closed"
+
+#: Exact ``raw_unavailable`` tokens matching agent-server (RFC §5.3 / M5).
+RAW_UNAVAILABLE_VOICE_LOCK_FILTERED = "voice_lock_filtered"
+RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED = "provider_no_verbatim_and_voice_lock_filtered"
+
+#: Outcomes accepted as verified Stage A voiceprint results (RFC §10.1 / B3).
+VERIFIED_VOICEPRINT_OUTCOMES: frozenset[str] = frozenset(
+    {"matched", "no_target_speech", "insufficient_audio"}
+)
+#: Verified outcomes that MUST yield an empty terminal transcript without error or fallback.
+TERMINAL_EMPTY_OUTCOMES: frozenset[str] = frozenset({"no_target_speech", "insufficient_audio"})
+DEGRADED_PASSTHROUGH_OUTCOME = "degraded_passthrough"
+
+#: Wire error codes aligned with agent-server ``internal/errors/errors.go`` and RFC §10.1.
+CODE_PERSONAL_AUTH_REQUIRED = "personal_auth_required"
+CODE_ISOLATION_UNAVAILABLE = "isolation_unavailable"
+CODE_ISOLATION_UNACKNOWLEDGED = "isolation_unacknowledged"
+CODE_VOICE_PROFILE_NOT_FOUND = "voice_profile_not_found"
+CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED = "voice_profile_recalibration_required"
+CODE_AUDIO_DURATION_EXCEEDED = "audio_duration_exceeded"
+CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER = "speaker_isolation_unsupported_provider"
+CODE_SPEAKER_ISOLATION_UNSUPPORTED_MODEL = "speaker_isolation_unsupported_model"
+CODE_CONSENT_REQUIRED = "consent_required"
+CODE_CONSENT_VERSION_STALE = "consent_version_stale"
+CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED = "enrollment_multi_speaker_detected"
+CODE_ENROLLMENT_AUDIO_INVALID = "enrollment_audio_invalid"
+
+#: Small container rounding slack beyond reported audio duration (RFC §5.4).
+_TIMESTAMP_SLACK_S = 0.25
+
+#: Maximum length of a voice profile identifier (``"default"`` or ``vp_<24hex>``).
+_MAX_PROFILE_ID_LEN = 128
+
+#: HTTP statuses preserved verbatim on Voice Lock terminal failures so clients
+#: can distinguish auth, profile state, pre-dispatch rejection, and outage.
+_PRESERVED_VOICE_LOCK_STATUSES = frozenset({400, 401, 402, 403, 404, 409, 413, 422, 429, 503})
+
+
+class InvalidVoiceLockConfig(ValueError):
+    """A caller named an invalid Voice Lock mode, sensitivity, fail mode, or profile id."""
+
+
+class VoiceLockRejection(RuntimeError):
+    """A terminal fail-closed Voice Lock refusal.
+
+    Raised when ``mode == "voiceprint"`` cannot verify speaker isolation: missing
+    personal OAuth credentials, a non-canonical hub destination, an upstream
+    error, or an old/contradictory server response lacking explicit
+    ``speaker_isolation`` acknowledgement (RFC §10.1 / B3). Never triggers
+    retries or BYOK fall-forward.
+    """
+
+    def __init__(self, code: str, *, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.status_code = status_code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class VoiceLockConfig:
+    """Effective Stage A Voice Lock settings for one transcription request."""
+
+    mode: VoiceLockMode = DEFAULT_VOICE_LOCK_MODE
+    profile_id: str = DEFAULT_VOICE_LOCK_PROFILE_ID
+    sensitivity: VoiceLockSensitivity = DEFAULT_VOICE_LOCK_SENSITIVITY
+    fail_mode: VoiceLockFailMode = DEFAULT_VOICE_LOCK_FAIL_MODE
+
+    @property
+    def is_voiceprint(self) -> bool:
+        return self.mode == "voiceprint"
+
+    @property
+    def is_first_speaker(self) -> bool:
+        return self.mode == "first_speaker"
+
+
+def _str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(item) for item in raw if isinstance(item, str) and item)
+
+
+def _opt_finite_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) else None
+
+
+def _nonneg_int(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return raw if raw >= 0 else 0
+
+
+@dataclass(frozen=True)
+class SpeakerIsolationResult:
+    """Wire representation of ``speaker_isolation`` metadata (RFC §5.3).
+
+    Mirrors ``agent-server/internal/responses/tool.go::SpeakerIsolationMetadata``
+    field-for-field so desktop, mobile, and CLI consumers read one contract.
+    """
+
+    applied: bool
+    mode: str
+    outcome: str
+    degraded: bool = False
+    profile_id: str = ""
+    model_id: str = ""
+    sensitivity: str = ""
+    speakers_detected: int = 0
+    target_speakers_kept: tuple[str, ...] = ()
+    matched_speakers: tuple[str, ...] = ()
+    rejected_speakers: tuple[str, ...] = ()
+    target_confidence: float | None = None
+    top_match_confidence: float | None = None
+    unassigned_words_dropped: int = 0
+    background_words_filtered: int = 0
+    filter_latency_ms: int | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Any) -> SpeakerIsolationResult | None:
+        """Parse a dict or Pydantic model strictly; return ``None`` if malformed.
+
+        Security-critical acknowledgement fields (``applied``, ``degraded``,
+        ``mode``, ``outcome``) are type-checked strictly (no truthy coercion of
+        strings/ints) so an old or misbehaving server fails closed as
+        ``isolation_unacknowledged``.
+        """
+        if raw is None:
+            return None
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, Mapping):
+            dump = getattr(raw, "model_dump", None)
+            if callable(dump):
+                dumped = dump()
+                if not isinstance(dumped, Mapping):
+                    return None
+                raw = dumped
+            else:
+                return None
+
+        applied = raw.get("applied")
+        degraded = raw.get("degraded")
+        mode = raw.get("mode")
+        outcome = raw.get("outcome")
+        if not isinstance(applied, bool) or not isinstance(degraded, bool):
+            return None
+        if not isinstance(mode, str) or not mode.strip():
+            return None
+        if not isinstance(outcome, str) or not outcome.strip():
+            return None
+
+        latency_raw = raw.get("filter_latency_ms")
+        filter_latency_ms = (
+            latency_raw
+            if isinstance(latency_raw, int)
+            and not isinstance(latency_raw, bool)
+            and latency_raw >= 0
+            else None
+        )
+        profile_id = raw.get("profile_id")
+        model_id = raw.get("model_id")
+        sensitivity = raw.get("sensitivity")
+        return cls(
+            applied=applied,
+            mode=mode.strip(),
+            outcome=outcome.strip(),
+            degraded=degraded,
+            profile_id=profile_id.strip() if isinstance(profile_id, str) else "",
+            model_id=model_id.strip() if isinstance(model_id, str) else "",
+            sensitivity=sensitivity.strip() if isinstance(sensitivity, str) else "",
+            speakers_detected=_nonneg_int(raw.get("speakers_detected")),
+            target_speakers_kept=_str_tuple(raw.get("target_speakers_kept")),
+            matched_speakers=_str_tuple(raw.get("matched_speakers")),
+            rejected_speakers=_str_tuple(raw.get("rejected_speakers")),
+            target_confidence=_opt_finite_float(raw.get("target_confidence")),
+            top_match_confidence=_opt_finite_float(raw.get("top_match_confidence")),
+            unassigned_words_dropped=_nonneg_int(raw.get("unassigned_words_dropped")),
+            background_words_filtered=_nonneg_int(raw.get("background_words_filtered")),
+            filter_latency_ms=filter_latency_ms,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to the canonical JSON wire shape."""
+        payload: dict[str, Any] = {
+            "applied": self.applied,
+            "mode": self.mode,
+            "outcome": self.outcome,
+            "degraded": self.degraded,
+            "speakers_detected": self.speakers_detected,
+            "unassigned_words_dropped": self.unassigned_words_dropped,
+            "background_words_filtered": self.background_words_filtered,
+        }
+        if self.profile_id:
+            payload["profile_id"] = self.profile_id
+        if self.model_id:
+            payload["model_id"] = self.model_id
+        if self.sensitivity:
+            payload["sensitivity"] = self.sensitivity
+        if self.target_speakers_kept:
+            payload["target_speakers_kept"] = list(self.target_speakers_kept)
+        if self.matched_speakers:
+            payload["matched_speakers"] = list(self.matched_speakers)
+        if self.rejected_speakers:
+            payload["rejected_speakers"] = list(self.rejected_speakers)
+        if self.target_confidence is not None:
+            payload["target_confidence"] = self.target_confidence
+        if self.top_match_confidence is not None:
+            payload["top_match_confidence"] = self.top_match_confidence
+        if self.filter_latency_ms is not None:
+            payload["filter_latency_ms"] = self.filter_latency_ms
+        return payload
+
+
+def resolve_voice_lock_mode(value: str | None, *, allow_none_alias: bool = False) -> VoiceLockMode:
+    """Validate a Voice Lock mode, defaulting absent/empty to ``"off"``."""
+    if value is None or not str(value).strip():
+        return DEFAULT_VOICE_LOCK_MODE
+    mode = str(value).strip().lower()
+    if allow_none_alias and mode == "none":
+        return "off"
+    if mode not in VOICE_LOCK_MODES:
+        allowed = ", ".join(VOICE_LOCK_MODES)
+        raise InvalidVoiceLockConfig(
+            f"Unknown Voice Lock mode {value!r}. Expected one of: {allowed}."
+        )
+    return mode  # type: ignore[return-value]
+
+
+def resolve_voice_lock_profile_id(value: str | None) -> str:
+    """Validate a voice profile id, defaulting absent/empty to ``"default"``."""
+    if value is None or not str(value).strip():
+        return DEFAULT_VOICE_LOCK_PROFILE_ID
+    cleaned = str(value).strip()
+    if len(cleaned) > _MAX_PROFILE_ID_LEN or any(ord(ch) < 32 for ch in cleaned):
+        raise InvalidVoiceLockConfig("Invalid Voice Lock profile id.")
+    return cleaned
+
+
+def resolve_voice_lock_sensitivity(value: str | None) -> VoiceLockSensitivity:
+    """Validate a Voice Lock sensitivity preset, defaulting to ``"standard"``."""
+    if value is None or not str(value).strip():
+        return DEFAULT_VOICE_LOCK_SENSITIVITY
+    preset = str(value).strip().lower()
+    if preset not in VOICE_LOCK_SENSITIVITIES:
+        allowed = ", ".join(VOICE_LOCK_SENSITIVITIES)
+        raise InvalidVoiceLockConfig(
+            f"Unknown Voice Lock sensitivity {value!r}. Expected one of: {allowed}."
+        )
+    return preset  # type: ignore[return-value]
+
+
+def resolve_voice_lock_fail_mode(value: str | None) -> VoiceLockFailMode:
+    """Validate a Voice Lock fail mode, defaulting to fail-closed ``"closed"``."""
+    if value is None or not str(value).strip():
+        return DEFAULT_VOICE_LOCK_FAIL_MODE
+    fail_mode = str(value).strip().lower()
+    if fail_mode not in VOICE_LOCK_FAIL_MODES:
+        allowed = ", ".join(VOICE_LOCK_FAIL_MODES)
+        raise InvalidVoiceLockConfig(
+            f"Unknown Voice Lock fail mode {value!r}. Expected one of: {allowed}."
+        )
+    return fail_mode  # type: ignore[return-value]
+
+
+def resolve_voice_lock_config(
+    base: VoiceLockConfig,
+    *,
+    mode: str | None = None,
+    profile_id: str | None = None,
+    sensitivity: str | None = None,
+    fail_mode: str | None = None,
+) -> VoiceLockConfig:
+    """Overlay explicit per-request Voice Lock form fields onto ``base``.
+
+    Enforces RFC §5.3 pairing semantics on explicit per-request overrides:
+    * An explicit ``profile_id`` with omitted/blank ``mode`` implies
+      ``effective_mode = "voiceprint"``.
+    * Explicit ``profile_id`` or ``sensitivity`` paired with
+      ``effective_mode != "voiceprint"`` raises :class:`InvalidVoiceLockConfig`
+      (mapped to HTTP 422 by routes).
+    * Persisted ``base.profile_id`` / ``base.sensitivity`` stay harmless when
+      ``base.mode == "off"`` and no per-request overrides are passed.
+    """
+    has_mode = mode is not None and bool(str(mode).strip())
+    has_profile = profile_id is not None and bool(str(profile_id).strip())
+    has_sensitivity = sensitivity is not None and bool(str(sensitivity).strip())
+    has_fail_mode = fail_mode is not None and bool(str(fail_mode).strip())
+
+    if has_mode:
+        effective_mode = resolve_voice_lock_mode(mode, allow_none_alias=True)
+    elif has_profile:
+        effective_mode = "voiceprint"
+    else:
+        effective_mode = base.mode
+
+    if has_profile:
+        effective_profile = resolve_voice_lock_profile_id(profile_id)
+        if effective_mode != "voiceprint":
+            raise InvalidVoiceLockConfig(
+                "voice_profile_id may only be paired with speaker_isolation='voiceprint'."
+            )
+    else:
+        effective_profile = base.profile_id
+
+    if has_sensitivity:
+        effective_sensitivity = resolve_voice_lock_sensitivity(sensitivity)
+        if effective_mode != "voiceprint":
+            raise InvalidVoiceLockConfig(
+                "isolation_sensitivity is only valid when speaker_isolation='voiceprint'."
+            )
+    else:
+        effective_sensitivity = base.sensitivity
+
+    effective_fail_mode = (
+        resolve_voice_lock_fail_mode(fail_mode) if has_fail_mode else base.fail_mode
+    )
+    return VoiceLockConfig(
+        mode=effective_mode,
+        profile_id=effective_profile,
+        sensitivity=effective_sensitivity,
+        fail_mode=effective_fail_mode,
+    )
+
+
+def configured_voice_lock(source: Any) -> VoiceLockConfig:
+    """Read live ``stt.voice_lock.*`` settings from ``config.yml`` on disk.
+
+    Re-reads the file per call (matching :func:`~local_operator.stt.cleanup.configured_cleanup`)
+    so edits from Settings, the TUI, or another process take effect immediately
+    on the next dictation take without restarting the daemon. Unreadable or
+    invalid hand-edited values fall back to safe fail-closed defaults
+    (``mode="off"``, ``fail_mode="closed"``).
+    """
+    try:
+        from local_operator.config import read_config_values
+
+        directory = getattr(source, "config_dir", source)
+        if directory is None:
+            return VoiceLockConfig()
+        values = read_config_values(Path(directory))
+    except Exception:  # noqa: BLE001 — unreadable config falls back to defaults
+        return VoiceLockConfig()
+    if not isinstance(values, Mapping):
+        return VoiceLockConfig()
+    stt_section = values.get("stt")
+    if not isinstance(stt_section, Mapping):
+        return VoiceLockConfig()
+    vl = stt_section.get("voice_lock")
+    if not isinstance(vl, Mapping):
+        return VoiceLockConfig()
+
+    def _safe_str(key: str) -> str | None:
+        raw = vl.get(key)
+        return raw if isinstance(raw, str) else None
+
+    try:
+        mode = resolve_voice_lock_mode(_safe_str("mode"))
+    except InvalidVoiceLockConfig:
+        mode = DEFAULT_VOICE_LOCK_MODE
+    try:
+        profile_id = resolve_voice_lock_profile_id(_safe_str("profile_id"))
+    except InvalidVoiceLockConfig:
+        profile_id = DEFAULT_VOICE_LOCK_PROFILE_ID
+    try:
+        sensitivity = resolve_voice_lock_sensitivity(_safe_str("sensitivity"))
+    except InvalidVoiceLockConfig:
+        sensitivity = DEFAULT_VOICE_LOCK_SENSITIVITY
+    try:
+        fail_mode = resolve_voice_lock_fail_mode(_safe_str("fail_mode"))
+    except InvalidVoiceLockConfig:
+        # Fail closed on any malformed fail_mode value.
+        fail_mode = DEFAULT_VOICE_LOCK_FAIL_MODE
+    return VoiceLockConfig(
+        mode=mode,
+        profile_id=profile_id,
+        sensitivity=sensitivity,
+        fail_mode=fail_mode,
+    )
+
+
+def validate_voiceprint_response(
+    raw_metadata: Any,
+    *,
+    fail_mode: VoiceLockFailMode,
+    attended_composer: bool,
+) -> SpeakerIsolationResult:
+    """Enforce the RFC §10.1 (B3) fail-closed acceptance contract for ``voiceprint``.
+
+    Accepts a response ONLY when:
+    1. Verified voiceprint match/abstention:
+       ``applied is True``, ``mode == "voiceprint"``, ``degraded is False``,
+       and ``outcome in ("matched", "no_target_speech", "insufficient_audio")``.
+    2. Explicit attended degraded passthrough:
+       ``fail_mode == "degraded_passthrough"`` AND ``attended_composer is True``
+       AND ``applied is False``, ``mode == "voiceprint"``, ``degraded is True``,
+       ``outcome == "degraded_passthrough"``.
+
+    Any missing, malformed, or contradictory ``speaker_isolation`` metadata
+    (for example from an older server or proxy that ignored Voice Lock fields)
+    fails closed with :class:`VoiceLockRejection` carrying
+    ``code="isolation_unacknowledged"``.
+    """
+    meta = SpeakerIsolationResult.from_mapping(raw_metadata)
+    if meta is None:
+        raise VoiceLockRejection(
+            CODE_ISOLATION_UNACKNOWLEDGED,
+            status_code=502,
+            detail=(
+                "Voice Lock refused the transcription because the server response did not "
+                "include valid speaker_isolation verification metadata."
+            ),
+        )
+    if meta.mode != "voiceprint":
+        raise VoiceLockRejection(
+            CODE_ISOLATION_UNACKNOWLEDGED,
+            status_code=502,
+            detail=(
+                f"Voice Lock refused the transcription because the server reported "
+                f"speaker_isolation.mode={meta.mode!r} instead of 'voiceprint'."
+            ),
+        )
+    if (
+        meta.applied is True
+        and meta.degraded is False
+        and meta.outcome in VERIFIED_VOICEPRINT_OUTCOMES
+    ):
+        return meta
+    if (
+        meta.applied is False
+        and meta.degraded is True
+        and meta.outcome == DEGRADED_PASSTHROUGH_OUTCOME
+    ):
+        if fail_mode == "degraded_passthrough" and attended_composer:
+            return meta
+        raise VoiceLockRejection(
+            CODE_ISOLATION_UNACKNOWLEDGED,
+            status_code=503,
+            detail=(
+                "Voice Lock rejected degraded unfiltered passthrough: degraded passthrough "
+                "requires explicit attended composer opt-in."
+            ),
+        )
+    raise VoiceLockRejection(
+        CODE_ISOLATION_UNACKNOWLEDGED,
+        status_code=502,
+        detail=(
+            "Voice Lock refused the transcription because the server returned "
+            f"contradictory speaker_isolation metadata (applied={meta.applied}, "
+            f"degraded={meta.degraded}, outcome={meta.outcome!r})."
+        ),
+    )
+
+
+def extract_radient_error_code(exc: Any) -> str:
+    """Pull a stable machine error code off an ``APIError`` or its JSON body."""
+    direct = getattr(exc, "code", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    details = getattr(exc, "details", None)
+    if isinstance(details, Mapping):
+        for key in ("error_code", "code"):
+            val = details.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    body = getattr(exc, "body", None)
+    if isinstance(body, str) and body.strip():
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            for key in ("error_code", "code"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            for container_key in ("detail", "error"):
+                nested = parsed.get(container_key)
+                if isinstance(nested, Mapping):
+                    for key in ("error_code", "code"):
+                        val = nested.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+    return ""
+
+
+def _default_code_for_status(status_code: int) -> str:
+    return {
+        400: "bad_request",
+        401: CODE_PERSONAL_AUTH_REQUIRED,
+        402: "stt_quota",
+        403: CODE_PERSONAL_AUTH_REQUIRED,
+        404: CODE_VOICE_PROFILE_NOT_FOUND,
+        409: CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED,
+        413: "payload_too_large",
+        422: "invalid_request",
+        429: "rate_limited",
+        503: CODE_ISOLATION_UNAVAILABLE,
+    }.get(status_code, CODE_ISOLATION_UNAVAILABLE)
+
+
+def classify_voiceprint_api_error(exc: Any) -> tuple[int, str, str]:
+    """Map an upstream Radient ``APIError`` under ``voiceprint`` onto ``(status, code, detail)``.
+
+    Unlike the standard cascade mapper (which folds 4xx/503 into 502 so a walk
+    can treat them uniformly), Voice Lock is terminal and clients must react to
+    specific statuses and machine codes (403 ``personal_auth_required``,
+    404 ``voice_profile_not_found``, 409 ``voice_profile_recalibration_required``,
+    503 ``isolation_unavailable``, 400 ``audio_duration_exceeded``).
+    """
+    raw_status = getattr(exc, "status_code", None)
+    code = extract_radient_error_code(exc)
+    message = str(exc).strip() or "Voice Lock transcription failed."
+
+    if raw_status is None:
+        return 503, code or CODE_ISOLATION_UNAVAILABLE, message
+
+    if raw_status in _PRESERVED_VOICE_LOCK_STATUSES:
+        return raw_status, code or _default_code_for_status(raw_status), message
+
+    if raw_status >= 500:
+        return 503, code or CODE_ISOLATION_UNAVAILABLE, message
+
+    return 502, code or CODE_ISOLATION_UNAVAILABLE, message
+
+
+def _valid_word_timestamps(start: Any, end: Any, audio_duration_s: float | None) -> bool:
+    if isinstance(start, bool) or isinstance(end, bool):
+        return False
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        return False
+    s, e = float(start), float(end)
+    if not (math.isfinite(s) and math.isfinite(e)):
+        return False
+    if s < 0.0 or e <= s:
+        return False
+    if (
+        audio_duration_s is not None
+        and not isinstance(audio_duration_s, bool)
+        and isinstance(audio_duration_s, (int, float))
+        and math.isfinite(float(audio_duration_s))
+        and float(audio_duration_s) > 0.0
+    ):
+        if e > float(audio_duration_s) + _TIMESTAMP_SLACK_S:
+            return False
+    return True
+
+
+def reconstruct_first_speaker(
+    words: Sequence[Mapping[str, Any]],
+    *,
+    include_audio_events: bool = False,
+    audio_duration_s: float | None = None,
+) -> tuple[str, SpeakerIsolationResult]:
+    """Reconstruct only the first detected speaker's tokens from diarized words.
+
+    Mirrors ``agent-server/internal/services/voice_lock_isolation.go``
+    (RFC §5.4):
+
+    1. Every ``type == "word"`` token MUST carry a non-empty ``speaker_id`` and
+       valid finite timestamps; unassigned/invalid tokens are dropped and
+       counted in ``unassigned_words_dropped`` (never defaulted to
+       ``"speaker_0"``).
+    2. The first valid word token in index order selects ``first_speaker``.
+    3. Original tokens are concatenated in order without forced ``" ".join()``
+       (preserving punctuation, contractions, and non-space-delimited CJK/Thai
+       scripts), buffering at most one interior ``type == "spacing"`` token
+       across dropped bystander spans so leading/trailing/double spaces never
+       appear.
+    """
+    valid_word_indices: set[int] = set()
+    seen_speakers: list[str] = []
+    seen_set: set[str] = set()
+    unassigned_dropped = 0
+    first_speaker = ""
+
+    for idx, token in enumerate(words):
+        if not isinstance(token, Mapping) or token.get("type") != "word":
+            continue
+        raw_spk = token.get("speaker_id")
+        spk = raw_spk.strip() if isinstance(raw_spk, str) else ""
+        if not spk or not _valid_word_timestamps(
+            token.get("start"), token.get("end"), audio_duration_s
+        ):
+            unassigned_dropped += 1
+            continue
+        valid_word_indices.add(idx)
+        if spk not in seen_set:
+            seen_set.add(spk)
+            seen_speakers.append(spk)
+        if not first_speaker:
+            first_speaker = spk
+
+    pieces: list[str] = []
+    has_kept_any = False
+    pending_spacing = ""
+    kept_words = 0
+    background_words_filtered = 0
+
+    for idx, token in enumerate(words):
+        if not isinstance(token, Mapping):
+            continue
+        kind = token.get("type")
+        token_text = token.get("text")
+        if not isinstance(token_text, str):
+            continue
+        if kind == "word":
+            if idx not in valid_word_indices:
+                continue
+            spk = str(token.get("speaker_id") or "").strip()
+            if spk == first_speaker:
+                if has_kept_any and pending_spacing:
+                    pieces.append(pending_spacing)
+                pieces.append(token_text)
+                has_kept_any = True
+                pending_spacing = ""
+                kept_words += 1
+            else:
+                background_words_filtered += 1
+        elif kind == "audio_event":
+            if not include_audio_events:
+                continue
+            raw_spk = token.get("speaker_id")
+            spk = raw_spk.strip() if isinstance(raw_spk, str) else ""
+            if spk and spk == first_speaker:
+                if has_kept_any and pending_spacing:
+                    pieces.append(pending_spacing)
+                pieces.append(token_text)
+                has_kept_any = True
+                pending_spacing = ""
+        elif kind == "spacing":
+            if has_kept_any and not pending_spacing:
+                pending_spacing = token_text
+
+    reconstructed = "".join(pieces)
+    kept_tuple = (first_speaker,) if first_speaker and kept_words > 0 else ()
+    rejected_tuple = tuple(s for s in seen_speakers if s not in kept_tuple)
+    metadata = SpeakerIsolationResult(
+        applied=True,
+        mode="first_speaker",
+        outcome="matched" if kept_words > 0 else "no_target_speech",
+        degraded=False,
+        speakers_detected=len(seen_speakers),
+        target_speakers_kept=kept_tuple,
+        matched_speakers=kept_tuple,
+        rejected_speakers=rejected_tuple,
+        unassigned_words_dropped=unassigned_dropped,
+        background_words_filtered=background_words_filtered,
+    )
+    return reconstructed, metadata

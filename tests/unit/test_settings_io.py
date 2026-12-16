@@ -766,8 +766,13 @@ def _consumer_defaults() -> dict[str, object]:
 
     # The cleanup policy's own default, asked of the module the routes read.
     from local_operator.stt import cleanup as cleanup_policy
+    from local_operator.stt import voice_lock as voice_lock_policy
 
     consumers["speech.transcription.cleanup"] = cleanup_policy.DEFAULT_CLEANUP
+    consumers["stt.voice_lock.mode"] = voice_lock_policy.DEFAULT_VOICE_LOCK_MODE
+    consumers["stt.voice_lock.profile_id"] = voice_lock_policy.DEFAULT_VOICE_LOCK_PROFILE_ID
+    consumers["stt.voice_lock.sensitivity"] = voice_lock_policy.DEFAULT_VOICE_LOCK_SENSITIVITY
+    consumers["stt.voice_lock.fail_mode"] = voice_lock_policy.DEFAULT_VOICE_LOCK_FAIL_MODE
     # Voice mode's cap: the registry literal against ``/voice/text``'s own
     # fallback (``voice.speakable``), imported here for the same reason.
     from local_operator.voice import speakable as voice_speakable

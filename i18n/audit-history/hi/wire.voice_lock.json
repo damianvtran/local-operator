@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "wire.voice_lock",
+  "history_sha256": "b88c3fc92f1f399936924f207c0506af5c49bcbee05f1da519598b0e3e23b143",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "wire.voice_lock",
+      "source_sha256": "44459d6854a56f3e5bedfe10c58656e83b9eb76f2f225a978b908d33f7b76f81",
+      "target_sha256": "5293ab78611633e8883d963ebde6d6f748e7b6c40309b22d00450e1484347620",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-16 (git: 36c4d2f95d)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session e42741614311)",
+        "session": "e42741614311",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none",
+        "date": "2026-12-16",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "R1 audit passed (PR #5347 #7761568405, 36c4d2f95d): 26/26 keys, आप register, danda/nukta clean, maxCells<=29, NFC, check.py clean; 1 deferred nit (profile_id.help). Target hi/wire.voice_lock.json sha256 5293ab78611633e8883d963ebde6d6f748e7b6c40309b22d00450e1484347620."
+    }
+  ]
+}

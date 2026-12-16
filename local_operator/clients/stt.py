@@ -33,11 +33,19 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
-from local_operator.stt import RemovedSpan
+from local_operator.stt import RemovedSpan, SpeakerIsolationResult, VoiceLockConfig
 from local_operator.stt.cleanup import normalize_language_hint, resolve_cleanup
 from local_operator.stt.radient_cleanup import (
     normalize_radient_cleanup,
     radient_cleanup_options,
+)
+from local_operator.stt.voice_lock import (
+    CODE_PERSONAL_AUTH_REQUIRED,
+    CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
+    RAW_UNAVAILABLE_VOICE_LOCK_FILTERED,
+    TERMINAL_EMPTY_OUTCOMES,
+    VoiceLockRejection,
+    validate_voiceprint_response,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +83,7 @@ class SttOutcome:
     language: Optional[str] = None
     cleanup: str = "none"
     removed: tuple[RemovedSpan, ...] = ()
+    speaker_isolation: Optional[SpeakerIsolationResult] = None
 
 
 @dataclass(frozen=True)
@@ -324,11 +333,27 @@ def _transcribe_radient_sync(
     cleanup: Optional[str] = None,
     caller_language: Optional[str] = None,
     transport: RadientSttTransport | None = None,
+    voice_lock: VoiceLockConfig | None = None,
+    attended_composer: bool = False,
 ) -> SttOutcome:
     """Post the already-buffered clip on a worker; never spool it a second time."""
     from local_operator.clients.radient import RadientClient
 
     client = RadientClient(api_key=api_key, base_url=base_url)
+    vl_mode = voice_lock.mode if voice_lock is not None else "off"
+    extra_kwargs: dict[str, Any] = {}
+    if vl_mode == "voiceprint":
+        assert voice_lock is not None
+        effective_fail_mode = voice_lock.fail_mode if attended_composer else "closed"
+        extra_kwargs = {
+            "speaker_isolation": "voiceprint",
+            "voice_profile_id": voice_lock.profile_id,
+            "isolation_sensitivity": voice_lock.sensitivity,
+            "isolation_fail_mode": effective_fail_mode,
+        }
+    elif vl_mode == "first_speaker":
+        extra_kwargs = {"speaker_isolation": "first_speaker"}
+
     result = client.create_transcription(
         file_path=f"audio{_suffix_for_mime(mime)}",
         audio_bytes=audio,
@@ -336,23 +361,49 @@ def _transcribe_radient_sync(
         model=model,
         language=language,
         **radient_cleanup_options(resolve_cleanup(cleanup), prompt, language),
+        **extra_kwargs,
     )
+
+    speaker_isolation: SpeakerIsolationResult | None = None
+    if vl_mode == "voiceprint":
+        assert voice_lock is not None
+        speaker_isolation = validate_voiceprint_response(
+            getattr(result, "speaker_isolation", None),
+            fail_mode=voice_lock.fail_mode,
+            attended_composer=attended_composer,
+        )
+    elif vl_mode == "first_speaker":
+        speaker_isolation = SpeakerIsolationResult.from_mapping(
+            getattr(result, "speaker_isolation", None)
+        )
 
     normalized = normalize_radient_cleanup(
         result,
         resolve_cleanup(cleanup),
         caller_language=caller_language if caller_language is not None else language,
     )
+    text = normalized.text
+    raw_text = normalized.raw_text
+    raw_unavailable = normalized.raw_unavailable
+    removed = normalized.removed
+    if speaker_isolation is not None and speaker_isolation.applied:
+        raw_text = None
+        raw_unavailable = raw_unavailable or RAW_UNAVAILABLE_VOICE_LOCK_FILTERED
+        if speaker_isolation.outcome in TERMINAL_EMPTY_OUTCOMES:
+            text = ""
+            removed = ()
+
     return SttOutcome(
-        text=normalized.text,
+        text=text,
         provider=str(getattr(result, "provider", "") or "radient"),
         model=getattr(result, "model", None) or model,
         path="provider_stt_radient",
-        raw_text=normalized.raw_text,
-        raw_unavailable=normalized.raw_unavailable,
+        raw_text=raw_text,
+        raw_unavailable=raw_unavailable,
         language=normalized.language,
         cleanup=normalized.cleanup,
-        removed=normalized.removed,
+        removed=removed,
+        speaker_isolation=speaker_isolation,
     )
 
 
@@ -367,31 +418,62 @@ async def _transcribe_radient(
     config_root: Any,
     store: Any,
     transport: RadientSttTransport | None,
+    voice_lock: VoiceLockConfig | None = None,
+    attended_composer: bool = False,
 ) -> SttOutcome:
     """Resolve the Radient credential, then transcribe off the event loop.
 
-    The credential resolution is the SAME resolver every other Radient surface
-    asks (store-first central sign-in, then the per-key extension seam), so the
-    phone can never run on a credential the desktop would refuse.
+    When ``voice_lock.mode == "voiceprint"``, resolves ONLY the person-scoped
+    OAuth token via :func:`resolve_radient_oauth_access` (RFC §5.1 / B1) and
+    never falls back to an org/tenant API key.
     """
-    from local_operator.env import resolve_radient_api_base_url
+    from pydantic import SecretStr
+
+    from local_operator.env import (
+        DEFAULT_RADIENT_API_BASE_URL,
+        resolve_radient_api_base_url,
+    )
     from local_operator.paths import config_dir as default_config_dir
-    from local_operator.providers.radient_credentials import resolve_radient_credential
+    from local_operator.providers.radient_credentials import (
+        org_destination_refused_sentence,
+        org_oauth_destination_allowed,
+        resolve_radient_credential,
+        resolve_radient_oauth_access,
+    )
 
     root = config_root if config_root is not None else default_config_dir()
     base_url = resolve_radient_api_base_url()
-    api_key = await resolve_radient_credential(root, base_url, store=store)
-    value = api_key.get_secret_value() if hasattr(api_key, "get_secret_value") else ""
-    if not value:
-        # Availability normally prevents reaching here (the phone-facing filter
-        # requires a persisted credential, and the persisted credential is what
-        # this resolver reads); a race — the row deleted between the repaint and
-        # the tap — still lands on an honest sentence instead of a 500.
-        raise SttBackendUnavailable(
-            "Radient is not signed in on this machine.",
-            path="provider_stt_radient",
-            reason="Sign in to Radient to use voice input on the phone.",
-        )
+    if voice_lock is not None and voice_lock.mode == "voiceprint":
+        access = await resolve_radient_oauth_access(root, base_url, store=store)
+        if access is None:
+            if not org_oauth_destination_allowed(base_url):
+                raise VoiceLockRejection(
+                    code=CODE_PERSONAL_AUTH_REQUIRED,
+                    status_code=400,
+                    detail=org_destination_refused_sentence(base_url, DEFAULT_RADIENT_API_BASE_URL),
+                )
+            raise VoiceLockRejection(
+                code=CODE_PERSONAL_AUTH_REQUIRED,
+                status_code=403,
+                detail=(
+                    "Voice Lock requires a signed-in personal Radient account. "
+                    "Run `lop login radient`."
+                ),
+            )
+        api_key: Any = SecretStr(access.access_token)
+    else:
+        api_key = await resolve_radient_credential(root, base_url, store=store)
+        value = api_key.get_secret_value() if hasattr(api_key, "get_secret_value") else ""
+        if not value:
+            # Availability normally prevents reaching here (the phone-facing filter
+            # requires a persisted credential, and the persisted credential is what
+            # this resolver reads); a race — the row deleted between the repaint and
+            # the tap — still lands on an honest sentence instead of a 500.
+            raise SttBackendUnavailable(
+                "Radient is not signed in on this machine.",
+                path="provider_stt_radient",
+                reason="Sign in to Radient to use voice input on the phone.",
+            )
     return await asyncio.to_thread(
         _transcribe_radient_sync,
         audio,
@@ -404,6 +486,8 @@ async def _transcribe_radient(
         cleanup=cleanup,
         caller_language=language,
         transport=transport,
+        voice_lock=voice_lock,
+        attended_composer=attended_composer,
     )
 
 
@@ -438,6 +522,9 @@ def _adopt_outcome(raw: Any, path: str) -> SttOutcome:
         language=getattr(raw, "language", None),
         cleanup=str(getattr(raw, "cleanup", "none") or "none"),
         removed=tuple(getattr(raw, "removed", ()) or ()),
+        speaker_isolation=SpeakerIsolationResult.from_mapping(
+            getattr(raw, "speaker_isolation", None)
+        ),
     )
 
 
@@ -451,6 +538,7 @@ async def _transcribe_via_cascade(
     cleanup: Optional[str] = None,
     config_root: Any,
     store: Any,
+    voice_lock: VoiceLockConfig | None = None,
 ) -> SttOutcome:
     """Run the ONE rung ``token`` names through the cascade executor.
 
@@ -485,17 +573,22 @@ async def _transcribe_via_cascade(
     from local_operator.stt.cascade import SttUnavailable
 
     root = config_root if config_root is not None else default_config_dir()
+    call_kwargs: dict[str, Any] = {
+        "config_dir": root,
+        "store": store,
+        "language": language,
+        "prompt": prompt,
+        "cleanup": cleanup,
+    }
+    if voice_lock is not None and voice_lock.mode != "off":
+        call_kwargs["voice_lock"] = voice_lock
     try:
         result = await asyncio.to_thread(
             executor,
             token,
             audio,
             mime,
-            config_dir=root,
-            store=store,
-            language=language,
-            prompt=prompt,
-            cleanup=cleanup,
+            **call_kwargs,
         )
         if inspect.isawaitable(result):
             result = await result
@@ -516,12 +609,15 @@ async def transcribe_with_backend(
     config_root: Any = None,
     store: Any = None,
     radient_transport: RadientSttTransport | None = None,
+    voice_lock: VoiceLockConfig | None = None,
+    attended_composer: bool = False,
 ) -> SttOutcome:
     """Dispatch one clip to the backend ``path`` names. The dispatch seam.
 
     Raises :class:`SttBackendUnavailable` for a token this surface cannot
     execute (unknown, unservable, executor absent); upstream failures from the
-    clients raise their own typed errors (:class:`APIError` for Radient) and
+    clients raise their own typed errors (:class:`APIError` for Radient, or
+    :class:`VoiceLockRejection` for fail-closed Voice Lock refusals) and
     pass through for the route to classify.
     """
     # Validate before the token lookup so a direct caller of this seam gets the
@@ -535,6 +631,15 @@ async def transcribe_with_backend(
         raise SttBackendUnavailable(
             row.reason or "This voice path is not available.", path=key, reason=row.reason
         )
+    if voice_lock is not None and voice_lock.mode == "voiceprint" and row.executor != "radient":
+        raise VoiceLockRejection(
+            code=CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
+            status_code=400,
+            detail=(
+                "Voice Lock (voiceprint) requires personal Radient transcription "
+                "and cannot fall back to a BYOK provider."
+            ),
+        )
     if row.executor == "radient":
         return await _transcribe_radient(
             audio,
@@ -546,6 +651,8 @@ async def transcribe_with_backend(
             config_root=config_root,
             store=store,
             transport=radient_transport,
+            voice_lock=voice_lock,
+            attended_composer=attended_composer,
         )
     if row.executor == "cascade":
         return await _transcribe_via_cascade(
@@ -557,6 +664,7 @@ async def transcribe_with_backend(
             cleanup=cleanup,
             config_root=config_root,
             store=store,
+            voice_lock=voice_lock,
         )
     raise SttBackendUnavailable(
         "This voice path is not available here.", path=key, reason=row.reason
