@@ -1079,6 +1079,13 @@ no inbox or the store cannot be read. One fingerprint per scan tick over
 `notifications.db` and its `-wal` wakes that stream, so a write from any process
 reaches the phone within one scan interval without a second timer.
 
+## Voice Lock profiles (`GET /api/voice-profiles`, `POST /api/voice-profiles/{id}/samples`)
+
+Mobile dictation (`POST /api/transcribe`) runs against the operator's Radient Voice Lock profile (`stt.voice_lock.*`), but phone microphones have different acoustic signatures than desktop microphones. The relay advertises `capabilities.voice_profiles = 1` on the list frame and exposes two thin, personal-OAuth-only routes so mobile clients can inspect enrollment status and add phone-microphone calibration samples:
+
+- **`GET /api/voice-profiles`** → `{profiles, voice_lock: {mode, profile_id, sensitivity}, max_samples_per_profile}`. Strictly person-scoped (uses `resolve_radient_oauth_access`; org API keys and signed-out sessions return `403 {code: "personal_auth_required"}`, and non-canonical hubs without opt-in return `400 {code: "personal_auth_required"}`).
+- **`POST /api/voice-profiles/{profile_id}/samples`** → `{profile}`. Validates `profile_id` against `^[A-Za-z0-9_-]{1,128}$` (`400 invalid_profile_id`), parses one multipart audio part (`audio` or `file`) strictly in bounded RAM up to 10 MiB (`413 payload_too_large`, zero `/tmp` rollover per RFC §5.2 B4), validates the normalized MIME type against `STT_MIME_ALLOWLIST` (`422 unsupported_media_type`), and forwards to Radient with personal OAuth. Upstream Radient `APIError`s preserve passthrough statuses and promote enrollment quality reasons (`enrollment_too_short`, `enrollment_low_snr`, `enrollment_clipped`, `enrollment_multi_speaker_detected`, `sample_limit_reached`, `voice_profile_not_found`, `personal_auth_required`, `isolation_unavailable`) into `{error, code}`.
+
 ## Failure modes and rules
 
 - **Daemon down, TUI up**: the TUI is unaffected; the record sits unpublished
