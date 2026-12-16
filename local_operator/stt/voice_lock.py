@@ -372,28 +372,47 @@ def resolve_voice_lock_config(
 ) -> VoiceLockConfig:
     """Overlay explicit per-request Voice Lock form fields onto ``base``.
 
-    Empty/absent overrides keep ``base``'s value; invalid non-empty overrides
-    raise :class:`InvalidVoiceLockConfig` (mapped to HTTP 422 by routes).
+    Enforces RFC §5.3 pairing semantics on explicit per-request overrides:
+    * An explicit ``profile_id`` with omitted/blank ``mode`` implies
+      ``effective_mode = "voiceprint"``.
+    * Explicit ``profile_id`` or ``sensitivity`` paired with
+      ``effective_mode != "voiceprint"`` raises :class:`InvalidVoiceLockConfig`
+      (mapped to HTTP 422 by routes).
+    * Persisted ``base.profile_id`` / ``base.sensitivity`` stay harmless when
+      ``base.mode == "off"`` and no per-request overrides are passed.
     """
-    effective_mode = (
-        resolve_voice_lock_mode(mode, allow_none_alias=True)
-        if mode is not None and str(mode).strip()
-        else base.mode
-    )
-    effective_profile = (
-        resolve_voice_lock_profile_id(profile_id)
-        if profile_id is not None and str(profile_id).strip()
-        else base.profile_id
-    )
-    effective_sensitivity = (
-        resolve_voice_lock_sensitivity(sensitivity)
-        if sensitivity is not None and str(sensitivity).strip()
-        else base.sensitivity
-    )
+    has_mode = mode is not None and bool(str(mode).strip())
+    has_profile = profile_id is not None and bool(str(profile_id).strip())
+    has_sensitivity = sensitivity is not None and bool(str(sensitivity).strip())
+    has_fail_mode = fail_mode is not None and bool(str(fail_mode).strip())
+
+    if has_mode:
+        effective_mode = resolve_voice_lock_mode(mode, allow_none_alias=True)
+    elif has_profile:
+        effective_mode = "voiceprint"
+    else:
+        effective_mode = base.mode
+
+    if has_profile:
+        effective_profile = resolve_voice_lock_profile_id(profile_id)
+        if effective_mode != "voiceprint":
+            raise InvalidVoiceLockConfig(
+                "voice_profile_id may only be paired with speaker_isolation='voiceprint'."
+            )
+    else:
+        effective_profile = base.profile_id
+
+    if has_sensitivity:
+        effective_sensitivity = resolve_voice_lock_sensitivity(sensitivity)
+        if effective_mode != "voiceprint":
+            raise InvalidVoiceLockConfig(
+                "isolation_sensitivity is only valid when speaker_isolation='voiceprint'."
+            )
+    else:
+        effective_sensitivity = base.sensitivity
+
     effective_fail_mode = (
-        resolve_voice_lock_fail_mode(fail_mode)
-        if fail_mode is not None and str(fail_mode).strip()
-        else base.fail_mode
+        resolve_voice_lock_fail_mode(fail_mode) if has_fail_mode else base.fail_mode
     )
     return VoiceLockConfig(
         mode=effective_mode,

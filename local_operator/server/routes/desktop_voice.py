@@ -696,9 +696,11 @@ async def _transcribe(
     ``emit_voice_spend`` with the session id.
     """
     from local_operator.stt.cascade import SttUnavailable, transcribe_audio
+    from local_operator.stt.voice_lock import configured_voice_lock
 
     mime, path = await _save_upload(file)
     upload_bytes = path.stat().st_size
+    voice_lock = configured_voice_lock(config_manager)
     try:
         try:
             outcome = await transcribe_audio(
@@ -709,6 +711,11 @@ async def _transcribe(
                 correlation_session_id=session_id,
                 include_groq=True,
                 only=only,
+                voice_lock=voice_lock,
+                # Desktop Voice Mode admits transcripts directly to the agent
+                # without a composer review box, so degraded unfiltered
+                # passthrough is never permitted (RFC §10.1 / B3).
+                attended_composer=False,
             )
         except SttUnavailable as exc:
             # Read only now that something failed: the success path pays nothing.
@@ -735,6 +742,14 @@ async def _transcribe(
             )
             if limited is not None:
                 raise limited from None
+            if exc.code:
+                raise _refuse(
+                    exc.status_code or 502,
+                    exc.code,
+                    _wv.stt_unavailable(
+                        reason=redact_provider_text(exc.detail or str(exc), secrets)
+                    ),
+                ) from None
             if not exc.attempts:
                 # A pinned walk's message IS the pinned rung's own gap ("No
                 # ElevenLabs API key is stored."); ``resolution.reason`` is the

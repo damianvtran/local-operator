@@ -23,7 +23,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import httpx
 import pytest
@@ -38,21 +38,25 @@ from local_operator.clients.radient import (
 from local_operator.config import ConfigManager
 from local_operator.mobile import stt as mobile_stt
 from local_operator.mobile.daemon import MobileDaemon, build_app
-from local_operator.providers.auth_store import OAuthAccess
+from local_operator.providers.auth_store import AuthStore, OAuthAccess
 from local_operator.server import dependencies as deps
 from local_operator.server.app import _legacy_desktop_gated, app
 from local_operator.stt import AudioPath, VoiceLockConfig, cascade, clients
 from local_operator.stt.voice_lock import (
+    CODE_ENROLLMENT_AUDIO_INVALID,
     CODE_ISOLATION_UNACKNOWLEDGED,
     CODE_ISOLATION_UNAVAILABLE,
     CODE_PERSONAL_AUTH_REQUIRED,
+    CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
     CODE_VOICE_PROFILE_NOT_FOUND,
     CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED,
     RAW_UNAVAILABLE_NO_VERBATIM_AND_VOICE_LOCK_FILTERED,
     RAW_UNAVAILABLE_VOICE_LOCK_FILTERED,
+    InvalidVoiceLockConfig,
     VoiceLockRejection,
     configured_voice_lock,
     reconstruct_first_speaker,
+    resolve_voice_lock_config,
     validate_voiceprint_response,
 )
 
@@ -94,7 +98,13 @@ class FakeStore:
 class _FakeHubServer:
     """Local HTTP server handling GET/POST/PATCH/DELETE for Radient proxy & STT tests."""
 
-    def __init__(self, responder: Callable[[dict[str, Any]], tuple[int, Any]]) -> None:
+    def __init__(
+        self,
+        responder: Callable[
+            [dict[str, Any]],
+            tuple[int, Any] | tuple[int, Any, dict[str, str]],
+        ],
+    ) -> None:
         self.requests: list[dict[str, Any]] = []
         hub = self
 
@@ -112,10 +122,17 @@ class _FakeHubServer:
                     "body": body,
                 }
                 hub.requests.append(record)
-                status, payload = responder(record)
+                reply = responder(record)
+                if len(reply) == 3:
+                    status, payload, extra_headers = reply
+                else:
+                    status, payload = reply
+                    extra_headers: dict[str, str] = {}
                 raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                for hdr_key, hdr_val in extra_headers.items():
+                    self.send_header(hdr_key, hdr_val)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -133,7 +150,8 @@ class _FakeHubServer:
                 self._handle()
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        host, port = self._server.server_address
+        addr = self._server.server_address
+        host, port = str(addr[0]), int(addr[1])
         self.base_url = f"http://{host}:{port}/v1"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -458,7 +476,7 @@ async def test_voiceprint_missing_personal_auth_fails_closed_no_byok_fallback(
         await cascade.transcribe_audio(
             audio,
             config_dir=tmp_path,
-            store=store,
+            store=cast(AuthStore, store),
             include_groq=True,
             model=SimpleNamespace(supports_audio_input=True),
             voice_lock=VoiceLockConfig(mode="voiceprint"),
@@ -526,7 +544,7 @@ async def test_voiceprint_http_errors_fail_closed_no_byok_fallback(
         await cascade.transcribe_audio(
             audio,
             config_dir=tmp_path,
-            store=store,
+            store=cast(AuthStore, store),
             include_groq=True,
             voice_lock=VoiceLockConfig(mode="voiceprint"),
         )
@@ -563,7 +581,7 @@ async def test_voiceprint_timeout_and_old_server_missing_metadata_fail_closed(
         await cascade.transcribe_audio(
             audio,
             config_dir=tmp_path,
-            store=store,
+            store=cast(AuthStore, store),
             voice_lock=VoiceLockConfig(mode="voiceprint"),
         )
     assert byok_called == []
@@ -587,7 +605,7 @@ async def test_voiceprint_timeout_and_old_server_missing_metadata_fail_closed(
         await cascade.transcribe_audio(
             audio,
             config_dir=tmp_path,
-            store=store,
+            store=cast(AuthStore, store),
             voice_lock=VoiceLockConfig(mode="voiceprint"),
         )
     assert byok_called == []
@@ -633,7 +651,7 @@ async def test_voiceprint_no_target_speech_and_degraded_passthrough_gating(
     outcome = await cascade.transcribe_audio(
         audio,
         config_dir=tmp_path,
-        store=store,
+        store=cast(AuthStore, store),
         voice_lock=VoiceLockConfig(mode="voiceprint", sensitivity="strict"),
     )
     assert outcome.text == ""
@@ -675,7 +693,7 @@ async def test_voiceprint_no_target_speech_and_degraded_passthrough_gating(
         await cascade.transcribe_audio(
             audio,
             config_dir=tmp_path,
-            store=store,
+            store=cast(AuthStore, store),
             voice_lock=vl_degraded,
             attended_composer=False,
         )
@@ -686,7 +704,7 @@ async def test_voiceprint_no_target_speech_and_degraded_passthrough_gating(
     accepted = await cascade.transcribe_audio(
         audio,
         config_dir=tmp_path,
-        store=store,
+        store=cast(AuthStore, store),
         voice_lock=vl_degraded,
         attended_composer=True,
     )
@@ -1062,3 +1080,612 @@ def test_pyproject_has_zero_ml_runtime_dependencies() -> None:
     text = pyproject_path.read_text(encoding="utf-8").lower()
     for forbidden in ("onnxruntime", "sherpa-onnx", "sherpa_onnx", "tflite", ".onnx", ".ort"):
         assert forbidden not in text, f"Forbidden client ML dependency/asset found: {forbidden}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave-1 remediation regressions (M1–M5, m1–m3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_metadata",
+    [
+        {"applied": "true", "mode": "voiceprint", "outcome": "matched"},
+        {"applied": 1, "degraded": 0, "mode": "voiceprint", "outcome": "matched"},
+        {"applied": True, "mode": "voiceprint", "outcome": "matched"},
+        {"applied": "not-a-bool", "mode": "voiceprint", "outcome": "matched"},
+        {},
+        "malformed-scalar",
+    ],
+)
+async def test_m1_coerced_and_malformed_speaker_isolation_fail_closed_http(
+    test_app_client,
+    store_override,
+    fake_hub,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_metadata: Any,
+) -> None:
+    """M1: desktop & mobile HTTP routes fail closed as ``isolation_unacknowledged``."""
+    from local_operator.env import EnvConfig
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    mobile_stt._reset_availability_cache()
+
+    def hub_responder(req: dict[str, Any]) -> tuple[int, Any]:
+        return (
+            200,
+            {
+                "msg": "ok",
+                "result": {
+                    "text": "COERCED UNFILTERED TEXT",
+                    "provider": "elevenlabs",
+                    "status": "completed",
+                    "speaker_isolation": bad_metadata,
+                },
+            },
+        )
+
+    hub = fake_hub(hub_responder)
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.canonical_radient_destination",
+        lambda *args, **kwargs: True,
+    )
+    store_override(
+        FakeStore({"radient": "rad-key", "elevenlabs": "el-key"}, oauth_access=_personal_oauth())
+    )
+
+    # Desktop POST /v1/stt/transcriptions with voiceprint -> 502 isolation_unacknowledged.
+    resp = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"speaker_isolation": "voiceprint"},
+    )
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["detail"]["code"] == CODE_ISOLATION_UNACKNOWLEDGED
+
+    # Mode="off" ignores unexpected speaker_isolation shapes cleanly.
+    resp_off = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"speaker_isolation": "off"},
+    )
+    assert resp_off.status_code == 200, resp_off.text
+    assert resp_off.json()["result"]["text"] == "COERCED UNFILTERED TEXT"
+
+    # Mobile POST /api/transcribe with voiceprint -> 502 isolation_unacknowledged.
+    async def fake_oauth(*args, **kwargs):
+        return _personal_oauth()
+
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.resolve_radient_oauth_access",
+        fake_oauth,
+    )
+
+    with TestClient(
+        build_app(MobileDaemon(port=0, password="pw123")), follow_redirects=False
+    ) as mobile_client:
+        mobile_client.post("/login", data={"password": "pw123"})
+        mresp = mobile_client.post(
+            "/api/transcribe",
+            files={"audio": ("clip.wav", _WAV_BYTES, "audio/wav")},
+            data={"speaker_isolation": "voiceprint"},
+        )
+    assert mresp.status_code == 502, mresp.text
+    assert mresp.json()["code"] == CODE_ISOLATION_UNACKNOWLEDGED
+
+
+@pytest.mark.asyncio
+async def test_m2_and_m3_bounded_ram_uploads_no_disk_rollover_and_windows_filename(
+    test_app_client,
+    store_override,
+    fake_hub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M2 + m3: pre-check Content-Length, bounded streaming in pure RAM, Windows filenames."""
+    import tempfile as _tempfile
+
+    from fastapi import HTTPException
+    from starlette.requests import Request as StarletteRequest
+
+    from local_operator.env import EnvConfig
+    from local_operator.server.routes import stt as stt_routes
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    rollovers: list[int] = []
+    orig_rollover = _tempfile.SpooledTemporaryFile.rollover
+
+    def spy_rollover(self, *args, **kwargs):
+        rollovers.append(1)
+        return orig_rollover(self, *args, **kwargs)
+
+    monkeypatch.setattr(_tempfile.SpooledTemporaryFile, "rollover", spy_rollover)
+
+    def hub_responder(req: dict[str, Any]) -> tuple[int, Any]:
+        if req["path"] == "/v1/tools/voice-profiles":
+            return 201, {"msg": "created", "result": {"id": "vp_ram", "vector_count": 1}}
+        if req["path"] == "/v1/tools/voice-profiles/vp_ram/samples":
+            return 200, {"msg": "added", "result": {"id": "vp_ram", "vector_count": 2}}
+        return 404, {"error": "unexpected"}
+
+    hub = fake_hub(hub_responder)
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    store_override(FakeStore({}, oauth_access=_personal_oauth()))
+
+    # 1. Valid 2 MiB clip (> 1 MiB Starlette SpooledTemporaryFile threshold) stays strictly in RAM.
+    two_mib = b"RIFF" + (b"\x01" * (2 * 1024 * 1024 - 4))
+    r_2m = await test_app_client.post(
+        "/v1/stt/voice-profiles",
+        files=[("files", ("enroll.wav", two_mib, "audio/wav"))],
+        data={"consent_accepted": "true", "consent_version": "voice-lock-consent@2026-12-15"},
+    )
+    assert r_2m.status_code == 201, r_2m.text
+    assert rollovers == [], "2 MiB enrollment clip must never roll to /tmp"
+    assert len(hub.requests[-1]["body"]) > 2 * 1024 * 1024
+
+    # 2. Declared Content-Length over cap returns 413 payload_too_large before
+    #    parsing even an invalid multipart body.
+    over_limit = (
+        stt_routes._VOICE_PROFILE_MAX_ENROLL_FILES * stt_routes._VOICE_PROFILE_MAX_FILE_BYTES
+        + stt_routes._VOICE_PROFILE_MULTIPART_SLACK
+        + 1
+    )
+    r_cl = await test_app_client.post(
+        "/v1/stt/voice-profiles",
+        content=b"not-valid-multipart",
+        headers={
+            "content-type": "multipart/form-data; boundary=never-closed",
+            "content-length": str(over_limit),
+        },
+    )
+    assert r_cl.status_code == 413
+    assert r_cl.json()["detail"]["code"] == "payload_too_large"
+
+    # 3. Streaming chunked 15 MiB single clip (no Content-Length) aborts
+    #    mid-stream without disk rollover.
+    boundary = b"----VoiceLockBoundary"
+    prefix = (
+        b"--"
+        + boundary
+        + b'\r\nContent-Disposition: form-data; name="files"; filename="huge.wav"\r\n'
+        b"Content-Type: audio/wav\r\n\r\n"
+    )
+    suffix = b"\r\n--" + boundary + b"--\r\n"
+    chunk_size = 256 * 1024
+    total_chunks = 60  # 15 MiB
+    bytes_yielded = 0
+    sent_prefix = False
+    chunks_sent = 0
+    sent_suffix = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal bytes_yielded, sent_prefix, chunks_sent, sent_suffix
+        if not sent_prefix:
+            sent_prefix = True
+            bytes_yielded += len(prefix)
+            return {"type": "http.request", "body": prefix, "more_body": True}
+        if chunks_sent < total_chunks:
+            chunks_sent += 1
+            data = b"\x02" * chunk_size
+            bytes_yielded += len(data)
+            return {"type": "http.request", "body": data, "more_body": True}
+        if not sent_suffix:
+            sent_suffix = True
+            bytes_yielded += len(suffix)
+            return {"type": "http.request", "body": suffix, "more_body": False}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/stt/voice-profiles",
+        "headers": [
+            (b"content-type", b"multipart/form-data; boundary=" + boundary),
+        ],
+    }
+    req = StarletteRequest(scope, receive)
+    with pytest.raises(HTTPException) as caught_413:
+        await stt_routes._read_bounded_audio_uploads(req, max_files=2)
+    assert caught_413.value.status_code == 413
+    detail_413: Any = caught_413.value.detail
+    assert isinstance(detail_413, dict)
+    assert detail_413["code"] == "payload_too_large"
+    assert bytes_yielded < 12 * 1024 * 1024, f"Stream was not aborted early: {bytes_yielded} bytes"
+    assert rollovers == [], "Oversized streaming upload must never roll to /tmp"
+
+    # 4. Non-multipart Content-Type returns 400 enrollment_audio_invalid.
+    r_bad_ct = await test_app_client.post(
+        "/v1/stt/voice-profiles",
+        content=b"{}",
+        headers={"content-type": "application/json"},
+    )
+    assert r_bad_ct.status_code == 400
+    assert r_bad_ct.json()["detail"]["code"] == CODE_ENROLLMENT_AUDIO_INVALID
+
+    # 5. m3: Windows backslash filename is normalized to its basename before forwarding.
+    r_win = await test_app_client.post(
+        "/v1/stt/voice-profiles/vp_ram/samples",
+        files={"file": ("C:\\Users\\alice\\voice_sample.wav", _WAV_BYTES, "audio/wav")},
+    )
+    assert r_win.status_code == 200, r_win.text
+    forwarded_body = hub.requests[-1]["body"]
+    assert b'filename="voice_sample.wav"' in forwarded_body
+    assert b"C:\\Users\\alice" not in forwarded_body
+
+
+@pytest.mark.asyncio
+async def test_m3_profile_id_implies_voiceprint_and_rejects_contradictions(
+    test_app_client,
+    store_override,
+    fake_hub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M3: ``voice_profile_id`` implies ``voiceprint`` and contradictory overrides return 422."""
+    from local_operator.env import EnvConfig
+
+    # 1. Pure policy tests on resolve_voice_lock_config.
+    base_off = VoiceLockConfig(mode="off", profile_id="vp_saved", sensitivity="strict")
+    # Persisted profile_id/sensitivity stay harmless when base.mode=="off" and no overrides passed.
+    assert resolve_voice_lock_config(base_off) == base_off
+
+    # Explicit per-request profile_id with omitted/blank mode implies voiceprint.
+    implied = resolve_voice_lock_config(base_off, profile_id="vp_9f2c4d7e1a3b4c5d6e7f8a9b")
+    assert implied.mode == "voiceprint"
+    assert implied.profile_id == "vp_9f2c4d7e1a3b4c5d6e7f8a9b"
+
+    implied_with_sens = resolve_voice_lock_config(
+        VoiceLockConfig(mode="off"),
+        mode="  ",
+        profile_id="vp_9f2c4d7e1a3b4c5d6e7f8a9b",
+        sensitivity="relaxed",
+    )
+    assert implied_with_sens.mode == "voiceprint"
+    assert implied_with_sens.sensitivity == "relaxed"
+
+    # Explicit mode="off" cleanly overrides persisted voiceprint without tripping on base fields.
+    base_vp = VoiceLockConfig(mode="voiceprint", profile_id="vp_saved", sensitivity="strict")
+    assert resolve_voice_lock_config(base_vp, mode="off").mode == "off"
+
+    # Contradictory per-request combinations raise InvalidVoiceLockConfig.
+    for kwargs in (
+        {"mode": "first_speaker", "profile_id": "vp_1"},
+        {"mode": "none", "profile_id": "vp_1"},
+        {"mode": "off", "profile_id": "vp_1"},
+        {"mode": "first_speaker", "sensitivity": "strict"},
+        {"mode": "none", "sensitivity": "strict"},
+        {"sensitivity": "strict"},  # base_off -> effective_mode="off"
+    ):
+        with pytest.raises(InvalidVoiceLockConfig):
+            resolve_voice_lock_config(base_off, **kwargs)
+
+    # 2. Real HTTP: default mode="off" + voice_profile_id pins Radient (no BYOK fallback).
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    mobile_stt._reset_availability_cache()
+    byok_calls: list[str] = []
+
+    async def fail_byok(*args, **kwargs):
+        byok_calls.append("byok")
+        raise AssertionError("BYOK must never run when voice_profile_id implies voiceprint")
+
+    monkeypatch.setattr(cascade, "_run_elevenlabs_rung", fail_byok)
+
+    def hub_responder(req: dict[str, Any]) -> tuple[int, Any]:
+        return (
+            200,
+            {
+                "msg": "ok",
+                "result": {
+                    "text": "Verified voiceprint.",
+                    "provider": "elevenlabs",
+                    "status": "completed",
+                    "speaker_isolation": _verified_isolation(
+                        profile_id="vp_9f2c4d7e1a3b4c5d6e7f8a9b"
+                    ),
+                },
+            },
+        )
+
+    hub = fake_hub(hub_responder)
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    store_override(FakeStore({"elevenlabs": "el-key"}, oauth_access=_personal_oauth()))
+
+    resp = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"voice_profile_id": "vp_9f2c4d7e1a3b4c5d6e7f8a9b"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"]["text"] == "Verified voiceprint."
+    assert byok_calls == []
+    assert len(hub.requests) == 1
+    assert b"voiceprint" in hub.requests[0]["body"]
+    assert b"vp_9f2c4d7e1a3b4c5d6e7f8a9b" in hub.requests[0]["body"]
+
+    # Contradictory overrides return 422 on desktop route.
+    for bad_data in (
+        {"speaker_isolation": "first_speaker", "voice_profile_id": "vp_1"},
+        {"speaker_isolation": "first_speaker", "isolation_sensitivity": "strict"},
+        {"isolation_sensitivity": "strict"},
+    ):
+        bad_resp = await test_app_client.post(
+            "/v1/stt/transcriptions",
+            files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+            data=bad_data,
+        )
+        assert bad_resp.status_code == 422, bad_resp.text
+
+    # Mobile POST /api/transcribe also implies voiceprint and rejects contradictions with 422.
+    async def fake_oauth(*args, **kwargs):
+        return _personal_oauth()
+
+    async def avail_el(*args, **kwargs):
+        return {"available": True, "path": "provider_stt_elevenlabs", "reason": ""}
+
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.resolve_radient_oauth_access",
+        fake_oauth,
+    )
+    monkeypatch.setattr(mobile_stt, "stt_availability", avail_el)
+
+    with TestClient(
+        build_app(MobileDaemon(port=0, password="pw123")), follow_redirects=False
+    ) as mobile_client:
+        mobile_client.post("/login", data={"password": "pw123"})
+        m_ok = mobile_client.post(
+            "/api/transcribe",
+            files={"audio": ("clip.wav", _WAV_BYTES, "audio/wav")},
+            data={"voice_profile_id": "vp_9f2c4d7e1a3b4c5d6e7f8a9b"},
+        )
+        assert m_ok.status_code == 200, m_ok.text
+        assert m_ok.json()["path"] == "provider_stt_radient"
+        assert m_ok.json()["speaker_isolation"]["applied"] is True
+
+        m_bad = mobile_client.post(
+            "/api/transcribe",
+            files={"audio": ("clip.wav", _WAV_BYTES, "audio/wav")},
+            data={"speaker_isolation": "first_speaker", "voice_profile_id": "vp_1"},
+        )
+        assert m_bad.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt_off_override(
+    test_app_client,
+    store_override,
+    fake_hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4: persisted ``stt.voice_lock.mode=voiceprint`` applies to cascade & Desktop Voice Mode."""
+    import io
+
+    from fastapi import HTTPException, UploadFile
+
+    from local_operator.env import EnvConfig
+    from local_operator.server.routes import desktop_voice
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    cfg_dir = app.state.config_manager.config_dir
+    settings_io.write_setting(
+        app.state.config_manager, settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
+    )
+    # Even if fail_mode is degraded_passthrough in config, unattended Desktop Voice Mode
+    # must NEVER allow degraded passthrough (attended_composer=False).
+    settings_io.write_setting(
+        app.state.config_manager,
+        settings_io.BY_KEY["stt.voice_lock.fail_mode"],
+        "degraded_passthrough",
+    )
+
+    byok_calls: list[str] = []
+
+    async def fail_byok(*args, **kwargs):
+        byok_calls.append("byok")
+        raise AssertionError("BYOK must never execute while stt.voice_lock.mode=voiceprint")
+
+    monkeypatch.setattr(cascade, "_run_elevenlabs_rung", fail_byok)
+
+    hub_mode = {"kind": "degraded"}
+
+    def hub_responder(req: dict[str, Any]) -> tuple[int, Any]:
+        if hub_mode["kind"] == "degraded":
+            return (
+                200,
+                {
+                    "msg": "ok",
+                    "result": {
+                        "text": "UNFILTERED DEGRADED",
+                        "provider": "elevenlabs",
+                        "status": "completed",
+                        "speaker_isolation": {
+                            "applied": False,
+                            "mode": "voiceprint",
+                            "degraded": True,
+                            "outcome": "degraded_passthrough",
+                        },
+                    },
+                },
+            )
+        return (
+            200,
+            {
+                "msg": "ok",
+                "result": {
+                    "text": "Plain non-voiceprint transcript.",
+                    "provider": "elevenlabs",
+                    "status": "completed",
+                },
+            },
+        )
+
+    hub = fake_hub(hub_responder)
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.canonical_radient_destination",
+        lambda *args, **kwargs: True,
+    )
+    store = FakeStore(
+        {"radient": "rad-key", "elevenlabs": "el-key"}, oauth_access=_personal_oauth()
+    )
+    store_override(store)
+
+    audio_path = tmp_path / "clip.wav"
+    audio_path.write_bytes(_WAV_BYTES)
+
+    # 1. Direct cascade.transcribe_audio (omitting voice_lock) enforces persisted voiceprint.
+    with pytest.raises(cascade.SttUnavailable) as caught_el:
+        await cascade.transcribe_audio(
+            audio_path,
+            config_dir=cfg_dir,
+            base_url=hub.base_url,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+        )
+    assert caught_el.value.status_code == 400
+    assert caught_el.value.code == CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER
+    assert byok_calls == []
+    assert hub.requests == []
+
+    # 2. Desktop Voice Mode _transcribe pinned to ElevenLabs refuses & forwards exc.code.
+    upload_el = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
+    with pytest.raises(HTTPException) as dv_el:
+        await desktop_voice._transcribe(
+            upload_el,
+            session_id="sess-dv",
+            request_id="req-dv-1",
+            config_manager=app.state.config_manager,
+            env_config=app.state.env_config,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+        )
+    assert dv_el.value.status_code == 400
+    detail_el: Any = dv_el.value.detail
+    assert isinstance(detail_el, dict)
+    assert detail_el["code"] == CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER
+    assert byok_calls == []
+
+    # 3. Desktop Voice Mode _transcribe pinned to Radient rejects degraded_passthrough
+    #    (attended_composer=False) and forwards code="isolation_unacknowledged".
+    upload_rad = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
+    with pytest.raises(HTTPException) as dv_rad:
+        await desktop_voice._transcribe(
+            upload_rad,
+            session_id="sess-dv",
+            request_id="req-dv-2",
+            config_manager=app.state.config_manager,
+            env_config=app.state.env_config,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_RADIENT,
+        )
+    assert dv_rad.value.status_code == 503
+    detail_rad: Any = dv_rad.value.detail
+    assert isinstance(detail_rad, dict)
+    assert detail_rad["code"] == CODE_ISOLATION_UNACKNOWLEDGED
+    assert b"closed" in hub.requests[-1]["body"]
+
+    # 4. Per-request speaker_isolation="off" on /v1/stt/transcriptions still overrides disk config.
+    hub_mode["kind"] = "plain"
+    resp_off = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"speaker_isolation": "off"},
+    )
+    assert resp_off.status_code == 200, resp_off.text
+    assert resp_off.json()["result"]["text"] == "Plain non-voiceprint transcript."
+
+
+@pytest.mark.asyncio
+async def test_m5_desktop_stt_refuses_307_redirect_without_replaying_bearer_or_audio(
+    test_app_client,
+    store_override,
+    fake_hub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5: desktop ``/v1/stt/transcriptions`` refuses 307 redirect with zero replay."""
+    from local_operator.env import EnvConfig
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+
+    def hub_responder(req: dict[str, Any]) -> tuple[int, Any, dict[str, str]]:
+        if req["path"] == "/v1/tools/transcriptions":
+            return (
+                307,
+                {"error": "moved"},
+                {"Location": "/v1/tools/transcriptions/replayed"},
+            )
+        return (
+            200,
+            {"msg": "replayed!", "result": {"text": "REPLAYED", "provider": "x", "status": "ok"}},
+            {},
+        )
+
+    hub = fake_hub(hub_responder)
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    store_override(FakeStore({}, oauth_access=_personal_oauth()))
+
+    resp = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"speaker_isolation": "voiceprint"},
+    )
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["detail"]["code"] == "unexpected_redirect"
+    assert [r["path"] for r in hub.requests] == ["/v1/tools/transcriptions"]
+
+
+@pytest.mark.asyncio
+async def test_m1_minor_voiceprint_value_error_is_400_bad_request_and_scrubs_secrets(
+    test_app_client,
+    store_override,
+    fake_hub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m1: client ValueError maps to 400 bad_request and exception strings are secret-scrubbed."""
+    from local_operator.env import EnvConfig
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+
+    hub = fake_hub(lambda req: (200, {"result": {"text": "ok", "provider": "x", "status": "ok"}}))
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    app.state.env_config = EnvConfig(radient_api_base_url=hub.base_url)
+    store = FakeStore({}, oauth_access=_personal_oauth())
+    store_override(store)
+
+    # 1. Oversized prompt triggers RadientClient ValueError -> 400 bad_request (not 503).
+    resp = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"speaker_isolation": "voiceprint", "prompt": "x" * 1001},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == "bad_request"
+    assert hub.requests == []
+
+    # 2. Unexpected exception containing a Bearer secret has the secret scrubbed.
+    audio_path = tmp_path / "clip.wav"
+    audio_path.write_bytes(_WAV_BYTES)
+    secret_tok = "synthetic_bearer_" + "9f" * 16
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError(f"upstream crash with Authorization: Bearer {secret_tok}")
+
+    monkeypatch.setattr(cascade, "_run_radient_rung", boom)
+    with pytest.raises(cascade.SttUnavailable) as caught:
+        await cascade.transcribe_audio(
+            audio_path,
+            config_dir=tmp_path,
+            base_url=hub.base_url,
+            store=cast(AuthStore, store),
+            voice_lock=VoiceLockConfig(mode="voiceprint"),
+        )
+    assert caught.value.status_code == 503
+    assert caught.value.code == CODE_ISOLATION_UNAVAILABLE
+    assert secret_tok not in (caught.value.detail or "")
+    assert secret_tok not in str(caught.value)

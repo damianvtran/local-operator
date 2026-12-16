@@ -24,6 +24,7 @@ family when they want the cascade.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import math
@@ -32,7 +33,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, NoReturn, Optional
 
 from fastapi import (
     APIRouter,
@@ -369,8 +370,12 @@ async def create_stt_transcription_endpoint(
         # scope stays as it was (QA round 1, Q4).
         "correlation_session_id": str(session_id or "") or None,
     }
+    # Always pass ``effective_voice_lock`` explicitly (including per-request
+    # ``mode="off"`` overrides) so ``cascade.transcribe_audio`` does not
+    # re-read persisted ``stt.voice_lock.*`` settings from disk and ignore the
+    # caller's override.
+    transcribe_kwargs["voice_lock"] = effective_voice_lock
     if effective_voice_lock.mode != "off":
-        transcribe_kwargs["voice_lock"] = effective_voice_lock
         # Only an attended composer call (``composer=true``) may ever opt into
         # degraded unfiltered passthrough (RFC §10.1 / B3).
         transcribe_kwargs["attended_composer"] = bool(composer)
@@ -514,7 +519,46 @@ async def create_stt_transcription_endpoint(
 #: Per-file memory ceiling matching ``agent-server``'s 10 MiB enrollment cap.
 _VOICE_PROFILE_MAX_FILE_BYTES = 10 * 1024 * 1024
 _VOICE_PROFILE_MAX_ENROLL_FILES = 2
+#: Multipart framing/field overhead slack above the per-file audio budget.
+_VOICE_PROFILE_MULTIPART_SLACK = 256 * 1024
 _VOICE_PROFILE_PASSTHROUGH_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422, 429, 503})
+
+
+class _VoiceProfileBodyTooLarge(Exception):
+    """Raised when a voice-profile multipart upload exceeds the RAM ceiling."""
+
+
+def _voice_profile_too_large() -> HTTPException:
+    return HTTPException(
+        status_code=HTTP_413_CONTENT_TOO_LARGE,
+        detail=_wm.media_refusal(error="Audio file exceeds the 10 MiB limit.").envelope(
+            code="payload_too_large"
+        ),
+    )
+
+
+class _BoundedMemoryFile(io.BytesIO):
+    """Strict in-memory buffer for voice-profile audio clips (RFC §5.2 B4).
+
+    Biometric enrollment clips up to 10 MiB must never roll over to ``/tmp``.
+    Setting ``_rolled = False`` and ``_max_size = 0`` keeps Starlette's
+    ``UploadFile._in_memory`` true (zero temp files, zero threadpool rollover)
+    and aborts immediately if any single file exceeds ``max_bytes``.
+    """
+
+    _rolled = False
+    _max_size = 0
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._limit = max_bytes
+
+    def write(self, b: Any) -> int:
+        with memoryview(b) as view:
+            nbytes = view.nbytes
+        if self.tell() + nbytes > self._limit:
+            raise _VoiceProfileBodyTooLarge
+        return super().write(b)
 
 
 async def _voice_lock_radient_client(
@@ -572,7 +616,7 @@ def _upstream_error_message(exc: APIError) -> str:
     return str(exc)
 
 
-def _raise_voice_profile_api_error(exc: APIError) -> None:
+def _raise_voice_profile_api_error(exc: APIError) -> NoReturn:
     """Map an upstream Radient voice-profile ``APIError`` onto an ``HTTPException``."""
     code = extract_radient_error_code(exc)
     raw_status = exc.status_code
@@ -598,20 +642,82 @@ async def _read_bounded_audio_uploads(
     *,
     max_files: int,
 ) -> tuple[dict[str, str], list[tuple[str, bytes, str]]]:
-    """Read multipart form fields and 1..``max_files`` audio clips strictly in bounded RAM."""
-    form = await request.form()
-    fields: dict[str, str] = {}
-    uploads: list[StarletteUploadFile] = []
-    for key, value in form.multi_items():
-        if isinstance(value, StarletteUploadFile):
-            if key in ("files", "file") or value.filename:
-                uploads.append(value)
-            else:
-                await value.close()
-        else:
-            fields[key] = str(value)
+    """Read multipart form fields and 1..``max_files`` audio clips strictly in bounded RAM.
+
+    Matches ``notification_sounds.py``'s two-layer size ceiling (declared
+    ``Content-Length`` pre-check + counted ``request.stream()`` feeding
+    ``MultiPartParser``) and additionally replaces Starlette's 1 MiB
+    ``SpooledTemporaryFile`` with :class:`_BoundedMemoryFile` so 2–10 MiB
+    biometric enrollment clips never touch ``/tmp``.
+    """
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    limit = max_files * _VOICE_PROFILE_MAX_FILE_BYTES + _VOICE_PROFILE_MULTIPART_SLACK
+    declared = (request.headers.get("content-length") or "").strip()
+    if declared.isdigit() and int(declared) > limit:
+        raise _voice_profile_too_large()
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=_wm.media_refusal(
+                error="Request Content-Type must be multipart/form-data."
+            ).envelope(code=CODE_ENROLLMENT_AUDIO_INVALID),
+        )
+
+    async def counted():  # type: ignore[no-untyped-def]
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise _VoiceProfileBodyTooLarge
+            yield chunk
+
+    class _InMemoryMultiPartParser(MultiPartParser):
+        spool_max_size = _VOICE_PROFILE_MAX_FILE_BYTES + 1
+
+        def on_headers_finished(self) -> None:
+            super().on_headers_finished()
+            upload = self._current_part.file
+            if upload is not None:
+                old_file = upload.file
+                bounded = _BoundedMemoryFile(_VOICE_PROFILE_MAX_FILE_BYTES)
+                upload.file = bounded  # type: ignore[assignment]
+                upload._max_mem_size = 0
+                if self._files_to_close_on_error and self._files_to_close_on_error[-1] is old_file:
+                    self._files_to_close_on_error[-1] = bounded  # type: ignore[assignment]
+                else:
+                    self._files_to_close_on_error.append(bounded)  # type: ignore[arg-type]
+                old_file.close()
+
+    parser = _InMemoryMultiPartParser(
+        request.headers,
+        counted(),
+        max_files=max_files,
+        max_fields=16,
+        max_part_size=65536,
+    )
+    try:
+        form = await parser.parse()
+    except _VoiceProfileBodyTooLarge:
+        raise _voice_profile_too_large() from None
+    except MultiPartException as exc:
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=_wm.media_refusal(error=str(exc) or "Malformed multipart upload.").envelope(
+                code=CODE_ENROLLMENT_AUDIO_INVALID
+            ),
+        ) from None
 
     try:
+        fields: dict[str, str] = {}
+        uploads: list[StarletteUploadFile] = []
+        for key, value in form.multi_items():
+            if isinstance(value, StarletteUploadFile):
+                if key in ("files", "file") or value.filename:
+                    uploads.append(value)
+            else:
+                fields[key] = str(value)
+
         if not uploads:
             raise HTTPException(
                 status_code=HTTP_400_BAD_REQUEST,
@@ -630,12 +736,7 @@ async def _read_bounded_audio_uploads(
         for upload in uploads:
             raw = await upload.read(_VOICE_PROFILE_MAX_FILE_BYTES + 1)
             if len(raw) > _VOICE_PROFILE_MAX_FILE_BYTES:
-                raise HTTPException(
-                    status_code=HTTP_413_CONTENT_TOO_LARGE,
-                    detail=_wm.media_refusal(error="Audio file exceeds the 10 MiB limit.").envelope(
-                        code="payload_too_large"
-                    ),
-                )
+                raise _voice_profile_too_large()
             if len(raw) == 0:
                 raise HTTPException(
                     status_code=HTTP_400_BAD_REQUEST,
@@ -643,15 +744,15 @@ async def _read_bounded_audio_uploads(
                         code=CODE_ENROLLMENT_AUDIO_INVALID
                     ),
                 )
-            filename = os.path.basename(upload.filename or "") or "sample.wav"
+            raw_name = os.path.basename((upload.filename or "").replace("\\", "/"))
+            filename = raw_name if raw_name and raw_name not in (".", "..") else "sample.wav"
             content_type = (upload.content_type or "").split(";", 1)[0].strip() or (
                 "application/octet-stream"
             )
             files.append((filename, raw, content_type))
         return fields, files
     finally:
-        for upload in uploads:
-            await upload.close()
+        await form.close()
 
 
 @router.get(
@@ -672,7 +773,7 @@ async def get_voice_profile_consent_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=200,
-        message="Voice Lock consent disclosure retrieved",
+        message="Voice Lock consent disclosure retrieved",  # i18n: ignore api error message
         result=result,
     )
 
@@ -695,7 +796,7 @@ async def list_voice_profiles_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=200,
-        message="Voice profiles retrieved successfully",
+        message="Voice profiles retrieved successfully",  # i18n: ignore api error message
         result=result,
     )
 
@@ -763,7 +864,7 @@ async def create_voice_profile_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=HTTP_201_CREATED,
-        message="Voice profile created successfully",
+        message="Voice profile created successfully",  # i18n: ignore api error message
         result=result,
     )
 
@@ -799,7 +900,7 @@ async def update_voice_profile_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=200,
-        message="Voice profile updated successfully",
+        message="Voice profile updated successfully",  # i18n: ignore api error message
         result=result,
     )
 
@@ -837,7 +938,7 @@ async def add_voice_profile_sample_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=200,
-        message="Calibration sample added successfully",
+        message="Calibration sample added successfully",  # i18n: ignore api error message
         result=result,
     )
 
@@ -866,7 +967,7 @@ async def delete_voice_profile_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=200,
-        message="Voice profile deleted successfully",
+        message="Voice profile deleted successfully",  # i18n: ignore api error message
         result=result,
     )
 
@@ -905,6 +1006,6 @@ async def test_voice_profile_endpoint(
         _raise_voice_profile_api_error(exc)
     return CRUDResponse(
         status=200,
-        message="Voice profile test completed",
+        message="Voice profile test completed",  # i18n: ignore api error message
         result=result,
     )

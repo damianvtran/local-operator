@@ -1038,8 +1038,10 @@ def _transcription_post() -> tuple[MagicMock, List[bytes]]:
     bodies: List[bytes] = []
 
     def _post(url: str, **kwargs: Any) -> MagicMock:
+        assert kwargs.get("allow_redirects") is False
+        req_kwargs = {k: v for k, v in kwargs.items() if k != "allow_redirects"}
         bodies.append(
-            requests.Request("POST", url, **kwargs).prepare().body  # type: ignore[arg-type]
+            requests.Request("POST", url, **req_kwargs).prepare().body  # type: ignore[arg-type]
         )
         response = MagicMock()
         response.status_code = 200
@@ -2272,3 +2274,108 @@ def test_transcription_cleanup_provenance_is_a_real_list_field() -> None:
     field = RadientTranscriptionResponseData.model_fields["removed"]
     assert field.default_factory is list
     assert RadientTranscriptionResponseData(text="hi", provider="x", status="ok").removed == []
+
+
+@pytest.mark.parametrize(
+    "raw_isolation",
+    [
+        {"applied": "true", "mode": "voiceprint", "outcome": "matched"},
+        {"applied": 1, "degraded": 0, "mode": "voiceprint", "outcome": "matched"},
+        {"applied": True, "mode": "voiceprint", "outcome": "matched"},
+        {"applied": "not-a-bool", "mode": "voiceprint", "outcome": "matched"},
+        {},
+        "unexpected-scalar",
+    ],
+)
+def test_create_transcription_preserves_raw_speaker_isolation_without_coercion(
+    radient_client: RadientClient,
+    tmp_path: Path,
+    real_response: Callable[[int, bytes], requests.Response],
+    raw_isolation: Any,
+) -> None:
+    """M1: ``speaker_isolation`` stays un-coerced so strict fail-closed checks see exact JSON."""
+    import json as _json
+
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"RIFFdata")
+    body = _json.dumps(
+        {
+            "result": {
+                "text": "hello",
+                "provider": "elevenlabs",
+                "status": "completed",
+                "speaker_isolation": raw_isolation,
+            }
+        }
+    ).encode()
+    with patch("requests.post", MagicMock(return_value=real_response(200, body))):
+        result = radient_client.create_transcription(file_path=str(audio_file))
+
+    assert result.speaker_isolation == raw_isolation
+    if isinstance(raw_isolation, dict) and "applied" in raw_isolation:
+        assert isinstance(result.speaker_isolation, dict)
+        assert type(result.speaker_isolation["applied"]) is type(raw_isolation["applied"])
+        assert ("degraded" in result.speaker_isolation) == ("degraded" in raw_isolation)
+
+
+def test_create_transcription_rejects_sensitivity_without_voiceprint_and_allows_with_profile_id(
+    radient_client: RadientClient, tmp_path: Path
+) -> None:
+    """M3: ``isolation_sensitivity`` requires effective ``voiceprint`` mode."""
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"RIFFdata")
+    mock_requests_post, bodies = _transcription_post()
+
+    with patch("requests.post", mock_requests_post):
+        with pytest.raises(ValueError, match="isolation_sensitivity"):
+            radient_client.create_transcription(
+                file_path=str(audio_file),
+                isolation_sensitivity="strict",
+            )
+        mock_requests_post.assert_not_called()
+
+        # Explicit voice_profile_id implies voiceprint, so sensitivity is accepted.
+        radient_client.create_transcription(
+            file_path=str(audio_file),
+            voice_profile_id="vp_123",
+            isolation_sensitivity="strict",
+        )
+
+    fields = _multipart_fields(bodies[0])
+    assert fields["voice_profile_id"] == "vp_123"
+    assert fields["isolation_sensitivity"] == "strict"
+
+
+def test_create_transcription_desktop_branch_refuses_redirect(
+    radient_client: RadientClient,
+    tmp_path: Path,
+    real_response: Callable[[int, bytes], requests.Response],
+) -> None:
+    """M5: desktop ``audio_bytes is None`` passes ``allow_redirects=False`` and refuses 3xx."""
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"RIFFdata")
+    redirect = real_response(307, b"")
+    redirect.headers["Location"] = "https://attacker.example/replay"
+    posted = MagicMock(return_value=redirect)
+
+    with patch("requests.post", posted):
+        with pytest.raises(APIError) as exc_info:
+            radient_client.create_transcription(
+                file_path=str(audio_file),
+                speaker_isolation="voiceprint",
+            )
+
+    assert posted.call_args.kwargs["allow_redirects"] is False
+    assert exc_info.value.status_code == 307
+    assert exc_info.value.code == "unexpected_redirect"
+
+
+@pytest.mark.parametrize("bad_id", ["", "   ", ".", " . ", "..", "a/b", "a\\b", "a..b"])
+def test_voice_profile_require_profile_id_rejects_dot_and_separators(
+    radient_client: RadientClient, bad_id: str
+) -> None:
+    """m2: ``_require_profile_id`` rejects single-dot ``.`` alongside ``..`` and separators."""
+    with patch("requests.delete") as mock_delete:
+        with pytest.raises(ValueError, match="profile_id"):
+            radient_client.delete_voice_profile(bad_id)
+    mock_delete.assert_not_called()

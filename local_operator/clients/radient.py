@@ -313,36 +313,6 @@ class RadientSendEmailAPIResponse(BaseModel):
 
 
 # Transcription Models
-class RadientSpeakerIsolationMetadata(BaseModel):
-    """Stage A Voice Lock filtering acknowledgement returned by Radient.
-
-    Matches ``agent-server/internal/responses/tool.go::SpeakerIsolationMetadata``
-    (RFC §5.3). ``extra="allow"`` tolerates additive server fields while keeping
-    the security-critical acknowledgement booleans/strings typed.
-    """
-
-    applied: bool
-    mode: str
-    outcome: str
-    degraded: bool = False
-    profile_id: Optional[str] = None
-    model_id: Optional[str] = None
-    sensitivity: Optional[str] = None
-    speakers_detected: int = 0
-    target_speakers_kept: List[str] = Field(default_factory=list)
-    matched_speakers: List[str] = Field(default_factory=list)
-    rejected_speakers: List[str] = Field(default_factory=list)
-    target_confidence: Optional[float] = None
-    top_match_confidence: Optional[float] = None
-    unassigned_words_dropped: int = 0
-    background_words_filtered: int = 0
-    filter_latency_ms: Optional[int] = None
-    model_config = {"extra": "allow"}
-
-    def dict(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
-        return super().model_dump(*args, **kwargs)
-
-
 class RadientTranscriptionResponseData(BaseModel):
     """Data part of the response when creating a transcription.
 
@@ -370,7 +340,12 @@ class RadientTranscriptionResponseData(BaseModel):
     language_code: Optional[str] = None
     language_probability: Optional[float] = None
     #: Stage A Voice Lock verification/filtering metadata (RFC §5.3).
-    speaker_isolation: Optional[RadientSpeakerIsolationMetadata] = None
+    #: Intentionally un-coerced (``Optional[Any]``) so Pydantic's non-strict
+    #: bool coercion and default ``degraded=False`` never defeat strict
+    #: fail-closed validation in ``validate_voiceprint_response`` /
+    #: ``SpeakerIsolationResult.from_mapping`` (and ``mode="off"`` callers
+    #: tolerate unexpected shapes safely).
+    speaker_isolation: Optional[Any] = None
     # Typing generics, not builtins: this class defines a `dict` method below,
     # and on Python 3.14+ (PEP 649) the annotation is evaluated after the class
     # body completes, where `dict` resolves to that method. `dict[str, Any]`
@@ -3445,10 +3420,6 @@ class RadientClient:
                 "strict",
             ):
                 raise ValueError("isolation_sensitivity must be one of: relaxed, standard, strict.")
-            if normalized_isolation is not None and normalized_isolation != "voiceprint":
-                raise ValueError(
-                    "isolation_sensitivity is only valid when speaker_isolation='voiceprint'."
-                )
             form_data["isolation_sensitivity"] = isolation_sensitivity
         if isolation_fail_mode is not None:
             if not isinstance(isolation_fail_mode, str) or isolation_fail_mode not in (
@@ -3462,6 +3433,10 @@ class RadientClient:
         effective_isolation = normalized_isolation or (
             "voiceprint" if "voice_profile_id" in form_data else "none"
         )
+        if "isolation_sensitivity" in form_data and effective_isolation != "voiceprint":
+            raise ValueError(
+                "isolation_sensitivity is only valid when speaker_isolation='voiceprint'."
+            )
         if effective_isolation != "none" and edit_instruction:
             raise ValueError("edit_instruction cannot be combined with speaker_isolation.")
 
@@ -3473,7 +3448,16 @@ class RadientClient:
             if audio_bytes is None:
                 with open(file_path, "rb") as audio_file:
                     files = {"file": (file_path, audio_file)}
-                    response = requests.post(url, headers=headers, data=form_data, files=files)
+                    # Refuse 3xx redirects so neither the personal OAuth bearer
+                    # nor raw audio bytes are ever replayed (S-2 / RFC §5.1).
+                    response = requests.post(
+                        url,
+                        headers=headers,
+                        data=form_data,
+                        files=files,
+                        allow_redirects=False,
+                    )
+                self._refuse_redirect(response)
             else:
                 # A 307/308 would replay the recording, even with zero retries.
                 response = (post or requests.post)(
@@ -3604,7 +3588,13 @@ class RadientClient:
 
     def _require_profile_id(self, profile_id: str) -> str:
         cleaned = str(profile_id or "").strip()
-        if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+        ):
             raise ValueError("profile_id must be a non-empty identifier without path separators.")
         return quote(cleaned, safe="")
 

@@ -56,7 +56,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from local_operator.clients._http import APIError
+from local_operator.clients._http import APIError, scrub_secrets
 from local_operator.clients.radient import RadientClient
 from local_operator.env import (
     DEFAULT_RADIENT_API_BASE_URL,
@@ -113,6 +113,7 @@ from local_operator.stt.voice_lock import (
     TERMINAL_EMPTY_OUTCOMES,
     VoiceLockRejection,
     classify_voiceprint_api_error,
+    configured_voice_lock,
     validate_voiceprint_response,
 )
 
@@ -829,8 +830,17 @@ async def transcribe_audio(
             include_groq=include_groq,
         )
 
+        # Resolve persisted Voice Lock settings when the caller omitted
+        # ``voice_lock`` so direct/unattended callers (including Desktop Voice
+        # Mode) cannot silently bypass ``stt.voice_lock.mode == "voiceprint"``.
+        effective_voice_lock = (
+            voice_lock
+            if voice_lock is not None
+            else (configured_voice_lock(config_dir) if config_dir is not None else None)
+        )
+
         # --- Strict fail-closed voiceprint path (RFC §10.1 / B3) -----------
-        if voice_lock is not None and voice_lock.mode == "voiceprint":
+        if effective_voice_lock is not None and effective_voice_lock.mode == "voiceprint":
             if only is not None and only != AudioPath.PROVIDER_STT_RADIENT:
                 detail = (
                     "Voice Lock (voiceprint) requires personal Radient transcription "
@@ -861,24 +871,25 @@ async def transcribe_audio(
                         prompt=prompt,
                         correlation_session_id=correlation_session_id,
                         cleanup=mode,
-                        voice_lock=voice_lock,
+                        voice_lock=effective_voice_lock,
                         attended_composer=attended_composer,
                     ),
                     timeout=STT_ATTEMPT_TIMEOUT_S,
                 )
             except VoiceLockRejection as exc:
+                detail = scrub_secrets(exc.detail)
                 raise SttUnavailable(
-                    exc.detail,
+                    detail,
                     resolution=resolution,
                     attempts=(
                         SttAttempt(
                             path=AudioPath.PROVIDER_STT_RADIENT,
                             outcome="failed",
-                            detail=exc.detail,
+                            detail=detail,
                         ),
                     ),
                     status_code=exc.status_code,
-                    detail=exc.detail,
+                    detail=detail,
                     code=exc.code,
                 ) from None
             except asyncio.TimeoutError:
@@ -901,6 +912,7 @@ async def transcribe_audio(
                 ) from None
             except APIError as exc:
                 status_code, err_code, detail = classify_voiceprint_api_error(exc)
+                detail = scrub_secrets(detail)
                 raise SttUnavailable(
                     detail,
                     resolution=resolution,
@@ -916,8 +928,26 @@ async def transcribe_audio(
                     detail=detail,
                     code=err_code,
                 ) from None
+            except ValueError as exc:
+                # Client-side request validation failures (e.g. prompt > 1000
+                # chars) are 400 bad_request, not a 503 verifier outage.
+                detail = scrub_secrets(str(exc) or "Invalid transcription request.")
+                raise SttUnavailable(
+                    detail,
+                    resolution=resolution,
+                    attempts=(
+                        SttAttempt(
+                            path=AudioPath.PROVIDER_STT_RADIENT,
+                            outcome="failed",
+                            detail=detail,
+                        ),
+                    ),
+                    status_code=400,
+                    detail=detail,
+                    code="bad_request",
+                ) from None
             except Exception as exc:
-                detail = str(exc) or exc.__class__.__name__
+                detail = scrub_secrets(str(exc) or exc.__class__.__name__)
                 raise SttUnavailable(
                     detail,
                     resolution=resolution,
@@ -993,8 +1023,8 @@ async def transcribe_audio(
                         "correlation_session_id": correlation_session_id,
                         "cleanup": mode,
                     }
-                    if voice_lock is not None and voice_lock.mode != "off":
-                        radient_kwargs["voice_lock"] = voice_lock
+                    if effective_voice_lock is not None and effective_voice_lock.mode != "off":
+                        radient_kwargs["voice_lock"] = effective_voice_lock
                         radient_kwargs["attended_composer"] = attended_composer
                     attempt = _run_radient_rung(audio_path, **radient_kwargs)
                 else:
@@ -1021,8 +1051,8 @@ async def transcribe_audio(
                             "cleanup": mode,
                             "timeout_s": attempt_timeout,
                         }
-                        if voice_lock is not None and voice_lock.mode != "off":
-                            el_kwargs["voice_lock"] = voice_lock
+                        if effective_voice_lock is not None and effective_voice_lock.mode != "off":
+                            el_kwargs["voice_lock"] = effective_voice_lock
                         attempt = _run_elevenlabs_rung(audio, **el_kwargs)
                     elif path == AudioPath.PROVIDER_STT_GROQ:
                         attempt = _run_groq_rung(
