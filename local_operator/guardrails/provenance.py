@@ -96,13 +96,13 @@ _DB_TIMEOUT_S = 2.0
 #: ~1.3 s to report "locked" on a loaded box). Still bounded, and well under
 #: the 2 s path.
 _DB_READ_TIMEOUT_S = 0.25
-#: Bound on every git probe. Measured on this machine's worktrees (n=12,
+#: Default bound on git probes. Measured on this machine's worktrees (n=12,
 #: ``git status --porcelain --untracked-files=all`` on local-operator linked
 #: worktrees, 2026-11-07): median 0.015 s, max 0.86 s. 10 s is far above that and still
 #: short enough that a hung filesystem cannot hold the turn.
 _GIT_TIMEOUT_S = 10.0
-#: Bound on the ONE ``git status --porcelain --ignored`` that ``worktree_state``
-#: runs. The 10 s probe bound above was measured on an idle machine; under the
+#: Bound per worktree status walk, including strict ignored-file inventories.
+#: The 10 s probe bound above was measured on an idle machine; under the
 #: disk pressure of ~25 concurrent sessions (2026-11-09, ~4 GiB free) the same
 #: status calls on the operator's real linked worktrees measured n=6, median
 #: ~21 s, max 34.3 s (``lo-i18n-es`` 20.4/28.9 s, ``.worktrees/durable-write``
@@ -3395,7 +3395,11 @@ def _strict_cleanup_status(real: str, *, fresh: bool = False) -> str | None:
     # The delegated force proof cannot rely on cached untracked information
     # or a repository setting that hides an executable-bit edit.
     direct = ["-c", "core.untrackedCache=false", "-c", "core.fileMode=true"] if fresh else []
-    return _git_quiet([*direct, *_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
+    return _git_quiet(
+        [*direct, *_CLEANUP_STATUS_ARGS, "--ignored=matching"],
+        real,
+        timeout=_WORKTREE_STATUS_TIMEOUT_S,
+    )
 
 
 def _cleanup_status_path(row: str) -> str | None:
