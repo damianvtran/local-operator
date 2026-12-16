@@ -2200,6 +2200,120 @@ def test_discover_extra_site_packages_posix_windows_abi_and_opt_out(tmp_path: Pa
     )
 
 
+def test_discover_extra_site_packages_debian_dist_packages_abi_guard(tmp_path: Path) -> None:
+    """Gen 17.1: unversioned ``/usr/lib/python3/dist-packages`` is appended ONLY
+    when ``/usr/bin/python3`` resolves to the running interpreter's ``pythonX.Y``
+    minor version (preventing Ubuntu 22.04 Python 3.10 C-extensions from breaking
+    a Python 3.12 worker)."""
+    from local_operator.tools.eval_worker import (
+        _debian_python3_abi_matches,
+        _discover_extra_site_packages,
+    )
+
+    ws = tmp_path / "ws"
+    ws_venv_sp = ws / ".venv" / "lib" / "python3.12" / "site-packages"
+    ws_venv_sp.mkdir(parents=True)
+    active_venv = tmp_path / "active_venv"
+    active_sp = active_venv / "lib" / "python3.12" / "site-packages"
+    active_sp.mkdir(parents=True)
+    worker_prefix = tmp_path / "tool_venv"
+    worker_prefix.mkdir()
+    base_prefix = tmp_path / "base_python"
+    base_sp = base_prefix / "lib" / "python3.12" / "site-packages"
+    base_sp.mkdir(parents=True)
+    user_sp = tmp_path / "user_site"
+    user_sp.mkdir()
+    fake_debian_dp = tmp_path / "usr_lib_python3_dist_packages"
+    fake_debian_dp.mkdir()
+
+    # Relative symlinks mirroring Debian/Ubuntu's /usr/bin/python3 -> python3.X.
+    bin_310 = tmp_path / "bin_310"
+    bin_310.mkdir()
+    (bin_310 / "python3.10").write_text("", encoding="utf-8")
+    py3_310 = bin_310 / "python3"
+    py3_310.symlink_to("python3.10")
+
+    bin_312 = tmp_path / "bin_312"
+    bin_312.mkdir()
+    (bin_312 / "python3.12").write_text("", encoding="utf-8")
+    py3_312 = bin_312 / "python3"
+    py3_312.symlink_to("python3.12")
+
+    # Edge cases: unversioned binary, free-threaded 3.12t, broken symlink, missing.
+    bin_unver = tmp_path / "bin_unver"
+    bin_unver.mkdir()
+    py3_unver = bin_unver / "python3"
+    py3_unver.write_text("", encoding="utf-8")
+
+    bin_312t = tmp_path / "bin_312t"
+    bin_312t.mkdir()
+    (bin_312t / "python3.12t").write_text("", encoding="utf-8")
+    py3_312t = bin_312t / "python3"
+    py3_312t.symlink_to("python3.12t")
+
+    bin_broken = tmp_path / "bin_broken"
+    bin_broken.mkdir()
+    py3_broken = bin_broken / "python3"
+    py3_broken.symlink_to("python3.12")
+
+    # Directory named python3.12 (direct or via symlink) must fail closed.
+    bin_dir = tmp_path / "bin_dir"
+    (bin_dir / "python3.12").mkdir(parents=True)
+    py3_dir_link = bin_dir / "python3"
+    py3_dir_link.symlink_to("python3.12")
+
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_310)) is False
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_312)) is True
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_unver)) is False
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_312t)) is False
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_broken)) is False
+    assert _debian_python3_abi_matches("python3.12", system_python3=str(py3_dir_link)) is False
+    assert (
+        _debian_python3_abi_matches("python3.12", system_python3=str(bin_dir / "python3.12"))
+        is False
+    )
+    assert (
+        _debian_python3_abi_matches("python3.12", system_python3=str(tmp_path / "missing")) is False
+    )
+
+    common_kwargs: dict[str, Any] = {
+        "cwd": str(ws),
+        "environ": {"VIRTUAL_ENV": str(active_venv)},
+        "version_info": (3, 12),
+        "prefix": str(worker_prefix),
+        "base_prefix": str(base_prefix),
+        "is_windows": False,
+        "user_site": str(user_sp),
+        "existing_sys_path": [],
+        "debian_dist_packages": str(fake_debian_dp),
+    }
+
+    # Mismatched host /usr/bin/python3 -> python3.10: skip /usr/lib/python3/dist-packages,
+    # keep VIRTUAL_ENV, workspace .venv, user_site, and base_prefix intact.
+    found_mismatch = _discover_extra_site_packages(
+        system_python3=str(py3_310),
+        **common_kwargs,
+    )
+    assert str(fake_debian_dp) not in found_mismatch
+    assert str(active_sp) in found_mismatch
+    assert str(ws_venv_sp) in found_mismatch
+    assert str(user_sp) in found_mismatch
+    assert str(base_sp) in found_mismatch
+
+    # Matching host /usr/bin/python3 -> python3.12: include /usr/lib/python3/dist-packages.
+    found_match = _discover_extra_site_packages(
+        system_python3=str(py3_312),
+        **common_kwargs,
+    )
+    assert str(fake_debian_dp) in found_match
+    assert str(active_sp) in found_match
+    assert str(ws_venv_sp) in found_match
+    assert str(user_sp) in found_match
+    assert str(base_sp) in found_match
+    assert found_match.index(str(user_sp)) < found_match.index(str(fake_debian_dp))
+    assert found_match.index(str(fake_debian_dp)) < found_match.index(str(base_sp))
+
+
 @pytest.mark.asyncio
 async def test_eval_worker_real_subprocess_sees_workspace_venv_without_shadowing_lop(
     tmp_path: Path,

@@ -4935,6 +4935,8 @@ class TestMatchedEvaluationHooks:
         assert "never assume consecutive seat numbers are adjacent" in kickoff
         assert "never clear slide `spTree`" in kickoff
         assert "Pre-finish cross-deliverable audit" in kickoff
+        assert "run one concise verification pass (1 script/turn)" in kickoff
+        assert "never re-verify items already confirmed clean" in kickoff
         assert "Isolated multi-item checks" in kickoff
         assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
         assert "todo" not in kickoff.lower()
@@ -7183,9 +7185,9 @@ class TestMatchedEvaluationHooks:
             ),
             (
                 "skipped_verification",
-                4,
+                8,
                 "skipped-verification-request-budget",
-                "Skipped-verification check request budget reached (3 of 4 requests used)",
+                "Skipped-verification check request budget reached (7 of 8 requests used)",
                 "skipped_verification_budget_hit",
                 "skipped_verification_requests",
             ),
@@ -7202,7 +7204,7 @@ class TestMatchedEvaluationHooks:
         hit_key: str,
         req_key: str,
     ) -> None:
-        """Gen 16.1: exhausting Step 2.25 (12r), Step 2.30 (6r), or Step 2.45 (6r)
+        """Gen 16.1: exhausting Step 2.25 (12r), Step 2.30 (6r), or Step 2.45 (8r)
         on a real ``Session`` inside ``run_guest_worker`` emits the parent-turn
         refusal cue, sets ``*_budget_hit=True`` in ``outcome.json``, and finishes
         with ``status='completed'`` and the explicit terminal reason (never
@@ -7352,7 +7354,7 @@ class TestMatchedEvaluationHooks:
         [
             ("integrity", 12, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
-            ("skipped_verification", 4, "skipped_verification_budget_hit"),
+            ("skipped_verification", 8, "skipped_verification_budget_hit"),
         ],
     )
     async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(

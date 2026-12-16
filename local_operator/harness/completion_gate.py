@@ -76,8 +76,10 @@ WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
 #: verification (clean passes exit in 2 cached turns; fixes have up to 8).
 WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
-#: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate.
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 4
+#: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
+#: (clean runs never trigger Step 2.45; real catches have room to inspect,
+#: apply a fix, and re-verify without hitting the cap mid-repair).
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 8
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
@@ -1651,7 +1653,10 @@ _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:(?:opened\s+(?:it|(?:the\s+)?[\w.-]+(?:\s+file)?)\s+in"
         r"|(?:is|remains|currently)\s+open\s+in)[^.!?\n]{0,50}\bimport\s+preview"
         r"|left[^.!?\n]{0,40}\b(?:import|confirm(?:ation)?|checkout|submit)\s+"
-        r"(?:dialog|preview|window)\s+open)\b",
+        r"(?:dialog|preview|window)\s+open"
+        r"|(?:only\s+(?:saw|viewed|checked)|(?:saw|viewed|checked)\s+only)"
+        r"[^.!?;:\n]{0,60}\b(?:import|save|export|print|confirm(?:ation)?|checkout|submit)\s+"
+        r"(?:preview|dialog|modal|prompt|window))\b",
         re.IGNORECASE,
     ),
 )
@@ -1704,19 +1709,76 @@ _SKIPPED_VERIFICATION_ALT_VERIFIED_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Same-sentence past-tense completion action following a Pattern 3 preview/dialog
-# match (e.g. "opened it in GNOME Calendar's import preview, and clicked Import
-# to finish"). Imperative handoffs ("— please click Import") and negated clauses
-# ("and did not click Import") do NOT match and still fire Pattern 3.
+# Guard tokens that prevent a Pattern 3 preview/dialog match from being
+# exempted as completed when they appear anywhere between the preview phrase
+# and a later completion verb.
+_PREVIEW_NEGATION_GUARD = (
+    r"\b(?:"
+    r"not|never|nothing|none"
+    r"|no(?!\s+(?:[\w-]+\s+)?(?:errors?|warnings?|issues?|problems?|conflicts?|duplicates?)\b)"
+    r"|cannot|can't|didn't|did\s+not|haven't|have\s+not|hasn't|has\s+not"
+    r"|hadn't|had\s+not|wasn't|was\s+not|weren't|were\s+not"
+    r"|couldn't|could\s+not|wouldn't|would\s+not|won't|will\s+not"
+    r"|unable|fail(?:ed|ing|s)?|without|instead\s+of|rather\s+than"
+    r"|please|still|pending|awaiting|waiting"
+    r"|refused|skipped|declined|aborted|cancell?ed"
+    r"|stopped|stopping|paused|pausing|halted|halting"
+    r"|exited|exiting|quit|closed|closing"
+    r")\b"
+)
+_PREVIEW_NON_NEG_CHAR = r"(?:(?!" + _PREVIEW_NEGATION_GUARD + r")[^.!?\n])"
+_PREVIEW_CANCEL_TARGET_GUARD = (
+    r"(?!\s+(?:(?:on|the)\s+){0,2}['\"]?" r"(?:cancel|close|dismiss|abort|back|no|esc(?:ape)?)\b)"
+)
+_PREVIEW_PAST_COMPLETION_VERB = (
+    r"\b(?:"
+    r"(?:clicked|pressed)" + _PREVIEW_CANCEL_TARGET_GUARD + r"|(?<!\bthe )(?<!\ba )(?<!\ban )"
+    r"(?:confirmed|completed|finished|imported|exported|printed|saved|"
+    r"submitted|accepted|approved)"
+    r")\b"
+)
+_PREVIEW_BEFORE_COMPLETION_VERB = (
+    r"\b(?:"
+    r"(?:click(?:ed|ing)|press(?:ed|ing))"
+    + _PREVIEW_CANCEL_TARGET_GUARD
+    + r"|(?<!\bthe )(?<!\ba )(?<!\ban )"
+    r"(?:confirm(?:ed|ing)|complet(?:ed|ing)|finish(?:ed|ing)|"
+    r"import(?:ed|ing)|export(?:ed|ing)|print(?:ed|ing)|sav(?:ed|ing)|"
+    r"submit(?:ted|ting)|accept(?:ed|ing)|approv(?:ed|ing))"
+    r")\b"
+)
+_PREVIEW_WITHOUT_COMPLETION_GUARD = (
+    r"(?![^.!?\n]{0,60}\bwithout\s+(?:(?:actually|ever|really|fully)\s+)?"
+    r"(?:importing|saving|exporting|printing|submitting|"
+    r"confirming|completing|finishing)\b)"
+)
+
+# Same-sentence completion action following a Pattern 3 preview/dialog match,
+# anchored at the end of the Pattern 3 match (``\A``) with a bounded non-negated
+# prefix so negation before a connector (e.g. ", not the exported and saved PDF"
+# or "; I did not click Import and closed the dialog") cannot be skipped past.
+# Supports coordinating/contrastive/punctuation connectors ("and", "then", "but",
+# ";", "->", "→", "—", "–", "--"), comma-series past-tense completions
+# (", clicked Import, and verified..."), and "before" / "prior to" (+ gerund or
+# finite past-tense verb). Bare "closed" is excluded, cancel/dismiss click/press
+# targets are rejected, and trailing "without <completing>" clauses block exemption.
 _PREVIEW_COMPLETED_SUFFIX_RE = re.compile(
-    r"(?:"
-    r",?\s*(?:and|then)\b"
-    r"|\s*(?:;|->|\u2192)\s*"
-    r")"
-    r"(?:(?!\b(?:not|never|didn't|did\s+not|haven't|have\s+not|"
-    r"without|please|still|pending|awaiting|waiting)\b)[^.!?\n]){0,80}"
-    r"\b(?:clicked|pressed|confirmed|completed|finished|imported|"
-    r"saved|submitted|accepted|approved|closed)\b",
+    r"\A"
+    + _PREVIEW_NON_NEG_CHAR
+    + r"{0,60}(?:"
+    + r"(?:,?\s*(?:and|then|but)\b|\s*(?:;|->|\u2192|\u2014|\u2013|--)\s*)"
+    + _PREVIEW_NON_NEG_CHAR
+    + r"{0,80}"
+    + _PREVIEW_PAST_COMPLETION_VERB
+    + r"|,\s*(?:(?:I|we)\s+)?(?:(?:then|immediately|promptly|quickly|directly|"
+    r"subsequently|also|just|finally|successfully)\s+){0,2}"
+    + _PREVIEW_PAST_COMPLETION_VERB
+    + r"|\b(?:before|prior\s+to)\b"
+    + _PREVIEW_NON_NEG_CHAR
+    + r"{0,80}"
+    + _PREVIEW_BEFORE_COMPLETION_VERB
+    + r")"
+    + _PREVIEW_WITHOUT_COMPLETION_GUARD,
     re.IGNORECASE,
 )
 
@@ -1819,10 +1881,10 @@ def detect_skipped_verification_admissions(
         if not matched and p2.search(normalized) is not None:
             matched = True
         # Pattern 3: stopped on an import/confirmation preview dialog, guarded
-        # against same-sentence past-tense completion actions.
+        # against anchored same-sentence completion actions.
         if not matched:
             for p3_match in p3.finditer(normalized):
-                if _PREVIEW_COMPLETED_SUFFIX_RE.search(normalized[p3_match.end() :]) is None:
+                if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
                     matched = True
                     break
         # Pattern 4 (no_ask=True only): explicit uncompleted booking/payment refusal.

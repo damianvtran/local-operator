@@ -917,12 +917,14 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             ),
             (
                 "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one "
-                "compound verification script before your final reply checking every "
-                "requirement and read message/chat/memo update against the final saved files "
-                "— re-reading companion reports/decks/tables/project XML (`.docx`, `.pptx`, "
-                "`.tex`, `.mlt`, `.xlsx`) to confirm zero missing sections, exact metric match "
-                "to the final data artifact, and zero residual visual defects you already "
-                "observed (fix them instead of caveating)."
+                "concise verification pass (1 script/turn) before your final reply checking "
+                "every clause of the request and every read message/chat/memo update against "
+                "the final saved deliverables and companion reports/decks/tables/project XML "
+                "(`.docx`, `.pptx`, `.tex`, `.mlt`, `.xlsx`) to confirm zero missing sections, "
+                "exact metric match to the final data artifact, and zero residual observed "
+                "visual defects (fix any real defect instead of caveating) — only take "
+                "follow-up steps if that check uncovers a real defect or mismatch, and never "
+                "re-verify items already confirmed clean."
             ),
             (
                 "- **Isolated multi-item checks:** When verifying checklists or multiple "
