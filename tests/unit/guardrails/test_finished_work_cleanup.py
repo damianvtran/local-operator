@@ -322,6 +322,103 @@ def installed_tree(home: Path, repo: Path) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_plain_own_installed_bin_link(home: Path, repo: Path, installed_tree: Path) -> None:
+    wt = installed_tree
+    modules = wt / "node_modules"
+    package = modules / "demo"
+    (package / "bin").mkdir(parents=True)
+    (package / "package.json").write_text('{"name":"demo","bin":"bin/cli.js"}')
+    cli = package / "bin/cli.js"
+    cli.write_text("#!/usr/bin/env node\n")
+    cli.chmod(0o755)
+    (modules / ".bin").mkdir()
+    (modules / ".bin/demo").symlink_to("../demo/bin/cli.js")
+    assert _git("status", "--porcelain", "--ignored", cwd=wt) == "!! node_modules/\n"
+    command = f"git -C {repo} worktree remove -- {wt}"
+    judge = _Judge()
+    result = await _check(home, command, judge)
+    assert not result.blocked and not judge.prompts, result
+    assert _rank(home, command).risk is Risk.LOW
+    _git("worktree", "remove", "--", str(wt), cwd=repo)
+    assert not wt.exists() and str(wt) not in _git("worktree", "list", "--porcelain", cwd=repo)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "scoped",
+        "absolute",
+        "outside",
+        "hop",
+        "wrong-name",
+        "other-tree",
+        "missing",
+        "non-executable",
+        "directory",
+        "chain",
+        "package-link",
+        "manifest-link",
+        "no-manifest",
+        "sensitive",
+        "nested",
+        "tracked",
+        "foreign",
+        "overflow",
+    ],
+)
+def test_installed_bin_link_needs_physical_witnesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    modules = tmp_path / "app/node_modules"
+    link = modules / ".bin/demo"
+    link.parent.mkdir(parents=True)
+    name = "@org/demo" if case == "scoped" else "demo"
+    package = modules / name
+    if case == "package-link":
+        package.symlink_to(tmp_path / "elsewhere")
+        package = tmp_path / "elsewhere"
+    if case == "other-tree":
+        package = tmp_path / "other/node_modules/demo"
+    cli = package / "bin/cli.js"
+    cli.parent.mkdir(parents=True)
+    if case == "manifest-link":
+        (package / "package.json").symlink_to("bin/cli.js")
+    elif case != "no-manifest":
+        (package / "package.json").write_text("{}")
+    if case == "directory":
+        cli.mkdir()
+    elif case != "missing":
+        if case == "chain":
+            cli.symlink_to("real")
+            cli = cli.with_name("real")
+        cli.write_text("#!/bin/sh\n")
+        cli.chmod(0o644 if case == "non-executable" else 0o755)
+    if case == "sensitive":
+        (modules / "private.key").touch()
+    if case == "nested":
+        (package / ".git").mkdir()
+    if case == "overflow":
+        monkeypatch.setattr(prov, "_MERGED_WALK_ENTRIES", 4)
+    if case == "wrong-name":
+        link = link.with_name("other")
+    raw = {"absolute": str(cli), "outside": "../../outside", "hop": "../demo/../demo/bin/cli.js"}
+    link.symlink_to(raw.get(case, f"../{name}/bin/cli.js"))
+    tracked = {"app/node_modules/tracked"} if case == "tracked" else set()
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"bin links must never be resolved: {args}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", forbidden)
+        patch.setattr(os.path, "realpath", forbidden)
+        state = prov._registered_plain_disk_payload(
+            str(tmp_path), tracked, own=lambda: case != "foreign"
+        )
+    assert (state == "clean") == (case in ("valid", "scoped")), state
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("transitive", [False, True])
 async def test_plain_own_installed_pnpm_links(
     home: Path, repo: Path, installed_tree: Path, transitive: bool

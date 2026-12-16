@@ -3546,9 +3546,31 @@ def _pnpm_link_target(link: str, raw: str) -> str | None:
     return f".pnpm/{slot}/{rest}"
 
 
+def _bin_link_target(link: str, raw: str) -> tuple[str, str] | None:
+    """A same-name .bin command and its literal path inside a sibling package.
+
+    Don't normalize extra hops, cross another dependency tree or infer aliases
+    from manifest contents. Both the package and file still need disk witnesses.
+    """
+    match = re.fullmatch(
+        rf"\.\./(?P<package>(?:@{_PNPM_NAME}/)?(?P<name>{_PNPM_NAME}))/"
+        rf"(?P<file>{_PNPM_NAME}(?:/{_PNPM_NAME})*)",
+        raw,
+    )
+    if (
+        not match
+        or link != f".bin/{match['name']}"
+        or "node_modules" in raw.split("/")
+        or match["file"] == "package.json"
+    ):
+        return None
+    return match["package"], raw[3:]
+
+
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
-    pnpm_targets: set[str] = set()
+    required_packages: set[str] = set()
+    pending_bins: set[str] = set()
     package_dirs: set[str] = set()
     sensitive_ignored = False
     stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
@@ -3562,6 +3584,7 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
             markers: set[str] = set()
+            bin_dir = None
             with os.scandir(current) as entries:
                 for child in entries:
                     seen += 1
@@ -3592,10 +3615,19 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                             modules = (parent + "/node_modules").lstrip("/")
                             if modules in tracked_dirs or not own() or sensitive:
                                 return "unverified local payload"
-                            target = _pnpm_link_target(link, os.readlink(child.path))
-                            if target is None:
-                                return "unverified local payload"
-                            pnpm_targets.add(f"{modules}/{target}")
+                            raw = os.readlink(child.path)
+                            if link.startswith(".bin/"):
+                                command = _bin_link_target(link, raw)
+                                if command is None:
+                                    return "unverified local payload"
+                                package, executable = command
+                                required_packages.add(f"{modules}/{package}")
+                                pending_bins.add(f"{modules}/{executable}")
+                            else:
+                                target = _pnpm_link_target(link, raw)
+                                if target is None:
+                                    return "unverified local payload"
+                                required_packages.add(f"{modules}/{target}")
                             continue
                         # Unlinking an ignored file link (even .env or a
                         # dangling link) removes no target bytes. Do not use
@@ -3632,23 +3664,42 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if child_root is None and ignored and not regenerable:
                             child_root = key
                             off_list_counts[key] = 0
-                        stack.append((child.path, key, sensitive, regenerable, child_root))
+                        subtree = (child.path, key, sensitive, regenerable, child_root)
+                        if child.name == ".bin" and os.path.basename(relative) == "node_modules":
+                            bin_dir = subtree
+                        else:
+                            stack.append(subtree)
                     elif sensitive and key not in tracked and not own():
                         return "sensitive ignored payload"
+                    elif key in pending_bins:
+                        # Only stat an exact match reached by the physical walk,
+                        # never an operand constructed from readlink's result.
+                        info = child.stat(follow_symlinks=False)
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or not info.st_mode & 0o111
+                            or info.st_dev != dev
+                        ):
+                            return "unverified local payload"
+                        pending_bins.discard(key)
                     elif child.name == "package.json" and child.is_file(follow_symlinks=False):
                         # Only the physical walk can witness the directory and
                         # a regular manifest. The link itself proves neither.
                         package_dirs.add(relative)
             if {"head", "objects", "refs"} <= markers:
                 return "nested Git repository"
+            if bin_dir is not None:
+                # Visit .bin before sibling packages regardless of scandir order:
+                # no second walk or stat of every file in a large installation.
+                stack.append(bin_dir)
     except OSError:
         return "local payload could not be verified"
     # Link order is arbitrary. Require the same full checkout-relative path
     # after the entire bounded walk, including repository and device checks.
-    if not pnpm_targets <= package_dirs:
+    if pending_bins or not required_packages <= package_dirs:
         return "unverified local payload"
     # Do not combine the new witness with an own-tree sensitive-file exception.
-    if pnpm_targets and sensitive_ignored:
+    if required_packages and sensitive_ignored:
         return "sensitive ignored payload"
     return "clean"
 

@@ -1753,6 +1753,21 @@ class Creation:
     worktree_cwd: str | None = None
 
 
+@dataclass(frozen=True)
+class _LoopCwd:
+    """A verified logical cd driven by one literal loop binding.
+
+    The cwd fan deduplicates directories and can include a cross product. Keep
+    the original expression instead: only the very same binding (list identity,
+    not a possibly rebound variable name) may supply its iteration value.
+    """
+
+    variable: str
+    binding: list[str]
+    word: Expanded
+    previous: str | None
+
+
 @dataclass
 class _State:
     env: dict[str, str]
@@ -1766,6 +1781,7 @@ class _State:
     #: ``cd $VAR`` (``cwd`` holds the first). See ``_Walker._cwd_fan_for``.
     #: Read ONLY to record creations, never to rank a delete.
     cwd_fan: tuple[str, ...] = ()
+    cwd_loop: _LoopCwd | None = None
     #: A ``cd`` of the enclosing ``for`` lands somewhere this walk cannot
     #: name in some LATER iteration, while ``cwd`` (iteration 1) is still
     #: known. ``_add`` then ranks a relative word at ``cwd`` AND as an
@@ -4486,6 +4502,7 @@ class _Snapshot:
     private_cwd: bool = False
     physical: bool = False
     cwd_fan: tuple[str, ...] = ()
+    cwd_loop: _LoopCwd | None = None
     cwd_later_unknown: bool = False
     oldpwd_later_unknown: bool = False
     oldpwd_fan: tuple[str, ...] = ()
@@ -5566,6 +5583,7 @@ class _Walker:
             st.private_cwd,
             st.physical,
             st.cwd_fan,
+            st.cwd_loop,
             st.cwd_later_unknown,
             st.oldpwd_later_unknown,
             st.oldpwd_fan,
@@ -5577,6 +5595,7 @@ class _Walker:
         self.state.private_cwd = snap.private_cwd
         self.state.physical = snap.physical
         self.state.cwd_fan = snap.cwd_fan
+        self.state.cwd_loop = snap.cwd_loop
         self.state.cwd_later_unknown = snap.cwd_later_unknown
         self.state.oldpwd_later_unknown = snap.oldpwd_later_unknown
         self.state.oldpwd_fan = snap.oldpwd_fan
@@ -7754,6 +7773,7 @@ class _Walker:
                     physical = flag == "P"
         operands = [w for w in args if not (w.text.startswith("-") and len(w.text) > 1)]
         previous = st.cwd
+        st.cwd_loop = None
         # A privacy-hidden cd leaves relative deletion roots uninspectable too.
         # This is cwd provenance, not a whole-command taint: a later successful
         # literal cd clears it, and the existing shell snapshots isolate it.
@@ -7894,6 +7914,11 @@ class _Walker:
                 )
             elif to_oldpwd:
                 st.cwd_later_unknown = True
+        if fan and word is not None and not (outer_fan or to_oldpwd or st.cwd_later_unknown):
+            refs = {r[0] for r in word.refs if r[0] in self.for_lists}
+            if len(refs) == 1:
+                var = refs.pop()
+                st.cwd_loop = _LoopCwd(var, self.for_lists[var], word, previous)
 
     def _cwd_fan_for(
         self, w: Expanded | None, physical: bool, path: str | None, previous: str | None
@@ -8296,11 +8321,7 @@ class _Walker:
         # fan of Git bases that might move with an absolute destination.
         while args and args[0].text.startswith("-"):
             if args[0].text == "-C" and len(args) > 1:
-                pin_cwd = (
-                    pin_cwd
-                    and cwd_override is None
-                    and not any(ref[0] in self.for_lists for ref in args[1].refs)
-                )
+                pin_cwd = pin_cwd and cwd_override is None
                 cwd_override = args[1]
                 args = args[2:]
                 continue
@@ -8828,6 +8849,7 @@ class _Walker:
         name_of: Callable[[Expanded], Expanded | None] | None = None,
         cwd_fan: bool = False,
         pin_worktree_cwd: bool = False,
+        worktree_override: Expanded | None = None,
     ) -> None:
         """Record a creation candidate for ``exp`` and every ``for`` value it takes.
 
@@ -8847,19 +8869,58 @@ class _Walker:
         ``cwd_fan`` (PR #3964): the base is the walk's cwd (not ``git -C``),
         so a RELATIVE word also lands under every later outer-loop iteration's
         cwd in ``state.cwd_fan`` (see ``_cwd_fan_for``); those paths are
-        recorded too. A word that itself moves with a ``for`` loop is left to
-        the value fan above only — the cross product with the cwd fan is not
-        modelled, and recording fewer candidates is the fail-closed side.
+        recorded too. For worktrees with a varying operand, pair only a
+        proven shared loop binding, never the positions of two separate fans.
         """
         iterations = self._iterations(exp)
         if iterations is None:
             return
-        for word in [exp] + [_fan_out(exp, values) for _roots, values in iterations]:
+        moving = kind == "worktree" and bool(self.state.cwd_fan or self.state.cwd_later_unknown)
+        loop = self.state.cwd_loop
+        if worktree_override is not None:
+            # A relative -C inherits a varying shell cwd. As with a varying
+            # -C word itself, we have no verified fan of the Git bases.
+            moving = (moving and not worktree_override.text.startswith("/")) or any(
+                ref[0] in self.for_lists for ref in worktree_override.refs
+            )
+            pin_worktree_cwd = pin_worktree_cwd and not moving
+            loop = None
+        if (
+            moving
+            and iterations
+            and (
+                loop is None
+                or self.for_lists.get(loop.variable) is not loop.binding
+                or iterations[0][1].keys() != {loop.variable}
+            )
+        ):
+            # Different loops (even equally long ones), an unknown later cd
+            # or a rebound variable do not establish a common iteration.
+            loop = None
+            pin_worktree_cwd = False
+        for _roots, values in [((), {}), *iterations]:
+            word = _fan_out(exp, values) if values else exp
             named = name_of(word) if name_of is not None else word
-            path = self._literal_dir(named, base) if named is not None else None
+            if named is None:
+                continue
+            here = base
+            if moving and values:
+                here = _logical(_fan_out(loop.word, values).text, loop.previous) if loop else None
+                # Keep the old conservative first-base *write* for ranking,
+                # not as a creation: even an unpinned relative guess could
+                # claim a concurrent add in the ledger. Absolute operands
+                # name their own path, but need a known cwd for history.
+                if here != base and not named.text.startswith("/"):
+                    prior = self._literal_dir(named, base)
+                    if prior is not None:
+                        self.result.touched.append(Target(path=prior, op="write", program=kind))
+                        self._name(prior)
+                    if here is None:
+                        continue
+            path = self._literal_dir(named, here)
             if path is not None:
                 self.result.created.append(
-                    Creation(kind=kind, path=path, worktree_cwd=base if pin_worktree_cwd else None)
+                    Creation(kind=kind, path=path, worktree_cwd=here if pin_worktree_cwd else None)
                 )
                 self._name(path)
         if not cwd_fan or (exp.refs and any(r[0] in self.for_lists for r in exp.refs)):
@@ -8951,6 +9012,7 @@ class _Walker:
                         base,
                         cwd_fan=cwd_override is None,
                         pin_worktree_cwd=pin_cwd,
+                        worktree_override=cwd_override,
                     )
                 if forced and (base is None or operands[0].opaque):
                     saved = self.state.cwd

@@ -872,6 +872,74 @@ def test_worktree_history_keeps_each_loop_cwd_with_its_destination(home: Path) -
     assert created and all(c.worktree_cwd is None for c in created)
 
 
+def test_worktree_history_never_zips_independent_or_deduplicated_fans(home: Path) -> None:
+    for name in ("a", "b"):
+        (home / name).mkdir()
+    # A deduplicated fan has just one later cwd, but b is iteration three.
+    command = "for r in a a b; do (cd ~/$r; git worktree add --detach .worktrees/$r HEAD); done"
+    created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+    assert [(c.worktree_cwd, c.path) for c in created] == [
+        (str(home / r), str(home / r / ".worktrees" / r)) for r in ("a", "a", "b")
+    ]
+    for body in (
+        "for s in one two; do git worktree add --detach ~/dest/$s HEAD; done",
+        "for r in one two; do git worktree add --detach ~/dest/$r HEAD; done",
+        "git -C . worktree add --detach ~/dest/$r HEAD",
+    ):
+        command = f"for r in a b; do (cd ~/$r; {body}); done"
+        created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+        assert len(created) == 2 and all(c.worktree_cwd is None for c in created), body
+    for command in (
+        "for r in a b; do (cd ~/$r; git -C . worktree add --detach .worktrees/$r HEAD); done",
+        "for r in a b; do git -C ~/$r worktree add --detach .worktrees/$r HEAD; done",
+        "for r in a missing; do (cd ~/$r; git worktree add --detach .worktrees/$r HEAD); done",
+    ):
+        created = resolve_command(command, cwd=None, env=_env(home), home=str(home)).created
+        assert [(c.worktree_cwd, c.path) for c in created] == [(None, str(home / "a/.worktrees/a"))]
+
+
+@pytest.mark.parametrize("dest", ["~/$r/.worktrees/same", ".worktrees/$r"])
+def test_worktree_history_pairs_varying_loop_cwd_and_destination(home: Path, dest: str) -> None:
+    roots = [home / name for name in ("alpha", "beta")]
+    for root in roots:
+        _git("init", "-q", str(root), cwd=home)
+        _git("commit", "-qm", "init", "--allow-empty", cwd=root)
+        (root / ".worktrees").mkdir()
+    command = f"for r in alpha beta; do (cd ~/$r; git worktree add --detach {dest} HEAD); done"
+    env, stop = _env(home), _stop(home)
+    pending = prov.plan_creations(command, cwd=str(home), env=env)
+    assert pending is not None
+    start = time.time()
+    subprocess.run(["bash", "-c", command], cwd=home, check=True)
+    # An independent add during the same creation window must not become
+    # the loop's ledger entry or its evidence just because beta was second.
+    other = roots[0] / ".worktrees/beta"
+    _git("worktree", "add", "--detach", str(other), "HEAD", cwd=roots[0])
+    prov.commit_creations(pending, session_id=SID, env=env, scratchpad=None)
+    targets = []
+    for root in roots:
+        wt = root / ".worktrees" / ("same" if dest.startswith("~") else root.name)
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt, text=True
+        )
+        assert common.strip() == str(root / ".git")
+        targets.append(str(wt))
+    created = resolve_command(command, cwd=None, env=env, home=str(home)).created
+    calls = _live_call("loop", command, start)
+    all_paths = [*targets, str(other)]
+    found = ev_mod.gather(all_paths, session_id=SID, env=env, stop=stop, messages=calls)
+    assert found.covers == {targets[0]: ["e1"], targets[1]: ["e1"], str(other): []}, created
+    assert [(c.worktree_cwd, c.path) for c in created] == list(
+        zip(map(str, roots), targets, strict=True)
+    )
+    assert all(prov.owned_record(t, SID) is not None for t in targets)
+    assert prov.owned_record(str(other), SID) is None
+    assert ev_mod.verify(["e1"], all_paths, found, env=env, stop=stop) == {
+        t: "call loop" for t in targets
+    }
+    assert ev_mod.verify(["e1"], all_paths, found, env=env, stop=stop, alone=True) == {}
+
+
 def test_worktree_history_requires_its_own_creation_not_an_ancestor(home: Path, repo: Path) -> None:
     start = time.time()
     command = "git -C ~/proj worktree add --detach .worktrees/shared HEAD"
