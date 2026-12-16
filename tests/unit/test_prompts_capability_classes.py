@@ -165,7 +165,9 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
     # Verify results visual check stays workspace-gated and lean.
     assert (
         "Claim success only when observable; otherwise state the uncertainty. "
-        "Inspect rendered visuals."
+        "End multi-step tasks with one fast check confirming every requested "
+        "output path, exact constraint, and rendered visual state matches the "
+        "request before finishing."
     ) in flat
     assert "On selection/optimization, compare all viable candidates" not in flat
     assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
@@ -861,6 +863,7 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
         "for requests with 3+ distinct requirements",
         "6+ items or multi-stage work",
         "Inspect rendered visuals.",
+        "End multi-step tasks with one fast check",
         "compare all viable candidates before committing",
         "fully diff saved deliverables against raw sources",
         "Before destructive actions (`delete`/`terminate`)",
@@ -887,7 +890,11 @@ def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_
         "in the same turn as real tool work (never a solo `todo` turn)."
     ) in ws_head
     assert "for requests with 3+ distinct requirements" not in ws_head
-    assert "Inspect rendered visuals." in ws_head
+    assert (
+        "End multi-step tasks with one fast check confirming every requested "
+        "output path, exact constraint, and rendered visual state matches the "
+        "request before finishing."
+    ) in ws_head
     assert "On selection/optimization, compare all viable candidates" not in ws_head
     assert (
         "Before destructive actions (`delete`/`terminate`), verify the exact verb "
