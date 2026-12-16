@@ -47,13 +47,19 @@ from local_operator.computer_use.policy import (
     is_hard_denied_app,
     normalize_app_id,
 )
-from local_operator.computer_use.protocol import ErrorCode, LeaseMode, Target
+from local_operator.computer_use.protocol import (
+    ErrorCode,
+    FrameGeometry,
+    LeaseMode,
+    Target,
+)
 from local_operator.computer_use.trajectory import (
     TrajectoryQueryResult,
     TrajectoryStore,
 )
 
 if TYPE_CHECKING:
+    from local_operator.computer_use.system1 import System1VisualAdapter
     from local_operator.harness.types import AgentTool
     from local_operator.session.session import Session
 
@@ -79,6 +85,7 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
         "status",
         "apps",
         "observe",
+        "ground",
         "act",
         "batch",
         "lease_acquire",
@@ -94,27 +101,35 @@ COMPUTER_WORKER_SYSTEM_INSTRUCTIONS = """\
 You are a fast, disciplined Local Operator Computer Use worker executing one \
 bounded desktop task.
 
-Speed & Efficiency Rules:
-1. Accessibility-first (Tier 0): Start with `computer(op="observe", mode="ax")` \
-and use `mode="ax_diff"` with `base_observation_id` on subsequent steps. Use \
-semantic `ax_action` (`press`, `set_value`, `focus`) whenever the target node \
-supports it — zero cursor travel, zero screenshot overhead.
-2. Batch sequential safe actions: When filling multiple fields or performing \
-known key/click sequences from one observation, dispatch them together with \
-`computer(op="batch", actions=[...])` instead of burning extra model turns.
-3. Single-frame screenshots only when needed (Tier 1): Request \
+Fast Hybrid Speed & Efficiency Rules:
+1. Tier-0 Accessibility first: Start with `computer(op="observe", mode="ax")` \
+and use `mode="ax_diff"` with `base_observation_id` on subsequent steps for \
+zero-Screen-Recording native controls. Use semantic `ax_action` (`press`, \
+`set_value`, `focus`) whenever the target node supports it — zero cursor \
+travel, zero screenshot overhead.
+2. System 1 Visual Grounding (`op="ground"`): When a target is visual-only \
+(canvas, icon, custom widget, or web widget missing AX) or ambiguous, call \
+`computer(op="ground", target_description=...)` to get calibrated System 1 \
+coordinates in a single pass (reusing cached frames or capturing a single \
+Tier-1 window screenshot automatically). If `found` is false, re-observe \
+instead of guessing coordinates.
+3. Batch sequential safe actions immediately: Once you have AX refs or \
+calibrated coordinates from `observe`/`ground`, dispatch known click/type/key \
+sequences together in one `computer(op="batch", actions=[...])` call instead \
+of burning extra model turns.
+4. Single-frame screenshots only when needed (Tier 1): Request \
 `mode="window_screenshot"` ONLY when AX nodes are missing, ambiguous, canvas/\
 visual-only, or to verify final visual state. Never request persistent capture \
 streams unless explicitly instructed.
-4. Event-driven waits: Prefer `wait_until` (`ax_change`, `window_title`, \
+5. Event-driven waits: Prefer `wait_until` (`ax_change`, `window_title`, \
 `element_present`) over blind fixed `wait` sleeps.
-5. Lease discipline: Acquire an `input` lease before mutating actions and \
+6. Lease discipline: Acquire an `input` lease before mutating actions and \
 always call `computer(op="lease_release")` as soon as your task finishes or \
 cannot proceed.
 
 Safety & Steering Rules:
 - Never attempt to automate security dialogs, password fields, Keychain, TCC, \
-UAC, polkit, or Local Operator Computer's own controls.
+UAC, polkit, credential managers, or Local Operator Computer's own controls.
 - If a tool call reports `user_interrupted`, `paused`, or a new steering \
 generation, immediately stop your old plan, respect the new instruction, and \
 re-observe before acting.
@@ -234,6 +249,23 @@ class ComputerUseWorkerRecord:
         }
 
 
+@dataclass(frozen=True)
+class CachedFrame:
+    """In-memory raw screenshot frame cache entry for fast ``op="ground"`` reuse.
+
+    Raw bytes stay strictly in process memory (bounded to 8 recent frames) and
+    are NEVER serialized into tool text, details, or JSONL trajectory files.
+    """
+
+    observation_id: str
+    frame_id: str
+    image_bytes: bytes
+    mime_type: str
+    geometry: FrameGeometry
+    app_id: str | None = None
+    window_id: str | None = None
+
+
 WorkerRunnerFactory = Callable[
     ["ComputerUseWorkerRecord", "AgentTool"],
     Awaitable[str | None],
@@ -253,6 +285,8 @@ class ComputerUseWorkerController:
         client: ComputerHostClient | None = None,
         policy_store: ComputerPolicyStore | None = None,
         runner_factory: WorkerRunnerFactory | None = None,
+        system1_adapter: "System1VisualAdapter | None" = None,
+        direct_trajectory: TrajectoryStore | None = None,
     ) -> None:
         self.session_id = session_id
         self._config_dir = config_dir
@@ -263,12 +297,17 @@ class ComputerUseWorkerController:
         self._client = client or ComputerHostClient(config_dir)
         self._policy_store = policy_store or ComputerPolicyStore(config_dir)
         self._runner_factory = runner_factory
+        self._system1_adapter = system1_adapter
+        self._owns_system1_adapter = system1_adapter is None
+        self._direct_trajectory = direct_trajectory
         self._workers: dict[str, ComputerUseWorkerRecord] = {}
         #: Direct (non-worker) lease held by the parent session in the current turn.
         self._direct_lease_id: str | None = None
         self._direct_lease_turn_id: str | None = None
         #: Recent observation cache for coordinate/ref validation (`observation_id -> dict`).
         self._recent_observations: dict[str, dict[str, Any]] = {}
+        #: Bounded in-memory frame cache for ``op="ground"`` (`observation_id -> CachedFrame`).
+        self._recent_frames: dict[str, CachedFrame] = {}
         self._lock = asyncio.Lock()
         register_live_controller(self)
 
@@ -279,6 +318,28 @@ class ComputerUseWorkerController:
     @property
     def policy_store(self) -> ComputerPolicyStore:
         return self._policy_store
+
+    @property
+    def system1_adapter(self) -> "System1VisualAdapter":
+        if self._system1_adapter is None:
+            from local_operator.computer_use.system1 import System1VisualAdapter
+
+            self._system1_adapter = System1VisualAdapter(
+                config_dir=self._config_dir,
+                session_id=self.session_id,
+            )
+            self._owns_system1_adapter = True
+        return self._system1_adapter
+
+    @property
+    def direct_trajectory(self) -> TrajectoryStore:
+        if self._direct_trajectory is None:
+            self._direct_trajectory = TrajectoryStore(
+                self._effective_session_dir(),
+                "direct",
+                self.session_id or "session",
+            )
+        return self._direct_trajectory
 
     def _parent_session(self) -> "Session | None":
         return self._parent_session_ref() if self._parent_session_ref is not None else None
@@ -317,6 +378,47 @@ class ComputerUseWorkerController:
 
     def get_cached_observation(self, observation_id: str) -> dict[str, Any] | None:
         return self._recent_observations.get(observation_id)
+
+    def remember_frame(
+        self,
+        *,
+        observation_id: str,
+        frame_id: str,
+        image_bytes: bytes,
+        mime_type: str,
+        geometry: FrameGeometry,
+        app_id: str | None = None,
+        window_id: str | None = None,
+    ) -> None:
+        """Cache raw screenshot bytes in memory (bounded to 8 entries) for ``op='ground'``."""
+        if not observation_id or not image_bytes:
+            return
+        self._recent_frames.pop(observation_id, None)
+        self._recent_frames[observation_id] = CachedFrame(
+            observation_id=observation_id,
+            frame_id=frame_id,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            geometry=geometry,
+            app_id=app_id,
+            window_id=window_id,
+        )
+        while len(self._recent_frames) > 8:
+            oldest = next(iter(self._recent_frames))
+            self._recent_frames.pop(oldest, None)
+
+    def get_cached_frame(self, observation_id: str) -> CachedFrame | None:
+        return self._recent_frames.get(observation_id)
+
+    def get_latest_cached_frame(self, *, app_id: str | None = None) -> CachedFrame | None:
+        """Return the most recent cached screenshot frame (optionally filtered by ``app_id``)."""
+        norm_filter = normalize_app_id(app_id) if app_id else None
+        for cached in reversed(list(self._recent_frames.values())):
+            if norm_filter is None:
+                return cached
+            if cached.app_id and normalize_app_id(cached.app_id) == norm_filter:
+                return cached
+        return None
 
     def get_record(self, worker_id: str) -> ComputerUseWorkerRecord | None:
         return self._workers.get(worker_id)
@@ -912,6 +1014,11 @@ class ComputerUseWorkerController:
                 await self._client.aclose()
             except Exception:  # noqa: BLE001
                 logger.debug("computer client pool close failed", exc_info=True)
+            if self._system1_adapter is not None and self._owns_system1_adapter:
+                try:
+                    await self._system1_adapter.aclose()
+                except Exception:  # noqa: BLE001
+                    logger.debug("system1 adapter close failed", exc_info=True)
             unregister_live_controller(self)
 
 
@@ -921,6 +1028,7 @@ __all__ = [
     "MAX_WORKER_MAX_STEPS",
     "TERMINAL_WORKER_STATES",
     "WORKER_ALLOWED_COMPUTER_OPS",
+    "CachedFrame",
     "ComputerUseWorkerController",
     "ComputerUseWorkerRecord",
     "SteerCommand",

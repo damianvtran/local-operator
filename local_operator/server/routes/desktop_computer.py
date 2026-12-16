@@ -8,6 +8,10 @@ Endpoints (all gated by ``Depends(require_desktop)``):
 * ``POST /v1/desktop/computer/approvals`` — record an operator-authorized
   per-app grant (``authority="operator_ui"``; V7 voice authority refused).
 * ``DELETE /v1/desktop/computer/approvals/{app_id}`` — revoke per-app grant(s).
+* ``POST /v1/desktop/computer/permissions/approve-and-guide`` — atomic
+  Approval Card follow-through: approves an app (enforcing the hard deny-list),
+  inspects live OS permissions, and immediately opens the native Drag-to-Settings
+  guide when any required OS permission is missing.
 * ``GET  /v1/desktop/computer/workers`` — list live workers across active
   sessions for Desktop UI peering.
 * ``GET  /v1/desktop/computer/workers/{worker_id}`` — inspect one worker and
@@ -23,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +48,7 @@ from local_operator.computer_use.policy import (
     PolicyError,
     VoiceApprovalForbiddenError,
 )
-from local_operator.computer_use.protocol import ErrorCode
+from local_operator.computer_use.protocol import ErrorCode, PermissionName
 from local_operator.computer_use.worker import (
     SteerCommand,
     find_live_worker,
@@ -87,6 +92,37 @@ class WorkerSteerBody(BaseModel):
 
     command: SteerCommand
     instruction: str | None = Field(default=None, max_length=4096)
+
+
+class ApproveAndGuideBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    app_id: str | None = Field(default=None, min_length=1, max_length=256)
+    session_id: str | None = None
+    scope: ApprovalScope = "persistent"
+    required_permissions: list[PermissionName] = Field(default_factory=lambda: ["accessibility"])
+
+
+def _resolve_companion_control_key(request: Request, root: Path) -> str | None:
+    """Resolve the private companion direct-UI control key without logging it.
+
+    Checks app state (injected by Desktop UI launcher/tests), the ``0600``
+    ``run/computer-use/control.key`` file under ``config_dir``, and finally
+    ``LOCAL_OPERATOR_COMPUTER_CONTROL_KEY``. Never exposed to ``agent_tool``.
+    """
+    state_key = getattr(request.app.state, "computer_control_key", None)
+    if isinstance(state_key, str) and state_key.strip():
+        return state_key.strip()
+    key_path = root / "run" / "computer-use" / "control.key"
+    if key_path.exists() and not key_path.is_symlink() and key_path.is_file():
+        try:
+            raw = key_path.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw
+        except OSError:
+            pass
+    env_key = os.environ.get("LOCAL_OPERATOR_COMPUTER_CONTROL_KEY", "").strip()
+    return env_key or None
 
 
 @router.get("/v1/desktop/computer/status", response_model=CRUDResponse[dict[str, Any]])
@@ -212,6 +248,125 @@ async def revoke_computer_approval(
         status=200,
         message="Computer app approval revoked",
         result={"app_id": app_id, "removed": removed},
+    )
+
+
+@router.post(
+    "/v1/desktop/computer/permissions/approve-and-guide",
+    response_model=CRUDResponse[dict[str, Any]],
+)
+async def approve_and_guide_computer_permissions(
+    request: Request,
+    body: ApproveAndGuideBody,
+) -> CRUDResponse[dict[str, Any]]:
+    """Approval Card follow-through: grant per-app approval + open Drag-to-Settings guide.
+
+    1. If ``app_id`` is provided, records an ``operator_ui`` grant while strictly
+       enforcing the non-overridable hard deny-list (credential managers,
+       System Settings, Keychain, SecurityAgent stay refused with HTTP 403).
+    2. Queries companion ``/status`` for live OS permissions.
+    3. Computes ``missing_permissions`` against ``required_permissions`` and,
+       when non-empty and the companion is running, immediately calls
+       ``POST /permissions/guide`` for the first missing permission to open
+       System Settings + the docked Drag-to-Settings accessory panel.
+    """
+    root = _config_root(request)
+    store = ComputerPolicyStore(root)
+
+    approved = False
+    resolved_app_id: str | None = None
+    if body.app_id is not None:
+        try:
+            grant = store.grant_app(
+                app_id=body.app_id,
+                authority="operator_ui",
+                scope=body.scope,
+                session_id=body.session_id,
+            )
+        except VoiceApprovalForbiddenError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "voice_approval_forbidden", "message": str(exc)},
+            ) from exc
+        except PolicyError as exc:
+            status_code = (
+                403
+                if exc.code
+                in (
+                    ErrorCode.HARD_DENIED_SURFACE,
+                    ErrorCode.POLICY_DENIED,
+                    ErrorCode.UNAUTHORIZED,
+                )
+                else 400
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail={"code": exc.code.value, "message": str(exc)},
+            ) from exc
+        approved = True
+        resolved_app_id = grant.app_id
+
+    requested_permissions: list[PermissionName] = list(
+        dict.fromkeys(body.required_permissions or ["accessibility"])
+    )
+    permissions: dict[str, str] = {}
+    liv, _record = state_store.liveness(root)
+    companion_live = False
+    guide_opened = False
+    guide_permission: str | None = None
+    call_session_id = (body.session_id or "").strip() or "desktop-api-permissions"
+
+    if liv is not state_store.Liveness.ABSENT:
+        async with ComputerHostClient(root) as client:
+            try:
+                live = await client.status(session_id=call_session_id, timeout_s=3.0)
+                permissions = dict(live.permissions.model_dump(mode="json"))
+                companion_live = True
+            except (ComputerHostUnreachable, ComputerHostError) as exc:
+                logger.warning("approve-and-guide: companion /status failed: %s", exc)
+
+            missing_permissions: list[PermissionName] = [
+                perm for perm in requested_permissions if permissions.get(perm) != "granted"
+            ]
+
+            if companion_live and missing_permissions:
+                first_missing = missing_permissions[0]
+                control_key = _resolve_companion_control_key(request, root)
+                try:
+                    guide_res = await client.open_permissions_guide_direct(
+                        permission=first_missing,
+                        session_id=call_session_id,
+                        control_key=control_key,
+                        timeout_s=5.0,
+                    )
+                    guide_opened = bool(guide_res.get("opened", True))
+                    guide_permission = first_missing if guide_opened else None
+                except (ComputerHostUnreachable, ComputerHostError) as exc:
+                    logger.warning(
+                        "approve-and-guide: companion /permissions/guide(%s) failed: %s",
+                        first_missing,
+                        exc,
+                    )
+    else:
+        missing_permissions = list(requested_permissions)
+
+    ready = companion_live and len(missing_permissions) == 0
+    return CRUDResponse[dict[str, Any]](
+        status=200,
+        message=(
+            "Computer permissions ready"
+            if ready
+            else "Computer approval processed; OS permission onboarding required"
+        ),
+        result={
+            "approved": approved,
+            "app_id": resolved_app_id,
+            "missing_permissions": missing_permissions,
+            "permissions": permissions,
+            "guide_opened": guide_opened,
+            "guide_permission": guide_permission,
+            "ready": ready,
+        },
     )
 
 

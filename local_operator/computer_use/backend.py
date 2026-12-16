@@ -40,10 +40,13 @@ import httpx
 
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.protocol import (
+    HEADER_CONTROL_KEY,
     HEADER_INSTANCE_ID,
     HEADER_SESSION_KEY,
     PROTO_VERSION,
     ComputerAction,
+    CursorMode,
+    CursorStateParams,
     ErrorCode,
     HealthResponse,
     HostStatusResult,
@@ -1041,6 +1044,150 @@ class ComputerHostClient:
             worker_id=worker_id,
             auto_start=False,
             timeout_s=timeout_s,
+        )
+
+    async def set_cursor_state(
+        self,
+        *,
+        mode: CursorMode,
+        session_id: str,
+        x: float | None = None,
+        y: float | None = None,
+        display_id: str | None = None,
+        label: str | None = None,
+        ttl_ms: int | None = None,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
+        lease_id: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Update companion cursor feedback state (``POST /cursor/state``).
+
+        Backwards-compatible with older ``proto: 1`` companions that do not
+        implement ``/cursor/state``: returns ``{"supported": False}`` on HTTP
+        404/405 or ``capability_unsupported`` instead of failing the caller.
+        """
+        validated = CursorStateParams(
+            mode=mode,
+            x=x,
+            y=y,
+            display_id=display_id,
+            label=label,
+            ttl_ms=ttl_ms,
+        )
+        try:
+            result = await self.call(
+                "/cursor/state",
+                validated.model_dump(mode="json", exclude_none=True),
+                session_id=session_id,
+                turn_id=turn_id,
+                worker_id=worker_id,
+                lease_id=lease_id,
+                auto_start=False,
+                timeout_s=timeout_s,
+            )
+        except ComputerHostError as exc:
+            if exc.http_status in (404, 405) or exc.code == ErrorCode.CAPABILITY_UNSUPPORTED.value:
+                return {"supported": False}
+            raise
+        if "supported" not in result:
+            return {"supported": True, **result}
+        return result
+
+    async def open_permissions_guide_direct(
+        self,
+        *,
+        permission: PermissionName,
+        session_id: str,
+        control_key: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Authenticated Desktop UI call to open the native Drag-to-Settings panel.
+
+        ONLY for authenticated Desktop UI server routes (never invoked from
+        ``agent_tool``). Stamps ``invocation_source="direct_ui"`` and sends
+        ``HEADER_CONTROL_KEY`` when ``control_key`` is available so the
+        companion can open System Settings + the docked drag panel.
+        """
+        if not session_id.strip():
+            raise ValueError("session_id must be non-empty")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(1.0, float(timeout_s))
+        current = await self._discover_live_state(auto_start=False, deadline=deadline)
+        if not self._is_health_cached(current):
+            await self.probe_health(current, deadline=deadline)
+
+        request_id = uuid.uuid4().hex
+        envelope = {
+            "proto": PROTO_VERSION,
+            "request_id": request_id,
+            "invocation_source": "direct_ui",
+            "session_id": session_id,
+            "turn_id": None,
+            "worker_id": None,
+            "lease_id": None,
+            "params": {"permission": permission, "open": True},
+        }
+        headers = self._post_headers(current)
+        if control_key:
+            headers[HEADER_CONTROL_KEY] = control_key
+        body = encode_strict_json(envelope)
+        remaining = max(0.5, deadline - loop.time())
+
+        try:
+            client = await self._get_pooled_client(current)
+            resp = await client.post(
+                "/permissions/guide",
+                content=body,
+                headers=headers,
+                timeout=httpx.Timeout(remaining),
+            )
+        except httpx.TimeoutException as exc:
+            raise ComputerHostError(
+                ErrorCode.TIMEOUT.value,
+                "Local Operator Computer timed out on '/permissions/guide' "
+                f"after {timeout_s:.1f}s.",
+                retryable=False,
+                http_status=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ComputerHostUnreachable(
+                f"Local Operator Computer connection failed during '/permissions/guide': {exc}"
+            ) from exc
+
+        try:
+            parsed = parse_response_bytes(resp.content)
+        except Exception as exc:  # noqa: BLE001
+            raise ComputerHostError(
+                ErrorCode.INTERNAL_ERROR.value,
+                "Local Operator Computer returned invalid response "
+                f"(HTTP {resp.status_code}): {exc}",
+                retryable=False,
+                http_status=resp.status_code,
+            ) from exc
+
+        if parsed.instance_id != current.instance_id:
+            raise ComputerHostError(
+                ErrorCode.INSTANCE_MISMATCH.value,
+                "Local Operator Computer response instance_id did not match pinned host.",
+                retryable=False,
+                http_status=409,
+            )
+        if parsed.request_id != request_id:
+            raise ComputerHostError(
+                ErrorCode.INTERNAL_ERROR.value,
+                "Local Operator Computer response request_id did not match request.",
+                retryable=False,
+                http_status=502,
+            )
+        if isinstance(parsed, RpcSuccessResponse):
+            return dict(parsed.result)
+        raise ComputerHostError(
+            parsed.error.code,
+            parsed.error.message,
+            retryable=parsed.error.retryable,
+            details=dict(parsed.error.details),
+            http_status=resp.status_code,
         )
 
 

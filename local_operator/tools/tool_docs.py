@@ -1613,6 +1613,24 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 ),
             ),
             ToolDocOp(
+                op="ground",
+                blurb=(
+                    "System 1 visual target grounding (Jev 1.14 with fast-vision "
+                    "fallback) returning calibrated ClickAction coordinates."
+                ),
+                fields=(
+                    "target_description",
+                    "observation_id",
+                    "app_id",
+                    "window_id",
+                    "auto_observe",
+                    "min_confidence",
+                    "vet_action",
+                    "scale",
+                    "app_ids",
+                ),
+            ),
+            ToolDocOp(
                 op="act",
                 blurb=(
                     "Run one validated action bound to observation_id "
