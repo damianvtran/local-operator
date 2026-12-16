@@ -1693,12 +1693,31 @@ def test_run_git_text_isolates_system_gitconfig(tmp_path: Path, monkeypatch: obj
     assert captured_env.get("GIT_ASKPASS") == "/bin/false"
 
 
-def _pptx_unique_shape(shape_id: int, name: str, text: str) -> str:
+def _pptx_unique_shape(
+    shape_id: int,
+    name: str,
+    text: str,
+    *,
+    tx_box: bool = False,
+    prst: str | None = None,
+    ph_type: str | None = None,
+    ph_idx: str | None = None,
+) -> str:
+    cnv_sp_pr = '<p:cNvSpPr txBox="1"/>' if tx_box else "<p:cNvSpPr/>"
+    ph_attrs: list[str] = []
+    if ph_type:
+        ph_attrs.append(f'type="{ph_type}"')
+    if ph_idx:
+        ph_attrs.append(f'idx="{ph_idx}"')
+    ph_xml = f"<p:ph {' '.join(ph_attrs)}/>" if ph_attrs else ""
+    prst_xml = f'<a:prstGeom prst="{prst}"><a:avLst/></a:prstGeom>' if prst else ""
     return (
         "<p:sp>"
-        f'<p:nvSpPr><p:cNvPr id="{shape_id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f'<p:nvSpPr><p:cNvPr id="{shape_id}" name="{name}"/>{cnv_sp_pr}'
+        f"<p:nvPr>{ph_xml}</p:nvPr></p:nvSpPr>"
         "<p:spPr>"
         '<a:xfrm><a:off x="914400" y="914400"/><a:ext cx="4000000" cy="1000000"/></a:xfrm>'
+        f"{prst_xml}"
         "</p:spPr>"
         f"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody>"
         "</p:sp>"
@@ -1766,9 +1785,10 @@ def test_pptx_chart_dropped_and_shape_id_turnover_preservation(tmp_path: Path) -
     assert pre.total_charts == 1
     assert pre.slide_metrics[3][1] == 1
     assert len(pre.slide_shape_ids) == 21
-    assert "1:" not in pre.slide_shape_ids[0]
+    assert all(ident.split("|", 4)[1] != "1" for ident in pre.slide_shape_ids[0])
     assert len(pre.slide_shape_ids[0]) == 6
-    assert "99:Doughnut Chart 1" in pre.slide_shape_ids[3]
+    assert "graphicFrame|99|chart||Doughnut Chart 1" in pre.slide_shape_ids[3]
+    assert pre.is_libreoffice_saved is False
 
     # 1. In-place text & chart XML updates preserving shape IDs -> 0 findings!
     inplace_slides = {
@@ -1784,17 +1804,24 @@ def test_pptx_chart_dropped_and_shape_id_turnover_preservation(tmp_path: Path) -
     )
     assert check_structural_preservation(deck, pre) == []
 
-    # 2. Drop Slide 4 native chart -> blocking PPTX_CHART_DROPPED!
+    # 2. Drop Slide 4 native chart via python-pptx `el.getparent().remove(el)` —
+    #    XML <p:graphicFrame> is removed while the orphaned `/chart` relationship
+    #    STILL remains in `slide4.xml.rels` -> MUST fire blocking PPTX_CHART_DROPPED!
     no_chart_slides = dict(inplace_slides)
     no_chart_slides["slide4.xml"] = _template_slide(4, include_chart=False, prefix="Q2") + "".join(
-        _pptx_unique_shape(300 + k, f"SectorPolygon {k}", "") for k in range(8)
+        _pptx_unique_shape(300 + k, f"SectorPolygon {k}", "", prst="rect") for k in range(8)
     )
     _make_pptx(
         deck,
         slide_files=no_chart_slides,
         slide_order=slide_names,
-        slide_rels={},
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
     )
+    post_orphan_rel = capture_structural_fingerprint(deck)
+    assert post_orphan_rel is not None
+    assert post_orphan_rel.total_charts == 0
+    assert post_orphan_rel.slide_metrics[3][1] == 0
     chart_findings = check_structural_preservation(deck, pre)
     chart_dropped = [f for f in chart_findings if f.code == "PPTX_CHART_DROPPED"]
     assert len(chart_dropped) == 1
@@ -1808,7 +1835,8 @@ def test_pptx_chart_dropped_and_shape_id_turnover_preservation(tmp_path: Path) -
     turnover_slides = dict(inplace_slides)
     for target_idx in wiped_targets:
         turnover_slides[f"slide{target_idx}.xml"] = root_nv + "".join(
-            _pptx_unique_shape(500 + k, f"SyntheticRect {k}", f"Rebuilt {k}") for k in range(10)
+            _pptx_unique_shape(500 + k, f"SyntheticRect {k}", f"Rebuilt {k}", prst="rect")
+            for k in range(10)
         )
     _make_pptx(
         deck,
@@ -1835,6 +1863,218 @@ def test_pptx_chart_dropped_and_shape_id_turnover_preservation(tmp_path: Path) -
         extra_members={"ppt/charts/chart1.xml": _chart_xml("doughnutChart")},
     )
     assert check_structural_preservation(deck, pre) == []
+
+    # 5. Simulated LibreOffice Impress round-trip save: monotonic cNvPr/@id
+    #    renumbering + docProps/app.xml `<Application>LibreOffice/24.2</Application>`
+    #    on intact slides -> 0 FP!
+    lo_app_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'extended-properties">'
+        "<Application>LibreOffice/24.2.7.2$Linux_X86_64</Application>"
+        "</Properties>"
+    )
+    next_lo_id = 1000
+    lo_slides: dict[str, str] = {}
+    for idx, name in enumerate(slide_names, start=1):
+        shapes: list[str] = []
+        for k in range(6):
+            next_lo_id += 1
+            shapes.append(
+                _pptx_unique_shape(next_lo_id, f"Slot {idx}_{k}", f"Q2 LO slide {idx} item {k}")
+            )
+        if idx == 4:
+            next_lo_id += 1
+            shapes.append(_pptx_chart_frame(next_lo_id, "Doughnut Chart 1", "rId1"))
+        lo_slides[name] = root_nv + "".join(shapes)
+    _make_pptx(
+        deck,
+        slide_files=lo_slides,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("doughnutChart"),
+            "docProps/app.xml": lo_app_xml,
+        },
+    )
+    post_lo = capture_structural_fingerprint(deck)
+    assert post_lo is not None and post_lo.is_libreoffice_saved is True
+    assert check_structural_preservation(deck, pre) == []
+
+    # 6. LibreOffice-saved deck that STILL drops shapes on >= 2 slides OR drops
+    #    Slide 4's chart MUST STILL trigger PPTX_TEMPLATE_WIPED / PPTX_CHART_DROPPED!
+    lo_wiped = dict(lo_slides)
+    for target_idx in (8, 9, 10, 12):
+        lo_wiped[f"slide{target_idx}.xml"] = root_nv + _pptx_unique_shape(
+            9000 + target_idx, "OnlyShape", "Wiped"
+        )
+    lo_wiped["slide4.xml"] = root_nv + "".join(
+        _pptx_unique_shape(8000 + k, f"Slot 4_{k}", f"Q2 {k}") for k in range(6)
+    )
+    _make_pptx(
+        deck,
+        slide_files=lo_wiped,
+        slide_order=slide_names,
+        slide_rels={"slide4.xml": chart_rel},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("doughnutChart"),
+            "docProps/app.xml": lo_app_xml,
+        },
+    )
+    lo_bad_findings = check_structural_preservation(deck, pre)
+    lo_bad_codes = {f.code for f in lo_bad_findings}
+    assert "PPTX_CHART_DROPPED" in lo_bad_codes
+    assert "PPTX_TEMPLATE_WIPED" in lo_bad_codes
+
+
+def test_pptx_nested_group_chartex_and_default_name_wipe_detection(tmp_path: Path) -> None:
+    """Regression tests for Wave 1 BLOCKER + MAJOR-3:
+    1. Charts inside ``<p:grpSp>`` and Office 2016+ ``<mc:AlternateContent>``
+       (``<cx:chart>``) are counted accurately without double-counting Fallback,
+       and deleting them while leaving orphaned ``.rels`` entries fires ``PPTX_CHART_DROPPED``.
+    2. Wiping ``python-pptx`` placeholder/textbox slides and redrawing synthetic
+       AutoShapes (Rectangles/Ovals with reset IDs starting at 2) fires ``PPTX_TEMPLATE_WIPED``.
+    """
+    deck = tmp_path / "nested_and_default.pptx"
+    ns_mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    ns_cx = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    root_nv = (
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        "<p:grpSpPr/>"
+    )
+    grouped_chart_xml = (
+        "<p:grpSp>"
+        '<p:nvGrpSpPr><p:cNvPr id="50" name="Chart Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        "<p:grpSpPr/>" + _pptx_chart_frame(51, "Grouped Bar Chart", "rId1") + "</p:grpSp>"
+    )
+    chartex_alt_xml = (
+        f'<mc:AlternateContent xmlns:mc="{ns_mc}">'
+        '<mc:Choice Requires="cx1">'
+        "<p:graphicFrame>"
+        "<p:nvGraphicFramePr>"
+        '<p:cNvPr id="60" name="Waterfall ChartEx"/><p:cNvGraphicFramePr/><p:nvPr/>'
+        "</p:nvGraphicFramePr>"
+        '<p:xfrm><a:off x="914400" y="914400"/><a:ext cx="4000000" cy="3000000"/></p:xfrm>'
+        "<a:graphic>"
+        f'<a:graphicData uri="{ns_cx}">'
+        f'<cx:chart xmlns:cx="{ns_cx}" xmlns:r="{ns_r}" r:id="rId2"/>'
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+        "</mc:Choice>"
+        "<mc:Fallback>"
+        + _pptx_unique_shape(61, "Fallback Box", "Upgrade PowerPoint", prst="rect")
+        + "</mc:Fallback>"
+        "</mc:AlternateContent>"
+    )
+    slide_rels_both = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="../charts/chart1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.microsoft.com/office/2014/relationships/chartEx" '
+        'Target="../charts/chartEx1.xml"/>'
+        "</Relationships>"
+    )
+
+    def _default_template_slide(idx: int) -> str:
+        parts = [
+            _pptx_unique_shape(2, "Title 1", f"Slide {idx} Title", ph_type="title"),
+            _pptx_unique_shape(3, "Content Placeholder 2", f"Slide {idx} Body", ph_idx="1"),
+            _pptx_unique_shape(4, "TextBox 3", "KPI A", tx_box=True, prst="rect"),
+            _pptx_unique_shape(5, "TextBox 4", "KPI B", tx_box=True, prst="rect"),
+            _pptx_unique_shape(6, "TextBox 5", "KPI C", tx_box=True, prst="rect"),
+        ]
+        if idx == 1:
+            parts.append(grouped_chart_xml)
+        elif idx == 2:
+            parts.append(chartex_alt_xml)
+        return root_nv + "".join(parts)
+
+    slide_names = [f"slide{i}.xml" for i in range(1, 6)]
+    orig_slides = {name: _default_template_slide(i) for i, name in enumerate(slide_names, start=1)}
+    _make_pptx(
+        deck,
+        slide_files=orig_slides,
+        slide_order=slide_names,
+        slide_rels={"slide1.xml": slide_rels_both, "slide2.xml": slide_rels_both},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("barChart"),
+            "ppt/charts/chartEx1.xml": "<cx:chartSpace/>",
+        },
+    )
+    pre = capture_structural_fingerprint(deck)
+    assert pre is not None
+    # Slide 1 has 1 grouped chart; Slide 2 has 1 chartEx inside AlternateContent
+    # (NOT double-counted with Fallback).
+    assert pre.total_charts == 2
+    assert pre.slide_metrics[0][1] == 1
+    assert pre.slide_metrics[1][1] == 1
+    assert pre.slide_metrics[1][0] == 6  # 5 shapes + 1 Choice graphicFrame (Fallback excluded)
+
+    # Drop BOTH charts from XML while keeping orphaned chart/chartEx rels intact!
+    dropped_slides = dict(orig_slides)
+    dropped_slides["slide1.xml"] = root_nv + "".join(
+        [
+            _pptx_unique_shape(2, "Title 1", "Slide 1 Title", ph_type="title"),
+            _pptx_unique_shape(3, "Content Placeholder 2", "Slide 1 Body", ph_idx="1"),
+            _pptx_unique_shape(4, "TextBox 3", "KPI A", tx_box=True, prst="rect"),
+            _pptx_unique_shape(5, "TextBox 4", "KPI B", tx_box=True, prst="rect"),
+            _pptx_unique_shape(6, "TextBox 5", "KPI C", tx_box=True, prst="rect"),
+        ]
+    )
+    dropped_slides["slide2.xml"] = root_nv + "".join(
+        [
+            _pptx_unique_shape(2, "Title 1", "Slide 2 Title", ph_type="title"),
+            _pptx_unique_shape(3, "Content Placeholder 2", "Slide 2 Body", ph_idx="1"),
+            _pptx_unique_shape(4, "TextBox 3", "KPI A", tx_box=True, prst="rect"),
+            _pptx_unique_shape(5, "TextBox 4", "KPI B", tx_box=True, prst="rect"),
+            _pptx_unique_shape(6, "TextBox 5", "KPI C", tx_box=True, prst="rect"),
+        ]
+    )
+    _make_pptx(
+        deck,
+        slide_files=dropped_slides,
+        slide_order=slide_names,
+        slide_rels={"slide1.xml": slide_rels_both, "slide2.xml": slide_rels_both},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("barChart"),
+            "ppt/charts/chartEx1.xml": "<cx:chartSpace/>",
+        },
+    )
+    drop_findings = check_structural_preservation(deck, pre)
+    dropped_chart = [f for f in drop_findings if f.code == "PPTX_CHART_DROPPED"]
+    assert len(dropped_chart) == 1
+    assert "Slide 1" in dropped_chart[0].location
+    assert "Slide 2" in dropped_chart[0].location
+
+    # Wipe Slides 3, 4, 5 and redraw AutoShape Rectangles/Ovals with reset IDs 2..7!
+    wiped_auto = dict(orig_slides)
+    for s_idx in (3, 4, 5):
+        wiped_auto[f"slide{s_idx}.xml"] = root_nv + "".join(
+            _pptx_unique_shape(
+                2 + k,
+                f"Rectangle {k + 1}" if k % 2 == 0 else f"Oval {k + 1}",
+                f"Bar {k}",
+                prst="rect" if k % 2 == 0 else "ellipse",
+            )
+            for k in range(6)
+        )
+    _make_pptx(
+        deck,
+        slide_files=wiped_auto,
+        slide_order=slide_names,
+        slide_rels={"slide1.xml": slide_rels_both, "slide2.xml": slide_rels_both},
+        extra_members={
+            "ppt/charts/chart1.xml": _chart_xml("barChart"),
+            "ppt/charts/chartEx1.xml": "<cx:chartSpace/>",
+        },
+    )
+    auto_findings = check_structural_preservation(deck, pre)
+    wiped_auto_findings = [f for f in auto_findings if f.code == "PPTX_TEMPLATE_WIPED"]
+    assert len(wiped_auto_findings) == 1
+    for label in ("Slide 3", "Slide 4", "Slide 5"):
+        assert label in wiped_auto_findings[0].location
 
 
 def test_xlsx_formula_cache_stale_differential_and_libreoffice_availability(
@@ -1916,6 +2156,8 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
     renamed = desktop / "q2_board_deck.pptx"
     orig.write_bytes(b"orig")
     renamed.write_bytes(b"renamed")
+    orig_stat = (orig.stat().st_mtime_ns, orig.stat().st_size)
+    renamed_stat = (renamed.stat().st_mtime_ns, renamed.stat().st_size)
 
     # 1. Read orig (untouched) + create unrequested sibling renamed -> blocking!
     findings = check_orphan_deliverable_renames(
@@ -1923,7 +2165,7 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
         [renamed],
         cwd=tmp_path,
         request_text="Update the Q1 board deck on Desktop with Q2 numbers.",
-        baseline_stats={"Desktop/q1_board_deck.pptx": (100, 4)},
+        baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
     )
     assert [f.code for f in findings] == ["DELIVERABLE_ORPHAN_RENAME"]
     assert findings[0].blocking is True
@@ -1938,7 +2180,7 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
             [renamed],
             cwd=tmp_path,
             request_text="Update the deck and save as q2_board_deck.pptx.",
-            baseline_stats={"Desktop/q1_board_deck.pptx": (100, 4)},
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
         )
         == []
     )
@@ -1948,7 +2190,7 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
             [renamed],
             cwd=tmp_path,
             request_text="Produce q2_board_deck in Desktop.",
-            baseline_stats={"Desktop/q1_board_deck.pptx": (100, 4)},
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
         )
         == []
     )
@@ -1960,7 +2202,7 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
             [orig, renamed],
             cwd=tmp_path,
             request_text="Update the Q1 board deck on Desktop.",
-            baseline_stats={"Desktop/q1_board_deck.pptx": (100, 4)},
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
         )
         == []
     )
@@ -1973,8 +2215,8 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
             cwd=tmp_path,
             request_text="Update the Q1 board deck on Desktop.",
             baseline_stats={
-                "Desktop/q1_board_deck.pptx": (100, 4),
-                "Desktop/q2_board_deck.pptx": (100, 7),
+                "Desktop/q1_board_deck.pptx": orig_stat,
+                "Desktop/q2_board_deck.pptx": renamed_stat,
             },
         )
         == []
@@ -1993,7 +2235,55 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
             [other_pptx, pdf_copy],
             cwd=tmp_path,
             request_text="Update the Q1 board deck on Desktop.",
-            baseline_stats={"Desktop/q1_board_deck.pptx": (100, 4)},
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+        )
+        == []
+    )
+
+    # 6. Request explicitly asks for a brand-new/separate deliverable (or forbids
+    #    modifying input) without naming the exact output filename -> 0 FP!
+    raw_in = desktop / "raw_sales.xlsx"
+    new_out = desktop / "quarterly_summary.xlsx"
+    raw_in.write_bytes(b"raw")
+    new_out.write_bytes(b"summary")
+    raw_stat = (raw_in.stat().st_mtime_ns, raw_in.stat().st_size)
+    for new_prompt in (
+        "Analyze raw_sales.xlsx on Desktop and create a new Excel workbook with charts.",
+        "Read raw_sales.xlsx and save a copy with summary charts.",
+        "Analyze raw_sales.xlsx (do not modify it) and write a report.",
+    ):
+        assert (
+            check_orphan_deliverable_renames(
+                ["Desktop/raw_sales.xlsx"],
+                [new_out],
+                cwd=tmp_path,
+                request_text=new_prompt,
+                baseline_stats={"Desktop/raw_sales.xlsx": raw_stat},
+            )
+            == []
+        )
+
+    # Counter-check: asking to "create a new slide" inside the existing deck MUST
+    # STILL catch an unrequested sibling copy!
+    slide_add_findings = check_orphan_deliverable_renames(
+        ["Desktop/q1_board_deck.pptx"],
+        [renamed],
+        cwd=tmp_path,
+        request_text="Update the Q1 board deck on Desktop and create a new slide for Q2 risks.",
+        baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
+    )
+    assert [f.code for f in slide_add_findings] == ["DELIVERABLE_ORPHAN_RENAME"]
+
+    # 7. Indirect in-place update: orig changed on disk relative to baseline_stats
+    #    even though orig was omitted from mutated_files -> 0 FP!
+    orig.write_bytes(b"orig-updated-indirectly-in-place")
+    assert (
+        check_orphan_deliverable_renames(
+            ["Desktop/q1_board_deck.pptx"],
+            [renamed],
+            cwd=tmp_path,
+            request_text="Update the Q1 board deck on Desktop.",
+            baseline_stats={"Desktop/q1_board_deck.pptx": orig_stat},
         )
         == []
     )

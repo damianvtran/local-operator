@@ -1126,7 +1126,15 @@ def _run_step225_checks_sync(
             max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
             max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
         )
-        integrity_blocking = [f for f in batch_findings if getattr(f, "blocking", False)]
+        # Filter raw XLSX_UNCACHED_FORMULAS from check_artifacts_batch in Step 2.25
+        # (keeping inspect_xlsx intact for the read tool) so check_xlsx_formula_cache
+        # is the sole Step 2.25 uncached-formula authority (differential on edits and
+        # blocking iff soffice/libreoffice is available on PATH).
+        integrity_blocking = [
+            f
+            for f in batch_findings
+            if getattr(f, "blocking", False) and getattr(f, "code", "") != "XLSX_UNCACHED_FORMULAS"
+        ]
 
     struct_blocking: list[Any] = []
     if candidate_entries:
@@ -1142,17 +1150,21 @@ def _run_step225_checks_sync(
                     pre_fp,
                     max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
                 )
+                for finding in struct_findings:
+                    if getattr(finding, "blocking", False):
+                        struct_blocking.append(finding)
             elif resolved.suffix.lower() in (".xlsx", ".xlsm"):
-                struct_findings = check_xlsx_formula_cache(
+                # Brand-new workbook (pre is None): route blocking XLSX_FORMULA_CACHE_STALE
+                # into integrity_blocking rather than struct_blocking so structural_diff_defects
+                # only counts true pre-vs-post structural regressions.
+                cache_findings = check_xlsx_formula_cache(
                     resolved,
                     pre=None,
                     max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
                 )
-            else:
-                struct_findings = []
-            for finding in struct_findings:
-                if getattr(finding, "blocking", False):
-                    struct_blocking.append(finding)
+                for finding in cache_findings:
+                    if getattr(finding, "blocking", False):
+                        integrity_blocking.append(finding)
 
     if source_files_read and candidate_paths:
         orphan_findings = check_orphan_deliverable_renames(

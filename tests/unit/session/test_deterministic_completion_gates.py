@@ -223,9 +223,14 @@ def test_artifact_ledger_step_seq_image_inspection_and_mutation_seqs(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cleanly(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     ws = tmp_path / "ws_xlsx_uncached"
     ws.mkdir()
     xlsx_path = ws / "model.xlsx"
@@ -317,7 +322,9 @@ async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cle
     assert tel["triggered"] is False
     assert tel["integrity_gate_triggered_count"] == 1
     assert tel["integrity_gate_requests"] == 2
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
+    assert tel["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
     assert tel["visual_gate_triggered_count"] == 0
 
 
@@ -1116,7 +1123,12 @@ async def test_step230_guards_vision_wall_usd_and_exclusions(
 async def test_guardrail_continuations_exact_order_and_strategy_dispatch(
     tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     ws = tmp_path / "ws_order"
     ws.mkdir()
 
@@ -1702,16 +1714,20 @@ async def test_step225_and_step230_exclude_tmp_scratchpad_and_hidden_dotdirs(
 
 @pytest.mark.asyncio
 async def test_step1_eval_variable_path_uses_turn_start_ns_and_triggers_step225(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MAJOR-1 regression: Step-1 ``eval`` writing via a variable path
     (``out = "budget.xlsx"; zipfile.ZipFile(out, "w")``) with NO prior tool calls
     must compare file ``mtime_ns`` against ``session._turn_start_ns`` rather than
     the post-Step-1 lazy ledger allocation timestamp."""
+    import shutil
     import time
     import zipfile
 
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     ws = tmp_path / "ws_step1_var_path"
     ws.mkdir()
     budget_path = ws / "budget.xlsx"
@@ -1821,12 +1837,14 @@ async def test_step1_eval_variable_path_uses_turn_start_ns_and_triggers_step225(
     assert "budget.xlsx" in ledger.explicit_mutated_files
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered_count"] == 1
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
+    assert tel["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel["integrity_gate_defects"])
 
 
 @pytest.mark.asyncio
 async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
-    tmp_path: Path, config_dir: Path
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MAJOR-2 regression: ``.xlsm`` and ``.tex`` must be tracked from ``eval``/``bash``.
 
@@ -1835,12 +1853,17 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
       (NOT false-positive Step 2.30).
     - Broken ``.tex`` written via ``eval`` triggers Step 2.25 (NOT Step 2.30).
     """
+    import shutil
+
     from local_operator.harness.artifact_ledger import (
         PRIMARY_SOURCE_EXTENSIONS,
         VISUAL_DELIVERABLE_EXTENSIONS,
     )
 
     del config_dir
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
     assert ".xlsm" in PRIMARY_SOURCE_EXTENSIONS
     assert ".xlsm" in VISUAL_DELIVERABLE_EXTENSIONS
     assert ".tex" in PRIMARY_SOURCE_EXTENSIONS
@@ -1942,7 +1965,9 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
     assert c_step == 6
     tel_chart = s_chart.completion_verification_telemetry
     assert tel_chart["integrity_gate_triggered_count"] == 1
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel_chart["integrity_gate_defects"])
+    assert tel_chart["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel_chart["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel_chart["integrity_gate_defects"])
     assert tel_chart["visual_gate_triggered_count"] == 1
     assert tel_chart["visual_gate_paths"] == ["macro_budget.xlsm"]
 
@@ -2003,7 +2028,9 @@ async def test_eval_xlsm_chart_vs_nonchart_and_broken_tex_tracking(
     assert p_step == 4
     tel_plain = s_plain.completion_verification_telemetry
     assert tel_plain["integrity_gate_triggered_count"] == 1
-    assert any("XLSX_UNCACHED_FORMULAS" in d for d in tel_plain["integrity_gate_defects"])
+    assert tel_plain["structural_diff_defects"] == 0
+    assert any("XLSX_FORMULA_CACHE_STALE" in d for d in tel_plain["integrity_gate_defects"])
+    assert not any("XLSX_UNCACHED_FORMULAS" in d for d in tel_plain["integrity_gate_defects"])
     assert tel_plain["visual_gate_triggered_count"] == 0
 
     # (c) Broken .tex generated via eval -> tracked and caught by Step 2.25 (not Step 2.30).
@@ -4335,3 +4362,179 @@ async def test_gen16_step230_ctrl_s_external_mtime_bump_does_not_false_trigger(
     tel = sess.completion_verification_telemetry
     assert tel["visual_gate_triggered_count"] == 0
     assert tel["visual_gate_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gen16_step225_xlsx_formula_cache_single_authority_matrix(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-2 regression: ``check_xlsx_formula_cache`` is the SOLE Step 2.25
+    authority for uncached ``.xlsx``/``.xlsm`` formulas (while ``inspect_xlsx``
+    remains intact for the ``read`` tool).
+
+    Verifies all 5 cases directly via ``_run_step225_checks_sync`` and end-to-end
+    via ``Session.prompt``:
+    - Case A (new ``.xlsx``, WITH LibreOffice): ONLY ``XLSX_FORMULA_CACHE_STALE`` in
+      ``integrity_blocking`` (``struct_blocking == []``, zero duplicate
+      ``XLSX_UNCACHED_FORMULAS``, zero ``structural_diff_defects`` inflation).
+    - Case B (new ``.xlsx``, NO LibreOffice): non-blocking only (never traps user).
+    - Case C (legacy ``pre=1 -> post=1``, WITH LibreOffice): 0 FP (does not block).
+    - Case D (edit ``pre=0 -> post=1``, WITH LibreOffice): ONLY
+      ``XLSX_FORMULA_CACHE_STALE`` in ``struct_blocking`` (zero duplicate).
+    - Case E (edit ``pre=0 -> post=1``, NO LibreOffice): non-blocking only.
+    """
+    import shutil
+
+    from local_operator.harness.artifact_integrity import (
+        capture_structural_fingerprint,
+        inspect_xlsx,
+    )
+    from local_operator.session.session import _run_step225_checks_sync
+
+    del config_dir
+    ws = tmp_path / "ws_xlsx_matrix"
+    ws.mkdir()
+    xlsx_path = ws / "sales.xlsx"
+    cached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f><v>10</v></c></row>'
+    uncached_rows = '<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A1:A1)</f></c></row>'
+
+    _make_xlsx(xlsx_path, sheets=[("Summary", _sheet_xml(cached_rows))])
+    pre_clean = capture_structural_fingerprint(xlsx_path)
+    assert pre_clean is not None and pre_clean.missing_cached_formula_count == 0
+
+    _make_xlsx(xlsx_path, sheets=[("Summary", _sheet_xml(uncached_rows))])
+    pre_legacy = capture_structural_fingerprint(xlsx_path)
+    assert pre_legacy is not None and pre_legacy.missing_cached_formula_count == 1
+
+    # Direct inspect_xlsx (used by the read tool) MUST still emit XLSX_UNCACHED_FORMULAS.
+    insp = inspect_xlsx(xlsx_path, collect_preview_rows=False)
+    assert any(f.code == "XLSX_UNCACHED_FORMULAS" for f in insp.findings)
+
+    # Case A: Brand-new xlsx (pre=None) WITH soffice -> ONLY XLSX_FORMULA_CACHE_STALE
+    # in integrity_blocking!
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
+    ib_a, sb_a, gb_a = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert [f.code for f in ib_a] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert sb_a == []
+    assert gb_a == []
+
+    # Case B: Brand-new xlsx (pre=None) WITHOUT soffice/libreoffice -> does NOT block!
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    ib_b, sb_b, gb_b = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_b == []
+    assert sb_b == []
+    assert gb_b == []
+
+    # Case C: Legacy workbook (pre=1 -> post=1) WITH soffice -> 0 FP!
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None
+    )
+    ib_c, sb_c, gb_c = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={str(xlsx_path): pre_legacy},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_c == []
+    assert sb_c == []
+    assert gb_c == []
+
+    # Case D: Edited workbook introducing uncached formula (pre=0 -> post=1) WITH soffice ->
+    # ONLY XLSX_FORMULA_CACHE_STALE in struct_blocking (zero duplicate XLSX_UNCACHED_FORMULAS)!
+    ib_d, sb_d, gb_d = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={str(xlsx_path): pre_clean},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_d == []
+    assert [f.code for f in sb_d] == ["XLSX_FORMULA_CACHE_STALE"]
+    assert gb_d == []
+
+    # Case E: Edited workbook (pre=0 -> post=1) WITHOUT soffice/libreoffice -> does NOT block!
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    ib_e, sb_e, gb_e = _run_step225_checks_sync(
+        candidate_entries=[(str(xlsx_path), xlsx_path)],
+        cwd=ws,
+        pre_fingerprints={str(xlsx_path): pre_clean},
+        has_git_write_activity=False,
+        git_start_head=None,
+        extra_git_probe_dirs=(),
+    )
+    assert ib_e == []
+    assert sb_e == []
+    assert gb_e == []
+
+    # End-to-end Session.prompt WITHOUT LibreOffice on PATH: new uncached .xlsx MUST NOT trap!
+    ws_no_lo = tmp_path / "ws_no_lo"
+    ws_no_lo.mkdir()
+    no_lo_xl = ws_no_lo / "fresh.xlsx"
+
+    async def bash_no_lo(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        _make_xlsx(no_lo_xl, sheets=[("Summary", _sheet_xml(uncached_rows))])
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="ok")]
+        )
+
+    no_lo_step = 0
+
+    def reply_no_lo(_r: ChatRequest) -> list[Any]:
+        nonlocal no_lo_step
+        no_lo_step += 1
+        if no_lo_step == 1:
+            return _usage_tool_turn(
+                "bash", {"command": f"python3 mk.py -o {no_lo_xl}"}, call_id="nl1"
+            )
+        if no_lo_step == 2:
+            return _usage_text_turn("Created fresh.xlsx.")
+        raise AssertionError(f"Step 2.25 must not block without LibreOffice (step {no_lo_step})")
+
+    sess_no_lo = _make_session(
+        tmp_path / "sess_no_lo",
+        _ScopedTreeStream(reply_no_lo),
+        tools=[
+            *_make_workspace_tools(ws_no_lo),
+            AgentTool(
+                name="bash",
+                label="Bash",
+                description="bash",
+                parameters={"type": "object", "properties": {"command": {"type": "string"}}},
+                approval_tier="write",
+                execute=bash_no_lo,
+            ),
+        ],
+        cwd=ws_no_lo,
+    )
+    sess_no_lo.set_completion_verification("auto")
+    try:
+        await sess_no_lo.prompt("Create fresh.xlsx.")
+    finally:
+        await sess_no_lo.dispose()
+
+    assert no_lo_step == 2
+    tel_no_lo = sess_no_lo.completion_verification_telemetry
+    assert tel_no_lo["integrity_gate_triggered_count"] == 0
+    assert tel_no_lo["structural_diff_defects"] == 0
