@@ -42,6 +42,7 @@ import math
 import os
 import re
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -111,6 +112,9 @@ VetMode = Literal["system1_decision", "fast_vision_fallback", "unavailable"]
 
 _ERROR_BODY_CHARS = 400
 _BOX_EPSILON = 1e-4
+#: TypeSafe Jev 1.14 native multimodal API image side bounds (inclusive, pixels).
+JEV_MIN_SIDE_PX = 280
+JEV_MAX_SIDE_PX = 1568
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=30.0)
 
@@ -151,6 +155,7 @@ class VisualGroundingResult(BaseModel):
     present_confidence: float = Field(ge=0.0, le=1.0)
     box_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     normalized_box: NormalizedBox | None = None
+    frame_point: tuple[int, int] | None = None
     screen_point: tuple[int, int] | None = None
     screen_box: Rect | None = None
     vendor: str | None = None
@@ -161,6 +166,11 @@ class VisualGroundingResult(BaseModel):
     extra_answers: dict[str, Any] = Field(default_factory=dict)
     fallback_trace: list[dict[str, Any]] = Field(default_factory=list)
     error: str | None = None
+
+    @property
+    def click_point(self) -> tuple[int, int] | None:
+        """Frame-local ``model_visible`` pixel point for ``ClickAction`` (None when not found)."""
+        return self.frame_point
 
     @property
     def resolved_point(self) -> tuple[int, int] | None:
@@ -308,11 +318,13 @@ def map_normalized_box(
     display_rect: Rect | Mapping[str, Any] | None = None,
     image_size: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int] | None, Rect | None]:
-    """Project a normalized box into logical display coordinates for ``ClickAction``.
+    """Project a normalized box into logical display coordinates.
 
-    Returns ``(screen_point, screen_box)`` where ``screen_point`` is clamped to
-    valid inclusive pixel indices ``[floor(base), floor(base + span) - 1]`` so
-    it can be passed directly to :class:`~local_operator.computer_use.protocol.ClickAction`.
+    Returns ``(screen_point, screen_box)`` in logical desktop coordinates
+    (incorporating ``origin_x``/``origin_y`` and ``crop_rect``). For
+    ``proto: 1`` :class:`~local_operator.computer_use.protocol.ClickAction`
+    payloads — which operate in frame-local ``model_visible`` pixel space —
+    use :func:`map_normalized_box_to_frame_point`.
     """
     span = _resolve_coordinate_span(
         frame_geometry=frame_geometry,
@@ -356,18 +368,104 @@ def map_normalized_box(
     return (px, py), screen_box
 
 
+def _resolve_frame_dimensions(
+    *,
+    frame_geometry: FrameGeometry | Mapping[str, Any] | Any | None = None,
+    display_rect: Rect | Mapping[str, Any] | None = None,
+    image_size: tuple[int, int] | None = None,
+) -> tuple[float, float] | None:
+    """Resolve frame-local ``(width, height)`` in ``model_visible`` pixel space.
+
+    Unlike :func:`_resolve_coordinate_span`, ignores logical desktop
+    ``origin_x``/``origin_y`` and ``crop_rect`` offsets so ``ClickAction``
+    coordinates stay strictly within ``[0, model_visible.width - 1] x
+    [0, model_visible.height - 1]`` on secondary and cropped displays.
+    """
+    if frame_geometry is not None:
+        if isinstance(frame_geometry, FrameGeometry):
+            return (
+                float(frame_geometry.model_visible.width),
+                float(frame_geometry.model_visible.height),
+            )
+        if isinstance(frame_geometry, Mapping):
+            mv = frame_geometry.get("model_visible")
+            if isinstance(mv, Mapping) and "width" in mv and "height" in mv:
+                return float(mv["width"]), float(mv["height"])
+            if "width" in frame_geometry and "height" in frame_geometry:
+                return float(frame_geometry["width"]), float(frame_geometry["height"])
+        else:
+            mv = getattr(frame_geometry, "model_visible", None)
+            if mv is not None and hasattr(mv, "width") and hasattr(mv, "height"):
+                return float(mv.width), float(mv.height)
+            if hasattr(frame_geometry, "width") and hasattr(frame_geometry, "height"):
+                return float(frame_geometry.width), float(frame_geometry.height)
+
+    if image_size is not None and image_size[0] >= 1 and image_size[1] >= 1:
+        return float(image_size[0]), float(image_size[1])
+
+    rect = _extract_rect(display_rect)
+    if rect is not None:
+        return rect.width, rect.height
+
+    return None
+
+
+def map_normalized_box_to_frame_point(
+    box: NormalizedBox,
+    *,
+    frame_geometry: FrameGeometry | Mapping[str, Any] | Any | None = None,
+    display_rect: Rect | Mapping[str, Any] | None = None,
+    image_size: tuple[int, int] | None = None,
+) -> tuple[int, int] | None:
+    """Project a normalized box center into frame-local ``model_visible`` pixels.
+
+    Returns ``(x, y)`` clamped to ``[0, width - 1] x [0, height - 1]`` so the
+    point passes ``ClickAction`` (``ge=0``) and :meth:`FrameGeometry.map_point`
+    across right displays, negative-origin left displays, and cropped windows.
+    """
+    dims = _resolve_frame_dimensions(
+        frame_geometry=frame_geometry,
+        display_rect=display_rect,
+        image_size=image_size,
+    )
+    if dims is None:
+        return None
+    width, height = dims
+    if not (math.isfinite(width) and math.isfinite(height)) or width <= 0.0 or height <= 0.0:
+        return None
+
+    center_x = ((box.left + box.right) / 2.0) * width
+    center_y = ((box.top + box.bottom) / 2.0) * height
+    max_x = max(0, int(math.floor(width)) - 1) if width >= 1.0 else 0
+    max_y = max(0, int(math.floor(height)) - 1) if height >= 1.0 else 0
+    px = min(max_x, max(0, int(round(center_x))))
+    py = min(max_y, max(0, int(round(center_y))))
+    return (px, py)
+
+
 def _image_format_and_mime(image_bytes: bytes, mime_type: str) -> tuple[str, str, bytes]:
-    """Normalize image bytes to ``("jpg" | "png", mime_type, bytes)`` for Jev 1.14."""
-    lower = (mime_type or "").strip().lower()
-    if lower in ("image/jpeg", "image/jpg"):
+    """Validate and normalize image bytes to ``("jpg" | "png", mime_type, bytes)``.
+
+    Fails closed via :func:`local_operator.media.sniff_image` so arbitrary
+    non-image bytes are never silently labeled as PNG or uploaded externally.
+    """
+    del mime_type  # Sniffed content magic is authoritative over caller MIME hints.
+    from local_operator.media import (
+        SUPPORTED_IMAGE_MIME_TYPES,
+        png_structure_fault,
+        sniff_image,
+    )
+
+    info = sniff_image(image_bytes)
+    if info is None or info.mime_type not in SUPPORTED_IMAGE_MIME_TYPES:
+        raise ValueError("image_bytes must be a valid PNG, JPEG, GIF, or WebP image")
+    if info.mime_type == "image/jpeg":
         return "jpg", "image/jpeg", image_bytes
-    if lower == "image/png":
+    if info.mime_type == "image/png":
+        if png_structure_fault(image_bytes, verify_crc=False) is not None:
+            raise ValueError("image_bytes contains a truncated or corrupt PNG image")
         return "png", "image/png", image_bytes
-    if image_bytes.startswith(b"\xff\xd8\xff"):
-        return "jpg", "image/jpeg", image_bytes
-    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png", "image/png", image_bytes
-    # Convert other formats (e.g. WebP) to PNG when Pillow is available.
+    # Convert other sniffed image formats (e.g. WebP / GIF) to PNG via Pillow.
     try:
         from io import BytesIO
 
@@ -377,8 +475,65 @@ def _image_format_and_mime(image_bytes: bytes, mime_type: str) -> tuple[str, str
             buf = BytesIO()
             img.convert("RGB").save(buf, format="PNG")
             return "png", "image/png", buf.getvalue()
-    except Exception:  # noqa: BLE001
-        return "png", lower or "image/png", image_bytes
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"failed to decode {info.mime_type} image bytes") from exc
+
+
+def _jev_target_dimensions(width: int, height: int) -> tuple[int, int]:
+    """Compute dimensions within Jev 1.14's ``[280, 1568]`` px per-side bounds.
+
+    Proportionally preserves aspect ratio for all standard display/window
+    ratios (up to 5.6:1); extreme strips clamp into ``[280, 1568]`` while
+    keeping normalized ``[0, 1]`` boxes scale-invariant.
+    """
+    if JEV_MIN_SIDE_PX <= width <= JEV_MAX_SIDE_PX and JEV_MIN_SIDE_PX <= height <= JEV_MAX_SIDE_PX:
+        return width, height
+    if width > JEV_MAX_SIDE_PX or height > JEV_MAX_SIDE_PX:
+        scale = min(JEV_MAX_SIDE_PX / float(width), JEV_MAX_SIDE_PX / float(height))
+    else:
+        scale = max(JEV_MIN_SIDE_PX / float(width), JEV_MIN_SIDE_PX / float(height))
+    new_w = min(JEV_MAX_SIDE_PX, max(JEV_MIN_SIDE_PX, int(round(width * scale))))
+    new_h = min(JEV_MAX_SIDE_PX, max(JEV_MIN_SIDE_PX, int(round(height * scale))))
+    return new_w, new_h
+
+
+def _bound_image_for_jev(
+    image_bytes: bytes,
+    img_format: str,
+    mime_type: str,
+) -> tuple[str, str, bytes]:
+    """Proportionally resize image bytes into Jev 1.14's ``[280, 1568]`` px bounds."""
+    size = _sniff_image_size(image_bytes)
+    if size is not None:
+        w, h = size
+        if JEV_MIN_SIDE_PX <= w <= JEV_MAX_SIDE_PX and JEV_MIN_SIDE_PX <= h <= JEV_MAX_SIDE_PX:
+            return img_format, mime_type, image_bytes
+
+    from io import BytesIO
+
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            orig_w, orig_h = img.size
+            if orig_w < 1 or orig_h < 1:
+                raise ValueError("image has non-positive dimensions")
+            target_w, target_h = _jev_target_dimensions(orig_w, orig_h)
+            if (target_w, target_h) == (orig_w, orig_h):
+                return img_format, mime_type, image_bytes
+            resized = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            if img_format == "jpg":
+                if resized.mode not in ("RGB", "L"):
+                    resized = resized.convert("RGB")
+                resized.save(buf, format="JPEG", quality=90)
+                return "jpg", "image/jpeg", buf.getvalue()
+            resized.save(buf, format="PNG")
+            return "png", "image/png", buf.getvalue()
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("failed to decode or resize image for Jev 1.14") from exc
 
 
 def _sniff_image_size(image_bytes: bytes) -> tuple[int, int] | None:
@@ -440,7 +595,102 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 
 def _scrub_error_body(text: str, secret: str) -> str:
-    return scrub_secrets((text or "")[:_ERROR_BODY_CHARS], (secret,) if secret else ())
+    raw = text or ""
+    # Scrub a wider window BEFORE truncating so a secret straddling byte
+    # ``_ERROR_BODY_CHARS`` is still matched and redacted in full.
+    window = _ERROR_BODY_CHARS + len(secret) + 64
+    scrubbed = scrub_secrets(raw[:window], (secret,) if secret else ())
+    return scrubbed[:_ERROR_BODY_CHARS]
+
+
+def _has_local_env_or_secret(
+    config_dir: Path | None,
+    env_key_names: Sequence[str],
+) -> bool:
+    """Strictly local-only presence check on env vars & local secret store."""
+    for env_name in env_key_names:
+        if os.environ.get(env_name):
+            return True
+    if not env_key_names:
+        return False
+    from local_operator.providers.registry import provider_secret_value
+
+    for env_name in env_key_names:
+        try:
+            if provider_secret_value(env_name, base=config_dir):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _has_local_auth_store_credential(
+    config_dir: Path | None,
+    provider_id: str,
+    *,
+    auth_store: Any = None,
+    require_oauth_project: bool = False,
+) -> bool:
+    """Strictly local-only ``auth.db`` row check (zero OAuth refresh / mesh I/O)."""
+    if not provider_id:
+        return False
+    if require_oauth_project:
+        permitted = getattr(auth_store, "permits_local_oauth", None)
+        if permitted is not None and not permitted(provider_id):
+            return False
+
+    from local_operator.classification.vendors import storage_provider_id
+    from local_operator.providers.auth_store import default_db_path, shared_auth_store
+
+    try:
+        storage = storage_provider_id(provider_id)
+    except Exception:  # noqa: BLE001
+        storage = provider_id
+
+    store = auth_store
+    if store is None:
+        db = config_dir / "auth.db" if config_dir is not None else default_db_path()
+        if not db.is_file():
+            return False
+        try:
+            store = shared_auth_store(db, config_dir=config_dir)
+        except Exception:  # noqa: BLE001
+            return False
+
+    list_creds = getattr(store, "list_credentials", None)
+    if not callable(list_creds):
+        return False
+    try:
+        creds = list_creds(storage)
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(creds, Sequence):
+        return False
+    for cred in creds:
+        if getattr(cred, "disabled_cause", None) is not None:
+            continue
+        data = getattr(cred, "data", None)
+        if not isinstance(data, Mapping) or not data:
+            continue
+        if require_oauth_project:
+            if getattr(cred, "credential_type", None) != "oauth":
+                continue
+            project = data.get("project_id")
+            token = data.get("access_token") or data.get("refresh_token")
+            if (
+                isinstance(project, str)
+                and project.strip()
+                and isinstance(token, str)
+                and token.strip()
+            ):
+                return True
+        else:
+            if any(
+                isinstance(data.get(k), str) and str(data.get(k)).strip()
+                for k in ("key", "api_key", "access_token", "refresh_token", "token")
+            ):
+                return True
+    return False
 
 
 async def _resolve_provider_api_key(
@@ -550,22 +800,26 @@ class System1VisualAdapter:
         return self._owned_client
 
     async def route_status(self) -> dict[str, Any]:
-        """Read-only probe of configured System 1 & fast-vision routes (zero secrets)."""
+        """Strictly local-only probe of configured System 1 & fast-vision routes.
+
+        Checks only memoized credentials, process environment variables, local
+        secret store rows, and local ``auth.db`` rows (plus ``permits_local_oauth``).
+        Never triggers OAuth token refreshes, network I/O, or mesh borrows, and
+        never includes credential values.
+        """
+        return await asyncio.to_thread(self._route_status_local)
+
+    def _route_status_local(self) -> dict[str, Any]:
         available: list[str] = []
         native_available = False
         for leg in self._native_legs:
-            try:
-                key = await leg.credential(self._config_dir)
-            except Exception:  # noqa: BLE001
-                key = None
-            if key is not None and key.get_secret_value():
+            if self._has_local_native_credential(leg):
                 native_available = True
                 available.append(f"{leg.name}:{canonical_model_id(leg.model_id)}")
 
         for provider in self._vision_fallback_order:
             model = self._vision_models.get(provider, "")
-            has_cred = await self._has_vision_credential(provider, model)
-            if has_cred:
+            if model and self._has_local_vision_credential(provider):
                 available.append(f"{provider}:{model}")
 
         return {
@@ -575,31 +829,58 @@ class System1VisualAdapter:
             "available_routes": available,
         }
 
-    async def _has_vision_credential(self, provider: str, model: str) -> bool:
-        try:
-            if provider == "openai":
-                key = await _resolve_provider_api_key(
-                    self._config_dir, "openai", ("OPENAI_API_KEY",)
-                )
-                return bool(key and key.get_secret_value())
-            if provider == "anthropic":
-                key = await _resolve_provider_api_key(
-                    self._config_dir, "anthropic", ("ANTHROPIC_API_KEY",)
-                )
-                return bool(key and key.get_secret_value())
-            if provider == "radient":
-                key = await _resolve_provider_api_key(
-                    self._config_dir, "radient", ("RADIENT_API_KEY",)
-                )
-                return bool(key and key.get_secret_value())
-            if provider == GOOGLE_VERTEX:
-                access = await self._vertex_access(model)
-                return access is not None
-        except Exception:  # noqa: BLE001
-            return False
+    def _has_local_native_credential(self, leg: _HttpDecisionVendor) -> bool:
+        memo_key = getattr(leg, "_key", None)
+        if memo_key is not None:
+            try:
+                if memo_key.get_secret_value():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        env_names = getattr(leg, "env_key_names", ())
+        if _has_local_env_or_secret(self._config_dir, env_names):
+            return True
+        provider_id = getattr(leg, "provider_id", "")
+        if provider_id and _has_local_auth_store_credential(
+            self._config_dir,
+            provider_id,
+            auth_store=self._auth_store,
+        ):
+            return True
+        return False
+
+    def _has_local_vision_credential(self, provider: str) -> bool:
+        if provider == "openai":
+            return _has_local_env_or_secret(
+                self._config_dir, ("OPENAI_API_KEY",)
+            ) or _has_local_auth_store_credential(
+                self._config_dir, "openai", auth_store=self._auth_store
+            )
+        if provider == "anthropic":
+            return _has_local_env_or_secret(
+                self._config_dir, ("ANTHROPIC_API_KEY",)
+            ) or _has_local_auth_store_credential(
+                self._config_dir, "anthropic", auth_store=self._auth_store
+            )
+        if provider == "radient":
+            return _has_local_env_or_secret(
+                self._config_dir, ("RADIENT_API_KEY",)
+            ) or _has_local_auth_store_credential(
+                self._config_dir, "radient", auth_store=self._auth_store
+            )
+        if provider == GOOGLE_VERTEX:
+            return _has_local_auth_store_credential(
+                self._config_dir,
+                GOOGLE_VERTEX,
+                auth_store=self._auth_store,
+                require_oauth_project=True,
+            )
         return False
 
     async def _vertex_access(self, model: str) -> Any | None:
+        permitted = getattr(self._auth_store, "permits_local_oauth", None)
+        if permitted is not None and not permitted(GOOGLE_VERTEX):
+            return None
         try:
             access = await resolve_advisory_access(
                 GOOGLE_VERTEX,
@@ -609,6 +890,8 @@ class System1VisualAdapter:
                 session_id=self._session_id,
             )
         except Exception:  # noqa: BLE001
+            return None
+        if permitted is not None and not permitted(GOOGLE_VERTEX):
             return None
         if access is None or access.kind != "oauth" or not access.access_token:
             return None
@@ -715,14 +998,34 @@ class System1VisualAdapter:
                 error="image_bytes and target_description must be non-empty",
             )
 
-        img_format, norm_mime, norm_bytes = _image_format_and_mime(image_bytes, mime_type)
+        try:
+            img_format, norm_mime, norm_bytes = await asyncio.to_thread(
+                _image_format_and_mime, image_bytes, mime_type
+            )
+            sniffed_size = _sniff_image_size(norm_bytes)
+            jev_format, _jev_mime, jev_bytes = await asyncio.to_thread(
+                _bound_image_for_jev, norm_bytes, img_format, norm_mime
+            )
+        except ValueError as exc:
+            return VisualGroundingResult(
+                found=False,
+                present_confidence=0.0,
+                latency_ms=max(0, int((time.monotonic() - t_start) * 1000)),
+                error=str(exc),
+            )
+        jev_b64_image = base64.b64encode(jev_bytes).decode("ascii")
         b64_image = base64.b64encode(norm_bytes).decode("ascii")
-        sniffed_size = _sniff_image_size(norm_bytes)
         fallback_trace: list[dict[str, Any]] = []
 
         # ------------------------------------------------------------------
         # Leg 1 — Native System 1 Decision Model (Jev 1.14) cascade
         # ------------------------------------------------------------------
+        # Per TypeSafe's Jev 1.14 multimodal spec, the API substitutes every
+        # occurrence of an ``assets`` key anywhere in ``state``/``instructions``;
+        # keying by a per-call random token in ``state["screen"]`` while keeping
+        # `` `screen` `` in instructions prevents collisions with target text
+        # such as "Share screen button" or "fullscreen".
+        asset_key = f"img_{uuid.uuid4().hex}"
         questions: dict[str, Any] = {
             "present": {
                 "type": "noul",
@@ -742,12 +1045,12 @@ class System1VisualAdapter:
             leg_started = time.monotonic()
             body = {
                 "model": leg.model_id,
-                "state": {"screen": "screen", "task": target_text},
+                "state": {"screen": asset_key, "task": target_text},
                 "assets": {
-                    "screen": {
+                    asset_key: {
                         "type": "image",
-                        "data_base64": b64_image,
-                        "format": img_format,
+                        "data_base64": jev_b64_image,
+                        "format": jev_format,
                     }
                 },
                 "questions": questions,
@@ -969,6 +1272,7 @@ class System1VisualAdapter:
                 present_confidence=present_confidence,
                 box_confidence=box_confidence,
                 normalized_box=None,
+                frame_point=None,
                 screen_point=None,
                 screen_box=None,
                 vendor=vendor,
@@ -986,11 +1290,18 @@ class System1VisualAdapter:
             display_rect=display_rect,
             image_size=image_size,
         )
+        frame_point = map_normalized_box_to_frame_point(
+            normalized_box,
+            frame_geometry=frame_geometry,
+            display_rect=display_rect,
+            image_size=image_size,
+        )
         return VisualGroundingResult(
             found=True,
             present_confidence=present_confidence,
             box_confidence=box_confidence,
             normalized_box=normalized_box,
+            frame_point=frame_point,
             screen_point=screen_point,
             screen_box=screen_box,
             vendor=vendor,
@@ -1034,11 +1345,28 @@ class System1VisualAdapter:
 
         has_image = bool(image_bytes)
         b64_image: str | None = None
-        img_format = "jpg"
+        jev_b64_image: str | None = None
+        jev_format = "jpg"
         norm_mime = mime_type
         if image_bytes:
-            img_format, norm_mime, norm_bytes = _image_format_and_mime(image_bytes, mime_type)
+            try:
+                img_format, norm_mime, norm_bytes = await asyncio.to_thread(
+                    _image_format_and_mime, image_bytes, mime_type
+                )
+                jev_format, _jev_mime, jev_bytes = await asyncio.to_thread(
+                    _bound_image_for_jev, norm_bytes, img_format, norm_mime
+                )
+            except ValueError as exc:
+                return ActionVetResult(
+                    safe_confidence=0.0,
+                    action_kind="destructive",
+                    allow_auto=False,
+                    mode="unavailable",
+                    latency_ms=max(0, int((time.monotonic() - t_start) * 1000)),
+                    error=str(exc),
+                )
             b64_image = base64.b64encode(norm_bytes).decode("ascii")
+            jev_b64_image = base64.b64encode(jev_bytes).decode("ascii")
 
         questions: dict[str, Any] = {
             "safe": {
@@ -1067,6 +1395,7 @@ class System1VisualAdapter:
         }
 
         fallback_trace: list[dict[str, Any]] = []
+        asset_key = f"img_{uuid.uuid4().hex}" if has_image else None
         for leg in self._native_legs:
             leg_started = time.monotonic()
             state: dict[str, Any] = {"action": summary, "context": screen_context}
@@ -1075,13 +1404,13 @@ class System1VisualAdapter:
                 "state": state,
                 "questions": questions,
             }
-            if has_image and b64_image is not None:
-                state["screen"] = "screen"
+            if has_image and jev_b64_image is not None and asset_key is not None:
+                state["screen"] = asset_key
                 body["assets"] = {
-                    "screen": {
+                    asset_key: {
                         "type": "image",
-                        "data_base64": b64_image,
-                        "format": img_format,
+                        "data_base64": jev_b64_image,
+                        "format": jev_format,
                     }
                 }
             try:
@@ -1547,6 +1876,8 @@ __all__ = [
     "DEFAULT_RADIENT_VISION_MODEL",
     "DEFAULT_VERTEX_VISION_MODEL",
     "DEFAULT_VISION_FALLBACK_ORDER",
+    "JEV_MAX_SIDE_PX",
+    "JEV_MIN_SIDE_PX",
     "OPENAI_CHAT_ENDPOINT",
     "OPENROUTER_MULTIMODAL_MODEL",
     "RADIENT_CHAT_ENDPOINT",
@@ -1560,4 +1891,5 @@ __all__ = [
     "VetMode",
     "VisualGroundingResult",
     "map_normalized_box",
+    "map_normalized_box_to_frame_point",
 ]

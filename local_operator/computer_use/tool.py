@@ -1004,11 +1004,37 @@ async def _resolve_post_diff(
     return "\n".join(lines), post_clean
 
 
+#: Hard upper bound on cached screenshot artifact bytes read from disk (32 MiB).
+_MAX_CACHED_ARTIFACT_BYTES = 32 * 1024 * 1024
+
+
+def _allowed_artifact_roots(oc: _OpContext) -> tuple[Path, ...]:
+    """Canonical root directories permitted to hold computer-use screenshot artifacts."""
+    candidates: list[Path] = [
+        oc.controller._effective_session_dir() / "computer-use" / "artifacts",
+    ]
+    if oc.worker_record is not None:
+        candidates.append(oc.worker_record.trajectory.artifacts_dir)
+    cfg_dir = oc.controller._config_dir or _resolve_config_dir(oc.active_ctx)
+    if cfg_dir is not None:
+        candidates.append(cfg_dir / "computer-use" / "artifacts")
+        candidates.append(cfg_dir / "run" / "computer-use" / "artifacts")
+    resolved: list[Path] = []
+    for root in candidates:
+        try:
+            resolved.append(root.resolve(strict=False))
+        except OSError:
+            continue
+    return tuple(resolved)
+
+
 def _load_frame_from_cached_artifact(
     oc: _OpContext,
     observation_id: str,
 ) -> CachedFrame | None:
-    """Fallback frame loader reading a saved screenshot artifact from disk if cached."""
+    """Fallback frame loader reading a contained, validated screenshot artifact from disk."""
+    from local_operator.media import SUPPORTED_IMAGE_MIME_TYPES, sniff_image
+
     raw_obs = oc.controller.get_cached_observation(observation_id)
     if not isinstance(raw_obs, Mapping):
         return None
@@ -1019,19 +1045,37 @@ def _load_frame_from_cached_artifact(
     if parsed_obs.frame is None or not parsed_obs.frame.artifact_path:
         return None
     artifact = Path(parsed_obs.frame.artifact_path)
-    if not artifact.is_file() or artifact.is_symlink():
+    if artifact.is_symlink():
         return None
     try:
-        raw_bytes = artifact.read_bytes()
+        resolved = artifact.resolve(strict=True)
     except OSError:
         return None
-    if not raw_bytes:
+    if not resolved.is_file():
+        return None
+
+    allowed_roots = _allowed_artifact_roots(oc)
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        return None
+
+    try:
+        st = resolved.stat()
+        if st.st_size <= 0 or st.st_size > _MAX_CACHED_ARTIFACT_BYTES:
+            return None
+        with resolved.open("rb") as handle:
+            raw_bytes = handle.read(_MAX_CACHED_ARTIFACT_BYTES + 1)
+    except OSError:
+        return None
+    if not raw_bytes or len(raw_bytes) > _MAX_CACHED_ARTIFACT_BYTES:
+        return None
+    info = sniff_image(raw_bytes)
+    if info is None or info.mime_type not in SUPPORTED_IMAGE_MIME_TYPES:
         return None
     return CachedFrame(
         observation_id=parsed_obs.observation_id,
         frame_id=parsed_obs.frame.frame_id,
         image_bytes=raw_bytes,
-        mime_type=parsed_obs.frame.mime_type or "image/png",
+        mime_type=info.mime_type,
         geometry=parsed_obs.frame.geometry,
         app_id=parsed_obs.target.app_id if parsed_obs.target else None,
         window_id=parsed_obs.target.window_id if parsed_obs.target else None,
@@ -1054,6 +1098,12 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
         if cached_frame is None:
             cached_frame = await asyncio.to_thread(
                 _load_frame_from_cached_artifact, oc, params.observation_id
+            )
+        if cached_frame is None:
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "No valid cached screenshot frame found for "
+                f"observation_id={params.observation_id!r}.",
             )
     else:
         cached_frame = oc.controller.get_latest_cached_frame(app_id=params.app_id)
@@ -1137,8 +1187,9 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 logger.debug("failed to save auto_observe screenshot artifact", exc_info=True)
         cached_frame = oc.controller.get_cached_frame(observation.observation_id)
         assert cached_frame is not None
+        resolved_app = cached_frame.app_id or target_app
     else:
-        # Enforce policy & anti-spoofing on cached frames too.
+        # Enforce policy & anti-spoofing on cached frames too (fail-closed).
         if (
             params.app_id
             and cached_frame.app_id
@@ -1153,14 +1204,40 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                     "observation_app_id": cached_frame.app_id,
                 },
             )
-        if cached_frame.app_id:
-            decision = oc.policy.check_target(
-                cached_frame.app_id,
-                session_id=oc.session_id,
-                allowed_app_ids=oc.effective_allowed_apps,
+        resolved_app = (
+            cached_frame.app_id.strip()
+            if isinstance(cached_frame.app_id, str) and cached_frame.app_id.strip()
+            else None
+        ) or (
+            params.app_id.strip()
+            if isinstance(params.app_id, str) and params.app_id.strip()
+            else None
+        )
+        if not resolved_app:
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                "op='ground' requires a target app_id on the cached frame or request parameters.",
             )
-            if not decision.allowed:
-                return _policy_denied_result(decision, session_id=oc.session_id)
+        cached_obs = oc.controller.get_cached_observation(cached_frame.observation_id)
+        obs_window_title = (
+            cached_obs.get("window_title")
+            if isinstance(cached_obs, Mapping) and isinstance(cached_obs.get("window_title"), str)
+            else None
+        )
+        obs_secure_input = (
+            bool(cached_obs.get("secure_input", False))
+            if isinstance(cached_obs, Mapping)
+            else False
+        )
+        decision = oc.policy.check_target(
+            resolved_app,
+            session_id=oc.session_id,
+            allowed_app_ids=oc.effective_allowed_apps,
+            window_title=obs_window_title,
+            is_secure_input=obs_secure_input,
+        )
+        if not decision.allowed:
+            return _policy_denied_result(decision, session_id=oc.session_id)
 
     threshold = 0.75 if params.min_confidence is None else float(params.min_confidence)
     grounding = await oc.controller.system1_adapter.ground_target(
@@ -1183,6 +1260,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
             if grounding.normalized_box is not None
             else None
         ),
+        "frame_point": list(grounding.frame_point) if grounding.frame_point is not None else None,
         "screen_point": (
             list(grounding.screen_point) if grounding.screen_point is not None else None
         ),
@@ -1195,7 +1273,8 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
     ground_summary = (
         f"ground {target_desc!r} found={grounding.found} "
         f"present={grounding.present_confidence:.2f} "
-        f"point={grounding.screen_point} "
+        f"frame_point={grounding.frame_point} "
+        f"screen_point={grounding.screen_point} "
         f"via={grounding.vendor or 'none'}/{grounding.model or 'none'} "
         f"({grounding.latency_ms}ms)"
     )
@@ -1203,7 +1282,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
         oc.record_event(
             "system1_ground",
             step_delta=1,
-            target_app=cached_frame.app_id or params.app_id,
+            target_app=resolved_app,
             summary=ground_summary,
             data=ground_trace,
         )
@@ -1212,7 +1291,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
             "system1_ground",
             step_delta=1,
             latency_ms=grounding.latency_ms,
-            target_app_id=cached_frame.app_id or params.app_id,
+            target_app_id=resolved_app,
             summary=ground_summary,
             data=ground_trace,
         )
@@ -1221,7 +1300,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
     if params.vet_action and params.vet_action.strip():
         vet_res = await oc.controller.system1_adapter.vet_action(
             params.vet_action.strip(),
-            screen_context=f"app={cached_frame.app_id or ''} target={target_desc}",
+            screen_context=f"app={resolved_app} target={target_desc}",
             image_bytes=cached_frame.image_bytes,
             mime_type=cached_frame.mime_type,
         )
@@ -1245,7 +1324,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
             oc.record_event(
                 "system1_vet",
                 step_delta=0,
-                target_app=cached_frame.app_id or params.app_id,
+                target_app=resolved_app,
                 summary=vet_summary,
                 data=vet_trace,
             )
@@ -1254,7 +1333,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 "system1_vet",
                 step_delta=0,
                 latency_ms=vet_res.latency_ms,
-                target_app_id=cached_frame.app_id or params.app_id,
+                target_app_id=resolved_app,
                 summary=vet_summary,
                 data=vet_trace,
             )
@@ -1262,14 +1341,17 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
     details: dict[str, Any] = grounding.model_dump(mode="json")
     details["observation_id"] = cached_frame.observation_id
     details["frame_id"] = cached_frame.frame_id
-    details["app_id"] = cached_frame.app_id
-    if grounding.found and grounding.screen_point is not None:
+    details["app_id"] = cached_frame.app_id or resolved_app
+    # ClickAction coordinates MUST live in frame-local ``model_visible`` pixel
+    # space (never display-offset ``screen_point``) so ``op="act"`` succeeds on
+    # secondary right/left displays and cropped window frames.
+    if grounding.found and grounding.frame_point is not None:
         details["suggested_click_action"] = {
             "kind": "click",
             "observation_id": cached_frame.observation_id,
             "frame_id": cached_frame.frame_id,
-            "x": grounding.screen_point[0],
-            "y": grounding.screen_point[1],
+            "x": grounding.frame_point[0],
+            "y": grounding.frame_point[1],
         }
     if vet_payload is not None:
         details["vet"] = vet_payload
@@ -1281,12 +1363,18 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
         f"mode={grounding.mode}, route={grounding.vendor or 'none'}/{grounding.model or 'none'}, "
         f"latency_ms={grounding.latency_ms}"
     ]
-    if grounding.found and grounding.screen_point is not None:
-        lines.append(
-            f"Resolved point: ({grounding.screen_point[0]}, {grounding.screen_point[1]}) "
+    if grounding.found and grounding.frame_point is not None:
+        point_line = (
+            f"Resolved point: ({grounding.frame_point[0]}, {grounding.frame_point[1]}) "
             f"(ClickAction ready with observation_id={cached_frame.observation_id!r}, "
             f"frame_id={cached_frame.frame_id!r})"
         )
+        if grounding.screen_point is not None and grounding.screen_point != grounding.frame_point:
+            point_line += (
+                f" [display screen_point=({grounding.screen_point[0]}, "
+                f"{grounding.screen_point[1]})]"
+            )
+        lines.append(point_line)
     elif grounding.error:
         lines.append(f"Reason: {grounding.error}")
     else:
@@ -1930,18 +2018,26 @@ def build_computer_tool(
                 worker_record.lease_id = None
                 worker_record.lease_mode = None
             handoff: dict[str, Any] | None = None
+            worker_app_id = (
+                worker_record.target.app_id
+                if (worker_record is not None and worker_record.target is not None)
+                else None
+            )
+            handoff_app_id = (
+                str(exc.details.get("app_id") or params.app_id or worker_app_id or "") or None
+            )
             if exc.code == ErrorCode.PERMISSION_DENIED.value:
                 handoff = _build_permission_handoff(
                     reason="os_permission_missing",
                     missing_permissions=_extract_missing_permissions(exc.details, params),
-                    app_id=params.app_id,
+                    app_id=handoff_app_id,
                     session_id=session_id,
                 )
             elif exc.code == ErrorCode.POLICY_DENIED.value and exc.details.get("requires_approval"):
                 handoff = _build_permission_handoff(
                     reason="app_approval_required",
                     missing_permissions=[],
-                    app_id=str(exc.details.get("app_id") or params.app_id or "") or None,
+                    app_id=handoff_app_id,
                     session_id=session_id,
                 )
             return _error_result(

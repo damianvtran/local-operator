@@ -287,6 +287,12 @@ _AMBIENT_VARS = (
     # path. Either way an inherited value decides what a cell measures, the
     # escape-hatch class above. Cells set it through ``monkeypatch`` explicitly.
     "LOP_RADIENT_SAVER",
+    # Privileged direct_ui control credential for the native Computer-Use
+    # companion (``server/routes/desktop_computer.py``). An inherited shell
+    # value would leak the operator's live companion control key into tests or
+    # permit unintended direct_ui RPCs; tests supply a synthetic control key
+    # via ``app.state.computer_control_key`` or ``monkeypatch`` explicitly.
+    "LOCAL_OPERATOR_COMPUTER_CONTROL_KEY",
     "LOCAL_OPERATOR_HOME",
     "LOCAL_OPERATOR_DEBUG",
     # Names the session a `lop secret` retrieval is attributed to in the audit

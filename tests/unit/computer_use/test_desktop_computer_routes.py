@@ -164,3 +164,81 @@ def test_approve_and_guide_handles_offline_companion_and_optional_app_id(
         assert res2["approved"] is False
         assert res2["app_id"] is None
         assert res2["ready"] is False
+
+
+def test_approve_and_guide_enforces_real_require_desktop_auth_and_origin(
+    mock_host: MockComputerHostServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m4: Exercise un-overridden require_desktop across 503 / 401 / 403 / 200."""
+    from local_operator.server import desktop as desktop_mod
+
+    monkeypatch.setattr(desktop_mod, "_SPAWN_BEARER", None)
+    monkeypatch.setattr(desktop_mod, "_CLAIMED", None)
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_TOKEN", raising=False)
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", raising=False)
+
+    app = FastAPI()
+    app.state.config_dir = mock_host.config_root
+    app.state.computer_control_key = mock_host.control_key
+    app.include_router(desktop_computer.router)
+
+    payload = {
+        "app_id": "com.example.Notes",
+        "session_id": "sess-auth-1",
+        "scope": "session",
+        "required_permissions": ["accessibility"],
+    }
+
+    with TestClient(app) as client:
+        # 503 when desktop plane is closed (no spawn token / claim)
+        r_503 = client.post("/v1/desktop/computer/permissions/approve-and-guide", json=payload)
+        assert r_503.status_code == 503
+
+        # Enable desktop plane with bearer + allowed Origin
+        token = "desktop-bearer-test-token-42"
+        origin = "http://localhost:5187"
+        monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+        monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", origin)
+
+        # 401 when bearer is missing or wrong
+        r_401_missing = client.post(
+            "/v1/desktop/computer/permissions/approve-and-guide",
+            json=payload,
+            headers={"Origin": origin},
+        )
+        assert r_401_missing.status_code == 401
+
+        r_401_wrong = client.post(
+            "/v1/desktop/computer/permissions/approve-and-guide",
+            json=payload,
+            headers={"Origin": origin, "Authorization": "Bearer wrong-token"},
+        )
+        assert r_401_wrong.status_code == 401
+
+        # 403 when Origin is outside the allowlist (even with valid bearer)
+        r_403 = client.post(
+            "/v1/desktop/computer/permissions/approve-and-guide",
+            json=payload,
+            headers={
+                "Origin": "https://evil.example",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        assert r_403.status_code == 403
+
+        # 200 with valid bearer + allowed Origin
+        mock_host.permissions["accessibility"] = "granted"
+        r_200 = client.post(
+            "/v1/desktop/computer/permissions/approve-and-guide",
+            json=payload,
+            headers={
+                "Origin": origin,
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        assert r_200.status_code == 200
+        result = r_200.json()["result"]
+        assert result["approved"] is True
+        assert result["app_id"] == "com.example.notes"
+        assert result["ready"] is True

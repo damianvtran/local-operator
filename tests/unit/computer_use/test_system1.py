@@ -23,9 +23,13 @@ from local_operator.computer_use.protocol import (
 )
 from local_operator.computer_use.system1 import (
     DANGER_ZONE_IMAGES_HEADER,
+    JEV_MAX_SIDE_PX,
+    JEV_MIN_SIDE_PX,
     NormalizedBox,
     System1VisualAdapter,
+    _scrub_error_body,
     map_normalized_box,
+    map_normalized_box_to_frame_point,
 )
 
 
@@ -130,13 +134,20 @@ async def test_jev_114_ground_target_wire_contract_and_geometry_mapping(
         assert request.headers.get("Authorization") == "Bearer rad-test-secret-12345"
         body = json.loads(request.content)
         assert body["model"] == "jev-1.14"
-        assert body["state"] == {"screen": "screen", "task": "Submit button"}
-        assert body["assets"]["screen"]["type"] == "image"
-        assert body["assets"]["screen"]["format"] == "png"
-        assert base64.b64decode(body["assets"]["screen"]["data_base64"]) == img_bytes
+        asset_key = body["state"]["screen"]
+        assert asset_key != "screen"
+        assert asset_key.startswith("img_")
+        assert body["state"] == {"screen": asset_key, "task": "Submit button"}
+        assert list(body["assets"].keys()) == [asset_key]
+        assert body["assets"][asset_key]["type"] == "image"
+        assert body["assets"][asset_key]["format"] == "png"
+        # In-bounds 400x300 PNG is forwarded verbatim without re-encoding.
+        assert base64.b64decode(body["assets"][asset_key]["data_base64"]) == img_bytes
         assert body["questions"]["present"]["type"] == "noul"
+        assert "`screen`" in body["questions"]["present"]["instructions"]
         assert "Submit button" in body["questions"]["present"]["instructions"]
         assert body["questions"]["where"]["type"] == "box"
+        assert "`screen`" in body["questions"]["where"]["instructions"]
         assert "extra_check" in body["questions"]
         return httpx.Response(
             200,
@@ -154,7 +165,7 @@ async def test_jev_114_ground_target_wire_contract_and_geometry_mapping(
             },
         )
 
-    img_bytes = _png_bytes(16, 10)
+    img_bytes = _png_bytes(400, 300)
     geom = FrameGeometry(
         native=CoordinateSpace(width=1600, height=1000),
         model_visible=CoordinateSpace(width=800, height=500),
@@ -181,6 +192,8 @@ async def test_jev_114_ground_target_wire_contract_and_geometry_mapping(
     assert res.present_confidence == pytest.approx(0.94)
     assert res.box_confidence == pytest.approx(0.91)
     assert res.normalized_box == NormalizedBox(top=0.2, bottom=0.4, left=0.25, right=0.75)
+    assert res.frame_point == (400, 150)
+    assert res.click_point == (400, 150)
     assert res.screen_point == (400, 150)
     assert res.resolved_point == (400, 150)
     assert res.screen_box == Rect(x=200.0, y=100.0, width=400.0, height=100.0)
@@ -202,7 +215,9 @@ async def test_min_confidence_gate_never_returns_coordinates(
         assert request.headers.get(DANGER_ZONE_IMAGES_HEADER) == "true"
         body = json.loads(request.content)
         assert body["model"] == "jev-1.14.0"
-        assert body["assets"]["screen"]["format"] == "jpg"
+        asset_key = body["state"]["screen"]
+        assert asset_key != "screen"
+        assert body["assets"][asset_key]["format"] == "jpg"
         return httpx.Response(
             200,
             json={
@@ -234,6 +249,8 @@ async def test_min_confidence_gate_never_returns_coordinates(
 
     assert res.found is False
     assert res.present_confidence == pytest.approx(0.42)
+    assert res.frame_point is None
+    assert res.click_point is None
     assert res.screen_point is None
     assert res.resolved_point is None
     assert res.screen_box is None
@@ -458,3 +475,269 @@ async def test_route_status_exposes_only_metadata_never_secrets(
     assert info["native_system1_available"] is True
     assert info["preferred_system1_route"] == "typesafe:jev-1.14"
     assert secret_val not in json.dumps(info)
+
+
+def test_map_normalized_box_to_frame_point_multidisplay_and_cropped() -> None:
+    box = NormalizedBox(top=0.2, bottom=0.4, left=0.25, right=0.75)
+
+    # Secondary right display (origin_x=1920): screen_point has display offset,
+    # frame_point stays strictly inside model_visible [0..799, 0..499].
+    right_geom = FrameGeometry(
+        native=CoordinateSpace(width=1600, height=1000),
+        model_visible=CoordinateSpace(width=800, height=500),
+        origin_x=1920.0,
+        origin_y=0.0,
+    )
+    screen_pt, _ = map_normalized_box(box, frame_geometry=right_geom)
+    frame_pt = map_normalized_box_to_frame_point(box, frame_geometry=right_geom)
+    assert screen_pt == (2320, 150)
+    assert frame_pt == (400, 150)
+
+    # Secondary left display (negative origin_x=-1440): frame_point >= 0.
+    left_geom = FrameGeometry(
+        native=CoordinateSpace(width=1600, height=1000),
+        model_visible=CoordinateSpace(width=800, height=500),
+        origin_x=-1440.0,
+        origin_y=0.0,
+    )
+    left_screen_pt, _ = map_normalized_box(box, frame_geometry=left_geom)
+    left_frame_pt = map_normalized_box_to_frame_point(box, frame_geometry=left_geom)
+    assert left_screen_pt == (-1040, 150)
+    assert left_frame_pt == (400, 150)
+
+    # Cropped window frame (mv=400x200, crop_rect=(20,10,400,200), origin=(100,50))
+    crop_box = NormalizedBox(top=0.7, bottom=0.9, left=0.7, right=0.9)
+    crop_geom = FrameGeometry(
+        native=CoordinateSpace(width=800, height=400),
+        model_visible=CoordinateSpace(width=400, height=200),
+        origin_x=100.0,
+        origin_y=50.0,
+        crop_rect=Rect(x=20.0, y=10.0, width=400.0, height=200.0),
+    )
+    crop_screen_pt, _ = map_normalized_box(crop_box, frame_geometry=crop_geom)
+    crop_frame_pt = map_normalized_box_to_frame_point(crop_box, frame_geometry=crop_geom)
+    assert crop_screen_pt == (440, 220)
+    assert crop_frame_pt == (320, 160)
+
+
+@pytest.mark.asyncio
+async def test_jev_114_non_colliding_asset_key_and_retina_resize(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: Retina 2880x1800 downscales within [280, 1568] and 'Share screen' never collides."""
+    monkeypatch.setenv("RADIENT_API_KEY", "rad-resize-test-key")
+    seen_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if "where" in body["questions"]:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "present": {"noul": 0.92},
+                        "where": {
+                            "box": {"top": 0.1, "bottom": 0.3, "left": 0.2, "right": 0.4},
+                            "confidence": 0.90,
+                        },
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "jev-1.14.0",
+                "answers": {
+                    "safe": {"noul": 0.95},
+                    "kind": {"choice": "click"},
+                },
+            },
+        )
+
+    retina_png = _png_bytes(2880, 1800)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        adapter = System1VisualAdapter(config_dir=clean_env, client=http)
+        res = await adapter.ground_target(
+            retina_png,
+            "image/png",
+            "Share screen button in fullscreen toolbar",
+        )
+        vet = await adapter.vet_action(
+            "Click Share screen button",
+            screen_context="Video call fullscreen toolbar",
+            image_bytes=_png_bytes(16, 10),
+            mime_type="image/png",
+        )
+
+    assert res.found is True
+    # Without explicit frame_geometry, coordinates map onto ORIGINAL 2880x1800 image size!
+    assert res.screen_point == (864, 360)
+    assert res.frame_point == (864, 360)
+    assert vet.allow_auto is True
+
+    # Verify Leg 1 ground_target payload: non-colliding asset key + [280, 1568] resized Retina PNG
+    g_body = seen_bodies[0]
+    assert isinstance(g_body["state"], dict)
+    assert isinstance(g_body["assets"], dict)
+    assert isinstance(g_body["questions"], dict)
+    g_key = g_body["state"]["screen"]
+    assert isinstance(g_key, str) and g_key.startswith("img_") and g_key != "screen"
+    assert list(g_body["assets"].keys()) == [g_key]
+    assert g_key not in g_body["state"]["task"]
+    assert g_key not in json.dumps(g_body["questions"])
+    assert "`screen`" in g_body["questions"]["present"]["instructions"]
+    assert "`screen`" in g_body["questions"]["where"]["instructions"]
+
+    sent_retina = base64.b64decode(g_body["assets"][g_key]["data_base64"])
+    with Image.open(BytesIO(sent_retina)) as img:
+        w, h = img.size
+        assert JEV_MIN_SIDE_PX <= w <= JEV_MAX_SIDE_PX
+        assert JEV_MIN_SIDE_PX <= h <= JEV_MAX_SIDE_PX
+        assert (w, h) == (1568, 980)
+
+    # Verify Leg 1 vet_action payload: unique key distinct from ground_target + upscaled tiny PNG
+    v_body = seen_bodies[1]
+    assert isinstance(v_body["state"], dict)
+    assert isinstance(v_body["assets"], dict)
+    v_key = v_body["state"]["screen"]
+    assert isinstance(v_key, str) and v_key.startswith("img_") and v_key != "screen"
+    assert v_key != g_key
+    assert list(v_body["assets"].keys()) == [v_key]
+    assert v_key not in v_body["state"]["action"]
+    assert v_key not in v_body["state"]["context"]
+
+    sent_tiny = base64.b64decode(v_body["assets"][v_key]["data_base64"])
+    with Image.open(BytesIO(sent_tiny)) as tiny_img:
+        tw, th = tiny_img.size
+        assert JEV_MIN_SIDE_PX <= tw <= JEV_MAX_SIDE_PX
+        assert JEV_MIN_SIDE_PX <= th <= JEV_MAX_SIDE_PX
+        assert (tw, th) == (448, 280)
+
+
+@pytest.mark.asyncio
+async def test_non_image_bytes_fail_closed_without_network_calls(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: Arbitrary non-image bytes MUST fail closed via sniff_image with zero HTTP calls."""
+    monkeypatch.setenv("RADIENT_API_KEY", "rad-never-called-key")
+    called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        raise AssertionError(f"unexpected HTTP call: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        adapter = System1VisualAdapter(config_dir=clean_env, client=http)
+        for bad_bytes in (
+            b"<html>not an image</html>",
+            b'{"secret": "token"}',
+            b"\x89PNG\r\n\x1a\n",
+        ):
+            g_res = await adapter.ground_target(bad_bytes, "image/png", "Submit button")
+            assert g_res.found is False
+            assert g_res.frame_point is None
+            assert g_res.screen_point is None
+            assert g_res.error is not None
+
+            v_res = await adapter.vet_action(
+                "Click button",
+                image_bytes=bad_bytes,
+                mime_type="image/png",
+            )
+            assert v_res.allow_auto is False
+            assert v_res.action_kind == "destructive"
+            assert v_res.mode == "unavailable"
+            assert v_res.error is not None
+
+    assert called is False
+
+
+def test_scrub_error_body_boundary_straddling_400_chars() -> None:
+    """m1: Secret straddling byte 400 must be scrubbed before truncation."""
+    secret = "rad-live-secret-boundary-98765"
+    body = "A" * 388 + secret + " trailing"
+    scrubbed = _scrub_error_body(body, secret)
+    assert len(scrubbed) <= 400
+    assert "rad-live" not in scrubbed
+    assert secret not in scrubbed
+
+
+@pytest.mark.asyncio
+async def test_route_status_is_strictly_local_and_honors_permits_local_oauth(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m2: route_status() never calls leg.credential/OAuth refresh/mesh borrow and checks policy."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeCred:
+        credential_type: str
+        data: dict[str, str]
+        disabled_cause: str | None = None
+
+    class _FakeAuthStore:
+        def __init__(self, *, allow_oauth: bool) -> None:
+            self.allow_oauth = allow_oauth
+            self.oauth_access_called = False
+
+        def permits_local_oauth(self, provider: str) -> bool:
+            return self.allow_oauth
+
+        def list_credentials(self, provider: str) -> list[_FakeCred]:
+            if provider == "google-vertex":
+                return [
+                    _FakeCred(
+                        credential_type="oauth",
+                        data={"access_token": "tok-local", "project_id": "proj-1"},
+                    )
+                ]
+            return []
+
+        async def get_oauth_access(self, *args: object, **kwargs: object) -> object:
+            self.oauth_access_called = True
+            raise AssertionError("route_status must never call get_oauth_access")
+
+    async def _forbid_network(*args: object, **kwargs: object) -> object:
+        raise AssertionError("route_status must never invoke network/refresh resolvers")
+
+    monkeypatch.setattr(
+        "local_operator.computer_use.system1.resolve_advisory_access", _forbid_network
+    )
+    monkeypatch.setattr("local_operator.computer_use.system1.auth_store_api_key", _forbid_network)
+
+    # Disallowed by mesh policy -> google-vertex must NOT be advertised
+    denied_store = _FakeAuthStore(allow_oauth=False)
+    adapter_denied = System1VisualAdapter(
+        config_dir=clean_env,
+        auth_store=denied_store,  # type: ignore[arg-type]
+    )
+    for leg in adapter_denied._native_legs:
+        monkeypatch.setattr(leg, "credential", _forbid_network)
+    try:
+        info_denied = await adapter_denied.route_status()
+        assert info_denied["system1_available"] is False
+        assert info_denied["available_routes"] == []
+        assert denied_store.oauth_access_called is False
+        assert await adapter_denied._vertex_access("gemini-3.1-flash-lite") is None
+    finally:
+        await adapter_denied.aclose()
+
+    # Permitted local OAuth row with project_id -> advertised purely from local list_credentials
+    allowed_store = _FakeAuthStore(allow_oauth=True)
+    adapter_allowed = System1VisualAdapter(
+        config_dir=clean_env,
+        auth_store=allowed_store,  # type: ignore[arg-type]
+    )
+    for leg in adapter_allowed._native_legs:
+        monkeypatch.setattr(leg, "credential", _forbid_network)
+    try:
+        info_allowed = await adapter_allowed.route_status()
+        assert info_allowed["system1_available"] is True
+        assert info_allowed["native_system1_available"] is False
+        assert info_allowed["preferred_system1_route"] == "google-vertex:gemini-3.1-flash-lite"
+        assert allowed_store.oauth_access_called is False
+    finally:
+        await adapter_allowed.aclose()
