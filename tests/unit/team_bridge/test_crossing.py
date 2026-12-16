@@ -1374,6 +1374,39 @@ async def test_s3_s4_held_scrubbing_restore_own_guard_and_shared_react_taint(
     assert runtime2.run_external_read_tainted is True
 
 
+def test_server_held_row_distinguishes_real_hold_markers_from_hub_body_state() -> None:
+    """Real server hold markers scrub plaintext; hub-forged body_state alone does not."""
+    for marker in (
+        {"hold_class": "awaiting_review"},
+        {"agent_delivery_status": "held"},
+        {"inbound_approval_status": "pending"},
+        {"held": True},
+        {"delivery_hold": True},
+        {"withheld_reason": "inbound_approval"},
+    ):
+        row: dict[str, Any] = {
+            "id": "bcmsg_12345680",
+            "body": "SECRET",
+            "attachments": [{"id": "batt_1"}],
+            **marker,
+        }
+        assert tb_tool._is_server_held_row(row) is True, marker
+        tb_tool._scrub_held_message_rows([row])
+        assert row["body"] is None
+        assert "attachments" not in row
+        assert row["body_state"] == {"state": "held"}
+
+    # Hub-forged body_state on an already-admitted row is NOT a server hold.
+    admitted_row: dict[str, Any] = {
+        "id": "bcmsg_12345681",
+        "body": "hello",
+        "body_state": {"state": "held"},
+    }
+    assert tb_tool._is_server_held_row(admitted_row) is False
+    tb_tool._scrub_held_message_rows([admitted_row])
+    assert admitted_row["body"] == "hello"
+
+
 @pytest.mark.asyncio
 async def test_s6_receipt_authority_and_v10_external_context_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

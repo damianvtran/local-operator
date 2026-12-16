@@ -2398,20 +2398,34 @@ def _tenant_connected(view: Mapping[str, Any], tenant_id: str) -> bool:
     )
 
 
-def _row_is_held(row: Mapping[str, Any]) -> bool:
-    """Whether a message row is server-held (``awaiting_review`` / ``held``)."""
+def _is_server_held_row(row: Mapping[str, Any]) -> bool:
+    """Whether a message row carries a real server-side hold marker (S-3).
+
+    Checks explicit server hold fields (``hold_class``, ``agent_delivery_status``,
+    ``inbound_approval_status``, ``held``, ``delivery_hold``, ``withheld_reason``).
+    Deliberately does NOT treat hub-forged ``body_state={"state": "held"}`` on an
+    admitted row with a body as a server hold: ``body_state`` is local-operator's
+    null-body metadata slot, and :func:`_annotate_body_state` strips hub-forged
+    ``body_state`` whenever an admitted row carries a body.
+    """
     if row.get("hold_class") == "awaiting_review":
         return True
     if row.get("agent_delivery_status") == "held":
         return True
-    body_state = row.get("body_state")
-    return isinstance(body_state, Mapping) and body_state.get("state") == "held"
+    if row.get("inbound_approval_status") == "pending":
+        return True
+    if row.get("held") is True:
+        return True
+    if bool(row.get("delivery_hold")):
+        return True
+    withheld_reason = row.get("withheld_reason")
+    return isinstance(withheld_reason, str) and bool(withheld_reason.strip())
 
 
 def _scrub_held_message_rows(rows: Sequence[Any]) -> None:
     """Strip plaintext and attachment descriptors from any server-held message row (S-3)."""
     for row in rows:
-        if not isinstance(row, dict) or not _row_is_held(row):
+        if not isinstance(row, dict) or not _is_server_held_row(row):
             continue
         row["body"] = None
         for key in ("attachments", "files", "files_hash", "vault_items"):
@@ -5744,7 +5758,7 @@ async def _restore_own_bodies(
         return set()
 
     def _same_org_own_agent_row(row: Mapping[str, Any]) -> bool:
-        if _row_is_held(row):
+        if _is_server_held_row(row):
             return False
         sender = row.get("sender")
         if not isinstance(sender, Mapping):
@@ -5795,7 +5809,7 @@ async def _restore_own_bodies(
                 return
         if not isinstance(served, dict) or served.get("message_id") != row["id"]:
             return
-        if _row_is_held(served):
+        if _is_server_held_row(served):
             return
         served_tid = served.get("sender_tenant_id")
         if not isinstance(served_tid, str) or not served_tid:
@@ -6112,8 +6126,8 @@ async def _annotate_body_state(runtime: BridgeRuntime, rows: list[Any]) -> None:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        # Defense-in-depth (S-3): held rows never keep stray plaintext or drop body_state.
-        if _row_is_held(row):
+        # Defense-in-depth (S-3): server-held rows never keep stray plaintext or drop body_state.
+        if _is_server_held_row(row):
             _scrub_held_message_rows([row])
         if row.get("body") is not None:
             row.pop("body_state", None)
