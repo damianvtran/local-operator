@@ -113,6 +113,7 @@ from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 
 if TYPE_CHECKING:
     from local_operator.session.history_window import _DisplayWindowCache
+    from local_operator.session.input_classifiers import ProfileTrustFold
     from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
@@ -842,6 +843,9 @@ class _PrefixSaveSnapshot:
     skip_bytes: int
     residue_bytes: int
     first_context_tokens: int
+    profile_trust_fold: ProfileTrustFold | None
+    input_driver: str | None
+    input_driver_known: bool
     _residue_zlib: bytes | None
     _residue_cache: list[TranscriptEntry] | None
 
@@ -873,6 +877,9 @@ def _snapshot_prefix_for_save(sink: _PrefixSink) -> _PrefixSaveSnapshot:
         skip_bytes=int(sink.skip_bytes),
         residue_bytes=int(sink.residue_bytes),
         first_context_tokens=int(sink.first_context_tokens),
+        profile_trust_fold=sink.profile_trust_fold,
+        input_driver=sink.input_driver,
+        input_driver_known=bool(sink.input_driver_known),
         _residue_zlib=bytes(raw_zlib) if isinstance(raw_zlib, (bytes, bytearray)) else None,
         _residue_cache=list(raw_cache) if raw_cache is not None else None,
     )
@@ -1145,10 +1152,44 @@ class _PrefixSink:
         self.residue_bytes = 0
         self.first_context_tokens = 0
         self.admitted_command_ids: set[str] = set()
+        # Exact O(1) prefix folds for ``Session._reconstruct_profile_trust``
+        # and ``Session._reconstruct_input_driver`` so resumed sessions never
+        # materialise the dropped prefix to answer either boot/turn probe.
+        self._pt_known = True
+        self._pt_has_record = False
+        self._pt_record_tainted = False
+        self._pt_untrusted_since_assistant = False
+        self._pt_legacy_tainted = False
+        self.input_driver: str | None = None
+        self.input_driver_known = True
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
+        from local_operator.session.attention import ATTENTION_CUSTOM_TYPE
+        from local_operator.session.input_classifiers import (
+            INPUT_SURFACES,
+            _input_surface_of,
+            _profile_input_class,
+        )
 
         self._sources = (entry_is_taint_source, entry_is_community_source)
+        self._attention_custom_type = ATTENTION_CUSTOM_TYPE
+        self._input_surfaces = INPUT_SURFACES
+        self._input_surface_of = _input_surface_of
+        self._profile_input_class = _profile_input_class
+
+    @property
+    def profile_trust_fold(self) -> ProfileTrustFold | None:
+        """4-bool summary of ``_reconstruct_profile_trust`` over the prefix, or ``None``."""
+        if not self._pt_known:
+            return None
+        from local_operator.session.input_classifiers import ProfileTrustFold
+
+        return ProfileTrustFold(
+            has_record=self._pt_has_record,
+            record_tainted=self._pt_record_tainted,
+            untrusted_since_assistant=self._pt_untrusted_since_assistant,
+            legacy_tainted=self._pt_legacy_tainted,
+        )
 
     @property
     def positions(self) -> dict[str, int]:
@@ -1246,6 +1287,23 @@ class _PrefixSink:
         sink.residue_bytes = loaded.residue_bytes
         sink.first_context_tokens = loaded.first_context_tokens
         sink.admitted_command_ids = loaded.admitted_command_ids
+        pt_fold = getattr(loaded, "profile_trust_fold", None)
+        if pt_fold is not None:
+            sink._pt_known = True
+            sink._pt_has_record = bool(pt_fold.has_record)
+            sink._pt_record_tainted = bool(pt_fold.record_tainted)
+            sink._pt_untrusted_since_assistant = bool(pt_fold.untrusted_since_assistant)
+            sink._pt_legacy_tainted = bool(pt_fold.legacy_tainted)
+        else:
+            sink._pt_known = False
+            sink._pt_has_record = False
+            sink._pt_record_tainted = False
+            sink._pt_untrusted_since_assistant = False
+            sink._pt_legacy_tainted = False
+        sink.input_driver_known = bool(getattr(loaded, "input_driver_known", False))
+        sink.input_driver = (
+            getattr(loaded, "input_driver", None) if sink.input_driver_known else None
+        )
         from local_operator.community.taint import entry_is_community_source
         from local_operator.harness.bridge_egress import entry_is_taint_source
 
@@ -1280,6 +1338,57 @@ class _PrefixSink:
             self.has_non_bookkeeping = True
             if not custom_type:
                 self.has_channel_activity = True
+        # Update the profile-trust and input-driver folds BEFORE the early
+        # returns below (keep-set customs, taint sources, and compactions).
+        if entry.type == ENTRY_CUSTOM:
+            if custom_type == PROFILE_TRUST_CUSTOM_TYPE:
+                self._pt_has_record = True
+                details = payload.get("details")
+                flag = details.get("untrusted") if isinstance(details, Mapping) else None
+                self._pt_record_tainted = (not isinstance(flag, bool)) or flag
+            elif custom_type == self._attention_custom_type:
+                details = payload.get("details")
+                origin = details.get("origin") if isinstance(details, Mapping) else None
+                if isinstance(origin, str) and origin in self._input_surfaces:
+                    self.input_driver = origin
+        elif entry.type == ENTRY_MESSAGE:
+            role = payload.get("role")
+            if role == "tool":
+                # Both reconstructions ignore tool messages (and any corrupt row
+                # that fails _entry_to_message is also a no-op), so avoid
+                # allocating Message objects on the dominant prefix row type.
+                pass
+            elif role == "assistant":
+                # Assistant rows never stamp input_driver and only clear
+                # ``untrusted_since_assistant`` in the legacy fold. When it is
+                # already False, clearing is a no-op whether the row parses or
+                # fails; validate only on the rare True->False transition so
+                # corrupt assistant rows keep exact parity with _entry_to_message.
+                if self._pt_untrusted_since_assistant:
+                    msg = _entry_to_message(entry)
+                    if msg is not None and getattr(msg, "role", None) == "assistant":
+                        self._pt_untrusted_since_assistant = False
+            else:
+                msg = _entry_to_message(entry)
+                if msg is not None:
+                    msg_role = getattr(msg, "role", None)
+                    if msg_role == "user":
+                        stamped = self._input_surface_of(msg)
+                        if stamped is not None:
+                            self.input_driver = stamped
+                    if msg_role == "tool":
+                        pass
+                    elif msg_role == "assistant":
+                        self._pt_untrusted_since_assistant = False
+                    else:
+                        kind = self._profile_input_class(msg)
+                        if kind == "untrusted":
+                            if self._pt_has_record:
+                                self._pt_record_tainted = True
+                            self._pt_untrusted_since_assistant = True
+                            self._pt_legacy_tainted = True
+                        elif kind == "owner":
+                            self._pt_legacy_tainted = self._pt_untrusted_since_assistant
         residue = self.residue
         if entry.type == ENTRY_COMPACTION:
             first_kept = payload.get("first_kept_entry_id")
@@ -6374,6 +6483,104 @@ class Transcript:
             return False
         return bool(getattr(self._prefix, name))
 
+    def prefix_profile_trust_fold(self) -> ProfileTrustFold | None:
+        """Exact 4-bool profile-trust fold over the dropped prefix, or ``None``.
+
+        Returns ``None`` when eager (no prefix) or when restored from an older
+        v1 sidecar that did not store ``profile_trust_fold``.
+        """
+        if self._prefix is None:
+            return None
+        return self._prefix.profile_trust_fold
+
+    def resolve_prefix_input_driver(self) -> str | None:
+        """Resolve the newest valid input driver in the dropped prefix.
+
+        Fast path (cold open or new-v1 sidecar): returns the O(1) prefix fold
+        with zero disk reads. Fallback (older v1 sidecar without
+        ``input_driver_known``): inspects ``prefix.residue`` in RAM for the
+        newest valid ``completion_attention`` origin and reads only prefix user
+        rows strictly newer than that marker (never a full materialisation).
+        """
+        prefix = self._prefix
+        if prefix is None:
+            return None
+        if prefix.input_driver_known:
+            return prefix.input_driver
+        from local_operator.session.attention import ATTENTION_CUSTOM_TYPE
+        from local_operator.session.input_classifiers import (
+            INPUT_SURFACES,
+            _input_surface_of,
+        )
+
+        residue = prefix.residue
+        residue_index = prefix.residue_index
+        if len(residue) != len(residue_index):
+            raise _StalePrefix(f"{self.path}: prefix residue index length mismatch")
+        attn_idx: int | None = None
+        attn_origin: str | None = None
+        for row, idx in zip(reversed(residue), reversed(residue_index)):
+            if row.type != ENTRY_CUSTOM:
+                continue
+            if row.payload.get("custom_type") != ATTENTION_CUSTOM_TYPE:
+                continue
+            details = row.payload.get("details")
+            origin = details.get("origin") if isinstance(details, Mapping) else None
+            if isinstance(origin, str) and origin in INPUT_SURFACES:
+                attn_idx = idx
+                attn_origin = origin
+                break
+
+        if attn_idx is not None:
+            if prefix.latest_user is None:
+                return attn_origin
+            last_user_pos = prefix.last_position(prefix.latest_user.id)
+            if last_user_pos is not None and last_user_pos <= attn_idx:
+                return attn_origin
+            for entry in self._prefix_users_newest_first(min_exclusive=attn_idx):
+                message = _entry_to_message(entry)
+                if getattr(message, "role", None) != "user":
+                    continue
+                stamped = _input_surface_of(message)
+                if stamped is not None:
+                    return stamped
+            return attn_origin
+
+        for entry in self._prefix_users_newest_first():
+            message = _entry_to_message(entry)
+            if getattr(message, "role", None) != "user":
+                continue
+            stamped = _input_surface_of(message)
+            if stamped is not None:
+                return stamped
+        return None
+
+    def entries_since_ms(self, cutoff_ms: int) -> list[TranscriptEntry]:
+        """Rows needed for a backward timestamp-bounded scan down to ``cutoff_ms``.
+
+        Matches ``wakes.patience.scan_entries``'s exact stop rule
+        (``0 < ts_ms <= cutoff_ms``): when a resident row already satisfies it,
+        returns only the resident suffix (0 prefix reads). Otherwise locates
+        the newest stop row in ``prefix.ts`` (RAM) and reads only the prefix
+        slice strictly newer than it — zero full materialisation.
+        """
+        prefix = self._prefix
+        if prefix is None:
+            return list(self._entries)
+        for row in reversed(self._entries):
+            if 0 < _entry_ts_ms(row) <= cutoff_ms:
+                return list(self._entries)
+        ts_arr = prefix.ts
+        lo = 0
+        for idx in range(len(ts_arr) - 1, -1, -1):
+            ts_ms = int(float(ts_arr[idx]) * 1000)
+            if 0 < ts_ms <= cutoff_ms:
+                lo = idx + 1
+                break
+        if lo >= len(ts_arr):
+            return list(self._entries)
+        return [*self._read_prefix_rows(lo, len(ts_arr)), *self._entries]
+
     def _note_materialisation(self) -> None:
         import inspect
 
@@ -6449,13 +6656,22 @@ class Transcript:
     def _read_prefix_rows(self, lo: int, hi: int) -> list[TranscriptEntry]:
         return list(self._stream_prefix_rows(range(lo, hi)))
 
-    def _prefix_users_newest_first(self) -> Iterator[TranscriptEntry]:
-        """Seek known users directly, extending an incomplete sidecar index on demand."""
+    def _prefix_users_newest_first(self, *, min_exclusive: int = -1) -> Iterator[TranscriptEntry]:
+        """Seek known users directly, extending an incomplete sidecar index on demand.
+
+        When ``min_exclusive >= 0``, yields only user rows at prefix indices
+        strictly greater than ``min_exclusive`` and stops there without marking
+        the whole prefix index complete.
+        """
         prefix = self._prefix
         assert prefix is not None
         known = prefix.user_indices
         if known:
-            yield from filter(_is_user_entry, self._stream_prefix_rows(known))
+            eligible = (
+                [idx for idx in known if idx > min_exclusive] if min_exclusive >= 0 else known
+            )
+            if eligible:
+                yield from filter(_is_user_entry, self._stream_prefix_rows(eligible))
         if prefix.user_index_complete:
             return
         # A warm cache without role metadata still knows the latest raw user.
@@ -6466,7 +6682,9 @@ class Transcript:
             assert prefix.latest_user is not None
             last = prefix.last_position(prefix.latest_user.id)
             start = last if last is not None else len(prefix.ids) - 1
-        indices = range(start, -1, -1)
+        if start <= min_exclusive:
+            return
+        indices = range(start, min_exclusive, -1)
         for index, entry in zip(indices, self._stream_prefix_rows(indices)):
             if _is_user_entry(entry):
                 # Record only proven positions, before yielding: a caller stops
@@ -6474,7 +6692,8 @@ class Transcript:
                 if not known or index < known[-1]:
                     known.append(index)
                 yield entry
-        prefix.user_index_complete = True
+        if min_exclusive < 0:
+            prefix.user_index_complete = True
 
     def recent_entries(self, limit: int) -> list[TranscriptEntry]:
         """The newest ``limit`` entries in append order, without copying the rest.
@@ -8384,15 +8603,63 @@ def resident_entries(transcript: Any) -> list[TranscriptEntry]:
     return list(method()) if callable(method) else list(transcript.entries())
 
 
+def _entry_ts_ms(entry: Any) -> int:
+    raw = getattr(entry, "ts", 0)
+    if not raw:
+        return 0
+    return int(float(raw) * 1000)
+
+
+def prefix_entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
+    """Dropped prefix rows newest first, reading only as far back as walked."""
+    if getattr(transcript, "has_prefix", False) is not True:
+        return
+    if isinstance(transcript, Transcript):
+        yield from transcript._stream_prefix_rows(reversed(range(transcript.prefix_rows)))
+    else:
+        # Older embedders can expose a suffix but no indexed reader.
+        yield from reversed(transcript.entries()[: transcript.prefix_rows])
+
+
 def entries_newest_first(transcript: Any) -> Iterator[TranscriptEntry]:
     """Every row newest first, reading only as far back as the caller walks."""
     yield from reversed(resident_entries(transcript))
-    if getattr(transcript, "has_prefix", False) is True:
-        if isinstance(transcript, Transcript):
-            yield from transcript._stream_prefix_rows(reversed(range(transcript.prefix_rows)))
-        else:
-            # Older embedders can expose a suffix but no indexed reader.
-            yield from reversed(transcript.entries()[: transcript.prefix_rows])
+    yield from prefix_entries_newest_first(transcript)
+
+
+def prefix_profile_trust_fold(transcript: Any) -> ProfileTrustFold | None:
+    """:meth:`Transcript.prefix_profile_trust_fold` with a ``None`` default for doubles."""
+    method: Callable[[], ProfileTrustFold | None] | None = getattr(
+        transcript, "prefix_profile_trust_fold", None
+    )
+    return method() if callable(method) else None
+
+
+def prefix_input_driver(transcript: Any) -> tuple[bool, str | None]:
+    """Return ``(handled, driver)`` for a transcript's dropped prefix.
+
+    Returns ``(True, driver)`` for :class:`Transcript` (via O(1) prefix fold or
+    bounded older-v1 fallback with zero full materialisation), and
+    ``(False, None)`` for duck-typed test doubles that lack the method.
+    """
+    method: Callable[[], str | None] | None = getattr(
+        transcript, "resolve_prefix_input_driver", None
+    )
+    if callable(method):
+        return (True, method())
+    return (False, None)
+
+
+def entries_since_ms(transcript: Any, cutoff_ms: int) -> list[TranscriptEntry]:
+    """:meth:`Transcript.entries_since_ms` with a duck-typed fallback for doubles."""
+    if isinstance(transcript, Transcript):
+        return transcript.entries_since_ms(cutoff_ms)
+    rows = resident_entries(transcript)
+    if getattr(transcript, "has_prefix", False) is True and not any(
+        0 < _entry_ts_ms(row) <= cutoff_ms for row in reversed(rows)
+    ):
+        return list(transcript.entries())
+    return rows
 
 
 def _is_user_entry(entry: TranscriptEntry) -> bool:
