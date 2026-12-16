@@ -141,7 +141,7 @@ from local_operator.classification.context import (
     select_candidates,
     setting_int,
 )
-from local_operator.classification.gemini import GeminiDecisionVendor
+from local_operator.classification.gemini import STUDIO, GeminiDecisionVendor
 from local_operator.classification.recommend import (
     DEFAULT_MAX_RECOMMENDATIONS,
     QuestionPlan,
@@ -162,7 +162,11 @@ from local_operator.classification.types import (
     DecisionVendorError,
     Question,
 )
-from local_operator.classification.vendors import _HttpDecisionVendor, build_vendor
+from local_operator.classification.vendors import (
+    _HttpDecisionVendor,
+    build_vendor,
+    has_local_fallback,
+)
 from local_operator.settings_io import strict_bool
 
 if TYPE_CHECKING:
@@ -198,6 +202,12 @@ DEFAULT_AUTO = True
 
 #: ``values.classification.timeoutMs`` — per-call deadline, in milliseconds.
 DEFAULT_TIMEOUT_MS = 1500
+
+# PR #5335 matched decision replay (472 per arm): Jev 1.14 / 1.13 medians
+# 111 / 109 ms, maxima 785.28 / 640.74 ms. Vertex median 297 ms, but 10/472
+# exhausted the entire 1500 ms. Reserve above both Jev maxima only if a later
+# credential exists; this is part of the original deadline, not a new timeout.
+_LEGACY_RESERVE_MS = 800
 
 #: Consecutive failures after which the breaker opens for the session (§4).
 CIRCUIT_FAILURE_THRESHOLD = 3
@@ -635,7 +645,7 @@ class ClassificationService:
                 self._attempt(request, key, automatic=automatic, deadline=deadline)
             )
             self._inflight[key] = task
-            task.add_done_callback(lambda _finished, _key=key: self._inflight.pop(_key, None))
+            task.add_done_callback(lambda _finished: self._inflight.pop(key, None))
         # ``shield`` keeps the shared call alive when a joiner is cancelled: the
         # other callers are still waiting for it, and its result is about to be
         # cached for the messages after this one.
@@ -905,14 +915,20 @@ class ClassificationService:
         last: DecisionVendorError | None = None
         for walk in range(DEFAULT_CASCADE_ATTEMPTS):
             attempts_walk: list[str] = []
-            for vendor in legs:
+            google_deadlines: dict[str, float] | None = None
+            for index, vendor in enumerate(legs):
                 if on_leg is not None:
                     on_leg(vendor)
-                if auto_route and guard is None and isinstance(vendor, GeminiDecisionVendor):
-                    # Radient resolved but the call failed. Fence a new login
-                    # during the lazy fallback lookup, not Radient's own refresh.
-                    authorized_stamp = await snapshot()
-                    guard = check_radient
+                leg_deadline = None
+                if isinstance(vendor, GeminiDecisionVendor):
+                    if auto_route and guard is None:
+                        # Radient resolved but the call failed. Fence a new login
+                        # during the lazy fallback lookup, not Radient's own refresh.
+                        authorized_stamp = await snapshot()
+                        guard = check_radient
+                    if google_deadlines is None:
+                        google_deadlines = await self._google_deadlines(legs[index + 1 :], deadline)
+                    leg_deadline = google_deadlines.get(vendor.name)
                 try:
                     note = self._fallback_note(advisory=advisory)
                     response = await self._metered_decide(
@@ -921,11 +937,14 @@ class ClassificationService:
                         remaining(),
                         note=note,
                         check_radient=guard,
+                        leg_deadline=leg_deadline,
                     )
                 except DecisionSchemaError:
                     raise
                 except DecisionVendorError as exc:
-                    if exc.kind == "unavailable":
+                    if exc.kind == "unavailable" or exc.attempts == 0:
+                        # A grant can disappear between selection and dispatch.
+                        # Don't let a missing key hide a real earlier error.
                         continue
                     # A failed leg invalidates the resolved leg set so the next message
                     # re-resolves credentials: a key revoked or topped up mid-session is
@@ -946,7 +965,9 @@ class ClassificationService:
                     continue
                 self._vendor_name = vendor.name
                 return response
-            if not all(kind.split(":", 1)[1] in RETRYABLE_KINDS for kind in attempts_walk):
+            if not attempts_walk or not all(
+                kind.split(":", 1)[1] in RETRYABLE_KINDS for kind in attempts_walk
+            ):
                 # EVERY failure in the walk must be weather before re-walking. One
                 # ``auth`` in the mix is a leg that will answer the same way forever
                 # (review round 1, minor): re-walking spends an attempt on it to reach
@@ -959,8 +980,10 @@ class ClassificationService:
                     ", ".join(attempts_walk),
                 )
                 await asyncio.sleep(DEFAULT_RETRY_BACKOFF_S * (0.5 + random.random()))
-        if last is None:  # defensive: a non-empty leg list always records an attempt
-            raise DecisionVendorError("no leg answered", kind="transport", attempts=len(attempts))
+        if last is None:
+            self._legs = self._typed_legs = None
+            self._vendor_name = None
+            raise _NoUsableLeg("no leg still has a usable credential")
         counts = collections.Counter(attempts)
         summary = ", ".join(f"{name} x{count}" for name, count in counts.items())
         raise DecisionVendorError(
@@ -968,6 +991,33 @@ class ClassificationService:
             kind=last.kind,
             attempts=len(attempts),
         )
+
+    async def _google_deadlines(
+        self, later: tuple[DecisionVendor, ...], deadline: float
+    ) -> dict[str, float]:
+        """Share one absolute Google budget; never restart it for Studio."""
+        studio = False
+        for leg in later:
+            if isinstance(leg, GeminiDecisionVendor):
+                studio = bool(await leg.credential(self._config_dir))
+        legacy = await asyncio.to_thread(has_local_fallback, later, self._config_dir)
+        now = asyncio.get_running_loop().time()
+        # Short settings and time already spent on Radient shrink the reserve
+        # proportionally. Longer settings give all extra time to Google.
+        cutoffs: dict[str, float] = {}
+        end = deadline
+        if legacy:
+            reserve = min(
+                _LEGACY_RESERVE_MS / 1000,
+                (deadline - now) * _LEGACY_RESERVE_MS / DEFAULT_TIMEOUT_MS,
+            )
+            end -= reserve
+            cutoffs[GOOGLE_VERTEX] = cutoffs[STUDIO] = end
+        if studio:
+            # Both logins are usable. Studio inherits any unused Vertex time;
+            # without it Vertex keeps all available time up to the legacy reserve.
+            cutoffs[GOOGLE_VERTEX] = now + (end - now) / 2
+        return cutoffs
 
     async def _metered_decide(
         self,
@@ -977,6 +1027,7 @@ class ClassificationService:
         *,
         note: str = "",
         check_radient: Callable[[], Awaitable[None]] | None = None,
+        leg_deadline: float | None = None,
     ) -> DecisionResponse:
         """One leg attempt, with exactly one channel-ledger row for the request(s) it placed.
 
@@ -1006,6 +1057,24 @@ class ClassificationService:
         """
 
         async def send() -> DecisionResponse:
+            if leg_deadline is not None and isinstance(vendor, GeminiDecisionVendor):
+                available = leg_deadline - asyncio.get_running_loop().time()
+                if available <= 0:
+                    raise DecisionVendorError("Google budget exhausted", kind="unavailable")
+                budget = asyncio.timeout_at(leg_deadline)
+                try:
+                    async with budget:
+                        return await vendor.decide(
+                            request, timeout_s=available, check_radient=check_radient
+                        )
+                except TimeoutError:
+                    if not budget.expired():
+                        raise
+                    # Only our own cutoff is a leg miss. Outer and caller
+                    # cancellations still propagate through the meter below.
+                    raise DecisionVendorError(
+                        "Google fallback deadline", kind="transport", outcome_lost=True
+                    ) from None
             if check_radient is not None:
                 if isinstance(vendor, (AdvisoryVendor, GeminiDecisionVendor, _HttpDecisionVendor)):
                     return await vendor.decide(
@@ -1034,8 +1103,9 @@ class ClassificationService:
             raise
         except Exception as exc:
             if meter.posts:
+                error = exc
                 self._emit(
-                    lambda error=exc: accounting.failed_record(
+                    lambda: accounting.failed_record(
                         vendor.name,
                         accounting.model_of(vendor),
                         error,
@@ -1159,6 +1229,15 @@ class ClassificationService:
             # that selected it. Also re-prove a memo from an availability
             # probe, which can run without a snapshot.
             cached = None
+        if cached == () and self._auth_store is not None and GOOGLE_VERTEX in order:
+            # A bound session can recover local ownership without a DB write.
+            cached = None
+        if cached and isinstance(cached[0], GeminiDecisionVendor):
+            # Token freshness and mesh ownership can change with no DB/WAL
+            # write. Revalidate a warm selection even on the availability probe.
+            if not await cached[0].credential(self._config_dir):
+                cached = None
+                self._vendor_name = None
         if cached is not None:
             return cached
         resolution = await resolve_vendor_with_trace(

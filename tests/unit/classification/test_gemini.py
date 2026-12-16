@@ -12,7 +12,7 @@ from local_operator.classification.recommend import RecommendationRequest
 from local_operator.classification.service import ClassificationService
 from local_operator.classification.types import Question
 from local_operator.network.credentials.store import MeshAwareAuthStore
-from local_operator.providers.auth_store import AuthStore
+from local_operator.providers.auth_store import OAUTH_REFRESH_SKEW_MS, AuthStore
 from tests.unit.classification.support import candidate, store_row
 
 pytestmark = pytest.mark.asyncio
@@ -354,7 +354,155 @@ async def test_ineligible_credentials_never_authorize_native_posts(
         await subject.aclose()
 
 
+@pytest.mark.parametrize(
+    "lane,hosts",
+    [
+        ("hint", [VERTEX, STUDIO]),
+        ("typed", [VERTEX, STUDIO, TYPESAFE]),
+        ("detached", [STUDIO, "openrouter.ai"]),
+        ("hint", [RADIENT, VERTEX, TYPESAFE]),
+    ],
+)
+async def test_slow_google_leaves_time_for_later_logins(
+    bare_manager, auth, monkeypatch, lane, hosts
+):
+    if RADIENT in hosts:
+        monkeypatch.setenv("RADIENT_API_KEY", "fixture")
+    if VERTEX in hosts:
+        auth.upsert_credential("google-vertex", CLOUD)
+    if STUDIO in hosts:
+        auth.upsert_credential("google", LOGIN)
+    if TYPESAFE in hosts:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "fixture")
+    if "openrouter.ai" in hosts:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    posts, rows = [], []
+
+    async def transport(req):
+        posts.append(req.url.host)
+        if req.url.host == RADIENT:
+            return httpx.Response(503)
+        if req.url.host != hosts[-1]:
+            # No HTTP timeout in MockTransport: only a real inner cancellation
+            # can move on, and the next request must not race this one.
+            await asyncio.Event().wait()
+        if lane == "typed":
+            return answered(action=YES)
+        return answered(recommend_skill=PICK)
+
+    subject = service(bare_manager, auth, transport, timeoutMs=500)
+    subject.bind_spend_sink(rows.append)
+    try:
+        if lane == "typed":
+            assert await subject.decide(state="move meeting", question=CHECK)
+        else:
+            result = await subject.recommend_resources(HINT, automatic=lane == "detached")
+            assert result.resources == tuple(HINT.candidates), result.skipped
+        assert posts == hosts
+        assert [r.status for r in rows] == [
+            "failed" if host == RADIENT else "cancelled" for host in hosts[:-1]
+        ] + ["ok"]
+        assert all(r.amount_micro is None for r in rows if r.status == "cancelled")
+        assert subject._consecutive_failures == 0
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize("provider,grant", [("google-vertex", CLOUD), ("google", LOGIN)])
+async def test_sole_google_login_keeps_the_entire_deadline(bare_manager, auth, provider, grant):
+    auth.upsert_credential(provider, grant)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1.5
+    budgets = []
+
+    def transport(req):
+        # The timeout was computed *before* dispatch: it must still cover all
+        # remaining time, regardless of how long credential resolution took.
+        budgets.append((req.extensions["timeout"]["read"], deadline - loop.time()))
+        return answered(recommend_skill=PICK)
+
+    subject = service(bare_manager, auth, transport)
+    try:
+        hint = await subject.recommend_resources(HINT, automatic=False, deadline=deadline)
+        assert hint.vendor == provider
+        ((budget, remaining),) = budgets
+        assert budget >= remaining > 0
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize("loss", ["expiry", "owner"])
+async def test_warm_google_loss_without_a_post_is_not_a_failure(
+    bare_manager, auth, monkeypatch, loss
+):
+    now = AuthStore._now_ms()
+    expires = now + OAUTH_REFRESH_SKEW_MS + 300_000
+    auth.upsert_credential("google-vertex", {**CLOUD, "expires": expires})
+    posts, rows = [], []
+
+    def transport(req):
+        posts.append(req.url.host)
+        return answered(action=YES)
+
+    subject = service(bare_manager, auth, transport)
+    subject.bind_spend_sink(rows.append)
+    try:
+        assert await subject.decide(state="warm", question=CHECK)
+        if loss == "expiry":
+            monkeypatch.setattr(AuthStore, "_now_ms", staticmethod(lambda: expires))
+        else:
+            auth.set_binding_reader(lambda _: SimpleNamespace(policy="owner", owner_device="other"))
+        available = await subject.provider_available()
+        result = await subject.recommend_resources(HINT, automatic=False)
+        assert (available, result.skipped, subject._consecutive_failures) == (False, "no-vendor", 0)
+        assert posts == [VERTEX] and len(rows) == 1
+        if loss == "owner":
+            auth.set_binding_reader(lambda _: None)
+            assert await subject.provider_available()
+            assert await subject.decide(state="restored", question=CHECK)
+            assert posts == [VERTEX, VERTEX]
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_owner_lost_after_selection_counts_only_real_errors(
+    bare_manager, auth, monkeypatch, legacy
+):
+    auth.upsert_credential("google-vertex", CLOUD)
+    if legacy:
+        auth.upsert_credential("typesafe", {**LOGIN, "key": "synthetic-legacy"})
+    posts, rows = [], []
+    original = auth.get_oauth_access
+
+    async def lose_ownership(*args, **kwargs):
+        grant = await original(*args, **kwargs)
+        auth.set_binding_reader(lambda _: SimpleNamespace(policy="owner", owner_device="other"))
+        return grant
+
+    def refuse(req):
+        posts.append(req.url.host)
+        return httpx.Response(401)
+
+    monkeypatch.setattr(auth, "get_oauth_access", lose_ownership)
+    subject = service(bare_manager, auth, refuse)
+    subject.bind_spend_sink(rows.append)
+    try:
+        hint = await subject.recommend_resources(HINT, automatic=False)
+        assert hint.skipped == ("error" if legacy else "no-vendor")
+        assert subject._consecutive_failures == int(legacy)
+        assert posts == ([TYPESAFE, TYPESAFE] if legacy else [])
+        assert [(r.provider, r.status) for r in rows] == (
+            [("typesafe", "failed")] if legacy else []
+        )
+    finally:
+        await subject.aclose()
+
+
 async def test_warm_typed_login_race_and_cancellation(bare_manager, auth, monkeypatch):
+    # Exercise caller cancellation inside the shorter Google deadline. It
+    # must not be mistaken for an invitation to POST to the working fallback.
+    monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic")
     auth.upsert_credential("google-vertex", CLOUD)
     hosts, rows = [], []
     started = asyncio.Event()
