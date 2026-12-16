@@ -1093,6 +1093,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await unbind_hub_pool()
         except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
             logger.debug("hub http pool close failed at shutdown", exc_info=True)
+        # Close the shared Radient STT keep-alive transport alongside the hub
+        # pool so no pooled TCP/TLS socket outlives daemon shutdown. Never raises.
+        try:
+            from local_operator.stt.cascade import close_radient_stt_transport
+
+            close_radient_stt_transport()
+        except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
+            logger.debug("radient stt http pool close failed at shutdown", exc_info=True)
         # The org-hub gate refresh writes under the config root too (see where
         # it starts); wait for it before the indexer and before the lifespan
         # returns. Bounded, because its memberships read is a network call:

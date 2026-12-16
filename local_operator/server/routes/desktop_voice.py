@@ -9,13 +9,14 @@ The frozen contract, which both repositories build against:
     POST /v1/desktop/voice/utterance   form session_id, request_id (dashed UUID),
                                        EXACTLY ONE of file (a recording) | text,
                                        text_origin? (qwen_s2s; text door only)
-        200 {text, path, admission}; 409 voice_not_enabled | approval_pending |
+        200 {text, path, admission, speaker_isolation?}; 409 voice_not_enabled | approval_pending |
         session_syncing (cannot yet tell whether a card waits; retry) |
         stt_unavailable | voice_provider_unset (a recording, and no
         ``speech.provider`` chosen); 413 voice_upload_too_large; 429
         voice_rate_limited; 402 stt_unavailable (an out-of-credit provider, the
         cascade's own status under this one code); 502 stt_unavailable (every
-        rung failed); 422 invalid_voice_request | empty_transcript
+        rung failed); 422 invalid_voice_request | empty_transcript |
+        voice_lock_filtered | voice_lock_insufficient_audio
     POST /v1/desktop/voice/text        body {session_id, source}
         source {kind: message, message_id} | {kind: gate, request_id}
         200 {text, spoken_chars, truncated, segments, full_text, spoken_source};
@@ -162,7 +163,7 @@ from local_operator.server.routes.desktop_sessions import prompt as messages_rou
 from local_operator.server.routes.desktop_sessions import receipts, reply
 from local_operator.server.utils.desktop_receipts import DesktopReceipts
 from local_operator.server.utils.voice_spend import emit_voice_spend
-from local_operator.stt import AudioPath
+from local_operator.stt import AudioPath, SpeakerIsolationResult
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.errors import finite_non_negative
 from local_operator.tts import VoicePath
@@ -684,8 +685,8 @@ async def _transcribe(
     env_config: EnvConfig,
     store: AuthStore,
     only: AudioPath | None = None,
-) -> tuple[str, str]:
-    """Run the STT cascade over the upload; ``(text, path token)``.
+) -> tuple[str, str, SpeakerIsolationResult | None]:
+    """Run the STT cascade over the upload; ``(text, path token, speaker_isolation)``.
 
     ``only`` pins the walk to one rung (bring-your-own-key voice).
 
@@ -783,7 +784,7 @@ async def _transcribe(
         # charge away for a BYO rung (no hub ``usage_record_id`` to key on).
         request_id=f"{request_id}-{uuid.uuid4().hex[:12]}",
     )
-    return outcome.text, outcome.path.value
+    return outcome.text, outcome.path.value, outcome.speaker_isolation
 
 
 @router.post("/v1/desktop/voice/utterance", response_model=CRUDResponse[VoiceUtteranceResult])
@@ -825,11 +826,12 @@ async def voice_utterance(
     if await _card_pending(request, session_id):
         raise _refuse(409, "approval_pending", _wv.approval_pending())
 
+    speaker_isolation: SpeakerIsolationResult | None = None
     if file is not None:
         # Hearing is the chosen provider's alone. Read before the upload is
         # touched, so a refusal costs nothing; the text door needs no provider.
         chosen = _chosen_provider(request)
-        spoken, path = await _transcribe(
+        spoken, path, speaker_isolation = await _transcribe(
             file,
             session_id=session_id,
             request_id=request_id,
@@ -844,12 +846,30 @@ async def voice_utterance(
         spoken, path = text or "", text_origin
     spoken = spoken.strip()
     if not spoken:
+        # When Voice Lock silently filtered bystander speech or saw too little
+        # audio to verify the speaker, return a distinct machine code + wire
+        # metadata on the existing empty_transcript envelope so continuous
+        # listening clients stay quiet without admitting a message.
+        if speaker_isolation is not None and speaker_isolation.applied:
+            if speaker_isolation.outcome == "no_target_speech":
+                envelope = _wv.empty_transcript().envelope(code="voice_lock_filtered")
+                envelope["speaker_isolation"] = speaker_isolation.to_dict()
+                raise HTTPException(422, envelope)
+            if speaker_isolation.outcome == "insufficient_audio":
+                envelope = _wv.empty_transcript().envelope(code="voice_lock_insufficient_audio")
+                envelope["speaker_isolation"] = speaker_isolation.to_dict()
+                raise HTTPException(422, envelope)
         raise _refuse(422, "empty_transcript", _wv.empty_transcript())
 
     admission = await _admit(request, session_id, request_id, spoken, path)
     return reply(
         VoiceUtteranceResult(
-            text=spoken, path=path, admission=MessageAdmission.model_validate(admission)
+            text=spoken,
+            path=path,
+            admission=MessageAdmission.model_validate(admission),
+            speaker_isolation=(
+                speaker_isolation.to_dict() if speaker_isolation is not None else None
+            ),
         ),
     )
 
