@@ -2048,3 +2048,198 @@ async def test_eval_render_cleans_terminal_output_and_preserves_secret_redaction
     assert "progress 12%" not in bg_text
     assert "100% [redacted]" in bg_text
     assert secret_val not in bg_text
+
+
+def test_discover_extra_site_packages_posix_windows_abi_and_opt_out(tmp_path: Path) -> None:
+    """Gen 17 Pillar 4: ``_discover_extra_site_packages`` finds exact-ABI
+    ``VIRTUAL_ENV``, workspace ``.venv``/``venv``, and host user/system dirs
+    only when running inside a venv, deduplicates by realpath, and honors opt-out."""
+    from local_operator.tools.eval_worker import (
+        _DISABLE_EXTRA_SITE_PACKAGES_ENV,
+        _discover_extra_site_packages,
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    py_xy = "python3.12"
+
+    # Active VIRTUAL_ENV + workspace .venv + venv + mismatched 3.11 venv + base_prefix.
+    active_venv = tmp_path / "active_venv"
+    active_sp = active_venv / "lib" / py_xy / "site-packages"
+    active_sp.mkdir(parents=True)
+
+    ws_dot_venv_sp = ws / ".venv" / "lib" / py_xy / "site-packages"
+    ws_dot_venv_sp.mkdir(parents=True)
+
+    # Wrong ABI (3.11) inside ws/venv must NOT be picked for (3, 12).
+    ws_wrong_abi = ws / "venv" / "lib" / "python3.11" / "site-packages"
+    ws_wrong_abi.mkdir(parents=True)
+
+    worker_prefix = tmp_path / "tool_venv"
+    worker_prefix.mkdir()
+    base_prefix = tmp_path / "base_python"
+    base_sp = base_prefix / "lib" / py_xy / "site-packages"
+    base_sp.mkdir(parents=True)
+    user_sp = tmp_path / "user_site"
+    user_sp.mkdir()
+
+    # POSIX discovery inside a virtualenv (prefix != base_prefix):
+    found_posix = _discover_extra_site_packages(
+        cwd=str(ws),
+        environ={"VIRTUAL_ENV": str(active_venv)},
+        version_info=(3, 12),
+        prefix=str(worker_prefix),
+        base_prefix=str(base_prefix),
+        is_windows=False,
+        user_site=str(user_sp),
+        existing_sys_path=[str(worker_prefix / "lib" / py_xy / "site-packages")],
+    )
+    assert str(active_sp) in found_posix
+    assert str(ws_dot_venv_sp) in found_posix
+    assert str(user_sp) in found_posix
+    assert str(base_sp) in found_posix
+    assert str(ws_wrong_abi) not in found_posix
+    # Priority order: VIRTUAL_ENV before workspace .venv before user_site before base_prefix.
+    assert found_posix.index(str(active_sp)) < found_posix.index(str(ws_dot_venv_sp))
+    assert found_posix.index(str(ws_dot_venv_sp)) < found_posix.index(str(user_sp))
+    assert found_posix.index(str(user_sp)) < found_posix.index(str(base_sp))
+
+    # Not in a venv (prefix == base_prefix): skips host user/system tier, still finds ws .venv.
+    found_no_venv = _discover_extra_site_packages(
+        cwd=str(ws),
+        environ={},
+        version_info=(3, 12),
+        prefix=str(base_prefix),
+        base_prefix=str(base_prefix),
+        is_windows=False,
+        user_site=str(user_sp),
+        existing_sys_path=[],
+    )
+    assert found_no_venv == [str(ws_dot_venv_sp)]
+
+    # Deduplication by realpath (already present in existing_sys_path or via symlink):
+    link_venv = tmp_path / "symlink_venv"
+    link_venv.symlink_to(active_venv)
+    found_dedup = _discover_extra_site_packages(
+        cwd=str(ws),
+        environ={"VIRTUAL_ENV": str(link_venv)},
+        version_info=(3, 12),
+        prefix=str(base_prefix),
+        base_prefix=str(base_prefix),
+        is_windows=False,
+        user_site="",
+        existing_sys_path=[str(active_sp)],
+    )
+    assert all(os.path.realpath(p) != os.path.realpath(str(active_sp)) for p in found_dedup)
+
+    # Windows layout (Lib/site-packages) + pyvenv.cfg ABI verification:
+    win_ws = tmp_path / "win_ws"
+    win_ws_sp = win_ws / ".venv" / "Lib" / "site-packages"
+    win_ws_sp.mkdir(parents=True)
+    win_base = tmp_path / "win_base"
+    win_base_sp = win_base / "Lib" / "site-packages"
+    win_base_sp.mkdir(parents=True)
+    found_win = _discover_extra_site_packages(
+        cwd=str(win_ws),
+        environ={},
+        version_info=(3, 12),
+        prefix=str(worker_prefix),
+        base_prefix=str(win_base),
+        is_windows=True,
+        user_site="",
+        existing_sys_path=[],
+    )
+    assert found_win == [str(win_ws_sp), str(win_base_sp)]
+
+    # Wave 1 MINOR-3: Windows pyvenv.cfg with mismatched major.minor is rejected,
+    # while matching version / version_info is accepted.
+    win_abi_ws = tmp_path / "win_abi_ws"
+    win_bad_dot_sp = win_abi_ws / ".venv" / "Lib" / "site-packages"
+    win_bad_dot_sp.mkdir(parents=True)
+    (win_abi_ws / ".venv" / "pyvenv.cfg").write_text(
+        "home = C:\\Python311\nversion = 3.11.9\n", encoding="utf-8"
+    )
+    win_good_venv_sp = win_abi_ws / "venv" / "Lib" / "site-packages"
+    win_good_venv_sp.mkdir(parents=True)
+    (win_abi_ws / "venv" / "pyvenv.cfg").write_text(
+        "home = C:\\Python312\nversion_info = 3.12.7.final.0\n", encoding="utf-8"
+    )
+    win_bad_active = tmp_path / "win_bad_active"
+    (win_bad_active / "Lib" / "site-packages").mkdir(parents=True)
+    (win_bad_active / "pyvenv.cfg").write_text(
+        "home = C:\\Python313\nversion_info = 3.13.1\n", encoding="utf-8"
+    )
+    found_win_abi = _discover_extra_site_packages(
+        cwd=str(win_abi_ws),
+        environ={"VIRTUAL_ENV": str(win_bad_active)},
+        version_info=(3, 12),
+        prefix=str(worker_prefix),
+        base_prefix=str(win_base),
+        is_windows=True,
+        user_site="",
+        existing_sys_path=[],
+    )
+    assert found_win_abi == [str(win_good_venv_sp), str(win_base_sp)]
+
+    # Opt-out environment variable returns [] strictly.
+    assert (
+        _discover_extra_site_packages(
+            cwd=str(ws),
+            environ={
+                "VIRTUAL_ENV": str(active_venv),
+                _DISABLE_EXTRA_SITE_PACKAGES_ENV: "1",
+            },
+            version_info=(3, 12),
+            prefix=str(worker_prefix),
+            base_prefix=str(base_prefix),
+            is_windows=False,
+            user_site=str(user_sp),
+            existing_sys_path=[],
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_eval_worker_real_subprocess_sees_workspace_venv_without_shadowing_lop(
+    tmp_path: Path,
+) -> None:
+    """Gen 17 Pillar 4 real execution proof: a real ``eval_worker`` subprocess
+    imports packages installed in the workspace ``.venv`` via tail ``sys.path``
+    while keeping the installed ``local_operator`` immune to a decoy package
+    inside that workspace ``.venv``."""
+    import sys
+
+    import local_operator
+
+    ws = tmp_path / "ws_eval_venv"
+    py_xy = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    if os.name == "nt":
+        sp_dir = ws / ".venv" / "Lib" / "site-packages"
+    else:
+        sp_dir = ws / ".venv" / "lib" / py_xy / "site-packages"
+    sp_dir.mkdir(parents=True)
+    (sp_dir / "gen17_ws_pkg.py").write_text("ANSWER = 42\n", encoding="utf-8")
+    decoy_lop = sp_dir / "local_operator"
+    decoy_lop.mkdir()
+    (decoy_lop / "__init__.py").write_text("DECOY_SHADOW = True\n", encoding="utf-8")
+
+    ctx = ToolContext(cwd=str(ws), session_id="eval-gen17-venv-tail")
+    res = await _call(
+        ctx,
+        (
+            "import os, sys, gen17_ws_pkg, local_operator\n"
+            f"sp_real = os.path.realpath({str(sp_dir)!r})\n"
+            "idx = [os.path.realpath(p) for p in sys.path].index(sp_real)\n"
+            "print(gen17_ws_pkg.ANSWER)\n"
+            "print(os.path.realpath(local_operator.__file__))\n"
+            "print(hasattr(local_operator, 'DECOY_SHADOW'))\n"
+            "print(idx > 0)\n"
+        ),
+    )
+    assert res.is_error is False, res.text
+    lines = [line.strip() for line in res.text.strip().splitlines() if line.strip()]
+    assert "42" in lines
+    assert os.path.realpath(str(local_operator.__file__)) in lines
+    assert "False" in lines
+    assert "True" in lines

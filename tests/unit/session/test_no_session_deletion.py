@@ -5538,6 +5538,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<session_dir>/computer-use/artifacts/<worker_id>/; unlink refuses directories "
         "and never removes a session directory.",
     ),
+    (
+        "local_operator/harness/artifact_ledger.py::cleanup_pre_mutation_backups",
+        "shutil.rmtree",
+        "Removes only the dedicated per-turn .pre_mutation_backups subdirectory under "
+        "scratchpad after asserting target.name == PRE_MUTATION_BACKUP_DIRNAME; never "
+        "removes scratchpad itself or any session directory.",
+    ),
 )
 
 

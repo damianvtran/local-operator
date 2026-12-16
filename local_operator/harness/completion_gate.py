@@ -77,7 +77,7 @@ WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
 WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
 #: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate.
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 6
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 4
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
@@ -1665,7 +1665,8 @@ _SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
 )
 
 # Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
-# user-requested omissions, real-payment safety notes, and read-only assurances.
+# user-requested omissions, real-payment safety notes, read-only assurances,
+# and out-of-scope external credential/secret/account liveness caveats.
 _SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
     r"\b(?:"
     r"as\s+(?:requested|asked|instructed)"
@@ -1675,6 +1676,13 @@ _SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
     r"|left\s+(?:[\w'/-]+\s+){0,4}untouched"
     r"|(?:did\s+not|didn't)\s+(?:modify|change|edit|overwrite|touch|copy|delete|remove)"
     r"|(?:did\s+not|didn't)\s+(?:enter|stage)(?:\s+[\w'-]+){0,3}\s+credentials?"
+    r"|(?:whether|if)\s+(?:[\w'/-]+\s+){0,4}"
+    r"(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?)\s+"
+    r"(?:(?:are|is|remain|remains|were|was)\s+(?:still\s+)?)?"
+    r"(?:active|valid|live|revoked|compromised|expired|rotated)"
+    r"|(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?|"
+    r"(?:external|remote)\s+(?:services?|apis?|endpoints?|servers?|hosts?))\b"
+    r"[^.!?\n]{0,60}\b(?:cannot|can't|couldn't|could\s+not)\s+be\s+verified"
     r")\b",
     re.IGNORECASE,
 )
@@ -1690,7 +1698,7 @@ _SKIPPED_VERIFICATION_ALT_VERIFIED_RE = re.compile(
     r"\b(?:because|since|as|instead|but)\b"
     r"|(?:\u2014|\u2013|--|;)"
     r")\s*"
-    r"(?:(?!\b(?:not|never|didn't|did\s+not|haven't|have\s+not|"
+    r"(?:(?!\b(?:not|never|cannot|can't|didn't|did\s+not|haven't|have\s+not|"
     r"couldn't|could\s+not|unable|failed|without)\b)[^.!?\n]){0,120}"
     r"\b(?:verified|inspected|checked|confirmed|validated|tested|reviewed)\b",
     re.IGNORECASE,

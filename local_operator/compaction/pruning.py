@@ -287,11 +287,11 @@ STALE_FLUSH_WIRE_TRIGGER_SHARE = 0.65
 
 #: Stale-byte share of the wire-byte compaction trigger on verified >=10x
 #: cache-discount large-window routes (``context_window >= 1_000_000``, or
-#: first-party OpenAI ``context_window >= 400_000``). Pairs with the 20 MB
-#: non-OpenAI trigger (17.0 MB stale ceiling, 15 MB under Anthropic's 32 MB
-#: cap) and the 28 MB OpenAI trigger (23.8 MB stale ceiling, 26 MB under
-#: OpenAI's 50 MB cap) so high-discount visual sessions do not wipe their
-#: prompt cache every ~35 frames while ``max_frames = 180`` sits unreachable.
+#: OpenAI direct/aggregator ``openai/*`` with ``context_window >= 400_000``).
+#: Pairs with the 20 MB non-OpenAI trigger (17.0 MB stale ceiling, 15 MB under
+#: Anthropic's 32 MB cap) and the 28 MB OpenAI trigger (23.8 MB stale ceiling,
+#: 26 MB under OpenAI's 50 MB cap) so high-discount visual sessions do not wipe
+#: their prompt cache every ~35 frames while ``max_frames = 180`` sits unreachable.
 STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE = 0.85
 
 #: Stale TEXT bytes (superseded reads) that force a flush. Text has no image
@@ -427,9 +427,10 @@ def _is_openai_provider(model: Any | None) -> bool:
 def _is_openai_model_route(model: Any | None) -> bool:
     """Whether ``model`` targets an OpenAI model (direct or via an aggregator).
 
-    Used strictly for OpenAI vision-token calibration (~750 tok/img vs ~1,200
-    on Anthropic), distinct from :func:`_is_openai_provider` which governs
-    first-party OpenAI request image limits.
+    Matches first-party OpenAI providers (``openai``, ``openai-device``,
+    ``openai-api-key``) and aggregator routes whose ``model_id`` starts with
+    ``openai/`` (e.g. ``openrouter`` + ``openai/gpt-6.2-sol``). Used for OpenAI
+    vision-token calibration and large-window (>=400k) OpenAI image/wire limits.
     """
     if _is_openai_provider(model):
         return True
@@ -510,14 +511,14 @@ def stale_flush_ceilings_for_route(
     200_000`` AND ``0.0 < cache_read_to_write_ratio <= 0.10`` (verified >=10x
     cache write-to-read discount):
 
-    - Large-window high-cap routes (``context_window >= 1_000_000``, or
-      first-party OpenAI routes with ``context_window >= 400_000``) raise
-      ceilings to ``(180, 512_000, 200)``, strictly bounded by
+    - Large-window high-cap routes (``context_window >= 1_000_000``, or OpenAI
+      direct/aggregator ``openai/*`` routes with ``context_window >= 400_000``)
+      raise ceilings to ``(180, 512_000, 200)``, strictly bounded by
       :func:`provider_image_limit` less :data:`PROVIDER_IMAGE_LIMIT_MARGIN`.
     - Smaller high-discount windows (``200_000 <= context_window < 1_000_000``
-      on Anthropic, OpenRouter, or unknown/``None`` models, or OpenAI
-      ``< 400_000``) stay capped at ``(80, base_max_text_bytes, 90)`` so
-      200k-window Anthropic and unknown routes never exceed 90 images.
+      on non-OpenAI or unknown/``None`` models, or OpenAI ``< 400_000``) stay
+      capped at ``(80, base_max_text_bytes, 90)`` so 200k-window Anthropic and
+      unknown routes never exceed 90 images.
 
     :data:`STALE_FLUSH_WIRE_TRIGGER_SHARE` remains untouched. Unknown,
     unpriced, non-positive, non-finite, or low-discount routes fail closed to
@@ -536,7 +537,7 @@ def stale_flush_ceilings_for_route(
     ):
         effective_provider_limit = provider_image_limit(context_window, model=model)
         is_large_window = context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN or (
-            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_provider(model)
+            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_model_route(model)
         )
         if is_large_window:
             safe_provider_cap = max(
@@ -583,7 +584,7 @@ def stale_flush_wire_trigger_share_for_route(
 
     - ``0.85`` (:data:`STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE`) on
       verified high-discount large-window routes (``context_window >= 1_000_000``
-      or first-party OpenAI with ``context_window >= 400_000``);
+      or OpenAI direct/aggregator ``openai/*`` with ``context_window >= 400_000``);
     - ``0.65`` (:data:`STALE_FLUSH_WIRE_TRIGGER_SHARE`) on every other route
       (small windows, unverified/unpriced, non-finite, or low-discount routes).
     """
@@ -597,7 +598,7 @@ def stale_flush_wire_trigger_share_for_route(
         <= STALE_FLUSH_HIGH_DISCOUNT_RATIO + _STALE_FLUSH_RATIO_EPSILON
     ):
         is_large_window = context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN or (
-            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_provider(model)
+            context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN and _is_openai_model_route(model)
         )
         if is_large_window:
             return STALE_FLUSH_HIGH_DISCOUNT_LARGE_WIRE_TRIGGER_SHARE
@@ -1563,14 +1564,14 @@ def provider_image_limit(context_window: int | None, model: Any | None = None) -
 
     Keyed on the context window (100 on 200k-window models, 600 on >=1M
     Anthropic/Gemini/other large-window models) and OpenAI's documented
-    500-image per-request cap on >=400k OpenAI routes (e.g. ``gpt-6.2-sol``'s
-    872k/1.05M windows). Unknown (0/None) or unrecognized small windows fail
-    closed to the small 100-image limit.
+    500-image per-request cap on >=400k OpenAI routes (direct or aggregator
+    ``openai/*``, e.g. ``gpt-6.2-sol``'s 872k/1.05M windows). Unknown (0/None)
+    or unrecognized small windows fail closed to the small 100-image limit.
     """
     if (
         context_window
         and context_window >= STALE_FLUSH_OPENAI_LARGE_WINDOW_MIN
-        and _is_openai_provider(model)
+        and _is_openai_model_route(model)
     ):
         return PROVIDER_IMAGE_LIMIT_OPENAI
     if context_window and context_window >= PROVIDER_IMAGE_LIMIT_LARGE_WINDOW_MIN:

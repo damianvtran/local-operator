@@ -885,39 +885,59 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             f"- `{ask_tool}`: ask the user a clarifying question when the request is "
             "ambiguous or missing required information."
         )
-    ask_guidance = (
-        f" In this session, `{ask_tool}` is your active user-clarification channel: "
-        "clarify genuinely ambiguous, missing, or unavailable requirements via "
-        f"`{ask_tool}` instead of guessing, and do not abandon orders over "
-        "best-effort preference notices."
-        if config.ask_dir
-        else ""
-    )
     lines.extend(
         [
+            "Operating rules:",
             (
-                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-                "`read`, `edit`) whenever faster or more reliable than GUI driving — "
-                "including reading/parsing data, calling local app HTTP/CDP APIs, and "
-                "running one coarse script per phase (never micro-probing or writing "
-                "`pyautogui` click-loops inside `eval` when DOM/Playwright/APIs work) — "
-                "while keeping interactive web-app submissions and session cookies on "
-                "the app's original browser origin/port (never proxy a local app onto "
-                "another port). Inspect documents/slides/videos via `read` (`visual=true`) "
-                "or `eval` `show_image`, and update existing `.pptx`/`.xlsx`/`.docx`/`.tex` "
-                "files in place preserving native charts, template layouts, filenames, and "
-                "exact source precision. For spatial UI selections (venue seating maps, "
-                "grids, itineraries), visually verify physical adjacency on the rendered "
+                "- **Native tools & origins:** Prefer direct native file/shell/Python tools "
+                "(`bash`, persistent `eval`, `read`, `edit`) whenever faster or more reliable "
+                "than GUI driving — including reading/parsing data, calling local app HTTP/CDP "
+                "APIs, and running one coarse script per phase (never micro-probing or writing "
+                "`pyautogui` click-loops inside `eval` when DOM/Playwright/APIs work) — while "
+                "keeping interactive web-app submissions and session cookies on the app's "
+                "original browser origin/port (never proxy a local app onto another port)."
+            ),
+            (
+                "- **In-place OOXML & visual checks:** Inspect documents/slides/videos via "
+                "`read` (`visual=true`) or `eval` `show_image`, and update existing "
+                "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
+                "template layouts, filenames, and exact source precision — edit existing XML "
+                "shapes/text/data directly and never clear slide `spTree` or redraw template "
+                "slides/native charts from scratch."
+            ),
+            (
+                "- **Spatial UI & completing flows:** For spatial UI selections (venue seating "
+                "maps, grids, itineraries), visually verify physical adjacency on the rendered "
                 "map (never assume consecutive seat numbers are adjacent) and compare all "
                 "in-budget options against every preference; complete requested bookings, "
                 "purchases, and submissions even when a site marks a selected preference "
-                "(such as seat letters) as best-effort (report any unguaranteed detail in "
-                "your summary rather than abandoning checkout), and finish requested GUI "
+                "(such as seat letters) as best-effort (report any unguaranteed detail in your "
+                "summary rather than abandoning checkout), and finish requested GUI "
                 "import/save/submit dialogs rather than stopping on a preview window."
-                f"{ask_guidance}"
+            ),
+            (
+                "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one "
+                "compound verification script before your final reply checking every "
+                "requirement and read message/chat/memo update against the final saved files "
+                "— re-reading companion reports/decks/tables/project XML (`.docx`, `.pptx`, "
+                "`.tex`, `.mlt`, `.xlsx`) to confirm zero missing sections, exact metric match "
+                "to the final data artifact, and zero residual visual defects you already "
+                "observed (fix them instead of caveating)."
+            ),
+            (
+                "- **Isolated multi-item checks:** When verifying checklists or multiple "
+                "items, test each item against clean state so one failure does not contaminate "
+                "unrelated items."
             ),
         ]
     )
+    if config.ask_dir:
+        lines.append(
+            f"- **User clarification:** In this session, `{ask_tool}` is your active "
+            "user-clarification channel: clarify genuinely ambiguous, missing, or "
+            f"unavailable requirements via `{ask_tool}` instead of guessing, and do not "
+            "abandon orders over best-effort preference notices."
+        )
     if config.current_date and config.current_date.strip():
         lines.append(f"Current date: {config.current_date.strip()}")
     lines.extend(["", "Task:", config.instruction])

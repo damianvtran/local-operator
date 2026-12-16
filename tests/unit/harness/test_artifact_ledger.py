@@ -1849,3 +1849,261 @@ def test_readonly_inspection_after_external_mtime_bump_does_not_retrigger_step23
     )
     assert ledger.mutated_file_seqs["model.xlsx"] == 6
     assert ledger.mutated_file_seqs["model.xlsx"] > ledger.last_image_inspection_seq
+
+
+def _write_minimal_pptx(path: Path, title: str = "Deck") -> Path:
+    import zipfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "ppt/presentation.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+            "</p:presentation>",
+        )
+        zf.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            'Target="slides/slide1.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<p:cSld><p:spTree>"
+            '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            "<p:grpSpPr/>"
+            "<p:sp>"
+            '<p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            f"<a:p><a:r><a:t>{title}</a:t></a:r></a:p>"
+            "</p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:sld>",
+        )
+    return path
+
+
+def test_pre_mutation_ooxml_backups_bounded_collision_free_and_cleaned_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 17 Pillar 1: pre-mutation OOXML backups live strictly under
+    ``<scratchpad_dir>/.pre_mutation_backups``, never in workspace/Desktop, are
+    capped at 4 files & <=25 MiB, avoid same-basename collisions across subdirs,
+    swallow OSError cleanly, and are removed by ``ledger.clear()``."""
+    import shutil
+
+    from local_operator.harness.artifact_ledger import (
+        PRE_MUTATION_BACKUP_DIRNAME,
+        PRE_MUTATION_BACKUP_MAX_COUNT,
+    )
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    scratchpad = tmp_path / "sessions" / "sess-1" / "scratchpad"
+    scratchpad.mkdir(parents=True)
+
+    # 1a. Collision-free identical-basename backup across subdirs (strictly within
+    #     the 4-file cap so traversal order on Linux ext4 vs macOS APFS never drops
+    #     either file before testing collision freedom).
+    deck_a = _write_minimal_pptx(ws / "Desktop" / "deck.pptx", "Deck A")
+    deck_b = _write_minimal_pptx(ws / "Documents" / "deck.pptx", "Deck B")
+    tex_file = ws / "Documents" / "paper.tex"
+    tex_file.write_text(r"\begin{itemize}\item One\end{itemize}", encoding="utf-8")
+
+    collision_out: dict[str, Path] = {}
+    collision_dir = scratchpad / "collision_check" / PRE_MUTATION_BACKUP_DIRNAME
+    _stats_c, fps_c = capture_workspace_baseline(
+        ws,
+        max_entries=500,
+        max_wall_ms=500.0,
+        backup_dir=collision_dir,
+        backups_out=collision_out,
+    )
+    assert len(fps_c) == 3
+    assert len(collision_out) == 2
+    assert not any(k.endswith(".tex") for k in collision_out)
+    canon_a = os.path.realpath(str(deck_a))
+    canon_b = os.path.realpath(str(deck_b))
+    assert canon_a in collision_out and canon_b in collision_out
+    assert collision_out[canon_a] != collision_out[canon_b]
+    assert collision_out[canon_a].read_bytes() == deck_a.read_bytes()
+    assert collision_out[canon_b].read_bytes() == deck_b.read_bytes()
+    assert collision_out[canon_a].parent == collision_dir
+    assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+
+    # 1b. Per-turn 4-file backup cap when >4 OOXML files exist in workspace.
+    deck_c = _write_minimal_pptx(ws / "Documents" / "deck_c.pptx", "Deck C")
+    deck_d = _write_minimal_pptx(ws / "Documents" / "deck_d.pptx", "Deck D")
+    deck_e = _write_minimal_pptx(ws / "Documents" / "deck_e.pptx", "Deck E")
+
+    backups_out: dict[str, Path] = {}
+    backup_dir = scratchpad / PRE_MUTATION_BACKUP_DIRNAME
+    _stats, fps = capture_workspace_baseline(
+        ws,
+        max_entries=500,
+        max_wall_ms=500.0,
+        backup_dir=backup_dir,
+        backups_out=backups_out,
+    )
+    assert len(fps) == 6
+    assert len(backups_out) == PRE_MUTATION_BACKUP_MAX_COUNT == 4
+    assert not any(k.endswith(".tex") for k in backups_out)
+    assert all(p.parent == backup_dir and p.is_file() for p in backups_out.values())
+    assert len(set(backups_out.values())) == 4
+    assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+
+    # 2. Size guard: files exceeding max_backup_bytes are skipped cleanly.
+    oversized_out: dict[str, Path] = {}
+    capture_workspace_baseline(
+        ws,
+        max_entries=500,
+        max_wall_ms=500.0,
+        backup_dir=scratchpad / "tiny_check" / PRE_MUTATION_BACKUP_DIRNAME,
+        backups_out=oversized_out,
+        max_backup_bytes=10,
+    )
+    assert oversized_out == {}
+
+    # 3. ExecutionArtifactLedger with scratchpad_dir=None NEVER creates backups.
+    no_pad_ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=None)
+    assert no_pad_ledger.capture_pre_mutation_fingerprint("Desktop/deck.pptx") is not None
+    assert no_pad_ledger.pre_mutation_backups == {}
+    assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
+
+    # 4. Lazy capture via ExecutionArtifactLedger deduplicates, enforces cap=4,
+    #    and clears cleanly on ledger.clear() while leaving scratchpad itself intact.
+    ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratchpad)
+    for rel in (
+        "Desktop/deck.pptx",
+        "Desktop/deck.pptx",  # duplicate -> skipped
+        "Documents/deck.pptx",
+        "Documents/deck_c.pptx",
+        "Documents/deck_d.pptx",
+        "Documents/deck_e.pptx",  # 5th -> skipped due to cap=4
+    ):
+        ledger.capture_pre_mutation_fingerprint(rel)
+    assert len(ledger.pre_mutation_backups) == 4
+    assert os.path.realpath(str(deck_e)) not in ledger.pre_mutation_backups
+    assert backup_dir.is_dir()
+
+    ledger.clear()
+    assert ledger.pre_mutation_backups == {}
+    assert not backup_dir.exists()
+    assert scratchpad.is_dir()
+    assert deck_a.is_file() and deck_c.is_file() and deck_d.is_file()
+
+    # 5. Disk copy OSError is swallowed cleanly without breaking fingerprinting.
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(shutil, "copyfile", _boom)
+    err_ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratchpad)
+    fp = err_ledger.capture_pre_mutation_fingerprint("Desktop/deck.pptx")
+    assert fp is not None and fp.kind == "pptx"
+    assert err_ledger.pre_mutation_backups == {}
+
+
+def test_pre_mutation_backups_excluded_from_home_delta_scan_dangling_symlink_readonly_and_docx(
+    tmp_path: Path,
+) -> None:
+    """Gen 17 Wave 1 MAJOR-2, MINOR-1, MINOR-4 regressions:
+    1. ``PRE_MUTATION_BACKUP_DIRNAME`` is in ``SKIP_DIR_NAMES``, so under a
+       ``$HOME``-cwd layout ``snapshot_workspace_delta`` excludes
+       ``<cwd>/.local-operator/sessions/<id>/scratchpad/.pre_mutation_backups/*``
+       from both ``delta.discovered_files`` and ``ledger.mutated_files``, and
+       ``capture_pre_mutation_fingerprint`` skips files inside ``_backup_dir``.
+    2. Dangling symlinks inside ``backup_dir`` are never followed, and read-only
+       ``0o444`` source files produce writable backups (keeping Windows ``rmtree``
+       clean).
+    3. ``PRE_MUTATION_BACKUP_EXTENSIONS`` is restricted to ``.pptx``/``.xlsx``/``.xlsm``
+       so ``.docx`` files never consume the 4-file per-turn backup cap."""
+    import hashlib
+    import stat
+    import zipfile
+
+    from local_operator.harness.artifact_ledger import (
+        PRE_MUTATION_BACKUP_DIRNAME,
+        PRE_MUTATION_BACKUP_EXTENSIONS,
+    )
+
+    assert PRE_MUTATION_BACKUP_DIRNAME in SKIP_DIR_NAMES
+    assert PRE_MUTATION_BACKUP_EXTENSIONS == frozenset({".pptx", ".xlsx", ".xlsm"})
+
+    # 1. $HOME-cwd layout: .pre_mutation_backups with in-turn mtime never leaks
+    #    into snapshot_workspace_delta or ledger.mutated_files.
+    fake_home = tmp_path / "fake_home"
+    scratchpad = fake_home / ".local-operator" / "sessions" / "sess-live-1" / "scratchpad"
+    scratchpad.mkdir(parents=True)
+    turn_start_ns = time.time_ns() - 5_000_000_000
+
+    new_deck = _write_minimal_pptx(fake_home / "Desktop" / "new_deck.pptx", "Live Deck")
+    now_ns = time.time_ns()
+    os.utime(new_deck, ns=(now_ns, now_ns))
+
+    ledger = ExecutionArtifactLedger(cwd=fake_home, scratchpad_dir=scratchpad)
+    fp = ledger.capture_pre_mutation_fingerprint("Desktop/new_deck.pptx")
+    assert fp is not None
+    assert len(ledger.pre_mutation_backups) == 1
+    backup_file = next(iter(ledger.pre_mutation_backups.values()))
+    assert backup_file.is_file()
+    os.utime(backup_file, ns=(now_ns, now_ns))
+
+    delta = ledger.snapshot_workspace_delta(fake_home, turn_start_ns=turn_start_ns)
+    assert "Desktop/new_deck.pptx" in delta.discovered_files
+    assert not any(PRE_MUTATION_BACKUP_DIRNAME in p for p in delta.discovered_files)
+    assert not any(PRE_MUTATION_BACKUP_DIRNAME in p for p in ledger.mutated_files)
+
+    # Fingerprinting a file already inside backup_dir is a no-op (never re-backed-up).
+    assert ledger.capture_pre_mutation_fingerprint(backup_file) is None
+    assert len(ledger.pre_mutation_backups) == 1
+
+    # 2. Dangling symlink at deterministic dest is NEVER followed; read-only
+    #    source file produces a writable backup copy.
+    ws2 = tmp_path / "ws_hygiene"
+    pad2 = tmp_path / "pad_hygiene"
+    backup_dir2 = pad2 / PRE_MUTATION_BACKUP_DIRNAME
+    backup_dir2.mkdir(parents=True)
+    ro_deck = _write_minimal_pptx(ws2 / "Desktop" / "ro_deck.pptx", "ReadOnly")
+    canon_ro = os.path.realpath(str(ro_deck))
+    sha8 = hashlib.sha256(canon_ro.encode("utf-8", errors="replace")).hexdigest()[:8]
+    outside_victim = tmp_path / "outside_victim.txt"
+    dangling_link = backup_dir2 / f"{sha8}_ro_deck.pptx"
+    dangling_link.symlink_to(outside_victim)
+    ro_deck.chmod(0o444)
+    try:
+        hygiene_ledger = ExecutionArtifactLedger(cwd=ws2, scratchpad_dir=pad2)
+        assert hygiene_ledger.capture_pre_mutation_fingerprint("Desktop/ro_deck.pptx") is not None
+        assert not outside_victim.exists()
+        ro_backup = hygiene_ledger.pre_mutation_backups[canon_ro]
+        assert ro_backup != dangling_link
+        assert ro_backup.read_bytes() == ro_deck.read_bytes()
+        assert bool(ro_backup.stat().st_mode & stat.S_IWUSR)
+        hygiene_ledger.clear()
+        assert not backup_dir2.exists()
+    finally:
+        ro_deck.chmod(0o644)
+
+    # 3. .docx files are fingerprinted for structural tracking but NOT backed up
+    #    (so they never consume the 4-file per-turn OOXML backup cap).
+    docx_path = ws2 / "Documents" / "memo.docx"
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>",
+        )
+    docx_ledger = ExecutionArtifactLedger(cwd=ws2, scratchpad_dir=pad2)
+    docx_fp = docx_ledger.capture_pre_mutation_fingerprint("Documents/memo.docx")
+    assert docx_fp is not None and docx_fp.kind == "docx"
+    assert docx_ledger.pre_mutation_backups == {}
+    assert not backup_dir2.exists()

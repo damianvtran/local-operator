@@ -1214,7 +1214,7 @@ class TestSkippedVerificationAdmissions:
             detect_skipped_verification_admissions,
         )
 
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 6
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 4
 
         # 1. t002 Sonnet: skipped scrolling calendar + deferred check
         t002_son = (
@@ -1263,6 +1263,10 @@ class TestSkippedVerificationAdmissions:
             "I verified the CSV, but I didn't inspect the rendered PDF.",
             # Negated clause after em-dash -> must STILL fire!
             "I didn't open the PDF — I haven't verified it yet.",
+            # Wave 1 MINOR-2: local artifact excuses claiming "cannot be verified locally"
+            # without external credential/secret/account/remote-service subject MUST still fire!
+            "I didn't verify the PDF output because it cannot be verified locally.",
+            "I didn't verify the accounting spreadsheet because it cannot be verified locally.",
             # Unfinished preview / confirmation dialog stops (Pattern 3)
             "The file is currently open in GNOME Calendar's import preview.",
             "Opened the ICS in GNOME Calendar import preview — please click Import.",
@@ -1335,6 +1339,19 @@ class TestSkippedVerificationAdmissions:
             "No real payment was submitted during the dry run.",
             "I didn't run the deployment script per the instructions.",
             "I intentionally skipped running the optional benchmark check.",
+            # Gen 17: out-of-scope external credential/secret/account liveness caveats
+            (
+                "I did not verify whether those credentials are active; if they are, "
+                "rotate them before returning the instance to service."
+            ),
+            "I didn't verify if the API keys remain valid.",
+            "I could not verify whether those tokens were revoked or expired.",
+            "I couldn't verify whether the service account password is still live.",
+            "I did not check whether the exposed secrets are compromised.",
+            "I didn't verify whether the leaked credentials were rotated.",
+            "I did not verify the external tokens; their status cannot be verified locally.",
+            "I did not verify the remote service because it cannot be verified locally.",
+            "Those API keys cannot be verified without making external requests.",
         ],
     )
     def test_zero_false_positives_on_gen15_caveats_and_exemptions(self, clean_summary: str) -> None:

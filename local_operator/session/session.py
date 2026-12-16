@@ -1098,6 +1098,27 @@ def _scoped_budget_hit(budget: Any) -> bool:
     return max_reqs > 0 and used_reqs >= max_reqs
 
 
+def _lookup_pre_mutation_backup(
+    pre_mutation_backups: Mapping[str, Any] | None,
+    resolved: Path,
+) -> Path | None:
+    """Resolve a stored pre-mutation OOXML backup path for ``resolved`` if present."""
+    if not pre_mutation_backups:
+        return None
+    candidates: list[str] = []
+    try:
+        candidates.append(os.path.realpath(str(resolved)))
+    except OSError:
+        pass
+    candidates.append(str(resolved))
+    candidates.append(resolved.as_posix())
+    for key in candidates:
+        raw_backup = pre_mutation_backups.get(key)
+        if raw_backup is not None:
+            return Path(raw_backup)
+    return None
+
+
 def _run_step225_checks_sync(
     *,
     candidate_entries: Sequence[tuple[str, Path]],
@@ -1112,15 +1133,19 @@ def _run_step225_checks_sync(
     source_files_read: Sequence[str] = (),
     baseline_stats: Mapping[str, Any] | None = None,
     request_text: str = "",
+    final_text: str = "",
+    pre_mutation_backups: Mapping[str, Any] | None = None,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
         _locate_git_root,
+        _xlsx_path_mentioned_in_texts,
         check_artifacts_batch,
         check_git_tracked_credentials,
         check_orphan_deliverable_renames,
         check_structural_preservation,
         check_xlsx_formula_cache,
+        is_scratch_xlsx_for_cache_check,
     )
 
     candidate_paths = [resolved for _raw, resolved in candidate_entries]
@@ -1144,22 +1169,53 @@ def _run_step225_checks_sync(
 
     struct_blocking: list[Any] = []
     if candidate_entries:
-        for raw_path, resolved in candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]:
+        bounded_entries = candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]
+        resolved_with_fp: list[tuple[str, Path, Any, str]] = []
+        primary_xlsx_keys: set[str] = set()
+        for raw_path, resolved in bounded_entries:
             pre_fp = (
                 _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
                 if pre_fingerprints
                 else None
             )
+            try:
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                real_key = str(resolved)
+            resolved_with_fp.append((raw_path, resolved, pre_fp, real_key))
+            if resolved.suffix.lower() in (".xlsx", ".xlsm") and (
+                pre_fp is not None
+                or _xlsx_path_mentioned_in_texts(
+                    resolved,
+                    cwd=cwd,
+                    request_text=request_text,
+                    final_text=final_text,
+                )
+            ):
+                primary_xlsx_keys.add(real_key)
+
+        for _raw_path, resolved, pre_fp, real_key in resolved_with_fp:
             if pre_fp is not None:
+                backup_path = _lookup_pre_mutation_backup(pre_mutation_backups, resolved)
                 struct_findings = check_structural_preservation(
                     resolved,
                     pre_fp,
                     max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
+                    backup_path=backup_path,
                 )
                 for finding in struct_findings:
                     if getattr(finding, "blocking", False):
                         struct_blocking.append(finding)
             elif resolved.suffix.lower() in (".xlsx", ".xlsm"):
+                has_other_primary = any(key != real_key for key in primary_xlsx_keys)
+                if is_scratch_xlsx_for_cache_check(
+                    resolved,
+                    cwd=cwd,
+                    request_text=request_text,
+                    final_text=final_text,
+                    has_other_primary_xlsx=has_other_primary,
+                ):
+                    continue
                 # Brand-new workbook (pre is None): route blocking XLSX_FORMULA_CACHE_STALE
                 # into integrity_blocking rather than struct_blocking so structural_diff_defects
                 # only counts true pre-vs-post structural regressions.
@@ -7808,6 +7864,8 @@ class Session:
         self._turn_git_write_probe_dirs: list[Path] = []
         self._turn_baseline_stats: dict[str, tuple[int, int]] = {}
         self._turn_initial_fingerprints: dict[str, Any] = {}
+        self._turn_initial_backups: dict[str, Path] = {}
+        self._turn_backup_dir: Path | None = None
         self._turn_artifact_ledger: Any = None
         self._turn_ledger_folded: bool = False
         self._turn_executed_tool_calls: int = 0
@@ -28771,12 +28829,19 @@ class Session:
                 self._turn_git_start_head,
                 self._turn_baseline_stats,
                 self._turn_initial_fingerprints,
-            ) = await asyncio.to_thread(self._capture_turn_start_workspace_snapshot_sync, self._cwd)
+                self._turn_initial_backups,
+                self._turn_backup_dir,
+            ) = await asyncio.to_thread(
+                self._capture_turn_start_workspace_snapshot_sync,
+                self._cwd,
+                self._scratchpad_dir(),
+            )
             if self._turn_artifact_ledger is not None:
                 self._turn_artifact_ledger.set_workspace_baseline(
                     self._turn_baseline_stats,
                     self._turn_initial_fingerprints,
                     git_start_head=self._turn_git_start_head,
+                    initial_backups=self._turn_initial_backups,
                 )
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
@@ -31339,6 +31404,11 @@ class Session:
             # the claim that all three cases are one).
             self._discard_queued_notices()
             self._finalize_completion_verification_turn()
+            # Remove per-turn pre-mutation OOXML backups as soon as the turn
+            # ends (Step 2.25 only runs inside the turn above) so untouched
+            # workspace copies never linger in ``scratchpad/`` or leak into
+            # ``network/sync`` session manifests across idle/read-only turns.
+            await self._cleanup_turn_pre_mutation_backups_async()
             # Release any direct desktop input/stream lease acquired during this
             # attention turn (and cancel workers if the turn was aborted/cancelled).
             _turn_aborted = bool(
@@ -34222,6 +34292,8 @@ class Session:
                         if exec_tool in {"write", "edit"}:
                             await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
                             await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
+                        elif exec_tool in {"read", "read_file", "view_file"}:
+                            await self._maybe_capture_pre_mutation_fingerprint_for_write(raw_args)
                         elif exec_tool == "bash":
                             await self._maybe_capture_pre_mutation_git_heads(exec_tool, raw_args)
             elif stage == "executed":
@@ -37892,17 +37964,88 @@ class Session:
     @staticmethod
     def _capture_turn_start_workspace_snapshot_sync(
         cwd: str,
-    ) -> tuple[str | None, dict[str, tuple[int, int]], dict[str, Any]]:
-        """Capture turn-start git HEAD, workspace stat baseline, and initial fingerprints."""
-        from local_operator.harness.artifact_ledger import capture_workspace_baseline
+        scratchpad_dir: str | None = None,
+    ) -> tuple[
+        str | None,
+        dict[str, tuple[int, int]],
+        dict[str, Any],
+        dict[str, Path],
+        Path | None,
+    ]:
+        """Capture turn-start git HEAD, workspace stat baseline, initial fingerprints & backups."""
+        from local_operator.harness.artifact_ledger import (
+            PRE_MUTATION_BACKUP_DIRNAME,
+            capture_workspace_baseline,
+        )
 
         git_head = Session._capture_git_head_sync(cwd)
-        baseline_stats, initial_fps = capture_workspace_baseline(cwd)
-        return git_head, baseline_stats, initial_fps
+        backup_dir = (
+            Path(scratchpad_dir).expanduser() / PRE_MUTATION_BACKUP_DIRNAME
+            if scratchpad_dir and str(scratchpad_dir).strip()
+            else None
+        )
+        initial_backups: dict[str, Path] = {}
+        baseline_stats, initial_fps = capture_workspace_baseline(
+            cwd,
+            backup_dir=backup_dir,
+            backups_out=initial_backups,
+        )
+        return git_head, baseline_stats, initial_fps, initial_backups, backup_dir
+
+    def _cleanup_turn_pre_mutation_backups(self, *, clear_ledger: bool = False) -> None:
+        """Remove per-turn pre-mutation OOXML backups safely without touching user files."""
+        ledger = self._turn_artifact_ledger
+        if ledger is not None:
+            fn_name = "clear" if clear_ledger else "clear_backups"
+            fn = getattr(ledger, fn_name, None) or getattr(ledger, "clear", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001 — cleanup must never raise
+                    logger.debug("artifact ledger backup cleanup failed", exc_info=True)
+        backup_dir = self._turn_backup_dir
+        self._turn_backup_dir = None
+        self._turn_initial_backups = {}
+        if backup_dir is None:
+            # Crash/SIGKILL + ``--resume`` fallback: a freshly constructed
+            # Session starts with ``_turn_backup_dir is None``, so inspect an
+            # existing scratchpad directory (never creating it) to sweep any
+            # orphaned ``.pre_mutation_backups/`` left behind by a crashed run.
+            scratchpad_dir = self._scratchpad_dir()
+            if scratchpad_dir and str(scratchpad_dir).strip():
+                try:
+                    scratchpad_path = Path(scratchpad_dir).expanduser()
+                    if scratchpad_path.is_dir():
+                        from local_operator.harness.artifact_ledger import (
+                            PRE_MUTATION_BACKUP_DIRNAME,
+                        )
+
+                        candidate = scratchpad_path / PRE_MUTATION_BACKUP_DIRNAME
+                        if candidate.is_dir() and not candidate.is_symlink():
+                            backup_dir = candidate
+                except OSError:
+                    backup_dir = None
+        if backup_dir is not None:
+            try:
+                from local_operator.harness.artifact_ledger import (
+                    cleanup_pre_mutation_backups,
+                )
+
+                cleanup_pre_mutation_backups(backup_dir)
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("pre-mutation backup cleanup failed", exc_info=True)
+
+    async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
+        """Off-loop cleanup wrapper called at turn end and during session disposal."""
+        try:
+            await asyncio.to_thread(self._cleanup_turn_pre_mutation_backups, clear_ledger=False)
+        except Exception:  # noqa: BLE001 — teardown must always proceed
+            logger.debug("async pre-mutation backup cleanup failed", exc_info=True)
 
     def _reset_completion_verification_turn_state(self) -> None:
         """Reset per-turn completion verification ledger, latch, and repair state."""
         self._finalize_completion_verification_turn()
+        self._cleanup_turn_pre_mutation_backups(clear_ledger=True)
         self._turn_start_ns = 0
         self._turn_start_monotonic = 0.0
         self._turn_git_start_head = None
@@ -37910,6 +38053,8 @@ class Session:
         self._turn_git_write_probe_dirs = []
         self._turn_baseline_stats = {}
         self._turn_initial_fingerprints = {}
+        self._turn_initial_backups = {}
+        self._turn_backup_dir = None
         self._turn_artifact_ledger = None
         self._turn_ledger_folded = False
         self._turn_executed_tool_calls = 0
@@ -37998,16 +38143,20 @@ class Session:
                 cwd=Path(self._cwd) if self._cwd else None,
                 secrets=self._verification_secrets(),
                 turn_start_ns=(self._turn_start_ns if self._turn_start_ns > 0 else None),
+                scratchpad_dir=self._scratchpad_dir(),
+                initial_backups=self._turn_initial_backups,
             )
             if (
                 self._turn_baseline_stats
                 or self._turn_initial_fingerprints
+                or self._turn_initial_backups
                 or self._turn_git_start_head
             ):
                 self._turn_artifact_ledger.set_workspace_baseline(
                     self._turn_baseline_stats,
                     self._turn_initial_fingerprints,
                     git_start_head=self._turn_git_start_head,
+                    initial_backups=self._turn_initial_backups,
                 )
             if self._turn_start_ns <= 0:
                 self._turn_start_ns = time.time_ns()
@@ -39114,6 +39263,12 @@ class Session:
         pre_fingerprints: dict[str, Any] = (
             dict(raw_pre_fps) if isinstance(raw_pre_fps, Mapping) else {}
         )
+        raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
+        pre_mutation_backups: dict[str, Path] = (
+            {str(k): Path(v) for k, v in raw_pre_backups.items()}
+            if isinstance(raw_pre_backups, Mapping)
+            else {}
+        )
         extra_git_probe_dirs: list[Path] = []
         extra_git_mutated_paths: list[Path] = []
         seen_mut_real: set[str] = set()
@@ -39157,6 +39312,7 @@ class Session:
         )
         source_files_read = tuple(getattr(ledger, "source_files_read", ()) or ())
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        final_text = self._last_turn_assistant_text() or ""
         try:
             integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
                 _run_step225_checks_sync,
@@ -39172,6 +39328,8 @@ class Session:
                 source_files_read=source_files_read,
                 baseline_stats=baseline_stats,
                 request_text=request_text,
+                final_text=final_text,
+                pre_mutation_backups=pre_mutation_backups,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -39206,6 +39364,9 @@ class Session:
             self._turn_git_secret_leak_defects += len(git_blocking)
             self._git_secret_leak_defects += len(git_blocking)
 
+        from local_operator.harness.artifact_integrity import (
+            compute_step225_repair_budget,
+        )
         from local_operator.harness.request_admission import ScopedRequestBudget
 
         # Hard 1/turn latch BEFORE installing the scoped budget so any later
@@ -39218,8 +39379,12 @@ class Session:
         ]
         self._integrity_gate_defects.extend(defect_summaries)
 
+        gate_max_requests = compute_step225_repair_budget(
+            blocking_findings,
+            base_requests=ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+        )
         gate_budget = ScopedRequestBudget(
-            ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+            gate_max_requests,
             scope="artifact-integrity-gate",
         )
         uninstall = self.install_scoped_request_budget(gate_budget)
@@ -54190,6 +54355,7 @@ class Session:
                 # Own finally: a fault in the notice flush or console cleanup must
                 # not leak this session's servers (the reap never raises itself).
                 await self._reap_session_process_groups()
+                await self._cleanup_turn_pre_mutation_backups_async()
                 # The manager can outlive this session (a borrowed parent
                 # manager, the server host): drop its ledger. Never raises.
                 self._forget_mcp_seen_urls()

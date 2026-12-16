@@ -2287,3 +2287,344 @@ def test_orphan_deliverable_renames_zero_fp(tmp_path: Path) -> None:
         )
         == []
     )
+
+
+def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: Path) -> None:
+    """Gen 17 Pillar 1:
+    1. ``check_structural_preservation(..., backup_path=...)`` appends the exact
+       preserved-template hint for ``PPTX_TEMPLATE_WIPED`` (both 1a and 1b),
+       ``PPTX_CHART_DROPPED``, and ``XLSX_CHART_DROPPED`` iff the backup exists.
+    2. ``compute_step225_repair_budget`` keeps 12 for normal findings and scales
+       adaptively (3 slides -> 14, 4 -> 16, 5+ -> 18, >=2 structural -> >=16).
+    3. ``is_scratch_xlsx_for_cache_check`` excludes unmentioned scratch workbooks
+       while keeping named deliverables and standalone non-scratch workbooks blocking.
+    """
+    from local_operator.harness.artifact_integrity import (
+        IntegrityFinding,
+        compute_step225_repair_budget,
+        is_scratch_xlsx_for_cache_check,
+    )
+
+    def _shape_xml(sid: int, name: str, text: str) -> str:
+        return (
+            "<p:sp>"
+            f'<p:nvSpPr><p:cNvPr id="{sid}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            f"<a:p><a:r><a:t>{text}</a:t></a:r></a:p>"
+            "</p:txBody></p:sp>"
+        )
+
+    rich_slide = "".join(_shape_xml(i + 2, f"Box{i}", f"Item {i}") for i in range(6))
+    chart_frame = (
+        "<p:graphicFrame>"
+        '<p:nvGraphicFramePr><p:cNvPr id="90" name="Chart 1"/>'
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'r:id="rId1"/>'
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    chart_rel = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="../charts/chart1.xml"/></Relationships>'
+    )
+    chart_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        "<c:chart><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>"
+    )
+
+    deck = tmp_path / "board.pptx"
+    _make_pptx(
+        deck,
+        slide_files={
+            "slide1.xml": rich_slide + chart_frame,
+            "slide2.xml": rich_slide,
+            "slide3.xml": rich_slide,
+            "slide4.xml": rich_slide,
+        },
+        slide_order=["slide1.xml", "slide2.xml", "slide3.xml", "slide4.xml"],
+        slide_rels={"slide1.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": chart_xml},
+    )
+    pre_deck = capture_structural_fingerprint(deck)
+    assert pre_deck is not None
+    backup_deck = tmp_path / "backups" / "abcd1234_board.pptx"
+    backup_deck.parent.mkdir(parents=True)
+    backup_deck.write_bytes(deck.read_bytes())
+
+    # 1a. Wipe all 4 slides + drop chart -> BOTH findings get backup hint + affected_count=4!
+    minimal_slide = _shape_xml(2, "OnlyTitle", "Wiped")
+    _make_pptx(
+        deck,
+        slide_files={f"slide{i}.xml": minimal_slide for i in range(1, 5)},
+        slide_order=[f"slide{i}.xml" for i in range(1, 5)],
+    )
+    findings_with_backup = check_structural_preservation(deck, pre_deck, backup_path=backup_deck)
+    by_code = {f.code: f for f in findings_with_backup}
+    assert set(by_code) == {"PPTX_TEMPLATE_WIPED", "PPTX_CHART_DROPPED"}
+    assert by_code["PPTX_TEMPLATE_WIPED"].affected_count == 4
+    expected_snippet = (
+        f"Original pre-mutation template copy preserved at {backup_deck} — "
+        "copy/extract untouched slides or charts from it and edit existing "
+        "XML shapes/data in place."
+    )
+    assert expected_snippet in by_code["PPTX_TEMPLATE_WIPED"].remediation_hint
+    assert expected_snippet in by_code["PPTX_CHART_DROPPED"].remediation_hint
+
+    # Missing backup path -> no backup sentence appended.
+    findings_no_backup = check_structural_preservation(
+        deck, pre_deck, backup_path=tmp_path / "does_not_exist.pptx"
+    )
+    assert all(
+        "Original pre-mutation template copy" not in f.remediation_hint for f in findings_no_backup
+    )
+
+    # 1b. Shape-ID turnover wipe (same shape count, brand-new IDs) also gets backup hint.
+    rebuilt_slide = "".join(_shape_xml(i + 500, f"NewBox{i}", f"Redrawn {i}") for i in range(6))
+    _make_pptx(
+        deck,
+        slide_files={
+            "slide1.xml": rebuilt_slide + chart_frame,
+            "slide2.xml": rebuilt_slide,
+            "slide3.xml": rebuilt_slide,
+            "slide4.xml": rebuilt_slide,
+        },
+        slide_order=["slide1.xml", "slide2.xml", "slide3.xml", "slide4.xml"],
+        slide_rels={"slide1.xml": chart_rel},
+        extra_members={"ppt/charts/chart1.xml": chart_xml},
+    )
+    rebuilt_findings = check_structural_preservation(deck, pre_deck, backup_path=backup_deck)
+    assert [f.code for f in rebuilt_findings] == ["PPTX_TEMPLATE_WIPED"]
+    assert rebuilt_findings[0].affected_count == 4
+    assert expected_snippet in rebuilt_findings[0].remediation_hint
+
+    # 1c. XLSX_CHART_DROPPED gets backup hint when backup exists.
+    wb = tmp_path / "model.xlsx"
+    sheet_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'
+    )
+    _make_xlsx(wb, sheets=[("S1", sheet_xml)], charts={"xl/charts/chart1.xml": chart_xml})
+    pre_wb = capture_structural_fingerprint(wb)
+    assert pre_wb is not None
+    backup_wb = tmp_path / "backups" / "11223344_model.xlsx"
+    backup_wb.write_bytes(wb.read_bytes())
+    _make_xlsx(wb, sheets=[("S1", sheet_xml)])
+    wb_findings = check_structural_preservation(wb, pre_wb, backup_path=backup_wb)
+    assert [f.code for f in wb_findings] == ["XLSX_CHART_DROPPED"]
+    assert f"Original pre-mutation template copy preserved at {backup_wb}" in (
+        wb_findings[0].remediation_hint
+    )
+
+    # 1d. TEX_STRUCTURE_DROPPED does NOT append the OOXML backup hint.
+    tex = tmp_path / "report.tex"
+    tex.write_text(r"\begin{itemize}\item A\end{itemize}", encoding="utf-8")
+    pre_tex = capture_structural_fingerprint(tex)
+    assert pre_tex is not None
+    tex.write_text("Plain prose only.", encoding="utf-8")
+    tex_findings = check_structural_preservation(tex, pre_tex, backup_path=backup_deck)
+    assert [f.code for f in tex_findings] == ["TEX_STRUCTURE_DROPPED"]
+    assert "Original pre-mutation template copy" not in tex_findings[0].remediation_hint
+
+    # 2. Adaptive Step 2.25 repair budget matrix.
+    syntax_err = IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")
+    assert compute_step225_repair_budget([syntax_err]) == 12
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=2
+                )
+            ]
+        )
+        == 12
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=3
+                )
+            ]
+        )
+        == 14
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=4
+                )
+            ]
+        )
+        == 16
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=5
+                )
+            ]
+        )
+        == 18
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=9
+                )
+            ]
+        )
+        == 18
+    )
+    # Message fallback when affected_count=0:
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED",
+                    severity="error",
+                    path="d.pptx",
+                    message="Presentation template structure was wiped on 4/8 slide(s): Slide 1.",
+                )
+            ]
+        )
+        == 16
+    )
+    # >=2 distinct blocking structural findings -> at least 16 (and 18 if 5+ slides).
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=2
+                ),
+                IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
+            ]
+        )
+        == 16
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
+                IntegrityFinding(code="XLSX_CHART_DROPPED", severity="error", path="m.xlsx"),
+            ]
+        )
+        == 16
+    )
+    # Non-blocking warnings never expand budget.
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
+                IntegrityFinding(
+                    code="XLSX_CHART_DROPPED", severity="warning", path="m.xlsx", blocking=False
+                ),
+            ]
+        )
+        == 12
+    )
+
+    # 3. Scratch-workbook FP exclusion matrix.
+    ws_root = tmp_path / "home"
+    stage1 = ws_root / "x" / "out" / "stage1.xlsx"
+    stage1.parent.mkdir(parents=True)
+    stage1.write_bytes(b"x")
+    deliverable = ws_root / "Desktop" / "FY26_GTM_Planning_Model_Broken.xlsx"
+    deliverable.parent.mkdir(parents=True)
+    deliverable.write_bytes(b"y")
+    helper_xl = ws_root / "Desktop" / "helper.xlsx"
+    helper_xl.write_bytes(b"z")
+
+    assert is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Fix FY26_GTM_Planning_Model_Broken.xlsx on Desktop.",
+        final_text="Updated Desktop/FY26_GTM_Planning_Model_Broken.xlsx.",
+        has_other_primary_xlsx=True,
+    )
+    # Even standalone, unambiguously temporary stem ("stage1") not named in
+    # request/final -> excluded.
+    assert is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Build the model.",
+        final_text="Done.",
+        has_other_primary_xlsx=False,
+    )
+    # Named in request OR final_text -> NEVER excluded!
+    assert not is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Write the summary to stage1.xlsx.",
+        final_text="Done.",
+        has_other_primary_xlsx=True,
+    )
+    assert not is_scratch_xlsx_for_cache_check(
+        stage1,
+        cwd=ws_root,
+        request_text="Build the model.",
+        final_text="Saved final output to x/out/stage1.xlsx.",
+        has_other_primary_xlsx=True,
+    )
+    # Generic unmentioned helper alongside a primary xlsx -> excluded.
+    assert is_scratch_xlsx_for_cache_check(
+        helper_xl,
+        cwd=ws_root,
+        request_text="Fix FY26_GTM_Planning_Model_Broken.xlsx.",
+        final_text="Done.",
+        has_other_primary_xlsx=True,
+    )
+    # Standalone non-scratch workbook directly under ws_root -> NEVER excluded (even under /tmp!).
+    standalone = ws_root / "sales.xlsx"
+    standalone.write_bytes(b"s")
+    assert not is_scratch_xlsx_for_cache_check(
+        standalone,
+        cwd=ws_root,
+        request_text="",
+        final_text="",
+        has_other_primary_xlsx=False,
+    )
+    # Wave 1 MAJOR-3: ordinary standalone deliverable words (work, out, draft,
+    # backup) MUST NOT be exempted when has_other_primary_xlsx=False.
+    for rel_deliverable in (
+        "Desktop/work_schedule.xlsx",
+        "Desktop/cash_out_forecast.xlsx",
+        "out/q3_financial_model.xlsx",
+        "Documents/work/q4_budget.xlsx",
+        "Desktop/q3_draft.xlsx",
+        "Desktop/q3_backup.xlsx",
+    ):
+        cand = ws_root / rel_deliverable
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        cand.write_bytes(b"d")
+        assert not is_scratch_xlsx_for_cache_check(
+            cand,
+            cwd=ws_root,
+            request_text="Build the requested spreadsheet with formulas.",
+            final_text="Done, saved to the workspace.",
+            has_other_primary_xlsx=False,
+        ), f"Standalone deliverable {rel_deliverable} must NOT be exempted"
+    # Standalone unambiguous scratch/temp/intermediate tokens remain exempted.
+    for rel_scratch in (
+        "tmp/check.xlsx",
+        "scratch/calc.xlsx",
+        "Desktop/intermediate_v1.xlsx",
+    ):
+        cand = ws_root / rel_scratch
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        cand.write_bytes(b"t")
+        assert is_scratch_xlsx_for_cache_check(
+            cand,
+            cwd=ws_root,
+            request_text="Build the model.",
+            final_text="Done.",
+            has_other_primary_xlsx=False,
+        ), f"Standalone scratch workbook {rel_scratch} should be exempted"

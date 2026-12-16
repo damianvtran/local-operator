@@ -4933,17 +4933,18 @@ class TestMatchedEvaluationHooks:
         )
         assert "visually verify physical adjacency on the rendered map" in kickoff
         assert "never assume consecutive seat numbers are adjacent" in kickoff
+        assert "never clear slide `spTree`" in kickoff
+        assert "Pre-finish cross-deliverable audit" in kickoff
+        assert "Isolated multi-item checks" in kickoff
         assert "respecting any task rule against programmatic/DOM bypasses" not in kickoff
         assert "todo" not in kickoff.lower()
         assert "Before irreversible commits" not in kickoff
         assert "converge early" not in kickoff
         assert "Avoid multi-minute brute-force" not in kickoff
-        guidance_line = next(
-            line
-            for line in kickoff.splitlines()
-            if line.startswith("Prefer direct native file/shell/Python tools")
-        )
-        assert 90 <= len(guidance_line.split()) <= 180
+        rule_bullets = [line for line in kickoff.splitlines() if line.startswith("- **")]
+        assert len(rule_bullets) == 5
+        total_words = sum(len(line.split()) for line in rule_bullets)
+        assert 150 <= total_words <= 320
 
     @pytest.mark.asyncio
     async def test_verifier_observation_includes_scrubbed_touched_paths_manifest(
@@ -7182,9 +7183,9 @@ class TestMatchedEvaluationHooks:
             ),
             (
                 "skipped_verification",
-                6,
+                4,
                 "skipped-verification-request-budget",
-                "Skipped-verification check request budget reached (5 of 6 requests used)",
+                "Skipped-verification check request budget reached (3 of 4 requests used)",
                 "skipped_verification_budget_hit",
                 "skipped_verification_requests",
             ),
@@ -7351,7 +7352,7 @@ class TestMatchedEvaluationHooks:
         [
             ("integrity", 12, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
-            ("skipped_verification", 6, "skipped_verification_budget_hit"),
+            ("skipped_verification", 4, "skipped_verification_budget_hit"),
         ],
     )
     async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(
