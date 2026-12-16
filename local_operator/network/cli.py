@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
+from local_operator.i18n.keys import cli_network_join as _network_join
 from local_operator.i18n.keys import cli_network_send as _network_send
 from local_operator.i18n.keys import cli_network_sessions as _network_sessions
 from local_operator.i18n.keys import wire_github as _github_strings
@@ -281,10 +282,7 @@ def add_parser(
         "--attestation",
         metavar="PATH",
         default="",
-        help=(
-            "A pool grant's attestation: the file the provisioning plane wrote "
-            "(JSON with payload_b64, signature and key_id). Requires --automated"
-        ),
+        help=help_text(_network_join.flag_attestation(), help_locale),
     )
     # THE ONE-ATTEMPT DIAGNOSTIC (F4, drill 2026-10-04). ``--explain`` runs the
     # OFFLINE preflight — token, expiry, endpoints, and (when this device holds
@@ -5565,8 +5563,10 @@ def _cmd_join(args: argparse.Namespace) -> int:
         # THE INVITER SHOWS NO CARD TO A POOL GRANT, so a joiner waiting for one would
         # sit until the invite expired. Requiring the automated seat keeps a
         # mis-typed command from looking like a hang.
+        from local_operator.i18n.text import tr
+
         print(
-            "--attestation admits a pool member, which has no code to wait for; add " "--automated",
+            tr("cli.network_join")(_network_join.attestation_requires_automated()),
             file=sys.stderr,
         )
         return 2

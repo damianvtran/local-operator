@@ -1328,3 +1328,66 @@ def test_a_hand_written_pool_admin_row_gets_no_credential_rows_either(
     assert data["grants"] == {"granted": [], "skipped": []}, data["grants"]
     assert "pool member" in data["grants_note"], data["grants_note"]
     assert data["capability"] == {"set": False, "changed": False}, data["capability"]
+
+
+def test_attestation_cli_copy_localizes_help_and_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--attestation` help and its missing-`--automated` usage error render via i18n."""
+    import argparse
+
+    from local_operator.i18n.text import active_locale, set_active_locale
+    from local_operator.network import cli as network_cli
+
+    def _attestation_help(locale: str) -> str:
+        parser = argparse.ArgumentParser(prog="lop")
+        parent = argparse.ArgumentParser(add_help=False)
+        sub = parser.add_subparsers(dest="subcommand")
+        network_cli.add_parser(sub, parent, help_locale=locale)
+        net_parser = sub.choices["network"]
+        join_sub = next(
+            action
+            for action in net_parser._actions  # noqa: SLF001
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        join_parser = join_sub.choices["join"]
+        opt = next(
+            action
+            for action in join_parser._actions  # noqa: SLF001
+            if "--attestation" in action.option_strings
+        )
+        return str(opt.help or "")
+
+    en_help = _attestation_help("en")
+    fr_help = _attestation_help("fr")
+    assert en_help != fr_help
+    for text in (en_help, fr_help):
+        for token in ("JSON", "payload_b64", "signature", "key_id", "--automated"):
+            assert token in text, (token, text)
+
+    previous = active_locale()
+    try:
+        set_active_locale("fr")
+        rc = network_cli._cmd_join(  # noqa: SLF001 — direct CLI usage-error check
+            argparse.Namespace(
+                token="",
+                token_file="",
+                name="",
+                automated=False,
+                attestation="/tmp/unused-attestation.json",
+                park=False,
+                confirm="",
+                explain=False,
+                emit_sas=False,
+                sas_stdin=False,
+                verify=False,
+                json=False,
+            )
+        )
+        captured = capsys.readouterr()
+    finally:
+        set_active_locale(previous)
+
+    assert rc == 2
+    assert "--attestation" in captured.err and "--automated" in captured.err
+    assert "ajoutez --automated" in captured.err

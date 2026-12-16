@@ -1,0 +1,4 @@
+{
+  "cli.network_join.attestation_requires_automated": "--attestation admits a pool member, which has no code to wait for; add --automated",
+  "cli.network_join.flag_attestation": "A pool grant's attestation: the file the provisioning plane wrote (JSON with payload_b64, signature and key_id). Requires --automated"
+}
