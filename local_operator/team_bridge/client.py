@@ -133,6 +133,7 @@ from local_operator.team_bridge.types import (
     CROSSING_REQUEST_DIRECTIONS,
     CROSSING_REQUEST_ID_PATTERN,
     CROSSING_REQUEST_MODES,
+    CROSSING_TENANT_ID_PATTERN,
     OwnerSnapshot,
     ScreeningObservation,
     crossing_enabled_from_status,
@@ -2981,6 +2982,7 @@ _CROSSING_CONVERSATION_ID_RE = re.compile(CONVERSATION_ID_PATTERN)
 _CROSSING_REQUEST_ID_RE = re.compile(CROSSING_REQUEST_ID_PATTERN)
 _CROSSING_OUTBOUND_ID_RE = re.compile(CROSSING_OUTBOUND_APPROVAL_ID_PATTERN)
 _CROSSING_INBOUND_ID_RE = re.compile(CROSSING_INBOUND_APPROVAL_ID_PATTERN)
+_CROSSING_TENANT_ID_RE = re.compile(CROSSING_TENANT_ID_PATTERN)
 
 
 def _require_crossing_conversation_id(conversation_id: str) -> str:
@@ -8242,16 +8244,32 @@ class TeamBridgeClient:
         self,
         request_id: str,
         *,
+        tenant_id: str | None = None,
         expected_account_id: str | None = None,
         access: OAuthAccess | None = None,
         pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Decline a pending incoming Crossing request."""
+        """Decline a pending incoming Crossing request.
+
+        When an organization admin declines an admin-escalated request for a
+        specific organization, pass ``tenant_id`` so the hub scopes the decline
+        to that organization. Direct recipients omit ``tenant_id`` and send an
+        empty request body.
+        """
 
         rid = _require_crossing_request_id(request_id)
+        body: dict[str, Any] | None = None
+        if tenant_id is not None:
+            if not isinstance(tenant_id, str):
+                raise ValueError("invalid crossing tenant_id")
+            cleaned_tenant = tenant_id.strip()
+            if not cleaned_tenant or _CROSSING_TENANT_ID_RE.fullmatch(cleaned_tenant) is None:
+                raise ValueError("invalid crossing tenant_id")
+            body = {"tenant_id": cleaned_tenant}
         return await self._send(
             "POST",
             f"/messaging/crossing/requests/{rid}/decline",
+            body=body,
             access=access,
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,

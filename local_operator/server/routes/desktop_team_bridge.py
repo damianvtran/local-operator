@@ -6261,6 +6261,10 @@ class CrossingAcceptRequestIn(_CrossingAccountGuardIn):
     channel_name: str | None = Field(default=None, max_length=128)
 
 
+class CrossingDeclineRequestIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+
+
 class CrossingResendRequestIn(_CrossingAccountGuardIn):
     tenant_id: str | None = Field(default=None, max_length=128)
 
@@ -6423,18 +6427,43 @@ async def crossing_accept_request(
 async def crossing_decline_request(
     request_id: str,
     request: Request,
-    body: _CrossingAccountGuardIn | None = Body(default=None),
+    body: CrossingDeclineRequestIn | None = Body(default=None),
     config_manager: ConfigManager = Depends(get_config_manager),
 ) -> CRUDResponse[Any]:
-    """Decline a pending incoming Team Bridge Crossing request."""
+    """Decline a pending incoming Team Bridge Crossing request.
+
+    Optional ``tenant_id`` (body or query param) scopes an organization admin's
+    decline of an admin-escalated request to that organization; direct
+    recipients omit it and may send an empty body.
+    """
 
     _require_crossing_request_id(request_id)
     _refuse_write_scope(request)
+    query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
+    body_tenant_id = body.tenant_id if body is not None else None
+    query_tenant_id = query.get("tenant_id")
+    if (
+        body_tenant_id is not None
+        and query_tenant_id is not None
+        and body_tenant_id != query_tenant_id
+    ):
+        _raise_read("invalid_request")
+    body_account_id = body.expected_account_id if body is not None else None
+    query_account_id = query.get("expected_account_id")
+    if (
+        body_account_id is not None
+        and query_account_id is not None
+        and body_account_id != query_account_id
+    ):
+        _raise_read("invalid_request")
+    tenant_id = body_tenant_id or query_tenant_id
+    expected_account_id = body_account_id or query_account_id
     client = _conversation_client(config_manager)
     result = await _crossing_reply(
         client.decline_crossing_request(
             request_id,
-            expected_account_id=body.expected_account_id if body is not None else None,
+            tenant_id=tenant_id,
+            expected_account_id=expected_account_id,
         )
     )
     _publish_crossing_refresh(request, ("crossing_request_changed",))

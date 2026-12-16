@@ -2208,6 +2208,12 @@ class BridgeCrossingRequestView(TypedDict, total=False):
     updated_at: str
     expires_at: str
     decided_at: str | None
+    review_role: str
+    escalated_tenant_id: str
+    escalated_tenant_name: str
+    escalated_for_recipient_label: str
+    escalated_for_recipient_email: str
+    escalated_orgs: list[dict[str, Any]]
 
 
 class BridgeCrossingRequestsView(TypedDict, total=False):

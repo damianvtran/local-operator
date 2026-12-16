@@ -106,7 +106,7 @@ _OP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
         {"op", "mode", "target_email", "name", "channel_id", "topic", "note"}
     ),
     "crossing_accept": frozenset({"op", "request_id", "tenant_id", "name"}),
-    "crossing_decline": frozenset({"op", "request_id"}),
+    "crossing_decline": frozenset({"op", "request_id", "tenant_id"}),
     "crossing_withdraw": frozenset({"op", "request_id"}),
     "crossing_rename": frozenset({"op", "channel_id", "name"}),
     "crossing_disconnect": frozenset({"op", "channel_id", "name", "org_name", "tenant_id"}),
@@ -145,7 +145,7 @@ _CROSSING_SCHEMA_PROPERTIES: dict[str, dict[str, Any]] = {
     },
     "tenant_id": {
         "type": "string",
-        "description": "Target org id (crossing_accept/disconnect).",
+        "description": "Target org id (crossing_accept/decline/disconnect).",
     },
     "org_name": {
         "type": "string",
@@ -666,15 +666,44 @@ async def _crossing_mutate(
             "channel_name": channel_name,
         }
 
-    elif op in ("crossing_decline", "crossing_withdraw"):
+    elif op == "crossing_decline":
         request_id = _clean_str(args.get("request_id"))
         if not request_id or _REQUEST_ID_RE.fullmatch(request_id) is None:
             return _error(
-                f"{op} needs a valid request_id (bcr_...); nothing was sent",  # i18n: ignore
+                # i18n: ignore model-facing tool refusal
+                "crossing_decline needs a valid request_id (bcr_...); nothing was sent",
                 code="invalid_request",
             )
-        verb = "decline" if op == "crossing_decline" else "withdraw"
-        required_text = f"crossing {verb} {request_id}"
+        raw_tenant = args.get("tenant_id")
+        if raw_tenant is not None and not isinstance(raw_tenant, str):
+            return _error(
+                # i18n: ignore model-facing tool refusal
+                "crossing_decline tenant_id is malformed; nothing was sent",
+                code="invalid_request",
+            )
+        explicit_tenant = _clean_str(raw_tenant)
+        if explicit_tenant and _TENANT_ID_RE.fullmatch(explicit_tenant) is None:
+            return _error(
+                # i18n: ignore model-facing tool refusal
+                "crossing_decline tenant_id is malformed; nothing was sent",
+                code="invalid_request",
+            )
+        if explicit_tenant:
+            required_text = f"crossing decline {request_id} for {explicit_tenant}"
+        else:
+            required_text = f"crossing decline {request_id}"
+        command_hint = f"'{required_text}'"
+        validated = {"request_id": request_id, "tenant_id": explicit_tenant or None}
+
+    elif op == "crossing_withdraw":
+        request_id = _clean_str(args.get("request_id"))
+        if not request_id or _REQUEST_ID_RE.fullmatch(request_id) is None:
+            return _error(
+                # i18n: ignore model-facing tool refusal
+                "crossing_withdraw needs a valid request_id (bcr_...); nothing was sent",
+                code="invalid_request",
+            )
+        required_text = f"crossing withdraw {request_id}"
         command_hint = f"'{required_text}'"
         validated = {"request_id": request_id}
 
@@ -884,20 +913,38 @@ async def _crossing_mutate(
             }
 
         if op == "crossing_decline":
+            decline_tenant_id = validated["tenant_id"]
             result = await client.decline_crossing_request(
                 validated["request_id"],
+                tenant_id=decline_tenant_id,
                 expected_account_id=expected_account_id,
                 pre_http_guard=pre_http_guard,
             )
+            req_nested = result.get("request") if isinstance(result, Mapping) else None
+            req_view: Mapping[str, Any] = (
+                req_nested
+                if isinstance(req_nested, Mapping)
+                else (result if isinstance(result, Mapping) else {})
+            )
+            raw_status = req_view.get("status")
+            declined_status = (
+                raw_status
+                if isinstance(raw_status, str) and raw_status in CROSSING_REQUEST_STATUSES
+                else "declined"
+            )
+            summary: dict[str, Any] = {
+                "request_id": validated["request_id"],
+                "status": declined_status,
+            }
+            if decline_tenant_id:
+                summary["tenant_id"] = decline_tenant_id
             return {
                 "ok": True,
                 "state": "declined",
                 "receipt_stage": "crossing_declined",
                 "request_id": validated["request_id"],
-                "content": json.dumps(
-                    {"request_id": validated["request_id"], "status": "declined"},
-                    ensure_ascii=False,
-                ),
+                **({"tenant_id": decline_tenant_id} if decline_tenant_id else {}),
+                "content": json.dumps(summary, ensure_ascii=False),
             }
 
         if op == "crossing_withdraw":

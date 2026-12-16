@@ -872,6 +872,23 @@ def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path
         ),
         (f"crossing accept {REQ_ID} as other", f"crossing accept {REQ_ID} as Partner Room", False),
         (f"crossing decline {REQ_ID}", f"crossing decline {REQ_ID}", True),
+        (
+            f"crossing decline {REQ_ID} for ten_123",
+            f"crossing decline {REQ_ID} for ten_123",
+            True,
+        ),
+        (
+            f"please crossing decline {REQ_ID} FOR ten_123",
+            f"crossing decline {REQ_ID} for ten_123",
+            True,
+        ),
+        (f"crossing decline {REQ_ID}", f"crossing decline {REQ_ID} for ten_123", False),
+        (f"crossing decline {REQ_ID} for ten_123", f"crossing decline {REQ_ID}", False),
+        (
+            f"crossing decline {REQ_ID} for ten_other",
+            f"crossing decline {REQ_ID} for ten_123",
+            False,
+        ),
         (f"crossing withdraw {REQ_ID}", f"crossing withdraw {REQ_ID}", True),
         (
             f"crossing rename {CONV_ID} to Partner HQ",
@@ -1750,3 +1767,159 @@ async def test_s5_m1_m2_m4_crossing_ops_binding_retry_after_and_filters(
     assert rl["http_status"] == 429
     assert rl["retry_after_seconds"] == 45
     assert rl["retry_after"] == 45
+
+
+@pytest.mark.asyncio
+async def test_crossing_admin_escalation_decline_and_list_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Admin-escalated decline tenant_id forwarding, list passthrough, and tool witness binding."""
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda base: True)
+    monkeypatch.setattr(host_mod, "owner_fence_refusal", lambda runtime: None)
+    monkeypatch.setattr(host_mod, "admission_refusal", lambda runtime, *, is_read=False: None)
+    monkeypatch.setattr(
+        "local_operator.guardrails.provenance.session_lineage",
+        lambda sid, **kw: ("sess_owner_1", True),
+    )
+
+    escalated_row = {
+        "id": REQ_ID,
+        "direction": "incoming",
+        "status": "pending",
+        "review_role": "admin_escalation",
+        "escalated_tenant_id": "ten_123",
+        "escalated_tenant_name": "Acme Corp",
+        "escalated_for_recipient_label": "Jamie Rivera",
+        "escalated_for_recipient_email": "jamie@acme.io",
+        "escalated_orgs": [
+            {"tenant_id": "ten_123", "tenant_name": "Acme Corp", "status": "pending"},
+            {"tenant_id": "ten_456", "tenant_name": "Beta Labs", "status": "pending"},
+        ],
+    }
+    recorded: list[tuple[str, str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else None
+        recorded.append((request.method, request.url.path, body))
+        if request.url.path == "/v1/messaging/crossing/requests" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"msg": "ok", "result": {"requests": [escalated_row]}},
+            )
+        if request.url.path == f"/v1/messaging/crossing/requests/{REQ_ID}/decline":
+            # Multi-org escalation can keep overall request pending when one org declines.
+            status = "pending" if isinstance(body, dict) and body.get("tenant_id") else "declined"
+            return httpx.Response(
+                200,
+                json={"msg": "ok", "result": {"id": REQ_ID, "status": status}},
+            )
+        return httpx.Response(200, json={"msg": "ok", "result": {"ok": True}})
+
+    client = _client(tmp_path, handler)
+
+    # 1. Client list_crossing_requests preserves all additive escalation fields verbatim.
+    listed = await client.list_crossing_requests(direction="incoming")
+    assert listed["requests"] == [escalated_row]
+
+    # 2. Client decline_crossing_request sends empty body by default and forwards tenant_id.
+    await client.decline_crossing_request(REQ_ID)
+    assert recorded[-1] == ("POST", f"/v1/messaging/crossing/requests/{REQ_ID}/decline", None)
+
+    await client.decline_crossing_request(REQ_ID, tenant_id="ten_123")
+    assert recorded[-1] == (
+        "POST",
+        f"/v1/messaging/crossing/requests/{REQ_ID}/decline",
+        {"tenant_id": "ten_123"},
+    )
+
+    # 3. Malformed or empty explicit tenant_id fails closed before any HTTP call.
+    before_bad = len(recorded)
+    for bad_tid in ("", "   ", "../bad"):
+        with pytest.raises(ValueError, match="tenant_id"):
+            await client.decline_crossing_request(REQ_ID, tenant_id=bad_tid)
+    assert len(recorded) == before_bad
+
+    # 4. Native bridge tool: crossing_list preserves additive escalation fields.
+    runtime = _runtime(tmp_path, handler)
+    tool_list = await tb_tool.execute_bridge(
+        runtime, {"op": "crossing_list", "scope": "requests", "direction": "incoming"}
+    )
+    assert tool_list["ok"] is True
+    for field_val in (
+        "admin_escalation",
+        "ten_123",
+        "Acme Corp",
+        "Jamie Rivera",
+        "jamie@acme.io",
+        "escalated_orgs",
+    ):
+        assert field_val in tool_list["content"]
+    runtime.run_external_read_tainted = False
+
+    # 5. Native bridge tool: crossing_decline binds optional tenant_id to `for <tenant_id>`.
+    bare_sess = _fake_owner_session(owner_text=f"crossing decline {REQ_ID}", runtime=runtime)
+    smuggled = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_decline", "request_id": REQ_ID, "tenant_id": "ten_123"},
+        owner_turn=bare_sess.owner_turn_witness,
+    )
+    assert smuggled["ok"] is False
+    assert smuggled["code"] == "owner_confirmation_required"
+
+    malformed = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_decline", "request_id": REQ_ID, "tenant_id": "../bad"},
+        owner_turn=bare_sess.owner_turn_witness,
+    )
+    assert malformed["ok"] is False
+    assert malformed["code"] == "invalid_request"
+
+    # Bare direct-recipient decline still succeeds with empty body.
+    ok_bare = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_decline", "request_id": REQ_ID},
+        owner_turn=bare_sess.owner_turn_witness,
+    )
+    assert ok_bare["ok"] is True
+    assert recorded[-1] == ("POST", f"/v1/messaging/crossing/requests/{REQ_ID}/decline", None)
+    assert json.loads(ok_bare["content"]) == {"request_id": REQ_ID, "status": "declined"}
+
+    # Admin-escalated decline with explicit `for ten_123` forwards tenant_id and keeps status.
+    admin_sess = _fake_owner_session(
+        owner_text=f"crossing decline {REQ_ID} for ten_123", runtime=runtime
+    )
+    ok_admin = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_decline", "request_id": REQ_ID, "tenant_id": "ten_123"},
+        owner_turn=admin_sess.owner_turn_witness,
+    )
+    assert ok_admin["ok"] is True
+    assert ok_admin["tenant_id"] == "ten_123"
+    assert recorded[-1] == (
+        "POST",
+        f"/v1/messaging/crossing/requests/{REQ_ID}/decline",
+        {"tenant_id": "ten_123"},
+    )
+    assert json.loads(ok_admin["content"]) == {
+        "request_id": REQ_ID,
+        "status": "pending",
+        "tenant_id": "ten_123",
+    }
+
+    # 6. Zero token growth on child arms / non-Crossing sessions.
+    base_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"op": {"type": "string", "enum": ["list"]}},
+    }
+    assert (
+        crossing_ops.extend_bridge_crossing_schema(
+            base_schema, crossing_enabled=True, is_owner_session=False
+        )
+        is base_schema
+    )
+    assert (
+        crossing_ops.extend_bridge_crossing_schema(
+            base_schema, crossing_enabled=False, is_owner_session=True
+        )
+        is base_schema
+    )
