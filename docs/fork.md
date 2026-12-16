@@ -56,7 +56,10 @@ extra branches.
 The argument is a **message, not a title**: `/fork try the streaming parser`
 spends a real model call in the fork the moment it opens, and that turn is
 billed like any other. A bare `/fork` opens the branch idle and costs nothing
-until you send it something.
+until you send it something. The new branch starts with zero spend and active
+time, as does a saved `/btw` conversation. Its first request includes the
+inherited conversation, so the branch pays for the full request, including
+any cache reads or writes. Earlier charges stay with the original session.
 
 While a `/compact` is running, `/fork` refuses rather than defers: compaction
 rewrites the head of the transcript, and a copy taken mid-rewrite can capture a

@@ -201,6 +201,10 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.agents",
     "local_operator.classification",
     "local_operator.compaction.api",
+    # Cold spend reconstruction checks fork provenance before first paint, even
+    # for non-forks. Both fork and its SideSnapshot dependency (side_conversations)
+    # are light; neither reads session files at import time.
+    "local_operator.fork",
     "local_operator.mcp.manager",
     "local_operator.model.configure",
     "local_operator.model.discovery",
@@ -214,6 +218,7 @@ _WARM_IMPORTS: tuple[str, ...] = (
     "local_operator.network.move_team",
     "local_operator.providers.auth_store",
     "local_operator.session.session",
+    "local_operator.session.side_conversations",
     "local_operator.session.tail_anchor",
     "local_operator.skills.discovery",
     # Cold goal reconciliation reads the attachment before first paint. Its

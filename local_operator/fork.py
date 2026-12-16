@@ -480,8 +480,13 @@ def fork_session(
     # Truncating to whole seconds would make a title the parent wrote earlier in
     # the same second look like it was written after the fork, and the branch
     # would silently wear its parent's name.
+    # Opt into structural accounting before the child can append. Only rows
+    # written by this branch will have its stamp, even when the copied journal
+    # was itself a fork or contains imported/future-dated messages.
     if side is None:
-        mark_session_origin(fork_dir, ORIGIN_FORK, parent=parent_id, forked_at=time.time())
+        mark_session_origin(
+            fork_dir, ORIGIN_FORK, parent=parent_id, forked_at=time.time(), spend_session_id=new_id
+        )
     else:
         # Origin is best effort for ordinary forks, but the side history
         # uses it as the ready witness. Never acknowledge an orphan.
@@ -494,6 +499,7 @@ def fork_session(
                 ORIGIN_FORK,
                 parent=parent_id,
                 forked_at=time.time(),
+                spend_session_id=new_id,
                 first_child_seq=boundary,
             )
             if first_child_seq(fork_dir) != boundary:
