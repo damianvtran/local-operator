@@ -107,7 +107,8 @@ import httpx
 from pydantic import SecretStr
 
 from local_operator.classification.accounting import note_post
-from local_operator.classification.advisory import GOOGLE_VERTEX, AdvisoryVendor
+from local_operator.classification.advisory import VERTEX_HINTS, AdvisoryVendor
+from local_operator.classification.gemini import DECISION_ROUTES, GeminiDecisionVendor
 from local_operator.classification.types import (
     Answer,
     DecisionRequest,
@@ -1099,7 +1100,11 @@ def build_vendor(
     session_id: str | None = None,
 ) -> DecisionVendor:
     """Construct a native leg or a private, auto-only structured hint leg."""
-    if name == GOOGLE_VERTEX:
+    if name in DECISION_ROUTES:
+        return GeminiDecisionVendor(
+            name, config_dir, client=client, auth_store=auth_store, session_id=session_id
+        )
+    if name == VERTEX_HINTS:
         return AdvisoryVendor(
             config_dir, client=client, auth_store=auth_store, session_id=session_id
         )

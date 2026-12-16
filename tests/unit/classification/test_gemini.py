@@ -1,0 +1,395 @@
+"""Production cascade, isolated logins and synthetic HTTP. No live credentials."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from local_operator.classification.gemini import MODEL
+from local_operator.classification.recommend import RecommendationRequest
+from local_operator.classification.service import ClassificationService
+from local_operator.classification.types import Question
+from local_operator.network.credentials.store import MeshAwareAuthStore
+from local_operator.providers.auth_store import AuthStore
+from tests.unit.classification.support import candidate, store_row
+
+pytestmark = pytest.mark.asyncio
+VERTEX = "aiplatform.googleapis.com"
+STUDIO = "generativelanguage.googleapis.com"
+RADIENT = "api.radienthq.com"
+TYPESAFE = "api.typesafe.ai"
+CHECK = Question("action", "noul", "Change?", {"true": "Modify it", "false": "Just look"})
+HINT = RecommendationRequest("find apple", None, [candidate("orchard")])
+LOGIN = {"type": "api_key", "key": "synthetic-studio", "source": "login"}
+CLOUD = {
+    "type": "oauth",
+    "project_id": "fixture-project",
+    "location": "global",
+    "access": "synthetic-vertex",
+}
+
+
+@pytest.fixture
+def auth(bare_manager):
+    local = AuthStore(bare_manager / "auth.db", config_dir=bare_manager)
+    store = MeshAwareAuthStore(local, mesh=None, config_dir=bare_manager)
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def service(root, auth, transport, **settings):
+    subject = ClassificationService(config_dir=root, settings=settings)
+    if auth is not None:
+        subject.bind_advisory_route(auth, "fixture-session")
+    subject._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), follow_redirects=True
+    )
+    return subject
+
+
+def answered(**answers):
+    return httpx.Response(
+        200,
+        json={
+            "answers": answers,
+            "usage": {"total_input_tokens": 203, "total_output_tokens": 0, "cost": 123},
+        },
+    )
+
+
+YES = {"type": "noul", "noul": 0.98, "confidence": 0.98}
+PICK = {"type": "choice", "choice": "orchard", "probabilities": {"orchard": 0.9, "none": 0.1}}
+
+
+@pytest.mark.parametrize(
+    "location,host",
+    [
+        ("global", VERTEX),
+        ("us", "aiplatform.us.rep.googleapis.com"),
+        ("eu", "aiplatform.eu.rep.googleapis.com"),
+    ],
+)
+async def test_vertex_native_hints_and_typed_answers(
+    bare_manager, auth, monkeypatch, location, host
+):
+    auth.upsert_credential("google-vertex", {**CLOUD, "location": location})
+    auth.upsert_credential("google", LOGIN)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "ambient")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture")
+    rows = []
+
+    def transport(req):
+        assert req.method == "POST"
+        assert (
+            req.url
+            == f"https://{host}/v1beta1/projects/fixture-project/locations/{location}/decisions"
+        )
+        assert req.headers["authorization"] == "Bearer synthetic-vertex"
+        assert req.headers["x-goog-user-project"] == "fixture-project"
+        assert "x-goog-api-key" not in req.headers
+        body = json.loads(req.content)
+        assert set(body) == {"input", "model", "questions"} and body["model"] == MODEL
+        assert isinstance(body["input"], str)
+        ((key, question),) = body["questions"].items()
+        if key == "recommend_skill":
+            assert "find apple" in body["input"] and set(question["criteria"]) == {
+                "orchard",
+                "none",
+            }
+            return answered(recommend_skill=PICK)
+        if key == "action":
+            assert body["input"] == "move meeting" and "criteria" not in question
+            assert isinstance(CHECK.criteria, dict)
+            assert all(
+                text in question["instructions"]
+                for text in [CHECK.instructions, *CHECK.criteria.values()]
+            )
+            return answered(action=YES)
+        assert key == "urgency" and question["criteria"] == ["later", "now"]
+        return answered(
+            urgency={"type": "score", "score": 0.9, "probabilities": {"0": 0.1, "1": 0.9}}
+        )
+
+    subject = service(bare_manager, auth, transport)
+    subject.bind_spend_sink(rows.append)
+    try:
+        assert await subject.provider_available() and not rows
+        hint = await subject.recommend_resources(HINT, automatic=False)
+        assert hint.vendor == "google-vertex" and hint.resources == tuple(HINT.candidates)
+        assert (hint.input_tokens, hint.output_tokens, hint.cost_usd) == (203, 0, None)
+        answer = await subject.decide(state="move meeting", question=CHECK)
+        assert answer and answer.value == answer.confidence == 0.98
+        assert await subject.decide(state="move meeting", question=CHECK) == answer
+        score = Question("urgency", "score", "How urgent?", ("later", "now"))
+        rated = await subject.decide(state="soon", question=score)
+        assert rated and rated.value == 0.9 and rated.probabilities == {"0": 0.1, "1": 0.9}
+        assert [(r.provider, r.model, r.funding, r.amount_micro) for r in rows] == [
+            ("google-vertex", MODEL, "usage_based", None)
+        ] * 3
+    finally:
+        await subject.aclose()
+
+
+async def test_radient_success_skips_google_then_refusal_uses_studio_and_falls_through(
+    bare_manager, auth, monkeypatch
+):
+    for key in ["RADIENT_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY"]:
+        monkeypatch.setenv(key, "fixture")
+    auth.upsert_credential("google-vertex", CLOUD)
+    auth.upsert_credential("google", LOGIN)
+    events, rows = [], []
+    original = auth.get_oauth_access
+
+    async def observe(provider, session_id, **kwargs):
+        assert kwargs == {"read_only": True, "model_id": MODEL, "local_oauth_only": True}
+        assert session_id == "fixture-session"
+        events.append(provider)
+        return await original(provider, session_id, **kwargs)
+
+    monkeypatch.setattr(auth, "get_oauth_access", observe)
+
+    def transport(req):
+        events.append(req.url.host)
+        if events == [RADIENT]:
+            return answered(action=YES)
+        if req.url.host == STUDIO:
+            assert req.url == "https://generativelanguage.googleapis.com/v1beta/decisions"
+            assert req.headers["x-goog-api-key"] == "synthetic-studio"
+            assert "authorization" not in req.headers and "x-goog-user-project" not in req.headers
+            if events.count(STUDIO) == 1:
+                return answered(action=YES)
+            return httpx.Response(307, headers={"location": "https://elsewhere.invalid/"})
+        if req.url.host == VERTEX:
+            return httpx.Response(400, json={"error": {"message": "invalid question"}})
+        if req.url.host == "openrouter.ai":
+            return answered(action=YES)
+        return httpx.Response(503)
+
+    subject = service(bare_manager, auth, transport)
+    subject.bind_spend_sink(rows.append)
+    try:
+        assert await subject.decide(state="first", question=CHECK)
+        assert events == [RADIENT]
+        assert await subject.decide(state="second", question=CHECK)
+        assert events == [RADIENT, RADIENT, "google-vertex", VERTEX, STUDIO]
+        assert [(r.provider, r.status) for r in rows] == [
+            ("radient", "ok"),
+            ("radient", "failed"),
+            ("google-vertex", "failed"),
+            ("google", "ok"),
+        ]
+        assert rows[-1].funding == "api_key" and rows[-1].amount_micro is None
+        assert await subject.decide(state="third", question=CHECK)
+        assert events[-6:] == [RADIENT, "google-vertex", VERTEX, STUDIO, TYPESAFE, "openrouter.ai"]
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"other": YES},
+        {"action": YES, "other": YES},
+        {"action": []},
+        '{"action":{"type":"noul","noul":0.1},"action":{"type":"noul","noul":0.9}}',
+        {"action": {"type": "choice", "noul": 0.1}},
+        {"action": {"type": "noul", "choice": "bad", "noul": 0.1}},
+        *(
+            {"action": {**YES, "noul": n}}
+            for n in [True, -1, 1.01, "0", None, float("nan"), float("inf")]
+        ),
+        {"action": {**YES, "confidence": False}},
+        {"action": {**YES, "probabilities": []}},
+    ],
+)
+async def test_malformed_answers_fail_over_without_poisoning_question(
+    bare_manager, auth, monkeypatch, bad
+):
+    auth.upsert_credential("google", LOGIN)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture")
+    hosts = []
+
+    def transport(req):
+        hosts.append(req.url.host)
+        if len(hosts) == 1:
+            body = bad if isinstance(bad, str) else json.dumps(bad)
+            return httpx.Response(200, content='{"answers":' + body + "}")
+        return answered(action=YES)
+
+    subject = service(bare_manager, auth, transport)
+    try:
+        for state in ("one", "two"):
+            answer = await subject.decide(state=state, question=CHECK)
+            assert answer and answer.value == 0.98
+        assert hosts == [STUDIO, TYPESAFE, STUDIO]
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize(
+    "kind,bad",
+    [
+        ("choice", {"choice": "invented"}),
+        ("choice", {"choice": "yes", "probabilities": {"yes": 1, "invented": 0}}),
+        ("choice", {"choice": "yes", "probabilities": {"yes": 2, "no": 0}}),
+        ("score", {"score": 2}),
+        ("score", {"score": True}),
+        ("score", {"score": 0.2, "legend": {"0": "unrelated"}}),
+    ],
+)
+async def test_bad_options_and_rubric_fall_through(bare_manager, auth, monkeypatch, kind, bad):
+    auth.upsert_credential("google-vertex", CLOUD)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture")
+    hosts = []
+
+    def transport(req):
+        hosts.append(req.url.host)
+        if len(hosts) == 1:
+            return answered(q={"type": kind, **bad})
+        return answered(q={"choice": "yes", "score": 1})
+
+    criteria = ("later", "now") if kind == "score" else {"yes": "accept", "no": "reject"}
+    question = Question("q", kind, "Approve?", criteria)
+    subject = service(bare_manager, auth, transport)
+    try:
+        assert await subject.decide(state="test", question=question)
+        assert hosts == [VERTEX, TYPESAFE]
+    finally:
+        await subject.aclose()
+
+
+async def test_unbound_login_changes_reclaim_warm_route_and_logout(bare_manager, auth):
+    hosts = []
+
+    def transport(req):
+        hosts.append(req.url.host)
+        return answered(recommend_skill=PICK)
+
+    subject = service(bare_manager, None, transport)
+    try:
+        assert not await subject.provider_available()
+        login = auth.upsert_credential("google", LOGIN)
+        assert await subject.provider_available()
+        assert (await subject.recommend_resources(HINT)).vendor == "google"
+        cloud = auth.upsert_credential("google-vertex", CLOUD)
+        other = RecommendationRequest("other apple", None, HINT.candidates)
+        assert (await subject.recommend_resources(other, automatic=False)).vendor == "google-vertex"
+        auth.disable_credential(login.id, "logout")
+        auth.disable_credential(cloud.id, "logout")
+        assert await subject.decide(state="after logout", question=CHECK) is None
+        assert hosts == [STUDIO, VERTEX]
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize(
+    "setting", [{"auto": False}, {"vendor": "typesafe"}, {"model": "explicit"}]
+)
+async def test_explicit_routes_and_off_never_probe_google(bare_manager, auth, setting, monkeypatch):
+    auth.upsert_credential("google-vertex", CLOUD)
+    auth.upsert_credential("google", LOGIN)
+    calls = []
+    monkeypatch.setattr(auth, "get_oauth_access", lambda *a, **kw: calls.append(a))
+    subject = service(bare_manager, auth, lambda r: calls.append(r), **setting)
+    try:
+        assert not await subject.provider_available()
+        assert not await subject.decide(state="test", question=CHECK)
+        assert (await subject.recommend_resources(HINT, automatic=True)).skipped in {
+            "disabled",
+            "no-vendor",
+        }
+        assert not calls
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize(
+    "mode", ["ambient", "migrated", "mesh", "owner", "override", "expired", "region", "project"]
+)
+async def test_ineligible_credentials_never_authorize_native_posts(
+    bare_manager, auth, monkeypatch, mode
+):
+    monkeypatch.setenv("GOOGLE_AI_STUDIO_API_KEY", "synthetic-ambient")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "synthetic-ambient")
+    store_row(bare_manager, "GOOGLE_AI_STUDIO_API_KEY", "synthetic-provider-key")
+    providers = []
+    original = auth.get_oauth_access
+
+    async def observe(provider, *args, **kwargs):
+        providers.append(provider)
+        return await original(provider, *args, **kwargs)
+
+    monkeypatch.setattr(auth, "get_oauth_access", observe)
+    if mode == "migrated":
+        auth.upsert_credential("google", {**LOGIN, "source": "migration"})
+    if mode in {"mesh", "owner", "override"}:
+        for provider, login in [("google", LOGIN), ("google-vertex", CLOUD)]:
+            extra = {"mesh_origin": {"owner": "other"}} if mode == "mesh" else {}
+            auth.upsert_credential(provider, {**login, **extra})
+            if mode == "override":
+                auth.set_config_api_key(provider, "synthetic-gateway")
+        if mode == "owner":
+            auth.set_binding_reader(lambda _: SimpleNamespace(policy="owner", owner_device="other"))
+    if mode == "expired":
+        auth.upsert_credential("google-vertex", {**CLOUD, "expires": 1})
+    if mode == "region":
+        auth.upsert_credential("google-vertex", {**CLOUD, "location": "us-central1"})
+    if mode == "project":
+        auth.upsert_credential("google-vertex", {**CLOUD, "project_id": ""})
+    calls = []
+    monkeypatch.setattr(auth, "_borrow", lambda *a, **kw: calls.append(a))
+    subject = service(bare_manager, auth, lambda r: calls.append(r))
+    try:
+        assert not await subject.provider_available()
+        assert not await subject.decide(state="test", question=CHECK)
+        assert set(providers) <= {"google-vertex"}
+        assert not calls
+    finally:
+        await subject.aclose()
+
+
+async def test_warm_typed_login_race_and_cancellation(bare_manager, auth, monkeypatch):
+    auth.upsert_credential("google-vertex", CLOUD)
+    hosts, rows = [], []
+    started = asyncio.Event()
+
+    async def transport(req):
+        hosts.append(req.url.host)
+        if len(hosts) == 2:
+            started.set()
+            await asyncio.Event().wait()
+        return answered(action=YES)
+
+    subject = service(bare_manager, auth, transport)
+    subject.bind_spend_sink(rows.append)
+    try:
+        assert await subject.decide(state="first", question=CHECK)
+        async with asyncio.timeout(3):
+            pending = asyncio.create_task(subject.decide(state="second", question=CHECK))
+            await started.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        original = auth.get_oauth_access
+
+        async def login(*args, **kwargs):
+            grant = await original(*args, **kwargs)
+            monkeypatch.setenv("RADIENT_API_KEY", "new-login")
+            return grant
+
+        monkeypatch.setattr(auth, "get_oauth_access", login)
+        assert await subject.decide(state="third", question=CHECK)
+        assert hosts == [VERTEX, VERTEX, RADIENT]
+        assert [(r.provider, r.status) for r in rows] == [
+            ("google-vertex", "ok"),
+            ("google-vertex", "cancelled"),
+            ("radient", "ok"),
+        ]
+    finally:
+        await subject.aclose()
