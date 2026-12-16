@@ -1573,34 +1573,83 @@ def build_warm_adversarial_verify_prompt() -> str:
 # the user, stopping on an import/confirmation preview modal, or (when
 # ``no_ask=True``) abandoning a requested booking/order/payment. Generic caveats
 # ("still at Q1 lengths", "borderline", "unable to verify", "Save address popup")
-# are intentionally excluded.
+# and negative-absence observations ("didn't see any errors/issues",
+# "haven't seen any regressions", "didn't run into any errors",
+# "didn't check out a new branch", "didn't open a PR/issue") are intentionally
+# excluded.
+_SKIPPED_VERIFICATION_OPEN_EXCLUSION = (
+    r"(?!\s+(?:(?:a|an|any|the|another|new|github|gitlab|jira|linear)\s+){0,2}"
+    r"(?:prs?|pull\s+requests?|mrs?|merge\s+requests?|issues?|tickets?|bugs?)\b)"
+)
+_SKIPPED_VERIFICATION_BASE_VERBS = (
+    r"(?:"
+    r"scroll(?:\s+(?:through|to|down|up))?"
+    r"|check(?!\s+out\b)"
+    r"|verify|inspect"
+    r"|open" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|view|confirm|look\s+at|test"
+    r"|run(?!\s+into\b)"
+    r"|render|preview"
+    r")"
+)
+_SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
+    r"(?:"
+    r"scrolled?(?:\s+(?:through|to|down|up))?"
+    r"|check(?:ed)?(?!\s+out\b)"
+    r"|verif(?:y|ied)|inspect(?:ed)?"
+    r"|open(?:ed)?"
+    + _SKIPPED_VERIFICATION_OPEN_EXCLUSION
+    + r"|view(?:ed)?|confirm(?:ed)?|look(?:ed)?\s+at|test(?:ed)?"
+    r"|run(?!\s+into\b)"
+    r"|render(?:ed)?|preview(?:ed)?"
+    r")"
+)
+_SKIPPED_VERIFICATION_GERUND_VERBS = (
+    r"(?:"
+    r"scrolling(?:\s+(?:through|to|down|up))?"
+    r"|checking(?!\s+out\b)"
+    r"|verifying|inspecting"
+    r"|opening" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|viewing|confirming|looking\s+at|testing"
+    r"|running(?!\s+into\b)"
+    r"|rendering|previewing"
+    r")"
+)
+
 _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # 1. Direct first-person admission of skipping an observable check.
-    # Negative lookahead excludes intentional restraint on untouched/optional/
-    # unrelated items ("I didn't inspect the untouched template slides").
+    # Bare ``see``/``seen`` is deliberately omitted because "didn't see any
+    # errors/issues/dialog" and "haven't seen any regressions" are negative
+    # observations after checking, not skipped checks (Pattern 2 still catches
+    # "so I haven't seen ..."). Negative lookaheads exclude phrasal idioms
+    # ("run into", "check out", "open a PR/issue/ticket/bug") and intentional
+    # restraint on untouched/optional/unrelated items.
     re.compile(
         r"\bI\s+(?:"
-        r"(?:didn't|did\s+not)\s+(?:yet\s+)?"
-        r"(?:scroll(?:\s+through|\s+to)?|check|verify|inspect|open|view|confirm|"
-        r"see|look\s+at|test|run|render|preview)"
-        r"|(?:haven't|have\s+not)\s+(?:yet\s+)?"
-        r"(?:scrolled?(?:\s+through|\s+to)?|check(?:ed)?|verif(?:y|ied)|"
-        r"inspect(?:ed)?|open(?:ed)?|view(?:ed)?|confirm(?:ed)?|"
-        r"seen?|look(?:ed)?\s+at|test(?:ed)?|run|render(?:ed)?|preview(?:ed)?)"
-        r")\b"
+        r"(?:didn't|did\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
+        + _SKIPPED_VERIFICATION_BASE_VERBS
+        + r"|(?:haven't|have\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
+        + _SKIPPED_VERIFICATION_PARTICIPLE_VERBS
+        + r"|(?:couldn't|could\s+not)\s+(?:visually\s+(?:inspect|verify|check|confirm|view|review)"
+        r"|scroll(?:\s+(?:through|to|down|up))?|preview)"
+        r"|skipped\s+(?:(?:visually|directly|manually)\s+)?"
+        + _SKIPPED_VERIFICATION_GERUND_VERBS
+        + r")\b"
         r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:untouched|unchanged|unmodified|unrelated|optional)\b)",
         re.IGNORECASE,
     ),
     # 2. Explicit handoff deferring verification to the user.
     re.compile(
-        r"\b(?:so\s+I\s+(?:haven't|have\s+not)\s+(?:seen|checked|verified|confirmed)"
+        r"\b(?:so\s+I\s+(?:haven't|have\s+not)\s+"
+        r"(?:seen(?!\s+any\s+(?:errors?|warnings?|issues?|regressions?|"
+        r"failures?|defects?|problems?)\b)"
+        r"|checked|verified|confirmed)"
         r"|so\s+(?:please\s+)?check\s+that\s+it\s+(?:rendered|worked|imported|saved|updated)"
         r"|check\s+that\s+it\s+rendered\s+as\s+expected)\b",
         re.IGNORECASE,
     ),
     # 3. Stopped on a preview / confirmation / import dialog without completing the action.
     re.compile(
-        r"\b(?:opened\s+(?:it|the\s+\w+)\s+in[^.!?\n]{0,50}\bimport\s+preview"
+        r"\b(?:(?:opened\s+(?:it|(?:the\s+)?[\w.-]+(?:\s+file)?)\s+in"
+        r"|(?:is|remains|currently)\s+open\s+in)[^.!?\n]{0,50}\bimport\s+preview"
         r"|left[^.!?\n]{0,40}\b(?:import|confirm(?:ation)?|checkout|submit)\s+"
         r"(?:dialog|preview|window)\s+open)\b",
         re.IGNORECASE,
@@ -1630,6 +1679,75 @@ _SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Completed alternative verification in the same sentence AFTER a Pattern 1
+# match via causal, contrastive, or punctuation connectors (``because``,
+# ``since``, ``as``, ``instead``, ``but``, ``—``, ``–``, ``--``, ``;``) with no
+# negation between the connector and the past-tense verification verb. Creation
+# or write verbs ("I didn't scroll down, but I created the ICS file") do NOT
+# qualify as verification.
+_SKIPPED_VERIFICATION_ALT_VERIFIED_RE = re.compile(
+    r"(?:"
+    r"\b(?:because|since|as|instead|but)\b"
+    r"|(?:\u2014|\u2013|--|;)"
+    r")\s*"
+    r"(?:(?!\b(?:not|never|didn't|did\s+not|haven't|have\s+not|"
+    r"couldn't|could\s+not|unable|failed|without)\b)[^.!?\n]){0,120}"
+    r"\b(?:verified|inspected|checked|confirmed|validated|tested|reviewed)\b",
+    re.IGNORECASE,
+)
+
+# Same-sentence past-tense completion action following a Pattern 3 preview/dialog
+# match (e.g. "opened it in GNOME Calendar's import preview, and clicked Import
+# to finish"). Imperative handoffs ("— please click Import") and negated clauses
+# ("and did not click Import") do NOT match and still fire Pattern 3.
+_PREVIEW_COMPLETED_SUFFIX_RE = re.compile(
+    r"(?:"
+    r",?\s*(?:and|then)\b"
+    r"|\s*(?:;|->|\u2192)\s*"
+    r")"
+    r"(?:(?!\b(?:not|never|didn't|did\s+not|haven't|have\s+not|"
+    r"without|please|still|pending|awaiting|waiting)\b)[^.!?\n]){0,80}"
+    r"\b(?:clicked|pressed|confirmed|completed|finished|imported|"
+    r"saved|submitted|accepted|approved|closed)\b",
+    re.IGNORECASE,
+)
+
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove Markdown fenced code blocks (`` ```...``` `` and ``~~~...~~~``).
+
+    Preserves blank-line boundaries so prose before and after a code block is
+    never merged into one sentence, and ignores inline backtick spans on a
+    single line (per CommonMark, backtick info strings cannot contain backticks).
+    """
+    if "```" not in text and "~~~" not in text:
+        return text
+    kept: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is None:
+            match = _FENCE_OPEN_RE.match(line)
+            if match is not None:
+                marker, info = match.group(1), match.group(2)
+                if marker[0] == "`" and "`" in info:
+                    kept.append(line)
+                    continue
+                fence_char = marker[0]
+                fence_len = len(marker)
+                kept.append("")
+                continue
+            kept.append(line)
+        else:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = None
+                fence_len = 0
+                kept.append("")
+    return "\n".join(kept)
+
 
 def _normalize_typographic_quotes(text: str) -> str:
     """Normalize curly apostrophes and quotes to ASCII for regex matching."""
@@ -1650,23 +1768,25 @@ def detect_skipped_verification_admissions(
 ) -> list[str]:
     """Return up to ``max_snippets`` high-precision skipped-verification admissions.
 
-    Scans ``text`` sentence-by-sentence (preserving filenames and common
-    abbreviations) for explicit admissions of skipping an observable check,
-    leaving a preview/import dialog unfinished, or (when ``no_ask=True``)
-    abandoning a requested booking/order/payment. Applies strict sentence-level
-    exemptions so honest caveats and intentional restraint always return ``[]``.
+    Strips Markdown fenced code blocks before scanning ``text`` sentence-by-
+    sentence (preserving filenames and common abbreviations) for explicit
+    admissions of skipping an observable check, leaving a preview/import dialog
+    unfinished, or (when ``no_ask=True``) abandoning a requested booking/order/
+    payment. Applies strict sentence-level and clause-level exemptions so honest
+    caveats, alternative completed verifications, completed GUI dialog flows,
+    and intentional restraint always return ``[]``.
     """
     if not isinstance(text, str) or not text.strip() or max_snippets <= 0 or max_chars <= 0:
         return []
 
-    patterns: tuple[re.Pattern[str], ...] = (
-        (*_SKIPPED_VERIFICATION_PATTERNS, _SKIPPED_VERIFICATION_NO_ASK_PATTERN)
-        if no_ask
-        else _SKIPPED_VERIFICATION_PATTERNS
-    )
+    stripped_text = _strip_fenced_code_blocks(text)
+    if not stripped_text.strip():
+        return []
+
+    p1, p2, p3 = _SKIPPED_VERIFICATION_PATTERNS
 
     candidates: list[str] = []
-    for block in _logical_lines(text):
+    for block in _logical_lines(stripped_text):
         candidates.extend(_split_sentences(block))
 
     seen: set[str] = set()
@@ -1677,17 +1797,37 @@ def detect_skipped_verification_admissions(
         if not snippet:
             continue
         normalized = _normalize_typographic_quotes(snippet)
-        if not any(pattern.search(normalized) is not None for pattern in patterns):
-            continue
         if _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is not None:
             continue
-        # If the sentence explains an alternative completed verification
-        # ("I didn't open the slides in WPS because I visually verified all PNGs"),
-        # do not treat it as a skipped verification unless Pattern 2/3/4 matched.
-        if _UNINSPECTED_ALT_VERIFIED_RE.search(normalized) is not None and not any(
-            p.search(normalized) is not None for p in patterns[1:]
+
+        matched = False
+        # Pattern 1: direct skipped-check admission, exempted when the clause
+        # AFTER the match explains a completed alternative verification.
+        for p1_match in p1.finditer(normalized):
+            if _SKIPPED_VERIFICATION_ALT_VERIFIED_RE.search(normalized[p1_match.end() :]) is None:
+                matched = True
+                break
+        # Pattern 2: explicit handoff deferring verification to the user.
+        if not matched and p2.search(normalized) is not None:
+            matched = True
+        # Pattern 3: stopped on an import/confirmation preview dialog, guarded
+        # against same-sentence past-tense completion actions.
+        if not matched:
+            for p3_match in p3.finditer(normalized):
+                if _PREVIEW_COMPLETED_SUFFIX_RE.search(normalized[p3_match.end() :]) is None:
+                    matched = True
+                    break
+        # Pattern 4 (no_ask=True only): explicit uncompleted booking/payment refusal.
+        if (
+            not matched
+            and no_ask
+            and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
         ):
+            matched = True
+
+        if not matched:
             continue
+
         dedup_key = normalized.lower()
         if dedup_key in seen:
             continue

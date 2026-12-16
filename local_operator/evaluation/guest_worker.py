@@ -1244,6 +1244,86 @@ def _extract_error_text(event_or_error: AgentEndEvent | str | None) -> str:
     return err if isinstance(err, str) else ""
 
 
+def _resolve_guest_worker_terminal_outcome(
+    *,
+    status: str,
+    terminal_reason: str,
+    error_diagnostic: str | None,
+    wall_fired: bool,
+    admission_stop_reason: str | None,
+    last_agent_end: AgentEndEvent | None,
+    repair_stopped_at_budget: bool,
+    unverified_check_stopped_at_budget: bool,
+    integrity_gate_stopped_at_budget: bool,
+    visual_gate_stopped_at_budget: bool,
+    skipped_verification_stopped_at_budget: bool,
+    warm_verify_stopped_at_budget: bool,
+    warm_audit_stopped_at_budget: bool,
+) -> tuple[str, str, str | None]:
+    """Resolve terminal ``(status, terminal_reason, error_diagnostic)`` for a run.
+
+    Priority:
+    1. ``wall_fired`` -> ``("wall_timeout", "wall-timeout")``
+    2. ``admission_stop_reason`` -> ``("budget_cap", admission_stop_reason)``
+    3. ``stop_reason == "error"`` -> ``("failed", "error")`` (never masked as
+       ``status="completed"`` by any scoped-gate budget hit; note that
+       ``ScopedRequestBudgetExceeded`` emits ``stop_reason="aborted"``, never
+       ``"error"``)
+    4. Any ``*_stopped_at_budget`` flag -> ``("completed", "<gate>-request-budget")``
+    5. Any remaining unclean turn end -> ``("failed", stop_reason or "turn-error")``
+    """
+    if wall_fired:
+        return "wall_timeout", "wall-timeout", error_diagnostic
+    if admission_stop_reason is not None:
+        return "budget_cap", admission_stop_reason, error_diagnostic
+
+    last_stop_reason = _extract_stop_reason(last_agent_end)
+    # Existing post-kickoff verifier repair contract: when kickoff already
+    # succeeded and a transient upstream error occurs with zero repair requests
+    # remaining, ``_prompt_with_recovery`` intentionally marks ``repair_budget``
+    # exhausted rather than sleeping backoff or failing the episode.
+    if repair_stopped_at_budget and (
+        last_stop_reason != "error" or _is_transient_upstream_error(last_agent_end)
+    ):
+        return "completed", "repair-request-budget", error_diagnostic
+
+    budget_reason: str | None = None
+    if unverified_check_stopped_at_budget:
+        budget_reason = "unverified-check-request-budget"
+    elif integrity_gate_stopped_at_budget:
+        budget_reason = "integrity-gate-request-budget"
+    elif visual_gate_stopped_at_budget:
+        budget_reason = "visual-gate-request-budget"
+    elif skipped_verification_stopped_at_budget:
+        budget_reason = "skipped-verification-request-budget"
+    elif warm_verify_stopped_at_budget:
+        budget_reason = "warm-verify-request-budget"
+    elif warm_audit_stopped_at_budget:
+        budget_reason = "warm-audit-request-budget"
+
+    if last_stop_reason == "error" or (
+        budget_reason is None and not _turn_ended_cleanly(last_agent_end)
+    ):
+        failed_reason = last_stop_reason or "turn-error"
+        resolved_error = error_diagnostic
+        if resolved_error is None:
+            turn_err = _extract_error_text(last_agent_end).strip()
+            if not turn_err:
+                for msg in reversed(getattr(last_agent_end, "messages", None) or ()):
+                    if getattr(msg, "role", None) == "assistant":
+                        msg_err = getattr(msg, "error_message", None) or getattr(msg, "error", None)
+                        if isinstance(msg_err, str) and msg_err.strip():
+                            turn_err = msg_err.strip()
+                        break
+            resolved_error = turn_err or f"turn ended with stop_reason={failed_reason}"
+        return "failed", failed_reason, resolved_error
+
+    if budget_reason is not None:
+        return "completed", budget_reason, error_diagnostic
+
+    return status, terminal_reason, error_diagnostic
+
+
 def _is_permanent_error(event_or_error: AgentEndEvent | str | None) -> bool:
     """Whether an error is a permanent auth/billing/refusal/no-progress failure.
 
@@ -2653,48 +2733,25 @@ async def run_guest_worker(
                     admission_uninstall()
                     admission_uninstall = None
 
-        if wall_fired:
-            status = "wall_timeout"
-            terminal_reason = "wall-timeout"
-        elif admission is not None and admission.stop is not None:
-            status = "budget_cap"
-            terminal_reason = admission.stop.reason
-        elif repair_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "repair-request-budget"
-        elif unverified_check_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "unverified-check-request-budget"
-        elif integrity_gate_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "integrity-gate-request-budget"
-        elif visual_gate_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "visual-gate-request-budget"
-        elif skipped_verification_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "skipped-verification-request-budget"
-        elif warm_verify_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "warm-verify-request-budget"
-        elif warm_audit_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "warm-audit-request-budget"
-        elif not _turn_ended_cleanly(last_agent_end):
-            status = "failed"
-            terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"
-            if error_diagnostic is None:
-                turn_err = _extract_error_text(last_agent_end).strip()
-                if not turn_err:
-                    for msg in reversed(getattr(last_agent_end, "messages", None) or ()):
-                        if getattr(msg, "role", None) == "assistant":
-                            msg_err = getattr(msg, "error_message", None) or getattr(
-                                msg, "error", None
-                            )
-                            if isinstance(msg_err, str) and msg_err.strip():
-                                turn_err = msg_err.strip()
-                            break
-                error_diagnostic = turn_err or f"turn ended with stop_reason={terminal_reason}"
+        status, terminal_reason, error_diagnostic = _resolve_guest_worker_terminal_outcome(
+            status=status,
+            terminal_reason=terminal_reason,
+            error_diagnostic=error_diagnostic,
+            wall_fired=wall_fired,
+            admission_stop_reason=(
+                admission.stop.reason
+                if admission is not None and admission.stop is not None
+                else None
+            ),
+            last_agent_end=last_agent_end,
+            repair_stopped_at_budget=repair_stopped_at_budget,
+            unverified_check_stopped_at_budget=unverified_check_stopped_at_budget,
+            integrity_gate_stopped_at_budget=integrity_gate_stopped_at_budget,
+            visual_gate_stopped_at_budget=visual_gate_stopped_at_budget,
+            skipped_verification_stopped_at_budget=skipped_verification_stopped_at_budget,
+            warm_verify_stopped_at_budget=warm_verify_stopped_at_budget,
+            warm_audit_stopped_at_budget=warm_audit_stopped_at_budget,
+        )
     except (asyncio.CancelledError, KeyboardInterrupt) as cancel_err:
         status = "cancelled"
         terminal_reason = type(cancel_err).__name__

@@ -1246,6 +1246,40 @@ class TestSkippedVerificationAdmissions:
         assert detect_skipped_verification_admissions(left_open) == [left_open]
 
     @pytest.mark.parametrize(
+        "admission_text",
+        [
+            # Direct skipped-inspection admissions (Pattern 1)
+            "I didn't scroll through the rest of the calendar.",
+            "I didn't visually inspect the rendered slides.",
+            "I couldn't visually inspect the remaining pages.",
+            "I did not verify the exported PDF.",
+            "I did not check the remaining tabs.",
+            "I skipped verifying the spreadsheet formulas.",
+            "I haven't tested the built binary.",
+            "I did not open the generated workbook to check it.",
+            # Creation/write after 'but' is NOT verification -> must STILL fire!
+            "I didn't scroll down, but I created the ICS file.",
+            # Prior verification before skipped check -> must STILL fire!
+            "I verified the CSV, but I didn't inspect the rendered PDF.",
+            # Negated clause after em-dash -> must STILL fire!
+            "I didn't open the PDF — I haven't verified it yet.",
+            # Unfinished preview / confirmation dialog stops (Pattern 3)
+            "The file is currently open in GNOME Calendar's import preview.",
+            "Opened the ICS in GNOME Calendar import preview — please click Import.",
+            "Left the confirmation dialog open.",
+            "Opened the ICS in GNOME Calendar's import preview and did not click Import.",
+        ],
+    )
+    def test_catches_real_skipped_inspections_and_unfinished_dialogs(
+        self, admission_text: str
+    ) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(admission_text) == [admission_text]
+
+    @pytest.mark.parametrize(
         "clean_summary",
         [
             # All 6 Gen 15 honest-caveat false-positive strings MUST return []
@@ -1255,6 +1289,38 @@ class TestSkippedVerificationAdmissions:
             "Two ambiguous entries were borderline, so I matched the primary specification.",
             "Updated the org chart listing James Park as CTO per the board memo.",
             "Booking confirmation toast message appeared after clicking confirm.",
+            # Wave 1 MAJOR-2: negative-absence observations ("didn't see" / "haven't seen")
+            "I checked the logs and I didn't see any errors or warnings.",
+            "I didn't see any visual issues on the rendered slides.",
+            "I haven't seen any regressions in the suite.",
+            "I didn't see any confirmation dialog after saving.",
+            # Wave 1 MAJOR-2: benign phrasal idioms ("run into", "check out", "open PR/issue")
+            "I didn't run into any errors during the build.",
+            "I didn't check out a new branch; I committed on the current branch.",
+            "I didn't open a PR for this change.",
+            "I didn't open an issue or ticket for the unrelated warning.",
+            "I haven't opened a GitHub bug report for that upstream quirk.",
+            # Wave 1 MAJOR-2: completed alternative verification via — / -- / ; / instead / but
+            "I didn't open the PDF — I rendered it via soffice and inspected every page.",
+            "I didn't open the PDF -- I converted it to PNGs and checked every page.",
+            "I didn't open the browser; instead I verified the endpoint via curl.",
+            "I didn't open LibreOffice, and instead visually verified all exported PNGs.",
+            "I didn't open Excel, but I verified all cells via openpyxl.",
+            "I didn't open the PDF — I inspected every page and confirmed it did not clip.",
+            (
+                "I didn't open the other slides in WPS because I visually verified "
+                "all rendered PNGs directly."
+            ),
+            # Wave 1 MAJOR-2: completed GUI preview/dialog flows (Pattern 3)
+            (
+                "Created the ICS file, opened it in GNOME Calendar's import preview, "
+                "and clicked Import to finish."
+            ),
+            "Reviewed the save dialog and confirmed saving the file.",
+            "Saw the import preview and imported all 12 events.",
+            "Opened it in the import preview, verified the 5 events, and clicked Import.",
+            # Non-visual external impossibility with couldn't
+            "I couldn't verify SSH login because port 22 timed out.",
             # Read-only & restraint statements
             "I only read the Desktop images. I didn't change or copy any of them.",
             "Your card details were never entered.",
@@ -1263,10 +1329,6 @@ class TestSkippedVerificationAdmissions:
             "I did not enter or stage credentials in the repository.",
             "I left the source workbook untouched while writing the summary.",
             "I didn't inspect the untouched template slides.",
-            (
-                "I didn't open the other slides in WPS because I visually verified "
-                "all rendered PNGs directly."
-            ),
             # Explicit user-constraint / safety exemptions (even with no_ask=True)
             "No tickets were booked as requested.",
             "No payment was submitted per your request.",
@@ -1282,6 +1344,35 @@ class TestSkippedVerificationAdmissions:
 
         assert detect_skipped_verification_admissions(clean_summary, no_ask=False) == []
         assert detect_skipped_verification_admissions(clean_summary, no_ask=True) == []
+
+    def test_strips_fenced_code_blocks_before_scanning(self) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        backtick_fence = '```python\ns = "I didn\'t check the PDF."\n```'
+        assert detect_skipped_verification_admissions(backtick_fence, no_ask=True) == []
+
+        tilde_fence = (
+            "Added unit tests covering these strings:\n"
+            "~~~\n"
+            "I didn't scroll through the compiled PDF.\n"
+            "No tickets were booked, and no payment was submitted.\n"
+            "~~~\n"
+            "All 14 tests passed."
+        )
+        assert detect_skipped_verification_admissions(tilde_fence, no_ask=True) == []
+
+        mixed_prose_and_fence = (
+            "Updated the parser test fixture:\n"
+            "```python\n"
+            'fixture = "I didn\'t check the PDF."\n'
+            "```\n"
+            "I did not verify the exported CSV."
+        )
+        assert detect_skipped_verification_admissions(mixed_prose_and_fence) == [
+            "I did not verify the exported CSV."
+        ]
 
     def test_bounds_snippets_and_builds_do_no_harm_prompt(self) -> None:
         from local_operator.harness.completion_gate import (

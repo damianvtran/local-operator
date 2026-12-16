@@ -21802,18 +21802,22 @@ class Session:
         return bool(CAPABILITY_CLASS_FLAGS["has_workspace"] & held)
 
     def _is_no_ask_session(self) -> bool:
-        """Whether this session has no interactive user-clarification channel.
+        """Whether this session has no interactive human chat/clarification channel.
 
-        True when neither an ask handler nor an ``ask`` / ``*_ask_user`` tool
-        (such as ``mcp__desktop_ask_user``) is available in this session.
+        Mirrors :data:`local_operator.prompts_api.TOOL_GATED_PROSE_FLAGS["has_ask"]`
+        (native ``"ask"`` tool) plus interactive ``self._ask_user`` callbacks so
+        TUI/Desktop/Web sessions evaluate ``False`` (never forcing real checkout
+        when a human can reply in chat), while headless single-shot
+        ``guest_worker`` sessions evaluate ``True`` even when ``ask_dir`` mounts
+        ``mcp__desktop_ask_user`` (where ending the turn terminates the episode
+        with no turn-2 human reply loop).
         """
         if self._ask_user is not None:
             return False
-        for tool in self._tools:
-            name = str(getattr(tool, "name", "") or "").strip().lower()
-            if name in {"ask", "ask_user"} or name.endswith("_ask_user"):
-                return False
-        return True
+        from local_operator.prompts_api import TOOL_GATED_PROSE_FLAGS
+
+        held = {str(getattr(tool, "name", "") or "").strip().lower() for tool in self._tools}
+        return not bool(TOOL_GATED_PROSE_FLAGS["has_ask"] & held)
 
     @property
     def completion_verification_mode(self) -> Literal["off", "auto", "on"]:
@@ -39094,6 +39098,7 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -39123,6 +39128,10 @@ class Session:
             return []
         raw_seqs = getattr(ledger, "mutated_file_seqs", None)
         mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
+        raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
+        explicit_write_file_seqs: Mapping[str, int] = (
+            raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
         last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
         last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
 
@@ -39152,10 +39161,19 @@ class Session:
                 if st.st_size <= 0:
                     continue
                 # If on-disk mtime has not advanced since the last successful
-                # image-returning tool call, a conservatively-mutating command
-                # (e.g. ``python verify.py file.xlsx`` after a GUI Ctrl+S +
-                # screenshot) did not modify the file — skip cleanly.
-                if last_img_ns > 0 and st.st_mtime_ns <= last_img_ns:
+                # image-returning tool call AND no direct write tool/sink ran
+                # for this path after that visual inspection, a conservatively-
+                # mutating command (e.g. ``python verify.py file.xlsx`` after a
+                # GUI Ctrl+S + screenshot) did not modify the file — skip cleanly.
+                # Requiring ``direct_write_seq <= last_img_seq`` closes the
+                # 1s-coarse-mtime / same-4ms-tick race where an explicit write
+                # immediately after a screenshot has ``st_mtime_ns <= last_img_ns``.
+                direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                if (
+                    last_img_ns > 0
+                    and st.st_mtime_ns <= last_img_ns
+                    and (direct_write_seq is None or int(direct_write_seq) <= last_img_seq)
+                ):
                     continue
                 real_key = os.path.realpath(str(resolved))
             except OSError:
@@ -39333,8 +39351,8 @@ class Session:
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy == "deterministic":
-            # Deterministic strategy runs strictly machine-verified local gates
-            # (Steps 2.25 + 2.30) with zero prose-regex continuations.
+            # Deterministic strategy runs the local precision gates (Steps 2.25
+            # + 2.30 + 2.45) rather than the broader Step 2.5 caveat fixer.
             return []
         if not self.has_workspace_tools():
             return []
@@ -40275,7 +40293,9 @@ class Session:
         budgets (or issue Step 2.75's 1-time zero-tool nudge), then todos
         (Step 1), projects (Step 2), deterministic artifact integrity +
         structural diff + git secret gate (Step 2.25), post-mutation visual
-        inspection gate (Step 2.30), warm self-confession auto-fix (Step 2.5),
+        inspection gate (Step 2.30), laser-precision skipped-verification gate
+        (Step 2.45 under ``strategy == "deterministic"``), warm self-confession
+        auto-fix (Step 2.5),
         adaptive warm adversarial verification (Step 2.75 when
         ``strategy == "verified"``), then Step 3 fresh-context completion
         verification (only for ``strategy in ("finisher", "critic")``).

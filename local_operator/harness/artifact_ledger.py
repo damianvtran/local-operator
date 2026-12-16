@@ -3140,11 +3140,12 @@ class ExecutionArtifactLedger:
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
         # Monotonic tool-execution sequence, last image-inspection timestamp,
-        # and per-path explicit mutation sequence for Step 2.30 visual gating.
+        # and per-path explicit mutation/direct-write sequences for Step 2.30.
         self._step_seq: int = 0
         self._last_image_inspection_seq: int = 0
         self._last_image_inspection_ns: int = 0
         self._mutated_file_seqs: dict[str, int] = {}
+        self._explicit_write_file_seqs: dict[str, int] = {}
         self._mutated_file_mtimes: dict[str, int] = {}
 
     @staticmethod
@@ -3271,6 +3272,18 @@ class ExecutionArtifactLedger:
     def mutated_file_seqs(self) -> dict[str, int]:
         """Read-only copy of per-path step sequences for explicitly mutated files."""
         return dict(self._mutated_file_seqs)
+
+    @property
+    def explicit_write_file_seqs(self) -> dict[str, int]:
+        """Read-only copy of per-path step sequences for direct write tools/sinks.
+
+        Updated only on non-error explicit file-mutation tools (``write``,
+        ``edit``, ``generate_image``, etc.) and direct ``bash``/``eval`` write
+        targets, never on conservative read-only script invocations referencing
+        an already-tracked file. Used by Step 2.30 to defeat 1s-coarse-mtime /
+        same-tick races without false-positiving on ``python verify.py`` runs.
+        """
+        return dict(self._explicit_write_file_seqs)
 
     @property
     def referenced_urls(self) -> tuple[str, ...]:
@@ -3440,6 +3453,7 @@ class ExecutionArtifactLedger:
         secrets: Sequence[str] = (),
         explicit: bool = False,
         step_seq: int | None = None,
+        direct_write_seq: int | None = None,
         mtime_ns: int | None = None,
     ) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -3477,6 +3491,8 @@ class ExecutionArtifactLedger:
                     pass
             if step_seq is not None and step_seq > 0:
                 self._mutated_file_seqs[cleaned] = step_seq
+            if direct_write_seq is not None and direct_write_seq > 0:
+                self._explicit_write_file_seqs[cleaned] = direct_write_seq
             if mtime_ns is not None:
                 prev_mtime = self._mutated_file_mtimes.get(cleaned, -1)
                 if mtime_ns > prev_mtime:
@@ -3554,23 +3570,25 @@ class ExecutionArtifactLedger:
             # bumping ``mutated_file_seqs`` (avoiding Step 2.30 false positives
             # after an external GUI Ctrl+S save following visual inspection).
             record_seq: int | None = None
+            direct_write_seq: int | None = None
             if not is_error:
                 prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
                 mtime_advanced = mtime_ns is not None and (
                     prev_mtime is None or mtime_ns > prev_mtime
                 )
-                if (is_write_target and is_mutating_call) or (
-                    modified_this_turn
-                    and (
-                        scrubbed_norm not in self._mutated_file_seqs
-                        or (mtime_advanced and (is_mutating_call or is_write_target))
-                    )
+                if is_write_target and is_mutating_call:
+                    record_seq = self._step_seq
+                    direct_write_seq = self._step_seq
+                elif modified_this_turn and (
+                    scrubbed_norm not in self._mutated_file_seqs
+                    or (mtime_advanced and (is_mutating_call or is_write_target))
                 ):
                     record_seq = self._step_seq
             self._add_mutated_file(
                 cleaned,
                 explicit=True,
                 step_seq=record_seq,
+                direct_write_seq=direct_write_seq,
                 mtime_ns=mtime_ns,
             )
             return
@@ -3642,12 +3660,22 @@ class ExecutionArtifactLedger:
                 self._file_mutation_count += 1
                 canonical = detail_map.get("path")
                 if isinstance(canonical, str) and canonical.strip():
-                    self._add_mutated_file(canonical, explicit=True, step_seq=self._step_seq)
+                    self._add_mutated_file(
+                        canonical,
+                        explicit=True,
+                        step_seq=self._step_seq,
+                        direct_write_seq=self._step_seq,
+                    )
                 else:
                     for key in ("path", "file_path", "output_path", "target_path", "destination"):
                         val = arguments.get(key)
                         if isinstance(val, str) and val.strip():
-                            self._add_mutated_file(val, explicit=True, step_seq=self._step_seq)
+                            self._add_mutated_file(
+                                val,
+                                explicit=True,
+                                step_seq=self._step_seq,
+                                direct_write_seq=self._step_seq,
+                            )
             return
 
         # 3) Shell execution (``bash`` / ``shell``).
