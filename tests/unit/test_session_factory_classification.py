@@ -1041,6 +1041,62 @@ async def test_a_late_answer_is_delivered_once_and_only_when_it_exists() -> None
 
 
 @pytest.mark.asyncio
+async def test_roster_that_finishes_past_admission_cannot_enter_the_service(monkeypatch, caplog):
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    calls = []
+
+    class Classifier:
+        vertex_hint_enabled = False
+        timeout_s = 1.5
+
+        async def provider_available(self):
+            return True
+
+        async def recommend_resources(self, request, **kwargs):
+            calls.append(request)
+
+    async def late_roster(hooks, query):
+        # Simulate the worker completion winning the event-loop scheduling
+        # race against cancellation. No actual sleep or machine-speed bound.
+        monkeypatch.setattr(loop, "time", lambda: clock() + 2)
+        return session_factory._classification_request(hooks, query)
+
+    monkeypatch.setattr(session_factory, "_classification_request_async", late_roster)
+    hooks = _hooks(classifier=Classifier())
+    result = await session_factory._classification_recommendation(hooks, "private-text")
+    assert result is None and not calls
+    assert "phase=preflight stage=roster elapsed_ms=" in caplog.text
+    assert "private-text" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cold_roster_reads_one_project_page_and_still_detects_changes(tmp_path, monkeypatch):
+    from local_operator.projects import ProjectEdit, ProjectRegistry
+
+    writer = ProjectRegistry(tmp_path)
+    writer.create_project(ProjectEdit(name="first-project"))
+    registry = ProjectRegistry(tmp_path, lazy=True)
+    scans = []
+    scan = registry._row_files
+
+    def count():
+        scans.append(True)
+        return scan()
+
+    monkeypatch.setattr(registry, "_row_files", count)
+    hooks = _hooks(projects=registry)
+    first = await session_factory._classification_request_async(hooks, "first")
+    assert "first-project" in {c.name for c in first.candidates}
+    assert len(scans) == 1 and not registry._loaded
+    warm = await session_factory._classification_request_async(hooks, "second")
+    assert warm.candidates is first.candidates and len(scans) == 2
+    writer.create_project(ProjectEdit(name="second-project"))
+    changed = await session_factory._classification_request_async(hooks, "third")
+    assert "second-project" in {c.name for c in changed.candidates}
+
+
+@pytest.mark.asyncio
 async def test_the_breaker_counts_the_vendor_deadline_once_per_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

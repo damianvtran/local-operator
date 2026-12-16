@@ -2455,6 +2455,8 @@ class _RecommendationRequest:
     context: str | None
     candidates: tuple[_ClassificationCandidate, ...]
     max_recommendations: int
+    # Diagnostic clock only, never part of the wire request or the cache key.
+    admitted_at: float | None = None
 
 
 def _registered_agent_hints(agent_registry: AgentRegistry) -> list[Skill]:
@@ -3356,6 +3358,10 @@ def _project_roster_rows_for_registry(registry: Any) -> list[_ClassificationCand
     except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
         logger.debug("classification: project roster read failed", exc_info=True)
         return []
+    return _project_candidates(projects)
+
+
+def _project_candidates(projects: Sequence[Any]) -> list[_ClassificationCandidate]:
     ordered = sorted(projects, key=lambda project: (-project.updated_at, project.name.casefold()))
     rows: list[_ClassificationCandidate] = []
     for project in ordered[:_PROJECT_ROSTER_LIMIT]:
@@ -3438,7 +3444,21 @@ def _prefetch_roster_io(
         skill_config_dir=skill_config_dir,
         world_root=world_root,
     )
-    projects_fp = _projects_fingerprint_for_registry(registry)
+    # A cold roster always needs the rows. Share its bounded project read
+    # with the fingerprint, but don't rebuild candidates on a warm cache hit.
+    project_rows = None
+    snapshot = getattr(registry, "project_roster_snapshot", None)
+    if not has_cached_roster and callable(snapshot):
+        try:
+            projects_fp, projects = cast(
+                tuple[tuple[int, float], list[Any]], snapshot(_PROJECT_ROSTER_LIMIT)
+            )
+            project_rows = tuple(_project_candidates(projects))
+        except Exception:  # noqa: BLE001 — an unreadable store must not fail the roster
+            logger.debug("classification: project snapshot failed", exc_info=True)
+            projects_fp, project_rows = None, ()
+    else:
+        projects_fp = _projects_fingerprint_for_registry(registry)
     expected_key: tuple[Any, ...] = (
         index,
         known_skills_len,
@@ -3467,7 +3487,8 @@ def _prefetch_roster_io(
             skill_config_dir=skill_config_dir,
             world_root=world_root,
         )
-    project_rows = tuple(_project_roster_rows_for_registry(registry))
+    if project_rows is None:
+        project_rows = tuple(_project_roster_rows_for_registry(registry))
     return _PrefetchedRosterIO(
         skill_roots=skill_roots,
         skill_config_dir=skill_config_dir,
@@ -3736,26 +3757,42 @@ async def _classification_recommendation(
     loop = asyncio.get_running_loop()
     # False still identifies the shipped routing seam: a tripped Vertex
     # breaker must not disable the foreground's Radient takeover fence.
+    admitted = loop.time()
     deadline = (
-        loop.time() + _classification_deadline_s(service)
-        if isinstance(vertex_enabled, bool)
-        else None
+        admitted + _classification_deadline_s(service) if isinstance(vertex_enabled, bool) else None
     )
+
+    def preflight_timeout(stage: str) -> None:
+        logger.warning(
+            "classification: timed out purpose=suggestions phase=preflight "
+            "stage=%s elapsed_ms=%.0f",
+            stage,
+            (loop.time() - admitted) * 1000,
+        )
 
     async def _recommend(*, vertex: bool = False) -> Any:
         if deadline is not None and loop.time() >= deadline:
+            preflight_timeout("roster")
             return None
         try:
-            # Prefetch disk/registry inputs off the event loop while keeping all
-            # ``_KnowledgeHooks`` reads and mutations on the event-loop thread.
-            request = await _classification_request_async(hooks, query)
+            # Expiry abandons only the worker's immutable result. No worker
+            # mutates hooks, and a late result must not start a vendor attempt.
+            async with asyncio.timeout_at(deadline):
+                request = await _classification_request_async(hooks, query)
+        except TimeoutError:
+            preflight_timeout("roster")
+            return None
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None
         if deadline is None:
             return await _classification_call(service, request)
+        # Synchronous candidate selection can outrun the timeout callback.
+        if loop.time() >= deadline:
+            preflight_timeout("roster")
+            return None
         recommendation = await service.recommend_resources(
-            request, automatic=vertex, deadline=deadline
+            replace(request, admitted_at=admitted), automatic=vertex, deadline=deadline
         )
         _log_classification_cost(recommendation)
         return recommendation
@@ -3771,10 +3808,12 @@ async def _classification_recommendation(
                         available = True
             except TimeoutError:
                 # No vendor attempt started; do not count discovery against its breaker.
+                preflight_timeout("probe")
                 return None
             if deadline is not None and loop.time() >= deadline:
                 # A worker can finish as the timeout callback becomes runnable.
                 # Neither a native hit nor a miss can start a new clock then.
+                preflight_timeout("probe")
                 return None
             if not available:
                 if vertex_enabled is True:
@@ -3809,8 +3848,9 @@ async def _classification_recommendation(
         # (review round 3, N1).
         logger.info(
             "classification: no recommendation within %.0f ms; the turn continues without "
-            "one (a late answer is only useful on a later step of the same task)",
+            "one (a late answer is only useful on a later step of the same task); elapsed_ms=%.0f",
             wait_s * 1000,
+            (loop.time() - admitted) * 1000,
         )
         return None
     except asyncio.CancelledError:
@@ -4569,9 +4609,8 @@ def _log_classification_cost(recommendation: Any) -> None:
     """
     vendor = getattr(recommendation, "vendor", None)
     if not vendor:
-        # No leg answered, so nothing was spent; the skip reason is the useful
-        # line and it is logged at debug because it is the ordinary state of a
-        # machine with no decision credential.
+        # No answer is not proof of no charge: a lost POST's receipt is
+        # unknown. Only the metered leg can distinguish that from no send.
         logger.debug(
             "classification: no recommendation (skipped=%s)",
             getattr(recommendation, "skipped", None),
@@ -4580,7 +4619,8 @@ def _log_classification_cost(recommendation: Any) -> None:
     cost = getattr(recommendation, "cost_usd", None)
     latency = getattr(recommendation, "latency_s", 0.0)
     logger.info(
-        "classification: vendor=%s model=%s tokens=%s/%s cost=%s latency=%.3fs resources=%d",
+        "classification: vendor=%s model=%s tokens=%s/%s cost=%s latency=%.3fs resources=%d "
+        "purpose=suggestions",
         vendor,
         getattr(recommendation, "model", "-"),
         _token_count(getattr(recommendation, "input_tokens", None)),

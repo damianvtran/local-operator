@@ -224,6 +224,10 @@ class DecisionResponse:
     #: constructors keep working unchanged.
     cost_model: str | None = None
     latency_s: float = 0.0
+    #: Radient receipt provenance, distinct from the client attempt id. A
+    #: missing receipt says nothing about whether a POST was charged.
+    usage_record_id: str = ""
+    price_version: str = ""
 
 
 @runtime_checkable
