@@ -8,9 +8,13 @@ import httpx
 import pytest
 
 from local_operator.classification.gemini import MODEL
-from local_operator.classification.recommend import RecommendationRequest
+from local_operator.classification.recommend import (
+    RecommendationRequest,
+    build_questions,
+)
 from local_operator.classification.service import ClassificationService
 from local_operator.classification.types import Question
+from local_operator.classification.vendors import questions_payload
 from local_operator.network.credentials.store import MeshAwareAuthStore
 from local_operator.providers.auth_store import OAUTH_REFRESH_SKEW_MS, AuthStore
 from tests.unit.classification.support import candidate, store_row
@@ -19,6 +23,7 @@ pytestmark = pytest.mark.asyncio
 VERTEX = "aiplatform.googleapis.com"
 STUDIO = "generativelanguage.googleapis.com"
 RADIENT = "api.radienthq.com"
+ROUTE = "X-Radient-Decision-Route"
 TYPESAFE = "api.typesafe.ai"
 CHECK = Question("action", "noul", "Change?", {"true": "Modify it", "false": "Just look"})
 HINT = RecommendationRequest("find apple", None, [candidate("orchard")])
@@ -131,6 +136,145 @@ async def test_vertex_native_hints_and_typed_answers(
         assert [(r.provider, r.model, r.funding, r.amount_micro) for r in rows] == [
             ("google-vertex", MODEL, "usage_based", None)
         ] * 3
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize(
+    "automatic,echo,receipt,expected",
+    [
+        (
+            False,
+            MODEL,
+            {"model": MODEL, "basis": "billed", "amount_usd": 0.0001},
+            (MODEL, "billed", 100),
+        ),
+        (
+            True,
+            "jev-1.13.0",
+            {"model": "jev-1.13", "basis": "quote", "amount_usd": 0.000042},
+            ("jev-1.13", "estimated", 42),
+        ),
+        (None, MODEL, None, (MODEL, "not_tracked", None)),
+        (None, "jev-1.13.0", None, ("jev-1.13", "not_tracked", None)),
+    ],
+)
+async def test_radient_suggestion_retries_preserve_route_and_actual_spend(
+    manager, auth, automatic, echo, receipt, expected
+):
+    auth.upsert_credential("radient", LOGIN)
+    auth.upsert_credential("google-vertex", CLOUD)
+    seen, rows = [], []
+    payload = {
+        "model": echo,
+        "answers": {"recommend_skill": PICK},
+        "usage": {"input_tokens": 1000, "output_tokens": 0},
+    }
+    if receipt:
+        payload["cost"] = {"v": 1, **receipt}
+
+    def transport(req):
+        seen.append(req)
+        if len(seen) <= 2:
+            return httpx.Response(401 if len(seen) == 1 else 403)
+        return httpx.Response(200, json=payload)
+
+    subject = service(manager, auth, transport)
+    subject.bind_spend_sink(rows.append)
+    try:
+        hint = await subject.recommend_resources(HINT, automatic=automatic)
+        assert hint.vendor == "radient" and hint.resources == tuple(HINT.candidates)
+        assert (hint.input_tokens, hint.output_tokens) == (1000, 0)
+        (row,) = rows
+        assert (row.model, row.billing_basis, row.amount_micro) == expected
+        assert (row.provider, row.units) == ("radient", 3)
+        assert len(seen) == 3
+        questions = build_questions(HINT.candidates).questions
+        state = {"request": "find apple", "candidates": {"skills": ["orchard: does a thing"]}}
+        for req in seen:
+            assert req.url == "https://api.radienthq.com/v1/decisions"
+            assert req.headers.get_list(ROUTE) == ["resource-suggestions-v1"]
+            assert json.loads(req.content) == {
+                "state": state,
+                "questions": questions_payload(questions),
+            }
+
+        # Even the very same choice on the now-warm client is a typed call.
+        answer = await subject.decide(state=json.dumps(state), question=questions[0])
+        assert answer and answer.value == "orchard" and len(seen) == 4
+        assert ROUTE not in seen[-1].headers
+        assert json.loads(seen[-1].content)["model"] == "jev-1.13"
+    finally:
+        await subject.aclose()
+
+
+@pytest.mark.parametrize(
+    "settings,hint,model",
+    [
+        ({"vendor": "radient"}, HINT, "jev-1.13"),
+        ({"model": "jev-1.13"}, HINT, "jev-1.13"),
+        ({"model": "custom"}, HINT, "custom"),
+        ({"maxStateChars": 32}, HINT, "jev-1.13"),  # ladder dropped the roster
+        (
+            {},
+            RecommendationRequest("find apple", None, [candidate(" ", description="")]),
+            "jev-1.13",
+        ),
+        ({"auto": False}, HINT, None),
+    ],
+)
+async def test_radient_pins_and_ineligible_states_do_not_opt_in(manager, settings, hint, model):
+    seen = []
+
+    def transport(req):
+        seen.append(req)
+        return answered(recommend_skill={"type": "choice", "choice": "none"})
+
+    subject = service(manager, None, transport, classification=settings)
+    try:
+        result = await subject.recommend_resources(hint)
+        if model is None:
+            assert result.skipped == "disabled" and not seen
+        else:
+            assert result.vendor == "radient"
+            (req,) = seen
+            assert ROUTE not in req.headers
+            assert json.loads(req.content)["model"] == model
+    finally:
+        await subject.aclose()
+
+
+async def test_only_radient_gets_the_route_when_a_suggestion_falls_through(manager, auth):
+    auth.upsert_credential("google-vertex", CLOUD)
+    auth.upsert_credential("google", LOGIN)
+    seen = []
+
+    def transport(req):
+        seen.append((req.url.host, req.headers.get(ROUTE), json.loads(req.content)))
+        if req.url.host == RADIENT:
+            return httpx.Response(307, headers={"location": "https://elsewhere.invalid/"})
+        if req.url.host == "openrouter.ai":
+            return answered(recommend_skill=PICK)
+        return httpx.Response(503)
+
+    subject = service(manager, auth, transport)
+    try:
+        roster = [
+            candidate("orchard", kind=k) for k in ("skill", "guide", "mcp", "tool", "project")
+        ]
+        request = RecommendationRequest("find apple", "fruit", roster)
+        hint = await subject.recommend_resources(request, automatic=False)
+        assert hint.vendor == "openrouter"
+        assert seen[0][2]["state"]["context"] == "fruit"
+        assert set(seen[0][2]["questions"]) == {f"recommend_{item.kind}" for item in roster}
+        assert [(host, header, body.get("model")) for host, header, body in seen] == [
+            (RADIENT, "resource-suggestions-v1", None),
+            (VERTEX, None, MODEL),
+            (STUDIO, None, MODEL),
+            (TYPESAFE, None, "jev-1.13.0"),
+            ("openrouter.ai", None, "typesafe/jev-1.13"),
+        ]
+        assert seen[-1][2] == {**seen[0][2], "model": "typesafe/jev-1.13"}
     finally:
         await subject.aclose()
 
