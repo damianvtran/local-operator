@@ -76,6 +76,10 @@ from local_operator.guardrails.judge import (
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.resolve import CallReview, ordinary_forwarder
 from local_operator.guardrails.rules import Rule, call_text, load_rules
+from local_operator.guardrails.secret_transform import (
+    SECRET_TRANSFORM_RULE,
+    check_secret_transform_leak,
+)
 from local_operator.guardrails.verb_guard import (
     IRREVERSIBLE_VERB_MISMATCH_RULE,
     check_irreversible_python_verb_mismatch,
@@ -3566,6 +3570,20 @@ async def _check_tool_call(
                         rule=PRE_PUSH_SECRET_LEAK_RULE,
                         risk="critical",
                     )
+            # Built-in secret-to-transform/print guardrail: blocks fail-open
+            # text transforms (`sed`, `awk`, `cut`, `tr`, parameter slicing, etc.)
+            # and capture-then-print sinks on external/stored secrets before
+            # execution, regardless of `settings.enabled` or approval mode.
+            transform_hit = check_secret_transform_leak(raw_cmd)
+            if transform_hit is not None:
+                refusal_text, transform_targets = transform_hit
+                _journal(SECRET_TRANSFORM_RULE, "high", "block", 0.0, transform_targets)
+                return GuardOutcome(
+                    blocked=True,
+                    text=refusal_text,
+                    rule=SECRET_TRANSFORM_RULE,
+                    risk="high",
+                )
             # Built-in irreversible-verb mismatch guardrail: refuses only when
             # the active user request asked for the paired reversible verb
             # without requesting an irreversible delete/terminate/destroy/drop.

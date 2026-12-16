@@ -31,6 +31,7 @@ from typing import Any
 from local_operator.procstate import O_BINARY
 from local_operator.secrets.access import open_store, retrieve_secret, session_id
 from local_operator.secrets.errors import BrokerIncompatible, SecretStoreError
+from local_operator.secrets.inspect import inspect_stdin_cli
 from local_operator.secrets.keys import DIR_MODE, FILE_MODE, key_mode, secrets_dir
 from local_operator.secrets.store import SecretRecord, secret_class
 
@@ -62,7 +63,7 @@ def dispatch(args: argparse.Namespace) -> int:
     if command is None:
         _err(
             "usage: lop secret "
-            "{get,set,update,list,describe,rm,rotate,status,audit,file,run,migrate-env}"
+            "{get,set,update,list,describe,inspect,rm,rotate,status,audit,file,run,migrate-env}"
         )
         return 2
 
@@ -72,6 +73,7 @@ def dispatch(args: argparse.Namespace) -> int:
         "update": _update,
         "list": _list,
         "describe": _describe,
+        "inspect": _cmd_inspect,
         "rm": _remove,
         "delete": _remove,
         "rotate": _rotate,
@@ -584,6 +586,33 @@ def _describe(args: argparse.Namespace) -> int:
         print(f"length       {length} bytes")
     if args.fingerprint:
         print(f"fingerprint  {fingerprint}")
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    """Inspect a secret's structure without printing its raw bytes.
+
+    When ``name`` is omitted, falls back to the offline stdin inspector. When
+    ``name`` is provided, opens the store under default ``role="agent"`` (so
+    ``LOP_PROVIDER_*`` secrets are refused identically to ``describe``) and
+    renders the value-free :class:`InspectReport`.
+    """
+    if not getattr(args, "name", None):
+        return inspect_stdin_cli(args)
+
+    store = open_store()
+    fmt = getattr(args, "format", "auto") or "auto"
+    with_fingerprint = bool(getattr(args, "fingerprint", False))
+    record, report, fingerprint = store.inspect_value(
+        args.name,
+        fmt=fmt,
+        with_fingerprint=with_fingerprint,
+        session_id=session_id(),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(fingerprint=fingerprint, name=record.name), indent=2))
+        return 0
+    print(report.render_text(fingerprint=fingerprint, name=record.name))
     return 0
 
 

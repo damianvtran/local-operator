@@ -4227,11 +4227,15 @@ class _ShellAnalyzer:
                 )
                 return _Flow()
 
-        # -- a length sink ends the value's journey --------------------------
+        # -- a length or structured-inspect sink ends the value's journey -----
         # `lop secret get NAME | wc -c | tr -d ' '` must not refuse the `tr`:
-        # what reaches it is a number. This is the same claim `handlers._set`
-        # makes by printing `len(value)` on purpose.
+        # what reaches it is a number. Likewise `lop secret get NAME | lop
+        # secret inspect --json | jq .host` prints only value-free structure
+        # (never raw bytes) so downstream formatting stages are safe as long
+        # as the secret did not enter argv of `inspect` itself.
         if command in _LENGTH_ONLY:
+            return _Flow()
+        if _is_secret_inspect_stage(stage) and not argv_flow.value and not argv_flow.path:
             return _Flow()
 
         # -- the stage IS the source ----------------------------------------
@@ -5702,3 +5706,65 @@ def steer_text(result: ScanResult) -> str:
         "grep, a pattern test, an inline interpreter) is refused, because the mask "
         "only matches those registered spellings."
     )
+
+
+def _is_secret_inspect_stage(stage: Sequence[_Word | _Op | _Body]) -> bool:
+    """True when ``stage`` invokes ``lop secret inspect``.
+
+    Matches ``lop secret inspect``, ``local-operator secret inspect``, and
+    ``python[3[.x]] -m local_operator[.cli] secret inspect`` (including through
+    precommand wrappers such as ``command``, ``env``, ``timeout``).
+    """
+    redirects = _ShellAnalyzer._redirect_words(stage)
+    words = [
+        item
+        for position, item in enumerate(stage)
+        if isinstance(item, _Word) and position not in redirects
+    ]
+    index = _ShellAnalyzer._command_index(words)
+    if index is None:
+        return False
+    texts = [_ShellAnalyzer._word_text(word).strip() for word in words[index:]]
+    if not texts:
+        return False
+    start, _ = _wrapped_command_index(
+        texts,
+        table=_CONSUMER_WRAPPERS,
+        opaque={
+            k
+            for k, word in enumerate(words[index:])
+            if any(piece.kind == "subst" for piece in word.pieces)
+        },
+    )
+    if start >= len(texts):
+        return False
+    prog = texts[start].rsplit("/", 1)[-1].lower()
+    args = texts[start + 1 :]
+    if prog in _PROGRAM_NAMES:
+        return len(args) >= 2 and args[0] == "secret" and args[1] == "inspect"
+    if prog in _INLINE_PYTHON or _VERSIONED_PYTHON_RE.match(prog):
+        pos = 0
+        while pos < len(args) and args[pos].startswith("-") and args[pos] != "-m":
+            pos += 1
+        if (
+            pos + 3 < len(args)
+            and args[pos] == "-m"
+            and args[pos + 1] in ("local_operator", "local_operator.cli")
+        ):
+            return args[pos + 2] == "secret" and args[pos + 3] == "inspect"
+    return False
+
+
+# Public aliases shared with ``guardrails/secret_transform.py`` so both
+# pre-execution scanners reuse ONE shell lexer and ONE emitter classification
+# table rather than drifting copies.
+LexFault = _LexFault
+tokenize_shell = _tokenize_shell
+EMITTERS = _EMITTERS
+TRANSFORMING_EMITTERS = _TRANSFORMING_EMITTERS
+LENGTH_ONLY = _LENGTH_ONLY
+stage_transforms = _stage_transforms
+STAGE_ENDS = _STAGE_ENDS
+REDIRECTS = _REDIRECTS
+is_respelling_expansion = _is_respelling_expansion
+is_secret_inspect_stage = _is_secret_inspect_stage

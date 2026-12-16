@@ -54,6 +54,7 @@ from local_operator.secrets.errors import (
     SecretStoreError,
     StaleKeyEpoch,
 )
+from local_operator.secrets.inspect import InspectReport, inspect_bytes
 from local_operator.secrets.keys import (
     FILE_MODE,
     check_mode,
@@ -1160,6 +1161,53 @@ class SecretStore:
                 raise
         fingerprint = value_fingerprint(self._master_key, value) if with_fingerprint else ""
         return record, len(value), fingerprint
+
+    def inspect_value(
+        self,
+        name: str,
+        *,
+        fmt: str = "auto",
+        with_fingerprint: bool = False,
+        role: str = "agent",
+        session_id: str | None = None,
+    ) -> tuple[SecretRecord, InspectReport, str]:
+        """Inspect a stored secret's structure without exposing raw bytes.
+
+        Follows the same security invariants as :meth:`describe_identity`:
+
+        * Enforces ``_validate_role`` so ``LOP_PROVIDER_*`` secrets are refused
+          under the default ``role="agent"``.
+        * Decrypts inside this method, computes the value-free
+          :class:`InspectReport` and optional keyed fingerprint, and never
+          returns raw plaintext bytes to callers.
+        * Appends an ``inspect`` audit row (``shape`` or ``shape+fingerprint``)
+          without moving ``last_used_at``, because inspecting structure does not
+          hand the value to a consumer.
+        """
+        canonical = validate_name(name)
+        _validate_role(canonical, role)
+        now = time.time()
+        outcome = "shape+fingerprint" if with_fingerprint else "shape"
+        with closing(self._open(for_write=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                record, value = self._decode(self._row_for(connection, canonical))
+                audit.append(
+                    connection,
+                    event="inspect",
+                    ts=now,
+                    outcome=outcome,
+                    secret_id=record.record_id,
+                    session_id=session_id,
+                    pid=os.getpid(),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        report = inspect_bytes(value, fmt=fmt)
+        fingerprint = value_fingerprint(self._master_key, value) if with_fingerprint else ""
+        return record, report, fingerprint
 
     def note_reveal(self, name: str, *, role: str = "agent", session_id: str | None = None) -> None:
         """Append the audit row for a reveal whose bytes are about to be printed.
