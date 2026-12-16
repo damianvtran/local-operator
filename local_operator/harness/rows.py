@@ -595,6 +595,8 @@ def is_internal_transcript_notice(custom_type: Any) -> bool:
     )
 
     return custom_type in (
+        # A fork's one-shot instruction belongs to the model, not the live transcript.
+        "fork_boundary",
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
         SESSION_MODEL_SWITCH_MESSAGE_TYPE,
         TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE,

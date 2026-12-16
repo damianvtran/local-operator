@@ -36,6 +36,7 @@ from typing import Any
 
 import pytest
 
+from local_operator.fork import FORK_BOUNDARY_INSTRUCTION
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentMessage,
@@ -451,6 +452,7 @@ def test_the_account_change_notice_is_not_a_phone_row_in_either_arm() -> None:
         ("session_mcp_unavailable", "[session warning] MCP server 'fixture' is unavailable"),
         ("session_model_switch", "[model switch] You are now running as test/new."),
         ("team_rederivation_notice", "Team 'test' now uses its current local definition."),
+        pytest.param("fork_boundary", FORK_BOUNDARY_INSTRUCTION.replace("\n", " "), id="fork"),
         (JOB_RESULT_TYPE, "background job 'bash: set …' completed: exit code: 1"),
     ],
 )
@@ -467,6 +469,7 @@ def test_internal_notice_spends_no_phone_row_or_live_frame(marker: str, text: st
     fold.fold_history([quote, warning, incident])
     assert [row.id for row in fold.projection.transcript] == [quote.id, incident.id]
     assert fold.projection.transcript[0].kind == "user"
+    assert fold.projection.transcript[0].text == quote.text
     assert fold.projection.transcript[1].custom_type == SESSION_INCIDENT_TYPE
 
     before = fold.projection.to_json()

@@ -294,7 +294,7 @@ async def test_pin_only_peer_seed_recovers_answer_once(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", [b"", b"tail=20&delta=1&have="])
-@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch", "job_result"])
+@pytest.mark.parametrize("marker", [_MARKER, "session_model_switch", "fork_boundary", "job_result"])
 async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query, marker):
     import json
     from types import SimpleNamespace
@@ -384,7 +384,7 @@ async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypat
     )
     assert ("digest" in first) is bool(query)
     wire = json.dumps(events[1][1])
-    assert "new-answer" in wire and _MARKER not in wire and "legacy-typed" not in wire
+    assert "new-answer" in wire and marker not in wire and "legacy-typed" not in wire
     assert seed["transcript"][-1]["id"] == "typed"  # upstream dict was not mutated
 
 
