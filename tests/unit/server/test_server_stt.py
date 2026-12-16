@@ -534,6 +534,8 @@ async def test_the_cascade_route_records_the_envelope_provider_and_correlates(
 
     directory = app.state.config_manager.config_dir / "sessions" / "sess-qa-cascade"
     directory.mkdir(parents=True)
+    # A pre-desktop session has activity but no desktop marker.
+    (directory / "transcript.jsonl").touch()
     response = await test_app_client.post(
         "/v1/stt/transcriptions",
         files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
@@ -542,8 +544,9 @@ async def test_the_cascade_route_records_the_envelope_provider_and_correlates(
 
     assert response.status_code == 200, response.text
     assert response.json()["result"]["path"] == "provider_stt_radient"
-    assert captured, "the route must record the hub's charge"
-    record = captured[0]
+    # No owner-specific event may precede the receipt store's decision.
+    assert [(item.session_id, item.rev) for item in captured] == [("", 0), ("sess-qa-cascade", 1)]
+    record = captured[-1]
     assert response.json()["result"]["spend"] == record.to_details()
     assert response.json()["result"]["stt_receipt_id"] is None
     assert read_pending_records(directory)[0]["record"] == record.to_details()
@@ -556,6 +559,133 @@ async def test_the_cascade_route_records_the_envelope_provider_and_correlates(
     assert sent, "the Radient rung must have run"
     assert sent[0]["session_id"] == "sess-qa-cascade", "Q4: the correlation id rides"
     assert len(sent[0]["client_request_id"]) == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", [None, "0"])
+async def test_included_take_keeps_funding_and_serving_vendor_without_a_price(
+    test_app_client, monkeypatch, amount
+) -> None:
+    from local_operator.clients.radient_cost import cost_from_payload
+    from local_operator.stt import SttOutcome
+
+    captured = []
+    monkeypatch.setattr(
+        "local_operator.server.utils.voice_spend.enqueue_channel_record", captured.append
+    )
+    cost = {"basis": "subscription-api-equivalent", "provider": "radient"}
+    if amount is not None:
+        cost["amount_usd"] = amount
+
+    async def transcribe(*args, **kwargs):
+        return SttOutcome(
+            text="included",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+            cost=cost_from_payload({"cost": cost}),
+        )
+
+    monkeypatch.setattr(stt_routes, "transcribe_audio", transcribe)
+    response = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    spend = result["spend"]
+    assert spend == captured[0].to_details()
+    assert result["provider"] == "elevenlabs" and spend["provider"] == "radient"
+    assert spend["funding"] == "subscription"
+    assert spend["amount_micro"] == (None if amount is None else 0)
+    assert spend["billing_basis"] == (
+        "not_tracked" if amount is None else "subscription_api_equivalent"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft_first", [True, False])
+async def test_one_usage_id_has_one_owner_across_current_and_draft_takes(
+    test_app_client, monkeypatch, draft_first
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from local_operator.analytics import recorder as recorder_module
+    from local_operator.analytics.store import AnalyticsStore
+    from local_operator.clients.radient_cost import RadientCost
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.session.channel_spend import read_pending_records
+    from local_operator.stt import SttOutcome
+    from tests.unit.session.test_channel_spend_session import _settle, make_session
+
+    root = app.state.config_manager.config_dir
+    sessions = root / "sessions"
+    for name in ("one", "two"):
+        directory = sessions / name
+        directory.mkdir(parents=True)
+        (directory / "desktop.json").write_text("{}")
+    usage = "replayed"
+
+    async def transcribe(*args, **kwargs):
+        return SttOutcome(
+            text="words",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            cost=RadientCost(amount_micro=127, basis="billed", usage_record_id=usage),
+        )
+
+    async def take(session_id=""):
+        response = await test_app_client.post(
+            "/v1/stt/transcriptions",
+            files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+            data={"composer": "true", "session_id": session_id},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["result"]
+
+    monkeypatch.setattr(stt_routes, "transcribe_audio", transcribe)
+    db = root / "analytics.db"
+    recorder = recorder_module.reset_recorder_for_test(AnalyticsStore(db_path=db))
+    try:
+        key = (await take())["stt_receipt_id"] if draft_first else None
+        if draft_first:
+            assert key
+            # A replay may repair a bound charge but never claim a new one.
+            app.state.desktop_receipts.claim_stt("two", [key], replay=True)
+            assert not read_pending_records(sessions / "two")
+        first = await take("one")
+        assert first["spend"]["session_id"] == "one" and first["stt_receipt_id"] is None
+        app.state.desktop_receipts.close()
+        app.state.desktop_receipts = DesktopReceipts(root)
+        if key:
+            app.state.desktop_receipts.claim_stt("two", [key])
+        for destination in ("one", "", "two"):
+            repeated = await take(destination)
+            assert repeated["stt_receipt_id"] is None
+            assert repeated["spend"] == first["spend"]
+        assert len(read_pending_records(sessions / "one")) == 1
+        assert not read_pending_records(sessions / "two")
+        usage = "distinct"
+        await take("two")
+        for name, record_id in (("one", "stt:replayed"), ("two", "stt:distinct")):
+            session = make_session(sessions, session_name=name)
+            await session.ingest_stt_handoffs()
+            await _settle(session)
+            rows = session.transcript.channel_spend_rows()
+            assert [row["record_id"] for row in rows] == [record_id]
+            session.transcript.close()
+        recorder.flush_for_test()
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute(
+                "SELECT record_id, session_id, amount_micro FROM channel_calls ORDER BY session_id"
+            ).fetchall() == [("stt:replayed", "one", 127), ("stt:distinct", "two", 127)]
+            assert conn.execute(
+                "SELECT SUM(calls), SUM(amount_micro) FROM channel_daily"
+            ).fetchone() == (2, 254)
+    finally:
+        recorder_module.reset_recorder_for_test()
 
 
 @pytest.mark.asyncio

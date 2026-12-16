@@ -6969,6 +6969,7 @@ class Session:
         #: observed nothing, and a session a user only looked at must not gain a
         #: row for it.
         self._turn_ended_since_engage = False
+        self._stt_journaled_since_engage = False
         self._cwd = cwd or "."
         # ``tool://`` is chained AHEAD of the factory's knowledge resolver in
         # the ONE place every session must pass through — root or subagent,
@@ -23967,6 +23968,11 @@ class Session:
             await self._transcript.append_custom(
                 CHANNEL_SPEND_CUSTOM_TYPE, record.to_details(), preserve_mtime=True
             )
+            # An idle dictation can be this runtime's only work. Mark the
+            # actual append, not a sidecar read: on reopen the same records
+            # are still there, but the fold rejects them before this point.
+            if write_marker and record.channel == "stt":
+                self._stt_journaled_since_engage = True
         except Exception:  # noqa: BLE001 — a lost row is not a failed turn
             logger.debug("channel record append failed", exc_info=True)
         # Publish WHAT THE FOLD HOLDS even if the append failed: the money is
@@ -49926,10 +49932,10 @@ class Session:
           page reads (the child panel, ``subagent_view``), never through the
           cold replay this row would bound, and a wide roster would pay one
           checkpoint per child per run for nothing.
-        * **A runtime that ended no turn is skipped.** ``dispose`` is reached by
-          runtimes that only looked at a conversation, and a session a user
-          merely opened must not gain a row for it (the same principle the cold
-          viewer states: opening a terminal is not work).
+        * **A read-only runtime is skipped.** A session a user merely opened
+          must not gain a row for it. Journaling a live STT charge is work
+          even if the user never sends the words: cold viewers read their
+          money from this checkpoint, not the channel journal.
         * **Nothing the durable row already holds richer is lowered.** Readers
           take the NEWEST row, so this write is replacement state: the row it read
           is merged UNDER this runtime's view field by field
@@ -49943,7 +49949,9 @@ class Session:
           closing row costs one open the cost this method exists to remove —
           never the conversation, which is already on disk.
         """
-        if self._job_id is not None or not self._turn_ended_since_engage:
+        if self._job_id is not None or not (
+            self._turn_ended_since_engage or self._stt_journaled_since_engage
+        ):
             return
         store = getattr(self, "_frontend_state_store", None)
         transcript = getattr(self, "_transcript", None)
@@ -53667,8 +53675,8 @@ class Session:
                 # stay queued for the report below rather than abort teardown.
                 await self._flush_queued_before_release()
                 await self._report_unlanded_records()
-            # C3: THE CLOSING CHECKPOINT. Written once per runtime that ended a
-            # turn, UI or not — see :meth:`_write_closing_checkpoint` for why
+            # C3: THE CLOSING CHECKPOINT. Written once per working runtime,
+            # UI or not — see :meth:`_write_closing_checkpoint` for why
             # this is what keeps the next cold open bounded rather than O(file).
             await self._write_closing_checkpoint()
             self._transcript.flush()

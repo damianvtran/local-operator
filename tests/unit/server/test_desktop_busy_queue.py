@@ -149,8 +149,9 @@ async def test_a_busy_owner_that_drains_live_gets_the_message_queued(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("retry_handoff", [False, True])
 async def test_only_local_admission_claims_the_draft_stt_receipts_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool, retry_handoff: bool
 ) -> None:
     """Real HTTP cascade → daemon restart → desktop admit/spool → owner journal."""
     import sqlite3
@@ -164,7 +165,11 @@ async def test_only_local_admission_claims_the_draft_stt_receipts_once(
     from local_operator.server import dependencies as deps
     from local_operator.server.routes import stt
     from local_operator.server.utils.desktop_receipts import DesktopReceipts
-    from local_operator.session.channel_spend import read_pending_records
+    from local_operator.server.utils.desktop_sessions import DesktopSessions
+    from local_operator.session.channel_spend import (
+        PENDING_SIDECAR_NAME,
+        read_pending_records,
+    )
     from local_operator.stt import cascade
     from tests.unit.server.test_server_stt import _WAV_BYTES, FakeStore, FakeUpstream
     from tests.unit.session.test_channel_spend_session import (
@@ -220,7 +225,13 @@ async def test_only_local_admission_claims_the_draft_stt_receipts_once(
             warm = await harness.pool.mint_draft(str(harness.inputs))
             if busy:
                 (sessions / warm).mkdir()
+                (sessions / warm / ".execution-lease").touch()
                 form["session_id"] = warm
+                if retry_handoff:
+                    # A daemon restart loses the registry, not the speculative
+                    # directory. It must still receive no owner-side charge.
+                    await harness.pool.close()
+                    harness.app.state.desktop_sessions = DesktopSessions(tmp_path)
             before = set(sessions.iterdir())
             response = await client.post(
                 "/v1/stt/transcriptions",
@@ -262,22 +273,35 @@ async def test_only_local_admission_claims_the_draft_stt_receipts_once(
                     url, json=body, headers={"Authorization": "Bearer wrong"}
                 )
                 assert denied.status_code in {401, 403} and not read_pending_records(directory)
+                sidecar = directory / PENDING_SIDECAR_NAME
+                if retry_handoff:
+                    # Fail the real append even on a runner that ignores chmod.
+                    sidecar.mkdir()
                 sent = await client.post(url, json=body)
                 assert sent.status_code == 200, sent.text
                 assert sent.json()["result"]["status"] == ("queued" if busy else "admitted")
                 assert "stt_receipt_ids" not in owner.prompts[0]
+                if retry_handoff:
+                    sidecar.rmdir()
+                    harness.app.state.desktop_receipts.close()
+                    harness.app.state.desktop_receipts = DesktopReceipts(tmp_path)
+                    assert not read_pending_records(directory)
                 again = await client.post(url, json=body)
                 assert again.json()["result"]["replayed"] is True
+                assert len(owner.prompts) == 1
+                assert len(peek_inbox(directory)) == int(busy)
                 changed = await client.post(url, json={**body, "stt_receipt_ids": []})
                 assert changed.status_code == 409
                 assert len(read_pending_records(directory)) == 1
                 other = sessions / "other"
                 other.mkdir()
+                (other / "desktop.json").write_text("{}")
                 harness.app.state.desktop_receipts.claim_stt("other", [key])
                 assert read_pending_records(other) == []
             finally:
                 park.set()
                 await owner.stop()
+                await harness.app.state.desktop_sessions.close()
             session = make_session(sessions, session_name=harness.session_id)
             await session.ingest_stt_handoffs()
             await _settle(session)
@@ -294,6 +318,54 @@ async def test_only_local_admission_claims_the_draft_stt_receipts_once(
     finally:
         hub.stop()
         recorder_module.reset_recorder_for_test()
+
+
+@pytest.mark.asyncio
+async def test_remote_admission_replay_cannot_acquire_a_local_stt_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prior peer success is not a local admission, even if the chat moves home."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.session.channel_spend import (
+        ChannelSpendRecord,
+        read_pending_records,
+    )
+
+    async with _Harness(tmp_path) as harness:
+        receipts = DesktopReceipts(tmp_path)
+        harness.app.state.desktop_receipts = receipts
+        record = ChannelSpendRecord(record_id="stt:peer", channel="stt", amount_micro=127)
+        _, key = receipts.issue_stt(record)
+        assert key
+        admit = AsyncMock(return_value=("accepted", False))
+        bridge = SimpleNamespace(
+            remote_row=object(),
+            remote=SimpleNamespace(admit_prompt=admit),
+            prepare_peer_images=AsyncMock(return_value=[]),
+            refresh_watch=AsyncMock(),
+        )
+
+        @asynccontextmanager
+        async def destination(*args, **kwargs):
+            yield bridge
+
+        monkeypatch.setattr(harness.pool, "session", destination)
+        assert harness.client is not None
+        url = f"/v1/desktop/sessions/{harness.session_id}/messages"
+        body = {"text": "peer", "request_id": str(uuid.uuid4()), "stt_receipt_ids": [key]}
+        sent = await harness.client.post(url, json=body)
+        assert sent.status_code == 200, sent.text
+        for placement in (object(), None):
+            bridge.remote_row = placement
+            replay = await harness.client.post(url, json=body)
+            assert replay.json()["result"]["replayed"] is True
+        admit.assert_awaited_once()
+        assert not read_pending_records(tmp_path / "sessions" / harness.session_id)
+        assert receipts.issue_stt(record)[1] == key
 
 
 @pytest.mark.asyncio

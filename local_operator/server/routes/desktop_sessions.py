@@ -5380,12 +5380,18 @@ async def supplement_document(session_id: str, digest: AttachmentDigest, request
     )
 
 
-async def _claim_stt(request: Request, session_id: str, body: Prompt) -> None:
+async def _claim_stt(
+    request: Request, session_id: str, body: Prompt, *, replay: bool = False
+) -> None:
     # Run only AFTER the local owner accepted the turn. The receipt store binds
     # once; failed bookkeeping can never turn an accepted send into a refusal.
     try:
         await run_interactive(
-            request.app, receipts(request).claim_stt, session_id, body.stt_receipt_ids
+            request.app,
+            receipts(request).claim_stt,
+            session_id,
+            body.stt_receipt_ids,
+            replay=replay,
         )
     except Exception:  # noqa: BLE001
         logger.warning("could not bind desktop transcription receipt", exc_info=True)
@@ -5560,13 +5566,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                             "detail": detail,
                         }
 
-                    return reply(
-                        await receipts(request).run_prompt(
-                            session_id + ":" + body.request_id,
-                            body.model_dump(),
-                            admit,
-                        )
+                    result = await receipts(request).run_prompt(
+                        session_id + ":" + body.request_id,
+                        body.model_dump(),
+                        admit,
                     )
+                    # A cached admission (including a prior busy spool) skips
+                    # the callback. Repair only its unfinished local handoff.
+                    if (
+                        result.get("replayed")
+                        and body.stt_receipt_ids
+                        and getattr(bridge, "remote_row", None) is None
+                    ):
+                        await _claim_stt(request, session_id, body, replay=True)
+                    return reply(result)
             except ConnectionError as error:
                 # THE OWNER IS ALIVE AND DID NOT ACKNOWLEDGE IN TIME: QUEUE, NEVER
                 # REFUSE. Both busy arms land here -- ``RuntimeUnresponsiveError``
@@ -5601,6 +5614,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                if (
+                    queued.get("replayed")
+                    and queued.get("status") == "queued"
+                    and body.stt_receipt_ids
+                ):
+                    await _claim_stt(request, session_id, body, replay=True)
                 _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:

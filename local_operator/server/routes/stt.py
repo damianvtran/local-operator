@@ -63,7 +63,10 @@ from local_operator.server.dependencies import (
 )
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.utils.executors import run_interactive
-from local_operator.server.utils.voice_spend import emit_voice_spend
+from local_operator.server.utils.voice_spend import (
+    composer_session_dir,
+    emit_voice_spend,
+)
 from local_operator.stt import AudioPath, AudioPathResolution
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.cascade import (
@@ -101,6 +104,8 @@ class SttTranscriptionPayload(BaseModel):
     path: AudioPath
     attempts: list[SttAttemptPayload]
     duration_s: float
+    # The serving vendor can differ from the ledger provider (the hub).
+    provider: str = ""
     # Same details as the channel ledger, including a nullable amount. The
     # opaque claim is for unsent desktop drafts only; no session exists yet.
     spend: dict[str, Any] | None = None
@@ -233,7 +238,9 @@ async def create_stt_transcription_endpoint(
         # Never cause that owner to materialise a chat for an unsent take,
         # even if an older viewer supplied its draft ID as a correlation.
         pool = getattr(request.app.state, "desktop_sessions", None)
-        if session_id in getattr(pool, "drafts", {}):
+        if session_id in getattr(pool, "drafts", {}) or not await run_interactive(
+            request.app, composer_session_dir, config_manager.config_dir, session_id
+        ):
             session_id = None
 
     # Save the upload before transcribing; the directory is created before the
@@ -359,11 +366,13 @@ async def create_stt_transcription_endpoint(
         request_id="",
     )
     receipt_id = None
-    if composer and record is not None and not record.session_id:
+    if composer and record is not None:
         from local_operator.server.routes.desktop_sessions import receipts
 
         try:
-            receipt_id = await run_interactive(request.app, receipts(request).issue_stt, record)
+            record, receipt_id = await run_interactive(
+                request.app, receipts(request).issue_stt, record, session_id
+            )
         except Exception:  # noqa: BLE001 — never lose a paid transcript over accounting
             logger.warning("could not store desktop transcription receipt", exc_info=True)
 
@@ -378,6 +387,7 @@ async def create_stt_transcription_endpoint(
                 for attempt in outcome.attempts
             ],
             duration_s=round(time.monotonic() - started, 3),
+            provider=outcome.provider,
             spend=record.to_details() if record is not None else None,
             stt_receipt_id=receipt_id,
             cleanup=outcome.cleanup,

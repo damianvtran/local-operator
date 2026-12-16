@@ -765,6 +765,49 @@ def test_idle_composer_owner_journals_only_its_stt_once(tmp_path: Path, monkeypa
     asyncio.run(scenario())
 
 
+def test_idle_stt_survives_cold_open_without_checkpointing_duplicate_reads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tests.unit.session.test_closing_checkpoint import checkpoint_rows
+    from tests.unit.session.test_ownerless_read import _cold_viewer
+
+    async def scenario() -> None:
+        monkeypatch.setattr("local_operator.analytics.enqueue_channel_record", lambda record: None)
+        root = tmp_path / "sessions"
+        original = make_session(root)
+        directory = original.transcript.directory
+        original.record_channel_spend(search_record(amount_micro=948))
+        await _settle(original)
+        await original._frontend_state_store.checkpoint(original.transcript)
+        original.transcript.close()
+
+        # No turn (or UI) in this runtime. A cold desktop open reads the
+        # checkpoint, unlike a resumed owner which can fold journal rows.
+        idle = make_session(root)
+        charge = search_record(
+            "stt:idle", channel="stt", session_id=idle.session_id, amount_micro=342
+        )
+        assert write_pending_record(directory, charge, handoff=True)
+        await idle.ingest_stt_handoffs()
+        await _settle(idle)
+        await idle.dispose()
+        viewer = await _cold_viewer(tmp_path, session_id=idle.session_id)
+        try:
+            channels = viewer.frontend_state.spend_channels
+            assert channels is not None and channels.total_micro == 1290
+        finally:
+            await viewer.dispose()
+        assert len(checkpoint_rows(directory)) == 2
+
+        # The sidecar is append-only. Replaying the same bytes isn't work.
+        reader = make_session(root)
+        await reader.ingest_stt_handoffs()
+        await reader.dispose()
+        assert len(checkpoint_rows(directory)) == 2
+
+    asyncio.run(scenario())
+
+
 def test_spend_channels_copy_is_the_wire_shape_bounded_and_fresh(tmp_path: Path) -> None:
     """PR-2: the phone's read — serialised, capped, fresh; None when unpublished.
 

@@ -71,13 +71,28 @@ def session_spend_dir(config_manager: ConfigManager, session_id: str) -> Optiona
     return directory if directory.is_dir() and not directory.is_symlink() else None
 
 
-def handoff_stt(directory: Path, record: ChannelSpendRecord) -> bool:
-    """Transfer, don't duplicate, an already-mirrored draft event."""
-    if record.channel != "stt" or record.session_id:
+def composer_session_dir(root: Path, session_id: str) -> Path | None:
+    """Only a materialised local desktop session may receive an owner append."""
+    from local_operator.server.utils.desktop_sessions import _door_may_open
+    from local_operator.session.catalog import session_directory_name
+    from local_operator.session.retention import DESKTOP_MARKER_NAME, session_activity
+
+    if not session_directory_name(session_id):
+        return None
+    directory = root / "sessions" / session_id
+    if not directory.is_dir() or directory.is_symlink() or not _door_may_open(directory):
+        return None
+    # Match DesktopSessions._locate without opening a bridge or dialing a
+    # peer: a speculative lease can outlive the daemon's draft registry.
+    if not (directory / DESKTOP_MARKER_NAME).exists() and session_activity(directory) is None:
+        return None
+    return directory
+
+
+def handoff_stt(directory: Path, bound: ChannelSpendRecord) -> bool:
+    """Transfer the receipt store's winning revision to its owner and analytics."""
+    if bound.channel != "stt" or bound.session_id != directory.name:
         return False
-    # Analytics upgrades by strictly higher revision. The eventual runtime
-    # append mirrors the same upgrade, so either delivery order converges.
-    bound = replace(record, session_id=directory.name, rev=record.rev + 1)
     if not write_pending_record(directory, bound, handoff=True):
         return False
     try:
@@ -88,11 +103,13 @@ def handoff_stt(directory: Path, record: ChannelSpendRecord) -> bool:
 
 
 def _composer_record(
-    record: ChannelSpendRecord, *, radient: bool, model: str
+    record: ChannelSpendRecord, *, radient: bool, model: str, cost: RadientCost | None
 ) -> ChannelSpendRecord:
     """Payer is the route, NOT the upstream vendor in a Radient receipt."""
     funding = "usage_based" if radient else "api_key"
-    if record.billing_basis == BASIS_SUBSCRIPTION:
+    # Missing money normalises the ledger basis to not_tracked, but does
+    # not revoke an explicit indication that the subscription funded it.
+    if cost is not None and cost.basis == BASIS_SUBSCRIPTION:
         funding = "subscription"
     record = replace(record, model=record.model or model, funding=funding)
     if radient or record.amount_micro is not None or record.units <= 0:
@@ -160,7 +177,9 @@ def emit_voice_spend(
             cost,
             channel=channel,
             record_id=new_record_id(channel, correlation),
-            session_id=session_id,
+            # Both drafts and current-chat takes start unassigned. Only the
+            # durable receipt store can decide which chat owns a usage ID.
+            session_id="" if composer_radient is not None else session_id,
             units=units,
             unit=unit,
             provider=provider,
@@ -168,7 +187,7 @@ def emit_voice_spend(
             ts_ms=now_ms(),
         )
         if composer_radient is not None:
-            record = _composer_record(record, radient=composer_radient, model=model)
+            record = _composer_record(record, radient=composer_radient, model=model, cost=cost)
     except Exception:  # noqa: BLE001 — bookkeeping never fails a paid call
         logger.debug("voice spend construction failed", exc_info=True)
         return None
@@ -178,10 +197,10 @@ def emit_voice_spend(
     except Exception:  # noqa: BLE001
         logger.debug("voice spend analytics failed", exc_info=True)
     try:
-        if session_id:
-            directory = session_spend_dir(config_manager, session_id)
+        if record.session_id:
+            directory = session_spend_dir(config_manager, record.session_id)
             if directory is not None:
-                write_pending_record(directory, record, handoff=composer_radient is not None)
+                write_pending_record(directory, record)
     except Exception:  # noqa: BLE001
         logger.debug("voice spend handoff failed", exc_info=True)
     return record
