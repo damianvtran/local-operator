@@ -22,6 +22,7 @@ import json
 import re
 from typing import Any, cast
 from unittest.mock import MagicMock
+from weakref import WeakKeyDictionary
 
 import pytest
 
@@ -680,6 +681,30 @@ def _librarian_name(watcher: Any) -> str:
     return bootstrap.display_name(watcher.config_dir)
 
 
+_VOICE_LOCK_MANAGERS: WeakKeyDictionary[ConfigWatcher, ConfigManager] = WeakKeyDictionary()
+
+
+def _voice_lock_config(watcher: ConfigWatcher) -> Any:
+    """What STT routes and the cascade resolve per transcription from ``config.yml``.
+
+    Reuses one ``ConfigManager`` per watcher (constructed on the pre-write
+    observation, matching ``app.state.config_manager`` on a running server) so
+    the probe proves ``configured_voice_lock`` re-reads ``config.yml`` from disk
+    even when handed a long-lived manager created before another process edited
+    the file.
+    """
+    from local_operator.stt.voice_lock import (
+        configured_voice_lock,
+        resolve_voice_lock_config,
+    )
+
+    manager = _VOICE_LOCK_MANAGERS.get(watcher)
+    if manager is None:
+        manager = ConfigManager(watcher.config_dir)
+        _VOICE_LOCK_MANAGERS[watcher] = manager
+    return resolve_voice_lock_config(configured_voice_lock(manager))
+
+
 # What a non-default value for each LIVE key looks like, and how to observe it
 # ---------------------------------------------------------------------------
 
@@ -1235,6 +1260,29 @@ LIVE_KEY_PROBES: dict[str, tuple[Any, Any]] = {
     "guard.work_safety.standing_policy_v1.continue_in_scope": (
         "yes",
         lambda s, w: _guard_standing_policy(w).continue_in_scope,
+    ),
+    # -- voice_lock: Radient Voice Lock Stage A speaker-isolated STT -----------
+    # LIVE because every transcription entry point (``/v1/stt/transcribe``,
+    # Desktop Voice Mode, the mobile STT bridge, and ``stt.cascade``) calls
+    # ``configured_voice_lock`` / ``resolve_voice_lock_config`` per request,
+    # re-reading ``config.yml`` directly from disk rather than caching on
+    # ``Session``. Observed through those exact readers against a retained
+    # ``ConfigManager`` for the watched directory.
+    "stt.voice_lock.mode": (
+        "voiceprint",
+        lambda s, w: _voice_lock_config(w).mode,
+    ),
+    "stt.voice_lock.profile_id": (
+        "vp_probe_profile_0001",
+        lambda s, w: _voice_lock_config(w).profile_id,
+    ),
+    "stt.voice_lock.sensitivity": (
+        "strict",
+        lambda s, w: _voice_lock_config(w).sensitivity,
+    ),
+    "stt.voice_lock.fail_mode": (
+        "degraded_passthrough",
+        lambda s, w: _voice_lock_config(w).fail_mode,
     ),
 }
 
