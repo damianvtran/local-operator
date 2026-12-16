@@ -2735,6 +2735,14 @@ class AskPickerScreen(Container):
             self.focus()
         self._repaint()
 
+    def _reply_has_focus(self) -> bool:
+        # The primary input row temporarily has a plain reply document. The
+        # ordinary Editor may be empty, but a gate MUST NOT take a reply's
+        # keystrokes (especially y or Enter) without an explicit handoff.
+        from local_operator.tui.widgets.inline_replies import ReplyInput
+
+        return self.is_attached and isinstance(self.screen.focused, ReplyInput)
+
     def _composer_has_draft(self) -> bool:
         """Whether the user has text in the composer right now.
 
@@ -2756,7 +2764,7 @@ class AskPickerScreen(Container):
         if screen is None:
             return False
         try:
-            return bool(screen.query_one(Editor).text)
+            return self._reply_has_focus() or bool(screen.query_one(Editor).text)
         except Exception:
             return False
 
@@ -3876,7 +3884,7 @@ class AskPickerScreen(Container):
             routed = None if self._composer_has_draft() else self.routed_hint()
             if routed is not None:
                 hints.append(routed)
-            elif self.visible_rows and not self.answer_keys():
+            elif self.visible_rows and (self._reply_has_focus() or not self.answer_keys()):
                 # A question the composer cannot answer at all — a multi-select,
                 # answered by Space and Enter, which the composer owns. Tab is
                 # the way to reach it, and it has to be NAMED or it is a key

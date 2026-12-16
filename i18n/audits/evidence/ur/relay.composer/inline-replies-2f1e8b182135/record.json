@@ -1,0 +1,88 @@
+{
+  "locale": "ur",
+  "namespace": "relay.composer",
+  "source_sha256": "629b6624146a86d2e259416334f6f4087dacb1593e4209954fbb966a2f16b016",
+  "target_sha256": "e27fc6d84509b863af529911d70d6606933cfda0bddf4bef630c1f827b5069c2",
+  "context_sha256": "edec0833e3cf7db5294b64436d064ffb084a4b8d514055b774c413f5400ebbab",
+  "base": "d72b72bc16ead6a83e154683c43a1fc6effee0d3",
+  "base_source_sha256": "5cde3cfe0b693205fb369fb4680a51cb512b89772cb42c7bbce031d835f53902",
+  "base_target_sha256": "55f595ba4d644036a6d76ede90ab5b21ae68fe35aa1144836f00805eb9d2d79f",
+  "base_keys_byte_identical": 14,
+  "keys": [
+    "relay.composer.inline_reply.cards",
+    "relay.composer.inline_reply.replying_to",
+    "relay.composer.inline_reply.close",
+    "relay.composer.inline_reply.review",
+    "relay.composer.inline_reply.optional",
+    "relay.composer.inline_reply.choose_one",
+    "relay.composer.inline_reply.desktop",
+    "relay.composer.inline_reply.sent"
+  ],
+  "rich_cells": {
+    "cards": 17,
+    "replying_to": 14,
+    "close": 12,
+    "review": 13,
+    "optional": 23,
+    "choose_one": 8,
+    "desktop": 15,
+    "sent": 12
+  },
+  "render_samples": {
+    "cards": "جواب کے کارڈ · 21",
+    "replying_to": "Plan A کا جواب",
+    "close": "جواب چھپائیں",
+    "review": "جواب دیکھ لیں",
+    "optional": "متن شامل کریں (اختیاری)",
+    "choose_one": "ایک چنیں",
+    "desktop": "صرف ڈیسک ٹاپ پر",
+    "sent": "بھیج دیا گیا"
+  },
+  "parameter_samples": {
+    "cards": [
+      "جواب کے کارڈ · 0",
+      "جواب کے کارڈ · 1",
+      "جواب کے کارڈ · 2",
+      "جواب کے کارڈ · 21",
+      "جواب کے کارڈ · 10,000",
+      "جواب کے کارڈ · 1,234,567"
+    ],
+    "replying_to": [
+      "⁨Plan A⁩ کا جواب",
+      "⁨/docs/v2?lang=en · منصوبہ A⁩ کا جواب"
+    ]
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 1,
+  "findings": [],
+  "scope": "Eight new inline_reply values in this pair. Review stages an ordinary draft, never sends, approves or saves preferences.",
+  "terminology": "Polite imperatives. جواب دیکھ لیں is review, not approval. Logical RTL; no stored bidi controls or reversed keys. Latin digits; projection checked separately from shaping.",
+  "style_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Strict JSON, exact key and ICU argument parity, shortcut/arrow order, no markup or manual bidi controls. No plural/select arms or declared width limits on new strings.",
+    "All old serialized entries identical to git base; only appended keys, with JSON comma before first addition. Source and English context sidecar checked too.",
+    "scripts/i18n/check.py --catalogues-only: 0 problems; test_every_missing_key_is_covered_by_the_shrink_only_allowance: 1 passed.",
+    "Python ICU render_message; count samples 0, 1, 2, 21, 10000, 1234567. Missing parameter negative control. Rich cell widths use count 21 or label Plan A; not pixel or screen proof.",
+    "Actual createMessageRuntime with catalog maps; English fallback, Intl number formatting, missing label control and source direction verified. Isolated FSI/PDI labels including path, mixed script and long text; expanded pseudo copy. No browser layout claim."
+  ]
+}

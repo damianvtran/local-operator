@@ -1,4 +1,11 @@
 {
   "tui.composer.placeholder_default": "Local Operator को संदेश लिखें…",
-  "tui.composer.temporary_placeholder": "संदेश (अस्थायी चैट — रखी नहीं जाएगी)…"
+  "tui.composer.temporary_placeholder": "संदेश (अस्थायी चैट — रखी नहीं जाएगी)…",
+  "tui.composer.inline_reply.open": "F3 · जवाब ({count, number})",
+  "tui.composer.inline_reply.choose": "↑↓ जाएँ · Space चुनें · Tab आगे · Esc वापस",
+  "tui.composer.inline_reply.edit": "Tab आगे · Esc वापस",
+  "tui.composer.inline_reply.send": "Enter भेजें · Esc वापस",
+  "tui.composer.inline_reply.review": "जवाब देख लें",
+  "tui.composer.inline_reply.multi": "जितने चाहें चुनें",
+  "tui.composer.inline_reply.single": "एक चुनें"
 }

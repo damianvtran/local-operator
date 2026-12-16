@@ -612,24 +612,66 @@ def project_inline_ui(
     return result
 
 
-def terminal_inline_ui(source: str, *, streaming: bool) -> str:
-    """Replace top-level ``lop-ui`` fences without altering other Markdown."""
-    return "".join(
-        part if isinstance(part, str) else f"\n{part['terminal']}\n"
-        for part in _parts(source, streaming=streaming)
-    )
+def _plain_reply(value: object) -> bool:
+    # The Markdown fallback escapes controls, but an editable document has
+    # to show *exactly* what it sends. Keep unsafe controls and unpaired
+    # surrogates out of that document without changing the shared v1 schema.
+    if isinstance(value, str):
+        return not re.search(
+            r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
+            value,
+        )
+    if isinstance(value, dict):
+        return all(map(_plain_reply, value.values()))
+    if isinstance(value, list):
+        return all(map(_plain_reply, value))
+    return True
 
 
-def terminal_inline_ui_overlay(text: str, message_id: str, envelope: object) -> str:
+def _reply_card(widget: _Widget) -> bool:
+    # Desktop-only destinations stay in the transcript as prose, not buttons.
+    payload = widget["payload"]
+    return (
+        payload["type"] == "preferences"
+        or (payload["type"] == "actions" and any("prompt" in item for item in payload["items"]))
+    ) and _plain_reply(payload)
+
+
+def terminal_inline_ui(
+    source: str, *, streaming: bool, replies: list[dict[str, Any]] | None = None
+) -> str:
+    """Lower and optionally collect final cards in the same provenance-gated pass."""
+    text = []
+    for part in _parts(source, streaming=streaming):
+        if isinstance(part, str):
+            text.append(part)
+        else:
+            text.append(f"\n{part['terminal']}\n")
+            if replies is not None and not streaming and _reply_card(part):
+                replies.append(part["payload"])
+    return "".join(text)
+
+
+def terminal_inline_ui_overlay(
+    text: str, message_id: str, envelope: object, *, replies: list[dict[str, Any]] | None = None
+) -> str:
     """Render an attached runtime's typed widget placements, not its source fences."""
-    if not isinstance(envelope, dict) or envelope.get("version") != 1:
+    if (
+        not isinstance(envelope, dict)
+        or type(envelope.get("version")) is not int
+        or envelope.get("version") != 1
+    ):
         return text
     messages = envelope.get("messages")
     row = messages.get(message_id) if isinstance(messages, dict) else None
     if (
         not isinstance(row, dict)
+        or type(row.get("version")) is not int
         or row.get("version") != 1
         or not isinstance(basis := row.get("text"), str)
+        # Streaming projections can run ahead of the additive prose delta;
+        # final actions must match the owner's exact authoritative text.
+        or (replies is not None and basis != text)
         or not isinstance(widgets := row.get("widgets"), list)
     ):
         return text
@@ -637,6 +679,9 @@ def terminal_inline_ui_overlay(text: str, message_id: str, envelope: object) -> 
         # Server placement offsets use UTF-16 (JavaScript's string indexing).
         # Split only at a valid boundary; malformed optional data leaves prose.
         wire = basis.encode("utf-16-le")
+        # Stage the entire row: a bad later placement must also retract the
+        # first button, exactly like its corresponding prose.
+        cards = []
         parts = []
         lower = 0
         for item in widgets:
@@ -650,8 +695,12 @@ def terminal_inline_ui_overlay(text: str, message_id: str, envelope: object) -> 
             parts.extend(
                 (wire[lower:upper].decode("utf-16-le"), "\n\n", widget["terminal"], "\n\n")
             )
+            if replies is not None and _reply_card(widget):
+                cards.append(widget["payload"])
             lower = upper
         parts.append(wire[lower:].decode("utf-16-le"))
     except UnicodeError:
         return text
+    if replies is not None:
+        replies.extend(cards)
     return "".join(parts)

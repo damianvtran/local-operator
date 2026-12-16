@@ -63,3 +63,35 @@ def delivery_steer() -> Msg:
 
 def delivery_steer_hint() -> Msg:
     return Msg("relay.composer.delivery.steer_hint", {})
+
+
+def inline_reply_cards(*, count: int | float) -> Msg:
+    return Msg("relay.composer.inline_reply.cards", {"count": count})
+
+
+def inline_reply_choose_one() -> Msg:
+    return Msg("relay.composer.inline_reply.choose_one", {})
+
+
+def inline_reply_close() -> Msg:
+    return Msg("relay.composer.inline_reply.close", {})
+
+
+def inline_reply_desktop() -> Msg:
+    return Msg("relay.composer.inline_reply.desktop", {})
+
+
+def inline_reply_optional() -> Msg:
+    return Msg("relay.composer.inline_reply.optional", {})
+
+
+def inline_reply_replying_to(*, label: str) -> Msg:
+    return Msg("relay.composer.inline_reply.replying_to", {"label": label})
+
+
+def inline_reply_review() -> Msg:
+    return Msg("relay.composer.inline_reply.review", {})
+
+
+def inline_reply_sent() -> Msg:
+    return Msg("relay.composer.inline_reply.sent", {})

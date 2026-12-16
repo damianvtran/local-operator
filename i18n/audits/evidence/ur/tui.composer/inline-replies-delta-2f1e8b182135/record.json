@@ -1,0 +1,99 @@
+{
+  "locale": "ur",
+  "namespace": "tui.composer",
+  "source_sha256": "8fdd3852b59134eccbe79367d26edbd9f69456e1e93ef5fc74483b14694f2bf6",
+  "target_sha256": "637edcb07c0cbf58324c45080b32b748645e2258fb057f5ebd31744dee88aca2",
+  "context_sha256": "94f6c7a4ac699c59e5626be2170b877f48a056da2bde34807a65c1248b34b8f1",
+  "base": "3a16d19807a8e8e469c53a31e9657bc5950f2a55",
+  "base_source_sha256": "6dbbde7eac7f07e43a8b9ae069593ffa281b4a366eabb0db8511bde8b44b754d",
+  "base_target_sha256": "9031ffead2520d594c0283c4990e3db4deca5f38aad6ecf0afe74ade6dbd0254",
+  "base_keys_byte_identical": 9,
+  "keys": [
+    "tui.composer.inline_reply.open",
+    "tui.composer.inline_reply.choose",
+    "tui.composer.inline_reply.edit",
+    "tui.composer.inline_reply.send",
+    "tui.composer.inline_reply.review",
+    "tui.composer.inline_reply.multi",
+    "tui.composer.inline_reply.single"
+  ],
+  "rich_cells": {
+    "open": 16,
+    "choose": 46,
+    "edit": 18,
+    "send": 23,
+    "review": 13,
+    "multi": 15,
+    "single": 8
+  },
+  "render_samples": {
+    "open": "F3 · جوابات (21)",
+    "choose": "↑↓ اوپر نیچے · Space چنیں · Tab آگے · Esc واپس",
+    "edit": "Tab آگے · Esc واپس",
+    "send": "Enter بھیجیں · Esc واپس",
+    "review": "جواب دیکھ لیں",
+    "multi": "جتنے چاہیں چنیں",
+    "single": "ایک چنیں"
+  },
+  "parameter_samples": {
+    "open": [
+      "F3 · جوابات (0)",
+      "F3 · جوابات (1)",
+      "F3 · جوابات (2)",
+      "F3 · جوابات (21)",
+      "F3 · جوابات (10,000)",
+      "F3 · جوابات (1,234,567)"
+    ]
+  },
+  "rich_wrap_choose": {
+    "32": [
+      "↑↓ اوپر نیچے · Space چنیں · Tab ",
+      "آگے · Esc واپس"
+    ],
+    "40": [
+      "↑↓ اوپر نیچے · Space چنیں · Tab آگے · ",
+      "Esc واپس"
+    ],
+    "60": [
+      "↑↓ اوپر نیچے · Space چنیں · Tab آگے · Esc واپس"
+    ]
+  },
+  "composed_header": {
+    "review_cells": 38,
+    "at_40_cells": "Enter بھیجیں · Esc واپس  جواب دیکھ لیں"
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 2,
+  "findings": [],
+  "scope": "D1 removal only: no added or modified translations. Seven inline reply strings and two earlier entries retained.",
+  "terminology": "Polite imperatives. جواب دیکھ لیں is review, not approval. Logical RTL; no stored bidi controls or reversed keys. Latin digits; projection checked separately from shaping.",
+  "style_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Committed English, target and context SHA-256 each match the prior independent PASS.",
+    "Removing only the one serialized Other member line in each catalogue and its five-line English context block from HEAD reproduces the current files byte for byte. All nine remaining entries and their order match; no other catalogue changes.",
+    "Retained round 1 meaning, ICU, width and RTL evidence for unchanged values, not a new render or full audit."
+  ],
+  "base_context_sha256": "ee7aaf7416b72de1b8121827323b66dd9bfec9d7deba0a5ec3a2e8020dd6f96a",
+  "prior_evidence": "i18n/audits/evidence/ur/tui.composer/inline-replies-2f1e8b182135/record.json",
+  "removed_key": "tui.composer.inline_reply.other"
+}

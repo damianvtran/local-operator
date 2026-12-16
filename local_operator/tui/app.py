@@ -494,6 +494,7 @@ from local_operator.tui.widgets.harness_import_view import (
 )
 from local_operator.tui.widgets.hub_links_panel import HubLinksPanel
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.inline_replies import InlineReplies, ReplySheet
 from local_operator.tui.widgets.keys_legend import KeysLegend, KeysLegendDismissed
 from local_operator.tui.widgets.library_view import (
     LibraryView,
@@ -4176,6 +4177,18 @@ class _SessionControlOwner(Protocol):
     ) -> None: ...
 
 
+@dataclass(kw_only=True)
+class _ReplyDraft(SessionDraft):
+    """Local return address for a literal reply, never an Editor document.
+
+    Keep it with the accepted send, not keyed by its text: a typed steer
+    with identical words can be waiting on the same turn.
+    """
+
+    sheet: ReplySheet
+    cursor: int
+
+
 class _QueuedPrompt(NamedTuple):
     """One message this surface sent into a draining runtime's spool.
 
@@ -4187,6 +4200,7 @@ class _QueuedPrompt(NamedTuple):
 
     command_id: str
     text: str
+    reply: _ReplyDraft | None = None
 
 
 class _PendingUserEcho(NamedTuple):
@@ -6002,7 +6016,14 @@ class OperatorApp(App[None]):
         #: notice they share. Cleared wherever the blocks are removed (session
         #: swap, `/clear`) for the same reason `_queued_steer_notices` is.
         self._held_steer_blocks: list[
-            tuple[Message, UserBlock, list[ImageBlock], NoticeBlock, dict[int, Marked]]
+            tuple[
+                Message,
+                UserBlock,
+                list[ImageBlock],
+                NoticeBlock,
+                dict[int, Marked],
+                _ReplyDraft | None,
+            ]
         ] = []
         #: The subagent the composer ADDRESSES while its page is open, or
         #: ``None`` for the conversation itself (docs/SUBAGENT_COMPOSER.md §4).
@@ -6522,6 +6543,7 @@ class OperatorApp(App[None]):
         # The bar is built HERE rather than in `compose` so the dock can yield
         # it by name; it paints nothing until `set_state` is given a count.
         self._ask_bar = AskBar()
+        self._inline_replies = InlineReplies(self._send_inline_reply, self._handoff_inline_reply)
         #: Whether the answer surface is EXPANDED. The ONE bit the composer's
         #: routing, the placeholder and the bar all read, so they cannot
         #: disagree about which channel Enter is aimed at.
@@ -8088,6 +8110,10 @@ class OperatorApp(App[None]):
         if not any(held is record for held in source.turn.failed_sends):
             return
         unknown = record.unknown_delivery
+        if isinstance(record.accepted, _ReplyDraft):
+            self._return_inline_reply(source, record.accepted, focus=focus)
+            self._resolve_send_failure(source, record, returned=not unknown)
+            return
         self._restore_unsent_for(
             source, record.text, record.images, accepted=record.accepted, seam=True
         )
@@ -8474,6 +8500,7 @@ class OperatorApp(App[None]):
     def _apply_sidebar_presentation(self, presentation: SessionPresentation) -> None:
         replay = presentation.replay
         self._transcript = replay.view
+        self._sync_inline_replies()
         self._resume_results = replay._resume_results
         self._resume_pending_head = replay._resume_pending_head
         self._resume_pending_tail = replay._resume_pending_tail
@@ -13047,11 +13074,13 @@ class OperatorApp(App[None]):
                         # living there would disappear exactly when it is the only
                         # thing to show. Here it is a normal-flow row the shell
                         # collapses to zero when there is no queue.
+                        yield self._inline_replies
                         yield self._ask_bar
                         editor = Editor(commands=self._offered_commands())
                         with Horizontal(id="input-row"):
                             yield Chrome(PROMPT_CHEVRON, id="prompt-chevron")
                             yield editor
+                            yield self._inline_replies.buffer
                         # The picker is the editor's, but it cannot be the editor's
                         # CHILD: it has to draw across the full panel width, outside the
                         # chevron row. Mounted here it lands between the input row and
@@ -13400,6 +13429,8 @@ class OperatorApp(App[None]):
             # (team-bridge-egress.md: "Grants"). A conversation record read below re-scopes it.
             source.draft.approve_scope = "global"
             source.draft.approve_implicit_local = self._approvals_default_implicit
+        if self._interaction is not source:
+            self._inline_replies.close(focus=False)
         self._interaction = source
         # Load THIS conversation's recorded approval choice (or its absence)
         # on every adoption. Doing it here rather than at boot is what stops
@@ -16756,6 +16787,7 @@ class OperatorApp(App[None]):
             # entries) — the §2.11 lazy read is the replay mechanism, so it is
             # asked once per projection for the anchors that have no answer yet.
             self._request_supplement_reads()
+            self._sync_inline_replies()
             return projected
         finally:
             self._projection_message_id = ""
@@ -17020,6 +17052,7 @@ class OperatorApp(App[None]):
         # New live output may already follow the gap. Insert older missing
         # rows BEFORE its marker, never after that newer output.
         view.insert_blocks(index, blocks, on_settled=settled)
+        self._sync_inline_replies()
         if not self._resume_pending_tail and notice is not None:
             view.remove_block(notice)
             self._resume_tail_notice = None
@@ -17649,6 +17682,7 @@ class OperatorApp(App[None]):
             # that widget can still deliver it (`_PagingLease.can_settle`).
             lease.mounted_view = transcript
             transcript.insert_blocks(index, blocks, on_settled=release_gate)
+            self._sync_inline_replies()
         else:
             # Hidden-only pages still yield; otherwise initial fill projects
             # several raw pages synchronously without letting input run.
@@ -18494,7 +18528,12 @@ class OperatorApp(App[None]):
         # with the whole view (design round 3, D15).
         self._interaction.compaction.held_blocks = None
         self._interaction.compaction.held_notice = None
-        if held:
+        accepted = self._interaction.compaction.accepted_draft
+        if held and isinstance(accepted, _ReplyDraft):
+            # A replacement session must not inherit a command-capable copy
+            # of a card answer held by the outgoing conversation.
+            accepted.sheet.sent = False
+        elif held:
             # The TYPED line goes back, not the payload: handing a user the
             # expanded body of a `$skill` they invoked would make them delete a
             # whole SKILL.md by hand to recover the one line they wrote.
@@ -27029,6 +27068,92 @@ class OperatorApp(App[None]):
         del message
         self._warm_runtime_for_draft()
 
+    def _sync_inline_replies(self) -> None:
+        # Use the displayed transcript, not a process-wide queue: prepared
+        # sidebar views and older pages can be built for a different session.
+        sheets = [
+            sheet
+            for block in reversed(self._transcript_view().blocks())
+            if isinstance(block, AssistantBlock)
+            for sheet in block.replies
+            if not sheet.sent
+        ]
+        self._inline_replies.set_sheets(sheets)
+        self._sync_inline_reply_priority()
+
+    def _handoff_inline_reply(self) -> None:
+        # Only an explicit Tab while a real question is present may engage it.
+        prompt = self._live_prompt() or self._ask_list
+        if prompt is not None:
+            prompt.engage()
+        else:
+            self._inline_replies.close()
+
+    def _sync_inline_reply_priority(self) -> None:
+        # A real question owns this space, even if its card is passive or
+        # minimized. Never turn a choice into a gate answer.
+        if not self._inline_replies.sheets:
+            return
+        self._inline_replies.block(
+            bool(self._open_ask_rows()) or self._prompt_is_live() or self._live_prompt() is not None
+        )
+
+    def _can_reply_inline(self) -> bool:
+        editor = self._editor()
+        return (
+            self._session is not None
+            and not self._focus_is_claimed()
+            and not self._open_ask_rows()
+            and self._live_prompt() is None
+            and not self._prompt_is_live()
+            and not self._prompt_held_for_compaction
+            and not self.composer_submission_blocked("", shell=False)
+            and not editor.read_only
+            and not editor.shell_mode
+            and not editor.credential_typing()
+            and not editor.credential_armed()
+            and not editor.picker.is_open()
+            and not editor.model_picker.is_open()
+        )
+
+    def action_inline_reply(self) -> None:
+        if self._can_reply_inline():
+            self._sync_inline_replies()
+            self._inline_replies.open(self._editor())
+
+    def _send_inline_reply(self, sheet: ReplySheet, text: str) -> bool:
+        # Re-check ownership on the explicit send. Go straight to the normal
+        # chat transport, *after* command, credential and skill interpretation.
+        if not self._inline_replies.buffer.has_focus or not self._can_reply_inline():
+            return False
+        if not any(
+            isinstance(block, AssistantBlock) and sheet in block.replies
+            for block in self._transcript_view().blocks()
+        ):
+            return False
+        turn = self._interaction.turn
+        previous = turn.submitted_draft
+        turn.submitted_draft = _ReplyDraft(
+            text=text, sheet=sheet, cursor=self._inline_replies.cursor
+        )
+        try:
+            return self._submit_prompt(text)
+        finally:
+            turn.submitted_draft = previous
+
+    def _return_inline_reply(
+        self, source: SessionInteraction, draft: _ReplyDraft, *, focus: bool
+    ) -> None:
+        # A remote refusal can arrive mid-keystroke. Make the draft available
+        # again, but only an explicit recall/edit may take the keyboard.
+        draft.sheet.sent = False
+        if not self._is_current(source):
+            return
+        self._sync_inline_replies()
+        bar = self._inline_replies
+        if focus and draft.sheet in bar.sheets and self._can_reply_inline():
+            bar.open(self._editor(), recall=draft.sheet, cursor=draft.cursor)
+
     async def on_editor_submitted(self, message: EditorSubmitted) -> None:
         """Slash commands run synchronously BEFORE any prompt is sent.
 
@@ -27453,6 +27578,13 @@ class OperatorApp(App[None]):
         """
         prompt = self._live_prompt()
         if prompt is None:
+            # Editor calls this only with both completion menus closed. An
+            # unconditional Editor binding would swallow a user-remapped F3
+            # even when there was nothing to answer.
+            replies = self._inline_replies
+            if replies.display and event.key == replies.shortcut and self._editor().has_focus:
+                self.action_inline_reply()
+                return replies.editor is not None
             return self._hand_caret_to_passive_ask_list(event)
         try:
             editor = self._editor()
@@ -27792,7 +27924,9 @@ class OperatorApp(App[None]):
         the press really would be silent, and silence in the ledger is the
         defect this method exists to fix.
         """
-        if self._focus_is_claimed():
+        # Esc may have just restored a queued reply into its own composer.
+        # Refocusing the hidden Editor here would immediately blur that draft.
+        if self._focus_is_claimed() or self._inline_replies.editor is not None:
             return
         try:
             editor = self._editor()
@@ -27821,7 +27955,7 @@ class OperatorApp(App[None]):
         """
         try:
             dock = self.query_one("#input-dock")
-            focused = self._editor().has_focus
+            focused = self._editor().has_focus or self._inline_replies.buffer.has_focus
         except NoMatches:
             return
         dock.set_class(focused, COMPOSER_FOCUSED_CLASS)
@@ -29558,6 +29692,7 @@ class OperatorApp(App[None]):
             self._ask_truncated = False
             self._ask_scope = SCOPE_SESSION
             self._ask_bar.set_state(count=0, expanded=False, present=False)
+            self._sync_inline_reply_priority()
             self._sync_ask_tick()
             self._paint_sidebar_asks()
             return
@@ -30235,6 +30370,7 @@ class OperatorApp(App[None]):
             present=bool(answerable) or bool(lapsed),
             timed_out=len(lapsed),
         )
+        self._sync_inline_reply_priority()
 
     def _sync_ask_tick(self) -> None:
         """Run the countdown clock for exactly as long as a row is present.
@@ -32050,6 +32186,7 @@ class OperatorApp(App[None]):
         except Exception:  # pragma: no cover - only before the dock is composed
             logger.debug("prompt host is not mounted yet", exc_info=True)
             return
+        self._inline_replies.block(True)
         host.mount(card)
         # The host reserves rows only while it holds something, so the dock
         # collapses back to the composer when nothing is being asked.
@@ -32124,6 +32261,7 @@ class OperatorApp(App[None]):
         host.display = bool(children) and any(
             getattr(child, "is_drawable", True) for child in children
         )
+        self._sync_inline_reply_priority()
         # `display` is the term `_prompt_is_live` reads, so the boot card has to
         # be re-decided whenever this writes it: a card that lost the ability to
         # draw itself on a shrinking terminal stops suppressing the boot card,
@@ -32193,6 +32331,7 @@ class OperatorApp(App[None]):
         # this module exists to remove (F1, agent review round 1).
         remaining = [child for child in host.children if child is not card]
         host.display = bool(remaining)
+        self._sync_inline_reply_priority()
         # Nothing is being asked any more, so the boot card comes back if the
         # splash is still up (#168). Reconciled from here rather than left to the
         # next resize, which on an answered question may never come.
@@ -33521,6 +33660,7 @@ class OperatorApp(App[None]):
 
     def _on_transcript_cleared(self) -> None:
         """TUI-009: /clear and Ctrl+L reset the app's block bookkeeping."""
+        self._inline_replies.set_sheets([])
         # The working line went with the transcript. Whether the TURN did is a
         # different question — /clear does not stop it — so this is also the
         # test for whether one has to be mounted again below.
@@ -36888,8 +37028,12 @@ class OperatorApp(App[None]):
         sent: str | None = None,
         typed: str = "",
         delivery: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Paint one user prompt and dispatch it.
+
+        Return whether the submission left the composer. A synchronous refusal
+        keeps an inline reply open; post-dispatch failures still belong to the
+        existing per-row delivery and retry flow.
 
         ``sent`` splits what the transcript SHOWS from what the model RECEIVES,
         for the one case where they legitimately differ: a ``$skill`` manual
@@ -36929,7 +37073,7 @@ class OperatorApp(App[None]):
                         "This Guard work session is finished and read-only. "
                         "Use /new to continue in a fresh unshared session."
                     )
-                    return
+                    return False
             except Exception:  # noqa: BLE001
                 pass
         # The composer ADDRESSES a child while its page is open
@@ -36940,7 +37084,7 @@ class OperatorApp(App[None]):
         target = self._composer_target
         if target is not None and self._subagent_view is not None:
             self._submit_to_child(target, text, images, attachments, sent=sent, delivery=delivery)
-            return
+            return True
         user_block = UserBlock(text, len(images))
         self._append_block(user_block)
         # The pictures themselves, under the prompt that cites them. The
@@ -36995,7 +37139,7 @@ class OperatorApp(App[None]):
                 kind=kind,
                 can_send_again=False,
             )
-            return
+            return False
         session = self._session
         assert self._status is not None
         # A turn already running is STEERED, never re-prompted: `prompt()`
@@ -37054,7 +37198,7 @@ class OperatorApp(App[None]):
                     # the text, where a plain Enter (steer) can still send it.
                     can_send_again=False,
                 )
-                return
+                return False
             stamp_tui_composer_steer(steer_message)
             if mode != "steer":
                 OperatorApp._steer_message_with_delivery(session, steer_message, mode)
@@ -37125,13 +37269,15 @@ class OperatorApp(App[None]):
             # from them would resend a blur of the original screenshot. The
             # map is only held while the steer is queued — the entry goes at
             # delivery — so the bytes live no longer than the promise.
+            accepted = self._interaction.turn.submitted_draft
+            reply = accepted if isinstance(accepted, _ReplyDraft) else None
             self._held_steer_blocks.append(
-                (steer_message, user_block, image_blocks, queued, dict(attachments or {}))
+                (steer_message, user_block, image_blocks, queued, dict(attachments or {}), reply)
             )
             # Still worth a title: the steering message can be the first thing
             # in the conversation that actually says what the task is.
             self._maybe_name_conversation(named)
-            return
+            return True
         # A COMPACTION holds the same lock a turn does, and `is_streaming` is
         # False for it (no turn is running), so without this the fall-through
         # called `prompt()`, which raises while the history is being rewritten —
@@ -37187,7 +37333,7 @@ class OperatorApp(App[None]):
             self._append_block(queued_notice)
             self._interaction.compaction.held_notice = queued_notice
             self._maybe_name_conversation(named)
-            return
+            return True
         # HELD ACROSS THE DISPATCH so a refusal can resolve on the rows a
         # resolution must retire. Set before `_start_turn` rather than after:
         # the worker it starts can reach its `except` before this line would
@@ -37204,6 +37350,7 @@ class OperatorApp(App[None]):
         # first reply — but it must also not wait for the whole turn, which is
         # what used to make it arrive minutes late.
         self._maybe_name_conversation(named)
+        return True
 
     def _start_turn(
         self, text: str, images: list[ImageContent] | None = None
@@ -37346,7 +37493,8 @@ class OperatorApp(App[None]):
 
                 if receipt == SPOOL_RECEIPT_PROMPT:
                     # The row is marked, not narrated: see the constants above.
-                    self._mark_prompt_queued(source, echo.message_id, text)
+                    reply = accepted if isinstance(accepted, _ReplyDraft) else None
+                    self._mark_prompt_queued(source, echo.message_id, text, reply=reply)
             except asyncio.CancelledError:
                 # NOT OPTIONAL, and not covered by the clause below:
                 # `CancelledError` is a `BaseException`, so it slides straight
@@ -51518,6 +51666,14 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — a bad keymap must not take down the app
             logger.debug("keymap: apply failed", exc_info=True)
             return
+        # Only borrow a free function key. Both a live remap and a composer
+        # send chord take precedence; the invitation is also clickable.
+        self._inline_replies.set_shortcut(
+            next(
+                (key for key in ("f3", "f2", "f1") if not _keymap.action_holding(key, values)),
+                "",
+            )
+        )
         if rejected and announce:
             self._system_notice(
                 f"keymap: ignoring unusable {', '.join(sorted(rejected))} — "
@@ -66655,6 +66811,9 @@ class OperatorApp(App[None]):
         # gap on whatever fell into the removed block's place.
         if self._narration_hidden() and narration:
             self._transcript_view().remove_block(block)
+        elif message.replies and not narration:
+            block.replies = tuple(ReplySheet(payload) for payload in message.replies)
+            self._sync_inline_replies()
         # The prose is settled, so "responding…" is over: whatever the turn does
         # next — another model call, a tool batch — the line must stop claiming
         # text is still arriving.
@@ -67359,7 +67518,14 @@ class OperatorApp(App[None]):
             _splash_toast_headline(text, headline), duration_ms=duration, owner=SPLASH_NOTICE
         )
 
-    def _mark_prompt_queued(self, source: SessionInteraction, message_id: str, text: str) -> None:
+    def _mark_prompt_queued(
+        self,
+        source: SessionInteraction,
+        message_id: str,
+        text: str,
+        *,
+        reply: _ReplyDraft | None = None,
+    ) -> None:
         """Record a prompt the runtime QUEUED for its successor, and mark its row.
 
         The third outcome beside "admitted" and "refused", and the one the
@@ -67381,7 +67547,9 @@ class OperatorApp(App[None]):
         """
         if not message_id:
             return
-        source.turn.queued_prompts[message_id] = _QueuedPrompt(command_id=message_id, text=text)
+        source.turn.queued_prompts[message_id] = _QueuedPrompt(
+            command_id=message_id, text=text, reply=reply
+        )
         self._refresh_queued_offers(source)
 
     def _settle_queued_prompt(self, message_id: str) -> None:
@@ -67664,7 +67832,10 @@ class OperatorApp(App[None]):
             or self._aside_is_open()
         ):
             del source.turn.queued_prompts[message_id]
-            self._restore_unsent_for(source, queued.text, None)
+            if queued.reply is not None:
+                self._return_inline_reply(source, queued.reply, focus=False)
+            else:
+                self._restore_unsent_for(source, queued.text, None)
             return "withdrawn"
         if not withdrawn:
             self._replace_stop_notice(QUEUED_PROMPT_MISSED_NOTICE, "warning")
@@ -67680,9 +67851,12 @@ class OperatorApp(App[None]):
         # same reasoning as the steer recall's `_consume_user_echo` call, by the
         # same id.
         self._consume_user_echo(queued.text, message_id=queued.command_id)
-        self._load_editor_draft(SessionDraft(text=queued.text))
+        if queued.reply is not None:
+            self._return_inline_reply(source, queued.reply, focus=True)
+        else:
+            self._load_editor_draft(SessionDraft(text=queued.text))
+            self._editor().focus()
         self._replace_stop_notice(QUEUED_PROMPT_TAKEN_BACK_NOTICE, "note")
-        self._editor().focus()
         return "withdrawn"
 
     def _recall_queued_steers(self) -> None:
@@ -67822,7 +67996,7 @@ class OperatorApp(App[None]):
             return
         if entry is None:
             return
-        message, user_block, image_blocks, notice, attachments = entry
+        message, user_block, image_blocks, notice, attachments, reply = entry
         editor = self._editor()
         if self._aside_is_open():
             # The composer is the aside's while the card is up; Enter would
@@ -67869,19 +68043,22 @@ class OperatorApp(App[None]):
         # SENT text, and taking the wrong one for either leaves a stale entry
         # that swallows the resend.
         sent_text = message.text
-        # The steer recorded itself in prompt history on submit; the recall
-        # UNSENT it, so Up-arrow must not offer the line the composer already
-        # holds as a past prompt.
-        editor.forget_prompt(text)
-        editor.load_text(text)
-        # AFTER `load_text`: adoption re-keys onto the markers now in the
-        # buffer, so the text has to be there first (same order `_close_aside`
-        # restores a stashed draft in).
-        editor.adopt_attachments(attachments)
-        # The cursor lands at the END, not the start: the resend gesture is
-        # "edit, then Enter", and the end is where an edit appends. History
-        # navigation uses the same landing (`_navigate_history`).
-        editor.move_cursor(editor._end_of_buffer())
+        if reply is not None:
+            # Never let an intervening gate, detached card or session change
+            # turn a literal reply into an ordinary (executable) draft.
+            if not self._can_reply_inline() or not any(
+                isinstance(block, AssistantBlock) and reply.sheet in block.replies
+                for block in self._transcript_view().blocks()
+            ):
+                return
+            self._return_inline_reply(self._interaction, reply, focus=True)
+        else:
+            # Only a typed steer was recorded in Editor history. Restore the
+            # text before its markers; the caret lands at the end for editing.
+            editor.forget_prompt(text)
+            editor.load_text(text)
+            editor.adopt_attachments(attachments)
+            editor.move_cursor(editor._end_of_buffer())
         # Only now is the recall irreversible: the composer holds the text.
         if not session.recall_steering(message):
             # REACHABLE, and no longer merely defensive. That claim held while
@@ -67950,7 +68127,8 @@ class OperatorApp(App[None]):
         # their text: the fact that made them joined has just been removed from
         # the queue. Derived, so the revert cannot be forgotten here.
         self._refresh_busy_receipts()
-        editor.focus()
+        if reply is None:
+            editor.focus()
 
     def _on_recall_rejected(self, session: Any, command_id: str) -> None:
         """The owner did not honour a recall this app already committed.
@@ -68078,7 +68256,7 @@ class OperatorApp(App[None]):
             # the composer has the text. Nothing to correct.
             logger.debug("no held steer row for undeliverable message %s", command_id)
             return
-        message, user_block, image_blocks, notice, attachments = entry
+        message, user_block, image_blocks, notice, attachments, reply = entry
         self._held_steer_blocks.remove(entry)
         transcript = self._transcript_view()
         # ORDER MATTERS: the echo entry goes first, exactly as in
@@ -68108,12 +68286,15 @@ class OperatorApp(App[None]):
         # the transcript's image blocks, which are a downscaled copy: a resent
         # picture must be the one the user attached.
         text = user_block.text()
-        self._restore_unsent_for(
-            source,
-            text,
-            None,
-            accepted=SessionDraft(text=text, attachments=dict(attachments)),
-        )
+        if reply is not None:
+            self._return_inline_reply(source, reply, focus=False)
+        else:
+            self._restore_unsent_for(
+                source,
+                text,
+                None,
+                accepted=SessionDraft(text=text, attachments=dict(attachments)),
+            )
         self._notice_unsent_runtime(source)
 
     def _settle_queued_steer_notices_unsent(self) -> None:
