@@ -6495,6 +6495,13 @@ async def execute_bash(
         # POSIX the call is exactly `killpg(getpgid(pid), SIGKILL)` as before.
         if service is not None:
             service.stop()
+            # Record the stop here too: the keeper branch returns before the
+            # record below, and a stop the lease watcher never sees frees the
+            # slot the moment the keeper dies, beside a payload that left its
+            # group (a nested `heavy run`'s: 8.9 s of overlap measured, PR
+            # #5071). The watcher only waits on the lock and writes `killed`;
+            # it signals nothing, so the keeper stays the one stop authority.
+            tool_stops.append(_tool_stop_reason())
             return
         terminate_process_tree(process.pid, force=True)
         # Which stop this was, for the lease's release row: read from the

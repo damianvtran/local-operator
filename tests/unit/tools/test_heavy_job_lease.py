@@ -1804,3 +1804,134 @@ def test_a_stopped_unscoped_call_keeps_the_slot_while_a_nested_payload_lives(
     assert release["killed"] == "timeout"
     held = release["held_s"]
     assert held < heavy_scope.SIGNAL_GRACE_S + heavy_scope.KILL_WAIT_S + 15, release
+
+
+#: The scoped cell's payload. Like a nested ``heavy run``'s it leaves the
+#: keeper's group for its own session and keeps the lease descriptor it
+#: inherited; unlike one it answers on a socket and exits when the test closes
+#: it, so the cell is ordered by events instead of a guardian's 10 s grace.
+_ESCAPED_HOLDER = """import os, socket
+os.setsid()
+s = socket.socket(socket.AF_UNIX)
+s.connect('holder.sock')
+s.sendall(b'up\\n')
+while data := s.recv(1):
+    s.sendall(data)
+"""
+
+
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="scoped bash: macOS/Linux")
+def test_a_stopped_scoped_call_keeps_the_slot_while_an_escaped_payload_lives(
+    lease_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-1 on the ``scoped=true`` keeper path (main's c28e61ac39, merged into #5071).
+
+    ``execute_bash``'s ``_kill`` returns for a keeper right after
+    ``service.stop()``, ahead of the stop record the unscoped path writes.
+    Unrecorded, the lease watcher saw no stop: it LOCK_UN'd as the keeper died
+    and wrote no ``killed``, while a payload outside the keeper's group still
+    ran on the slot. Measured through the real tool before the fix: a second
+    job took the slot 1.6 s after the cancel, with the nested ``heavy run``
+    payload alive for another 8.9 s.
+
+    Real ``execute_bash``, real ``jobs(op="cancel")``, real lease. Ordered by
+    events only: the payload answers on a socket (alive) and closes it (gone),
+    and the watcher entering ``wait_unshared`` is the proof the stop reached it
+    (the call still runs the real wait; the 120 s is a deadman, not a pace).
+    """
+    from local_operator import heavy_scope
+    from local_operator.harness.jobs import AsyncJobManager
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools import builtin, group_reaper
+
+    monkeypatch.chdir(tmp_path)  # a short AF_UNIX address, on macOS too
+    # No systemd scope: the only way a scoped call holds a lease at all (a
+    # planned scope refuses scoped=true), and the case the lock wait is for.
+    monkeypatch.setenv(heavy_scope.SCOPE_ENV, "off")
+    (tmp_path / "holder.py").write_text(_ESCAPED_HOLDER)
+    holder = shlex.join([sys.executable, "-I", "-S", "holder.py"])
+    args = {
+        "command": f"exec {holder} >/dev/null 2>&1",
+        "background": True,
+        "scoped": True,
+        "memory_mb": 2048,  # heavy on its own, so the call takes the slot
+        "timeout": 600,  # never the stop here: the cancel is
+    }
+    # c28e61ac39's rule, kept: a keeper's scope is never handed to a numeric
+    # reaper. Recording the stop must not change that.
+    numeric: list[tuple[Any, ...]] = []
+    for module, name in (
+        (group_reaper, "register_group"),
+        (group_reaper, "settle_group"),
+        (builtin, "terminate_process_tree"),
+    ):
+        monkeypatch.setattr(module, name, lambda *a, **kw: numeric.append(a))
+    real_wait = heavy_lease.Lease.wait_unshared
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        stop_reached_watcher = asyncio.Event()
+
+        def wait_unshared(self: heavy_lease.Lease, timeout: float, **kwargs: Any) -> bool:
+            loop.call_soon_threadsafe(stop_reached_watcher.set)
+            return real_wait(self, timeout, **kwargs)
+
+        monkeypatch.setattr(heavy_lease.Lease, "wait_unshared", wait_unshared)
+        connections: asyncio.Queue[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
+            asyncio.Queue()
+        )
+        writers: list[asyncio.StreamWriter] = []
+
+        def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writers.append(writer)
+            connections.put_nowait((reader, writer))
+
+        server = await asyncio.start_unix_server(connected, path="holder.sock")
+        jobs = AsyncJobManager()
+        ctx = ToolContext(cwd=str(tmp_path), session_id="scoped-stop", jobs=jobs)
+        before = set(builtin._HEAVY_LEASE_WATCHERS)
+        async with server, asyncio.timeout(120):
+            try:
+                started = await builtin.execute_bash("launch", args, None, None, ctx)
+                assert not started.is_error and started.details is not None, _text(started)
+                (watcher,) = set(builtin._HEAVY_LEASE_WATCHERS) - before
+                reader, writer = await connections.get()
+                assert await reader.readline() == b"up\n"
+                assert heavy_lease.try_acquire(lease_env, 1) is None, "the call took no slot"
+
+                stopped = await builtin.execute_jobs(
+                    "stop", {"op": "cancel", "job_id": started.details["job_id"]}, None, None, ctx
+                )
+                assert not stopped.is_error, _text(stopped)  # "scope: group signalled"
+                # The keeper's group is dead. Either the stop reached the
+                # watcher (it is now waiting on the lock) or the watcher has
+                # already released: whichever happens first decides the cell.
+                reached = asyncio.ensure_future(stop_reached_watcher.wait())
+                await asyncio.wait({reached, watcher}, return_when=asyncio.FIRST_COMPLETED)
+                reached.cancel()
+                assert not watcher.done(), (
+                    "the scoped stop never reached the lease watcher: the slot was "
+                    "released at the keeper's exit, beside the live payload"
+                )
+                writer.write(b"!")
+                await writer.drain()
+                assert await reader.readexactly(1) == b"!"  # the payload is alive...
+                assert heavy_lease.try_acquire(lease_env, 1) is None  # ...and the slot is kept
+                writer.write_eof()
+                assert await reader.read() == b""  # the payload is gone
+                await watcher
+            finally:
+                # Inside the server's block: its close waits for every open
+                # connection, and closing ours is also what ends the payload.
+                for open_writer in writers:
+                    open_writer.close()
+                await jobs.dispose()
+
+    asyncio.run(main())
+    rows = [json.loads(line) for line in heavy_audit.audit_path(lease_env).read_text().splitlines()]
+    (release,) = [row for row in rows if row.get("event") == "release"]
+    assert release["killed"] == "stopped", release
+    assert not numeric, numeric
+    free = heavy_lease.try_acquire(lease_env, 1)
+    assert free is not None, "the slot was never released"
+    free.release()
