@@ -8125,10 +8125,35 @@ class AnthropicClient:
         Uses the message's content blocks (never ``message.text``) so
         image-only results survive; an empty result is backfilled because
         Anthropic 400s on empty ``tool_result`` content.
+
+        When ``message.is_error`` is true, Anthropic's ``/v1/messages`` schema
+        strictly requires EVERY block in ``tool_result.content`` to have
+        ``type == "text"`` (HTTP 400: ``all content must be type 'text' if
+        'is_error' is true``). Defense-in-depth guard: disable native PDF
+        promotion (preserving extracted text without consuming document budget)
+        and coerce any remaining non-text blocks (e.g. ``image`` or ``document``)
+        into a concise text note so no tool can ever trigger this 400, while
+        leaving ``is_error=False`` multimodal results untouched.
         """
+        effective_doc_form = None if message.is_error else document_form_
+        effective_doc_budget = None if message.is_error else document_budget_
         blocks = AnthropicClient._message_blocks(
-            message, document_form_, document_budget_, document_text_cap_
+            message, effective_doc_form, effective_doc_budget, document_text_cap_
         )
+        if message.is_error:
+            sanitized: list[dict[str, Any]] = []
+            omitted_non_text = 0
+            for block in blocks:
+                if block.get("type") == "text":
+                    if str(block.get("text") or "").strip():
+                        sanitized.append(block)
+                else:
+                    omitted_non_text += 1
+            if omitted_non_text:
+                noun = "block" if omitted_non_text == 1 else "blocks"
+                note = f"[omitted {omitted_non_text} non-text {noun} on error tool_result]"
+                sanitized.append({"type": "text", "text": note})
+            blocks = sanitized
         if not blocks:
             return [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
         return blocks

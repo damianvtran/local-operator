@@ -1828,11 +1828,15 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
 
     expected = {
         # Gen 9 PR 1: raised min_frames 64 -> 80 and tightened breakeven
-        # 10.0 -> 8.0 to match measured 25x write/read cache economics on long
-        # visual runs (preventing premature mid-episode full-prefix wipes).
+        # 10.0 -> 8.0 for default routes; Gen 16 PR 1 adds calibrated OpenAI
+        # image tokens (750) and stricter large-window high-discount floors
+        # (120 frames, 6.0 turns) without shifting legacy 200k defaults.
+        "OPENAI_IMAGE_TOKEN_ESTIMATE": 750,
         "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 80,
+        "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES": 120,
         "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70_000,
         "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 8.0,
+        "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS": 6.0,
         "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
         "STALE_TOOL_READ_IMAGES_KEEP": 8,
     }
@@ -1953,9 +1957,23 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
     mixed_long_reads = [
         _frame(f"/docs/slide-{i}.png") for i in range(STALE_TOOL_READ_IMAGES_TRIGGER)
     ]
-    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(42)]
+    mixed_long_caps_80 = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(42)]
+    mixed_long_80 = [user_paste, *mixed_long_reads, *mixed_long_caps_80]
+    # 40 excess reads + 40 stale captures = 80 frames: stays quiet on 1M high-discount
+    # (floor 120), while 40 excess reads + 80 stale captures = 120 frames triggers cleanly.
+    assert (
+        stale_flush_reason(
+            mixed_long_80,
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.04,
+        )
+        is None
+    )
+    mixed_long_caps = [_mcp_capture(f"cap-long-{i}", revision_id=f"r-{i}") for i in range(82)]
     mixed_long = [user_paste, *mixed_long_reads, *mixed_long_caps]
-    # 40 excess reads (48 - 8) + 40 stale captures (42 - 2) = 80 >= 80 frames.
+    # 40 excess reads (48 - 8) + 80 stale captures (82 - 2) = 120 >= 120 frames.
     assert (
         stale_flush_reason(
             mixed_long,
@@ -1969,14 +1987,16 @@ def test_excess_tool_read_images_reclaim_above_trigger_and_protect_below_and_use
 
 
 def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
-    """Economic breakeven flush triggers when freeing >=20 stale images (>=20k
-    tokens) repays rewriting surviving post-victim tokens within 18 turns,
-    defers when surviving post-victim text is heavy, ignores pre-victim text,
-    excludes superseded read text from rewrite cost, and fails closed on
-    missing/invalid ratios."""
+    """Economic breakeven flush triggers at >=120 frames (<=6.0 turns) on
+    verified high-discount >=400k routes and >=80 frames (<=8.0 turns) on
+    smaller/low-discount routes, calibrates OpenAI images to 750 tok/img,
+    defers on heavy surviving history or wire growth, excludes superseded read
+    text from rewrite cost, and fails closed on missing/invalid ratios."""
     import logging
+    import types
 
     from local_operator.compaction.pruning import (
+        STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES,
         STALE_FLUSH_ECONOMIC_MIN_FRAMES,
         stale_flush_reason,
     )
@@ -1987,8 +2007,8 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             for i in range(stale_count + SESSION_KEEP_RECENT_FRAMES)
         ]
 
-    # 19 stale frames (< STALE_FLUSH_ECONOMIC_MIN_FRAMES=20) stays quiet.
-    below = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES - 1)
+    # Below 120 stale frames on a 1M high-discount route stays quiet.
+    below = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES - 1)
     assert (
         stale_flush_reason(
             below,
@@ -2000,9 +2020,32 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         is None
     )
 
-    # 20 stale frames (freed=24,000 tokens) with tiny surviving suffix pays back
-    # in ~2.6 turns at ratio=0.04 (25x) -> triggers "stale_frames_economic".
-    at_min = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    # Default 80-frame floor still applies on non-high-discount (ratio=0.25)
+    # and smaller-window (200k) routes.
+    assert (
+        stale_flush_reason(
+            _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES),
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.25,
+        )
+        == "stale_frames_economic"
+    )
+    assert (
+        stale_flush_reason(
+            _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES - 1),
+            context_window=1_000_000,
+            max_frames=180,
+            max_request_images=200,
+            cache_read_to_write_ratio=0.25,
+        )
+        is None
+    )
+
+    # 120 stale frames (freed=144,000 tokens) with tiny surviving suffix pays
+    # back cleanly within 6.0 turns at ratio=0.04 (25x) -> "stale_frames_economic".
+    at_min = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES)
     assert (
         stale_flush_reason(
             at_min,
@@ -2031,7 +2074,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     # economic flush MUST defer when pre-victim history is heavy!
     with_heavy_prefix = [
         Message.user("prefix " * 80_000),
-        *_frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES),
+        *_frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES),
     ]
     assert (
         stale_flush_reason(
@@ -2047,8 +2090,8 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
     # Hidden server-retained thinking tokens (captured via
     # ``measured_conversation_tokens``) floor surviving rewrite tokens so an
     # expensive thinking-heavy history defers instead of triggering unprofitable
-    # cache rewrites (80 stale frames = 96,000 freed vs 140,000 wire growth
-    # -> 44,000 surviving * 25 / 96,000 = 11.46 turns > 8.0).
+    # cache rewrites (120 stale frames = 144,000 freed vs 200,000 wire growth
+    # -> 56,000 surviving * 25 / 144,000 = 9.72 turns > 6.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2056,12 +2099,12 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=140_000,
+            measured_conversation_tokens=200_000,
         )
         is None
     )
     # A thin pure-GUI history with matching low wire growth still flushes cleanly
-    # (115,000 wire - 96,000 freed = 19,000 surviving * 25 / 96,000 = 4.95 <= 8.0).
+    # (164,000 wire - 144,000 freed = 20,000 surviving * 25 / 144,000 = 3.47 <= 6.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2069,15 +2112,74 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=115_000,
+            measured_conversation_tokens=164_000,
         )
         == "stale_frames_economic"
     )
 
-    # Heavy surviving text AFTER earliest_victim pushes breakeven > 10 turns -> defers!
-    # At 48 stale frames (freed=57,600) and ratio=0.05 (write_to_read=20):
-    # 50,000+ surviving tokens -> > 17.0 > 10.0.
-    with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    # Gen 16 PR 1: OpenAI vision calibration (750 tok/img vs 1,200 Anthropic) on
+    # both direct OpenAI and OpenRouter openai/* routes:
+    # (a) Exact t029 Sol replay (82 stale frames, 89,373 wire growth) must NOT
+    #     wipe the warm 95k-token prompt cache!
+    # (b) At 120 stale frames + 120,000 wire growth, OpenAI frees 90,000 tokens
+    #     (30,000 surviving -> 8.33 turns > 6.0 -> defers!), whereas thin pure-GUI
+    #     105,000 wire growth (15,000 surviving -> 4.17 turns <= 6.0) flushes!
+    for openai_model in (
+        types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol"),
+        types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol"),
+    ):
+        assert (
+            stale_flush_reason(
+                _frames(82),
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=89_373,
+            )
+            is None
+        )
+        assert (
+            stale_flush_reason(
+                at_min,
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=120_000,
+            )
+            is None
+        )
+        assert (
+            stale_flush_reason(
+                at_min,
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=105_000,
+            )
+            == "stale_frames_economic"
+        )
+        # Hard max_frames ceiling still protects against genuine unbounded bloat.
+        assert (
+            stale_flush_reason(
+                _frames(180),
+                context_window=1_050_000,
+                max_frames=180,
+                max_request_images=200,
+                model=openai_model,
+                cache_read_to_write_ratio=0.04,
+                measured_conversation_tokens=200_000,
+            )
+            == "stale_frames"
+        )
+
+    # Heavy surviving text AFTER earliest_victim pushes breakeven > 6.0 turns -> defers!
+    with_heavy_suffix = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES)
     with_heavy_suffix.insert(1, Message.assistant("context " * 50_000))
     assert (
         stale_flush_reason(
@@ -2107,7 +2209,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         content=[TextContent(text="fresh short")],
         provider_payload={"details": {"path": "/repo/huge.log"}},
     )
-    with_superseded_heavy = _frames(STALE_FLUSH_ECONOMIC_MIN_FRAMES)
+    with_superseded_heavy = _frames(STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES)
     with_superseded_heavy.insert(1, old_big_read)
     with_superseded_heavy.append(new_small_read)
     assert (
@@ -2118,7 +2220,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_request_images=200,
             max_text_bytes=1_000_000,
             cache_read_to_write_ratio=0.05,
-            measured_conversation_tokens=120_000,
+            measured_conversation_tokens=164_000,
         )
         == "stale_frames_economic"
     )

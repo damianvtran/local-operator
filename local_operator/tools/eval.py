@@ -2068,17 +2068,28 @@ def _build_render_result(
         return _text(tool_call_id, "eval", text, details=details)
 
     error_text = str(error or "(no error reported)")
-    body = assemble([error_text, *image_lines, _bash_output_summary(stdout, stderr)])
+    # Anthropic `/v1/messages` rejects any non-text block inside a `tool_result`
+    # with `is_error=True` (HTTP 400: "all content must be type 'text' if
+    # 'is_error' is true"). Omit queued ImageContent blocks on cell failure and
+    # leave an actionable note so the agent can re-run `show_image()` cleanly.
+    omitted_note: list[str] = []
+    if image_blocks:
+        count = len(image_blocks)
+        noun = "preview" if count == 1 else "previews"
+        omitted_note.append(
+            f"[Note: {count} queued show_image() {noun} omitted because the cell raised an error; "
+            "re-run show_image() cleanly without the failing code to view.]"
+        )
+    body = assemble([error_text, *image_lines, *omitted_note, _bash_output_summary(stdout, stderr)])
     text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
     if image_blocks:
-        spill_details = {**(spill_details or {}), "image_count": len(image_blocks)}
-    error_content: list[Content] = [TextContent(text=text), *image_blocks]
+        spill_details = {**(spill_details or {}), "omitted_image_count": len(image_blocks)}
     return ToolResult(
         tool_call_id=tool_call_id,
         tool_name="eval",
-        content=error_content,
+        content=[TextContent(text=text)],
         details=spill_details,
         is_error=True,
     )

@@ -935,3 +935,74 @@ async def test_eval_captured_frame_participates_in_pruning_downscaling_and_sessi
     assert len([b for b in wire[1].content if isinstance(b, ImageContent)]) == 2
     assert len([b for b in wire[2].content if isinstance(b, ImageContent)]) == 0
     assert "unchanged" in wire[2].text.lower()
+
+
+@pytest.mark.asyncio
+async def test_show_image_then_cell_exception_returns_text_only_error_and_valid_anthropic_body(
+    context: ToolContext, tmp_path: Path
+) -> None:
+    """Gen 16 PR 1: show_image() followed by an exception must NOT attach
+    ImageContent onto an is_error=True ToolResult (Anthropic HTTP 400s on any
+    non-text block inside is_error=True tool_result)."""
+    from local_operator.harness.types import ChatRequest, Message, ModelSpec, ToolCall
+    from local_operator.providers.clients import AnthropicClient
+
+    png = _make_png_bytes(320, 180, (30, 120, 210))
+    img_path = tmp_path / "slide_08.png"
+    img_path.write_bytes(png)
+
+    # 1. Single queued show_image() followed by ModuleNotFoundError (t077 crash shape).
+    code = f"show_image({str(img_path)!r}, 'Slide 8')\n" "import nonexistent_pptx_module_gen16\n"
+    result = await _call(context, code)
+    assert result.is_error is True
+    assert _image_blocks(result) == []
+    assert all(isinstance(block, TextContent) for block in result.content)
+    assert "ModuleNotFoundError" in result.text
+    assert "[image 1: Slide 8 (" in result.text
+    assert "1 queued show_image() preview omitted" in result.text
+    assert (result.details or {}).get("omitted_image_count") == 1
+    assert "image_count" not in (result.details or {})
+
+    # End-to-end wire check through AnthropicClient._build_body.
+    body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=ModelSpec(provider="anthropic", model_id="claude-sonnet-5-5"),
+            messages=[
+                Message.user("inspect slide 8"),
+                Message(
+                    role="assistant",
+                    content=[TextContent(text="running eval")],
+                    tool_calls=[
+                        ToolCall(id="toolu_err_img", name="eval", arguments={"code": code})
+                    ],
+                ),
+                Message.tool_result(result.model_copy(update={"tool_call_id": "toolu_err_img"})),
+            ],
+        )
+    )
+    tool_result_block = body["messages"][-1]["content"][0]
+    assert tool_result_block["type"] == "tool_result"
+    assert tool_result_block["is_error"] is True
+    assert tool_result_block["content"]
+    assert all(block["type"] == "text" for block in tool_result_block["content"])
+
+    # 2. Plural queued images before exception use plural wording and omit all images.
+    plural_code = (
+        f"show_image({str(img_path)!r}, 'first')\n"
+        f"show_image({str(img_path)!r}, 'second')\n"
+        "1 / 0\n"
+    )
+    plural_result = await _call(context, plural_code)
+    assert plural_result.is_error is True
+    assert _image_blocks(plural_result) == []
+    assert "2 queued show_image() previews omitted" in plural_result.text
+    assert (plural_result.details or {}).get("omitted_image_count") == 2
+
+    # 3. Corrupt show_image() (no valid queued image) + exception emits no false omission note.
+    corrupt_err = await _call(
+        context, "show_image(b'not-an-image', 'bad')\nraise RuntimeError('boom')"
+    )
+    assert corrupt_err.is_error is True
+    assert _image_blocks(corrupt_err) == []
+    assert "queued show_image()" not in corrupt_err.text
+    assert "omitted_image_count" not in (corrupt_err.details or {})

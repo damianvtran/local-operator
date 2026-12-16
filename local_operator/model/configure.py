@@ -82,6 +82,7 @@ from local_operator.model.effort import (
     supported_efforts,
 )
 from local_operator.model.ids import (
+    id_spellings,
     is_gemini_3_or_later,
     is_gemini_4_or_later,
     is_gemini_model,
@@ -97,6 +98,8 @@ from local_operator.model.registry import (
     get_model_info,
     meta_model_api_family_model_info,
     meta_muse_family_model_info,
+    openrouter_default_model_info,
+    radient_default_model_info,
     unknown_model_info,
 )
 from local_operator.model.speed import supports_fast_mode
@@ -2655,17 +2658,128 @@ def _from_aggregator_catalogue(
     return _fill_from_row(info, row)
 
 
+#: Aggregator ``vendor/model`` namespace -> shipped direct registry hosting id.
+#: Mirrors ``prices.OPENROUTER_NAMESPACE`` in reverse so offline/clock-shifted
+#: hosts (where live OpenRouter HTTPS discovery fails TLS verification) can
+#: still resolve shipped pricing, cache discounts, and context windows for
+#: known vendor models instead of degrading to ``cost_unknown=True`` and 128k /
+#: legacy 24-frame cache wipes. Aggregator-owned namespaces (``openrouter/*``,
+#: ``radient/*``) are deliberately absent so router ids keep their own rows.
+_AGGREGATOR_VENDOR_TO_HOSTING: dict[str, str] = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "google": "google",
+    "deepseek": "deepseek",
+    "mistralai": "mistral",
+    "mistral": "mistral",
+    "x-ai": "xai",
+    "xai": "xai",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "moonshotai": "kimi",
+    "kimi": "kimi",
+    "z-ai": "zai",
+    "zai": "zai",
+    "meta": "meta",
+}
+
+#: Dotted version separator (``5.5`` -> ``5-5``) — inverse of
+#: ``ids._DOTTED_VERSION_RE`` so OpenRouter's dotted Anthropic ids
+#: (``anthropic/claude-sonnet-5.5``) match hyphenated registry rows
+#: (``claude-sonnet-5-5``).
+_HYPHENATED_VERSION_RE = re.compile(r"(?<=\d)\.(?=\d)")
+
+
+def _aggregator_vendor_registry_fallback(model_id: str) -> ModelInfo | None:
+    """Resolve an aggregator ``vendor/model`` id against the shipped vendor row.
+
+    Returns a copy preserving ``id=model_id`` with ``limits_from_listing=True``
+    (so online live aggregator discovery STILL runs and overrides pricing,
+    window, capabilities, and effort ladders) and ``supports_responses_api=False``
+    (aggregators own their wire dialect). Returns ``None`` for non-namespaced
+    ids, aggregator-owned routers, ``:free`` variants (never assign paid vendor
+    rates to a zero-dollar free tier), or unshipped vendor ids.
+    """
+    if "/" not in model_id:
+        return None
+    vendor, rest = model_id.split("/", 1)
+    hosting = _AGGREGATOR_VENDOR_TO_HOSTING.get(vendor.strip().casefold())
+    if hosting is None or not rest:
+        return None
+
+    base_model, sep, variant = rest.partition(":")
+    base_model = base_model.strip()
+    if not base_model:
+        return None
+    # Reject empty trailing ":" (malformed id) and never stamp paid
+    # direct-vendor pricing onto a ``:free`` aggregator route.
+    if sep:
+        variant_norm = variant.strip().casefold()
+        if not variant_norm or variant_norm == "free":
+            return None
+
+    candidates: list[str] = []
+    for candidate in (
+        base_model,
+        base_model.casefold(),
+        _HYPHENATED_VERSION_RE.sub("-", base_model),
+        _HYPHENATED_VERSION_RE.sub("-", base_model.casefold()),
+        *id_spellings(base_model),
+        *id_spellings(base_model.casefold()),
+    ):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    matched: ModelInfo | None = None
+    for candidate in candidates:
+        try:
+            row = get_model_info(hosting, candidate)
+        except (ValueError, KeyError):
+            row = None
+        if row is not None and row is not unknown_model_info:
+            matched = row
+            break
+
+    if matched is None:
+        resolver = _FAMILY_MODEL_RESOLVERS.get(hosting)
+        if resolver is not None:
+            for candidate in candidates:
+                family = resolver(candidate)
+                if family is not None:
+                    matched = family
+                    break
+
+    if matched is None:
+        return None
+
+    return matched.model_copy(
+        deep=True,
+        update={
+            "id": model_id,
+            "limits_from_listing": True,
+            "supports_responses_api": False,
+            "recommended": False,
+        },
+    )
+
+
 def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
     """What the registry can say about ``model_id``, or the best stand-in for it.
 
-    Three answers in descending order of confidence:
+    Four answers in descending order of confidence:
 
     1. The shipped row for exactly this id.
-    2. The model's FAMILY, where the provider has one that can be read out of the
+    2. For aggregator providers (``openrouter``, ``radient``, ``radient-key``),
+       the shipped vendor row behind ``vendor/model`` when the aggregator's own
+       dispatch only returned its blank placeholder — marked
+       ``limits_from_listing=True`` so live discovery still wins online, while
+       keeping pricing/context/cache-discount ratios accurate on offline or
+       clock-shifted hosts.
+    3. The model's FAMILY, where the provider has one that can be read out of the
        id — see :func:`anthropic_family_model_info`. This is what keeps a dated
        snapshot of a shipped model (``claude-opus-5-20260112``) on its family's
        real 1M window instead of a family-blind floor.
-    3. A per-provider template.
+    4. A per-provider template.
 
     The global ``unknown_model_info`` is the right answer only for a provider we
     know nothing structural about. For Anthropic it is actively wrong: an unshipped
@@ -2692,8 +2806,18 @@ def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
         info = get_model_info(provider, model_id)
     except (ValueError, KeyError):
         info = None
-    if info is not None and info is not unknown_model_info:
+    is_aggregator_placeholder = (
+        info is openrouter_default_model_info or info is radient_default_model_info
+    )
+    if info is not None and info is not unknown_model_info and not is_aggregator_placeholder:
         return info
+
+    if is_aggregator_placeholder or provider == "radient-key":
+        vendor_fallback = _aggregator_vendor_registry_fallback(model_id)
+        if vendor_fallback is not None:
+            return vendor_fallback
+        if info is not None:
+            return info
 
     resolver = _FAMILY_MODEL_RESOLVERS.get(provider)
     family = resolver(model_id) if resolver is not None else None
