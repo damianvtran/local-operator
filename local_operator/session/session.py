@@ -31360,6 +31360,11 @@ class Session:
             # the claim that all three cases are one).
             self._discard_queued_notices()
             self._finalize_completion_verification_turn()
+            # Remove per-turn pre-mutation OOXML backups as soon as the turn
+            # ends (Step 2.25 only runs inside the turn above) so untouched
+            # workspace copies never linger in ``scratchpad/`` or leak into
+            # ``network/sync`` session manifests across idle/read-only turns.
+            await self._cleanup_turn_pre_mutation_backups_async()
             # Release any direct desktop input/stream lease acquired during this
             # attention turn (and cancel workers if the turn was aborted/cancelled).
             _turn_aborted = bool(
@@ -37907,6 +37912,25 @@ class Session:
         backup_dir = self._turn_backup_dir
         self._turn_backup_dir = None
         self._turn_initial_backups = {}
+        if backup_dir is None:
+            # Crash/SIGKILL + ``--resume`` fallback: a freshly constructed
+            # Session starts with ``_turn_backup_dir is None``, so inspect an
+            # existing scratchpad directory (never creating it) to sweep any
+            # orphaned ``.pre_mutation_backups/`` left behind by a crashed run.
+            scratchpad_dir = self._scratchpad_dir()
+            if scratchpad_dir and str(scratchpad_dir).strip():
+                try:
+                    scratchpad_path = Path(scratchpad_dir).expanduser()
+                    if scratchpad_path.is_dir():
+                        from local_operator.harness.artifact_ledger import (
+                            PRE_MUTATION_BACKUP_DIRNAME,
+                        )
+
+                        candidate = scratchpad_path / PRE_MUTATION_BACKUP_DIRNAME
+                        if candidate.is_dir() and not candidate.is_symlink():
+                            backup_dir = candidate
+                except OSError:
+                    backup_dir = None
         if backup_dir is not None:
             try:
                 from local_operator.harness.artifact_ledger import (
@@ -37918,7 +37942,7 @@ class Session:
                 logger.debug("pre-mutation backup cleanup failed", exc_info=True)
 
     async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
-        """Off-loop cleanup wrapper called during session disposal."""
+        """Off-loop cleanup wrapper called at turn end and during session disposal."""
         try:
             await asyncio.to_thread(self._cleanup_turn_pre_mutation_backups, clear_ledger=False)
         except Exception:  # noqa: BLE001 — teardown must always proceed

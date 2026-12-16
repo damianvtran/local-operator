@@ -5212,14 +5212,16 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
     """Gen 17 Pillar 1 end-to-end: on a workspace session with a real
     ``sessions/<id>/`` scratchpad, wiping 4 template slides:
     - preserves a pristine backup under ``<scratchpad>/.pre_mutation_backups/``
-      (never inside the user's workspace);
+      during the turn (never inside the user's workspace);
     - surfaces the backup path inside Step 2.25's remediation prompt;
     - expands the Step 2.25 repair budget adaptively to 16 requests (4 wiped slides);
-    - deletes ``.pre_mutation_backups/`` cleanly on ``session.dispose()``."""
+    - deletes ``.pre_mutation_backups/`` immediately when the turn finishes
+      (before ``dispose()``) so it never leaks into ``network.sync`` manifests."""
     import asyncio
     import zipfile
 
     from local_operator.harness.artifact_ledger import PRE_MUTATION_BACKUP_DIRNAME
+    from local_operator.network import sync as net_sync
 
     del config_dir
     ws = tmp_path / "ws_gen17_pptx"
@@ -5284,13 +5286,18 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
             tool_call_id=tool_call_id, tool_name="bash", content=[TextContent(text="wiped")]
         )
 
+    # Place transcript under ``sessions/<id>`` so ``_scratchpad_dir()`` is active!
+    sess_dir = tmp_path / "sessions" / "sess-gen17-backup"
+    backup_dir = sess_dir / "scratchpad" / PRE_MUTATION_BACKUP_DIRNAME
+
     observed_gate_prompt = ""
     observed_budget_limit = 0
+    observed_backup_bytes: bytes | None = None
     step = 0
     sess_holder: list[Session] = []
 
     def reply(req: ChatRequest) -> list[Any]:
-        nonlocal step, observed_gate_prompt, observed_budget_limit
+        nonlocal step, observed_gate_prompt, observed_budget_limit, observed_backup_bytes
         step += 1
         if step == 1:
             return _usage_tool_turn(
@@ -5304,14 +5311,17 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
             observed_gate_prompt = _last_user_text(req)
             if sess_holder and sess_holder[0]._turn_integrity_gate_budget is not None:
                 observed_budget_limit = sess_holder[0]._turn_integrity_gate_budget.max_requests
+            # Backup MUST be intact during Step 2.25 remediation inside the turn.
+            assert backup_dir.is_dir()
+            backup_files = list(backup_dir.iterdir())
+            assert len(backup_files) == 1
+            observed_backup_bytes = backup_files[0].read_bytes()
             return _usage_text_turn("Restored slides from backup copy.")
         if step == 4:
             # Step 2.30 visual inspection gate runs cleanly after Step 2.25 finishes.
             return _usage_text_turn("Visually verified restored slides.")
         raise AssertionError(f"Unexpected step {step}")
 
-    # Place transcript under ``sessions/<id>`` so ``_scratchpad_dir()`` is active!
-    sess_dir = tmp_path / "sessions" / "sess-gen17-backup"
     sess = _make_session(
         sess_dir,
         _ScopedTreeStream(reply),
@@ -5342,24 +5352,156 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
     )
     sess_holder.append(sess)
     sess.set_completion_verification("auto", strategy="deterministic")
-    backup_dir = sess_dir / "scratchpad" / PRE_MUTATION_BACKUP_DIRNAME
     try:
         await sess.prompt("Update Desktop/board_deck.pptx in place.")
         assert step == 4
         assert observed_budget_limit == 16
         assert "Original pre-mutation template copy preserved at " in observed_gate_prompt
         assert str(backup_dir) in observed_gate_prompt
+        assert observed_backup_bytes == pristine_bytes
         assert not (ws / PRE_MUTATION_BACKUP_DIRNAME).exists()
-        assert backup_dir.is_dir()
-        backup_files = list(backup_dir.iterdir())
-        assert len(backup_files) == 1
-        assert backup_files[0].read_bytes() == pristine_bytes
+        # Turn-end cleanup deletes .pre_mutation_backups immediately (before dispose())
+        # so it never lingers on disk or leaks into network/sync session manifests.
+        assert not backup_dir.exists()
+        manifest = net_sync.build_manifest(tmp_path, "sess-gen17-backup")
+        assert not any(PRE_MUTATION_BACKUP_DIRNAME in k for k in manifest["trees"])
+        assert deck_path.is_file()
     finally:
         await sess.dispose()
 
-    # Session close cleanly deletes .pre_mutation_backups while keeping workspace intact.
     assert not backup_dir.exists()
     assert deck_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_gen17_turn_end_backup_cleanup_sync_isolation_and_crash_resume_fallback(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """Gen 17 Wave 1 MAJOR-1 regression:
+    1. After a read-only Q&A turn (0 tool calls) on a workspace containing OOXML
+       files, ``.pre_mutation_backups/`` is gone immediately when ``prompt()``
+       returns AND absent from ``local_operator.network.sync.build_manifest``.
+    2. After a mutating turn, ``.pre_mutation_backups/`` is likewise gone
+       immediately on return and absent from ``build_manifest``.
+    3. Crash + ``--resume`` fallback: a fresh ``Session`` with
+       ``_turn_backup_dir is None`` sweeps orphaned ``scratchpad/.pre_mutation_backups/``
+       via ``_cleanup_turn_pre_mutation_backups()`` without touching sibling
+       scratchpad files."""
+    import zipfile
+
+    from local_operator.harness.artifact_ledger import PRE_MUTATION_BACKUP_DIRNAME
+    from local_operator.network import sync as net_sync
+
+    del config_dir
+    ws = tmp_path / "ws_major1"
+    (ws / "Desktop").mkdir(parents=True)
+    deck_path = ws / "Desktop" / "private_board.pptx"
+    with zipfile.ZipFile(deck_path, "w") as zf:
+        zf.writestr(
+            "ppt/presentation.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+        )
+        zf.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            'Target="slides/slide1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<p:cSld><p:spTree><p:sp>"
+            '<p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            "<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>"
+            "<a:p><a:r><a:t>Confidential</a:t></a:r></a:p></p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:sld>",
+        )
+
+    store_root = tmp_path / "store"
+    # 1. Pure read-only Q&A turn (0 tool calls)
+    noop_dir = store_root / "sessions" / "sess-noop"
+    noop_backup = noop_dir / "scratchpad" / PRE_MUTATION_BACKUP_DIRNAME
+    s_noop = _make_session(
+        noop_dir,
+        _ScopedTreeStream(lambda _req: _usage_text_turn("It is 9:00 AM.")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    s_noop.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await s_noop.prompt("What time is it?")
+        assert not noop_backup.exists()
+        noop_manifest = net_sync.build_manifest(store_root, "sess-noop")
+        assert not any(PRE_MUTATION_BACKUP_DIRNAME in k for k in noop_manifest["trees"])
+    finally:
+        await s_noop.dispose()
+
+    # 2. Mutating turn (tool call writes workspace file)
+    mut_dir = store_root / "sessions" / "sess-mut"
+    mut_backup = mut_dir / "scratchpad" / PRE_MUTATION_BACKUP_DIRNAME
+    mut_step = 0
+
+    def mut_reply(_req: ChatRequest) -> list[Any]:
+        nonlocal mut_step
+        mut_step += 1
+        if mut_step == 1:
+            return _usage_tool_turn(
+                "write", {"path": "notes.txt", "content": "updated\n"}, call_id="m1"
+            )
+        return _usage_text_turn("Updated notes.txt.")
+
+    s_mut = _make_session(
+        mut_dir,
+        _ScopedTreeStream(mut_reply),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    s_mut.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await s_mut.prompt("Write notes.txt.")
+        assert mut_step == 2
+        assert not mut_backup.exists()
+        mut_manifest = net_sync.build_manifest(store_root, "sess-mut")
+        assert not any(PRE_MUTATION_BACKUP_DIRNAME in k for k in mut_manifest["trees"])
+    finally:
+        await s_mut.dispose()
+
+    # 3. Crash + --resume fallback when _turn_backup_dir is None
+    crash_dir = store_root / "sessions" / "sess-crash"
+    crash_pad = crash_dir / "scratchpad"
+    crash_backup = crash_pad / PRE_MUTATION_BACKUP_DIRNAME
+    crash_backup.mkdir(parents=True)
+    # Materialise a minimal prior transcript line as a real crashed session has.
+    (crash_dir / "transcript.jsonl").write_text(
+        '{"type":"session","id":"sess-crash"}\n', encoding="utf-8"
+    )
+    (crash_backup / "deadbeef_orphan.pptx").write_bytes(b"orphaned-backup")
+    user_note = crash_pad / "user_note.txt"
+    user_note.write_text("keep me", encoding="utf-8")
+
+    s_crash = _make_session(
+        crash_dir,
+        _ScopedTreeStream(lambda _req: _usage_text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        cwd=ws,
+    )
+    try:
+        assert s_crash._turn_backup_dir is None
+        s_crash._cleanup_turn_pre_mutation_backups(clear_ledger=False)
+        assert not crash_backup.exists()
+        assert user_note.read_text(encoding="utf-8") == "keep me"
+        crash_manifest = net_sync.build_manifest(store_root, "sess-crash")
+        assert not any(PRE_MUTATION_BACKUP_DIRNAME in k for k in crash_manifest["trees"])
+        assert "scratchpad/user_note.txt" in crash_manifest["trees"]
+    finally:
+        await s_crash.dispose()
 
 
 def test_gen17_step225_scratch_workbook_fp_exclusion(

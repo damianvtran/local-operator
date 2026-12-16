@@ -1987,8 +1987,106 @@ def test_pre_mutation_ooxml_backups_bounded_collision_free_and_cleaned_up(
     def _boom(*_args: object, **_kwargs: object) -> object:
         raise OSError("simulated disk full")
 
-    monkeypatch.setattr(shutil, "copy2", _boom)
+    monkeypatch.setattr(shutil, "copyfile", _boom)
     err_ledger = ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratchpad)
     fp = err_ledger.capture_pre_mutation_fingerprint("Desktop/deck.pptx")
     assert fp is not None and fp.kind == "pptx"
     assert err_ledger.pre_mutation_backups == {}
+
+
+def test_pre_mutation_backups_excluded_from_home_delta_scan_dangling_symlink_readonly_and_docx(
+    tmp_path: Path,
+) -> None:
+    """Gen 17 Wave 1 MAJOR-2, MINOR-1, MINOR-4 regressions:
+    1. ``PRE_MUTATION_BACKUP_DIRNAME`` is in ``SKIP_DIR_NAMES``, so under a
+       ``$HOME``-cwd layout ``snapshot_workspace_delta`` excludes
+       ``<cwd>/.local-operator/sessions/<id>/scratchpad/.pre_mutation_backups/*``
+       from both ``delta.discovered_files`` and ``ledger.mutated_files``, and
+       ``capture_pre_mutation_fingerprint`` skips files inside ``_backup_dir``.
+    2. Dangling symlinks inside ``backup_dir`` are never followed, and read-only
+       ``0o444`` source files produce writable backups (keeping Windows ``rmtree``
+       clean).
+    3. ``PRE_MUTATION_BACKUP_EXTENSIONS`` is restricted to ``.pptx``/``.xlsx``/``.xlsm``
+       so ``.docx`` files never consume the 4-file per-turn backup cap."""
+    import hashlib
+    import stat
+    import zipfile
+
+    from local_operator.harness.artifact_ledger import (
+        PRE_MUTATION_BACKUP_DIRNAME,
+        PRE_MUTATION_BACKUP_EXTENSIONS,
+    )
+
+    assert PRE_MUTATION_BACKUP_DIRNAME in SKIP_DIR_NAMES
+    assert PRE_MUTATION_BACKUP_EXTENSIONS == frozenset({".pptx", ".xlsx", ".xlsm"})
+
+    # 1. $HOME-cwd layout: .pre_mutation_backups with in-turn mtime never leaks
+    #    into snapshot_workspace_delta or ledger.mutated_files.
+    fake_home = tmp_path / "fake_home"
+    scratchpad = fake_home / ".local-operator" / "sessions" / "sess-live-1" / "scratchpad"
+    scratchpad.mkdir(parents=True)
+    turn_start_ns = time.time_ns() - 5_000_000_000
+
+    new_deck = _write_minimal_pptx(fake_home / "Desktop" / "new_deck.pptx", "Live Deck")
+    now_ns = time.time_ns()
+    os.utime(new_deck, ns=(now_ns, now_ns))
+
+    ledger = ExecutionArtifactLedger(cwd=fake_home, scratchpad_dir=scratchpad)
+    fp = ledger.capture_pre_mutation_fingerprint("Desktop/new_deck.pptx")
+    assert fp is not None
+    assert len(ledger.pre_mutation_backups) == 1
+    backup_file = next(iter(ledger.pre_mutation_backups.values()))
+    assert backup_file.is_file()
+    os.utime(backup_file, ns=(now_ns, now_ns))
+
+    delta = ledger.snapshot_workspace_delta(fake_home, turn_start_ns=turn_start_ns)
+    assert "Desktop/new_deck.pptx" in delta.discovered_files
+    assert not any(PRE_MUTATION_BACKUP_DIRNAME in p for p in delta.discovered_files)
+    assert not any(PRE_MUTATION_BACKUP_DIRNAME in p for p in ledger.mutated_files)
+
+    # Fingerprinting a file already inside backup_dir is a no-op (never re-backed-up).
+    assert ledger.capture_pre_mutation_fingerprint(backup_file) is None
+    assert len(ledger.pre_mutation_backups) == 1
+
+    # 2. Dangling symlink at deterministic dest is NEVER followed; read-only
+    #    source file produces a writable backup copy.
+    ws2 = tmp_path / "ws_hygiene"
+    pad2 = tmp_path / "pad_hygiene"
+    backup_dir2 = pad2 / PRE_MUTATION_BACKUP_DIRNAME
+    backup_dir2.mkdir(parents=True)
+    ro_deck = _write_minimal_pptx(ws2 / "Desktop" / "ro_deck.pptx", "ReadOnly")
+    canon_ro = os.path.realpath(str(ro_deck))
+    sha8 = hashlib.sha256(canon_ro.encode("utf-8", errors="replace")).hexdigest()[:8]
+    outside_victim = tmp_path / "outside_victim.txt"
+    dangling_link = backup_dir2 / f"{sha8}_ro_deck.pptx"
+    dangling_link.symlink_to(outside_victim)
+    ro_deck.chmod(0o444)
+    try:
+        hygiene_ledger = ExecutionArtifactLedger(cwd=ws2, scratchpad_dir=pad2)
+        assert hygiene_ledger.capture_pre_mutation_fingerprint("Desktop/ro_deck.pptx") is not None
+        assert not outside_victim.exists()
+        ro_backup = hygiene_ledger.pre_mutation_backups[canon_ro]
+        assert ro_backup != dangling_link
+        assert ro_backup.read_bytes() == ro_deck.read_bytes()
+        assert bool(ro_backup.stat().st_mode & stat.S_IWUSR)
+        hygiene_ledger.clear()
+        assert not backup_dir2.exists()
+    finally:
+        ro_deck.chmod(0o644)
+
+    # 3. .docx files are fingerprinted for structural tracking but NOT backed up
+    #    (so they never consume the 4-file per-turn OOXML backup cap).
+    docx_path = ws2 / "Documents" / "memo.docx"
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>",
+        )
+    docx_ledger = ExecutionArtifactLedger(cwd=ws2, scratchpad_dir=pad2)
+    docx_fp = docx_ledger.capture_pre_mutation_fingerprint("Documents/memo.docx")
+    assert docx_fp is not None and docx_fp.kind == "docx"
+    assert docx_ledger.pre_mutation_backups == {}
+    assert not backup_dir2.exists()

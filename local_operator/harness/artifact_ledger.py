@@ -96,8 +96,11 @@ _BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
 _BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
 #: Hard cap on pre-mutation structural fingerprints retained per turn (<6 KiB).
 MAX_PRE_MUTATION_FINGERPRINTS = 32
-#: OOXML deliverable extensions eligible for bounded pre-mutation backup copies.
-PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset({".pptx", ".xlsx", ".xlsm", ".docx"})
+#: OOXML deliverable extensions eligible for bounded pre-mutation backup copies
+#: (restricted to the exact formats consumed by ``PPTX_TEMPLATE_WIPED``,
+#: ``PPTX_CHART_DROPPED``, and ``XLSX_CHART_DROPPED`` so unrelated formats never
+#: consume the 4-file per-turn backup cap).
+PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset({".pptx", ".xlsx", ".xlsm"})
 #: Maximum file size eligible for a pre-mutation OOXML backup copy (25 MiB).
 PRE_MUTATION_BACKUP_MAX_BYTES = 25 * 1024 * 1024
 #: Hard cap on pre-mutation OOXML backup copies per turn.
@@ -396,6 +399,7 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".snap",
         ".thumbnails",
         ".nv",
+        PRE_MUTATION_BACKUP_DIRNAME,
     }
 )
 
@@ -1254,11 +1258,15 @@ def _maybe_copy_pre_mutation_backup(
             return None
         except ValueError:
             pass
+        if backup_dir.is_symlink():
+            return None
         backup_dir.mkdir(parents=True, exist_ok=True)
         sha8 = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:8]
         safe_base = Path(disk_path.name).name
         dest = backup_dir / f"{sha8}_{safe_base}"
-        if dest.exists():
+        # Guard against both regular collisions and dangling symlinks inside
+        # ``backup_dir`` (``Path.exists()`` is False for dangling symlinks).
+        if os.path.lexists(dest) or dest.is_symlink():
             fd, unique_name = tempfile.mkstemp(
                 prefix=f"{sha8}_",
                 suffix=f"_{safe_base}",
@@ -1266,7 +1274,9 @@ def _maybe_copy_pre_mutation_backup(
             )
             os.close(fd)
             dest = Path(unique_name)
-        shutil.copy2(disk_path, dest)
+        # Copy data only (never ``copy2``) so read-only ``0o444`` source bits
+        # are not preserved onto backups (keeping Windows ``rmtree`` reliable).
+        shutil.copyfile(disk_path, dest)
     except OSError:
         return None
     backups[canon] = dest
@@ -3374,6 +3384,19 @@ class ExecutionArtifactLedger:
             )
             if not disk_path.is_file():
                 return None
+            # Never fingerprint or re-back-up files already residing inside a
+            # pre-mutation backup directory (e.g. when a session inspects its
+            # own backup copy during Step 2.25 remediation).
+            real_disk_path = Path(os.path.realpath(str(disk_path)))
+            if PRE_MUTATION_BACKUP_DIRNAME in real_disk_path.parts:
+                return None
+            if self._backup_dir is not None:
+                real_backup_root = Path(os.path.realpath(str(self._backup_dir)))
+                try:
+                    real_disk_path.relative_to(real_backup_root)
+                    return None
+                except ValueError:
+                    pass
         except OSError:
             return None
         fp = capture_structural_fingerprint(disk_path)

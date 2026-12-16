@@ -1263,6 +1263,10 @@ class TestSkippedVerificationAdmissions:
             "I verified the CSV, but I didn't inspect the rendered PDF.",
             # Negated clause after em-dash -> must STILL fire!
             "I didn't open the PDF — I haven't verified it yet.",
+            # Wave 1 MINOR-2: local artifact excuses claiming "cannot be verified locally"
+            # without external credential/secret/account/remote-service subject MUST still fire!
+            "I didn't verify the PDF output because it cannot be verified locally.",
+            "I didn't verify the accounting spreadsheet because it cannot be verified locally.",
             # Unfinished preview / confirmation dialog stops (Pattern 3)
             "The file is currently open in GNOME Calendar's import preview.",
             "Opened the ICS in GNOME Calendar import preview — please click Import.",
@@ -1346,6 +1350,7 @@ class TestSkippedVerificationAdmissions:
             "I did not check whether the exposed secrets are compromised.",
             "I didn't verify whether the leaked credentials were rotated.",
             "I did not verify the external tokens; their status cannot be verified locally.",
+            "I did not verify the remote service because it cannot be verified locally.",
             "Those API keys cannot be verified without making external requests.",
         ],
     )

@@ -2132,7 +2132,7 @@ def test_discover_extra_site_packages_posix_windows_abi_and_opt_out(tmp_path: Pa
     )
     assert all(os.path.realpath(p) != os.path.realpath(str(active_sp)) for p in found_dedup)
 
-    # Windows layout (Lib/site-packages):
+    # Windows layout (Lib/site-packages) + pyvenv.cfg ABI verification:
     win_ws = tmp_path / "win_ws"
     win_ws_sp = win_ws / ".venv" / "Lib" / "site-packages"
     win_ws_sp.mkdir(parents=True)
@@ -2150,6 +2150,36 @@ def test_discover_extra_site_packages_posix_windows_abi_and_opt_out(tmp_path: Pa
         existing_sys_path=[],
     )
     assert found_win == [str(win_ws_sp), str(win_base_sp)]
+
+    # Wave 1 MINOR-3: Windows pyvenv.cfg with mismatched major.minor is rejected,
+    # while matching version / version_info is accepted.
+    win_abi_ws = tmp_path / "win_abi_ws"
+    win_bad_dot_sp = win_abi_ws / ".venv" / "Lib" / "site-packages"
+    win_bad_dot_sp.mkdir(parents=True)
+    (win_abi_ws / ".venv" / "pyvenv.cfg").write_text(
+        "home = C:\\Python311\nversion = 3.11.9\n", encoding="utf-8"
+    )
+    win_good_venv_sp = win_abi_ws / "venv" / "Lib" / "site-packages"
+    win_good_venv_sp.mkdir(parents=True)
+    (win_abi_ws / "venv" / "pyvenv.cfg").write_text(
+        "home = C:\\Python312\nversion_info = 3.12.7.final.0\n", encoding="utf-8"
+    )
+    win_bad_active = tmp_path / "win_bad_active"
+    (win_bad_active / "Lib" / "site-packages").mkdir(parents=True)
+    (win_bad_active / "pyvenv.cfg").write_text(
+        "home = C:\\Python313\nversion_info = 3.13.1\n", encoding="utf-8"
+    )
+    found_win_abi = _discover_extra_site_packages(
+        cwd=str(win_abi_ws),
+        environ={"VIRTUAL_ENV": str(win_bad_active)},
+        version_info=(3, 12),
+        prefix=str(worker_prefix),
+        base_prefix=str(win_base),
+        is_windows=True,
+        user_site="",
+        existing_sys_path=[],
+    )
+    assert found_win_abi == [str(win_good_venv_sp), str(win_base_sp)]
 
     # Opt-out environment variable returns [] strictly.
     assert (

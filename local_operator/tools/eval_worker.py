@@ -55,6 +55,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import reprlib
 import shlex
 import site
@@ -1948,9 +1949,54 @@ def _safe_realpath(path: str) -> str:
         return path
 
 
+_MAJOR_MINOR_RE = re.compile(r"^(\d+)\.(\d+)")
+
+
+def _parse_major_minor(raw: str) -> tuple[int, int] | None:
+    """Parse leading ``(major, minor)`` integers from a Python version string."""
+    match = _MAJOR_MINOR_RE.match(raw.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _pyvenv_cfg_major_minor(venv_dir: str) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` from ``<venv_dir>/pyvenv.cfg`` when present.
+
+    Checks ``version`` (stdlib ``venv``) and ``version_info`` (``uv`` /
+    ``virtualenv``). Returns ``None`` when ``pyvenv.cfg`` is absent or
+    unparseable so bare directory fixtures still resolve.
+    """
+    cfg_path = os.path.join(venv_dir, "pyvenv.cfg")
+    try:
+        if not os.path.isfile(cfg_path):
+            return None
+        with open(cfg_path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(8192)
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        if key.strip().lower() in {"version", "version_info"}:
+            parsed = _parse_major_minor(val)
+            if parsed is not None:
+                return parsed
+    return None
+
+
 def _venv_site_packages(venv_dir: str, py_xy: str, *, is_windows: bool) -> str:
-    """Return the exact-ABI ``site-packages`` path inside ``venv_dir``."""
+    """Return the exact-ABI ``site-packages`` path inside ``venv_dir`` (or ``""`` on mismatch)."""
     if is_windows:
+        expected_xy = (
+            _parse_major_minor(py_xy[6:])
+            if py_xy.startswith("python")
+            else (sys.version_info[0], sys.version_info[1])
+        )
+        cfg_xy = _pyvenv_cfg_major_minor(venv_dir)
+        if cfg_xy is not None and expected_xy is not None and cfg_xy != expected_xy:
+            return ""
         return os.path.join(venv_dir, "Lib", "site-packages")
     return os.path.join(venv_dir, "lib", py_xy, "site-packages")
 

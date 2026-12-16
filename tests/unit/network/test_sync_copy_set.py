@@ -1929,8 +1929,8 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     "local_operator/harness/artifact_ledger.py": (
         1,
         "``.pre_mutation_backups`` is an ephemeral per-turn subdirectory inside "
-        "``scratchpad/`` (cleaned on ``ledger.clear()`` and session close), never "
-        "a top-level entry of a session directory",
+        "``scratchpad/`` (cleaned on turn end, ``ledger.clear()``, and session close), "
+        "never a top-level entry of a session directory",
     ),
 }
 

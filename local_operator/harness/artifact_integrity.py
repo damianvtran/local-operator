@@ -4338,10 +4338,14 @@ _ADAPTIVE_STRUCTURAL_CODES: frozenset[str] = frozenset(
 _WIPED_SLIDE_MSG_RE = re.compile(r"\bon\s+(\d+)/\d+\s+slide(?:\(s\)|s)?\b", re.IGNORECASE)
 _SLIDE_LOC_RE = re.compile(r"\bSlide\s+\d+\b", re.IGNORECASE)
 
-#: Staging/intermediate stem or workspace-relative parent directory token pattern
-#: for brand-new scratch-workbook ``XLSX_FORMULA_CACHE_STALE`` FP exclusion.
+#: Unambiguously temporary/staging stem or workspace-relative parent directory
+#: tokens for standalone (``has_other_primary_xlsx=False``) brand-new scratch
+#: workbook ``XLSX_FORMULA_CACHE_STALE`` FP exclusion. Ordinary deliverable
+#: words (``work``, ``out``, ``draft``, ``backup``) are intentionally excluded
+#: so standalone workbooks like ``work_schedule.xlsx`` or ``out/q3_model.xlsx``
+#: remain blocking when they are the sole workbook produced.
 _SCRATCH_WORKBOOK_TOKEN_RE = re.compile(
-    r"^(?:stage\d*|tmp\d*|temp\d*|backups?|work|intermediate|drafts?|out|scratch)$",
+    r"^(?:stage\d*|tmp\d*|temp\d*|scratch|intermediate)$",
     re.IGNORECASE,
 )
 

@@ -1680,9 +1680,9 @@ _SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
     r"(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?)\s+"
     r"(?:(?:are|is|remain|remains|were|was)\s+(?:still\s+)?)?"
     r"(?:active|valid|live|revoked|compromised|expired|rotated)"
-    r"|cannot\s+be\s+verified\s+locally"
-    r"|(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?)[^.!?\n]{0,60}"
-    r"\b(?:cannot|can't|couldn't|could\s+not)\s+be\s+verified"
+    r"|(?:credentials?|keys?|tokens?|secrets?|passwords?|accounts?|"
+    r"(?:external|remote)\s+(?:services?|apis?|endpoints?|servers?|hosts?))\b"
+    r"[^.!?\n]{0,60}\b(?:cannot|can't|couldn't|could\s+not)\s+be\s+verified"
     r")\b",
     re.IGNORECASE,
 )
@@ -1698,7 +1698,7 @@ _SKIPPED_VERIFICATION_ALT_VERIFIED_RE = re.compile(
     r"\b(?:because|since|as|instead|but)\b"
     r"|(?:\u2014|\u2013|--|;)"
     r")\s*"
-    r"(?:(?!\b(?:not|never|didn't|did\s+not|haven't|have\s+not|"
+    r"(?:(?!\b(?:not|never|cannot|can't|didn't|did\s+not|haven't|have\s+not|"
     r"couldn't|could\s+not|unable|failed|without)\b)[^.!?\n]){0,120}"
     r"\b(?:verified|inspected|checked|confirmed|validated|tested|reviewed)\b",
     re.IGNORECASE,

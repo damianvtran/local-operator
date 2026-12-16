@@ -2550,7 +2550,8 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
         final_text="Updated Desktop/FY26_GTM_Planning_Model_Broken.xlsx.",
         has_other_primary_xlsx=True,
     )
-    # Even standalone, staging dir/stem ("out" / "stage1") not named in request/final -> excluded.
+    # Even standalone, unambiguously temporary stem ("stage1") not named in
+    # request/final -> excluded.
     assert is_scratch_xlsx_for_cache_check(
         stage1,
         cwd=ws_root,
@@ -2591,3 +2592,39 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
         final_text="",
         has_other_primary_xlsx=False,
     )
+    # Wave 1 MAJOR-3: ordinary standalone deliverable words (work, out, draft,
+    # backup) MUST NOT be exempted when has_other_primary_xlsx=False.
+    for rel_deliverable in (
+        "Desktop/work_schedule.xlsx",
+        "Desktop/cash_out_forecast.xlsx",
+        "out/q3_financial_model.xlsx",
+        "Documents/work/q4_budget.xlsx",
+        "Desktop/q3_draft.xlsx",
+        "Desktop/q3_backup.xlsx",
+    ):
+        cand = ws_root / rel_deliverable
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        cand.write_bytes(b"d")
+        assert not is_scratch_xlsx_for_cache_check(
+            cand,
+            cwd=ws_root,
+            request_text="Build the requested spreadsheet with formulas.",
+            final_text="Done, saved to the workspace.",
+            has_other_primary_xlsx=False,
+        ), f"Standalone deliverable {rel_deliverable} must NOT be exempted"
+    # Standalone unambiguous scratch/temp/intermediate tokens remain exempted.
+    for rel_scratch in (
+        "tmp/check.xlsx",
+        "scratch/calc.xlsx",
+        "Desktop/intermediate_v1.xlsx",
+    ):
+        cand = ws_root / rel_scratch
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        cand.write_bytes(b"t")
+        assert is_scratch_xlsx_for_cache_check(
+            cand,
+            cwd=ws_root,
+            request_text="Build the model.",
+            final_text="Done.",
+            has_other_primary_xlsx=False,
+        ), f"Standalone scratch workbook {rel_scratch} should be exempted"

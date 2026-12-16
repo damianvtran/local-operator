@@ -520,6 +520,12 @@ _AMBIENT_VARS = (
     # practice; scrubbing it keeps the guarantee at the fixture rather than
     # resting on one caller always remembering to set it.
     "LOCAL_OPERATOR_EVAL_SCRUB_FD",
+    # The eval worker's opt-out switch disabling tail discovery of workspace/host
+    # ``site-packages`` (``tools/eval_worker.py::_DISABLE_EXTRA_SITE_PACKAGES_ENV``).
+    # An inherited truthy value from a developer's shell would silently suppress
+    # extra site-packages discovery across eval tests; cells covering the opt-out
+    # pass it explicitly via ``environ`` or ``monkeypatch``.
+    "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES",
     # The ``serve`` daemon's announced bind address, read by ``server/app.py``'s
     # lifespan when it publishes the rendezvous record. ``announce_to_reload_child``
     # writes it straight to ``os.environ`` (the whole point of that channel is
