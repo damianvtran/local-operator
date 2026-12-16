@@ -45,7 +45,8 @@ def _candidate(line: bytes | str, instant: float, seq: int, boundary: int | None
         return None
     # The writer emits literal JSON role names. Avoid decoding potentially
     # huge inherited tool results and bookkeeping payloads on a cold open.
-    if (b'"user"' if isinstance(line, bytes) else '"user"') not in line:
+    has_user = b'"user"' in line if isinstance(line, bytes) else '"user"' in line
+    if not has_user:
         return None
     try:
         row = json.loads(line)
@@ -61,15 +62,25 @@ def _candidate(line: bytes | str, instant: float, seq: int, boundary: int | None
         return None
     if boundary is None:
         ts = row.get("ts")
-        if type(ts) not in (float, int) or not (instant <= ts < math.inf):
+        if (
+            isinstance(ts, bool)
+            or not isinstance(ts, (int, float))
+            or not (instant <= ts < math.inf)
+        ):
             return None
 
     from local_operator.compaction.cutpoint import PRESERVED_USER_TURN_KEY
     from local_operator.harness.comms import extract_parent_message
-    from local_operator.harness.hub_receipts import hub_receipt_marker, hub_receipt_stamped
+    from local_operator.harness.hub_receipts import (
+        hub_receipt_marker,
+        hub_receipt_stamped,
+    )
     from local_operator.harness.rows import user_row_text
     from local_operator.session.transcript import ATTACHMENT_KEY
-    from local_operator.session.transcript_index import _content_text, _is_harness_user_row
+    from local_operator.session.transcript_index import (
+        _content_text,
+        _is_harness_user_row,
+    )
 
     # A role-user envelope can paint as a hub card, or not paint at all.
     # Match replay without resolving attachments (even image-only prompts count).

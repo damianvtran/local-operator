@@ -174,6 +174,7 @@ from local_operator.team_bridge.display_receipt import projected_display_receipt
 
 if TYPE_CHECKING:
     from local_operator.session.runtime.inline_ui_egress import InlineUiEvents
+    from local_operator.session.transcript import Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -3480,11 +3481,12 @@ def bind_owner_fork_point(
     Retry an empty lookup on user commits, not on every streaming token. The
     commit observer runs on the fold's loop; only that loop changes live rows.
     """
-    transcript = getattr(session, "transcript", None)
+    transcript: Transcript | None = getattr(session, "transcript", None)
+    if transcript is None or not callable(getattr(transcript, "subscribe_commits", None)):
+        return lambda: None
     directory = getattr(transcript, "directory", None)
-    subscribe = getattr(transcript, "subscribe_commits", None)
     sid = fold.projection.session_id
-    if not isinstance(directory, Path) or directory.name != sid or not callable(subscribe):
+    if not isinstance(directory, Path) or directory.name != sid:
         return lambda: None
     try:
         loop = asyncio.get_running_loop()
@@ -3508,7 +3510,7 @@ def bind_owner_fork_point(
                     notify()
                 return
 
-    def committed(rows: tuple[Any, ...], _source: Any) -> None:
+    def committed(rows: tuple[Any, ...], _source: tuple[int, int, float]) -> None:
         nonlocal task, dirty
         if closed or fold.fork_point_id is not None:
             return
@@ -3518,7 +3520,7 @@ def bind_owner_fork_point(
                 task = loop.create_task(resolve())
 
     task = loop.create_task(resolve())
-    detach = subscribe(committed)
+    detach = transcript.subscribe_commits(committed)
 
     def unsubscribe() -> None:
         nonlocal closed
@@ -3792,7 +3794,10 @@ class ProjectionFold:
         # `fold_history` rebuild — the rows it described are gone and the
         # rebuilt tail carries the persisted messages instead, so a surviving
         # entry would point at a row no longer in the transcript.
-        self._pending_user_echoes: dict[str, TranscriptEntry] = {}
+        # Message IDs are strings. For a legacy handle with no ID, use the
+        # row's object identity (an int), never its synthetic wire ID. Only
+        # these still-pending rows are eligible for a text match in the tail.
+        self._pending_user_echoes: dict[str | int, TranscriptEntry] = {}
         # Live execution-invocation boundary tracking: armed on ``AgentStartEvent``
         # unless an idle receipt or idle user prompt already opened the turn
         # immediately beforehand, and consumed by the first newly-appended
@@ -4808,8 +4813,7 @@ class ProjectionFold:
         self._append(entry)
         if not self.projection.streaming and not steer:
             self._idle_user_opener_pending = True
-        if message_id:
-            self._pending_user_echoes[message_id] = entry
+        self._pending_user_echoes[message_id or id(entry)] = entry
         self._bump()
 
     def note_nonpeer_delivery(
@@ -4976,13 +4980,6 @@ class ProjectionFold:
         # the registry/tail-scan rules.
         entry = self._pending_user_echoes.pop(message.id, None)
         if entry is None:
-            # No registered echo: either this message came from ANOTHER surface
-            # (the TUI→phone direction this method exists to paint), or the
-            # handle had no id to register. Fall back to the historical tail
-            # scan ONLY for rows the registry does not own, so a legacy handle
-            # keeps its de-dup while a row with an exact event still coming is
-            # never consumed by a colliding neighbour's words.
-            owned = {held.id for held in self._pending_user_echoes.values()}
             # REDELIVERY IS A NO-OP. A row already carrying this message id was
             # reconciled by an earlier delivery of the same event (a relayed
             # stream, a replayed seed); appending it again painted the message
@@ -4991,16 +4988,14 @@ class ProjectionFold:
             # distinct message with the same words is never swallowed.
             if any(row.id == message.id for row in self.projection.transcript):
                 return False
+            # Legacy handles have only the displayed text to match. Consume
+            # their echo once; a repeated prompt from another surface must
+            # never re-key a committed row (including inherited fork history).
             for candidate in reversed(self.projection.transcript[-3:]):
-                if (
-                    candidate.kind in ("user", "steer")
-                    # Stripped text on BOTH sides: the echo row holds what the
-                    # surface paints, the event holds the persisted payload.
-                    and candidate.text == row_text
-                    and candidate.id not in owned
-                ):
-                    entry = candidate
-                    break
+                if candidate.kind in ("user", "steer") and candidate.text == row_text:
+                    entry = self._pending_user_echoes.pop(id(candidate), None)
+                    if entry is not None:
+                        break
         marker = hub_receipt_marker(message)
         marker_body: str | None = None
         marker_facts: dict[str, Any] | None = None
@@ -6299,11 +6294,9 @@ class ProjectionFold:
             # sit in the dict for the life of the session. A trimmed row's
             # event now paints at the tail, which is the honest rendering — the
             # row it would have upgraded is gone.
-            live = {row.id for row in self.projection.transcript}
+            live = {id(row) for row in self.projection.transcript}
             self._pending_user_echoes = {
-                message_id: row
-                for message_id, row in self._pending_user_echoes.items()
-                if row.id in live
+                key: row for key, row in self._pending_user_echoes.items() if id(row) in live
             }
 
     def _cap_tail(self, entries: list[TranscriptEntry]) -> list[TranscriptEntry]:

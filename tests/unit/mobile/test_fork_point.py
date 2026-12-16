@@ -158,6 +158,15 @@ async def test_side_fork_exact_seq_and_hidden_user_rows(tmp_path: Path) -> None:
     assert fork_point.fork_point_id(child.directory) == own.id
 
 
+def test_boolean_is_not_a_journal_timestamp() -> None:
+    payload = {"role": "user", "content": [{"text": "same"}]}
+    row = {"type": "message", "id": "entry", "payload": payload}
+    line = json.dumps({**row, "ts": True})
+    assert fork_point._candidate(line, 1, 0, None) is None
+    assert fork_point._candidate(line.encode(), 1, 0, None) is None
+    assert fork_point._candidate(json.dumps({**row, "ts": 1}), 1, 0, None) == "entry"
+
+
 def test_lookup_resumes_at_complete_lines_and_stops_after_first_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -220,6 +229,27 @@ async def test_local_dial_repair_is_not_applied_to_remote_frames(
     assert not _marked(daemon._projection_from_json(raw, record).to_json()["transcript"])
     assert not _marked(_cold(tmp_path, sid)["transcript"])
     assert "fork_point" not in TranscriptEntry(id=own.id, kind="steer", fork_point=True).to_json()
+
+
+@pytest.mark.parametrize("source_text", ["same question", "original question"])
+def test_live_repeated_prompt_keeps_inherited_and_child_ids(source_text: str) -> None:
+    # Another surface sends these prompts: Relay has no optimistic echo to
+    # upgrade. Neither the inherited row nor a previous send is an echo.
+    fold = ProjectionFold(SessionProjection(session_id="c0de00000010", pid=0))
+    source = Message.user(source_text)
+    answer = Message.assistant("answer in source")
+    first, later = Message.user("same question"), Message.user("same question")
+    fold.fold_history([source, answer])
+    fold.set_fork_point(first.id)
+    fold.absorb_user_event(first)
+    rows = daemon._projection_frame(fold.projection)["transcript"]
+    assert [row["id"] for row in rows] == [source.id, answer.id, first.id]
+    assert _marked(rows) == [first.id]
+
+    fold.absorb_user_event(later)
+    rows = daemon._projection_frame(fold.projection)["transcript"]
+    assert [row["id"] for row in rows] == [source.id, answer.id, first.id, later.id]
+    assert _marked(rows) == [first.id]
 
 
 @pytest.mark.asyncio
