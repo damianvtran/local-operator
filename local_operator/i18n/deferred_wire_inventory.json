@@ -187,6 +187,19 @@
         "settings_io.py": 4
       }
     },
+    "wire.voice_lock": {
+      "reason": "Radient Voice Lock settings section, row labels, help text, and choice labels/descriptions rendered in-process by settings_io._t as plain strings; no envelope identity uses this namespace",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "Radient Voice Lock section title/description and stt.voice_lock.* row labels, help text, and choice labels/descriptions merged into the settings registry as plain strings; /v1/settings carries finished strings, never message IDs"
+        }
+      ],
+      "references": {
+        "settings_io.py": 28
+      }
+    },
     "wire.exec": {
       "reason": "exec CLI/TUI copy printed by exec_mode.py and exec_session.py (_t = tr(\"wire.exec\") at module level); the sentence is printed",
       "render_points": [
