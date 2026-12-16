@@ -36,7 +36,7 @@ from typing import Any, cast
 import pytest
 
 from local_operator.team_bridge import tool as tool_mod
-from local_operator.team_bridge.client import TeamBridgeClient
+from local_operator.team_bridge.client import BridgeRefusal, TeamBridgeClient
 from local_operator.team_bridge.pending_turn import FetchedBody, PendingTurn
 from local_operator.team_bridge.request_body import BodyBudget
 from local_operator.team_bridge.store import (
@@ -516,6 +516,7 @@ async def _reply(
         ("channel_thread", True, "channel"),
         ("channel_thread", True, "group"),
         ("channel_history", False, "dm"),
+        ("channel_thread", True, "dm"),
     ],
 )
 async def test_exact_reply_after_read_stays_in_thread_without_another_turn(
@@ -540,8 +541,108 @@ async def test_exact_reply_after_read_stays_in_thread_without_another_turn(
     assert _row(store, message) == settled
     assert await _open_body_turn(tmp_path, {}) == (False, None)
     assert (posted.get("code"), posted["ok"], len(hub.sent)) == (None, True, 1)
-    assert hub.sent == [(CONV, SESSION, None if kind == "dm" else root or message)]
+    assert hub.sent == [(CONV, SESSION, root or (None if kind == "dm" else message))]
     assert "warning" not in posted
+
+
+class _AgentOnlyHub(_ReplyHub):
+    """Detail checks human membership; thread and history check the agent instead."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kind = "dm"
+        self.detail_error = BridgeRefusal("conversation_not_found", "not found", http_status=404)
+        self.probes: list[tuple[str, dict[str, Any]]] = []
+
+    async def conversation(self, conversation_id: str, **_: Any) -> dict[str, str]:
+        raise self.detail_error
+
+    async def conversation_messages(self, conversation_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.probes.append((conversation_id, kwargs))
+        page = await super().conversation_messages(conversation_id, **kwargs)
+        return {"messages": page["messages"][:1], "conversation_kind": self.kind, "has_more": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,explicit", [("dm", True), ("dm", False), ("channel", False)])
+async def test_two_agent_only_replies_under_one_root(
+    tmp_path: Path, kind: str, explicit: bool
+) -> None:
+    hub, store = _AgentOnlyHub(), _store(tmp_path)
+    hub.kind = kind
+    root = hub.add(THEM, "0")
+    # The newest timeline row is neither the thread root nor a model read. A
+    # placement probe must not settle it, use it as a root, or expose its body.
+    other = _admit(hub, store, "1", seq=2)
+    for seq in (3, 4):
+        message = _admit(hub, store, str(seq), seq=seq)
+        hub.rows[-1]["thread_root_id"] = root
+        runtime = _runtime(hub, tmp_path)
+        await _read(runtime, "channel_thread", root)
+        settled = _row(store, message)
+        assert settled["terminal_code"] == "read_in_session"
+        posted = await execute_bridge(
+            runtime,
+            {
+                "op": "channel_post",
+                "channel_id": CONV,
+                "in_reply_to_message_id": message,
+                **({"thread_root_id": root} if explicit else {}),
+                "body": str(seq + 10),
+            },
+        )
+        assert posted["ok"], posted
+        assert _row(store, message) == settled
+        assert other not in runtime.read_placements
+    query = {"tenant_id": TENANT, "endpoint_id": _owner().endpoint_id, "limit": 1}
+    assert hub.probes == [(CONV, query)] * 2
+    assert hub.sent == [(CONV, SESSION, root)] * 2
+    assert _row(store, other)["state"] == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["detail", "unavailable", "unknown", "empty", "foreign", "swap", "revoked"]
+)
+async def test_agent_history_cannot_replace_binding_or_placement(
+    tmp_path: Path, fault: str
+) -> None:
+    class Faulty(_AgentOnlyHub):
+        async def conversation_messages(
+            self, conversation_id: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            page = await super().conversation_messages(conversation_id, **kwargs)
+            if fault == "unavailable":
+                raise BridgeRefusal("agent_not_permitted", "refused", http_status=403)
+            if fault == "unknown":
+                page.pop("conversation_kind")
+            if fault == "empty":
+                page["messages"] = []
+            if fault == "foreign":
+                page["messages"][0]["conversation_id"] = OTHER_CONV
+            if fault == "revoked":
+                assert store.retire_body_reservation(
+                    _owner(),
+                    conversation_id=CONV,
+                    message_id=message,
+                    terminal_code="consent_revoked",
+                    now=time.time(),
+                )
+            return page
+
+    hub, store = Faulty(), _store(tmp_path)
+    if fault == "detail":
+        hub.detail_error = BridgeRefusal("bridge_error", "not found", http_status=404)
+    runtime = _runtime(hub, tmp_path)
+    root, other = hub.add(THEM, "0"), hub.add(THEM, "1")
+    message = _admit(hub, store, "3", seq=3)
+    hub.rows[-1]["thread_root_id"] = root
+    await _read(runtime, "channel_thread", root)
+    posted = await _reply(runtime, message, root=other if fault == "swap" else root)
+    assert posted["code"] == "reply_binding_unavailable"
+    assert len(hub.probes) == (0 if fault == "detail" else 1)
+    assert hub.sent == []
+    assert await _open_body_turn(tmp_path, {}) == (False, None)
 
 
 @pytest.mark.asyncio

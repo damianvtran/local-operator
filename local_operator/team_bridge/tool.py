@@ -3137,6 +3137,32 @@ def _validate_reply_dispatch(
     return _validate_reply_destination(runtime, args, allow_read_in_session=allow_read)
 
 
+async def _agent_history_kind(runtime: BridgeRuntime, channel_id: str) -> str | None:
+    """Prove the room kind as the enrolled agent, without presenting another read."""
+    from .host import outbound_tool_fence
+
+    if outbound_tool_fence(runtime) is not None:
+        return None
+    try:
+        page = await runtime.client.conversation_messages(
+            channel_id, tenant_id=runtime.tenant_id, endpoint_id=runtime.owner.endpoint_id, limit=1
+        )
+    except Exception:
+        return None
+    # Agent history states the kind on the page, but echoes the room only on
+    # each row. The newest root need not be our thread: never use its id or
+    # body for placement, settlement or delivery.
+    rows = page.get("messages") if isinstance(page, Mapping) else None
+    if (
+        not isinstance(rows, list)
+        or len(rows) != 1
+        or not isinstance(rows[0], Mapping)
+        or rows[0].get("conversation_id") != channel_id
+    ):
+        return None
+    return page.get("conversation_kind")
+
+
 async def _default_thread_root(
     runtime: BridgeRuntime,
     channel_id: str,
@@ -3147,7 +3173,8 @@ async def _default_thread_root(
 
     WHY (operator, 2026-11-17, Team Bridge #general seq 94): in channels and
     groups an agent's answer belongs in the thread of the message it answers;
-    top-level posts are for new topics and announcements, and DMs stay inline.
+    top-level posts are for new topics and announcements, and DMs stay inline
+    unless a full read proved the message is already in a thread.
     Before this, ``in_reply_to_message_id`` bound the destination conversation
     only, so every answer to a channel message flooded the channel timeline
     unless the model also remembered ``thread_root_id``.
@@ -3162,30 +3189,44 @@ async def _default_thread_root(
     body reservation) asks the hub's thread read (:func:`_hub_thread_root`)
     and falls back the same way when the hub gives no answer. The
     conversation KIND is read from the hub (``conversation`` when
-    the caller already fetched it for a ``to`` name), because the feed ref
-    does not carry it; an unreadable kind falls back the same way.
+    the caller already fetched it for a ``to`` name, or endpoint history for
+    agent-only membership), because the feed ref does not carry it; an
+    unreadable kind falls back the same way.
 
     Returns ``(thread_root_id, warning)``; ``""`` means channel level.
     """
 
-    placement = runtime.read_placements.get(message_id) or runtime.presented_placements.get(
-        message_id
-    )
+    read_placement = runtime.read_placements.get(message_id)
+    placement = read_placement or runtime.presented_placements.get(message_id)
     if placement is None or placement[0] != channel_id:
         return "", _THREAD_ROOT_UNKNOWN
+    kind = None
     if conversation is None:
         try:
             conversation = await runtime.client.conversation(
                 channel_id, tenant_id=runtime.tenant_id
             )
+        except BridgeRefusal as failure:
+            # Get checks HUMAN membership: an agent-only DM answers with an
+            # opaque 404 even after an endpoint-authenticated thread read.
+            # That refusal proves nothing. Only a verified read can use the
+            # agent's own history to establish kind, never to infer a root.
+            if (
+                read_placement is not None
+                and failure.http_status == 404
+                and failure.code == "conversation_not_found"
+            ):
+                kind = await _agent_history_kind(runtime, channel_id)
         except Exception:
             return "", _THREAD_ROOT_UNKNOWN
-    if not isinstance(conversation, Mapping):
-        return "", _THREAD_ROOT_UNKNOWN
-    if message_id in runtime.read_placements and conversation.get("id", channel_id) != channel_id:
-        return "", _THREAD_ROOT_UNKNOWN
-    kind = conversation.get("kind")
+    if isinstance(conversation, Mapping):
+        if read_placement is not None and conversation.get("id", channel_id) != channel_id:
+            return "", _THREAD_ROOT_UNKNOWN
+        kind = conversation.get("kind")
     if kind == "dm":
+        # DM roots stay inline. A verified continuation already has a thread.
+        if read_placement is not None and read_placement[1] != message_id:
+            return read_placement[1], None
         return "", None
     if kind not in ("channel", "group"):
         return "", _THREAD_ROOT_UNKNOWN
