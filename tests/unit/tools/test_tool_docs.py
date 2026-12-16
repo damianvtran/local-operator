@@ -764,7 +764,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # (1-90) and ``repo_path`` params, and ``excessive_human_approval_asks`` in
     # the canonical member schema (802 -> 910; deferred tool, 0 upfront prompt
     # tokens, well under the 8 KiB soft cap; no other entry moved).
-    "guard": 910,
+    # Agent mistaken-block reporting adds ``report_false_positive``, its
+    # ``block`` selector and guidance against duplicate manual drafts. The
+    # isolated default renderer measured 4,215 chars, 910 -> 970 tokens;
+    # no other entry moved.
+    "guard": 970,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1

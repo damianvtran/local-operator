@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -543,12 +544,24 @@ async def test_a_user_rule_that_blocks_one_call_blocks_it_as_a_step(
         [OPEN, _steps([TYPE, goto, READ], "print(sorted(r[-1]['details']))")],
     )
 
-    # The step is refused with the standalone call's own text, unchanged...
-    assert f"2 goto FAILED: {alone[1]}" in texts[1]
-    assert "Stopped at step 2 of 3; 1 not run." in texts[1]
-    # ...is recognisable without reading that prose...
-    assert "'__guardrail'" in texts[1]
-    # ...and neither it nor anything after it reached the host.
+    # These are separate final decisions. Only their opaque selectors may
+    # differ; the step renderer indents the refusal's continuation line.
+    direct = re.fullmatch(r"([^\r\n]+)\nLocal block selector: ([0-9a-f]{32})", alone[1])
+    assert direct, alone[1]
+    before, failure, rest = texts[1].partition("2 goto FAILED: ")
+    assert failure and before == (
+        "result: None\n--- stdout ---\n1 type: Typed into #name. Value is now 'Ada'.\n"
+    )
+    refusal, stop, after = rest.partition("\nStopped at step 2 of 3; 1 not run.")
+    nested = re.fullmatch(r"([^\r\n]+)\n  Local block selector: ([0-9a-f]{32})", refusal)
+    assert nested, texts[1]
+    assert nested[1] == direct[1]
+    assert nested[2] != direct[2]
+    assert stop and after == (
+        " Continue from step 2 — do not re-run the steps before it; they already ran.\n"
+        "['__fault', '__guardrail', '__synthetic']\n\n--- stderr ---\n(empty)"
+    )
+    # Neither the refused step nor anything after it reached the host.
     assert host.methods() == ["open", "type"]
 
 
