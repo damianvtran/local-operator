@@ -568,7 +568,13 @@ def test_network_team_restore_rechecks_view_and_custody_after_staging(
             if change == "view":
                 _set_owner_view(owner, network.network_id, head_id, allowed=False)
             else:
-                write_handoff_entry(owner.root, SID, {"phase": HANDOFF_PHASE_PREPARED})
+                # A live move belongs to this relay. Its asynchronous startup recovery
+                # rightly rolls back a prepared entry left by a previous instance.
+                write_handoff_entry(
+                    owner.root,
+                    SID,
+                    {"phase": HANDOFF_PHASE_PREPARED, "instance_id": str(owner.instance_id)},
+                )
         write(frame)
 
     monkeypatch.setattr(inbound, "_write", revoke_in_writer)
@@ -775,9 +781,26 @@ def _close_inbox_project_reader(root: Path) -> None:
         assert not project_reader._thread.is_alive()
 
 
+@pytest.fixture()
+def view_pair(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Devices:
+    """Leave the wire to the viewer and the listing polls this test drives."""
+    from local_operator.network import definitions
+    from local_operator.tui.app import OperatorApp
+
+    # The spy counts every request. A definitions tick or membership pull can
+    # speak on the same link, and the closed-sidebar watch can refill the very
+    # cache the cold-detail check clears. Park only their schedulers, before
+    # requesting the pair (the devices fixture starts the owner immediately).
+    monkeypatch.setattr(definitions, "ensure_syncer", lambda _server: None)
+    monkeypatch.setattr(relay.RelayServer, "_membership_loop", lambda _server: None)
+    monkeypatch.setattr(OperatorApp, "_watch_remote_parks", lambda _app: None)
+    value: Devices = request.getfixturevalue("pair")
+    return value
+
+
 @pytest.mark.asyncio
 async def test_network_team_restore_open_uses_view_on_phone_and_tui(
-    pair: Devices, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    view_pair: Devices, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     from starlette.testclient import TestClient
 
@@ -789,9 +812,9 @@ async def test_network_team_restore_open_uses_view_on_phone_and_tui(
     from tests.unit.notifications.test_inbox import AUTH, SYNTHETIC_TOKEN
     from tests.unit.tui.test_notifications_page import _app, _page, _page_idle, _settle
 
-    owner, head, _, _ = pair
-    network, link = await asyncio.to_thread(_live_link, pair, monkeypatch)
-    await asyncio.to_thread(_bind_team_restore_head, pair, link, monkeypatch)
+    owner, head, _, _ = view_pair
+    network, link = await asyncio.to_thread(_live_link, view_pair, monkeypatch)
+    await asyncio.to_thread(_bind_team_restore_head, view_pair, link, monkeypatch)
     _set_owner_view(owner, network.network_id, head.identity.device_id, allowed=True)
     directory = _restore_case(owner, SID)
     transcript = Transcript(directory)
