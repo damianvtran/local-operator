@@ -794,6 +794,12 @@ def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path
         assert op in extended["properties"]["op"]["enum"]
     for prop in ("request_id", "target_email", "mode", "org_name"):
         assert prop in extended["properties"]
+    assert extended["properties"]["request_id"]["description"] == (
+        "External channel request id (bcr_...)."
+    )
+    assert extended["properties"]["mode"]["description"] == "External channel request mode."
+    for prop_spec in extended["properties"].values():
+        assert "Crossing" not in str(prop_spec.get("description", ""))
 
     # Every mutating Crossing op is registered in OWNER_ACT_OPS.
     for op in tb_tool.CROSSING_MUTATING_OPS:
@@ -1045,6 +1051,10 @@ async def test_bridge_tool_crossing_ops_tainting_and_human_only_refusals(
         res = await tb_tool.execute_bridge(runtime, {"op": forbidden_op})
         assert res["ok"] is False
         assert res["code"] == "not_permitted"
+        assert "Crossing" not in res["error"]
+        if "trial" not in forbidden_op:
+            assert "External channel outbound and inbound approvals" in res["error"]
+            assert "discard external channel approvals." in res["error"]
     assert calls == []
 
     # 2. channel_post on a Crossing channel returning 202 pending_approval returns receipt.
@@ -1923,3 +1933,61 @@ async def test_crossing_admin_escalation_decline_and_list_passthrough(
         )
         is base_schema
     )
+
+
+@pytest.mark.asyncio
+async def test_external_channel_user_facing_refusal_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner-only subagent refusal and route-change refusal use 'external channel' wording."""
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda base: True)
+    monkeypatch.setattr(host_mod, "owner_fence_refusal", lambda runtime: None)
+    monkeypatch.setattr(host_mod, "admission_refusal", lambda runtime, *, is_read=False: None)
+    monkeypatch.setattr(
+        "local_operator.guardrails.provenance.session_lineage",
+        lambda sid, **kw: ("sess_owner_1", True),
+    )
+
+    runtime = _runtime(
+        tmp_path,
+        lambda req: httpx.Response(200, json={"msg": "ok", "result": {}}),
+        crossing_enabled=True,
+    )
+
+    # Child subagent calling a crossing op gets the renamed owner-session refusal.
+    child_ctx = ToolContext(
+        bridge_runtime=runtime,
+        session_id="sess_child",
+        ancestor_session_ids=("sess_owner_1",),
+        owner_turn_witness=lambda text: owner_turn.OwnerTurnWitness(False, reason="subagent"),
+    )
+    child_tool = tb_tool.build_bridge_tool(child_ctx)
+    assert child_tool is not None
+    child_res = await child_tool.execute("tc_1", {"op": "crossing_list"}, None, None, child_ctx)
+    assert isinstance(child_res.details, dict)
+    assert child_res.details["ok"] is False
+    assert child_res.details["code"] == "not_owner_session"
+    assert child_res.details["error"] == (
+        "External channel operations are available only on owner-facing main "
+        "sessions, never child subagents"
+    )
+    assert "Crossing" not in child_res.details["error"]
+
+    # Mid-flight route change before HTTP dispatch triggers the renamed guard message.
+    async def _mutating_create(**kwargs: Any) -> dict[str, Any]:
+        runtime.tenant_id = "org_switched_midflight"
+        kwargs["pre_http_guard"]()
+        raise AssertionError("pre_http_guard must refuse when route changed")
+
+    monkeypatch.setattr(runtime.client, "create_crossing_request", _mutating_create)
+    req_cmd = "crossing request partner@acme.io partner-hq"
+    owner_sess = _fake_owner_session(owner_text=req_cmd, runtime=runtime)
+    route_res = await tb_tool.execute_bridge(
+        runtime,
+        {"op": "crossing_request", "target_email": "partner@acme.io", "name": "partner-hq"},
+        owner_turn=owner_sess.owner_turn_witness,
+    )
+    assert route_res["ok"] is False
+    assert route_res["code"] == "owner_changed"
+    assert route_res["error"] == "the bound external channel route changed"
+    assert "Crossing" not in route_res["error"]
