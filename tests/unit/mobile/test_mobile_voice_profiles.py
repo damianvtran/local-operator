@@ -186,6 +186,7 @@ def test_voice_profiles_list_rejects_org_api_key_and_env_key(
     with _logged_in() as client:
         resp = client.get("/api/voice-profiles")
         assert resp.status_code == 403
+        assert resp.headers.get("cache-control") == "no-store"
         body = resp.json()
         assert body["code"] == "personal_auth_required"
         assert "personal Radient account" in body["error"]
@@ -202,6 +203,7 @@ def test_voice_profiles_list_refuses_noncanonical_base_without_opt_in(
     with _logged_in() as client:
         resp = client.get("/api/voice-profiles")
         assert resp.status_code == 400
+        assert resp.headers.get("cache-control") == "no-store"
         body = resp.json()
         assert body["code"] == "personal_auth_required"
         assert hub.requests == []
@@ -255,6 +257,7 @@ def test_voice_profiles_list_happy_path_returns_profiles_voice_lock_and_limit(
     with _logged_in() as client:
         resp = client.get("/api/voice-profiles")
         assert resp.status_code == 200, resp.text
+        assert resp.headers.get("cache-control") == "no-store"
         assert resp.json() == {
             "profiles": hub_response["profiles"],
             "voice_lock": {
@@ -288,6 +291,7 @@ def test_voice_profiles_list_maps_upstream_api_errors(
     with _logged_in() as client:
         resp = client.get("/api/voice-profiles")
         assert resp.status_code == 503
+        assert resp.headers.get("cache-control") == "no-store"
         assert resp.json() == {
             "error": "Speaker isolation service unavailable.",
             "code": "isolation_unavailable",
@@ -336,6 +340,7 @@ def test_add_sample_rejects_invalid_profile_id_with_400(
             files={"audio": ("phone.m4a", _FAKE_M4A_BYTES, "audio/mp4")},
         )
         assert resp.status_code == 400
+        assert resp.headers.get("cache-control") == "no-store"
         assert resp.json()["code"] == "invalid_profile_id"
         assert hub.requests == []
 
@@ -379,9 +384,7 @@ def test_add_sample_rejects_oversized_upload_without_tmp_rollover(
     with _logged_in() as client:
         # 1. Declared Content-Length over cap refuses before parsing even broken multipart.
         over_cl = (
-            daemon_mod.VOICE_PROFILE_MAX_FILE_BYTES
-            + daemon_mod.VOICE_PROFILE_MULTIPART_SLACK
-            + 1
+            daemon_mod.VOICE_PROFILE_MAX_FILE_BYTES + daemon_mod.VOICE_PROFILE_MULTIPART_SLACK + 1
         )
         r_cl = client.post(
             "/api/voice-profiles/vp_1/samples",
@@ -392,6 +395,7 @@ def test_add_sample_rejects_oversized_upload_without_tmp_rollover(
             },
         )
         assert r_cl.status_code == 413
+        assert r_cl.headers.get("cache-control") == "no-store"
         assert r_cl.json()["code"] == "payload_too_large"
 
         # 2. Exact 10 MiB + 1 byte audio file (total body <= 10 MiB + 256 KiB slack)
@@ -492,6 +496,7 @@ def test_add_sample_rejects_bad_multipart_empty_missing_and_unsupported_mime() -
             headers={"content-type": "application/json"},
         )
         assert r_ct.status_code == 422
+        assert r_ct.headers.get("cache-control") == "no-store"
         assert r_ct.json()["code"] == "invalid_multipart"
 
         # Non-multipart form-encoded body
@@ -567,6 +572,7 @@ def test_add_sample_rejects_org_api_key_with_403(
             files={"audio": ("phone.m4a", _FAKE_M4A_BYTES, "audio/mp4")},
         )
         assert resp.status_code == 403
+        assert resp.headers.get("cache-control") == "no-store"
         assert resp.json()["code"] == "personal_auth_required"
         assert hub.requests == []
 
@@ -622,6 +628,7 @@ def test_real_auth_store_personal_oauth_round_trip(
             files={"audio": ("iphone.m4a", _FAKE_M4A_BYTES, "audio/x-m4a")},
         )
         assert r_add.status_code == 200, r_add.text
+        assert r_add.headers.get("cache-control") == "no-store"
         assert r_add.json() == {
             "profile": {"id": "vp_real", "label": "Phone+Desk", "vector_count": 3}
         }
@@ -777,6 +784,7 @@ def test_add_sample_promotes_upstream_quality_and_error_codes(
             files={"audio": ("phone.m4a", _FAKE_M4A_BYTES, "audio/mp4")},
         )
         assert resp.status_code == status_code, resp.text
+        assert resp.headers.get("cache-control") == "no-store"
         body = resp.json()
         assert body["code"] == expected_code
         assert body["error"] == upstream_payload["error"]
@@ -784,3 +792,89 @@ def test_add_sample_promotes_upstream_quality_and_error_codes(
             assert "sample_index" not in body
         else:
             assert body["sample_index"] == expected_sample_index
+
+
+def test_upstream_injected_error_code_sanitized_in_logs_and_request_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_hub: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Newline-injected upstream error codes cannot forge log records or request reasons."""
+    injected_code = "bad_code\nFAKE status=200"
+    hub = fake_hub(lambda _req: (400, {"error": "Upstream rejected clip.", "code": injected_code}))
+    monkeypatch.setenv("RADIENT_API_BASE_URL", hub.base_url)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    _patch_personal_oauth(monkeypatch)
+
+    recorded_reasons: list[str] = []
+    real_note_reason = daemon_mod.note_reason
+
+    def spy_note_reason(scope: Any, reason: str) -> None:
+        recorded_reasons.append(reason)
+        real_note_reason(scope, reason)
+
+    monkeypatch.setattr(daemon_mod, "note_reason", spy_note_reason)
+
+    with _logged_in() as client:
+        with caplog.at_level("WARNING", logger="local_operator.mobile.daemon"):
+            r_list = client.get("/api/voice-profiles")
+            r_add = client.post(
+                "/api/voice-profiles/vp_phone_1/samples",
+                files={"audio": ("phone.m4a", _FAKE_M4A_BYTES, "audio/mp4")},
+            )
+
+    assert r_list.status_code == 400
+    assert r_list.headers.get("cache-control") == "no-store"
+    assert r_add.status_code == 400
+    assert r_add.headers.get("cache-control") == "no-store"
+
+    upstream_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "upstream refusal:" in record.getMessage()
+    ]
+    assert len(upstream_lines) == 2
+    for line in upstream_lines:
+        assert "\n" not in line
+        assert "\r" not in line
+        assert "code=bad_code FAKE status=200" in line
+
+    assert recorded_reasons == ["bad_code FAKE status=200", "bad_code FAKE status=200"]
+    for reason in recorded_reasons:
+        assert "\n" not in reason
+        assert "\r" not in reason
+
+
+@pytest.mark.asyncio
+async def test_read_voice_profile_sample_upload_ignores_non_ascii_unicode_content_length() -> None:
+    """Non-ASCII Unicode digits (e.g. ``²``) in ASGI Content-Length do not raise ValueError."""
+    boundary = b"----UnicodeCLBoundary"
+    body_bytes = (
+        b"--"
+        + boundary
+        + b'\r\nContent-Disposition: form-data; name="audio"; filename="phone.m4a"\r\n'
+        b"Content-Type: audio/mp4\r\n\r\n" + _FAKE_M4A_BYTES + b"\r\n--" + boundary + b"--\r\n"
+    )
+    sent = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/voice-profiles/vp_1/samples",
+        "headers": [
+            (b"content-type", b"multipart/form-data; boundary=" + boundary),
+            # U+00B2 ('²'): str.isdigit() is True, int('²') raises ValueError.
+            (b"content-length", "²".encode("latin-1")),
+        ],
+    }
+    req = StarletteRequest(scope, receive)
+    upload, refusal = await daemon_mod._read_voice_profile_sample_upload(req)
+    assert refusal is None
+    assert upload == ("phone.m4a", _FAKE_M4A_BYTES, "audio/mp4")

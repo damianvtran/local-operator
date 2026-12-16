@@ -619,7 +619,9 @@ async def _read_voice_profile_sample_upload(
         return 413, "payload_too_large", {"error": msg, "code": "payload_too_large"}
 
     declared = (request.headers.get("content-length") or "").strip()
-    if declared.isdigit() and int(declared) > limit:
+    # RFC 9110 Content-Length is ASCII digits only; ``str.isdigit()`` accepts
+    # Unicode superscripts like ``²`` that raise ``ValueError`` in ``int()``.
+    if declared.isascii() and declared.isdigit() and int(declared) > limit:
         return None, _too_large()
     if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
         return None, (
@@ -718,6 +720,7 @@ async def _read_voice_profile_sample_upload(
         return (filename, payload, media_type), None
     finally:
         await form.close()
+
 
 #: The client classes the transcribe log line may name. The web client and the
 #: phone app declare themselves with a multipart ``client`` field; anything else
@@ -14301,20 +14304,21 @@ def build_app(daemon: MobileDaemon):
                 status,
                 code,
             )
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
         try:
             result = await asyncio.to_thread(client.list_voice_profiles)
         except APIError as exc:
             status, code, body = _voice_profile_api_error_response(exc)
-            note_reason(request.scope, code)
+            safe_code = _stt_log_text(code, limit=80) or "voice_profile_upstream"
+            note_reason(request.scope, safe_code)
             logger.warning(
                 "mobile voice-profiles list upstream refusal: status=%s code=%s upstream=%s",
                 status,
-                code,
+                safe_code,
                 exc.status_code if exc.status_code is not None else type(exc).__name__,
             )
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
         except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
             logger.exception("mobile voice-profiles list failed unexpectedly")
             note_reason(request.scope, "voice_profile_internal")
@@ -14324,6 +14328,7 @@ def build_app(daemon: MobileDaemon):
                     "code": "voice_profile_internal",
                 },
                 status_code=500,
+                headers={"Cache-Control": "no-store"},
             )
 
         raw_profiles = result.get("profiles") if isinstance(result, dict) else None
@@ -14343,7 +14348,8 @@ def build_app(daemon: MobileDaemon):
                     "sensitivity": voice_lock.sensitivity,
                 },
                 "max_samples_per_profile": max_samples,
-            }
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     async def api_voice_profile_add_sample(request: Request) -> Response:
@@ -14368,6 +14374,7 @@ def build_app(daemon: MobileDaemon):
                     "code": "invalid_profile_id",
                 },
                 status_code=400,
+                headers={"Cache-Control": "no-store"},
             )
 
         upload_result, upload_refusal = await _read_voice_profile_sample_upload(request)
@@ -14383,7 +14390,7 @@ def build_app(daemon: MobileDaemon):
                 status,
                 code,
             )
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
         filename, payload, media_type = upload_result
 
@@ -14408,7 +14415,7 @@ def build_app(daemon: MobileDaemon):
                 status,
                 code,
             )
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
         try:
             result = await asyncio.to_thread(
@@ -14423,20 +14430,22 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse(
                 {"error": str(exc), "code": "invalid_profile_id"},
                 status_code=400,
+                headers={"Cache-Control": "no-store"},
             )
         except APIError as exc:
             status, code, body = _voice_profile_api_error_response(exc)
-            note_reason(request.scope, code)
+            safe_code = _stt_log_text(code, limit=80) or "voice_profile_upstream"
+            note_reason(request.scope, safe_code)
             logger.warning(
                 "mobile voice-profile sample upstream refusal: status=%s code=%s "
                 "upstream=%s bytes=%s media=%s",
                 status,
-                code,
+                safe_code,
                 exc.status_code if exc.status_code is not None else type(exc).__name__,
                 len(payload),
                 media_type,
             )
-            return JSONResponse(body, status_code=status)
+            return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
         except Exception:  # noqa: BLE001 — unforeseen faults stay structured 500s
             logger.exception("mobile voice-profile sample upload failed unexpectedly")
             note_reason(request.scope, "voice_profile_internal")
@@ -14446,9 +14455,10 @@ def build_app(daemon: MobileDaemon):
                     "code": "voice_profile_internal",
                 },
                 status_code=500,
+                headers={"Cache-Control": "no-store"},
             )
 
-        return JSONResponse({"profile": result})
+        return JSONResponse({"profile": result}, headers={"Cache-Control": "no-store"})
 
     # --- projects ---------------------------------------------------------
     #
