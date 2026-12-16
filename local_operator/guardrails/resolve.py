@@ -1748,6 +1748,9 @@ class Creation:
     path: str | None = None
     parent: str | None = None
     pattern: str | None = None
+    #: A worktree can be created outside its repo. History needs the Git
+    #: base for this candidate, not a guess from the destination's parent.
+    worktree_cwd: str | None = None
 
 
 @dataclass
@@ -7074,7 +7077,12 @@ class _Walker:
             self._mktemp(args)
             return
         if name == "git":
-            self._git(args)
+            # Wrappers and Git's repository overrides can redirect even an
+            # absolute -C. Preserve the ledger candidates, not history proof.
+            pin_cwd = len(words) == len(unpeeled) and not any(
+                k in st.env or k in assigned for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+            )
+            self._git(args, pin_cwd=pin_cwd)
             return
         if name in ("truncate", "gtruncate"):
             operands, _ = _operands(args, _TRUNCATE_VALUE_FLAGS)
@@ -8282,16 +8290,24 @@ class _Walker:
                 return  # remote destination: not this machine's paths
             self._add(dest, "clean", "rsync")
 
-    def _git(self, args: list[Expanded]) -> None:
+    def _git(self, args: list[Expanded], *, pin_cwd: bool) -> None:
         cwd_override: Expanded | None = None
+        # The parser models a single -C, not chained options or a separate
+        # fan of Git bases that might move with an absolute destination.
         while args and args[0].text.startswith("-"):
             if args[0].text == "-C" and len(args) > 1:
+                pin_cwd = (
+                    pin_cwd
+                    and cwd_override is None
+                    and not any(ref[0] in self.for_lists for ref in args[1].refs)
+                )
                 cwd_override = args[1]
                 args = args[2:]
                 continue
+            pin_cwd = False
             args = args[1:]
         if args and args[0].text in ("worktree", "clone"):
-            self._git_tree(args, cwd_override)
+            self._git_tree(args, cwd_override, pin_cwd=pin_cwd)
             return
         if not args or args[0].text != "clean":
             return
@@ -8811,6 +8827,7 @@ class _Walker:
         *,
         name_of: Callable[[Expanded], Expanded | None] | None = None,
         cwd_fan: bool = False,
+        pin_worktree_cwd: bool = False,
     ) -> None:
         """Record a creation candidate for ``exp`` and every ``for`` value it takes.
 
@@ -8841,7 +8858,9 @@ class _Walker:
             named = name_of(word) if name_of is not None else word
             path = self._literal_dir(named, base) if named is not None else None
             if path is not None:
-                self.result.created.append(Creation(kind=kind, path=path))
+                self.result.created.append(
+                    Creation(kind=kind, path=path, worktree_cwd=base if pin_worktree_cwd else None)
+                )
                 self._name(path)
         if not cwd_fan or (exp.refs and any(r[0] in self.for_lists for r in exp.refs)):
             return
@@ -8854,7 +8873,9 @@ class _Walker:
         for cwd in self.state.cwd_fan:
             other = self._literal_dir(named, cwd)
             if other is not None and other != first:
-                self.result.created.append(Creation(kind=kind, path=other))
+                self.result.created.append(
+                    Creation(kind=kind, path=other, worktree_cwd=cwd if pin_worktree_cwd else None)
+                )
                 self._name(other)
 
     def _mkdir(self, args: list[Expanded]) -> None:
@@ -8888,7 +8909,9 @@ class _Walker:
             Creation(kind="mktemp", parent=os.path.dirname(path), pattern=pattern)
         )
 
-    def _git_tree(self, args: list[Expanded], cwd_override: Expanded | None) -> None:
+    def _git_tree(
+        self, args: list[Expanded], cwd_override: Expanded | None, *, pin_cwd: bool
+    ) -> None:
         base = self.state.cwd
         if cwd_override is not None:
             base = self._literal_dir(cwd_override)
@@ -8922,7 +8945,13 @@ class _Walker:
             operands, forced = _parse_git_worktree_add_args(args[2:])
             if operands:
                 if base is not None:
-                    self._create("worktree", operands[0], base, cwd_fan=cwd_override is None)
+                    self._create(
+                        "worktree",
+                        operands[0],
+                        base,
+                        cwd_fan=cwd_override is None,
+                        pin_worktree_cwd=pin_cwd,
+                    )
                 if forced and (base is None or operands[0].opaque):
                     saved = self.state.cwd
                     self.state.cwd = base

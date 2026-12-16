@@ -3503,8 +3503,54 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
     return _registered_plain_disk_payload(real, tracked, own=own)
 
 
+_PNPM_NAME = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
+# Local tarballs also land in physical store slots (file+fixture-0.tgz).
+# This is a directory name, never a file: URL or a workspace link to follow.
+_PNPM_SLOT = (
+    rf"(?:@{_PNPM_NAME}\+)?{_PNPM_NAME}@"
+    r"(?:[0-9]+\.[0-9]+\.[0-9]+(?:[-+_][a-zA-Z0-9@+_.()-]+)?"
+    r"|file\+[a-zA-Z0-9][a-zA-Z0-9._+-]*\.tgz)"
+)
+_PNPM_LINK = re.compile(
+    rf"(?:(?P<store>\.pnpm/)(?:(?P<host>{_PNPM_SLOT})/)?node_modules/)?"
+    rf"(?P<package>(?P<scope>@{_PNPM_NAME}/)?{_PNPM_NAME})"
+)
+
+
+def _pnpm_link_target(link: str, raw: str) -> str | None:
+    """Return the package directory required by this link, relative to node_modules.
+
+    Accept only pnpm's literal relative spellings. Normalizing even one extra
+    ``segment/..`` could hide a symlink hop outside the physical inventory.
+    """
+    match = _PNPM_LINK.fullmatch(link)
+    if not match:
+        return None
+    # Scoped links climb out of @scope first. Hoisted and transitive links
+    # start within .pnpm, one or two levels below the virtual store root.
+    prefix = "../" if match["scope"] else ""
+    if match["store"]:
+        prefix += "../../" if match["host"] else "../"
+    else:
+        prefix += ".pnpm/"
+    if not raw.startswith(prefix):
+        return None
+    slot, _, rest = raw[len(prefix) :].partition("/")
+    package = match["package"]
+    if (
+        not re.fullmatch(_PNPM_SLOT, slot)
+        or not slot.startswith(package.replace("/", "+") + "@")
+        or rest != f"node_modules/{package}"
+    ):
+        return None
+    return f".pnpm/{slot}/{rest}"
+
+
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
+    pnpm_targets: set[str] = set()
+    package_dirs: set[str] = set()
+    sensitive_ignored = False
     stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
     off_list_counts: dict[str, int] = {}
     seen = 0
@@ -3538,6 +3584,19 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     if child.is_symlink() and key not in tracked:
                         if _shared_dependencies_link(real, key, own=own):
                             continue
+                        parent, sep, link = f"/{key}".partition("/node_modules/")
+                        if sep:
+                            # A local install must be wholly ignored. Never let
+                            # an invalid package link fall through to a target
+                            # probe, not even for a dangling or indirect link.
+                            modules = (parent + "/node_modules").lstrip("/")
+                            if modules in tracked_dirs or not own() or sensitive:
+                                return "unverified local payload"
+                            target = _pnpm_link_target(link, os.readlink(child.path))
+                            if target is None:
+                                return "unverified local payload"
+                            pnpm_targets.add(f"{modules}/{target}")
+                            continue
                         # Unlinking an ignored file link (even .env or a
                         # dangling link) removes no target bytes. Do not use
                         # that witness for links into Git metadata or for
@@ -3552,6 +3611,8 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if stat.S_ISDIR(target_stat.st_mode):
                             return "unverified local payload"
                         continue
+                    if sensitive and key not in tracked and key not in tracked_dirs:
+                        sensitive_ignored = True
                     if child.is_dir(follow_symlinks=False):
                         if (
                             child.name in _OS_METADATA_FILES
@@ -3574,10 +3635,21 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         stack.append((child.path, key, sensitive, regenerable, child_root))
                     elif sensitive and key not in tracked and not own():
                         return "sensitive ignored payload"
+                    elif child.name == "package.json" and child.is_file(follow_symlinks=False):
+                        # Only the physical walk can witness the directory and
+                        # a regular manifest. The link itself proves neither.
+                        package_dirs.add(relative)
             if {"head", "objects", "refs"} <= markers:
                 return "nested Git repository"
     except OSError:
         return "local payload could not be verified"
+    # Link order is arbitrary. Require the same full checkout-relative path
+    # after the entire bounded walk, including repository and device checks.
+    if not pnpm_targets <= package_dirs:
+        return "unverified local payload"
+    # Do not combine the new witness with an own-tree sensitive-file exception.
+    if pnpm_targets and sensitive_ignored:
+        return "sensitive ignored payload"
     return "clean"
 
 
