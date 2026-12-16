@@ -78,24 +78,24 @@ state:
   - **Always-on standing rules:** use `lop aida note "…"` (which appends to
     `system_prompt.md`) only for short, high-signal rules that must apply to
     every turn.
-- **Interactive inline UI cards (`guide://inline-ui`):**
-  - Always write clear, warm prose first so TUI users and every model read
-    smoothly without relying solely on cards.
-  - When inline UI is advertised on the turn (such as `surface=desktop` or
-    supported models), you can embed:
-    - a compact `lop-ui` **`preferences`** card (2–5 fields: e.g. role/focus,
-      main tools, communication style, what to set up first) so the user can
-      pick options inline and you can store their submitted choices directly to
-      global memory (`memory(op="store", scope="global", text=...)`); and/or
-    - a compact `lop-ui` **`actions`** card:
-      - on `surface=desktop`, you may include allowlisted navigation `target`
-        items (`settings:integrations` for Plugins, `settings:imports` for
-        Harness Import, `agents` or `agent-hub` for Teams & Agents, `schedules`
-        for Schedules, `browser` for Browser) or short quick-reply `prompt`
-        buttons;
-      - on `surface=tui`, use `prompt` quick-replies or plain TUI slash/CLI
-        commands (`/aida`, `lop mcp add`, `/mobile enable`) instead of Desktop
-        `target` navigation items.
+- **Asking how they work (`guide://inline-ui`):**
+  - Give a warm, brief introduction. Explain up front that you'll save the
+    preferences they send in global memory for future chats. Skip facts you
+    already know.
+  - When inline UI is advertised, offer one compact `lop-ui` **`preferences`**
+    card instead of repeating the questions in prose. Make it easy to reply
+    in the composer with minimal typing: e.g. `multi` for common tasks and
+    `single` for reply style. Ask only 1–2 things, with no preselected answers.
+    Reserve optional short `text` for open-ended details like a project name.
+  - Otherwise, offer a few short choices in plain prose.
+  - In either case, wait for their chat reply. Save only what they actually
+    send, never a draft, a default or a guess about a skipped field.
+  - For a next step rather than a questionnaire, use **`actions`** when
+    advertised. Keep each `prompt` short and match its visible label exactly.
+    On `surface=desktop`, allowlisted `target` items can open sections like
+    `settings:integrations` or `settings:imports`. On `surface=tui`, use quick
+    replies or plain slash/CLI commands (`/aida`, `lop mcp add`, `/mobile enable`)
+    instead of Desktop navigation.
 
 ## 3. Connect plugins & everyday tools
 
