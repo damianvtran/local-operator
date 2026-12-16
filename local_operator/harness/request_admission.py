@@ -50,6 +50,7 @@ class ScopedRequestBudget:
         self.used = 0
         self.in_flight = 0
         self.exhausted = False
+        self.tool_calls_refused = 0
 
     @property
     def remaining(self) -> int:
@@ -72,6 +73,7 @@ class ScopedRequestBudget:
         """Cue returned by ``LoopConfig.tool_gate`` when tool calls must stop."""
         if not self.reserve_final_handoff_reached():
             return None
+        self.tool_calls_refused += 1
         if self.scope.startswith("verifier-repair"):
             return (
                 f"Repair request budget reached ({self.used} of {self.max_requests} "

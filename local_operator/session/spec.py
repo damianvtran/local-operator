@@ -643,15 +643,15 @@ class SessionSpec:
     #: strategies, fresh-context verification on substantive mutations), or
     #: ``"on"`` (always run active verification gates when budget permits).
     completion_verification: Literal["off", "auto", "on"] = "off"
-    #: Completion verification strategy: ``"verified"`` (default — zero-FP
-    #: Step 2.25 integrity + structural diff + git credential gate, Step 2.30
-    #: visual inspection gate, Step 2.5 self-confession fix, and gated Step 2.75
-    #: warm adversarial verification, skipping Step 3 cold LLM subagent),
-    #: ``"deterministic"`` (Steps 2.25/2.30/2.5 only, zero extra LLM calls on
-    #: clean runs), ``"finisher"`` (opt-in Independent Finisher), or ``"critic"``
-    #: (opt-in Critic v5).
+    #: Completion verification strategy: ``"deterministic"`` (default —
+    #: zero-cost machine-verified Step 2.25 integrity + structural preservation
+    #: + orphan-rename + git credential gate and Step 2.30 visual inspection
+    #: gate only, skipping prose Step 2.5, Step 2.75, and Step 3),
+    #: ``"verified"`` (opt-in Steps 2.25/2.30/2.5 + gated Step 2.75 warm
+    #: adversarial verification), ``"finisher"`` (opt-in Independent Finisher),
+    #: or ``"critic"`` (opt-in Critic v5).
     completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
-        "verified"
+        "deterministic"
     )
     #: Reasoning effort passed to the fresh-context completion verifier child
     #: (defaults to ``"adaptive"``: ``"medium"`` on simple turns, escalating to

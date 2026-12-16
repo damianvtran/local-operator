@@ -1229,7 +1229,7 @@ def _refuse_attach_extras(spec: SessionSpec, *, warm_tool_prefix: bool = False) 
         set_fields.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.completion_verification != "off":
         set_fields.append("completion_verification")  # i18n: ignore spec field identifier
-    if spec.completion_verification_strategy != "verified":
+    if spec.completion_verification_strategy != "deterministic":
         set_fields.append("completion_verification_strategy")  # i18n: ignore spec field identifier
     if spec.completion_verification_effort != "adaptive":
         set_fields.append("completion_verification_effort")  # i18n: ignore spec field identifier
@@ -1286,7 +1286,7 @@ def _refuse_spawn_extras(spec: SessionSpec) -> None:
         blockers.append("include_resources_catalog")  # i18n: ignore spec field identifier
     if spec.completion_verification != "off":
         blockers.append("completion_verification")  # i18n: ignore spec field identifier
-    if spec.completion_verification_strategy != "verified":
+    if spec.completion_verification_strategy != "deterministic":
         blockers.append("completion_verification_strategy")  # i18n: ignore spec field identifier
     if spec.completion_verification_effort != "adaptive":
         blockers.append("completion_verification_effort")  # i18n: ignore spec field identifier

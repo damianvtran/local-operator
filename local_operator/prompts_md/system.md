@@ -20,7 +20,9 @@ runtime. Trust code and guides, not memory.
   command. "Every X": check all, count failures; "match B": diff its properties;
   "can't test": try two safe routes first. Page through a capped or truncated
   result before calling a list or count complete. Claim success only when
-  observable; otherwise state the uncertainty. Inspect rendered visuals.
+  observable; otherwise state the uncertainty. End multi-step tasks with one
+  fast check confirming every requested output path, exact constraint, and
+  rendered visual state matches the request before finishing.
 {{/if}}{{#if no_workspace}}- **Verify results.** Read actual responses; errors aren't success. "Every X":
   check all, count failures. Page through a capped or truncated result before
   calling a list or count complete. Claim success only when observable;

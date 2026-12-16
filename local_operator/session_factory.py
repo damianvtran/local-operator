@@ -8163,13 +8163,13 @@ async def create_session(
 
     # Completion verification policy: for workspace sessions where config.yml
     # does NOT explicitly override ``completion_verification``, default to
-    # Gen 15 verified gates (``mode="auto"``, ``strategy="verified"``).
+    # Gen 16 deterministic gates (``mode="auto"``, ``strategy="deterministic"``).
     # No-workspace sessions stay ``"off"``; SDK (``SessionSpec``, including
     # ``automation_pipeline``) and ``lop exec`` explicitly apply their own
     # policy via ``Session.set_completion_verification`` after construction.
     config_values = getattr(config_manager.get_config(), "values", None)
     cv_opt_in = _config_completion_verification(config_values)
-    cv_strategy = _config_completion_verification_strategy(config_values) or "verified"
+    cv_strategy = _config_completion_verification_strategy(config_values) or "deterministic"
     has_explicit_cv_mode = (
         isinstance(config_values, Mapping)
         and _normalize_config_completion_verification_mode(
