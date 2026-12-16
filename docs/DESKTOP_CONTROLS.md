@@ -844,12 +844,21 @@ about the retry. Reads carry no request_id and are free to repeat.
 With `features.org_auto_sync: 1`, `org_auto_sync.get` and `org_auto_sync.set`
 read or change this device's private Hub imports. Both require `account_id` (the
 displayed account, not a credential selector) and `tenant_id`; the backend verifies
-active Team membership. The write also takes `request_id` and exactly three boolean
-payload fields: `{"team":true,"agent":true,"skill":true}`. Both return those
-three fields in `result.data`. Enabling any kind wakes discovery, not a full linked
-update. Older desktops can still use `features.org_team_subscription: 1` and
-`org_team_subscription.get`/`.set` with `{enabled}` for teams alone; newer desktops
-must not send the three-way selection unless the new capability is present.
+active Team membership. Both return exactly four booleans in `result.data`:
+`{"team":true,"agent":true,"skill":true,"subscribe":false}` by default. Unset
+categories inherit `hub.org.auto_enrol`, including prior opt-outs. `subscribe` is
+separate: it follows later revisions of **future automatic downloads** only. It
+never changes existing links or enables publishing. With all categories off the
+choice is remembered but nothing downloads. Only enabling a category wakes discovery.
+
+The write also requires `request_id` and a payload with the four desired booleans
+plus `expected`, the four booleans last displayed. If that snapshot is stale,
+HTTP 409 `org_auto_sync_changed` means nothing was saved: reload the choices before
+editing again. A lost response can be recovered by replaying the identical request
+with the same ID, without applying it twice. Older desktops can still use
+`features.org_team_subscription: 1` and `org_team_subscription.get`/`.set` with
+`{enabled}` for teams alone, preserving the other choices. Newer desktops must not
+send the four-field selection unless `features.org_auto_sync` is present.
 
 The backend resolves and refreshes the Radient credential through AuthStore.
 Provisioned application keys are stored centrally and removed from the response.

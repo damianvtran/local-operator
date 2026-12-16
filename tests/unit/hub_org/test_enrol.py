@@ -218,11 +218,36 @@ def test_first_enrol_pulls_everything_with_adopt_link(cfg: Path, monkeypatch) ->
         assert call["on_conflict"] == "adopt-link"
         # Unattended: never a model merge (design review U1, agent review R4).
         assert call["allow_llm"] is False
-        assert call["subscribe"] is True and call["auto_push"] is False
+        assert call["subscribe"] is False and call["auto_push"] is False
     record = _record(cfg)
     assert record["seen"]["t-1"] == {"agent": ["a1"], "skill": ["s1"]}
     last = enrol.last_enrol(cfg)["t-1"]
     assert last["adopted"] == hub.adopted and last["pulled"] == 1
+
+
+def test_subscribe_is_not_a_category_and_changes_invalidate_pending_work(cfg, monkeypatch):
+    from local_operator.hub_org.settings import TeamSubscription
+
+    pref = TeamSubscription(BASE, "acct", ORG.tenant_id)
+    off = {"agent": False, "team": False, "skill": False, "subscribe": True}
+    pref.set_selection(cfg, off)
+    hub = Hub([Item("agent", "a1", "coder")])
+    _wire(monkeypatch, hub)
+    with monkeypatch.context() as m:
+        m.setattr(el, "person_client", lambda *_: pytest.fail("unexpected token refresh"))
+        enrol.sync_new_teams(cfg)
+        assert enrol.refresh_team_gate(cfg, pref)
+    assert hub.lists == 0
+    enabled = {**off, "agent": True}
+    pref.set_selection(cfg, enabled)
+    enrol.sync_new_teams(cfg)
+    [pull] = hub.pulls
+    monkeypatch.setattr(
+        "local_operator.hub_org.team_catalogue.subscription_is_current", lambda *a, **kw: True
+    )
+    assert pull["subscribe"] and pull["policy_commit_admit"]()
+    pref.set_selection(cfg, {**enabled, "subscribe": False})
+    assert not pull["policy_commit_admit"]() and not pull["admit"]()
 
 
 def test_linked_items_are_left_to_the_runner(cfg: Path, monkeypatch) -> None:

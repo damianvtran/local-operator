@@ -1,7 +1,7 @@
 {
   "wire.hub_pull.ask.local_edits": "* میں آپ کی اپنی تبدیلیاں ہیں: وہ برقرار رکھی جاتی ہیں یا merge کی جاتی ہیں، کبھی اوور رائٹ نہیں ہوتیں۔",
   "wire.hub_pull.ask.more": "{names}، اور {count} مزید",
-  "wire.hub_pull.ask.new": "{count, plural, one {# نیا آئٹم} other {# نئے آئٹمز}}: {names}",
+  "wire.hub_pull.ask.new": "{count, plural, one {# نیا آئٹم شامل کیا جائے گا اور اپ ڈیٹ ہوتا رہے گا} other {# نئے آئٹمز شامل کیے جائیں گے اور اپ ڈیٹ ہوتے رہیں گے}}: {names}",
   "wire.hub_pull.ask.option.not_now": "ابھی نہیں",
   "wire.hub_pull.ask.option.not_now.description": "فی الحال کچھ نہ بدلیں۔",
   "wire.hub_pull.ask.option.update": "ابھی اپ ڈیٹ کریں",

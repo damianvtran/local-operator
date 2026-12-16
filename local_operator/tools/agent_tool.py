@@ -3174,9 +3174,11 @@ async def _op_org(
                         "The signed-in Team account or subscription changed; no changes made.",
                     )
                 # An old yes (or old standing grant) must not cross a change
-                # of person, destination or per-kind auto-import selection.
-                enabled = ",".join(sorted(k for k, on in auto_sync.items() if on))
-                state["plan"].binding = f"{subscription.binding_key()}:{enabled}"
+                # of person, destination, categories or subscription consent.
+                # Bind false explicitly too: pre-split grants did not cover
+                # the separate decision to follow future revisions.
+                snapshot = ",".join(f"{k}={int(on)}" for k, on in sorted(auto_sync.items()))
+                state["plan"].binding = f"{subscription.binding_key()}:{snapshot}"
                 state["plan"].auto_sync = auto_sync
         return state, ""
 

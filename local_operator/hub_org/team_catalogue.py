@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import random
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,16 @@ POLL_SECONDS = 60.0
 # clients are spread out in steady state and don't hammer an unhealthy hub.
 JITTER = 0.10
 MAX_BACKOFF_SECONDS = 15 * 60
+
+
+@contextmanager
+def desktop_login(store: Any | None) -> Iterator[None]:
+    """Use the desktop's live login choice through gate refresh and actual delivery."""
+    token = el._desktop_store.set(store)
+    try:
+        yield
+    finally:
+        el._desktop_store.reset(token)
 
 
 class CatalogueUnavailable(RuntimeError):
@@ -76,6 +88,12 @@ def subscription_is_current(
             return False
         # The locked writer may inspect committed local login state, but must
         # not enter the OAuth refresh or mesh broker lock/dial paths.
+        desktop = el._desktop_store.get()
+        if desktop is not None:
+            return (
+                desktop.db_path == (config_dir / "auth.db").resolve()
+                and desktop.current_local_oauth_account("radient") == subscription.account_id
+            )
         store = AuthStore.open_read_only(config_dir / "auth.db")
         try:
             return store.current_local_oauth_account("radient") == subscription.account_id

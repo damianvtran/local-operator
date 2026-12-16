@@ -4052,6 +4052,14 @@ def _download_bundle_archive(
     archive = directory / "bundle.zip"
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        # A private catalogue worker holds the enrolment lease. Bound the
+        # actual stream as well as the metadata calls; an unbounded fallback
+        # here could starve every later kind and account.
+        extra: dict[str, Any] = {}
+        if bearer and ctx.admit is not None:
+            from local_operator.hub_org.team_dependencies import REQUEST_TIMEOUT
+
+            extra["timeout"] = REQUEST_TIMEOUT
         fd = os.open(archive, flags, 0o600)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -4060,8 +4068,11 @@ def _download_bundle_archive(
                     dest=handle,
                     max_bytes=manifest.bundle.size,
                     bearer=bearer,
+                    **extra,
                 )
         except TypeError:
+            if extra:
+                raise
             # A client predating the ``bearer`` keyword takes no decision, so it
             # is called bare and its own default applies -- which for
             # ``RadianClient`` is ``bearer=True``, i.e. a required key. So this
@@ -4311,6 +4322,7 @@ def install_skill(
     adoption_strategy: Literal["merge", "keep-local", "take-hub"] = "merge",
     allow_llm: bool = True,
     expected_remote_revision: str | None = None,
+    expected_adoption_tree: str | None = None,
 ) -> dict[str, Any]:
     """Install ONE remote skill as a new local link (UI ``hub.skillPull``).
 
@@ -4374,6 +4386,14 @@ def install_skill(
         raise ValueError("skill revision changed after planning; retry with a fresh plan")
     local_id = identity.local_id
     bundle = resolved.bundle
+    if expected_adoption_tree is not None and (
+        visibility != "org"
+        or adoption_strategy != "keep-local"
+        or not expected_remote_revision
+        or bundle is None
+        or bundle.fingerprint != expected_adoption_tree
+    ):
+        raise ValueError("bundle identity changed after listing; retry with a fresh plan")
     if form is not None:
         # A caller that NAMES the carrier is asserting what it is installing; a
         # mismatch is refused rather than silently installing the other form.
@@ -4474,18 +4494,11 @@ def install_skill(
                 "origin-conflict", "managed alias belongs to another local skill origin"
             )
         destination = storage.path(alias)
-        # BUNDLE ADOPTION (take-hub only). A bundle has no per-file merge engine
-        # -- its content is a hash-bound archive, so a merged tree could never
-        # match the published tree hash -- which is why bundles used to stop at
-        # the storage's hard ``alias-occupied`` refusal with no way forward. The
-        # org bulk pull (``hub_org.pull``) needs one, and hub-wins-with-backup
-        # is the only honest adoption for an archive. The occupying folder is
-        # snapshotted to ``hub/backups/skill-adopt-<alias>-<uuid>`` with the
-        # SAME ``durable_snapshot`` the document adoption uses (so one restore
-        # procedure covers both), then moved aside and replaced by the hub's
-        # archive in the ordinary install transaction. Only a folder no hub
-        # origin owns qualifies (``owner is None``); an owned alias is a
-        # reinstall/resume and keeps its own path.
+        # A bundle is a hash-bound archive; there is no per-file merge.
+        # Snapshot an unowned folder as for document adoption. A matching
+        # private tree can be linked in place after verification, but only an
+        # explicit take-hub can move it aside and install different bytes.
+        # An owned alias is a reinstall/resume and keeps its own path.
         bundle_adoption: dict[str, Any] | None = None
         if bundle is not None and owner is None and destination.exists():
             if dry_run:
@@ -4509,7 +4522,7 @@ def install_skill(
                     "links": links_snapshot(ctx),
                     "dry_run": True,
                 }
-            if adoption_strategy != "take-hub" or not confirm:
+            if (adoption_strategy != "take-hub" and expected_adoption_tree is None) or not confirm:
                 raise LinkError(
                     "alias-occupied",
                     f"a skill named {alias!r} already exists on this machine outside the hub; "
@@ -4840,7 +4853,7 @@ def install_skill(
                 # r3-m1): an unsafe local copy (exec bit, symlink, empty file) is
                 # the operator's to fix, so it must not fetch 25 MB first and
                 # must not be described as a bad ARCHIVE.
-                install_before: str | None = None
+                install_before = expected_adoption_tree
                 if reinstall:
                     destination = ManagedBundleStorage(ctx.config_dir).path(alias)
                     if destination.is_dir():
@@ -4864,7 +4877,7 @@ def install_skill(
                     bundle,
                     bearer=resolved.identity.visibility == "org",
                 )
-                # Bundle adoption: the snapshot above is the durable backup;
+                # Explicit take-hub: the snapshot above is the durable backup;
                 # the live folder is moved to a dot-prefixed sibling (skill
                 # discovery skips dot entries) so the install sees a free alias,
                 # and moved BACK if the transaction refuses -- a failed adopt
@@ -4873,7 +4886,7 @@ def install_skill(
                 occupying_path: Path | None = None
                 try:
                     ctx.require_admission()
-                    if bundle_adoption is not None:
+                    if bundle_adoption is not None and expected_adoption_tree is None:
                         occupying_path = Path(bundle_adoption["occupying"])
                         aside = occupying_path.with_name(
                             f"{_ADOPT_ASIDE_PREFIX}{alias}-{secrets.token_hex(6)}"
@@ -4888,7 +4901,12 @@ def install_skill(
                         expected_fingerprint=install_before,
                         expected_policy_revision=current.revision,
                         automatic=False,
-                        basis="reinstall" if reinstall else "initial-install",
+                        basis=(
+                            "adopt-identical"
+                            if expected_adoption_tree is not None
+                            else "reinstall" if reinstall else "initial-install"
+                        ),
+                        commit_admit=ctx.policy_commit_admit,
                     )
                 except BaseException:
                     if (
@@ -4917,6 +4935,7 @@ def install_skill(
                     expected_policy_revision=current.revision,
                     automatic=False,
                     basis="initial-install",
+                    commit_admit=ctx.policy_commit_admit,
                 )
             installed = True
         except LinkError:

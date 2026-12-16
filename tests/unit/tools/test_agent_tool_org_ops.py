@@ -113,8 +113,9 @@ def test_hub_wins_needs_confirmation(_isolated: Path) -> None:
 
 @pytest.fixture
 def member_hub(_isolated: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    from tests.unit.hub_org.test_pull import FakeOrgHub
+    from tests.unit.hub_org.test_pull import FakeOrgHub, _local_member
 
+    _local_member(_isolated)
     _seed(_isolated, [{"tenant_id": TENANT, "tenant_name": "Minerva", "role": "member"}])
     hub = FakeOrgHub(configured_radient_base_url(ConfigManager(_isolated)))
     monkeypatch.setattr(eligibility, "person_client", lambda *_: (hub, "acct"))
@@ -137,6 +138,16 @@ SKILL_A = "33333333-3333-4333-8333-333333333333"
 SKILL_B = "55555555-5555-4555-8555-555555555555"
 
 
+@pytest.fixture
+def standing_subscription(_isolated, member_hub):
+    from local_operator.hub_org.settings import TeamSubscription
+
+    pref = TeamSubscription(member_hub.base_url, "acct", TENANT)
+    pref.set_selection(_isolated, {**pref.selection(_isolated), "subscribe": True})
+    return pref
+
+
+@pytest.mark.usefixtures("standing_subscription")
 def test_org_pull_resolves_a_unique_prefix_and_names_the_id(_isolated: Path, member_hub) -> None:
     from tests.unit.hub_org.test_pull import _skill_doc
 
@@ -161,6 +172,7 @@ def test_org_pull_refuses_an_ambiguous_prefix_with_candidates(_isolated: Path, m
     assert not (_isolated / "skills").exists()
 
 
+@pytest.mark.usefixtures("standing_subscription")
 def test_org_pull_exact_name_and_id_still_resolve(_isolated: Path, member_hub) -> None:
     from tests.unit.hub_org.test_pull import _skill_doc
 
@@ -191,6 +203,7 @@ def _skill_body(root: Path, name: str) -> str:
     return (root / "skills" / name / "SKILL.md").read_text()
 
 
+@pytest.mark.usefixtures("standing_subscription")
 def test_org_pull_updates_linked_items_and_org_list_says_whether_current(
     _isolated: Path, member_hub
 ) -> None:
@@ -216,6 +229,7 @@ def test_org_pull_updates_linked_items_and_org_list_says_whether_current(
     )
 
 
+@pytest.mark.usefixtures("standing_subscription")
 def test_org_pull_update_keeps_local_edits_and_never_forces(
     _isolated: Path, member_hub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -348,8 +362,9 @@ def test_unconsented_safe_pull_writes_nothing_and_names_no_cli(
 
 
 @pytest.mark.parametrize("inherited,selected", [(True, False), (False, True)])
+@pytest.mark.parametrize("subscribe", [True, False])
 def test_private_skill_manual_pull_matches_its_own_policy(
-    _isolated, member_hub, inherited, selected
+    _isolated, member_hub, inherited, selected, subscribe
 ):
     from local_operator.hub_org.consent import standing_policy_covers
     from local_operator.hub_org.settings import TeamSubscription
@@ -357,7 +372,10 @@ def test_private_skill_manual_pull_matches_its_own_policy(
 
     ConfigManager(_isolated).set_config_value("hub", {"org": {"auto_enrol": inherited}})
     pref = TeamSubscription(member_hub.base_url, "acct", TENANT)
-    pref.set_selection(_isolated, {"agent": inherited, "skill": selected, "team": inherited})
+    pref.set_selection(
+        _isolated,
+        {"agent": inherited, "skill": selected, "team": inherited, "subscribe": subscribe},
+    )
     member_hub.skills[SKILL_A] = _skill_doc("acme-style", "private\n")
 
     def authorize(intent):
@@ -369,14 +387,16 @@ def test_private_skill_manual_pull_matches_its_own_policy(
 
     args = {"op": "org_pull", "kinds": "skill", "name": SKILL_A}
     result, seen = _scoped_run(_isolated, args, authorize)
-    assert len(seen) == 1 and bool(result.is_error) is not selected
-    assert (_isolated / "skills" / "acme-style" / "SKILL.md").is_file() is selected
-    if not selected:
+    allowed = selected and subscribe
+    assert len(seen) == 1 and bool(result.is_error) is not allowed
+    assert (_isolated / "skills" / "acme-style" / "SKILL.md").is_file() is allowed
+    if not allowed:
         # Missing a host ask channel cannot turn an explicit opt-out into a grant.
         _run(_isolated, args)
         assert not (_isolated / "skills" / "acme-style").exists()
 
 
+@pytest.mark.usefixtures("standing_subscription")
 def test_manual_pull_of_previously_seen_skill_needs_consent(_isolated, member_hub):
     from tests.unit.hub_org.test_pull import _skill_doc
 
@@ -391,19 +411,23 @@ def test_manual_pull_of_previously_seen_skill_needs_consent(_isolated, member_hu
     assert not result.is_error and (_isolated / "skills" / "acme-style" / "SKILL.md").is_file()
 
 
-def test_stale_manual_grant_cannot_write_after_kind_is_disabled(_isolated, member_hub):
-    from local_operator.hub_org.settings import TeamSubscription
+@pytest.mark.parametrize("field", ["skill", "subscribe"])
+def test_stale_manual_grant_cannot_write_after_choice_changes(
+    _isolated, member_hub, standing_subscription, field
+):
     from tests.unit.hub_org.test_pull import _skill_doc
 
     member_hub.skills[SKILL_A] = _skill_doc("acme-style", "private\n")
 
     def disable(intent):
-        TeamSubscription(member_hub.base_url, "acct", TENANT).set_selection(
-            _isolated, {"agent": True, "skill": False, "team": True}
-        )
+        assert intent.plan["auto_sync"][field] is True
+        standing_subscription.set_selection(_isolated, {**intent.plan["auto_sync"], field: False})
         return f"auto-policy:hub_pull:{TENANT}"
 
-    _scoped_run(_isolated, {"op": "org_pull", "kinds": "skill"}, disable)
+    args = {"op": "org_pull", "kinds": "skill"}
+    _, old = _scoped_run(_isolated, args, disable)
+    _, new = _scoped_run(_isolated, args, lambda _: None)
+    assert old[0].plan["binding"] != new[0].plan["binding"]
     assert not (_isolated / "skills" / "acme-style").exists()
 
 

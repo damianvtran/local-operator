@@ -10,7 +10,7 @@
     "tone": "plain"
   },
   "wire.hub_pull.ask.new": {
-    "note": "Preview line: items shared by the organization that are not on this machine yet. {names} is a list of 'kind name' labels; kind words (agent, skill, team) are identifiers and stay English.",
+    "note": "Manual pull confirmation: approving adds these new items to this device and subscribes them to future updates. Unattended downloads do not subscribe by default. {count} is the total number of new items. {names} lists 'kind name' labels; kind words (agent, skill, team) are identifiers and stay English.",
     "role": "ask preview line",
     "tone": "plain"
   },

@@ -45,11 +45,16 @@ import os
 import tempfile
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 logger = logging.getLogger(__name__)
+
+# Only a desktop-owned pass has a live selection source. Never let a reused
+# executor thread confer one on CLI, agent, or independent boundary work.
+_desktop_store: ContextVar[Any | None] = ContextVar("org_desktop_store", default=None)
 
 SCHEMA = 1
 RECORD_NAME = "org_catalogue.json"
@@ -383,11 +388,17 @@ def person_client(config_dir: Path, base_url: str | None = None) -> tuple[Any, s
 
     from local_operator.clients.radient import RadientClient  # lazy: HTTP stack
     from local_operator.providers.radient_credentials import (
+        resolve_desktop_org_access,
         resolve_radient_oauth_access,
     )
 
     base_url = base_url or _configured_base_url(config_dir)
-    access = asyncio.run(resolve_radient_oauth_access(config_dir, base_url))
+    desktop = _desktop_store.get()
+    access = asyncio.run(
+        resolve_radient_oauth_access(config_dir, base_url)
+        if desktop is None
+        else resolve_desktop_org_access(config_dir, base_url, desktop, worker=True)
+    )
     if access is None:
         return None
     client = RadientClient(api_key=SecretStr(access.access_token), base_url=base_url)

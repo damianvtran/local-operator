@@ -243,7 +243,9 @@ def standing_policy_covers(root: Path, plan: Mapping[str, Any]) -> bool:
             # No fallback to the global setting: that would silently authorize
             # a pull an individual organization has explicitly opted out of.
             choices = plan.get("auto_sync") or {}
-            if not plan.get("binding"):
+            # org_pull subscribes each new link. A standing download-only
+            # preference covers only the first half of that operation.
+            if not plan.get("binding") or choices.get("subscribe") is not True:
                 return False
             from local_operator.hub_org.eligibility import read_record
 

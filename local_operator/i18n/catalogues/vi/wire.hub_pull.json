@@ -1,7 +1,7 @@
 {
   "wire.hub_pull.ask.local_edits": "* có chỉnh sửa của riêng bạn: chúng được giữ lại hoặc merge, không bao giờ bị ghi đè.",
   "wire.hub_pull.ask.more": "{names} và {count} mục khác",
-  "wire.hub_pull.ask.new": "{count, plural, other {# mục mới}}: {names}",
+  "wire.hub_pull.ask.new": "{count, plural, other {# mục mới sẽ được thêm và nhận các bản cập nhật sau này}}: {names}",
   "wire.hub_pull.ask.option.not_now": "Để sau",
   "wire.hub_pull.ask.option.not_now.description": "Tạm thời không thay đổi gì.",
   "wire.hub_pull.ask.option.update": "Cập nhật ngay",

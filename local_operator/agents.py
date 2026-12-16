@@ -2953,6 +2953,7 @@ class AgentRegistry:
         timeout: float | None = None,
         admit: Callable[[], bool] | None = None,
         prepared_document: Mapping[str, Any] | None = None,
+        before_stamp: Callable[[str], None] | None = None,
     ) -> "AgentImport":
         """
         Download an agent from the Radient Agent Hub and import it.
@@ -3011,10 +3012,15 @@ class AgentRegistry:
             outcome = self.import_agent(zip_path, auth_store=auth_store, **guard)
         if admit is not None and not admit():
             raise PermissionError("the signed-in Team account or subscription changed")
+        # Automatic private imports must publish their explicit policy and
+        # baseline before the tag makes this row discoverable by the runner.
+        if before_stamp is not None:
+            before_stamp(outcome.agent.id)
         stamped = self._stamp_hub_provenance(outcome.agent, agent_id)
-        if admit is not None and not admit():
-            raise PermissionError("the signed-in Team account or subscription changed")
-        self._record_hub_baseline(stamped, agent_id, tenant_id, radient_client)
+        if before_stamp is None:
+            if admit is not None and not admit():
+                raise PermissionError("the signed-in Team account or subscription changed")
+            self._record_hub_baseline(stamped, agent_id, tenant_id, radient_client)
         return AgentImport(
             agent=stamped,
             renamed_from=outcome.renamed_from,

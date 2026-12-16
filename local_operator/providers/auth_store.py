@@ -1795,6 +1795,9 @@ class AuthStore:
         self._store_uid: str | None = None
         self._sticky: dict[tuple[str, str], int] = {}
         self._round_robin: dict[str, int] = {}
+        # A successful desktop account read identifies the person shown in the
+        # UI. Keep row identity only, separate from anonymous request rotation.
+        self._desktop_login: dict[str, tuple[int, int]] = {}
         # Credentials that just failed on a PROVIDER-side fault, which is not
         # their fault and so must not block them (see ``rotate_sibling``). They
         # are merely sorted last, so an attempt moves to a sibling while the
@@ -6994,31 +6997,59 @@ class AuthStore:
             )
         return identities
 
-    def current_local_oauth_account(self, provider: str) -> str | None:
-        """Prove the selected account from freshly read local state, without refresh.
+    def observe_desktop_login(self, provider: str, bearer: str, account_id: str) -> None:
+        """Bind a successful /me to its actual OAuth row, never to request fields."""
+        for row in self.list_credentials(provider):
+            if (
+                row.credential_type == "oauth"
+                and row.data.get("account_id") == account_id
+                and self._row_matches_key(row, bearer)
+            ):
+                self._desktop_login[provider] = row.id, row.created_at
+                return
+        self._desktop_login.pop(provider, None)
 
-        Unlike the advisory resolver, this must not skip a candidate just
-        because it needs refresh: it could win over the next account. Missing
-        proof (including a mesh-only login) cannot authorize a local commit.
-        Call with a fresh read-only store, as the org resolver starts unpinned.
+    def current_local_oauth_credential(
+        self, provider: str, *, allow_refresh: bool = False
+    ) -> StoredCredential | None:
+        """Recheck the live person without rotating, refreshing or dialing a broker.
+
+        A new store starts in database order. The desktop may already have
+        displayed another eligible row. Neither case can override demotion,
+        deletion, blocks or a terminal grant. A candidate needing refresh must
+        not be skipped in favour of a different person during a locked check.
         """
-        if self.read_only_sidecar_present() or self.override_keys(provider):
+        if (self._read_only and self.read_only_sidecar_present()) or self.override_keys(provider):
             return None
         rows = self._usable_key_rows(provider, "oauth", source=None)
-        for row in self._selection_order(rows, provider, None, read_only=True):
+        # Same eligibility as _base_selection_order, without spending the
+        # anonymous round-robin cursor on a person-scoped operation.
+        allowed = {
+            c.account_id
+            for c in self._reset_candidates(rows, provider, "")
+            if c.state != "depleted"
+        }
+        shown = self._desktop_login.get(provider)
+        for row in sorted(rows, key=lambda r: (r.id, r.created_at) != shown):
+            if row.id not in allowed:
+                continue
             if self.get_credential(row.id) != row:
                 return None  # the candidate changed during selection
             creds = row.data
             if self._grant_dead_at(creds) is not None or self._family_moved_at(creds) is not None:
                 continue  # the normal resolver cannot serve this row, even with network
             if self._needs_refresh(creds):
-                return None
+                return row if allow_refresh else None
             key_fn = self._oauth_key_fn(provider)
             key = key_fn(creds) if key_fn else creds.get("access")
             if key:
-                account = creds.get("account_id")
-                return account if isinstance(account, str) and account else None
+                return row
         return None
+
+    def current_local_oauth_account(self, provider: str) -> str | None:
+        row = self.current_local_oauth_credential(provider)
+        account = row.data.get("account_id") if row is not None else None
+        return account if isinstance(account, str) and account else None
 
     def _fresh_local_oauth(
         self,

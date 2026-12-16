@@ -1,7 +1,7 @@
 {
   "wire.hub_pull.ask.local_edits": "* tiene cambios tuyos: se conservan o se integran mediante merge, nunca se sobrescriben.",
   "wire.hub_pull.ask.more": "{names} y {count} más",
-  "wire.hub_pull.ask.new": "{count, plural, one {# elemento nuevo} many {# de elementos nuevos} other {# elementos nuevos}}: {names}",
+  "wire.hub_pull.ask.new": "{count, plural, one {# elemento nuevo que se añadirá y se mantendrá al día} many {# de elementos nuevos que se añadirán y se mantendrán al día} other {# elementos nuevos que se añadirán y se mantendrán al día}}: {names}",
   "wire.hub_pull.ask.option.not_now": "Ahora no",
   "wire.hub_pull.ask.option.not_now.description": "No cambiar nada por ahora.",
   "wire.hub_pull.ask.option.update": "Actualizar ahora",

@@ -1,10 +1,8 @@
 """Auto-enrol: pull an organization's new agents, skills and teams without being asked.
 
-WHY. The operator wants agents to "pull the org's latest teams, agents and
-skills and subscribe automatically to stay up to date". Updates to items this
-machine already links are the existing hub runner's job (its subscription
-policy, ``hub.auto_update.*``); what nothing did before is notice an item the
-organization ADDED. This module is that one missing step, and nothing else —
+WHY. Downloading an addition does not opt the user into later revisions.
+This module discovers new items only. The existing Hub runner handles
+linked updates according to each link's subscription and ``hub.auto_update.*``;
 there is deliberately no second linked-update path.
 
 WHEN. :func:`on_boundary` runs at the boundaries the eligibility gate already
@@ -17,7 +15,7 @@ return.
 
 SAFETY. Automatic runs use ``on_conflict="adopt-link"``, ``allow_llm=False``
 and ``auto_push=False``. An unlinked local copy sharing a name with an org
-item is backed up and LINKED (subscribed) with its content byte-unchanged:
+item is backed up and LINKED with its content byte-unchanged:
 identical content reads up-to-date, differing content is
 ``kept-local-linked`` (the hub revision is its baseline, so the drift shows as
 local-only in ``sync --check``). An automatic run never merges, never calls a
@@ -206,7 +204,7 @@ def sync_new_teams(config_dir: Path) -> float:
             for org in orgs:
                 ref = TeamSubscription(base, account, org.tenant_id)
                 choices = ref.selection(config_dir, default=default)
-                if not any(choices.values()):
+                if not any(choices[kind] for kind in KINDS):
                     continue  # no token refresh for an opted-out member
                 try:
                     selected = cat.resolve_subscription(config_dir, ref.tenant_id)
@@ -220,7 +218,7 @@ def sync_new_teams(config_dir: Path) -> float:
                     if not choices[kind]:
                         continue
                     try:
-                        next_at = _enrol_kind(config_dir, ref, selected[1], kind, summary)
+                        next_at = _enrol_kind(config_dir, ref, selected[1], kind, summary, choices)
                         if next_at:
                             delay = min(delay, max(0.0, next_at - time.time()))
                     except Exception:  # noqa: BLE001 - isolate each catalogue and tenant
@@ -233,7 +231,12 @@ def sync_new_teams(config_dir: Path) -> float:
 
 
 def _enrol_kind(
-    config_dir: Path, ref: TeamSubscription, client: Any, kind: Kind, summary: dict[str, Any]
+    config_dir: Path,
+    ref: TeamSubscription,
+    client: Any,
+    kind: Kind,
+    summary: dict[str, Any],
+    choices: dict[str, bool],
 ) -> float:
     from local_operator.config import ConfigManager
     from local_operator.hub_org import team_catalogue as cat
@@ -247,7 +250,9 @@ def _enrol_kind(
         if not stopped:
             stopped = not (
                 cat.subscription_is_current(config_dir, ref, local_only=local_only)
-                and ref.selection(config_dir)[kind]
+                # The category and the choice to follow revisions travel
+                # together, including every dependency of an enabled team.
+                and ref.selection(config_dir) == choices
             )
         return not stopped
 
@@ -315,7 +320,8 @@ def _enrol_kind(
             client=client,
             allow_llm=False,
             on_conflict="adopt-link",
-            subscribe=True,
+            automatic=True,
+            subscribe=choices["subscribe"],
             auto_push=False,
             prepared_teams=prepared,
             discovered_items=wanted if prepared is None else None,
@@ -365,7 +371,8 @@ def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
 
     def selected() -> tuple[Any, str | None] | None:
         base = el._configured_base_url(config_dir)
-        if base != ref.base_url or not any(ref.selection(config_dir).values()):
+        choices = ref.selection(config_dir)
+        if base != ref.base_url or not any(choices[kind] for kind in KINDS):
             return None
         person = el.person_client(config_dir, base)
         if (
@@ -399,14 +406,20 @@ def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
             return True
 
 
-def prompt_team_sync(config_dir: Path, refresh: TeamSubscription | None = None) -> None:
+def prompt_team_sync(
+    config_dir: Path, refresh: TeamSubscription | None = None, *, desktop_store: Any | None = None
+) -> None:
     """An agent runtime may be separate from the daemon; queue the same locked pass."""
 
     def run() -> None:
         try:
-            if refresh is not None:
-                refresh_team_gate(config_dir, refresh)
-            sync_new_teams(config_dir)
+            from local_operator.hub_org import team_catalogue
+
+            # A raw thread does not inherit the desktop task's login context.
+            with team_catalogue.desktop_login(desktop_store):
+                if refresh is not None:
+                    refresh_team_gate(config_dir, refresh)
+                sync_new_teams(config_dir)
         except Exception:  # noqa: BLE001 - priming must not fail the subscription
             logger.debug("could not prime the team enrol gate", exc_info=True)
 
