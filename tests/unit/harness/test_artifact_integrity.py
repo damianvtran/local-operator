@@ -1636,6 +1636,100 @@ def test_credential_key_assignments_os_environ_dict_aws_paths_and_stripe_keys() 
         assert sec_key not in sec_hits[0].message
 
 
+def test_credential_leaks_allow_benign_auth_lookups_and_trailing_slash_paths() -> None:
+    """Shared ``npmrc-auth-token`` and ``_VENDOR_TAIL_IS_A_NAME`` guards keep
+    benign program lookups (single-line, LF, CRLF) and trailing-slash lowercase
+    paths at 0-FP while blocking literal fallbacks, secret keys, bare/scoped
+    npmrc keys, same-line secrets, and malformed/high-entropy trailing slashes."""
+    auth_call = "vault_" + "auth=" + "cfg." + 'get_object("vaultAuth")'
+    auth_lookup = auth_call + " or {},"
+    fake_hex = "a1b2c3d4e5f6" * 2
+    short_vendor = "sk-" + "Ab12cD34eF"
+
+    # Benign cases: single-line, multiline LF, multiline CRLF, and trailing-slash paths.
+    for benign in (
+        auth_lookup,
+        f'configure(\n    {auth_lookup}\n    mode="strict",\n)\n',
+        f'configure(\r\n    {auth_lookup}\r\n    mode="strict",\r\n)\r\n',
+        "connect(proxy_" + "auth=" + "opts.read('proxy.login'))\n",
+        "request_" + "authToken=" + 'settings["request_token"],\n',
+        "// fixtures/" + "npm-" + "ab/cdab/\n// services/" + "fal-" + "my-route/\n",
+    ):
+        assert check_text_for_credential_leaks("src/client.py", benign) == [], benign
+
+    # Positive controls that MUST block with GIT_CREDENTIAL_LEAK and zero raw echo.
+    blocked_cases: tuple[tuple[str, str, str], ...] = (
+        (
+            "multiline literal fallback (LF)",
+            f'configure(\n    {auth_call} or "{fake_hex}",\n)\n',
+            fake_hex,
+        ),
+        (
+            "multiline literal fallback (CRLF)",
+            f'configure(\r\n    {auth_call} or "{fake_hex}",\r\n)\r\n',
+            fake_hex,
+        ),
+        (
+            "hex secret lookup key",
+            f'client_{"auth"}=load("{fake_hex}")\n',
+            fake_hex,
+        ),
+        (
+            "short vendor-prefixed lookup key",
+            f'client_{"auth"}=load("{short_vendor}")\n',
+            short_vendor,
+        ),
+        (
+            "bare _auth entry",
+            f"_{'auth'}={fake_hex}\n",
+            fake_hex,
+        ),
+        (
+            "registry-scoped _authToken entry",
+            f"//registry.example.org/:_{'authToken'}={fake_hex}\n",
+            fake_hex,
+        ),
+        (
+            "same-line benign lookup followed by real secret",
+            f'{auth_lookup} other_{"auth"}="{fake_hex}"\n',
+            fake_hex,
+        ),
+        (
+            "trailing-slash uppercase vendor token",
+            f"// {'fal-'}Ab/cdab/\n",
+            "fal-" + "Ab/cdab/",
+        ),
+        (
+            "trailing-slash digit vendor token",
+            f"// {'fal-'}ab1/cdab/\n",
+            "fal-" + "ab1/cdab/",
+        ),
+        (
+            "double trailing slash vendor token",
+            f"// {'npm-'}ab/cdab//\n",
+            "npm-" + "ab/cdab//",
+        ),
+        (
+            "16-char unbroken lowercase vendor token with trailing slash",
+            f"// {'pk-'}abcdefghijklmnop/\n",
+            "pk-" + "abcdefghijklmnop/",
+        ),
+        (
+            "trailing slash followed by equals-value",
+            f"// {'fal-'}ab/cdab/=AbCdEf123456\n",
+            "AbCdEf123456",
+        ),
+    )
+    for label, snippet, secret_fragment in blocked_cases:
+        findings = check_text_for_credential_leaks("src/client.py", snippet)
+        assert len(findings) == 1, f"Expected GIT_CREDENTIAL_LEAK for {label}"
+        finding = findings[0]
+        assert finding.code == "GIT_CREDENTIAL_LEAK", label
+        assert finding.blocking is True, label
+        assert secret_fragment not in finding.message, label
+        assert secret_fragment not in finding.location, label
+
+
 def test_docx_fingerprint_counts_placeholders_inside_headings(tmp_path: Path) -> None:
     """MINOR-3 regression: ``_fingerprint_docx`` counts placeholders inside headings
     as well as body paragraphs without altering ``heading_count``."""

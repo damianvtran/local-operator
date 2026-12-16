@@ -1085,7 +1085,16 @@ def test_every_guard_rendered_shape_masks_its_credential_and_keeps_the_rest() ->
         "credential-query-param",
         # Guarded since PR #3789 (R4): kubectl, not the client, owns ``-p`` there.
         "client-inline-password",
+        # Guarded so benign program auth lookups stay readable across all scanners.
+        "npmrc-auth-token",
     }
+    npm_value = "SyntheticNpm" + "Token7X9q2"
+    npm_masked, npm_hits = scrub_shapes_with_hits(f"//registry.example.org/:_authToken={npm_value}")
+    assert npm_masked == f"//registry.example.org/:_authToken={REDACTION_MARKER}"
+    assert npm_value not in npm_masked
+    assert "npmrc-auth-token" in {hit.label for hit in npm_hits}
+    bare_npm = scrub_shapes(f"_auth={npm_value}")
+    assert bare_npm == f"_auth={REDACTION_MARKER}"
     client_value = "Guarded" + "Inline" + "Pw7X9q"
     assert scrub_shapes(f"mysql -h db -u app -p{client_value} appdb") == (
         f"mysql -h db -u app -p{REDACTION_MARKER} appdb"
@@ -6865,7 +6874,28 @@ _CORPUS_GRADING_DIGEST = "f1707c1f7bc4b8448998f19e32988b55fdbbb313f76f9ff7ae46de
 #:     ``POSITIVE_CASES`` moves 313 -> 323 and ``NEGATIVE_CASES`` 214 -> 220. The six
 #:     negatives are MASKED under ``origin/main``'s module and released under this one; the
 #:     ``=value`` positive is masked under BOTH.
-_CORPUS_GRADING_DIGEST = "c878ef5cc134d864afeda25990359d0af5e0d4ebb78a75d990a361f34146dcb3"
+#:
+#: MOVED ONCE MORE on 2026-12-16 by the trailing-slash vendor-path and shared
+#: ``npmrc-auth-token`` program auth-lookup guard fixes:
+#:
+#: 15. **The MODULE change moved NOTHING in the pre-existing corpus, measured before the
+#:     corpus grew.** All 543 pre-existing rows (323 positives, 220 negatives) were graded
+#:     field for field (masked text, label, value, window, ``complete``, ``exposed``) under
+#:     ``origin/main``'s ``redaction_shapes.py`` and this module: **zero moved** — the
+#:     543-row corpus reproduces ``c878ef5c…``
+#:     (``c878ef5cc134d864afeda25990359d0af5e0d4ebb78a75d990a361f34146dcb3``)
+#:     byte for byte under both modules.
+#:
+#: 16. **The corpus change is FIFTEEN specification rows:** TWELVE positives (seven
+#:     trailing-slash vendor-token controls — uppercase, digit, base64 ``+``, doubled ``//``,
+#:     trailing ``/=value``, and 16-char unbroken lowercase — plus five ``npmrc-auth-token``
+#:     controls: literal fallback, hex lookup key, short vendor-prefixed lookup key, bare
+#:     ``_auth`` and registry-scoped ``_authToken`` with call-like values) and THREE
+#:     negatives (two all-lowercase separator-joined trailing-slash paths and one benign
+#:     single-key program auth lookup with ``or {},``). ``POSITIVE_CASES`` moves 323 -> 335
+#:     and ``NEGATIVE_CASES`` moves 220 -> 223. All three new negatives were MASKED under
+#:     ``origin/main`` and are released here; all twelve new positives stay masked under BOTH.
+_CORPUS_GRADING_DIGEST = "615dde6b90d16c29642b809efecd696f9c87b30a4995ac475183f098bb9573b5"
 
 
 def test_the_corpus_masks_and_grades_byte_for_byte_as_it_always_has() -> None:
@@ -9047,3 +9077,27 @@ def test_the_new_secret_task_advisories_steer(command: str, label: str) -> None:
 )
 def test_the_new_advisories_stay_quiet_on_the_safe_forms(command: str) -> None:
     assert credential_dump_notice(command) is None, command
+
+
+def test_program_auth_lookup_guard_handles_multiline_lf_and_crlf() -> None:
+    """Shared ``npmrc-auth-token`` guard stops at line ends (LF/CRLF) without crossing lines."""
+    auth_call = "vault_" + "auth=" + "cfg." + 'get_object("vaultAuth")'
+    auth_lookup = auth_call + " or {},"
+    fake_hex = "a1b2c3d4e5f6" * 2
+
+    for text in (
+        f'configure(\n    {auth_lookup}\n    mode="strict",\n)\n',
+        f'configure(\r\n    {auth_lookup}\r\n    mode="strict",\r\n)\r\n',
+    ):
+        masked, hits = scrub_shapes_with_hits(text)
+        assert masked == text and not hits
+
+    # Multiline literal fallback and same-line trailing secret still mask.
+    for risky in (
+        f'configure(\n    {auth_call} or "{fake_hex}",\n)\n',
+        f'configure(\r\n    {auth_call} or "{fake_hex}",\r\n)\r\n',
+        f'{auth_lookup} other_{"auth"}="{fake_hex}"',
+        f'{auth_lookup}\n_{"auth"}={fake_hex}\n',
+    ):
+        masked, hits = scrub_shapes_with_hits(risky)
+        assert masked != risky and any(h.label == "npmrc-auth-token" for h in hits), risky
