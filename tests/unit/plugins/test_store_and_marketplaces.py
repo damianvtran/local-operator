@@ -158,7 +158,11 @@ class TestPluginStore:
 
     @pytest.mark.parametrize(
         ("plugin_id", "url"),
-        [("gitlab", "https://gitlab.com/api/v4/mcp"), ("minerva", "https://mcp.gominerva.com/mcp")],
+        [
+            ("gitlab", "https://gitlab.com/api/v4/mcp"),
+            ("minerva", "https://mcp.gominerva.com/mcp"),
+            ("pergamon", "https://mcp.pergamonhq.com/mcp"),
+        ],
     )
     def test_new_official_oauth_manifests_install_through_the_store(self, plugin_id, url) -> None:
         from local_operator.plugins.catalog import get_curated_plugin

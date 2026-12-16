@@ -176,6 +176,7 @@ async def test_plugins_shelf_is_fixed_read_only_metadata(app_env) -> None:
         ("posthog", "oauth", "data_analytics"),
         ("hubspot", "provider_setup", "crm_commerce"),
         ("minerva", "oauth", "research_legal"),
+        ("pergamon", "oauth", "data_analytics"),
         ("notion", "oauth", "productivity"),
         ("atlassian", "oauth", "productivity"),
         ("sentry", "oauth", "developer"),
@@ -239,6 +240,12 @@ async def test_plugins_shelf_is_fixed_read_only_metadata(app_env) -> None:
     assert _plugin(response, "minerva")["description"] == (
         "Compliance operating system for AML and fraud risk detection and prevention."
     )
+    pergamon_row = _plugin(response, "pergamon")
+    assert pergamon_row["setup_action"] == "oauth"
+    assert pergamon_row["docs_url"] == "https://docs.pergamonhq.com/mcp"
+    assert pergamon_row["description"] == (
+        "Query Pergamon datasets, releases, webhooks, applications, and API keys via MCP."
+    )
     assert _data(await app_env.client.get(PLUGINS, params={"cwd": "~"})) == _data(response)
     assert not app_env.config.exists()
     assert (await app_env.client.get(PLUGINS, headers={"Authorization": ""})).status_code == 401
@@ -274,6 +281,7 @@ async def test_plugin_installs_are_global_idempotent_and_share_mcp_controls(app_
 @pytest.mark.parametrize(
     "plugin_id, url",
     [
+        ("pergamon", "https://mcp.pergamonhq.com/mcp"),
         ("notion", "https://mcp.notion.com/mcp"),
         ("atlassian", "https://mcp.atlassian.com/v2/mcp"),
         ("sentry", "https://mcp.sentry.dev/mcp"),

@@ -76,6 +76,7 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
             ("posthog", "oauth"),
             ("hubspot", "provider_setup"),
             ("minerva", "oauth"),
+            ("pergamon", "oauth"),
             ("notion", "oauth"),
             ("atlassian", "oauth"),
             ("sentry", "oauth"),
@@ -137,6 +138,7 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
             "gitlab",
             "posthog",
             "minerva",
+            "pergamon",
             "cloudflare",
             "datadog",
         ):
@@ -155,8 +157,14 @@ async def test_plugins_shelf_real_http_and_github_key_handoff(
             "gitlab",
             "posthog",
             "minerva",
+            "pergamon",
             "cloudflare",
             "datadog",
+        }
+        assert mcp_servers["pergamon"] == {
+            "type": "http",
+            "url": "https://mcp.pergamonhq.com/mcp",
+            "auth": {"type": "oauth"},
         }
         assert mcp_servers["cloudflare"] == {
             "type": "http",
