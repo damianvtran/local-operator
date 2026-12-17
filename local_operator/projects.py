@@ -1237,11 +1237,12 @@ def progress_is_stale(
 ) -> bool:
     """Whether the project's recorded progress needs refreshing.
 
-    THE single staleness rule: no report yet is stale by construction (the
-    first honest line is still owed), and a report older than the CONFIGURED
-    window (:func:`stale_after_s`, default :data:`PROJECT_PROGRESS_STALE_S`)
-    is stale. Computed here so the tool, the routes and the completion check
-    cannot disagree about one record. ``window`` is seconds — the default
+    A report's content timestamp sets the clock. Without a report, the same
+    CONFIGURED window (:func:`stale_after_s`, default
+    :data:`PROJECT_PROGRESS_STALE_S`) runs from the original creation time.
+    This gives a new project time to report without inventing a report or
+    granting a new window on an edit or clear. Legacy rows without a known
+    creation time have no grace. ``window`` is seconds — the default
     resolves through :func:`stale_after_s`; a caller holding a config dir
     resolves it once per payload and passes it down, so every row of one
     payload is measured against the same boundary.
@@ -1256,13 +1257,15 @@ def progress_is_stale(
     """
     if project.status not in PROJECT_LIVE_STATUSES:
         return False
-    if not project.progress:
-        return True
-    if project.progress_updated_at is None:
-        return True
+    stamp = project.progress_updated_at if project.progress else None
+    if stamp is None:
+        # Zero is the persisted default for legacy rows with no creation time.
+        if not project.created_at > 0:
+            return True
+        stamp = project.created_at
     moment = time.time() if now is None else now
     window_s = stale_after_s() if window is None else window
-    return (moment - project.progress_updated_at) > window_s
+    return (moment - stamp) > window_s
 
 
 def progress_asserted_within(
@@ -1736,9 +1739,9 @@ def stale_projects_for_session(
     projects are stale. Only the LIVE statuses (``planning``/``active``/
     ``qa``/``validation`` — :data:`PROJECT_LIVE_STATUSES`) can be named —
     paused, done and archived are deliberate statements that the record is
-    settled, and a reminder about one would nag the session to revive it — and
-    a project with no progress yet is stale by construction, because the first
-    honest line is still owed.
+    settled, and a reminder about one would nag the session to revive it.
+    A project with no report gets the same window from its creation time;
+    after it expires, the reminder can ask for the first honest line.
 
     WORK LINKS ONLY: a coordination link ("filed by" — the chief of staff's
     create-time auto-link) is provenance, not participation, so it can never
@@ -2392,19 +2395,7 @@ class ProjectRegistry:
         """
         if limit <= 0:
             return []
-        with self._state_lock:
-            if self._is_snapshot_fresh():
-                ordered = sorted(
-                    self._projects.values(),
-                    key=lambda project: (-project.updated_at, project.name.casefold()),
-                )
-                return ordered[:limit]
-            window = max(limit * 4, 48)
-            try:
-                _, parsed = self._parse_newest_rows(window)
-            except OSError:
-                return []
-            return parsed[:limit]
+        return self.project_roster_snapshot(limit)[1]
 
     def projects_fingerprint(self, *, window: int = 48) -> tuple[int, float]:
         """Fast ``(count, max(updated_at))`` change detector for the roster cache.
@@ -2413,20 +2404,34 @@ class ProjectRegistry:
         already fresh or the store has ``<= window`` files, and avoids triggering
         a full ``_MAX_ROWS`` parse on a ``lazy=True`` registry for large stores.
         """
+        return self.project_roster_snapshot(0, window=window)[0]
+
+    def project_roster_snapshot(
+        self, limit: int, *, window: int = 48
+    ) -> tuple[tuple[int, float], list[Project]]:
+        """The roster key and its rows from ONE directory scan.
+
+        Even with a warm row cache a lazy registry must stat every project to
+        find the newest page. Don't do that twice before the first decision,
+        or pair a fingerprint with rows from a different generation. A zero
+        limit is the warm fingerprint-only path and needs no snapshot sort.
+        """
         with self._state_lock:
             if self._is_snapshot_fresh():
-                return (
-                    len(self._projects),
-                    max((project.updated_at for project in self._projects.values()), default=0.0),
-                )
-            bounded_window = max(window, 48)
+                projects = self._projects.values()
+                fingerprint = (len(projects), max((p.updated_at for p in projects), default=0.0))
+                if limit <= 0:
+                    return fingerprint, []
+                ordered = sorted(projects, key=lambda p: (-p.updated_at, p.name.casefold()))
+                return fingerprint, ordered[:limit]
+            bounded_window = max(window, limit * 4, 48)
             try:
                 total_files, parsed = self._parse_newest_rows(bounded_window)
             except OSError:
-                return (0, 0.0)
+                return (0, 0.0), []
             count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
             max_updated = max((project.updated_at for project in parsed), default=0.0)
-            return (count, max_updated)
+            return (count, max_updated), parsed[: max(0, limit)]
 
     def refresh(self) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.

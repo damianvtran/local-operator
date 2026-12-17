@@ -166,6 +166,21 @@ async def test_team_member_gets_guide_and_trigger(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("memberships", [TEAM, None])
+async def test_aida_routing_fallback_is_gated(tmp_path, monkeypatch, memberships) -> None:
+    session, hooks = await _boot(tmp_path, monkeypatch, memberships)
+    try:
+        monkeypatch.setattr(session, "_aida_is_hers", lambda: True)
+        session._refresh_tool_roster()
+        hooks.index = None
+        block = await _select_knowledge_block(hooks, "Ship the release safely", task_id="routing")
+        assert ("uninstalled_only=true" in block) is bool(memberships), block
+        assert ("guide://org-hub" in block) is bool(memberships), block
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_trigger_line_reaches_the_block_when_the_index_misses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

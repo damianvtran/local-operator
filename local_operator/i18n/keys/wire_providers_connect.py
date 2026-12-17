@@ -17,6 +17,10 @@ def key_rejected(*, label: str) -> Msg:
     return Msg("wire.providers.connect.key_rejected", {"label": label})
 
 
+def key_rejected_cta(*, label: str, command: str) -> Msg:
+    return Msg("wire.providers.connect.key_rejected_cta", {"label": label, "command": command})
+
+
 def key_unreachable(*, label: str) -> Msg:
     return Msg("wire.providers.connect.key_unreachable", {"label": label})
 

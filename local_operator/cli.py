@@ -548,6 +548,7 @@ def build_cli_parser() -> LocalizedArgumentParser:
     # Edit command
     config_edit_parser = config_subparsers.add_parser(
         "edit",
+        aliases=["set"],
         help=_cf.edit().envelope(locale=help_locale)["text"],
         parents=[parent_parser],
     )
@@ -1352,6 +1353,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_vault_parser(subparsers, parent_parser=parent_parser, help_locale=help_locale)
 
+    # Local offline Radient Guard diagnostics (`lop guard diagnose-asks`).
+    # Strictly stdlib + i18n-keys registration so CLI startup stays light.
+    from local_operator.guard.cli_diagnose import add_parser as add_guard_parser
+
+    add_guard_parser(subparsers, parent_parser=parent_parser, help_locale=help_locale)
+
     # Mesh networks (design: docs/design/mesh-network.md). Same stdlib-only
     # registration rule as tunnels/secrets: the peer listener, the crypto and the
     # config store are imported by the verb that needs them, so `lop --version` and
@@ -1427,6 +1434,11 @@ def build_cli_parser() -> LocalizedArgumentParser:
     from local_operator import permissions_cli
 
     permissions_cli.register(subparsers, help_locale)
+
+    # Local Operator Computer companion CLI (`lop computer ...`).
+    from local_operator.computer_use import cli as computer_cli
+
+    computer_cli.register(subparsers, help_locale)
 
     # Browser bridge command: lazy for the same reason as mobile. Ordinary CLI
     # startup must not pull Starlette/uvicorn in just to render --help.
@@ -3315,10 +3327,36 @@ def config_open_command() -> int:
     return 1
 
 
+def _refuse_agent_subscription_change() -> bool:
+    """A subscription that can widen a bound roster is the operator's decision."""
+    if not in_agent_shell():
+        return False
+    from local_operator.hub_sync.apply_origin import AGENT_SUBSCRIPTION_REFUSAL
+
+    print(AGENT_SUBSCRIPTION_REFUSAL, file=sys.stderr)
+    return True
+
+
+def _direct_subscription_mutation(args: argparse.Namespace) -> bool:
+    """Which parsed commands necessarily establish or change a hub subscription."""
+    if args.subcommand == "config":
+        return args.config_command in ("edit", "set") and args.key.startswith("hub.auto_update.")
+    if args.subcommand == "teams":
+        return args.teams_command in ("link", "pull")
+    return (
+        args.subcommand == "hub"
+        and args.hub_command == "link"
+        and args.hub_link_command == "set"
+        and args.subscribe is not None
+    )
+
+
 def config_edit_command(args: argparse.Namespace) -> int:
     """Edit a configuration value."""
     from local_operator.cli_style import ERROR, paint
 
+    if args.key.startswith("hub.auto_update.") and _refuse_agent_subscription_change():
+        return 1
     config_manager = ConfigManager(config_dir())
 
     # Validate the key against the SCHEMA before writing. The old
@@ -13798,19 +13836,23 @@ def _hub_sync_run(
     ctx = svc.sync_context(config_manager)
     ctx.agent_registry, ctx.team_registry = registries
     names = [args.name] if getattr(args, "name", None) else None
-    if getattr(args, "check", False):
-        checks = svc.check_items(ctx, kinds=(kind,), names=names)
-        return ctx, svc.ApplyReport(tuple(svc.check_report(c) for c in checks))
+    from local_operator.hub_sync import apply_origin
+
     try:
-        report = svc.apply_items(
-            ctx,
-            kind=kind,
-            names=names,
-            prefer=args.prefer or "none",
-            acknowledge_unknown_baseline=bool(args.accept_unknown_baseline),
-            replace=replace,  # type: ignore[arg-type]
-            dry_run=bool(args.dry_run),
-        )
+        # Checks can also write a link when they repair legacy origins.
+        with apply_origin.applying_as(apply_origin.cli_trigger()):
+            if getattr(args, "check", False):
+                checks = svc.check_items(ctx, kinds=(kind,), names=names)
+                return ctx, svc.ApplyReport(tuple(svc.check_report(c) for c in checks))
+            report = svc.apply_items(
+                ctx,
+                kind=kind,
+                names=names,
+                prefer=args.prefer or "none",
+                acknowledge_unknown_baseline=bool(args.accept_unknown_baseline),
+                replace=replace,  # type: ignore[arg-type]
+                dry_run=bool(args.dry_run),
+            )
     except svc.HubBusy as busy:
         print(f"\n\033[1;31mError: {busy}\033[0m")
         return None
@@ -13921,9 +13963,9 @@ def teams_sync_command(args: argparse.Namespace, team_registry: Any, base_dir: P
         import json as _json
 
         print(_json.dumps(report.to_json(), indent=2, default=str))
-        return 0
-    print("\n" + (render_report(report, style="cli") or "no linked teams"))
-    return 0
+    else:
+        print("\n" + (render_report(report, style="cli") or "no linked teams"))
+    return int(any(item.error_class == "agent-shell" for item in report.reports))
 
 
 def teams_link_command(args: argparse.Namespace, team_registry: Any, base_dir: Path) -> int:
@@ -13935,6 +13977,8 @@ def teams_link_command(args: argparse.Namespace, team_registry: Any, base_dir: P
     either way).
     """
 
+    if _refuse_agent_subscription_change():
+        return 1
     from local_operator.hub_sync import provenance as prov
 
     target = _org_target_or_picker(args, base_dir)
@@ -14126,10 +14170,13 @@ def hub_link_set_command(args: argparse.Namespace, base_dir: Path) -> int:
 
     import json as _json
 
+    from local_operator.hub_sync import apply_origin
     from local_operator.hub_sync import provenance as prov
     from local_operator.hub_sync.identity import LinkError
     from local_operator.hub_sync.policies import update_policy
 
+    if args.subscribe is not None and _refuse_agent_subscription_change():
+        return 1
     config_manager = ConfigManager(base_dir)
     subscribe = None if args.subscribe is None else args.subscribe == "true"
     auto_push = None if args.auto_push is None else args.auto_push == "true"
@@ -14158,21 +14205,22 @@ def hub_link_set_command(args: argparse.Namespace, base_dir: Path) -> int:
     eligible = bool((row or {}).get("eligibility", {}).get("can_auto_push"))
     reason = str((row or {}).get("eligibility", {}).get("reason") or "")
     try:
-        result = update_policy(
-            config_manager,
-            record.identity,
-            expected_revision=revision,
-            subscribe=subscribe,
-            auto_push=auto_push,
-            # The SERVICE-computed eligibility, same fact the inventory reports;
-            # public enable additionally demands --confirm-public-egress. The
-            # REASON is passed through so ``update_policy`` applies its one
-            # public-consent carve-out for the first grant (round-4 cross-surface
-            # fix), while every earlier gate still refuses.
-            can_enable_auto_push=eligible,
-            confirm_public_egress=getattr(args, "confirm_public_egress", False),
-            ineligible_reason=reason or "unsupported-precondition",
-        )
+        with apply_origin.applying_as(apply_origin.cli_trigger()):
+            result = update_policy(
+                config_manager,
+                record.identity,
+                expected_revision=revision,
+                subscribe=subscribe,
+                auto_push=auto_push,
+                # The SERVICE-computed eligibility, same fact the inventory reports;
+                # public enable additionally demands --confirm-public-egress. The
+                # REASON is passed through so ``update_policy`` applies its one
+                # public-consent carve-out for the first grant (round-4 cross-surface
+                # fix), while every earlier gate still refuses.
+                can_enable_auto_push=eligible,
+                confirm_public_egress=getattr(args, "confirm_public_egress", False),
+                ineligible_reason=reason or "unsupported-precondition",
+            )
     except LinkError as error:
         print(f"error: {error}")
         return 1
@@ -16455,29 +16503,33 @@ def _seed_after_publish(
         return
     config_dir, kind, local_id, local_fields = seed
     try:
+        from local_operator.hub_sync import apply_origin
         from local_operator.hub_sync.service import (
             published_hub_id,
             seed_receipt_after_publish,
         )
 
-        seed_receipt_after_publish(
-            config_dir,
-            kind,
-            local_id,
-            accepted=result.get("accepted_document") or {},
-            local_fields=dict(local_fields),
-            revision=str(result.get("revision") or "") or None,
-            origin=(
-                _link_origin(
-                    _serving_base(client, config_dir),
-                    target.visibility,
-                    target.tenant_id if target.visibility == "org" else None,
-                )
-                if target is not None
-                else None
-            ),
-            hub_id=published_hub_id(kind, result),
-        )
+        # Publishing and subscribing are separate decisions. The baseline
+        # writer may still seed a receipt for the same confirmed link.
+        with apply_origin.applying_as(apply_origin.cli_trigger()):
+            seed_receipt_after_publish(
+                config_dir,
+                kind,
+                local_id,
+                accepted=result.get("accepted_document") or {},
+                local_fields=dict(local_fields),
+                revision=str(result.get("revision") or "") or None,
+                origin=(
+                    _link_origin(
+                        _serving_base(client, config_dir),
+                        target.visibility,
+                        target.tenant_id if target.visibility == "org" else None,
+                    )
+                    if target is not None
+                    else None
+                ),
+                hub_id=published_hub_id(kind, result),
+            )
     except Exception:  # noqa: BLE001 - seeding is additive, never a publish failure
         return
 
@@ -17294,6 +17346,8 @@ def teams_pull_command(args: argparse.Namespace, team_registry: Any, base_dir: P
     ``--org`` as the way in. Either arm reconstructs the row through
     ``TeamRegistry.import_hub_team`` and reports what it stored.
     """
+    if _refuse_agent_subscription_change():
+        return 1
     declared = getattr(args, "org", None)
     if declared is None:
         return _teams_pull_public(args, team_registry, base_dir)
@@ -17825,7 +17879,10 @@ def login_command(args: argparse.Namespace) -> int:
     try:
         from local_operator.providers.auth_cli import run_login
     except ImportError:
-        print("\n\033[1;31mError: provider login support is not available in this build\033[0m")
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(f"\n\033[1;31m{_tr('cli.login')(_cli_login_keys.unavailable_build())}\033[0m")
         return 1
     auth_store, config_dir_path = _build_auth_stack(config_dir())
     try:
@@ -17845,7 +17902,10 @@ def logout_command(args: argparse.Namespace) -> int:
     try:
         from local_operator.providers.auth_cli import run_logout
     except ImportError:
-        print("\n\033[1;31mError: provider login support is not available in this build\033[0m")
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(f"\n\033[1;31m{_tr('cli.login')(_cli_login_keys.unavailable_build())}\033[0m")
         return 1
     auth_store, _config_dir = _build_auth_stack(config_dir())
     try:
@@ -17864,7 +17924,10 @@ def login_status_command() -> int:
     try:
         from local_operator.providers.auth_cli import list_logins
     except ImportError:
-        print("\n\033[1;31mError: provider login support is not available in this build\033[0m")
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(f"\n\033[1;31m{_tr('cli.login')(_cli_login_keys.unavailable_build())}\033[0m")
         return 1
     auth_store, config_dir_path = _build_auth_stack(config_dir())
     try:
@@ -18841,6 +18904,7 @@ def _preflight_hosting_model(
     imports stay lazy so this never weights down parser-only paths.
     """
     from local_operator.session_factory import (
+        HostingNotChatError,
         HostingNotConfiguredError,
         HostingUnknownError,
         ModelNotConfiguredError,
@@ -18849,6 +18913,22 @@ def _preflight_hosting_model(
 
     try:
         hosting, _model_name = resolve_hosting_model(current_agent, args, config_manager)
+    except HostingNotChatError as exc:
+        # Hosting names a real provider that cannot serve chat turns (decision-,
+        # speech-, or media-only). Matched BEFORE HostingNotConfiguredError so
+        # non-interactive paths print the exact diagnosis + source-aware remedy
+        # instead of claiming nothing is configured, while interactive TUI enters
+        # its guided setup state with the dedicated non-chat message.
+        if allow_setup_state:
+            return None
+        from local_operator.cli_style import ERROR, paint
+        from local_operator.i18n.keys import cli_login as _cli_login_keys
+        from local_operator.i18n.text import tr as _tr
+
+        print(paint(f"Error: {exc}", ERROR, stream=sys.stderr), file=sys.stderr)
+        if getattr(exc, "source", "config") == "config":
+            print(_tr("cli.login")(_cli_login_keys.not_chat_hint()), file=sys.stderr)
+        return 1
     except ModelNotConfiguredError as exc:
         # Hosting is a real provider but has no resolvable model -- the state
         # `/login <provider-with-no-default>` writes on purpose. Recoverable on
@@ -19659,6 +19739,67 @@ def _dispatch_serve(args: argparse.Namespace, idle_update_control: IdleUpdateCha
     return serve_command(args.host, args.port, args.reload, listener_fd=args.listener_fd)
 
 
+def _has_explicit_tui_target(args: argparse.Namespace) -> bool:
+    """Whether launch flags explicitly target a session/agent/team/temporary chat."""
+    return bool(
+        getattr(args, "temporary", False)
+        or getattr(args, "agent_name", None)
+        or getattr(args, "team", None)
+        or getattr(args, "resume", None)
+    )
+
+
+def _dispatch_lazy_cli_subcommand(args: argparse.Namespace) -> int | None:
+    """Dispatch standalone lazy-imported CLI subcommand groups outside ``main()``.
+
+    Extracted to keep ``main()`` under Pyright's branch-complexity ceiling while
+    preserving 100% static lazy imports (no dynamic ``importlib.import_module``).
+    """
+
+    sub = getattr(args, "subcommand", None)
+    if sub == "secret":
+        from local_operator.secrets.cli import main as secret_main
+
+        return secret_main(args)
+    if sub == "vault":
+        from local_operator.vault_agent.cli import main as vault_main
+
+        return vault_main(args)
+    if sub == "guard":
+        from local_operator.guard.cli_diagnose import main as guard_main
+
+        return guard_main(args)
+    if sub == "network":
+        from local_operator.network.cli import main as network_main
+
+        return network_main(args)
+    if sub == "operator":
+        from local_operator.operator.cli import main as operator_main
+
+        return operator_main(args)
+    if sub == "pair":
+        from local_operator.operator.pair import main as pair_main
+
+        return pair_main(args)
+    if sub == "permissions":
+        from local_operator import permissions_cli
+
+        return permissions_cli.permissions_command(args)
+    if sub == "computer":
+        from local_operator.computer_use import cli as computer_cli
+
+        return computer_cli.main(args)
+    if sub == "disk":
+        from local_operator.disk_cli import main as disk_main
+
+        return disk_main(args)
+    if sub == "sound":
+        from local_operator.sound_cli import main as sound_main
+
+        return sound_main(args)
+    return None
+
+
 def main() -> int:
     # Name this process in the OS process listing. On Linux this is a
     # ~microsecond `prctl` on the current process and nothing else happens; the
@@ -19675,6 +19816,10 @@ def main() -> int:
         from local_operator.exec_startup import fold_saver_argv
 
         args = parser.parse_args(fold_saver_argv(sys.argv[1:]))
+        # Startup migrations are config writes themselves. Refuse these direct
+        # mutations before they run; the command handlers also guard their writes.
+        if _direct_subscription_mutation(args) and _refuse_agent_subscription_change():
+            return 1
         # `lop --temporary --resume <id>` is a usage error: one starts a chat
         # that will be deleted, the other adopts one that exists. (`lop exec`
         # answers its own combinations in its branch.)
@@ -19961,7 +20106,7 @@ def main() -> int:
                 return config_create_command()
             elif args.config_command == "open":
                 return config_open_command()
-            elif args.config_command == "edit":
+            elif args.config_command in ("edit", "set"):
                 return config_edit_command(args)
             elif args.config_command == "list":
                 return config_list_command()
@@ -20246,46 +20391,28 @@ def main() -> int:
             )
 
             return team_bridge_main(args)
-        elif args.subcommand == "secret":
-            from local_operator.secrets.cli import main as secret_main
-
-            return secret_main(args)
-        elif args.subcommand == "vault":
-            from local_operator.vault_agent.cli import main as vault_main
-
-            return vault_main(args)
-        elif args.subcommand == "network":
-            from local_operator.network.cli import main as network_main
-
-            return network_main(args)
-        elif args.subcommand == "operator":
-            from local_operator.operator.cli import main as operator_main
-
-            return operator_main(args)
-        elif args.subcommand == "pair":
-            from local_operator.operator.pair import main as pair_main
-
-            return pair_main(args)
+        elif args.subcommand in (
+            "secret",
+            "vault",
+            "guard",
+            "network",
+            "operator",
+            "pair",
+            "permissions",
+            "computer",
+            "disk",
+            "sound",
+        ):
+            lazy_rc = _dispatch_lazy_cli_subcommand(args)
+            return lazy_rc if lazy_rc is not None else 1
         elif args.subcommand == "qwencloud-ticket":
             return qwencloud_ticket_command(args)
-        elif args.subcommand == "permissions":
-            from local_operator import permissions_cli
-
-            return permissions_cli.permissions_command(args)
         elif args.subcommand == "browser":
             return browser_command(args)
         elif args.subcommand == "send":
             return send_command(args)
         elif args.subcommand == "model":
             return model_command(args)
-        elif args.subcommand == "disk":
-            from local_operator.disk_cli import main as disk_main
-
-            return disk_main(args)
-        elif args.subcommand == "sound":
-            from local_operator.sound_cli import main as sound_main
-
-            return sound_main(args)
         elif args.subcommand == "sessions":
             return sessions_command(args)
         elif args.subcommand == "stop":
@@ -20511,6 +20638,7 @@ def main() -> int:
 
                 run_options = (
                     *STARTUP_FIELDS,
+                    "completion_verification",
                     "background",
                     "control",
                     "resume",
@@ -20656,6 +20784,7 @@ def main() -> int:
                 output_format=getattr(args, "output_format", None),
                 output_schema=output_schema_arg,
                 output_retries=getattr(args, "output_retries", None),
+                completion_verification=getattr(args, "completion_verification", None),
             )
             # Startup preflight (CL-06) for the FOREGROUND path: hosting/
             # model (agent > flag > config) + API-key resolution fail fast
@@ -21196,6 +21325,12 @@ def main() -> int:
                 # against that call keeps working.
                 if getattr(args, "temporary", False):
                     tui_entry = functools.partial(tui_entry, start_temporary=True)
+                # Explicit target launches (``--temporary``, ``--agent``,
+                # ``--team``, ``--resume``) must never be hijacked by fresh-install
+                # Aida first-run boot routing. Bound only when set so plain
+                # ``lop`` starts and test stand-ins keep their exact call shape.
+                if _has_explicit_tui_target(args):
+                    tui_entry = functools.partial(tui_entry, explicit_target=True)
 
                 # ``/resume <id>`` in the TUI needs a factory that boots an
                 # ARBITRARY session, not just the one the launch args named.

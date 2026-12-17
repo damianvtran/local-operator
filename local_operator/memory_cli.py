@@ -1333,11 +1333,18 @@ def _compact_text(value: dict[str, Any], prefix: str) -> str:
         f"({entities['live']:,} live, {entities['forgotten']:,} forgotten)."
     ]
     if ops["dropped"]:
+        dropped_tombstones = dropped.get("tombstones", 0)
+        parts = [
+            f"{dropped['superseded']:,} superseded revisions",
+            f"{dropped['under_forgotten']:,} under forgotten entities",
+        ]
+        if dropped_tombstones:
+            parts.append(f"{dropped_tombstones:,} aged capture tombstones")
+        breakdown = ", ".join(parts[:-1]) + " and " + parts[-1]
         lines += _shaped(
             f"{'Deleted' if applied else 'Would delete'} {ops['dropped']:,} operations "
             f"({format_bytes(dropped['payload_bytes'])} of payload): "
-            f"{dropped['superseded']:,} superseded revisions and "
-            f"{dropped['under_forgotten']:,} under forgotten entities."
+            f"{breakdown}."
         )
         lines += _shaped(
             f"Kept {kept['ops']:,} ({format_bytes(kept['payload_bytes'])}): "

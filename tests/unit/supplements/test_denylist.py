@@ -273,3 +273,49 @@ def test_a_fold_produced_separator_splits_like_a_real_one(path: str, rule: str, 
 def test_a_fold_produced_separator_does_not_deny_benign_paths(path: str, tmp_path) -> None:
     """The must-survive controls for the class above."""
     assert is_sensitive(path, cwd=str(tmp_path)) == ""
+
+
+def test_cross_host_dot_local_operator_is_denied_as_config_dir(tmp_path) -> None:
+    """Cross-host symmetry: any host's ``.local-operator`` tree is config-dir."""
+    assert (
+        is_sensitive("/home/ec2-user/.local-operator/sessions/abc/FILE.md", cwd=str(tmp_path))
+        == denylist.RULE_CONFIG_DIR
+    )
+    assert (
+        is_sensitive("/Users/other/.local-operator/config.yml", cwd=str(tmp_path))
+        == denylist.RULE_CONFIG_DIR
+    )
+    # Full-width NFKC spelling of ``.local-operator`` lands on the same rule.
+    assert (
+        is_sensitive("/home/ec2-user/\uff0e\uff4c\uff4f\uff43\uff41\uff4c-operator/notes.md")
+        == denylist.RULE_CONFIG_DIR
+    )
+    # Own scratchpad carve-out still works while another host's ``.local-operator`` stays denied.
+    own_pad = tmp_path / ".local-operator" / "sessions" / "s1" / "scratchpad"
+    own_pad.mkdir(parents=True)
+    deliverable = own_pad / "report.md"
+    deliverable.write_text("ok", encoding="utf-8")
+    assert denylist.is_sensitive_for_supplements(deliverable, session_scratchpad=str(own_pad)) == ""
+    assert (
+        denylist.is_sensitive_for_supplements(
+            "/home/ec2-user/.local-operator/sessions/abc/FILE.md",
+            session_scratchpad=str(own_pad),
+        )
+        == denylist.RULE_CONFIG_DIR
+    )
+
+
+def test_cross_host_attachment_reference_allowed_while_other_config_paths_refused() -> None:
+    from local_operator.memory import MemoryError, guard
+
+    digest = "a" * 64
+    # Cross-host attachment blob is a safe locator on any OS.
+    guard(f"screenshot /home/ec2-user/.local-operator/attachments/{digest}.png")
+    # Non-attachment config-dir path on another host is refused.
+    with pytest.raises(MemoryError, match="Sensitive path refused"):
+        guard("see /home/ec2-user/.local-operator/sessions/abc/FILE.md")
+    # Traversal out of attachments or sensitive ancestor above .local-operator stays refused.
+    with pytest.raises(MemoryError, match="Sensitive path refused"):
+        guard(f"see /home/ec2-user/.local-operator/attachments/../{digest}.png")
+    with pytest.raises(MemoryError, match="Sensitive path refused"):
+        guard(f"see /home/ec2-user/.ssh/.local-operator/attachments/{digest}.png")

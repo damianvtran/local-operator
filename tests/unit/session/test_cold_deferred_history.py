@@ -282,9 +282,12 @@ async def test_the_record_carries_no_message_list(
         "checkpoints",
         "order",
         "seed_usage",
+        "seed_ts",
+        "seed_writer",
         "bytes_read",
         "selection",
     }
+    assert isinstance(payload["seed_ts"], (int, float))
     assert "question 0" not in json.dumps(payload), "no message text may be stored"
     assert payload["witness"]["through_id"] is None
 

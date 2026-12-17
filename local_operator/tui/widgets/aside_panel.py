@@ -1118,9 +1118,13 @@ class AsidePanel(Static):
         cached = self._answer_cache.get(key)
         if cached is not None:
             return cached
+        from local_operator.tui.session_ink import style_session_mentions
+
         indent = Text(ANSWER_INDENT)
         rows: list[Text] = []
-        for line in flatten(Markdown(text), body, self._flat_console()).split("\n"):
+        rendered = flatten(Markdown(text), body, self._flat_console())
+        style_session_mentions(rendered)
+        for line in rendered.split("\n"):
             row = indent.copy()
             row.append_text(line)
             rows.append(row)

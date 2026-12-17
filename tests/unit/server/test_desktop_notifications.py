@@ -231,6 +231,26 @@ async def test_a_published_completion_emits_one_notification_after_the_attention
 
 
 @pytest.mark.asyncio
+async def test_a_side_bridge_keeps_attention_but_only_banners_after_promotion(
+    tmp_path: Path,
+) -> None:
+    from local_operator.session.side_conversations import SideSnapshot, mark, promote
+
+    sid = await DesktopSessions(tmp_path).create(str(tmp_path))
+    _session_dir(tmp_path, sid, assistant="Hello", title="Child")
+    directory = tmp_path / "sessions" / sid
+    mark(directory, "7" * 12, SideSnapshot(require_approval=False))
+    bridge = await _baselined(tmp_path, sid)
+    _publish(tmp_path, sid, "result-1")
+    await bridge.refresh_attention()
+    assert bridge.kinds == ["attention"]
+    assert promote(directory)
+    _publish(tmp_path, sid, "result-2")
+    await bridge.refresh_attention()
+    assert bridge.kinds == ["attention", "attention", "notification"]
+
+
+@pytest.mark.asyncio
 async def test_a_quiet_completion_raises_no_banner(tmp_path: Path) -> None:
     """§14: the row's own `notify` is the gate, not its kind.
 

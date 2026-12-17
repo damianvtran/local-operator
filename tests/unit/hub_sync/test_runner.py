@@ -1558,3 +1558,37 @@ def test_wake_without_a_running_runner_is_a_quiet_no_op(rig) -> None:
     runner.wake()  # never started: nothing to wake, nothing raised
     runner.stop()
     runner.wake()  # stopped: likewise
+
+
+@pytest.mark.asyncio
+async def test_a_team_update_the_runner_applies_is_journaled_as_the_subscription(rig) -> None:
+    """The subscription runner's own tick names itself in the team edit journal.
+
+    ``_offload`` runs ``apply_one`` through ``run_in_executor``, which does not
+    copy the caller's context, so the trigger must be bound inside the worker
+    (``apply_origin.run_as``). Without it the record says ``trigger: None`` and
+    a bound session would not adopt the roster change (network/move_team.py,
+    "Hub roster additions")."""
+    import json
+
+    from local_operator.teams import TeamRegistry
+    from tests.unit.hub_sync.test_service import _pull_team
+
+    runner, hub, _agents, root, _cm, _ = rig
+    team = _pull_team(TeamRegistry(root), hub, root)
+    hub.teams["ht1"] = {
+        **hub.teams["ht1"],
+        "members": [*hub.teams["ht1"]["members"], {"role": "qa", "kind": "agent", "count": 1}],
+    }
+    await runner.tick(reason="startup")  # first_run_grace: checks only
+    report = await runner.tick(reason="timer")
+    assert report.applied == 1, report
+    records = [
+        json.loads(path.read_text())
+        for path in sorted((root / "profile-transactions").glob("edit-*.json"))
+    ]
+    (record,) = [r for r in records if "source" in r]
+    assert record["state"] == "complete"
+    assert record["source"]["trigger"] == "runner"
+    assert record["source"]["team_id"] == team.id
+    assert [m["role"] for m in record["after_image"]["members"]][-1] == "qa"

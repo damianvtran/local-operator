@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.harness_import_detail",
-  "history_sha256": "4aa29f4a11697c1d0a18853f847875462e1ba35c8bc70fba7edd9d9a56b18d0f",
+  "history_sha256": "298c53ef3045d49d6eed5dc2335c7eb81cdde169ebb25db253345ada144e9b20",
   "entries": [
     {
       "locale": "zh-CN",
@@ -39,6 +39,131 @@
       },
       "status": "passed",
       "note": "Full independent audit: clean-with-findings (0 blocker, 0 major, 4 minor, 5 nit). target_sha256 is the namespace file's SHA-256 at recording time; per the manager the file was not edited after this audit. Evidence is the translators' and auditors' own reports as relayed to the coder by the manager, not coder-invented output; verdict counts span all nine namespaces of the locale and are repeated in every row. Per-finding text lives in the audit reports and the PR thread (damianvtran/local-operator#3597); unresolved minors/nits are deferred, not fixed. Dates are the day the coder recorded the row."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "e48e27582cf812bcbc36bfa01290c05653934b937054827b03f1e707d1f524f4",
+      "context_sha256": "77ef9633525d54beabfbc78388ec50e833c935bd89928a815e33b45a6dc989e5",
+      "target_sha256": "3a47193035df6f74b29a8c7ce12ea0d16ada391b5905d9cd50859ca122c17abb",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "provenance": "Actual translator role and model verified from completed job and served transcript.",
+        "session": "eded3df2e2a7"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "63b027704ccb",
+        "result": "failed",
+        "findings": 1,
+        "unresolved_blocker_major": 1,
+        "scope": "15 new keys and 3 unchanged context keys (prior audit report)"
+      },
+      "status": "failed",
+      "note": "Round 1 linguistic failure: Citation metadata. Verdict from auditor 63b027704ccb; separate TUI paint findings excluded."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "2858e21b5727136418614574af28f2ed88179691a5662504337277290791bb57",
+      "context_sha256": "f3fa51a735802318d8b55d9db15d5bdf4df2e1a0c06a962464a2649089016dc3",
+      "target_sha256": "86e60b7240ef7304aa4ae356b30fce71ea5a748bd842a46c2e56a5f0e9008504",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "previous_translation": {
+          "agent": "i18n-translator",
+          "model": "openai/gpt-6.2-sol",
+          "date": "2026-12-10",
+          "provenance": "Initial served model verified in translator transcript.",
+          "session": "eded3df2e2a7"
+        },
+        "provenance": "Actual remediation translator role and model verified from completed job and served transcript.",
+        "session": "6fedbd506cd9"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "session": "34bec92f674f",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "rechecked_keys": [
+          "chatgpt_non_chat_omitted",
+          "chatgpt_references_omitted"
+        ],
+        "prior_audit_session": "63b027704ccb"
+      },
+      "status": "passed",
+      "note": "Round 2 copy: 2 corrected values; 13/15 PR keys and all 3 inherited keys byte-identical to round 1. UTF-8, ICU and render checks passed; no terminal shaping claim."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "7219d0875783e1e94022c008dca07ff7c5bafccc03645391fa2af0233cd01d75",
+      "context_sha256": "f342c9ea1802043723de878c97bc723d44aa6e7c8b4efd3683d854e65f4705f1",
+      "target_sha256": "0bb2dd935120ecb5ec3e22819dbdc964a4acf2aae806f78c492828b27754e478",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "3e65be95cc74",
+        "provenance": "Served model and session supplied by the delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "c0c80eefa225",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "3 new secondary diagnostic keys; 18 inherited values verified unchanged",
+        "audited_keys": [
+          "grokbot_snapshot",
+          "grokbot_incomplete",
+          "grokbot_counts"
+        ]
+      },
+      "status": "passed",
+      "note": "3 Grok Bot diagnostics; 18 inherited values unchanged. Possible vs detected gaps, replay vs history-only, overlapping omissions. ICU, preview/result, fallback, pseudo and wrapping passed. 快照; 条 for messages, 项 for entries; full-width punctuation."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.harness_import_detail",
+      "source_sha256": "5c4471191ea6c9d92d0b079bf1e768da937dc86a61ddda86bce1e6f2b73e3f3b",
+      "context_sha256": "ebc06b39106d62f91c011bc6a17aea3dabbf871967889c80ab83f4b440ccebd5",
+      "target_sha256": "84b2e6950e77f1d6db3c2cdec685d1051a1bc09068a249394270d03b1188ca07",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "3e65be95cc74",
+        "provenance": "Served model and session supplied by the delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "session": "c0c80eefa225",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "3 new secondary diagnostic keys; 21 inherited values verified unchanged",
+        "audited_keys": [
+          "grokbot_version",
+          "grokbot_invalid",
+          "grokbot_no_chat"
+        ]
+      },
+      "status": "passed",
+      "note": "3 Grok Bot diagnostics; 21 inherited values unchanged. Unsupported version vs unreadable vs no restorable chat/no conversation. ICU, preview/result, fallback, pseudo and wrapping passed. 快照; full-width punctuation, no extra spaces."
     }
   ]
 }

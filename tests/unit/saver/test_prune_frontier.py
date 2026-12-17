@@ -42,6 +42,7 @@ class _Host:
         self.journalled.append(before)
 
     _saver_frontier = Session._saver_frontier
+    _elided_only_read_text_anchor_indices = Session._elided_only_read_text_anchor_indices
     _sweep_stale_outputs = Session._sweep_stale_outputs
 
 

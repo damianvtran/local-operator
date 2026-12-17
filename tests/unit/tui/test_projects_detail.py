@@ -2224,7 +2224,8 @@ async def test_the_cache_bound_drops_the_oldest_picture(
         view = await _open_detail(pilot, app)
         page = view._detail_page
         opened: list[str] = []
-        while len(opened) < 4:
+        # Previews add no selectable rows, so one pass over the remaining rows suffices.
+        for _ in range(len(page._selectables) - page.selected_index):
             row: Any = page._selectables[page.selected_index]
             getter: Any = getattr(row, "attachment", None)
             record: Any = getter() if callable(getter) else None
@@ -2232,12 +2233,29 @@ async def test_the_cache_bound_drops_the_oldest_picture(
                 path = str(record["path"])
                 if path not in opened:
                     await pilot.press("space")
-                    for _ in range(6):
-                        await pilot.pause()
+                    # A press only queues a read. Eviction follows apply order,
+                    # so open the next picture only after this one applies and mounts.
+                    try:
+                        async with asyncio.timeout(30):  # Deadlock backstop only.
+                            while not (
+                                path in page._previews
+                                and path in page._preview_open
+                                and any(
+                                    isinstance(child, DetailAttachmentPreviewRow)
+                                    and child.path() == path
+                                    and child.is_mounted
+                                    for child in page.children
+                                )
+                            ):
+                                await pilot.pause()
+                    except TimeoutError:
+                        pytest.fail(f"preview for {path!r} did not apply and mount")
                     opened.append(path)
-                    continue
+                    if len(opened) == 4:
+                        break
             await pilot.press("down")
             await pilot.pause()
+        assert len(opened) == 4, f"found only {len(opened)} distinct image attachments"
         assert len(page._previews) == PREVIEW_CACHE_MAX
         assert len(page._preview_open) == PREVIEW_CACHE_MAX
         assert opened[0] not in page._previews

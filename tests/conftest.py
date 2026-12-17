@@ -203,6 +203,12 @@ _AMBIENT_VARS = (
     # set it through ``monkeypatch`` explicitly, which is also where the reason
     # is written down.
     "LOP_ASK_NONBLOCKING",
+    # Voice Lock Stage B's local kill switch (``LOP_VOICE_LOCK_LIVE``, read by
+    # ``server/routes/desktop_voice``). The same ESCAPE-HATCH class: a value
+    # exported by an operator or a QA rig would turn the live loopback off in
+    # every cell, so the cells that pin the shipped (on) path would assert the
+    # 4501 refusal instead. Cells that mean the override set it via monkeypatch.
+    "LOP_VOICE_LOCK_LIVE",
     # The ask GATE's kill switch (``asks/policy.ASK_GATE``, read from
     # ``LOP_ASK_GATE``). The same ESCAPE-HATCH class as the queue switch
     # beside it, and scrubbed for the same reason: the gate is the shipped
@@ -287,6 +293,12 @@ _AMBIENT_VARS = (
     # path. Either way an inherited value decides what a cell measures, the
     # escape-hatch class above. Cells set it through ``monkeypatch`` explicitly.
     "LOP_RADIENT_SAVER",
+    # Privileged direct_ui control credential for the native Computer-Use
+    # companion (``server/routes/desktop_computer.py``). An inherited shell
+    # value would leak the operator's live companion control key into tests or
+    # permit unintended direct_ui RPCs; tests supply a synthetic control key
+    # via ``app.state.computer_control_key`` or ``monkeypatch`` explicitly.
+    "LOCAL_OPERATOR_COMPUTER_CONTROL_KEY",
     "LOCAL_OPERATOR_HOME",
     "LOCAL_OPERATOR_DEBUG",
     # Names the session a `lop secret` retrieval is attributed to in the audit
@@ -514,6 +526,12 @@ _AMBIENT_VARS = (
     # practice; scrubbing it keeps the guarantee at the fixture rather than
     # resting on one caller always remembering to set it.
     "LOCAL_OPERATOR_EVAL_SCRUB_FD",
+    # The eval worker's opt-out switch disabling tail discovery of workspace/host
+    # ``site-packages`` (``tools/eval_worker.py::_DISABLE_EXTRA_SITE_PACKAGES_ENV``).
+    # An inherited truthy value from a developer's shell would silently suppress
+    # extra site-packages discovery across eval tests; cells covering the opt-out
+    # pass it explicitly via ``environ`` or ``monkeypatch``.
+    "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES",
     # The ``serve`` daemon's announced bind address, read by ``server/app.py``'s
     # lifespan when it publishes the rendezvous record. ``announce_to_reload_child``
     # writes it straight to ``os.environ`` (the whole point of that channel is
@@ -578,6 +596,7 @@ _AMBIENT_VARS = (
     # overrides set them explicitly.
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
+    "OPENROUTER_API_BASE",
     "OPENROUTER_BASE_URL",
     # The provider registry's ONLY callable ``env_keys`` resolver prefers this
     # over the API key, so leaving it ambient can flip both the value a test

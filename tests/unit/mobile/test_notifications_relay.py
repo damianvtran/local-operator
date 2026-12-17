@@ -544,3 +544,35 @@ def test_an_unreadable_store_omits_the_block_instead_of_sending_empty(
     monkeypatch.undo()
     frame = mobile_daemon._notifications_frame()
     assert "notifications" in frame and "unread_count" in frame["notifications"]
+
+
+def test_sessions_list_emits_live_state_and_agent_urgent_at_ms() -> None:
+    """Local SessionSummary rows carry additive `live_state` and `agent_urgent_at_ms`
+    for high-priority notifications while excluding badge-silent `low` notices."""
+    import json
+
+    root = config_dir()
+    other = "b2b2b2b2b2b2"
+    quiet = "c3c3c3c3c3c3"
+    for sid in (SID, other, quiet):
+        folder = root / "sessions" / sid
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "transcript.jsonl").write_text(
+            json.dumps({"role": "user", "content": f"hello {sid}", "timestamp": 1_000.0}) + "\n",
+            encoding="utf-8",
+        )
+
+    store = _store()
+    store.notify(SID, title="Urgent ping", priority="high", now=500)
+    store.notify(other, title="Normal update", priority="normal", now=400)
+    store.notify(quiet, title="Low whisper", priority="low", now=300)
+
+    payload = _client().get("/api/sessions").json()
+    by_id = {row["session_id"]: row for row in payload["sessions"]}
+    assert "live_state" in by_id[SID]
+    assert by_id[SID]["agent_unread_at_ms"] == 500
+    assert by_id[SID]["agent_urgent_at_ms"] == 500
+    assert by_id[other]["agent_unread_at_ms"] == 400
+    assert "agent_urgent_at_ms" not in by_id[other]
+    assert "agent_unread_at_ms" not in by_id[quiet]
+    assert "agent_urgent_at_ms" not in by_id[quiet]

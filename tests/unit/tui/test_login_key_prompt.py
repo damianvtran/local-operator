@@ -271,7 +271,13 @@ async def test_login_to_a_paste_key_provider_stores_the_key(
     Before this change the flow reached `login failed: … requires an
     interactive code prompt` with nothing to type into.
     """
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -308,7 +314,13 @@ async def test_cancelling_a_login_stores_nothing_and_is_not_an_error(
     Escape broke something, which is both false and the kind of message that
     sends someone hunting a problem that does not exist.
     """
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -431,7 +443,13 @@ async def test_tab_cannot_move_focus_off_a_live_prompt(
     The last assertion is the one that matters. Asserting focus alone would pass
     on a widget that keeps focus and drops the characters.
     """
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     session = _LoginSession()
     app = OperatorApp(lambda: _factory(session), provider_controller=controller)
@@ -609,7 +627,13 @@ async def test_clearing_the_transcript_frees_the_login(
     The second login at the end is the part that matters: settling the future
     alone would satisfy a weaker assertion while leaving the lock held.
     """
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -715,7 +739,13 @@ async def test_teardown_settles_a_live_prompt(
     """A prompt still on screen at teardown holds a future the login worker is
     parked on, and `dispose` awaits teardown — the same hang the approval card
     and the ask picker are settled to prevent."""
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -862,7 +892,13 @@ async def test_an_interrupt_mid_paste_still_lets_the_receipt_be_corrected(
     LIVE prompt still drops the reference, because no value was handed over and
     so no correction can ever be owed.
     """
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -917,7 +953,13 @@ async def test_a_completed_login_stops_holding_the_pasted_key(
     `_key_prompt` is still set during the narrow window a correction can be
     owed, and cleared once the login is over.
     """
+    from local_operator.providers import key_check
+
+    async def _accept_key(_provider: str, _key: str, **_kwargs: Any) -> key_check.KeyCheck:
+        return key_check.KeyCheck(True, None)
+
     monkeypatch.setattr("webbrowser.open", lambda *a, **k: True)
+    monkeypatch.setattr(key_check, "check_api_key", _accept_key)
     controller = _controller(tmp_path)
     app = OperatorApp(lambda: _factory(_LoginSession()), provider_controller=controller)
     async with app.run_test(size=(100, 30)) as pilot:

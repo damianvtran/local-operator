@@ -10,7 +10,7 @@ import pytest
 
 from local_operator.vault_agent import trust, wire
 
-from ._v21_harness import EID_V2, NOW, TENANT_V2, FixtureAuthority
+from ._v21_harness import EID_V2, NOW, TENANT_V2, VAULT_V2, FixtureAuthority
 
 
 def test_default_trust_anchor_pins_prod_root_and_unpinned_fails_closed() -> None:
@@ -79,6 +79,37 @@ def test_per_endpoint_row_rev_and_ae_hwm_refuse_rollback(config_dir: Path) -> No
     with pytest.raises(trust.TrustError) as exc_corrupt:
         trust.read_hwm(config_dir)
     assert exc_corrupt.value.code == "trust_hwm_corrupt"
+
+
+def test_wrong_epoch_is_diagnosed_only_after_trust_and_never_advances_device(
+    config_dir: Path,
+) -> None:
+    auth = FixtureAuthority()
+    anchor = auth.anchor()
+    bootstrap = anchor.verify_bootstrap(
+        auth.make_bootstrap(), config_dir=config_dir, now=NOW, required_purposes=("resolve-op",)
+    )
+    before = trust.check_and_advance_hwm(config_dir, eid=EID_V2, ae=2, row_rev=2)
+    for raw, expected in (
+        ({**auth.sign_challenge(op_kind="resolve", ae=2), "ae": 3}, "trust_invalid_signature"),
+        (auth.sign_challenge(op_kind="resolve", ae=3, exp_unix=NOW), "trust_expired"),
+        (auth.sign_challenge(op_kind="resolve", ae=1), "trust_hwm_rollback"),
+        (auth.sign_challenge(op_kind="resolve", ae=3), "trust_endpoint_epoch_mismatch"),
+    ):
+        with pytest.raises(trust.TrustError) as exc:
+            anchor.verify_challenge_response(
+                raw,
+                bootstrap=bootstrap,
+                expected_op_kind="resolve",
+                expected_tenant=TENANT_V2,
+                expected_vault=VAULT_V2,
+                expected_eid=EID_V2,
+                expected_ae=2,
+                config_dir=config_dir,
+                now=NOW,
+            )
+        assert exc.value.code == expected
+        assert trust.read_hwm(config_dir) == before
 
 
 def test_cert_krl_floor_and_beacon_enforce_zero_grace_valid_until(config_dir: Path) -> None:

@@ -101,14 +101,15 @@ def test_the_byte_bound_is_still_the_storage_guard(tmp_path):
         store.put("session", raw)
 
 
-def test_current_tokens_still_count_wire_tokens(tmp_path):
+def test_current_tokens_count_content_tokens(tmp_path):
     store = _store(tmp_path)
     item = store.put("session", {"title": "t", "body": "alpha " * 20})
     with store.connection() as db:
         row = db.execute(
             "SELECT fact,tokens FROM current WHERE entity_id=?", (item["id"],)
         ).fetchone()
-    assert row[1] == count_text_tokens(row[0])
+    assert row[1] == memory.fact_tokens(json.loads(row[0]))
+    assert row[1] < count_text_tokens(row[0])
 
 
 # --- A2: routing ---------------------------------------------------------------
@@ -194,14 +195,14 @@ def test_new_global_markers_leave_personal_facts_alone(text):
 
 
 def test_token_quota_names_bank_usage_need_and_triage(tmp_path, monkeypatch):
-    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 200)
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 40)
     store = _store(tmp_path)
     store.put("global", {"title": "Elara", "body": "Elara lives in Dunedin " * 4})
     with pytest.raises(MemoryError) as caught:
         store.put("global", {"title": "Mira", "body": "Mira lives in Nelson " * 8})
     message = str(caught.value)
     assert message.startswith("Memory quota reached: global bank ")
-    assert "/200 tokens" in message and "this item needs " in message
+    assert "/40 tokens" in message and "this item needs " in message
     assert "Nothing was stored or evicted." in message
     assert "`lop memory triage --scope global`" in message
     assert "Nelson" not in message and "Dunedin" not in message
@@ -209,7 +210,7 @@ def test_token_quota_names_bank_usage_need_and_triage(tmp_path, monkeypatch):
 
 
 def test_the_tool_adds_the_session_route_to_a_global_quota_refusal(tmp_path, monkeypatch):
-    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 80)
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 10)
     context = _ctx(tmp_path)
     _call({"op": "store", "scope": "global", "text": "Elara lives in Dunedin"}, context)
     result, text = _call(
@@ -505,10 +506,138 @@ def test_no_sqlite_handle_leaks_from_triage_preview(tmp_path):
 # --- Round 1 remediation ----------------------------------------------------------
 
 
-def test_the_global_cap_stays_16000_until_receivers_stop_enforcing_it():
-    # Review M2: a receiver enforces the SENDER's quota on apply, so raising the
-    # cap here would stall every un-updated peer's stream at 16,000.
-    assert memory.GLOBAL_TOKENS == 16000
+def test_global_cap_is_24000_and_receivers_do_not_refuse_on_token_quota(tmp_path, monkeypatch):
+    from local_operator.network import wire
+
+    assert memory.GLOBAL_TOKENS == 24000
+    assert wire.MEMORY_QUOTA_V2 in wire.LINK_CAPABILITIES
+    # Receiver apply_ops(origins=...) skips token-quota enforcement so two peers
+    # near cap (or with different caps) converge instead of deadlocking.
+    sender = MemoryStore(tmp_path / "sender", MemoryIdentity("s1"), origin="device-a")
+    receiver = MemoryStore(tmp_path / "receiver", MemoryIdentity("s1"), origin="device-b")
+    sender.put("global", {"title": "Elara", "body": "Elara lives in Dunedin " * 10})
+    with sender.connection() as db:
+        ops = [json.loads(r[0]) for r in db.execute("SELECT data FROM ops")]
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", 10)
+    assert receiver.apply_ops(ops, origins={"device-a"}, contiguous=False) == 1
+    assert receiver.inventory("global")["active_tokens"] > 10
+    # Local writes on the over-cap receiver are still strictly refused.
+    with pytest.raises(MemoryError, match="Memory quota reached"):
+        receiver.put("global", {"title": "Mira", "body": "Mira lives in Nelson"})
+
+
+def test_ensure_content_tokens_migrates_legacy_wire_tokens_and_clears_stale_warnings(tmp_path):
+    store = _store(tmp_path)
+    first = store.put("global", {"title": "Elara", "body": "Elara lives in Dunedin"})
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT fact, tokens FROM current WHERE entity_id=?", (first["id"],)
+        ).fetchone()
+        expected_content = memory.fact_tokens(json.loads(row[0]))
+        wire_tokens = count_text_tokens(row[0])
+        assert row[1] == expected_content < wire_tokens
+        # Simulate a pre-migration store with wire tokens and a stale 90% warning watermark.
+        db.execute("DELETE FROM meta WHERE key='token_accounting'")
+        db.execute("UPDATE current SET tokens=? WHERE entity_id=?", (wire_tokens, first["id"]))
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('quota-warn:global:global', '90')")
+        db.commit()
+
+    # First open migrates current.tokens, clears stale watermarks, and stamps content-v1.
+    with store.connection() as db:
+        migrated = db.execute(
+            "SELECT tokens FROM current WHERE entity_id=?", (first["id"],)
+        ).fetchone()[0]
+        stamp = db.execute("SELECT value FROM meta WHERE key='token_accounting'").fetchone()
+        warn = db.execute("SELECT value FROM meta WHERE key='quota-warn:global:global'").fetchone()
+    assert migrated == expected_content
+    assert stamp is not None and stamp[0] == "content-v1"
+    assert warn is None
+
+    # Second open takes the zero-write fast path (SQLite data_version stays unchanged).
+    watcher = sqlite3.connect(store.path)
+    try:
+        before_version = watcher.execute("PRAGMA data_version").fetchone()[0]
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM current").fetchone()[0] == 1
+        after_version = watcher.execute("PRAGMA data_version").fetchone()[0]
+        assert after_version == before_version
+    finally:
+        watcher.close()
+
+
+def test_triage_plan_reports_content_tokens_on_unmigrated_read_only_store(tmp_path):
+    from local_operator import memory_triage
+
+    _seed_misrouted(tmp_path)
+    db_path = tmp_path / "memory" / "memory.db"
+    db = sqlite3.connect(db_path)
+    try:
+        db.execute("DELETE FROM meta WHERE key='token_accounting'")
+        db.execute("UPDATE current SET tokens = tokens + 500")
+        expected_total = sum(
+            memory.fact_tokens(json.loads(row[0]))
+            for row in db.execute("SELECT fact FROM current WHERE scope='global'")
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    db_path.chmod(0o444)
+    try:
+        preview = memory_triage.plan(tmp_path)
+        assert preview["total"]["tokens"] == expected_total
+        assert preview["moving"]["tokens"] > 0
+        assert preview["moving"]["tokens"] <= expected_total
+    finally:
+        db_path.chmod(0o600)
+
+
+def test_move_preflight_and_receipt_use_content_tokens(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    item = store.put("session", {"title": "Elara", "body": "Elara lives in Dunedin"})
+    with store.connection() as db:
+        fact_json = db.execute(
+            "SELECT fact FROM current WHERE entity_id=?", (item["id"],)
+        ).fetchone()[0]
+    fact_obj = json.loads(fact_json)
+    content_cost = memory.fact_tokens(fact_obj)
+    wire_cost = count_text_tokens(fact_json)
+    assert content_cost < wire_cost
+    # Cap sits strictly between content_cost and wire_cost: content-token preflight admits it.
+    monkeypatch.setattr(memory, "GLOBAL_TOKENS", content_cost + 5)
+    receipt = store.move(f"session/{item['id']}", "global")
+    assert receipt["moved"][0]["tokens"] == content_cost
+
+
+def test_recall_caps_are_1600_default_and_3200_hard_on_tool_and_store(tmp_path):
+    from local_operator.tools import memory_tools
+
+    assert memory.RECALL_TOKENS == 1600
+    assert memory.RECALL_HARD_TOKENS == 3200
+    assert memory_tools.RECALL_TOKENS == 1600
+    assert memory_tools.RECALL_HARD_TOKENS == 3200
+    store = _store(tmp_path)
+    store.put("session", {"title": "Cap check", "body": "Recall cap verification entry"})
+    assert len(store.search("verification", tokens=3200)) == 1
+    with pytest.raises(MemoryError, match="3200"):
+        store.search("verification", tokens=3201)
+    # Query with a space isolates ``tokens=`` from the ``//`` path token so _run's
+    # budget check executes directly.
+    ctx = _ctx(tmp_path)
+    ok = asyncio.run(
+        memory_tools.execute_memory(
+            "r1", "read", {"path": "memory://session?q=recall verification&tokens=3200"}, ctx
+        )
+    )
+    assert not ok.is_error, ok
+    too_high = asyncio.run(
+        memory_tools.execute_memory(
+            "r2", "read", {"path": "memory://session?q=recall verification&tokens=3201"}, ctx
+        )
+    )
+    assert too_high.is_error
+    err_text = str(getattr(too_high.content[0], "text", ""))
+    assert "3200" in err_text and "1600" in err_text
 
 
 def test_a_title_repeating_the_body_opening_is_not_charged_twice(tmp_path):
@@ -663,3 +792,171 @@ def test_an_overflowed_peer_reports_overflow_not_zero(tmp_path):
 
     assert net._owed({"ids": [], "overflow": True}) == "overflow"
     assert net._owed({"ids": ["a", "b"], "overflow": False}) == 2
+
+
+def test_triage_surfaces_read_only_stale_candidates_and_excludes_them_from_apply(tmp_path):
+    """Stale (>30d unverified, unpinned, uncalled/stale-recall) global facts surface read-only."""
+    import time
+
+    from local_operator import memory_triage
+
+    now = time.time()
+    ids = _seed_misrouted(tmp_path)
+    # Add a 45d-old work-shaped global fact whose source session exists (must appear in
+    # move ``groups`` and NEVER be double-listed in ``stale``) plus a 45d-old stranded
+    # work-shaped fact (missing source session, stays in global -> MAY appear in ``stale``).
+    old_moving_work = MemoryStore(tmp_path, MemoryIdentity("aaaa00000001"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(memory, "scope_fit", lambda scope, fact: None)
+        old_work_moving = old_moving_work.put(
+            "global",
+            {
+                "title": "Old lane checkpoint",
+                "body": "Lane goal: ship old verification milestone",
+                "created_at": now - 45 * 86400,
+            },
+        )
+        old_work_stranded = MemoryStore(tmp_path, MemoryIdentity("dead00000009")).put(
+            "global",
+            {
+                "title": "Stranded old lane checkpoint",
+                "body": "Lane goal: orphaned verification milestone",
+                "created_at": now - 45 * 86400,
+            },
+        )
+    base_plan = memory_triage.plan(tmp_path)
+    base_fp = base_plan["fingerprint"]
+    moving_ids = {f["id"] for g in base_plan["groups"] for f in g["facts"]}
+    assert old_work_moving["id"] in moving_ids
+    assert old_work_moving["id"] not in {r["id"] for r in base_plan["stale"]}
+    assert old_work_stranded["id"] in {r["id"] for r in base_plan["stale"]}
+
+    store = _store(tmp_path)
+    old_unverified = store.put(
+        "global",
+        {
+            "title": "Old draft preference",
+            "body": "Prefer dark roast beans from local roaster.",
+            "created_at": now - 45 * 86400,
+        },
+    )
+    old_stale_recall = store.put(
+        "global",
+        {
+            "title": "Old dentist reminder",
+            "body": "Dentist clinic is on Queen Street.",
+            "created_at": now - 40 * 86400,
+        },
+    )
+    old_recent_recall = store.put(
+        "global",
+        {
+            "title": "Frequently used cafe",
+            "body": "Favourite cafe is on Lambton Quay.",
+            "created_at": now - 50 * 86400,
+        },
+    )
+    old_verified = store.put(
+        "global",
+        {
+            "title": "Verified personal address",
+            "body": "Lives in Auckland, New Zealand.",
+            "created_at": now - 60 * 86400,
+            "verified_at": now - 50 * 86400,
+        },
+    )
+    old_pinned = store.put(
+        "global",
+        {
+            "title": "Pinned emergency contact",
+            "body": "Emergency contact is Priya at home.",
+            "created_at": now - 60 * 86400,
+            "pinned": True,
+        },
+    )
+    recent_unverified = store.put(
+        "global",
+        {
+            "title": "Fresh personal note",
+            "body": "Pick up running shoes on Saturday.",
+            "created_at": now - 10 * 86400,
+        },
+    )
+
+    # First check BEFORE ``recall_stats`` exists at all: read-only plan must succeed
+    # without creating the table, and must safely tolerate a null ``created_at``.
+    with store.connection() as db:
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_stats'"
+        ).fetchone()
+    plan_no_stats = memory_triage.plan(tmp_path)
+    stale_ids_no_stats = {row["id"] for row in plan_no_stats["stale"]}
+    assert stale_ids_no_stats == {
+        old_work_stranded["id"],
+        old_unverified["id"],
+        old_stale_recall["id"],
+        old_recent_recall["id"],
+    }
+    assert old_work_moving["id"] not in stale_ids_no_stats
+    assert old_verified["id"] not in stale_ids_no_stats
+    assert old_pinned["id"] not in stale_ids_no_stats
+    assert recent_unverified["id"] not in stale_ids_no_stats
+    # Adding non-work stale facts must NOT change the move-plan fingerprint!
+    assert plan_no_stats["fingerprint"] == base_fp
+
+    # Record recall telemetry: recent recall (3d ago) excludes the fact from stale;
+    # stale recall (20d ago) keeps it surfaced with its recall count.
+    store.begin_recall_turn("t1")
+    store.note_recall([old_stale_recall["id"], old_recent_recall["id"]])
+    with store.connection() as db:
+        db.execute(
+            "UPDATE recall_stats SET last_at=?, n=4 WHERE entity=?",
+            (now - 20 * 86400, old_stale_recall["id"]),
+        )
+        db.execute(
+            "UPDATE recall_stats SET last_at=?, n=2 WHERE entity=?",
+            (now - 3 * 86400, old_recent_recall["id"]),
+        )
+        # Also inject a row with ``created_at: null`` to prove null-safe handling.
+        row_fact = json.loads(
+            db.execute(
+                "SELECT fact FROM current WHERE entity_id=?", (recent_unverified["id"],)
+            ).fetchone()[0]
+        )
+        row_fact["created_at"] = None
+        db.execute(
+            "UPDATE current SET fact=? WHERE entity_id=?",
+            (json.dumps(row_fact), recent_unverified["id"]),
+        )
+        db.commit()
+
+    raw, failed, human = _cli(tmp_path, "triage --scope global")
+    assert not failed, raw
+    preview = json.loads(raw)
+    stale_by_id = {row["id"]: row for row in preview["stale"]}
+    assert set(stale_by_id) == {
+        old_work_stranded["id"],
+        old_unverified["id"],
+        old_stale_recall["id"],
+    }
+    assert old_work_moving["id"] not in stale_by_id
+    assert stale_by_id[old_unverified["id"]]["recalls"] == 0
+    assert stale_by_id[old_stale_recall["id"]]["recalls"] == 4
+    assert stale_by_id[old_unverified["id"]]["age_days"] >= 44
+    assert "Stale review candidates (unverified, >30d old):" in human
+    assert old_unverified["id"][:13] in human
+    assert "rec=4" in human
+    sample_id = preview["stale"][0]["id"]
+    sample_rev = preview["stale"][0]["revision"]
+    assert f"forget global/{sample_id} --revision {sample_rev} --yes" in human
+    assert "--older-than 30d --unverified" not in human
+    assert "--verified" in human
+
+    # Applying the triage plan moves ONLY the work-shaped facts and leaves stale facts intact.
+    raw_apply, failed_apply, _ = _cli(
+        tmp_path, f"triage --scope global --apply --expect {preview['fingerprint']}"
+    )
+    assert not failed_apply, raw_apply
+    assert store.show("global", old_unverified["id"])["status"] == "active"
+    assert store.show("global", old_stale_recall["id"])["status"] == "active"
+    assert ids["work1"] not in {item["id"] for item in store.inventory("global")["items"]}

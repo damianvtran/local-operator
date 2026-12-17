@@ -63,15 +63,15 @@ def service(manager, install_legs, settings_map=None, **leg_specs):
 async def test_vertex_route_is_automatic_only() -> None:
     from local_operator.classification.cascade import leg_order
 
-    assert leg_order(settings(), advisory=True) == (
+    native = ("radient", "google-vertex", "google", "typesafe", "openrouter")
+    assert leg_order(settings(), advisory=True) == (*native, "google-vertex-hints")
+    assert leg_order(settings(vendor="radient"), advisory=True) == ("radient",)
+    assert leg_order(settings(model="explicit-model"), advisory=True) == (
         "radient",
         "typesafe",
         "openrouter",
-        "google-vertex",
     )
-    assert leg_order(settings(vendor="radient"), advisory=True) == ("radient",)
-    assert leg_order(settings(model="explicit-model"), advisory=True) == leg_order(settings())
-    assert leg_order(settings()) == ("radient", "typesafe", "openrouter")
+    assert leg_order(settings()) == native
 
 
 async def test_the_defaults_are_the_contract_defaults() -> None:

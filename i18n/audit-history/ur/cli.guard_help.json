@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "cli.guard_help",
+  "history_sha256": "ddc49240b2ec8a8b0be3b45bc478684bae5680eef8ab1cd3e53d00973c198b59",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "cli.guard_help",
+      "source_sha256": "ee15807776b8335ab03c87e10b1cf4613fd6fc605f72c93715d0f13e220cf917",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Independent Wave-1 audit PASS (7/7 keys at 14cbac1634c5): logical RTL with zero bidi controls, Urdu commas (،), آپ imperatives, glossary (ٹیم/ایجنٹ/مہارت/منظوری) and verbatim tokens verified; 0 blocker/major (1 nit). Target ur/cli.guard_help.json sha256 d20cba33c8527704f97a3d379949c6427b0ad2cbd61b40778b0943b227e778bd."
+    }
+  ]
+}

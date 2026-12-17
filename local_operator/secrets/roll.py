@@ -639,7 +639,10 @@ def _hand_off(
         return RollResult("failed", reason, code=code, old_pid=old_pid, new_pid=new_pid)
 
     try:
-        new_pid = spawn(base, ("--bind", str(temp), "--successor-of", str(old_pid)))
+        # Anchor ``temp`` with ``os.path.abspath`` (never ``Path.resolve``, to
+        # preserve macOS symlinked temp paths) because the successor spawns
+        # from a neutral root cwd.
+        new_pid = spawn(base, ("--bind", os.path.abspath(temp), "--successor-of", str(old_pid)))
     except Exception as exc:  # noqa: BLE001 - reported, old broker untouched
         return fail(None, f"could not start a new broker: {exc}", "spawn")
 

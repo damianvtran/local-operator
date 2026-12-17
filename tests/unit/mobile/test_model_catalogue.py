@@ -850,3 +850,18 @@ def test_a_live_vertex_sign_in_is_unchanged(monkeypatch):
     vertex = [row for row in body["models"] if row["provider"] == "google-vertex"]
     assert vertex and all(row["connected"] for row in vertex)
     assert "provider_status" not in body
+
+
+def test_a_router_default_publishes_auto_over_the_configured_level():
+    """PR #5048: the phone's default chip must name what the child runs. On
+    Radient ``auto`` the router's sentinel seed outranks ``model_effort``."""
+    import local_operator.mobile.daemon as daemon_module
+
+    _write_config({"hosting": "radient", "model_name": "auto", "model_effort": "xhigh"})
+    published = daemon_module._configured_default()
+    assert published is not None and published["effort"] == "auto"
+    _write_config(
+        {"hosting": "anthropic", "model_name": "claude-opus-5-5", "model_effort": "xhigh"}
+    )
+    published = daemon_module._configured_default()
+    assert published is not None and published["effort"] == "xhigh"

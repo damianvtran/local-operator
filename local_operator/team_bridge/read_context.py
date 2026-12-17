@@ -311,8 +311,14 @@ def admit_read_content(
         receipt,
         release=proof.get("release"),
         # An owner-principal receipt is authorised by WHO sent this message,
-        # re-derived here from the hub-stored participant the envelope carries.
-        principal=(envelope.sender_account, envelope.sender_kind),
+        # re-derived here from the hub-stored participant the envelope carries
+        # (including cross-tenant provenance so dual-org external senders fail closed).
+        principal=(
+            envelope.sender_account,
+            envelope.sender_kind,
+            envelope.sender_tenant_id,
+            envelope.is_external,
+        ),
     )
     if authority is None:
         # ``_note`` is the write-side diagnostic (R-8) and is deliberately not

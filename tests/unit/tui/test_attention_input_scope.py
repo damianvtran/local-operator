@@ -82,7 +82,9 @@ async def test_input_cannot_acknowledge_future_token(tmp_path, monkeypatch, blur
             app.on_app_blur(events.AppBlur())
         # Same visible row is deliberately the strongest adversarial case: the
         # token identity, not just an anchor still being on screen, must fence B.
-        session.store.publish("session/sess", str(uuid.uuid4()), session.result.id, "complete")
+        session.store.publish(
+            "session/sess", str(uuid.uuid4()), session.result.id, "complete", human_at_ms=100
+        )
         await _poll_now(app, pilot)
         assert session.store.state("session/sess")["revision"] == [2, 1]
         if edge == "mouse":
@@ -170,7 +172,9 @@ async def test_switch_transfers_only_the_observed_catalogue_token(tmp_path, monk
         await _poll_now(app, pilot)
         assert session.store.state("session/sess")["revision"] == [1, 1]
         app._bind_viewer(session)
-        session.store.publish("session/sess", str(uuid.uuid4()), session.result.id, "complete")
+        session.store.publish(
+            "session/sess", str(uuid.uuid4()), session.result.id, "complete", human_at_ms=100
+        )
         await _poll_now(app, pilot)
         assert session.store.state("session/sess")["revision"] == [2, 1]
 
@@ -195,7 +199,7 @@ class ReceiptRemote(SidebarRemote):
             role="assistant", content=[TextContent(text="The final answer is visible.")]
         )
         super().__init__(session_id, history=[self.result])
-        self.store.publish("session/sess", self.token, self.result.id, "complete")
+        self.store.publish("session/sess", self.token, self.result.id, "complete", human_at_ms=50)
 
     async def refresh_attention(self) -> dict[str, Any]:
         return await asyncio.to_thread(self.store.state, "session/sess")

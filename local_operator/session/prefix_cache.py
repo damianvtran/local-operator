@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from local_operator.atomic_files import atomic_write_bytes
+from local_operator.session.input_classifiers import INPUT_SURFACES, ProfileTrustFold
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,9 @@ _SID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _CACHE_DIRNAME = "transcript_prefix"
 _SUFFIX = ".prefix.v1.bin"
 _NEED_BYTESWAP = sys.byteorder != "little"
+_PROFILE_TRUST_FOLD_KEYS = frozenset(
+    {"has_record", "record_tainted", "untrusted_since_assistant", "legacy_tainted"}
+)
 
 #: Process-local debug counter incremented whenever an existing sidecar fails
 #: witness validation and falls back to the cold scan.
@@ -92,6 +96,9 @@ class LoadedPrefix:
     residue_bytes: int
     first_context_tokens: int
     last_prefix_id: str
+    profile_trust_fold: ProfileTrustFold | None = None
+    input_driver: str | None = None
+    input_driver_known: bool = False
 
 
 def cache_path_for_session_dir(session_dir: Path) -> Path | None:
@@ -240,6 +247,22 @@ def save_prefix_cache(
             "residue_bytes": int(sink.residue_bytes),
             "first_context_tokens": int(first_context_tokens),
         }
+        # Persist optional v1 folds ONLY when actually observed so re-saving a
+        # sink loaded from an older v1 sidecar (e.g. during compact_file) never
+        # fabricates known-clean/known-None values over an unscanned prefix.
+        pt_fold = getattr(sink, "profile_trust_fold", None)
+        if pt_fold is not None:
+            meta_obj["profile_trust_fold"] = {
+                "has_record": bool(pt_fold.has_record),
+                "record_tainted": bool(pt_fold.record_tainted),
+                "untrusted_since_assistant": bool(pt_fold.untrusted_since_assistant),
+                "legacy_tainted": bool(pt_fold.legacy_tainted),
+            }
+        if getattr(sink, "input_driver_known", False) is True:
+            driver = getattr(sink, "input_driver", None)
+            if driver is None or (isinstance(driver, str) and driver in INPUT_SURFACES):
+                meta_obj["input_driver_known"] = True
+                meta_obj["input_driver"] = driver
         meta_z = zlib.compress(json.dumps(meta_obj, separators=(",", ":")).encode("utf-8"), 1)
 
         raw_residue_z = getattr(sink, "_residue_zlib", None)
@@ -484,6 +507,49 @@ def load_prefix_cache(
         ):
             _note_mismatch(cache_path, "bad_meta_shape")
             return None
+        # Optional v1 folds: absent on older v1 sidecars (handled by bounded
+        # fallback readers); if present they must validate strictly so corrupt
+        # metadata fails closed to a cold scan.
+        pt_fold: ProfileTrustFold | None = None
+        if "profile_trust_fold" in meta:
+            pt_raw = meta["profile_trust_fold"]
+            if (
+                not isinstance(pt_raw, dict)
+                or set(pt_raw.keys()) != _PROFILE_TRUST_FOLD_KEYS
+                or not all(isinstance(v, bool) for v in pt_raw.values())
+                or (not pt_raw["has_record"] and pt_raw["record_tainted"])
+                or (pt_raw["untrusted_since_assistant"] and not pt_raw["legacy_tainted"])
+            ):
+                _note_mismatch(cache_path, "bad_profile_trust_fold")
+                return None
+            pt_fold = ProfileTrustFold(
+                has_record=pt_raw["has_record"],
+                record_tainted=pt_raw["record_tainted"],
+                untrusted_since_assistant=pt_raw["untrusted_since_assistant"],
+                legacy_tainted=pt_raw["legacy_tainted"],
+            )
+        input_driver_known = False
+        input_driver: str | None = None
+        if "input_driver_known" in meta or "input_driver" in meta:
+            known_raw = meta.get("input_driver_known")
+            if not isinstance(known_raw, bool):
+                _note_mismatch(cache_path, "bad_input_driver_known")
+                return None
+            if known_raw:
+                if "input_driver" not in meta:
+                    _note_mismatch(cache_path, "missing_input_driver")
+                    return None
+                drv_raw = meta["input_driver"]
+                if drv_raw is not None and not (
+                    isinstance(drv_raw, str) and drv_raw in INPUT_SURFACES
+                ):
+                    _note_mismatch(cache_path, "bad_input_driver")
+                    return None
+                input_driver_known = True
+                input_driver = drv_raw
+            elif meta.get("input_driver") is not None:
+                _note_mismatch(cache_path, "unexpected_input_driver")
+                return None
         # Validate zlib framing eagerly on load so a valid-CRC32 sidecar with
         # corrupt ``residue_z`` falls back to cold scan instead of crashing
         # lazily during ``history_projection()``.
@@ -517,6 +583,9 @@ def load_prefix_cache(
             residue_bytes=int(meta["residue_bytes"]),
             first_context_tokens=int(meta.get("first_context_tokens", 0)),
             last_prefix_id=last_prefix_id,
+            profile_trust_fold=pt_fold,
+            input_driver=input_driver,
+            input_driver_known=input_driver_known,
         )
     except (KeyError, TypeError, ValueError, UnicodeDecodeError, struct.error, zlib.error):
         _note_mismatch(cache_path, "decode_error")

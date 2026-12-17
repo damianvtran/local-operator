@@ -1,10 +1,11 @@
 {
+  "wire.errors.desktop.side_conversation_unavailable": "В этой сессии ветки разговора недоступны.",
   "wire.errors.desktop.agents_config_client_fields": "Прогон конфигурации сам выбирает рабочий каталог и модель, поэтому {fields} с ним отправить нельзя.",
   "wire.errors.desktop.agents_config_local_only": "Прогон конфигурации правит агентов и команды этого устройства, поэтому на другом устройстве его не запустить.",
   "wire.errors.desktop.agents_config_running": "Прогон конфигурации уже идёт. Откройте его, чтобы следить, или сначала остановите.",
-  "wire.errors.desktop.aida_bootstrap_failed": "Не удалось создать сессию {name}; попробуйте снова (см. журналы).",
+  "wire.errors.desktop.aida_bootstrap_failed": "Не удалось создать сессию {name}. Проверьте права на запись в папку Local Operator и просмотрите журналы, затем повторите попытку.",
   "wire.errors.desktop.aida_disabled": "На этом бэкенде {name} отключена, поэтому {op} ничего не сделал. Включите её через aida.enabled (или снимите LOCAL_OPERATOR_NO_AIDA) и повторите.",
-  "wire.errors.desktop.aida_greet_failed": "Не удалось запланировать приветствие; попробуйте снова (см. журналы).",
+  "wire.errors.desktop.aida_greet_failed": "Не удалось запланировать приветствие. Убедитесь, что подключён ИИ-провайдер, проверьте журналы и повторите попытку.",
   "wire.errors.desktop.aida_no_provider": "Провайдер ещё не настроен, поэтому {name} нечем приветствовать. Подключите провайдера и повторите.",
   "wire.errors.desktop.answer_epoch_mismatch": "Этот ответ принадлежит прежнему владельцу сессии",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Подтвердите добавление этой заметки в разговор",

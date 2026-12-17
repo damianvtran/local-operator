@@ -1,0 +1,4 @@
+{
+  "cli.network_join.attestation_requires_automated": "--attestation用于接纳池成员，没有可等待的验证码；请添加--automated",
+  "cli.network_join.flag_attestation": "池授权的证明：置备平面写入的文件（包含payload_b64、signature和key_id的JSON）。需要--automated"
+}

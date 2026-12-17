@@ -405,7 +405,7 @@ LAST_COMPRESSION_NAME = "last-compression.json"
 COMPRESSION_PATH: tuple[str, ...] = ("session", "compression")
 
 DEFAULT_ENABLED = True
-DEFAULT_AFTER_DAYS = 30
+DEFAULT_AFTER_DAYS = 14
 MIN_AFTER_DAYS = 1
 MAX_AFTER_DAYS = 3650
 

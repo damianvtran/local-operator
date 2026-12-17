@@ -631,7 +631,7 @@
   "wire.settings.session_cleanup_remove_empty.label": "↳ خالی ہٹائیں",
   "wire.settings.session_compression.description": "تاریخچہ مکمل رہتی ہے؛ پرانے ٹرانسکرپٹس کمپریس کر کے محفوظ ہوتے اور خودکار پڑھے جاتے ہیں۔ آف: ہر ٹرانسکرپٹ سادہ فائل رہتا ہے۔",
   "wire.settings.session_compression.title": "ٹرانسکرپٹ کمپریشن",
-  "wire.settings.session_compression_after_days.help": "کمپریشن آن ہو۔ ٹرانسکرپٹ کمپریس ہونے سے پہلے بے کار دن؛ 1 تا 3650۔ ڈیفالٹ 30۔",
+  "wire.settings.session_compression_after_days.help": "کمپریشن آن ہو۔ ٹرانسکرپٹ کمپریس ہونے سے پہلے بے کار دن؛ 1 تا 3650۔ ڈیفالٹ 14۔",
   "wire.settings.session_compression_after_days.label": "↳ اتنے دن بعد کمپریس کریں",
   "wire.settings.session_compression_enabled.choice.false.description": "ہر ٹرانسکرپٹ ویسا ہی رہنے دیں",
   "wire.settings.session_compression_enabled.choice.true.description": "نیچے دی گئی عمر سے پرانے ٹرانسکرپٹس کمپریس کریں",

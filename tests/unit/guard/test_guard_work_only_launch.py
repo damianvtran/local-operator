@@ -42,7 +42,7 @@ import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -120,15 +120,31 @@ def _verify_envelope(pub: Ed25519PublicKey, domain: bytes, envelope: dict[str, A
 # ---------------------------------------------------------------------------
 
 
+class _OfferTemplate(TypedDict):
+    # Legacy status omits the capability flag, not the required revocation generation.
+    tenant: str
+    org_display_name: str
+    collection_rev: int
+    revocation_gen: int
+    scopes: list[str]
+    added_scopes: list[str]
+    rendered_terms_digest: str
+    reason: str
+
+
 class _GuardV2Server:
-    """Real loopback HTTP server implementing the frozen Guard v2 wire contract."""
+    """Real loopback Guard v2 server without observability write-wire enrichment."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.namespace_epoch: int | None = None
-        self.offers: dict[str, dict[str, Any]] = {}
+        # An offer template describes an enabled org. Its grant is live only for
+        # the matching install and server epoch; keep the signed wire log separately.
+        self.offers: dict[str, _OfferTemplate] = {}
         self.enrolled_keys: dict[str, Ed25519PublicKey] = {}
         self.grants: list[dict[str, Any]] = []
+        self._grants_by_install: dict[tuple[int | None, str, str], dict[str, Any]] = {}
+        self._revocation_gens: dict[tuple[int | None, str], int] = {}
         self.ingests: list[dict[str, Any]] = []
         self.traces: list[dict[str, Any]] = []
         self.report_actions: list[dict[str, Any]] = []
@@ -169,16 +185,40 @@ class _GuardV2Server:
                     return
                 qs = parse_qs(parsed.query)
                 tenant = (qs.get("tenant") or [""])[0]
+                install_id = (qs.get("install_id") or [""])[0]
                 with owner.lock:
-                    offer = owner.offers.get(tenant)
                     epoch = owner.namespace_epoch
-                result: dict[str, Any] = {
-                    "status": "consent_required" if offer else "off",
-                }
-                if offer:
-                    result["prompt"] = dict(offer)
-                if epoch is not None:
-                    result["namespace_epoch"] = epoch
+                    offer = owner.offers.get(tenant)
+                    result: dict[str, Any] = {"status": "org_off"}
+                    if offer is not None:
+                        revocation_gen = owner._revocation_gens.get(
+                            (epoch, tenant), offer["revocation_gen"]
+                        )
+                        granted_installs = {
+                            bound_install
+                            for (bound_epoch, bound_tenant, bound_install), grant in (
+                                owner._grants_by_install.items()
+                            )
+                            if bound_epoch == epoch
+                            and bound_tenant == tenant
+                            and grant["collection_rev"] == offer["collection_rev"]
+                            and grant["revocation_gen"] == revocation_gen
+                            and set(offer["scopes"]).issubset(grant["scopes"])
+                        }
+                        # With no install_id the Go route answers for the account.
+                        sharing = (
+                            install_id in granted_installs if install_id else bool(granted_installs)
+                        )
+                        if sharing:
+                            result["status"] = "sharing"
+                        else:
+                            prompt = {**offer, "revocation_gen": revocation_gen}
+                            if granted_installs:
+                                prompt["reason"] = "new_device"
+                            result.update(status="consent_required", prompt=prompt)
+                    if epoch is not None:
+                        result["namespace_epoch"] = epoch
+                # A valid status with no capability flag is the legacy wire signal.
                 self._send(200, {"result": result})
 
             def do_POST(self) -> None:  # noqa: N802
@@ -198,6 +238,12 @@ class _GuardV2Server:
                             pub = owner.enrolled_keys[payload["install_id"]]
                         _verify_envelope(pub, C.SIGNING_DOMAIN, body)
                         owner.grants.append(body)
+                        destination = (
+                            owner.namespace_epoch,
+                            payload["tenant"],
+                            payload["install_id"],
+                        )
+                        owner._grants_by_install[destination] = payload
                     self._send(200, {"result": {"kind": "started"}})
                     return
 
@@ -330,13 +376,20 @@ class _GuardV2Server:
                     return
 
                 if parsed.path == "/v1/guard/consents/revoke":
+                    tenant = body["tenant"]
                     with owner.lock:
                         owner.revokes.append(
                             {
-                                "tenant": body["tenant"],
+                                "tenant": tenant,
                                 "epoch_header": self.headers.get("Radient-Guard-Epoch"),
                             }
                         )
+                        if (offer := owner.offers.get(tenant)) is not None:
+                            destination = (owner.namespace_epoch, tenant)
+                            generation = owner._revocation_gens.get(
+                                destination, offer["revocation_gen"]
+                            )
+                            owner._revocation_gens[destination] = generation + 1
                     self._send(200, {"result": {"status": "revoked"}})
                     return
 
@@ -465,7 +518,7 @@ def _offer_dict(
     *,
     rev: int = 1,
     revocation_gen: int = 0,
-) -> dict[str, Any]:
+) -> _OfferTemplate:
     return {
         "tenant": tenant,
         "org_display_name": name,
@@ -488,13 +541,56 @@ def _grant_org(
     *,
     rev: int = 1,
 ) -> C.GuardConsentHost:
-    host = C.GuardConsentHost(root, transport=srv.client(), key_store=key_store, mirror=False)
-    offer = C.ConsentOffer.from_wire(_offer_dict(tenant, name, scopes, rev=rev))
+    with srv.lock:
+        srv.offers[tenant] = _offer_dict(tenant, name, scopes, rev=rev)
+    client = srv.client()
+    host = C.GuardConsentHost(root, transport=client, key_store=key_store, mirror=False)
+    status = client.guard_status(tenant, install_id=host.enrolled_install_id())
+    assert status["status"] == "consent_required"
+    offer = C.ConsentOffer.from_wire(status["prompt"])
     assert offer is not None
     host.offer(offer)
     res = host.accept(tenant, rev, capability=True, signature=None, source="tui")
     assert res.status == "granted", res
     return host
+
+
+def test_legacy_status_is_scoped_to_the_granted_tenant_install_and_epoch(
+    tmp_path: Path, guard_server: _GuardV2Server
+) -> None:
+    guard_server.namespace_epoch = 2
+    client = guard_server.client()
+    assert client.guard_status(ORG_A) == {"status": "org_off", "namespace_epoch": 2}
+
+    host = _grant_org(tmp_path, guard_server, MemoryKeyStore(), ORG_A, "Org Alpha", ["decisions"])
+    install_id = host.enrolled_install_id()
+    assert install_id is not None
+    sharing = {"status": "sharing", "namespace_epoch": 2}
+    assert client.guard_status(ORG_A, install_id=install_id) == sharing
+    assert client.guard_status(ORG_A) == sharing
+    assert C.read_observability_enrichment(client, ORG_A, install_id) is False
+
+    offer_b = _offer_dict(ORG_B, "Org Beta", ["decisions"])
+    guard_server.offers[ORG_B] = offer_b
+    assert client.guard_status(ORG_B, install_id=install_id) == {
+        "status": "consent_required",
+        "prompt": offer_b,
+        "namespace_epoch": 2,
+    }
+    other_install = "0" * 32
+    assert install_id != other_install
+    offer_a = _offer_dict(ORG_A, "Org Alpha", ["decisions"])
+    assert client.guard_status(ORG_A, install_id=other_install) == {
+        "status": "consent_required",
+        "prompt": {**offer_a, "reason": "new_device"},
+        "namespace_epoch": 2,
+    }
+    guard_server.namespace_epoch = 3
+    assert client.guard_status(ORG_A, install_id=install_id) == {
+        "status": "consent_required",
+        "prompt": offer_a,
+        "namespace_epoch": 3,
+    }
 
 
 def _create_team(root: Path, name: str) -> str:
@@ -1290,6 +1386,10 @@ def test_ws4_settings_report_works_during_work_pause_but_blocked_by_guard_stop(
 
     # Guard Stop (consent revoke) BLOCKS deliberate settings-only report!
     assert host.revoke(ORG_A).status == "revoked"
+    assert guard_server.client().guard_status(ORG_A, install_id=host.enrolled_install_id()) == {
+        "status": "consent_required",
+        "prompt": _offer_dict(ORG_A, "Org Alpha", ["decisions", "reports"], revocation_gen=1),
+    }
     with pytest.raises(reports.GuardReportRefused) as exc:
         reports.send_settings_report(
             tmp_path,

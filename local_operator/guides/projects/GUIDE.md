@@ -48,7 +48,7 @@ Setting `status='done'` is a CLAIM, so it is gated: every milestone must be comp
 
 Close finished or stopped streams **promptly** (`status='done'` or `'paused'`) and record any operator-agreed scope cuts or stop points in `progress`/`description`: leaving a finished project open invites later check-ins to push the session past agreed scope. When todos or phases finish on a linked session, sync the corresponding milestone/progress (with any screenshots, charts, artifacts, or key results already produced) in the same turn.
 
-Only `planning`/`active`/`qa`/`validation` can read **stale** — those are the in-flight statuses the completion check watches (below). `paused`, `done` and `archived` are deliberate statements that the record is settled; they never read stale.
+Only `planning`/`active`/`qa`/`validation` can read **stale** — those are the in-flight statuses the completion check watches (below). `paused`, `done` and `archived` are deliberate statements that the record is settled; they never read stale. A new project has the configured `projects.stale_after_hours` window (four hours by default) from creation to record its first update. With a report, the window runs from that report's content timestamp.
 
 `title` is the human-readable display name: listings and headers show it first, with the key `name` as secondary (recoverable in the detail), and every surface falls back to `name` when it is absent. `name` remains THE key — addressing (`/project show <name>`, `@project:<name>`, file names) never changes. `description` is **markdown** (multiple paragraphs, headings, lists and code are allowed; 2000 characters max) and is rendered, not dumped raw; set both when you create; `title` and `description` are the agent-editable fields for scope and change updates.
 
@@ -59,7 +59,7 @@ Only `planning`/`active`/`qa`/`validation` can read **stale** — those are the 
 - Write it when the state **materially changes**: one dated line ("2026-09-26 dashboard cutover done; API parity on staging"), not a transcript and not a restatement of the todo list.
 - Never claim progress you have not verified from a primary source. If you cannot tell, say what you did and leave the record alone.
 - **Refresh ≠ update.** When you checked and the line still describes reality, record the check: `op='refresh'` (or re-sending the identical line) writes a dated assertion and nothing else — the line stays, its clock stays, so a stale badge stays stale until a NEW line lands; on a fresh record it is a no-op, and there is no reason to send one every turn. Everything else is an **update**: a reworded or near-identical re-send is a NEW line — it appends and moves the clock — so never re-send an annotated copy of the same line.
-- Emptying `progress` (`progress=''`) records "no progress recorded" and clears the freshness pair with it.
+- Emptying `progress` (`progress=''`) records "no progress recorded" and clears the freshness pair with it. It does not restart the creation window: a project past that window reads stale after the clear.
 - Every NEW line is also appended to the project's **history** (`updates`, newest last): an append-only, timestamped log bounded at 500 entries (oldest drop first). The latest line is what surfaces as the summary. Re-sending an identical line or clearing appends nothing — only a new line writes history.
 - Attach evidence to a new line (`attach=['frame.png', 'out.log']`) — the occasion picks the file, see below.
 

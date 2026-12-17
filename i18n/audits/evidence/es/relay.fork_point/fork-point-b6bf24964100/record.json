@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "record_kind": "i18n-audit",
+  "audit_id": "fork-point-b6bf24964100",
+  "audit_date": "2026-12-15",
+  "round": 1,
+  "base_commit": "79531e188b7a8fd4fc9b5d2b1526559f030b2a41",
+  "locale": "es",
+  "namespace": "relay.fork_point",
+  "source_sha256": "20ac023136ef76c32eefad97df09667bf2aa6de29bc717ac0e607355ae6432cf",
+  "target_sha256": "9a9d9894cb8289b3d08483741b67ee8c031625a70048e5ef044deab6362b11ef",
+  "context_sha256": "97905eaeb5d6254a267969855e35084184d2c616661ea426504d976d7ec6689e",
+  "key_count": 1,
+  "keys_audited": [
+    "relay.fork_point.label"
+  ],
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "aded610f75dc",
+    "job": "4a4f7492a49a",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-15",
+    "provenance": "Session, job and actual model from the manager brief; no fallback reported."
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "b6bf24964100",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-15",
+    "independent_from_translator": true,
+    "fallback": "none observed",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0
+  },
+  "style_inputs": {
+    "repository": "local-operator",
+    "revision": "79531e188b7a8fd4fc9b5d2b1526559f030b2a41",
+    "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+    "style_sha256": "4a6f6270f028e5f5fbca7156a8f5099077f92585db94c14653482e9b188248a6",
+    "english_style_sha256": "c967c91037be79a7b184b3288b8c0326a261e4adae95b7db06d83e96f8ea6ec7",
+    "terminology_reference": "local-operator-ui@07b1322307d3d1aa438e29838bb1136fd954e146 ui.chat.fork_point.label"
+  },
+  "checks": {
+    "scope": "Entire new namespace, English source and sidecar. Label matches desktop exactly in both languages.",
+    "meaning": "Noninteractive marker above the first new user message in the child conversation, after inherited history. Not a fork command.",
+    "terminology": "Se bifurcó is a completed event in neutral Spanish. Aquí anchors it to this position, unlike an infinitive action label.",
+    "catalogue": "One NFC label, exact key parity, no duplicate JSON members, arguments, ICU arms, markup, commands, bidi controls or final punctuation. No declared width cap.",
+    "direction": "ltr",
+    "rich_cells": 15,
+    "runtime": "Core catalogue validator clean. Python render_message and relay createMessageRuntime reproduced the authored text. Before audited generation, render_record used English as expected. Absent and empty target maps fell back to English. Expanded pseudo control passed."
+  },
+  "findings": [],
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "scope": "Independent source and translation audit."
+  },
+  "limitations": "Not a device, terminal shaping, visual layout or interaction sign-off."
+}

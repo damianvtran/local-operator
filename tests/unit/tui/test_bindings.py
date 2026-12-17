@@ -329,6 +329,7 @@ def test_removing_a_referenced_binding_is_caught(monkeypatch: pytest.MonkeyPatch
 #: nobody has touched — the ratchet only tightens once, on purpose.
 _MIGRATED_MODULES: tuple[str, ...] = (
     "local_operator.tui.markdown_theme",
+    "local_operator.tui.session_ink",
     "local_operator.tui.widgets.tool_card",
 )
 

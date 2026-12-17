@@ -17,7 +17,7 @@ def test_family_for_model_longest_prefix_wins() -> None:
     assert video_models.family_for_model("fal-ai/veo3.1/image-to-video").name == "veo3.1"
     assert video_models.family_for_model("alibaba/wan-3.0-prime/text-to-video").name == "wan-3.0"
     assert video_models.family_for_model("alibaba/wan-3.0/text-to-video").name == "wan-3.0"
-    assert video_models.family_for_model("fal-ai/wan/v2.7/edit-video").name == "wan-3.0"
+    assert video_models.family_for_model("fal-ai/wan/v2.7/edit-video").name == "wan-2.7-edit"
     assert video_models.family_for_model("minimax/h3-max/text-to-video").name == "h3-max"
     assert (
         video_models.family_for_model("google/gemini-omni-flash/video").name == "gemini-omni-flash"
@@ -147,3 +147,26 @@ def test_mode_source_kinds_vocabulary() -> None:
     assert video_models.resolve_mode(source_image=False, source_video=False) == "t2v"
     assert video_models.resolve_mode(source_image=True, source_video=False) == "i2v"
     assert video_models.resolve_mode(source_image=False, source_video=True) == "v2v"
+
+
+def test_wan_edit_uses_its_own_schema_and_no_boolean_audio():
+    family = video_models.family_for_model("fal-ai/wan/v2.7/edit-video")
+    defaults = dict(
+        prompt="p", duration_s=None, resolution=None, aspect_ratio=None, audio=None, seed=None
+    )
+
+    def body(**kw):
+        return video_models.map_family_params(family, **{**defaults, **kw})
+
+    assert body(duration_s=5)["duration"] == "5"
+    assert "duration" not in body()
+    assert body(audio_setting="origin")["audio_setting"] == "origin"
+    for invalid in (
+        dict(duration_s=11),
+        dict(audio=True),
+        dict(audio=False),
+        dict(resolution="480p"),
+        dict(seed=-1),
+    ):
+        with pytest.raises(video_models.VideoParamRejected):
+            body(**invalid)

@@ -212,7 +212,12 @@ def _live_roots() -> list[tuple[str, str]]:
     return roots
 
 
-def _rule_for(path: str, roots: list[tuple[str, str]]) -> str:
+def _rule_for(
+    path: str,
+    roots: list[tuple[str, str]],
+    *,
+    carved: frozenset[str] = frozenset(),
+) -> str:
     """The first rule that denies one absolute, normalised ``path`` string, or ``""``."""
     for rule, root in roots:
         if _under(path, root):
@@ -231,6 +236,13 @@ def _rule_for(path: str, roots: list[tuple[str, str]]) -> str:
     components = [part for part in pure.parts if part not in ("/", "")]
     if not components:
         return ""
+    # Cross-host config-dir symmetry: ``_live_roots`` only denies THIS host's own
+    # ``config_dir()``, so a Linux config path (``/home/ec2-user/.local-operator/...``)
+    # was admitted on macOS and then refused by the Linux peer during memory sync.
+    # Denying the standard ``.local-operator`` segment everywhere keeps peers symmetric
+    # while still honouring ``is_sensitive_for_supplements``'s own-scratchpad carve-out.
+    if RULE_CONFIG_DIR not in carved and ".local-operator" in components:
+        return RULE_CONFIG_DIR
     name = components[-1]
     dirs = components[:-1]
 
@@ -343,12 +355,13 @@ def is_sensitive_for_supplements(
     pad_forms = {pad_abs, os.path.realpath(pad_abs)}
     inside = all(any(_under(form, root) for root in pad_forms) for form in {written, resolved})
     roots = _live_roots()
+    carved = _CARVED_ROOT_RULES if inside else frozenset()
     if inside:
         roots = [(rule, root) for rule, root in roots if rule not in _CARVED_ROOT_RULES]
-    verdict = _rule_for(written, roots)
+    verdict = _rule_for(written, roots, carved=carved)
     if verdict or resolved == written:
         return verdict
-    return _rule_for(resolved, roots)
+    return _rule_for(resolved, roots, carved=carved)
 
 
 def is_allowed(path: str | os.PathLike[str] | Path, *, cwd: str | None = None) -> bool:

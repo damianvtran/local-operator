@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from local_operator.memory import (
     MemoryStore,
     _dump,
     fact_markers,
+    fact_tokens,
     legacy_log_note,
 )
 from local_operator.memory_inspect import _exportable, _read_only_connection
@@ -52,6 +54,10 @@ from local_operator.memory_inspect import _exportable, _read_only_connection
 _MOVE_BATCH = 64
 #: Preview title clip: enough to recognise a row; ``lop memory show`` reads it whole.
 _TITLE_CHARS = 72
+#: Global facts older than this without verification or recent recall are surfaced
+#: in the read-only ``stale`` review list (never auto-moved or auto-deleted).
+STALE_AGE_S = 30 * 86400
+STALE_RECALL_WINDOW_S = 14 * 86400
 
 
 def _fingerprint(rows: list[tuple[str, str, str]]) -> str:
@@ -92,7 +98,9 @@ def plan(
     foreign = {"facts": 0, "tokens": 0}
     total = {"facts": 0, "tokens": 0}
     planned: list[tuple[str, str, str]] = []
+    stale: list[dict[str, Any]] = []
     matched_includes: set[str] = set()
+    now = time.time()
     if store.path.exists():
         with _read_only_connection(store.path) as db:
             rows = db.execute(
@@ -101,9 +109,59 @@ def plan(
             ).fetchall()
             local = db.execute("SELECT value FROM meta WHERE key='origin'").fetchone()
             local_origin = str(local[0]) if local else ""
+            # Query ``recall_stats`` only if the lazy side table already exists so
+            # read-only previews work on stores that have never recorded a read.
+            recall_info: dict[str, tuple[float, int]] = {}
+            if (
+                rows
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_stats'"
+                ).fetchone()
+            ):
+                for ent, last_at, n_val in db.execute(
+                    "SELECT r.entity, r.last_at, r.n FROM recall_stats r "
+                    "JOIN current c ON c.entity_id=r.entity WHERE c.scope='global'"
+                ).fetchall():
+                    recall_info[str(ent)] = (float(last_at or 0), max(0, int(n_val or 0)))
+
+            def _record_stale(
+                entity_id: str, rev: str, row_fact: dict[str, Any], row_tokens: int
+            ) -> None:
+                # Only rows staying in global (not already queued in ``groups`` to move)
+                # are surfaced as stale review candidates, avoiding double-listing.
+                created_at = row_fact.get("created_at")
+                if (
+                    row_fact.get("verified_at") is None
+                    and not row_fact.get("pinned")
+                    and isinstance(created_at, (int, float))
+                    and not isinstance(created_at, bool)
+                    and 0 < created_at <= now - STALE_AGE_S
+                ):
+                    last_at, recall_n = recall_info.get(entity_id, (0.0, 0))
+                    if recall_n == 0 or last_at <= now - STALE_RECALL_WINDOW_S:
+                        raw_title = row_fact.get("title")
+                        stale.append(
+                            {
+                                "id": entity_id,
+                                "revision": rev,
+                                "age_days": int((now - float(created_at)) // 86400),
+                                "tokens": row_tokens,
+                                "recalls": recall_n,
+                                "title": (
+                                    str(raw_title)[:_TITLE_CHARS]
+                                    if _exportable(raw_title)
+                                    else "[withheld]"
+                                ),
+                            }
+                        )
+
             for row in rows:
-                entity, revision, tokens = row["entity_id"], row["op_id"], row["tokens"]
+                entity, revision = row["entity_id"], row["op_id"]
                 fact = json.loads(row["fact"])
+                # Recompute content tokens from the fact JSON rather than trusting
+                # ``c.tokens`` so a read-only preview on an unmigrated 0444 snapshot
+                # reports the exact same quota charge as an upgraded store.
+                tokens = fact_tokens(fact)
                 total["facts"] += 1
                 total["tokens"] += tokens
                 markers = fact_markers(fact)
@@ -112,11 +170,13 @@ def plan(
                 if not markers and not named:
                     kept["facts"] += 1
                     kept["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 source = (fact.get("source") or {}).get("session") or ""
                 if only_set and source not in only_set:
                     kept["facts"] += 1
                     kept["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 # ``source.session`` is WRITER-ASSERTED (``prepare_fact`` lets a
                 # caller's source override the host stamp), so it is trusted only for
@@ -125,12 +185,14 @@ def plan(
                 if row["origin"] != local_origin:
                     foreign["facts"] += 1
                     foreign["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 # A real conversation (it has a transcript), not merely a directory.
                 directory = store._session_directory(source, db) if source else None
                 if directory is None or not store.is_session(source, db):
                     stranded["facts"] += 1
                     stranded["tokens"] += tokens
+                    _record_stale(entity, revision, fact, tokens)
                     continue
                 group = groups.setdefault(
                     source,
@@ -172,6 +234,7 @@ def plan(
             "at least 8 characters). Nothing was moved."
         )
     ordered = sorted(groups.values(), key=lambda item: (-item["tokens"], item["session"]))
+    stale.sort(key=lambda item: (-item["age_days"], -item["tokens"], item["id"]))
     moving = sum(len(group["facts"]) for group in ordered)
     moving_tokens = sum(group["tokens"] for group in ordered)
     return {
@@ -183,6 +246,7 @@ def plan(
         "stranded": stranded,
         "foreign": foreign,
         "total": total,
+        "stale": stale,
         "cap_tokens": MemoryStore.token_cap("global"),
         "fingerprint": _fingerprint(planned),
         # Echoed so the printed apply command reproduces THIS selection exactly.
@@ -246,9 +310,10 @@ def apply(
             }
         )
     with _read_only_connection(store.path) as db:
-        used = db.execute(
-            "SELECT coalesce(sum(tokens),0) FROM current WHERE scope='global'"
-        ).fetchone()[0]
+        used = sum(
+            fact_tokens(json.loads(row[0]))
+            for row in db.execute("SELECT fact FROM current WHERE scope='global'")
+        )
     return {
         "action": "triaged",
         "scope": "global",
@@ -321,5 +386,28 @@ def render(value: dict[str, Any], prefix: str) -> list[str]:
             f"Apply: {prefix} triage --scope global --apply --expect {value['fingerprint']}"
             + "".join(f" --only {group}" for group in value.get("only", []))
             + "".join(f" --include {ref}" for ref in value.get("include", []))
+        )
+    stale = value.get("stale") or []
+    if stale:
+        stale_tokens = sum(item["tokens"] for item in stale)
+        lines.append("")
+        lines.append(
+            f"Stale review candidates (unverified, >30d old): {len(stale)} fact(s), "
+            f"{stale_tokens:,} tokens — read-only, never auto-moved or deleted:"
+        )
+        for item in stale:
+            lines.append(
+                f"    {item['id'][:13]}  {item['age_days']:>3}d  {item['tokens']:>4} tok  "
+                f"rec={item['recalls']}  {item['title']}"
+            )
+        sample = stale[0]
+        lines.append(f"  Inspect: {prefix} show global/{sample['id']}")
+        lines.append(
+            f"  Keep:    {prefix} edit global/{sample['id']} "
+            f"--revision {sample['revision']} --verified"
+        )
+        lines.append(
+            f"  Retire:  {prefix} forget global/{sample['id']} "
+            f"--revision {sample['revision']} --yes"
         )
     return lines

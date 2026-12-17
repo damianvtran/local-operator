@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "wire.music_upload",
+  "date": "2026-12-12",
+  "instance": "278fc31a19b6-ur",
+  "auditor": "i18n-auditor",
+  "session": "278fc31a19b6",
+  "model": "openai/gpt-6.3-astra",
+  "fallback": "None observed",
+  "independent_from_translator": true,
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "ffb9513ab8b8",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "None reported in delegation"
+  },
+  "provenance": "Independent consolidated i18n audit. Locale suffix scopes the receipt, not a new reviewer. Translator identity per manager delegation.",
+  "base_revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+  "scope": "Both upload keys: personal rights affirmation, Radient route, ElevenLabs storage and copyright review, full upload fee, half on copyright rejection, separate generation fee, no send or charge without approval.",
+  "keys": [
+    "wire.music_upload.consent",
+    "wire.music_upload.not_sent"
+  ],
+  "paths": {
+    "source": "local_operator/i18n/catalogues/en/wire.music_upload.json",
+    "context": "local_operator/i18n/catalogues/en/wire.music_upload.context.json",
+    "target": "local_operator/i18n/catalogues/ur/wire.music_upload.json"
+  },
+  "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+  "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+  "target_sha256": "247a091f89cc6ca5ed25fc12f60a42e857a25d13894f78e18d13e66f8f078ff6",
+  "style_reference": {
+    "repository": "local-operator",
+    "revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+    "sha256": {
+      "i18n/glossary.md": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "i18n/style-guides/ur.md": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
+    }
+  },
+  "status": "passed",
+  "findings": [],
+  "notes": {
+    "review": "Respectful آپ and منظوری. آدھی فیس follows the copyright condition; separate generation fee and no-charge denial are clear. Latin tokens stay in logical order.",
+    "execution": "Generated keys → messages.render_record and envelope, synthetic 9.5 seconds and $0.34/$0.17 (not tariff evidence), 64-hex digest and version. Checked raw arguments, unknown-locale English fallback, missing half, unknown key, display-only Urdu isolates and Rich folding at 40/80 cells with and without ~35% pseudo expansion.",
+    "limitations": "No width cap in the sidecar. No app layout, font shaping, provider, billing or approval execution claim."
+  },
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/ur/wire.music_upload/278fc31a19b6-ur/render.json",
+      "sha256": "fe1b224118a7c3ec060f9f94ae4fd22d01c5f234f447db0ba3d19bdc7b2768f6",
+      "kind": "Synthetic formatter results; not a screenshot or a provider transaction"
+    }
+  ]
+}

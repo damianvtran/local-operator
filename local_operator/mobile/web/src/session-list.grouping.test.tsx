@@ -231,6 +231,35 @@ describe("grouped rendering", () => {
 		expect(sectionRows("Research")).toEqual(["a"]);
 	});
 
+	it("elevates queued questions above pins and tags while keeping non-streaming work and reply marks visible", async () => {
+		const busy: Partial<SessionSummary> = {
+			running: true, streaming: false, asks_open: 2, needs_attention: true, pending_kind: "ask",
+			unseen: true, human_unread: { sequence: 1, completion_token: "reply", anchor_id: "a", kind: "complete", at_ms: 40 },
+		};
+		sessionList = [
+			row("pin", { ...busy, pinned: true }),
+			row("pin-quiet", { pinned: true }),
+			row("tag", { ...busy, primary: "work" }),
+			row("tag-quiet", { primary: "work" }),
+		];
+		render(<SessionListScreen />);
+		await screen.findByRole("heading", { name: "Work", hidden: true });
+		expect(headings()).toEqual(["Needs you", "Pinned", "Work"]);
+		const elevatedCards = within(section("Needs you"))
+			.getAllByRole("button", { hidden: true })
+			.filter(button => button.hasAttribute("aria-haspopup"));
+		expect(elevatedCards).toHaveLength(2);
+		for (const card of elevatedCards) {
+			expect(card.querySelector('.lo-spinner[role="status"][aria-label="working"]')).toBeTruthy();
+			expect(card.textContent).toMatch(/working/i);
+			expect(card.textContent).toContain("2?");
+			expect(card.querySelectorAll("[data-unread-dot]")).toHaveLength(1);
+			expect(card.querySelector(".lo-pulse")).toBeNull();
+		}
+		expect(sectionRows("Pinned")).toEqual(["pin-quiet"]);
+		expect(sectionRows("Work")).toEqual(["tag-quiet"]);
+	});
+
 	it("pauses grouping while the search query is non-empty, then restores it", async () => {
 		sessionList = [
 			row("alpha", { primary: "research", conversation_name: "Alpha" }),
@@ -242,7 +271,7 @@ describe("grouped rendering", () => {
 		const input = openSearch();
 
 		fireEvent.change(input, { target: { value: "alpha" } });
-		expect(headings()).toEqual(["Active"]);
+		expect(headings()).toEqual(["Older"]);
 		expect(screen.queryByRole("heading", { name: "Research", hidden: true })).toBeNull();
 		expect(screen.getByRole("button", { name: /Alpha/ })).toBeTruthy();
 		/* THE PREFERENCE SURVIVES THE SEARCH (round 1, U2/Q-2): a hint explains the
@@ -269,7 +298,7 @@ describe("grouped rendering", () => {
 		render(<SessionListScreen />);
 		await waitFor(() => expect(getTagsMock).toHaveBeenCalled());
 		await flush();
-		expect(headings()).toEqual(["Active"]);
+		expect(headings()).toEqual(["Older"]);
 		expect(screen.queryByRole("heading", { name: "Untagged" })).toBeNull();
 	});
 
@@ -302,7 +331,7 @@ describe("the catalogue", () => {
 		);
 		sessionList = [row("a", { primary: "work" })];
 		render(<SessionListScreen />);
-		expect(headings()).toEqual(["Active"]);
+		expect(headings()).toEqual(["Older"]);
 		expect(screen.queryByRole("heading", { name: "Work", hidden: true })).toBeNull();
 		/* THE FIRST READ IS VISIBLE WITHOUT BLOCKING (round 1, D3/Q-1): the list is
 		   the flat one it would be without the preference, plus one status line. */
@@ -321,7 +350,7 @@ describe("the catalogue", () => {
 		render(<SessionListScreen />);
 		const retry = await screen.findByRole("button", { name: "Retry tags" });
 		expect(retry.textContent).toBe("retry tags");
-		expect(headings()).toEqual(["Active"]);
+		expect(headings()).toEqual(["Older"]);
 		/* THE FAILURE IS STATED IN PLACE (round 1, D2/Q-2), beside the control that
 		   acts on it, and never as the `loading tags…` line that preceded it. */
 		expect(screen.getByText("could not load tags").getAttribute("role")).toBe("status");
@@ -339,7 +368,7 @@ describe("the catalogue", () => {
 		fireEvent.click(retry);
 		expect(screen.queryByText("could not load tags")).toBeNull();
 		expect(screen.getByText("loading tags…").getAttribute("role")).toBe("status");
-		expect(headings()).toEqual(["Active"]);
+		expect(headings()).toEqual(["Older"]);
 
 		await act(async () => {
 			resolveRetry({ tags: CATALOGUE });

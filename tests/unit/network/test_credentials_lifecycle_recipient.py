@@ -521,6 +521,9 @@ def test_every_advertised_op_capability_has_a_registered_handler(rig):
         # Widens what the existing ``net_memory`` op may carry (512-content items);
         # a sender withholds larger facts from a peer lacking it. No new op.
         wire.MEMORY_ITEM_512,
+        # Advertises content-token quota accounting and non-stalling receiver apply
+        # on the existing ``net_memory`` op. No new op.
+        wire.MEMORY_QUOTA_V2,
         # Reframes the answer to the existing ``net_member_list`` op — a bare
         # ``unchanged`` instead of the whole table when the asker's digest matches —
         # and the ask condition only adds ``if_digest`` to that same frame. A peer

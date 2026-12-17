@@ -149,6 +149,7 @@ def _calls(fx: Any) -> int:
 
 _WRITES = (
     ("POST", f"{BASE}/orgs/{TENANT}/revoke", None),
+    ("POST", f"{BASE}/orgs/{TENANT}/withdraw-safety", None),
     ("POST", f"{BASE}/orgs/{TENANT}/share-again", None),
     ("POST", f"{BASE}/reports/rep_1/discard", None),
     ("POST", f"{BASE}/notices/1/shown", None),
@@ -167,6 +168,7 @@ def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
         ("GET", BASE),
         ("GET", f"{BASE}/non-team-card"),
         ("POST", f"{BASE}/orgs/{{tenant}}/revoke"),
+        ("POST", f"{BASE}/orgs/{{tenant}}/withdraw-safety"),
         ("POST", f"{BASE}/orgs/{{tenant}}/share-again"),
         ("POST", f"{BASE}/reports/{{draft_id}}/discard"),
         ("POST", f"{BASE}/notices/{{notice_id}}/shown"),

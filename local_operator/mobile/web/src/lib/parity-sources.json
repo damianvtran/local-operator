@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "cd8d455a6877d6a3a06d9d986c0ca3a418cbbab8",
-		"revisionNote": "Pinned to Desktop #2311 (cd8d455a6877) after the legacy MCP history paging fix; portable decisions are unchanged.",
-		"sha256": "1bcaa382a0417ff805b397e55538e63a1c393bce4439b51162ca3ea4507ed211",
-		"sourceHash": "4902f1adcf188d24bf6c0f6dcba532ccddea140d7c4a08ddad40d65c804e745f"
+		"revision": "6ffee0cf6710ed12d02c91d2439d389b9a7e4187",
+		"revisionNote": "Seven Desktop inputs since 645837a69064: inline-ui-parts added; desktop-control-contract, guard-consent, journal-order, transcript-reducer, trace-fold-model and turn-collapse-model changed. All 710 cases and latch unchanged. Relay counts loaded actions, not compressed history buckets. No opener or card port: actions/preferences invalidate the whole relay overlay, even with a chart; empty text leaves no prose fallback.",
+		"sha256": "fdea09065f9b9479e8a392ef1e1c4595e282870aac854e2d86fb122f706c617b",
+		"sourceHash": "b75bc92538ac543293de7c3765d19f39fd8703cbdb7134f1c23a6c117a96da89"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

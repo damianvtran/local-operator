@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "cli.guard",
+  "history_sha256": "898bbf627577304b9ee423d3a10356821bd180498802e6e322ab687bfa5149ff",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "cli.guard",
+      "source_sha256": "6fe2ad73b17ffa5cd436674746984e45bab40315570c67ea1ed1cb0eec6b9d16",
+      "translator": {
+        "agent": "i18n-translator (session 6c0cf317-e828-41b5-901e-542c131214ed)",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14 (git: 14cbac1634c5, acad4d1e115d)"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent read-only audit, session 04c7000d-917a-4df5-b9fc-f24a2069a8d4)",
+        "session": "04c7000d-917a-4df5-b9fc-f24a2069a8d4",
+        "model": "gemini-4-neon-xhigh",
+        "fallback": "none",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave-2 audit PASS (22/22 keys at acad4d1e115d): all 3 Wave-1 majors (bucket_row/summary_asks/finding_correlation word order & numeral-case syntax) and summary_wait nit resolved; ё, guillemets, 4-arm header plural and safety caveats clean; 0 findings. Target ru/cli.guard.json sha256 b6cdeb949ce5377d7e2dae30752288b7abc51538539a1f58d14e7b1806516d29."
+    }
+  ]
+}

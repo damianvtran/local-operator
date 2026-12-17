@@ -196,12 +196,15 @@ class StatDirCache(Generic[T]):
         skip_dotfiles: bool = True,
         copy_fn: Callable[[T], T] | None = clone_json,
         raise_on_error: bool = False,
+        skipped: set[str] | None = None,
     ) -> list[tuple[str, T]]:
         """Return ``[(filename, value), ...]`` sorted by filename for matching entries.
 
         Returns ``[]`` without creating directories when ``root`` does not exist.
         When ``raise_on_error=True``, non-``FileNotFoundError`` ``OSError``s on
         ``os.scandir`` propagate so callers can surface directory read errors.
+        ``skipped`` collects matching filenames that could not be statted or
+        decoded, for readers that must distinguish a partial scan from absence.
         """
         root_path = Path(root)
         try:
@@ -224,7 +227,9 @@ class StatDirCache(Generic[T]):
                 continue
             try:
                 info = entry.stat(follow_symlinks=True)
-            except OSError:
+            except OSError as exc:
+                if skipped is not None and not isinstance(exc, FileNotFoundError):
+                    skipped.add(name)
                 self._files.invalidate(entry.path)
                 continue
             value = self._files.get_or_load(
@@ -234,6 +239,8 @@ class StatDirCache(Generic[T]):
                 stat_result=info,
             )
             if value is None:
+                if skipped is not None:
+                    skipped.add(name)
                 continue
             results.append((name, value))
         return results

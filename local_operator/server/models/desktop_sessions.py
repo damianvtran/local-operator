@@ -969,6 +969,9 @@ class HistorySpanPage(BaseModel):
 
 
 class HistoryPage(BaseModel):
+    #: This conversation's own fork boundary in Unix seconds, independent of
+    #: which rows the page contains. Never infer one from a title or a row.
+    forked_at: float | None = Field(default=None, exclude_if=lambda value: value is None)
     #: THE COMPLETE PEER-SOURCE FACTS (docs/DESKTOP_API.md "Complete peer-source
     #: contract"), each ABSENT unless the request declared
     #: ``peer_journal_source`` and the authenticated owner ACKed: an old
@@ -1813,6 +1816,16 @@ class DeletedSession(BaseModel):
     deleted: bool
 
 
+class HumanUnread(BaseModel):
+    """The latest still-unread direct outcome, even beneath newer ambient work."""
+
+    sequence: int
+    completion_token: str
+    anchor_id: str
+    kind: Literal["complete", "error"]
+    at_ms: int
+
+
 class AttentionState(BaseModel):
     """The shared read watermark, mirrored by the UI's `CompletionAttention`.
 
@@ -1837,6 +1850,7 @@ class AttentionState(BaseModel):
     #: reads this field; it is a diagnostic ordering hint, and any future
     #: consumer must treat an equal pair as "possibly changed", never as stale.
     revision: list[int]
+    human_unread: HumanUnread | None = None
     #: Absent on the cold list path; only a live runtime can answer it.
     supported: bool | None = None
 

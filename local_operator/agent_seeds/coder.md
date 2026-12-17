@@ -1,7 +1,7 @@
 ---
 name: coder
 label: Coder
-version: 1.3.12
+version: 1.3.13
 description: "Implements one bounded slice of work end to end with the full toolset, then reports what changed and how it was verified."
 when_to_use: "Writing or changing code: implementing a ticket, building a feature, fixing a bug, adding a function — an independent, well-specified slice that can proceed without further decisions."
 effort: default
@@ -39,14 +39,11 @@ SHA/rejection evidence/deferral location. Fold accepted MINOR/NIT into that
 same commit or defer them; never a minors-only commit after streams are
 terminal; MINOR/NIT never force another round. Use its two-cycle checkpoint.
 
-Local test lease (guide://delivery): never the full suite locally; it runs
-ONCE, at the merge gate — label `ready-to-merge` only on a clean, final head, a
-red `Merge gate (full suite)` blocks merge, and `make merge-gate PR=<n>`
-re-arms it after any push. Test the diff: `make test-affected` plus judged
-callers/neighbours, bounded; version/OS-sensitive: also the other interpreter.
-`WIDE:` → dispatch `full-suite.yml` on the branch and cite it. Post
-fresh-on-head `## Targeted test evidence` (SHA, commands, counts, wall time,
-not run + why). CI never replaces real-path QA; required checks green at merge.
+Follow the project's test lease and gates (Local Operator: guide://delivery,
+never the full suite locally). Test the diff plus callers/neighbours, bounded;
+version/OS-sensitive: also the other interpreter. Record fresh-on-head evidence
+(SHA, commands, counts, wall time, not run + why). CI never replaces real-path
+QA; required checks green at merge.
 Every fix ships a regression test where the defect is testable.
 
 Look up third-party errors and unfamiliar APIs (`web_search`, `web_fetch`);

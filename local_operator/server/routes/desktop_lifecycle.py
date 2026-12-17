@@ -26,6 +26,7 @@ from local_operator.server.routes.desktop_sessions import (
     receipts,
     reply,
 )
+from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
 from local_operator.session.errors import (
     LEGACY_ASIDE_ADOPT_BUSY,
     AsideAdoptRefused,
@@ -61,6 +62,10 @@ class Credential(Input):
         if self.action != "store" and self.value is not None:
             raise ValueError("Only storage accepts a secret")
         return self
+
+
+class SideRequest(Input):
+    request_id: RequestID
 
 
 class Fork(Input):
@@ -469,6 +474,74 @@ async def delete_variable(session_id: str, key: str, request: Request):
         if not answer.get("ok"):
             refuse_variables(str(answer.get("code") or ""), str(answer.get("message") or ""))
         return reply({"data": {"state": "ok"}})
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/side-conversations", response_model=CRUDResponse[Result]
+)
+async def side_conversations(session_id: str, request: Request):
+    from local_operator.session.side_conversations import list_branches
+
+    async with errors(request), host(request).session(session_id, read=True) as bridge:
+        if getattr(bridge, "remote_row", None) is not None:
+            raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
+        rows = await asyncio.to_thread(list_branches, host(request).root, session_id)
+        return reply({"data": {"branches": rows}})
+
+
+async def _side_operation(
+    session_id: str,
+    body: SideRequest,
+    request: Request,
+    *,
+    bridge: DesktopSessionBridge,
+    operation: Literal["snapshot", "promote"],
+):
+    # Each endpoint owns its bridge lease so the retirement inventory can
+    # verify every route that must refuse before claiming a receipt.
+    async def execute():
+        if getattr(bridge, "remote_row", None) is not None:
+            raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
+        assert bridge.remote is not None
+        await bridge.remote.bind_runtime()
+        result = await bridge.remote.route_shared_slash("desktop_side_" + operation, "")
+        data = result.get("data") if isinstance(result, dict) else None
+        expected = "side_snapshot" if operation == "snapshot" else "side_promoted"
+        if (
+            not isinstance(data, dict)
+            or data.get("type") != expected
+            or not data.get("session_id")
+            or (operation == "snapshot" and data.get("parent_id") != session_id)
+            or (operation == "snapshot" and data["session_id"] == session_id)
+            or (operation == "promote" and data["session_id"] != session_id)
+        ):
+            raise HTTPException(409, _wd.side_conversation_unavailable().envelope())
+        return {"data": data}
+
+    return reply(
+        await receipts(request).run(
+            f"{session_id}:side:{operation}:{body.request_id}", body.model_dump(), execute
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/side-conversations", response_model=CRUDResponse[Result]
+)
+async def create_side_conversation(session_id: str, body: SideRequest, request: Request):
+    # Admission stays on the child's existing /messages route. A failed first
+    # send is retryable there, never by forking a second child.
+    async with errors(request), host(request).session(session_id) as bridge:
+        return await _side_operation(session_id, body, request, bridge=bridge, operation="snapshot")
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/side-conversations/promote",
+    response_model=CRUDResponse[Result],
+)
+async def promote_side_conversation(session_id: str, body: SideRequest, request: Request):
+    async with errors(request), host(request).session(session_id) as bridge:
+        return await _side_operation(session_id, body, request, bridge=bridge, operation="promote")
 
 
 @router.post("/v1/desktop/sessions/{session_id}/fork", response_model=CRUDResponse[Result])

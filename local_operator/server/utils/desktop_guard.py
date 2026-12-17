@@ -124,6 +124,12 @@ def _org(state: surface.OrgState, host: Any, can_answer: bool) -> dict[str, Any]
         # Offered AND admitted: a host the TUI would hide the button on must not
         # advertise it here either.
         "can_share_again": surface.is_stopped(state) and can_answer,
+        "work_safety_offered": state.safety_offer is not None,
+        "work_safety_active": bool(state.safety_active),
+        "can_withdraw_work_safety": bool(
+            not state.safety_withdraw_pending
+            and (state.safety_active or state.safety_withdrawal is not None)
+        ),
     }
 
 
@@ -297,6 +303,40 @@ def revoke(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
     return {
         "tenant": tenant,
         "status": "revoked" if done else "revoke_pending",
+        "code": "" if done else outcome.code,
+        "org": _fresh_org(root, tenant, can_answer),
+    }
+
+
+def withdraw_work_safety(root: Path, tenant: str, *, can_answer: bool) -> dict[str, Any]:
+    """``POST .../orgs/{tenant}/withdraw-safety``: standalone remove-only safety withdrawal."""
+
+    from local_operator.guard.consent import (
+        SCOPE_WORK_SAFETY,
+        GuardConsentHost,
+        GuardConsentRefused,
+        default_transport,
+    )
+
+    _require_available(root)
+    state = _find(root, tenant)
+    if not (
+        state.safety_active or state.safety_withdrawal is not None or state.safety_withdraw_pending
+    ):
+        raise GuardRefusal(
+            409,
+            "guard_work_safety_not_active",
+            "Safety signals are not currently active for that org on this computer.",
+        )
+    host = GuardConsentHost(root, transport=lambda: default_transport(root))
+    try:
+        outcome = host.withdraw_optional(tenant, SCOPE_WORK_SAFETY)
+    except GuardConsentRefused as error:
+        raise _engine(error) from None
+    done = outcome.status == "revoked"
+    return {
+        "tenant": tenant,
+        "status": "revoked" if done else "withdraw_pending",
         "code": "" if done else outcome.code,
         "org": _fresh_org(root, tenant, can_answer),
     }

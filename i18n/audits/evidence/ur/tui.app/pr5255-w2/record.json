@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "audit_id": "pr5255-w2",
+  "audit_kind": "delta-wave2-verified",
+  "pr": "damianvtran/local-operator#5255",
+  "locale": "ur",
+  "namespace": "tui.app",
+  "date": "2026-12-14",
+  "commit": "f0f38b57129d",
+  "base_commit": "a13eab62ed26",
+  "wave1_delta_commit": "bed4004d8c8f",
+  "auditor": {
+    "agent": "independent i18n-auditor",
+    "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+    "model": "anthropic/claude-opus-4-6",
+    "date": "2026-12-14",
+    "fallback_used": false,
+    "independent_from_translator": true
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "0d5635b2-151c-4e1e-8f1c-0a472c2e822a",
+    "model": "anthropic/claude-opus-4-6",
+    "date": "2026-12-14",
+    "fallback_used": false
+  },
+  "source_sha256": "508ebeeef9dae253739571fea260e777203bf278e794b8232c192a27605d5865",
+  "context_sha256": "456f5a2c629bea1078d360f3d8558a76a309b24d4cd9b967b61c6130c86cb05e",
+  "target_sha256": "333136eadcc5e446358e13009fa09b962203b8ccd8b11a43cb6ecdc168ec83b7",
+  "input_paths": {
+    "en": "local_operator/i18n/catalogues/en/tui.app.json",
+    "context": "local_operator/i18n/catalogues/en/tui.app.context.json",
+    "target": "local_operator/i18n/catalogues/ur/tui.app.json"
+  },
+  "keys_audited": 9,
+  "status": "passed",
+  "verdict": "passed",
+  "result": "clean",
+  "unresolved_blocker_major_count": 0,
+  "severity_counts": {
+    "BLOCKER": 0,
+    "MAJOR": 0,
+    "MINOR": 0,
+    "NIT": 0
+  },
+  "finding_ids": [],
+  "findings": [],
+  "width_measurements": {
+    "waking_splash": 71,
+    "waking_paused": 66,
+    "waking_retry": 67,
+    "waking_no_provider": 57,
+    "not_chat_config": 71,
+    "not_chat_source": 67
+  },
+  "checks": {
+    "pytest_language_manifest": true,
+    "check_py_catalogues_only": true,
+    "direct_icu_render_and_parity": true,
+    "width_budgets_maxCells_74": true
+  },
+  "note": "Independent Wave 2 delta audit of ur/tui.app at f0f38b57129d by i18n-auditor (anthropic/claude-opus-4-6): clean pass, DELTA-ur-1 resolved (waking_splash 71/74), 0 bidi controls; all 6 maxCells=74 keys fit (57-71/74)."
+}

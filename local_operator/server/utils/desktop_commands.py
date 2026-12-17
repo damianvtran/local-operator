@@ -142,6 +142,9 @@ def native_action(spec: SlashCommand, session_id: str, args: str) -> dict[str, A
         data.update(
             submit={"method": "POST", "path": endpoint + "/asides"},
             adopt_path=endpoint + "/asides/{aside_id}/adopt",
+            # Keep legacy clients on the off-record contract. A negotiated
+            # desktop uses this separate endpoint, never the /fork fallback.
+            side_conversations=endpoint + "/side-conversations",
             off_record=True,
         )
     elif spec.name in {"archive", "unarchive"}:

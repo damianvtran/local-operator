@@ -80,7 +80,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from typing import Sequence
+from typing import Callable, Sequence
 
 #: The shared vocabulary, ASCENDING. Not the cycle order — ``next_effort``
 #: indexes the PER-MODEL ladder, which is what ``shift+tab`` walks and what
@@ -572,6 +572,92 @@ def resolve_effort_in(
         rankable,
         key=lambda name: (abs(EFFORT_ORDER.index(name) - rank), EFFORT_ORDER.index(name)),
     )
+
+
+def resolve_configured_effort_in(
+    levels: tuple[str, ...], default: str | None, configured: str | None
+) -> str | None:
+    """Where the STANDING ``model_effort`` default lands on ``levels``.
+
+    :func:`resolve_effort_in` with one rule in front, and the rule is why this
+    is a separate function from the one an explicit pick goes through: a route
+    whose OWN seed is a sentinel (Radient's ``auto`` router seeds ``auto``) keeps
+    that seed over the configured level. The configured level is a blanket
+    preference about DEPTH; picking the router is a choice to let the router's
+    server decide the depth (agent-server resolves ``auto`` to the binding's
+    ``DefaultAutoEffort``, ``max`` by default). Clamping ``model_effort: xhigh``
+    onto that route instead pinned every new Radient ``auto`` conversation at
+    ``xhigh`` and hid the Auto rung behind a level nobody picked for it
+    (operator report, 2026-12-09: "selecting the radient auto model should
+    automatically select auto effort").
+
+    Only the CONFIGURED default takes this rule. An explicit pick (the phone's
+    or the desktop draft's rung, ``/effort``) still goes through
+    :func:`resolve_effort_in` and wins, so a user who wants a fixed depth on the
+    router can still pick one. A non-sentinel seed (Anthropic's ``high``) is
+    left to the configured level exactly as before.
+    """
+    if default is not None and default in levels and is_effort_sentinel(default):
+        return default
+    return resolve_effort_in(levels, default, configured)
+
+
+#: The router sentinel a CARRY may hold: the level a conversation born on (or
+#: switched to) Radient ``auto`` runs at. Spelled once for
+#: :func:`resolve_carried_effort_in`.
+AUTO_EFFORT = "auto"
+
+
+def resolve_carried_effort_in(
+    levels: tuple[str, ...],
+    default: str | None,
+    carried: str | None,
+    configured_of: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Clamp a level CARRIED onto a new model (a switch, a failover hop, a resume).
+
+    :func:`resolve_effort_in` with one rule in front, the counterpart of
+    :func:`resolve_configured_effort_in`. That rule lets a router's ``auto``
+    seed outrank the standing ``model_effort`` at birth -- so a conversation on
+    Radient ``auto`` now HOLDS ``auto``, where it used to hold the configured
+    depth (``xhigh``). Carried onto a model whose ladder has no ``auto``,
+    ``resolve_effort_in`` reads the word as "no rankable level" and answers the
+    TARGET's seed: a default-born Auto conversation switched or failed over to
+    Opus ran ``medium``, and to gpt-5.4 sent no effort at all, where a
+    conversation opened on that target directly runs the standing ``xhigh``
+    (PR #5048 review round 2, MAJOR-2). Here ``auto`` off-ladder means what it
+    means at birth -- "the standing default" -- so the target gets
+    ``model_effort`` through the same rule a fresh conversation on it gets.
+
+    ``configured_of`` supplies the standing level (tests, callers that hold a
+    config); the default reads it from the active config directory without
+    creating it. Every other level, and ``auto`` on a ladder that offers it, is
+    exactly :func:`resolve_effort_in`.
+    """
+    if carried and carried.strip().lower() == AUTO_EFFORT and AUTO_EFFORT not in levels:
+        configured = (configured_of or _standing_configured_effort)()
+        if configured:
+            return resolve_configured_effort_in(levels, default, configured)
+        return default if default in levels else None
+    return resolve_effort_in(levels, default, carried)
+
+
+def _standing_configured_effort() -> str | None:
+    """The active config's ``model_effort`` without materialising the directory.
+
+    Never raises: a carry must not fail on a config it cannot read.
+    """
+    try:
+        from local_operator.paths import config_dir
+
+        root = config_dir()
+        if not root.exists():
+            return None
+        from local_operator.config import ConfigManager
+
+        return configured_effort(ConfigManager(config_dir=root))
+    except Exception:  # noqa: BLE001 — a carry is never worth a failed switch
+        return None
 
 
 def configured_effort(config_manager: object) -> str | None:

@@ -38,6 +38,7 @@ from local_operator.tools.music_tool import (
     build_generate_music_tool,
     build_modify_music_tool,
     build_music_status_tool,
+    build_upload_music_reference_tool,
 )
 from local_operator.tools.profile_proposal_tool import build_profile_proposal_tool
 from local_operator.tools.project_tool import (
@@ -266,6 +267,11 @@ TOOL_BUILDERS: dict[str, Callable[[ToolContext], AgentTool | None]] = {
     # Native setup is rare and owner-only. Keep the schema deferred and append
     # to preserve the existing provider cache prefix.
     "plugins": _build_plugins_tool,
+    "upload_music_reference": build_upload_music_reference_tool,
+    # createIf: returns None unless Local Operator Computer publishes host.json
+    # (FRESH or STALE-alive). Deferred and appended at END so existing provider
+    # schema prefixes remain untouched.
+    "computer": lambda context: builtin.build_computer_tool(context),
 }
 
 #: Tool set used when the session does not restrict the names. Kept explicit
@@ -337,6 +343,8 @@ DEFAULT_TOOL_NAMES: list[str] = [
     "integrations",
     "guard",
     "plugins",
+    "upload_music_reference",
+    "computer",
 ]
 
 

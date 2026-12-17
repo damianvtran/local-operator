@@ -1240,3 +1240,157 @@ def test_paint_resolution_never_deep_copies(monkeypatch) -> None:
     monkeypatch.setitem(configure._paint_memo, ("anthropic", "paint-model", bucket), row)
     configure.resolve_model_info_paint("anthropic", "paint-model")
     assert seen == [False]
+
+
+def test_aggregator_registry_fallback_resolves_shipped_vendor_pricing_and_cache_ceilings(
+    offline_resolution,
+) -> None:
+    """Gen 16 PR 1: On clock-shifted/offline hosts where live OpenRouter HTTPS
+    discovery fails TLS verification, ``_registry_fallback`` strips the known
+    vendor prefix (handling dot/hyphen version spellings) so shipped models
+    keep real pricing (``cost_unknown=False``), context windows, and verified
+    <=0.10 cache-discount ceilings instead of falling back to 24-frame wipes."""
+    from local_operator.compaction.pruning import stale_flush_ceilings_for_route
+    from local_operator.harness.types import Usage
+    from local_operator.model.configure import build_model_spec, resolve_model_info
+    from local_operator.model.registry import (
+        openrouter_default_model_info,
+        radient_default_model_info,
+    )
+    from local_operator.session.spend import price_call
+
+    # 1. OpenRouter openai/gpt-6.2-sol resolves shipped pricing & 1.05M window offline.
+    sol_fb = configure._registry_fallback("openrouter", "openai/gpt-6.2-sol")
+    assert sol_fb is not openrouter_default_model_info
+    assert sol_fb.id == "openai/gpt-6.2-sol"
+    assert sol_fb.context_window == 1_050_000
+    assert sol_fb.input_price == 2.0
+    assert sol_fb.output_price == 10.0
+    assert sol_fb.cache_writes_price == 2.5
+    assert sol_fb.cache_reads_price == 0.1
+    assert sol_fb.supports_images is True
+    assert sol_fb.supports_prompt_cache is True
+    assert sol_fb.supports_responses_api is False
+    assert sol_fb.limits_from_listing is True
+
+    sol_resolved = resolve_model_info("openrouter", "openai/gpt-6.2-sol")
+    assert sol_resolved.context_window == 1_050_000
+    assert sol_resolved.input_price == 2.0
+    sol_spec = build_model_spec("openrouter", "openai/gpt-6.2-sol", sol_resolved)
+    assert sol_spec.provider == "openrouter"
+    assert sol_spec.model_id == "openai/gpt-6.2-sol"
+    assert sol_spec.context_window == 1_050_000
+    assert sol_spec.supports_responses_api is False
+
+    sol_micro, sol_known = price_call(
+        "openrouter",
+        "openai/gpt-6.2-sol",
+        Usage(input_tokens=100_000, cache_read_tokens=80_000, output_tokens=1_000),
+    )
+    assert sol_known is True
+    assert sol_micro > 0
+    assert sol_resolved.cache_reads_price is not None
+    assert sol_resolved.cache_writes_price is not None
+    assert sol_resolved.input_price is not None
+    sol_ratio = sol_resolved.cache_reads_price / max(
+        sol_resolved.cache_writes_price, sol_resolved.input_price
+    )
+    assert sol_ratio == pytest.approx(0.04)
+    assert stale_flush_ceilings_for_route(
+        model=sol_spec,
+        context_window=sol_spec.context_window,
+        cache_read_to_write_ratio=sol_ratio,
+    ) == (180, 512_000, 200)
+
+    # 2. OpenRouter anthropic/claude-sonnet-5.5 matches hyphenated claude-sonnet-5-5.
+    sonnet_fb = configure._registry_fallback("openrouter", "anthropic/claude-sonnet-5.5")
+    assert sonnet_fb is not openrouter_default_model_info
+    assert sonnet_fb.id == "anthropic/claude-sonnet-5.5"
+    assert sonnet_fb.context_window == 1_000_000
+    assert sonnet_fb.input_price == 2.0
+    assert sonnet_fb.output_price == 10.0
+    assert sonnet_fb.cache_writes_price == 2.5
+    assert sonnet_fb.cache_reads_price == 0.2
+    assert sonnet_fb.limits_from_listing is True
+
+    sonnet_resolved = resolve_model_info("openrouter", "anthropic/claude-sonnet-5.5")
+    sonnet_spec = build_model_spec("openrouter", "anthropic/claude-sonnet-5.5", sonnet_resolved)
+    assert sonnet_spec.model_id == "anthropic/claude-sonnet-5.5"
+    assert sonnet_spec.context_window == 1_000_000
+    _, sonnet_known = price_call(
+        "openrouter",
+        "anthropic/claude-sonnet-5.5",
+        Usage(input_tokens=10_000, cache_read_tokens=50_000, output_tokens=500),
+    )
+    assert sonnet_known is True
+    assert sonnet_resolved.cache_reads_price is not None
+    assert sonnet_resolved.cache_writes_price is not None
+    assert sonnet_resolved.input_price is not None
+    sonnet_ratio = sonnet_resolved.cache_reads_price / max(
+        sonnet_resolved.cache_writes_price, sonnet_resolved.input_price
+    )
+    assert sonnet_ratio == pytest.approx(0.08)
+    assert stale_flush_ceilings_for_route(
+        model=sonnet_spec,
+        context_window=sonnet_spec.context_window,
+        cache_read_to_write_ratio=sonnet_ratio,
+    ) == (180, 512_000, 200)
+
+    # 3. Radient & non-free variant suffixes resolve too; :free, malformed ":",
+    #    router ids, and unshipped vendor ids stay strictly on placeholders.
+    rad_sol = configure._registry_fallback("radient", "openai/gpt-6.2-sol")
+    assert rad_sol is not radient_default_model_info
+    assert rad_sol.context_window == 1_050_000
+    assert rad_sol.input_price == 2.0
+
+    ext_sol = configure._registry_fallback("openrouter", "openai/gpt-6.2-sol:extended")
+    assert ext_sol.id == "openai/gpt-6.2-sol:extended"
+    assert ext_sol.context_window == 1_050_000
+
+    assert (
+        configure._registry_fallback("openrouter", "openai/gpt-6.2-sol:free")
+        is openrouter_default_model_info
+    )
+    assert (
+        configure._registry_fallback("openrouter", "openai/gpt-6.2-sol:")
+        is openrouter_default_model_info
+    )
+    assert (
+        configure._registry_fallback("openrouter", "openrouter/free")
+        is openrouter_default_model_info
+    )
+
+
+def test_aggregator_live_discovery_still_overrides_shipped_vendor_fallback(
+    monkeypatch, tmp_path
+) -> None:
+    """When online, live OpenRouter discovery still wins over the shipped vendor
+    fallback because the fallback sets ``limits_from_listing=True``."""
+    from local_operator.model import discovery as discovery_mod
+    from local_operator.model.discovery import DiscoveredModel
+
+    configure.invalidate_model_info_cache()
+    live_row = DiscoveredModel(
+        id="openai/gpt-6.2-sol",
+        name="Live OpenRouter GPT-6.2 Sol",
+        context_window=900_000,
+        max_tokens=64_000,
+        input_price=2.4,
+        output_price=12.0,
+        cache_read_price=0.12,
+        cache_write_price=3.0,
+        supports_images=True,
+        supports_prompt_cache=True,
+    )
+    monkeypatch.setattr(
+        discovery_mod, "available_models", lambda provider_id, **kw: ([live_row], "live")
+    )
+    try:
+        resolved = configure.resolve_model_info("openrouter", "openai/gpt-6.2-sol", base=tmp_path)
+        assert resolved.context_window == 900_000
+        assert resolved.input_price == 2.4
+        assert resolved.output_price == 12.0
+        assert resolved.cache_reads_price == 0.12
+        assert resolved.cache_writes_price == 3.0
+    finally:
+        configure.invalidate_model_info_cache()

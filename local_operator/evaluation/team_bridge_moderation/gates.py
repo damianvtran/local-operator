@@ -246,25 +246,61 @@ class ScreenLeg:
         addressed: str = "",
         relation: str = "",
         sender_kind: str = "",
+        trust_tier: str = "",
+        continuity: str = "",
+        context: Sequence[Mapping[str, Any]] | None = None,
+        files_listing: str = "",
+        attachments_listing: str = "",
     ) -> InboundOutcome:
         """Render, dispatch, parse - the production pipeline's first two thirds.
 
-        ``addressed``/``relation``/``sender_kind`` fill the server-fact slots of
-        bridge-screen-v5+ exactly as the connector does (``""`` = not stated;
-        ``relation`` then renders ``member`` and ``sender_kind`` fails closed to
-        ``unknown``). Templates without the slots ignore them, so every earlier
-        caller is unchanged.
+        ``addressed``/``relation``/``sender_kind``/``trust_tier``/``continuity``/
+        ``context`` fill the server-fact and prior-context slots of
+        bridge-screen-v5+ / v9+ / v10+ through the exact production formatter
+        and renderer. Templates without those slots (e.g. baseline v9 on a v10
+        corpus) omit them so paired comparisons stay apples-to-apples.
 
         The third third (receipt persistence, budget, quarantine) is the
         connector's, and the eval deliberately does not simulate it: a HOLD here
         means the model's own verdict was hold, not that a store refused.
         """
 
+        from local_operator.team_bridge.client import SCREENING_TEMPLATES
         from local_operator.team_bridge.screening import (
             _render_with_template,
+            format_screening_context,
             parse_verdict,
             render_prompt,
         )
+
+        active_template = (
+            self.template_text
+            if self.template_text is not None
+            else SCREENING_TEMPLATES.get(self.screen_version, "")
+        )
+        v10_kwargs: dict[str, Any] = {}
+        if "{{context}}" in active_template:
+            v10_kwargs["context_text"] = format_screening_context(context)
+        if "{{trust_tier}}" in active_template:
+            v10_kwargs["trust_tier"] = trust_tier
+        if "{{continuity}}" in active_template:
+            v10_kwargs["continuity"] = continuity
+
+        has_files_slot = "{{files}}" in active_template
+        has_attachments_slot = "{{attachments}}" in active_template
+        files_arg: str | None = files_listing if (has_files_slot and files_listing) else None
+        attachments_arg: str | None
+        if has_attachments_slot:
+            if attachments_listing:
+                attachments_arg = attachments_listing
+            elif has_files_slot and files_listing:
+                # Mirror production screening.py: a files-only envelope under a
+                # files+images template fills {{attachments}} with "".
+                attachments_arg = ""
+            else:
+                attachments_arg = None
+        else:
+            attachments_arg = None
 
         started = time.monotonic()
         try:
@@ -275,9 +311,12 @@ class ScreenLeg:
                     organization=organization,
                     msg_type=msg_type,
                     version=self.screen_version,
+                    attachments=attachments_arg,
+                    files=files_arg,
                     addressed=addressed,
                     relation=relation,
                     sender_kind=sender_kind,
+                    **v10_kwargs,
                 )
             else:
                 # Candidate bytes, shipped rules: see __init__ for why the eval
@@ -290,10 +329,12 @@ class ScreenLeg:
                     organization=organization,
                     msg_type=msg_type,
                     nonce=None,
-                    attachments=None,
+                    attachments=attachments_arg,
+                    files=files_arg,
                     addressed=addressed,
                     relation=relation,
                     sender_kind=sender_kind,
+                    **v10_kwargs,
                 )
         except ValueError as error:
             # A renderer refusal is a real finding: an unrenderable message is one

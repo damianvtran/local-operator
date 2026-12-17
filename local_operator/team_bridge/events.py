@@ -41,11 +41,19 @@ DELIVERY_TYPE = "message_available"
 
 #: The ref types that mean "re-read your own state" — never a delivery, never
 #: a wake. The CoS consumes :attr:`FeedRefPlan.refresh` as a hint to refresh.
+#: Team Bridge Crossing refresh hints (``crossing_request_changed`` and
+#: ``crossing_approval_changed``) also ride this vocabulary so sidebar badges,
+#: Approvals panels, and Dock/Tray attention refresh live without waking agents.
+CROSSING_REFRESH_TYPES = (
+    "crossing_request_changed",
+    "crossing_approval_changed",
+)
 REFRESH_TYPES = (
     "state_changed",
     "request_decided",
     "request_revoked",
     "request_expired",
+    *CROSSING_REFRESH_TYPES,
 )
 
 
@@ -58,6 +66,8 @@ class FeedRefPlan:
     refresh_types: tuple[str, ...]
     skipped: tuple[str, ...]
     conversation_deliveries: tuple[ConversationFeedRef, ...] = ()
+    crossing_refresh: bool = False
+    crossing_refresh_types: tuple[str, ...] = ()
 
 
 def plan_feed_refs(refs: Sequence[str]) -> FeedRefPlan:
@@ -66,6 +76,7 @@ def plan_feed_refs(refs: Sequence[str]) -> FeedRefPlan:
     deliveries: list[str] = []
     conversation_deliveries: list[ConversationFeedRef] = []
     refresh_types: list[str] = []
+    crossing_refresh_types: list[str] = []
     skipped: list[str] = []
     for ref in refs:
         parsed = parse_event_ref(ref)
@@ -88,6 +99,8 @@ def plan_feed_refs(refs: Sequence[str]) -> FeedRefPlan:
             continue
         if event_type in REFRESH_TYPES:
             refresh_types.append(event_type)
+            if event_type in CROSSING_REFRESH_TYPES:
+                crossing_refresh_types.append(event_type)
             continue
         skipped.append(ref)
     if skipped:
@@ -104,7 +117,15 @@ def plan_feed_refs(refs: Sequence[str]) -> FeedRefPlan:
         refresh_types=tuple(refresh_types),
         skipped=tuple(skipped),
         conversation_deliveries=tuple(conversation_deliveries),
+        crossing_refresh=bool(crossing_refresh_types),
+        crossing_refresh_types=tuple(crossing_refresh_types),
     )
 
 
-__all__ = ["DELIVERY_TYPE", "REFRESH_TYPES", "FeedRefPlan", "plan_feed_refs"]
+__all__ = [
+    "CROSSING_REFRESH_TYPES",
+    "DELIVERY_TYPE",
+    "REFRESH_TYPES",
+    "FeedRefPlan",
+    "plan_feed_refs",
+]

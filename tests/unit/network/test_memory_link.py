@@ -528,7 +528,7 @@ class _StubMemoryLink:
     """
 
     def __init__(self, answers: list[dict[str, Any]]) -> None:
-        self.capabilities = (wire.MEMORY_SYNC_V1,)
+        self.capabilities: tuple[str, ...] = (wire.MEMORY_SYNC_V1,)
         self.network_id = "n_memory_stub"
         self.answers = list(answers)
         self.frames: list[dict[str, Any]] = []
@@ -1064,3 +1064,273 @@ def test_a_redelivery_with_no_answer_keeps_the_ops_owed_and_reports_them(devices
     results = _converges(a, b, "coastal walks")
     assert bank(b).search("coastal walks", "global")
     assert results[-1]["code"] == "in_sync" and results[-1]["pending"] == 0, results
+
+
+def test_legacy_peer_quota_refusal_rewrites_to_peer_too_old(tmp_path, monkeypatch):
+    """A peer lacking ``memory-quota-v2`` that refuses with a token-quota error
+    gets rewritten to ``peer_too_old`` with an actionable ``lop-update`` prompt."""
+    store = MemoryStore(tmp_path, MemoryIdentity("s", "", ""), origin="device-a")
+    store.put("global", {"title": "Sync proof", "body": "Durable preference for oolong tea"})
+    server = _memory_server(tmp_path)
+    quota_refusal = (
+        "Memory quota reached: global bank 15,900/16,000 tokens (99.4%). Nothing was stored."
+    )
+    device = "d_" + "b" * 32
+
+    # Peer WITHOUT memory-quota-v2 -> peer_too_old.
+    old_link = _StubMemoryLink(
+        [
+            {
+                "op": "ack",
+                "req": 1,
+                "detail": {"v": 1, "generation": 0, "scopes": ["global"], "vector": {}},
+            },
+            {"op": "error", "req": 1, "code": "bad_memory", "message": quota_refusal},
+        ]
+    )
+    old_link.capabilities = (wire.MEMORY_SYNC_V1, wire.MEMORY_ITEM_512)
+    _stub_memory_sync(server, old_link, monkeypatch)
+    result = memory.push_to_peer(server, device)
+    assert result["ok"] is False
+    assert result["code"] == "peer_too_old"
+    assert "lop-update" in result["message"]
+
+    # Control: peer WITH memory-quota-v2 keeps ``bad_memory`` and its original message.
+    new_link = _StubMemoryLink(
+        [
+            {
+                "op": "ack",
+                "req": 1,
+                "detail": {"v": 1, "generation": 0, "scopes": ["global"], "vector": {}},
+            },
+            {"op": "error", "req": 1, "code": "bad_memory", "message": quota_refusal},
+        ]
+    )
+    new_link.capabilities = (wire.MEMORY_SYNC_V1, wire.MEMORY_ITEM_512, wire.MEMORY_QUOTA_V2)
+    _stub_memory_sync(server, new_link, monkeypatch)
+    control = memory.push_to_peer(server, device)
+    assert control["ok"] is False
+    assert control["code"] == "bad_memory"
+    assert control["message"] == quota_refusal
+
+    # MINOR 1: non-token quota refusals (history ops, tombstones) on an older peer
+    # stay ``bad_memory`` rather than rewriting to ``peer_too_old``.
+    for non_token_refusal in (
+        "Memory quota reached: global bank has 20,001/20,000 history operations. "
+        "Nothing was stored.",
+        "Memory quota reached: session bank 25ee8675 has 5,001/5,000 tombstones. "
+        "Nothing was stored.",
+    ):
+        ops_link = _StubMemoryLink(
+            [
+                {
+                    "op": "ack",
+                    "req": 1,
+                    "detail": {"v": 1, "generation": 0, "scopes": ["global"], "vector": {}},
+                },
+                {"op": "error", "req": 1, "code": "bad_memory", "message": non_token_refusal},
+            ]
+        )
+        ops_link.capabilities = (wire.MEMORY_SYNC_V1, wire.MEMORY_ITEM_512)
+        _stub_memory_sync(server, ops_link, monkeypatch)
+        non_token = memory.push_to_peer(server, device)
+        assert non_token["ok"] is False
+        assert non_token["code"] == "bad_memory"
+        assert non_token["message"] == non_token_refusal
+
+    # Legacy token-quota refusal during redeliver also rewrites to peer_too_old
+    # without collapsing the owed list into overflow.
+    with store.connection() as db:
+        op_id = db.execute("SELECT op_id FROM ops LIMIT 1").fetchone()[0]
+    memory._save_legacy_pending(store, device, [op_id], False)
+    redeliver_link = _StubMemoryLink(
+        [
+            {
+                "op": "ack",
+                "req": 1,
+                "detail": {
+                    "v": 1,
+                    "generation": 0,
+                    "scopes": ["global"],
+                    "vector": {"device-a": 1},
+                },
+            },
+            {"op": "error", "req": 1, "code": "bad_memory", "message": quota_refusal},
+        ]
+    )
+    redeliver_link.capabilities = (wire.MEMORY_SYNC_V1, wire.MEMORY_ITEM_512)
+    _stub_memory_sync(server, redeliver_link, monkeypatch)
+    redeliver_res = memory.push_to_peer(server, device)
+    assert redeliver_res["ok"] is False
+    assert redeliver_res["code"] == "peer_too_old"
+    assert redeliver_res["pending"] == 1
+    assert memory.legacy_pending(store, device) == {"ids": [op_id], "overflow": False}
+
+
+def test_batch_keeps_unreviewed_captures_and_capture_tombstones_local_only(devices, monkeypatch):
+    """Refinement A: unreviewed captures and capture-lifecycle tombstones emit
+    content-free skips while deliberate facts and edited/moved captures sync."""
+    import time
+
+    from local_operator import memory_capture
+    from local_operator import memory_maintenance as mm
+
+    a, b = linked(devices, monkeypatch)
+    sender = bank(a)
+    now = time.time()
+    # 1. Unreviewed capture (stays local-only).
+    memory_capture.persist(
+        sender,
+        "m-live",
+        [{"title": "Ephemeral ask", "body": "ephemeral capture stays local only", "tags": ["ask"]}],
+        "ok",
+        committed_at=now,
+    )
+    # 2. Expired capture -> redacted put + expiry tombstone (both stay local-only).
+    memory_capture.persist(
+        sender,
+        "m-exp",
+        [{"title": "Expired ask", "body": "expired capture never crosses mesh", "tags": ["ask"]}],
+        "ok",
+        committed_at=now - 15 * 86400,
+    )
+    assert mm.run_pass(a.root, now=now)["expired"] == 1
+    # 3. Deliberate session fact (MUST sync).
+    deliberate = sender.put(
+        "session", {"title": "Deliberate note", "body": "deliberate session note syncs cleanly"}
+    )
+    # 4. Captured fact promoted via deliberate edit (promoted revision MUST sync).
+    memory_capture.persist(
+        sender,
+        "m-prom",
+        [
+            {
+                "title": "Promoted capture",
+                "body": "captured fact that gets deliberately promoted",
+                "tags": ["decision"],
+            }
+        ],
+        "ok",
+        committed_at=now,
+    )
+    with sender.connection() as db:
+        prom_row = db.execute(
+            "SELECT entity_id, op_id, fact FROM current WHERE fact LIKE '%deliberately promoted%'"
+        ).fetchone()
+    prom_fact = json.loads(prom_row[2])
+    sender.put(
+        "session",
+        {
+            "title": prom_fact["title"],
+            "body": "captured fact that gets deliberately promoted and verified",
+            "status": "active",
+        },
+        entity=prom_row[0],
+        expected_version=prom_row[1],
+    )
+
+    withheld: list[str] = []
+    legacy_withheld: list[str] = []
+    payload = memory.batch(
+        sender,
+        {},
+        list(memory.SCOPES),
+        {a.identity.device_id},
+        withheld=withheld,
+        legacy_item_cap=True,
+        legacy_withheld=legacy_withheld,
+    )
+    assert withheld == []
+    assert legacy_withheld == []
+    assert payload["proofs"] == []
+    sent_bodies = [op["fact"]["body"] for op in payload["ops"] if op["fact"] is not None]
+    assert deliberate["id"] in {op["entity_id"] for op in payload["ops"]}
+    assert "captured fact that gets deliberately promoted and verified" in sent_bodies
+    assert not any("ephemeral capture stays local only" in body for body in sent_bodies)
+    assert not any("expired capture never crosses mesh" in body for body in sent_bodies)
+    assert payload["skips"]  # unreviewed captures + expiry tombstones emitted as skips
+
+    # Real socket push converges cleanly with zero withheld warnings.
+    pushed = memory.push_to_peer(a, b.identity.device_id)
+    assert pushed["code"] == "in_sync" and pushed["ok"] is True, pushed
+    receiving = bank(b)
+    assert receiving.search("deliberate session note syncs cleanly", "session")
+    assert receiving.search("deliberately promoted and verified", "session")
+    assert not receiving.search("ephemeral", "session")
+
+
+def test_sender_isolates_poison_pill_content_guard_refusal_and_unblocks_sync(devices, monkeypatch):
+    """A peer's deterministic per-op content-guard refusal isolates ONLY that op
+    into ``memory-peer-refused:<peer>``, skips it on retry, reports it in
+    ``withheld``, and fails closed past ``MAX_PEER_REFUSED``."""
+    a, b = linked(devices, monkeypatch)
+    sender = bank(a)
+    first = sender.put("global", {"title": "Good one", "body": "First clean durable fact"})
+    pill = sender.put(
+        "global", {"title": "Quarantined item", "body": "Quarantined poisonpill payload"}
+    )
+    third = sender.put("global", {"title": "Good two", "body": "Third clean durable fact"})
+    pill_op_id = pill["version"]
+
+    real_receive = memory.receive
+
+    def peer_refuses_pill(server, peer, payload, scopes, origins):  # noqa: ANN001
+        for op in payload.get("ops") or []:
+            if op["op_id"] == pill_op_id:
+                raise MemoryError(
+                    f"Memory operation {pill_op_id} refused: Sensitive path refused "
+                    "(body: sensitive-path:config-dir at chars 0-20); retain a safe locator."
+                )
+        return real_receive(server, peer, payload, scopes, origins)
+
+    monkeypatch.setattr(memory, "receive", peer_refuses_pill)
+    # Single tick: attempt 1 refuses pill, records it, retries, and delivers good facts!
+    result = memory.push_to_peer(a, b.identity.device_id)
+    assert result["code"] == "withheld", result
+    assert pill_op_id in result["withheld"]
+    assert memory.peer_refused(memory._store(a.root), b.identity.device_id) == [pill_op_id]
+    receiving = bank(b)
+    assert receiving.search("First clean durable fact", "global")
+    assert receiving.search("Third clean durable fact", "global")
+    assert not receiving.search("poisonpill", "global")
+    assert first["id"] != third["id"]
+
+    # Refusal naming an op_id NOT in the sent batch is never persisted; cap fails closed.
+    monkeypatch.setattr(memory, "MAX_PEER_REFUSED", 2)
+    extra1 = sender.put("global", {"title": "Pill 2", "body": "Fourth fact peer refuses"})
+    extra2 = sender.put("global", {"title": "Pill 3", "body": "Fifth fact exceeding cap"})
+    refused_set = {pill_op_id, extra1["version"], extra2["version"]}
+
+    def peer_refuses_many(server, peer, payload, scopes, origins):  # noqa: ANN001
+        for op in payload.get("ops") or []:
+            if op["op_id"] in refused_set:
+                raise MemoryError(
+                    f"Memory operation {op['op_id']} refused: Sensitive value refused "
+                    "(body: token at chars 0-10)."
+                )
+        return real_receive(server, peer, payload, scopes, origins)
+
+    monkeypatch.setattr(memory, "receive", peer_refuses_many)
+    capped = memory.push_to_peer(a, b.identity.device_id)
+    # extra1 is recorded (#2 == MAX_PEER_REFUSED), then extra2 exceeds cap -> fails closed.
+    assert capped["ok"] is False and capped["code"] == "bad_memory", capped
+    assert len(memory.peer_refused(memory._store(a.root), b.identity.device_id)) == 2
+
+    # Unrelated op_id spoofed by a peer is rejected (never persisted).
+    spoof_target = sender.put("global", {"title": "Spoof test", "body": "Sixth normal fact"})
+    monkeypatch.setattr(memory, "MAX_PEER_REFUSED", 64)
+
+    def peer_spoofs_op_id(server, peer, payload, scopes, origins):  # noqa: ANN001
+        if any(op["op_id"] == spoof_target["version"] for op in payload.get("ops") or []):
+            raise MemoryError(
+                "Memory operation 01a99999-9999-7999-8999-999999999999 refused: "
+                "Sensitive path refused (body: sensitive-path:config-dir at chars 0-10)."
+            )
+        return real_receive(server, peer, payload, scopes, origins)
+
+    monkeypatch.setattr(memory, "receive", peer_spoofs_op_id)
+    spoofed = memory.push_to_peer(a, b.identity.device_id)
+    assert spoofed["ok"] is False and spoofed["code"] == "bad_memory", spoofed
+    assert "01a99999-9999-7999-8999-999999999999" not in memory.peer_refused(
+        memory._store(a.root), b.identity.device_id
+    )

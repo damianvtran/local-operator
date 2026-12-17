@@ -50,6 +50,7 @@ from typing import (
 )
 
 from local_operator.harness.rows import is_harness_chrome, is_harness_injection
+from local_operator.session.condensed_projection import is_video_receipt
 from local_operator.session.row_clip import clip_row, wire_size
 from local_operator.session.transcript_index import RunRecord, TranscriptIndex
 
@@ -278,7 +279,9 @@ def invocation_boundary_action(entry: Mapping[str, Any]) -> Literal["stamp", "cl
         if ctype == "peer_message":
             return "stamp"
         if ctype == "job_result" and (
-            details_map.get("material") == "music" or details_map.get("tracks")
+            details_map.get("material") == "music"
+            or details_map.get("tracks")
+            or is_video_receipt(details_map)
         ):
             return "stamp"
         raw_t = (
@@ -628,10 +631,10 @@ def strip_entry(
     """
     from local_operator.harness.rows import (
         is_binding_notice_row,
-        is_internal_mcp_notice_row,
+        is_internal_transcript_notice_row,
     )
 
-    if is_binding_notice_row(entry) or is_internal_mcp_notice_row(entry):
+    if is_binding_notice_row(entry) or is_internal_transcript_notice_row(entry):
         # Apply the same display-only rule on direct open-frame reads as on
         # ordinary desktop/peer history. Never rewrite the stored transcript.
         return None

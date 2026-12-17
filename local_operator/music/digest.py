@@ -24,6 +24,7 @@ CONSTRAINTS.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 _MODEL_ID = "radient/music"
@@ -60,7 +61,14 @@ def _unit_price_ms(row: dict[str, Any]) -> float | None:
     if not isinstance(pricing, dict) or pricing.get("unit") != "millisecond":
         return None
     price = pricing.get("unit_price_usd")
-    return float(price) if isinstance(price, (int, float)) else None
+    if (
+        isinstance(price, (int, float))
+        and not isinstance(price, bool)
+        and math.isfinite(price)
+        and price >= 0
+    ):
+        return float(price)
+    return None
 
 
 def _tariff(row: dict[str, Any]) -> str:
@@ -114,6 +122,16 @@ def models_text(capabilities: Any) -> str:
             f"  Operations available: {', '.join(available) or 'none'}"
             + (f"; unavailable: {', '.join(unavailable)}." if unavailable else ".")
         )
+        upload = row.get("upload_pricing")
+        if operations.get("upload_reference") is True and isinstance(upload, dict):
+            rate = _unit_price_ms({"pricing": upload})
+            fraction = upload.get("copyright_fraction")
+            if rate is not None and isinstance(fraction, (int, float)):
+                lines.append(  # i18n: ignore model-facing tool result
+                    f"  Separate upload: {money(rate * 60000)}/min measured; "
+                    f"{_seconds(upload.get('min_ms'))}–{_seconds(upload.get('max_ms'))}; "
+                    f"copyright rejection {fraction:.0%}; {upload.get('price_version')}."
+                )
         if row.get("attribution"):
             lines.append(
                 f"  Attribution: {row['attribution']}"
@@ -130,8 +148,11 @@ def started_text(job_id: str, params: dict[str, Any], capabilities: Any) -> str:
     plural = "s" if variations != 1 else ""
     if price is not None and isinstance(duration_ms, (int, float)):
         basis = str((row.get("pricing") or {}).get("basis") or "quote").replace("_", " ")
+        # Each child is its own fixed quote. Match Go's positive half-up
+        # micro-dollar rounding before summing, not once on the batch.
+        per_track = math.floor(price * duration_ms * 1_000_000 + 0.5)
         estimate = (
-            f"Estimated cost {money(price * duration_ms * variations)} "
+            f"Estimated cost {money(per_track * variations / 1_000_000)} "
             f"at {money(price * 60000)}/min per variation ({basis}); "
             "the server's billed cost is authoritative."
         )
@@ -151,6 +172,8 @@ def _cost_text(track: dict[str, Any]) -> tuple[str, float | None]:
     if not isinstance(cost, dict) or not isinstance(cost.get("amount_usd"), (int, float)):
         return "cost unknown", None
     amount = float(cost["amount_usd"])
+    if isinstance(cost["amount_usd"], bool) or not math.isfinite(amount) or amount < 0:
+        return "cost unknown", None
     if cost.get("basis") == "billed":
         return f"cost {money(amount)} billed", amount
     return f"cost {money(amount)} estimated (quote, not yet billed)", None
@@ -179,7 +202,12 @@ def _track_line(index: int, track: dict[str, Any], files: list[dict[str, Any]]) 
         + ")"
         for row in files
     )
-    return f"{head}: completed, saved as {saved}; {cost}."
+    # Range checks use the measured playback length, not the requested quote.
+    seconds = files[0].get("duration_s")
+    measured = f", {int(seconds * 1000)} ms" if isinstance(seconds, (float, int)) else ""
+    return (
+        f"{head}: completed, saved as {saved}; {cost}. source.request_id={track['id']}{measured}."
+    )
 
 
 def job_text(record: dict[str, Any]) -> str:
@@ -208,6 +236,10 @@ def job_text(record: dict[str, Any]) -> str:
     if tracks:
         head += f" ({len(tracks)} track{'s' if len(tracks) != 1 else ''}, {saved} saved)"
     lines = [head + "."]
+    if record.get("watcher") and record["watcher"] != job and state not in {"failed", "completed"}:
+        lines.append(  # i18n: ignore model-facing tool result
+            f"Observer job: {record['watcher']} (wait on this ID)."
+        )
     if not tracks and record.get("error"):
         lines.append(f"Error: {record['error']}.")  # i18n: ignore model-facing tool result
     billed_total = 0.0
@@ -220,20 +252,18 @@ def job_text(record: dict[str, Any]) -> str:
     for index, track in enumerate(tracks, start=1):
         files = [row for row in artifacts if row.get("track_id") == track.get("id")]
         lines.append(_track_line(index, track, files))  # i18n: ignore model-facing tool result
-        phrase, billed = _cost_text(track)
+        _, billed = _cost_text(track)
         if billed is not None:
             billed_total += billed
             any_billed = True
-        elif track.get("settled") and phrase == "cost unknown":
+        elif track.get("settled"):
             unknown += 1
     if tracks:
         pending = sum(1 for track in tracks if not track.get("settled"))
         if any_billed:
             total = f"Total billed: {money(billed_total)}"
-        elif unknown:
-            total = "Total billed: unknown"
         else:
-            total = "Total billed: $0.00"
+            total = "Total billed: unknown"
         notes = []
         if unknown and any_billed:
             notes.append(f"{unknown} track(s) with unknown cost")
@@ -249,7 +279,11 @@ def job_text(record: dict[str, Any]) -> str:
         if state in {"completed", "interrupted"} and saved:
             lines.append(  # i18n: ignore model-facing tool result
                 "Cancellation was requested, but the composition had already started: "
-                "it finished and was charged, and its audio is retained."
+                + (
+                    "it finished and was charged, and its audio is retained."
+                    if billed_total > 0
+                    else "its audio is retained; see the reported costs above."
+                )
             )
         elif state in {"completed", "failed"}:
             lines.append(

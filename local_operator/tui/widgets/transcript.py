@@ -72,6 +72,7 @@ from local_operator.harness.intent import ACTIVITY_THINKING
 from local_operator.harness.peer_cycles import PeerCycleCertificate
 from local_operator.i18n.format import format_number
 from local_operator.i18n.keys import (
+    relay_fork_point,
     tui_bridge_card,
     tui_subagent_composer,
     tui_transcript,
@@ -125,6 +126,7 @@ if TYPE_CHECKING:
     # module scope while this module takes it lazily (see
     # ``TranscriptView.__init__``). This guarded import is only for the type
     # checker; nothing at runtime resolves it.
+    from local_operator.tui.checklist import ChecklistSession
     from local_operator.tui.tool_fold import ToolFoldLayer
     from local_operator.tui.widgets.tool_card import ToolCard
 
@@ -1573,6 +1575,7 @@ _record_t = tr_record("tui.transcript")
 #: namespace, so a slice that adds a bar word cannot move ``tui.transcript``'s
 #: audited English hash and put seven locales' ledger rows out of date.
 _fold_t = tr("tui.transcript_fold")
+_fork_t = display_tr("relay.fork_point")
 _t = display_tr("tui.transcript", technical_params=("pid",), technical_literals=("esc",))
 #: The inbound Team Bridge card's body copy (``tui.bridge_card``). ``m`` is the
 #: literal show-more key, kept an LTR island in every locale.
@@ -1755,6 +1758,7 @@ class UserBlock(TranscriptBlock):
         super().__init__()
         self.add_class("user-block")
         self._text = text
+        self._fork_point = False
         #: How many images went WITH this prompt. Counted, not held: the block
         #: renders a receipt, and keeping the base64 alive per row would hold
         #: the whole conversation's screenshots in the widget tree.
@@ -1804,6 +1808,12 @@ class UserBlock(TranscriptBlock):
         is the same wrap at the same width by construction, where a second
         computation could disagree with the frame after a resize.
         """
+        # The divider belongs to this prompt for paging, but never to a
+        # selection. Receipt indices count only the rows authored by _rows.
+        if self._fork_point:
+            if index == 0:
+                return True
+            index -= 1
         return index in self._receipt_rows
 
     def text(self) -> str:
@@ -1980,6 +1990,15 @@ class UserBlock(TranscriptBlock):
             return
         self._queued = queued
         self._queued_offer = offer
+        self._refresh_chrome()
+
+    def mark_fork_point(self) -> None:
+        """The journal can confirm a live send after its optimistic paint."""
+        if not self._fork_point:
+            self._fork_point = True
+            self._refresh_chrome()
+
+    def _refresh_chrome(self) -> None:
         was_finalized = self._finalized
         self._finalized = False
         try:
@@ -2036,7 +2055,7 @@ class UserBlock(TranscriptBlock):
         self._built_width = lane
         gutter = self.RULE + " " * (self.RULE_COLS - cell_len(self.RULE))
         rows = self._rows(body)
-        self._set_authored_height(len(rows))
+        self._set_authored_height(len(rows) + int(self._fork_point))
         # The receipt is the app talking, so it wears the app's receipt ink -
         # the same `muted` the notice tier uses - not the prose ink of the
         # prompt it sits inside. In the user's own colour it read as a second
@@ -2045,6 +2064,18 @@ class UserBlock(TranscriptBlock):
         # said two (design round 17, D5).
         receipt_style = Style(color=theme_mod.semantic_color("muted"))
         line = Text(no_wrap=True, overflow="ellipsis")
+        if self._fork_point:
+            label = Text(_fork_t(relay_fork_point.label()), style=receipt_style)
+            label.truncate(lane, overflow="ellipsis")
+            balance_display_line(label)
+            if label.cell_len + 2 <= lane:
+                label.pad(1)
+            room = lane - label.cell_len
+            rule = Style(color=theme_mod.semantic_color("dim"))
+            line.append("─" * (room // 2), style=rule)
+            line.append(label)
+            line.append("─" * (room - room // 2), style=rule)
+            line.append("\n")
         for index, row in enumerate(rows):
             if index:
                 line.append("\n")
@@ -8694,6 +8725,7 @@ class TranscriptView(ScrollableContainer):
         super().__init__(id=id, classes=classes)
         self._blocks: list[TranscriptBlock] = []
         self.work_session_id: str | None = None
+        self.checklists: ChecklistSession | None = None
         self.work_view_generation = 0
         self._on_clear: Callable[[], None] | None = None
         #: Fired from :meth:`note_user_scroll` after the tail-anchor release.
@@ -8930,6 +8962,7 @@ class TranscriptView(ScrollableContainer):
         if session_id == self.work_session_id:
             return
         self.work_session_id = session_id
+        self.checklists = None
         self.work_view_generation += 1
         tracker = self._quiet_groups
         tracker._work_projector = WorkProjector()

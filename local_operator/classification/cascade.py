@@ -3,12 +3,13 @@
 The cascade is a list, not a branch (§3): every leg speaks the same request and
 answer shape, so "which vendor?" is one loop and one boolean per leg.
 
-WHY ORDER IS RADIENT → TYPESAFE → OPENROUTER
-============================================
+WHY RADIENT FIRST
+=================
 
 Cheapest-and-most-direct first. Radient's route is our own passthrough, billed
 to the account the operator already signed into, and it keeps the request on
-infrastructure we run. TypeSafe is the vendor's native endpoint — the leg that
+infrastructure we run. Auto then tries local Gemini Decision 2 logins (Vertex,
+then Studio) before the remaining pinnable legs. TypeSafe is the native endpoint that
 cannot be affected by anything of ours. OpenRouter's alpha route is last because
 it is the one leg that is *always* available (a dev key ships on most machines)
 and the one with a documented rate limit of 0.5 req/s, so it should absorb the
@@ -39,7 +40,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from local_operator.classification.advisory import GOOGLE_VERTEX
+from local_operator.classification.advisory import VERTEX_HINTS
+from local_operator.classification.gemini import DECISION_ROUTES
 from local_operator.classification.types import DecisionVendor
 from local_operator.classification.vendors import VENDOR_CLASSES, build_vendor
 
@@ -50,11 +52,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: The legs, in the order the cascade tries them. Frozen as a tuple so a caller
-#: cannot reorder the cascade at runtime by mutating a module-level list.
+#: Pinnable legs also accept a model override. Google Decisions does neither.
 VENDOR_ORDER: tuple[str, ...] = ("radient", "typesafe", "openrouter")
 
-#: ``values.classification.vendor`` — ``auto`` means "walk :data:`VENDOR_ORDER`".
+#: ``values.classification.vendor`` — ``auto`` means "walk :func:`leg_order`".
 DEFAULT_VENDOR = "auto"
 
 #: ``values.classification.model`` — empty means "the vendor's own model id".
@@ -197,9 +198,11 @@ def leg_order(
     pin = pinned_vendor(settings)
     if pin in VENDOR_ORDER:
         return (pin,)
-    if not advisory or model_override(settings):
+    if model_override(settings):
         return VENDOR_ORDER
-    return (*VENDOR_ORDER, GOOGLE_VERTEX)
+    first, *rest = VENDOR_ORDER
+    native = (first, *DECISION_ROUTES, *rest)
+    return (*native, VERTEX_HINTS) if advisory else native
 
 
 async def resolve_vendor_with_trace(
@@ -253,9 +256,8 @@ async def resolve_vendor_with_trace(
             await after_probe()
         if credential:
             return VendorResolution(vendor=vendor, skipped=tuple(skipped))
-        # These OAuth legs do not get the native decision vendors' separate mesh
-        # trace; a missing sign-in is ordinary absence, not a failed key borrow.
-        if name != GOOGLE_VERTEX:
+        # Local-only Google routes never borrow; no mesh skip to report.
+        if name in VENDOR_ORDER:
             skipped.append(_skip_row(config_dir, name))
         logger.debug("classification: %s has no credential here", name)
     return VendorResolution(vendor=None, skipped=tuple(skipped))

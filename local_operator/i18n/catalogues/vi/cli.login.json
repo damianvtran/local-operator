@@ -1,0 +1,9 @@
+{
+  "cli.login.unknown_provider": "Nhà cung cấp không xác định: {provider}. Chạy `lop login` để xem mọi nhà cung cấp được hỗ trợ, hoặc `lop login radient` để bắt đầu.",
+  "cli.login.no_interactive": "Nhà cung cấp “{provider}” không có đăng nhập tương tác. Đặt khóa API của nhà cung cấp trong môi trường của bạn, hoặc chạy `lop login` để chọn nhà cung cấp khác.",
+  "cli.login.failed_cta": "Đăng nhập thất bại: {error}\nKiểm tra thông tin xác thực hoặc kết nối mạng của bạn rồi thử lại với: lop login {provider}",
+  "cli.login.local_setup_failed_cta": "Thiết lập cục bộ cho {label} thất bại: {error}\nThử lại với: lop login {provider}",
+  "cli.login.unavailable_build": "Lỗi: bản dựng này không hỗ trợ đăng nhập nhà cung cấp. Cài lại bằng `lop-update` hoặc `pip install -e '.[all]'` rồi thử lại.",
+  "cli.login.non_chat_unchanged": "Không có gì thay đổi — kết nối một nhà cung cấp trò chuyện bằng `lop login <provider>` hoặc `lop config edit hosting <provider>`.",
+  "cli.login.not_chat_hint": "Chạy `lop login radient` để kết nối nhà cung cấp trò chuyện, hoặc `lop config edit hosting <provider>`."
+}

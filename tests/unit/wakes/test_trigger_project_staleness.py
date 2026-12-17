@@ -71,7 +71,7 @@ def test_only_live_statuses_with_an_old_report_are_stale(tmp_path: Path) -> None
     assert keys == ["active", "planning", "qa", "validation"]
 
 
-def test_no_progress_is_stale_by_construction(tmp_path: Path) -> None:
+def test_no_report_or_creation_time_means_no_grace(tmp_path: Path) -> None:
     root = _root(tmp_path)
     _row(root, "blank", progress="", progress_updated_at=NOW_S - 60)
     _row(root, "missing", progress=None, progress_updated_at=None)
@@ -275,14 +275,26 @@ def test_the_tail_count_is_pluralised(tmp_path: Path, monkeypatch, caplog) -> No
 
 
 def test_new_empty_progress_project_gets_created_at_grace_period(tmp_path: Path) -> None:
-    """Brand-new empty-progress projects wait out stale_after_hours from created_at."""
+    """Wake and store agree at and around the configured first-report deadline."""
+    from local_operator.projects import ProjectRegistry, progress_is_stale
+
     root = _root(tmp_path)
     _row(root, "brand-new", progress="", progress_updated_at=None, created_at=NOW_S - 120)
-    _row(root, "old-empty", progress="", progress_updated_at=None, created_at=NOW_S - 5 * 3600)
+    _row(root, "boundary", progress="", progress_updated_at=None, created_at=NOW_S - 2 * 3600)
+    _row(root, "old-empty", progress="", progress_updated_at=None, created_at=NOW_S - 2 * 3600 - 1)
+    _row(root, "unknown-age", progress="", progress_updated_at=None, created_at=0)
     _row(root, "unstamped-new", progress="draft", progress_updated_at=None, created_at=NOW_S - 60)
+    _row(root, "old-report", progress_updated_at=NOW_S - 2 * 3600 - 1, created_at=NOW_S - 60)
 
-    keys = sorted(instance.key for instance in _evaluate(root))
-    assert keys == ["old-empty"]
+    values = {**triggers.DEFAULTS, "projects.stale_after_hours": 2}
+    keys = sorted(instance.key for instance in _evaluate(root, values=values))
+    window = project_staleness.stale_after_s(values)
+    store_keys = sorted(
+        row.id
+        for row in ProjectRegistry(root).list_projects()
+        if progress_is_stale(row, now=NOW_S, window=window)
+    )
+    assert keys == store_keys == ["old-empty", "old-report", "unknown-age"]
 
 
 def test_progress_refreshed_at_suppresses_within_window_and_retriggers_after(

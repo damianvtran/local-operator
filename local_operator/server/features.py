@@ -57,6 +57,7 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "operator_setup",
         # Browser OAuth needs a local owner turn, which the phone relay cannot supply.
         "native_plugins",
+        "gcloud_chat_setup",
         # Same class: the relay's `/api/projects*` surface has no per-session
         # reverse lookup (`GET /v1/desktop/sessions/{id}/projects` lives only in
         # routes/desktop_projects.py), so a phone told it may ask would 404.
@@ -75,6 +76,9 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # The phone relay does not expose `POST /v1/desktop/attachments`, so
         # digest-staged image uploads on `PromptImage` are desktop-only.
         "image_refs",
+        # Team auto-import is a local preference on the desktop Radient route.
+        "org_team_subscription",
+        "org_auto_sync",
     }
 )
 
@@ -108,6 +112,8 @@ def static_feature_flags() -> dict[str, Any]:
     """
     return {
         "auth": 1,
+        "org_team_subscription": 1,
+        "org_auto_sync": 1,
         # Multipart image staging via `POST /v1/desktop/attachments` (`kind="image"`)
         # paired with digest-only `PromptImage` references on `POST /messages`.
         "image_refs": 1,
@@ -120,6 +126,9 @@ def static_feature_flags() -> dict[str, Any]:
         # Native owner-turn setup and correlated browser handoff. Clients must
         # still check the session's local owner provenance before showing a CTA.
         "native_plugins": 1,
+        # The editable Cloud CLI setup draft has its own local-owner guide pin.
+        # A daemon that supports native mail alone must not advertise this CTA.
+        "gcloud_chat_setup": 1,
         # 2 narrows the messages endpoint's slash policy: it now accepts a
         # message that merely BEGINS with a command word (`/mcp logout
         # seems to cause a crash` is prose), while a text that as a whole
@@ -263,6 +272,9 @@ def static_feature_flags() -> dict[str, Any]:
         # tag catalogue, so a backend with the catalogue and without
         # auto-tagging still shows tags and simply never tags a fork itself.
         "session_tags_auto_tag": 1,
+        # A side snapshot must never degrade to an ordinary, visible fork.
+        # Older clients can still use off-record asides unchanged.
+        "side_conversations": 1,
         # A catalogue that can be asked for ONE scope at a time, resumed
         # by an opaque cursor, and counted per group: the
         # `scope_kind`/`scope_name`/`cursor`/`with_counts` parameters on
@@ -632,6 +644,12 @@ def static_feature_flags() -> dict[str, Any]:
         # desktop facing an older core keeps drawing the agent glyph instead of
         # 404-probing a route that does not exist.
         "team_bridge_endpoint_avatar": 1,
+        # `/v1/desktop/team-bridge/crossing/*` (RFC §5.1/§5.3): cross-tenant
+        # shared channel requests, channels, per-org agent governance policies,
+        # own-org member administration, disconnect, and human-only outbound /
+        # inbound approval queues. Its own key so a desktop facing an older
+        # core never 404-probes Crossing routes.
+        "team_bridge_crossing": 1,
         # Session code memory: GET/POST/PATCH/DELETE on
         # `/v1/desktop/sessions/{id}/variables`, reading and writing a
         # session's LIVE eval-kernel namespace by session id. Its OWN key
@@ -1301,6 +1319,9 @@ def static_feature_flags() -> dict[str, Any]:
         # transcription route is untouched by all of this and remains the
         # ungated path for a client that has it.
         "stt": 1,
+        # Opt-in composer takes can transfer opaque receipts via Prompt.
+        # Do not bump stt: existing clients parse the generic rung list strictly.
+        "stt_receipts": 1,
         # THE VOICING SURFACE: `GET /v1/tts/paths` (the synthesis availability
         # report) and the `voice_descriptor` block the speak-aloud route sends
         # to the hub. A SEPARATE key from `stt` rather than a bump of it: the

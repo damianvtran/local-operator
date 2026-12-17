@@ -22,6 +22,7 @@ and it will instead ask the broker, with this layer unchanged.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import os
 import sqlite3
@@ -46,12 +47,14 @@ from local_operator.secrets.crypto import (
 from local_operator.secrets.errors import (
     IncompatibleStore,
     InvalidSecretName,
+    SecretChanged,
     SecretCorrupt,
     SecretExists,
     SecretNotFound,
     SecretStoreError,
     StaleKeyEpoch,
 )
+from local_operator.secrets.inspect import InspectReport, inspect_bytes
 from local_operator.secrets.keys import (
     FILE_MODE,
     check_mode,
@@ -276,6 +279,15 @@ class SecretRecord:
     updated_at: float
     last_used_at: float | None
     origin: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SecretDeleteTarget:
+    """Host-held identity of one approved record version, never its value."""
+
+    name: str
+    record_id: str
+    nonce: bytes
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -801,6 +813,28 @@ class SecretStore:
         an agent through the tool — is in, so the reserved prefix is refused
         by default rather than only when someone remembers to ask.
         """
+        return self._insert(
+            name,
+            value,
+            description=description,
+            kind=kind,
+            role=role,
+            session_id=session_id,
+            origin=origin,
+        )
+
+    def _insert(
+        self,
+        name: str,
+        value: bytes,
+        *,
+        description: str,
+        role: str,
+        kind: str = "string",
+        session_id: str | None = None,
+        origin: dict[str, Any] | None = None,
+        before_commit: Callable[[str], None] | None = None,
+    ) -> SecretRecord:
         canonical = validate_name(name)
         _validate_role(canonical, role)
         description = _validate_description(description)
@@ -858,9 +892,14 @@ class SecretStore:
                     session_id=session_id,
                     pid=os.getpid(),
                 )
+                # A staging caller needs the store-minted ID before COMMIT can
+                # take effect, not from a return that might fail after COMMIT.
+                if before_commit is not None:
+                    before_commit(record_id)
                 connection.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             generation_written = generation
         self._restrict_modes()
@@ -1123,6 +1162,53 @@ class SecretStore:
         fingerprint = value_fingerprint(self._master_key, value) if with_fingerprint else ""
         return record, len(value), fingerprint
 
+    def inspect_value(
+        self,
+        name: str,
+        *,
+        fmt: str = "auto",
+        with_fingerprint: bool = False,
+        role: str = "agent",
+        session_id: str | None = None,
+    ) -> tuple[SecretRecord, InspectReport, str]:
+        """Inspect a stored secret's structure without exposing raw bytes.
+
+        Follows the same security invariants as :meth:`describe_identity`:
+
+        * Enforces ``_validate_role`` so ``LOP_PROVIDER_*`` secrets are refused
+          under the default ``role="agent"``.
+        * Decrypts inside this method, computes the value-free
+          :class:`InspectReport` and optional keyed fingerprint, and never
+          returns raw plaintext bytes to callers.
+        * Appends an ``inspect`` audit row (``shape`` or ``shape+fingerprint``)
+          without moving ``last_used_at``, because inspecting structure does not
+          hand the value to a consumer.
+        """
+        canonical = validate_name(name)
+        _validate_role(canonical, role)
+        now = time.time()
+        outcome = "shape+fingerprint" if with_fingerprint else "shape"
+        with closing(self._open(for_write=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                record, value = self._decode(self._row_for(connection, canonical))
+                audit.append(
+                    connection,
+                    event="inspect",
+                    ts=now,
+                    outcome=outcome,
+                    secret_id=record.record_id,
+                    session_id=session_id,
+                    pid=os.getpid(),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        report = inspect_bytes(value, fmt=fmt)
+        fingerprint = value_fingerprint(self._master_key, value) if with_fingerprint else ""
+        return record, report, fingerprint
+
     def note_reveal(self, name: str, *, role: str = "agent", session_id: str | None = None) -> None:
         """Append the audit row for a reveal whose bytes are about to be printed.
 
@@ -1343,10 +1429,61 @@ class SecretStore:
                 raise
         return removed
 
+    def _delete_staged_delegation(self, name: str, record_id: str, value: bytes) -> None:
+        """Erase only our exact staged signer; rotation changes its seal, not its identity."""
+        canonical = validate_name(name)
+        _validate_role(canonical, "delegation")
+        index = name_index(self._master_key, canonical)
+        with closing(self._open(for_write=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._guard_key_epoch(connection)
+                row = connection.execute(
+                    f"SELECT {_RECORD_COLUMNS} FROM secrets WHERE id = ? AND name_index = ?",
+                    (record_id, index),
+                ).fetchone()
+                if row is not None:
+                    record, saved = self._decode(row)
+                    # The ID excludes delete/recreate. The sealed name and
+                    # value also exclude a replacement of the same record.
+                    if record.name == canonical and hmac.compare_digest(saved, value):
+                        connection.execute("DELETE FROM secrets WHERE id = ?", (record_id,))
+                        audit.append(
+                            connection,
+                            event="delete",
+                            ts=time.time(),
+                            outcome="ok",
+                            secret_id=record_id,
+                            pid=os.getpid(),
+                        )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def prepare_delete(self, name: str) -> SecretDeleteTarget:
+        """Pin the canonical name to the exact version about to be shown for approval."""
+        canonical = validate_name(name)
+        _validate_role(canonical, "agent")
+        with closing(self._open(for_write=False)) as connection:
+            row = self._row_for(connection, canonical)
+            record, _ = self._decode(row)
+            return SecretDeleteTarget(record.name, record.record_id, bytes(row[4]))
+
     def delete(
-        self, name: str, *, role: str = "agent", session_id: str | None = None
+        self,
+        name: str,
+        *,
+        role: str = "agent",
+        session_id: str | None = None,
+        expected: SecretDeleteTarget | None = None,
     ) -> SecretRecord:
         """Remove a secret, returning what was removed.
+
+        With ``expected``, check the approved identity and update revision under
+        the same write lock as the DELETE. Re-reading outside this transaction
+        would leave a race where another session could replace the credential.
 
         ``role`` re-asserts the namespace rule here too, and this is the
         destructive half of the boundary: a delete is unrecoverable (the
@@ -1363,7 +1500,15 @@ class SecretStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 self._guard_key_epoch(connection)
-                record, _ = self._decode(self._row_for(connection, canonical))
+                row = self._row_for(connection, canonical)
+                record, _ = self._decode(row)
+                # Re-sealing uses a fresh nonce, including a same-name update
+                # at the same clock tick. Retrieval does not change the nonce.
+                if (
+                    expected is not None
+                    and SecretDeleteTarget(record.name, record.record_id, bytes(row[4])) != expected
+                ):
+                    raise SecretChanged("The saved credential changed while awaiting approval.")
                 connection.execute("DELETE FROM secrets WHERE id = ?", (record.record_id,))
                 audit.append(
                     connection,

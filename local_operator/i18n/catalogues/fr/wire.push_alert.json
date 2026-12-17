@@ -1,3 +1,12 @@
 {
-  "wire.push_alert.attention_count": "{total, plural, one {{count} conversation vous attend} many {{count} de conversations vous attendent} other {{count} conversations vous attendent}}"
+  "wire.push_alert.attention_count": "{total, plural, one {{count} conversation vous attend} many {{count} de conversations vous attendent} other {{count} conversations vous attendent}}",
+  "wire.push_alert.body_approval_detail": "Approbation requise : {detail}",
+  "wire.push_alert.body_approval_empty": "Approbation requise. Ouvrez pour vérifier et autoriser.",
+  "wire.push_alert.body_ask_detail": "Question en attente : {detail}",
+  "wire.push_alert.body_ask_empty": "Question en attente. Ouvrez pour répondre.",
+  "wire.push_alert.body_error_detail": "Erreur : {detail}",
+  "wire.push_alert.body_error_empty": "Arrêt sur erreur. Ouvrez pour examiner ou réessayer.",
+  "wire.push_alert.body_urgent_detail": "Urgent : {detail}",
+  "wire.push_alert.body_urgent_empty": "Mise à jour urgente. Ouvrez pour consulter.",
+  "wire.push_alert.body_urgent_private": "Mise à jour urgente d’un agent"
 }

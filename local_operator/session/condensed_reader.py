@@ -43,8 +43,10 @@ CONSTRAINTS & INVARIANTS:
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal, Mapping, Sequence
@@ -122,6 +124,20 @@ _COALESCE_GAP_BYTES = 8 * 1024
 #: and large pre-expanded segments so a multi-thousand-row unsettled turn does
 #: not pread and strip rows that cannot fit within ``max_wire_bytes``.
 _RAW_RUN_BATCH_ROWS: Final = 256
+#: Custom ``type:"message"`` cards whose adjacent ts-only re-append may be
+#: witnessed and skipped by :func:`_witness_adjacent_replay_hole`. Only the
+#: shape observed in the field (an inbound peer card persisted twice) is
+#: admitted; tool rows, attention markers, compaction and every other row
+#: kind keep the fail-closed ``_CompanionMismatch`` -> cold-streaming route.
+_ADJACENT_REPLAY_CUSTOM_TYPES: Final = frozenset({"peer_message"})
+#: Extra bytes a witnessed replay line may carry over its canonical twin. The
+#: two lines differ ONLY in the top-level ``ts`` value; a JSON float repr is at
+#: most 24 chars and an ISO-8601 stamp ~35, so 64 bytes covers any ts width
+#: change while refusing anything that could hide a second line or payload.
+#: This is only a read-size bound: the two lines MAY differ in length (e.g.
+#: ``1765.5`` vs ``1765.123456``) and equal lengths prove nothing; equality is
+#: always decided on the parsed objects with ``ts`` removed.
+_ADJACENT_REPLAY_SLACK_BYTES: Final = 64
 
 #: Non-paintable top-level ``type:"custom"`` markers safe to skip BEFORE
 #: ``json.loads`` during cold backward streaming. Notice ``completion_attention``,
@@ -145,6 +161,47 @@ _COLD_SKIP_CUSTOM_TYPES: tuple[bytes, ...] = (
 
 class _CompanionMismatch(Exception):
     """Raised internally when a companion byte range fails journal verification."""
+
+
+class _DeferredRedo(Exception):
+    """A deferred selection's publication witness failed while materializing.
+
+    :func:`read_condensed_page` abandons the attempt and redoes the WHOLE indexed
+    read once, eagerly, from a fresh source stat: never mixing two publications
+    or sources into one page, and never falling to cold streaming for this alone.
+    """
+
+
+class _DeferredSelectFailed(Exception):
+    """Materializing deferred runs hit an error the eager selector would have hit.
+
+    In the eager path that error happens inside ``condensed_window``'s selector,
+    which ``index_read_model._read`` turns into ``Result("corrupt")`` (or which
+    escapes to ``read_condensed_page``'s ``except Exception``): either way Path 1
+    yields no selection. This carries the same outcome to the same route.
+    """
+
+
+def _materialize_deferred(
+    deferred: index_read_model.DeferredOlderRuns,
+) -> tuple[list[CondensedRunSummary], dict[int, tuple[str, int, int]]]:
+    try:
+        return index_read_model.materialize_deferred_runs(deferred)
+    except index_read_model.DeferredWitnessLost as exc:
+        raise _DeferredRedo(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — mapped to the eager select-error route
+        raise _DeferredSelectFailed(str(exc)) from exc
+
+
+def _materialize_raw_ranges(
+    fetch: index_read_model.RawRangeFetch, lo: int, hi: int
+) -> dict[int, tuple[str, int, int]]:
+    try:
+        return fetch(lo, hi)
+    except index_read_model.DeferredWitnessLost as exc:
+        raise _DeferredRedo(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — same path as an eager range query failure
+        raise _DeferredSelectFailed(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -277,15 +334,28 @@ def _pread_entries_by_seq(
     return out
 
 
+def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> int:
+    """Measure a row exactly, encoding its potentially large payload only once.
+
+    The stripped row and its shallow copy share a read-only payload. Only that
+    object is safe to memoize by identity: the copy gains ``journal_seq`` and
+    even a later batch can stamp ``invocation_start``. Always size the current
+    envelope, replacing the one-byte JSON zero with the payload's wire size.
+    Clipping replaces the payload, so it naturally gets a fresh measurement.
+    """
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return wire_size(row)
+    return wire_size({**row, "payload": 0}) - 1 + memo.wire_size(payload)
+
+
 def _strip_and_clip_entries(
     raw_entries: Sequence[tuple[int | None, TranscriptEntry]],
     *,
     session_id: str | None,
-    supplements: bool,
-    diff_bindings: bool,
     journal_order: bool,
     clip_reason: Literal["open_frame_cap", "history_cap"] = "open_frame_cap",
-    memo: StripMemo | None = None,
+    memo: StripMemo,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]:
     """Convert raw entries to stripped, clipped desktop wire rows.
 
@@ -294,8 +364,6 @@ def _strip_and_clip_entries(
     """
     if not raw_entries:
         return [], [], []
-    binding_view = session_id if diff_bindings and session_id else None
-    strip_memo = memo or StripMemo(supplements=supplements, diff_bindings=binding_view)
     seq_by_id: dict[str, int] = {}
     sort_seq_by_id: dict[str, int] = {}
     raw_by_id: dict[str, TranscriptEntry] = {}
@@ -324,13 +392,10 @@ def _strip_and_clip_entries(
                     continue
             pending_invocation_start = True
             continue
-        stripped = strip_memo(row)
+        stripped = memo(row)
         if stripped is None:
             continue
-        # Measure size on the unmutated memoized dict before copying and adding
-        # ``journal_seq`` / ``invocation_start`` so ``StripMemo._wire_sizes``
-        # never caches a mutated dict.
-        if strip_memo.wire_size(stripped) > OPEN_FRAME_MAX_BYTES:
+        if _entry_wire_size(stripped, memo) > OPEN_FRAME_MAX_BYTES:
             out_row = dict(
                 clip_row(
                     stripped,
@@ -431,6 +496,7 @@ def _condensed_page_base_wire_bytes(
 
 def _bound_condensed_page(
     *,
+    memo: StripMemo,
     entries: Sequence[dict[str, Any]],
     raw_entries: Sequence[TranscriptEntry],
     entry_seqs: Sequence[int],
@@ -488,7 +554,7 @@ def _bound_condensed_page(
                 item_id=eid,
                 payload=row,
                 raw_entry=raw,
-                wire_bytes=wire_size(row) + 1,
+                wire_bytes=_entry_wire_size(row, memo) + 1,
                 ordinal_id=ord_id,
                 ordinal_seq=ord_seq if isinstance(ord_seq, int) else None,
                 ordinal_bytes=ord_bytes,
@@ -1189,6 +1255,142 @@ def _fetch_seq_range_from_store(
     return out
 
 
+def _witness_adjacent_replay_hole(
+    journal: Path,
+    hole_seq: int,
+    *,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: Mapping[int, tuple[str, int, int]],
+    fetch_ranges: index_read_model.RawRangeFetch | None = None,
+) -> bool:
+    """Prove ``hole_seq`` is an adjacent, ts-only re-append of the row at ``hole_seq + 1``.
+
+    WHY: the index keeps ONE ordinal per durable id (``_scan_full`` last-wins,
+    ``nodes.id`` UNIQUE), so a message persisted twice back-to-back leaves an
+    interior ``nodes`` hole at the earlier ordinal after both the full build
+    and the suffix refresh. The raw unsettled loader then raised
+    ``_CompanionMismatch`` on every tail open (and every ``before_id`` page
+    spanning the hole) and paid a cold streaming read that also re-armed an
+    index refresh which rebuilt the same hole.
+
+    The hole may be skipped only when the journal itself witnesses that the
+    hole line is the canonical row's twin. Every check must hold:
+
+    * ``hole_seq - 1`` and ``hole_seq + 1`` both have ranges from the same
+      companion publication (bounded ``h-1..h+1`` lookup, never a journal
+      scan), so the hole is a single isolated seq; a chain (triple replay)
+      leaves ``h-1`` missing too and fails. ``hole_seq == 0`` fails closed.
+    * ``[end(h-1), start(h+1))`` is exactly ONE newline-terminated line, no
+      larger than its twin plus :data:`_ADJACENT_REPLAY_SLACK_BYTES`.
+    * Both lines parse to JSON objects with the same ``id``, which the index
+      holds at ``hole_seq + 1`` (unique ``nodes.id`` / resident ``journal_rows``).
+    * Both are ``type:"message"`` custom cards in :data:`_ADJACENT_REPLAY_CUSTOM_TYPES`
+      (a non-string ``custom_type`` fails closed, never raises).
+    * Both carry a numeric top-level ``ts`` (not bool), and after popping ONLY
+      that ``ts``, canonical ``json.dumps`` of both are equal (type-strict:
+      ``1``, ``1.0`` and ``true`` serialize differently).
+
+    Anything else (distinct payload, non-adjacent duplicate, other row type,
+    corrupt/moved/truncated/blank source, out-of-bounds range) returns
+    ``False`` and the caller raises exactly as before. Note that cold streaming
+    renders BOTH physical rows; the indexed page deliberately shows the one
+    canonical row at its later ordinal.
+    """
+    h = hole_seq
+    if h <= 0 or h + 1 >= covered_rows or h in appended_entries or (h + 1) in appended_entries:
+        return False
+    if fetch_ranges is not None:
+        # A neighbour may sit beyond this batch or the cursor. Never combine
+        # an observed hole with neighbours from a newer or resident index.
+        neighbours = _materialize_raw_ranges(fetch_ranges, h - 1, h + 1)
+    else:
+        neighbours = _fetch_seq_range_from_store(
+            root,
+            sid,
+            resident_index,
+            journal,
+            h - 1,
+            h + 1,
+            covered_end=covered_end,
+            live_inode=live_inode,
+            existing_ranges={s: node_ranges[s] for s in (h - 1, h + 1) if s in node_ranges},
+        )
+    below, above = neighbours.get(h - 1), neighbours.get(h + 1)
+    if h in neighbours or below is None or above is None:
+        return False
+    canon_id, s1, e1 = above
+    e0 = below[2]
+    if resident_index is not None and resident_index.journal_rows.get(canon_id) != h + 1:
+        return False
+    hole_len = s1 - e0
+    if not (
+        0 < e0 < s1 < e1 <= min(covered_end, live_size)
+        and hole_len <= (e1 - s1) + _ADJACENT_REPLAY_SLACK_BYTES
+        and (e1 - e0) <= _MAX_INDEXED_ROW_BYTES
+    ):
+        return False
+    try:
+        # Same guards as ``_pread_entries_by_seq``: pinned inode, bounded by
+        # the live size the page already witnessed, exact-length read.
+        with journal.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            if st.st_ino != live_inode or e1 > min(st.st_size, live_size):
+                return False
+            handle.seek(e0)
+            buf = handle.read(e1 - e0)
+        if len(buf) != e1 - e0:
+            return False
+        hole_raw, canon_raw = buf[:hole_len], buf[hole_len:]
+        if not (
+            hole_raw.endswith(b"\n")
+            and hole_raw.count(b"\n") == 1
+            and canon_raw.endswith(b"\n")
+            and canon_raw.count(b"\n") == 1
+        ):
+            return False
+        hole_obj = json.loads(hole_raw.decode("utf-8"))
+        canon_obj = json.loads(canon_raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return False
+    if not (isinstance(hole_obj, dict) and isinstance(canon_obj, dict)):
+        return False
+    if hole_obj.get("id") != canon_id or canon_obj.get("id") != canon_id:
+        return False
+    payload = canon_obj.get("payload")
+    custom_type = payload.get("custom_type") if isinstance(payload, dict) else None
+    if not (
+        canon_obj.get("type") == "message"
+        and isinstance(payload, dict)
+        and payload.get("kind") == "custom"
+        # A malformed list/object ``custom_type`` is unhashable: check ``str``
+        # first so it fails closed instead of raising ``TypeError`` past
+        # ``read_condensed_page`` (which only catches ``_CompanionMismatch``).
+        and isinstance(custom_type, str)
+        and custom_type in _ADJACENT_REPLAY_CUSTOM_TYPES
+    ):
+        return False
+    # Scope is "only the journal ts differs": both lines must carry the
+    # journal's numeric ``ts``. An absent, null, string, bool or nested ``ts``
+    # is not that shape, so it fails closed to the existing route.
+    for obj in (hole_obj, canon_obj):
+        ts_val = obj.pop("ts", None)
+        if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+            return False
+    try:
+        return json.dumps(hole_obj, sort_keys=True, separators=(",", ":")) == json.dumps(
+            canon_obj, sort_keys=True, separators=(",", ":")
+        )
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _read_appended_suffix(
     journal: Path,
     *,
@@ -1412,6 +1614,8 @@ def _load_and_strip_span_bounded(
     diff_bindings: bool,
     journal_order: bool,
     strip_memo: StripMemo,
+    allow_adjacent_replay_holes: bool = False,
+    raw_ranges: index_read_model.DeferredRawRanges | None = None,
 ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int, bool, bool]:
     """Load, filter, strip, and clip rows in ``[span_lo..span_hi]`` in bounded batches.
 
@@ -1424,12 +1628,18 @@ def _load_and_strip_span_bounded(
 
     Returns ``(wire_entries, raw_entries, entry_seqs, wire_bytes, omitted_older, omitted_newer)``
     in strict chronological order.
+
+    ``allow_adjacent_replay_holes`` is passed ONLY by the Step-1 raw/unsettled
+    tail loader: there a ``nodes`` hole proven by
+    :func:`_witness_adjacent_replay_hole` is skipped (its canonical twin is
+    emitted once at the later ordinal) instead of failing the whole page to
+    cold streaming. Every other caller keeps the strict missing-range check.
     """
     if span_lo > span_hi:
         return [], [], [], 0, False, False
 
     def _entry_wire_cost(row: Mapping[str, Any]) -> int:
-        cost = wire_size(row) + 1
+        cost = _entry_wire_size(row, strip_memo) + 1
         if journal_order and isinstance(row.get("journal_seq"), int):
             cost += wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
         return cost
@@ -1441,26 +1651,34 @@ def _load_and_strip_span_bounded(
     att_starts_by_seq: dict[int, tuple[str, int]] = {}
 
     def _process_batch(
-        b_lo: int, b_hi: int
+        b_lo: int, b_hi: int, fetch_ranges: index_read_model.RawRangeFetch | None = None
     ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
-        missing = [
-            s
-            for s in range(b_lo, b_hi + 1)
-            if s < covered_rows and s not in appended_entries and s not in node_ranges
-        ]
-        if missing:
-            fetched = _fetch_seq_range_from_store(
-                root,
-                sid,
-                resident_index,
-                journal,
-                min(missing),
-                max(missing),
-                covered_end=covered_end,
-                live_inode=live_inode,
-                existing_ranges=node_ranges,
-            )
-            node_ranges.update(fetched)
+        if raw_ranges is not None and fetch_ranges is not None:
+            # The selector already read the first (newest) batch. Each older
+            # batch is visited once, in descending order. After its query, an
+            # absent seq is a real hole, not an invitation to try another store.
+            hi = min(b_hi, raw_ranges.loaded_from - 1)
+            if b_lo <= hi:
+                node_ranges.update(_materialize_raw_ranges(fetch_ranges, b_lo, hi))
+        else:
+            missing = [
+                s
+                for s in range(b_lo, b_hi + 1)
+                if s < covered_rows and s not in appended_entries and s not in node_ranges
+            ]
+            if missing:
+                fetched = _fetch_seq_range_from_store(
+                    root,
+                    sid,
+                    resident_index,
+                    journal,
+                    min(missing),
+                    max(missing),
+                    covered_end=covered_end,
+                    live_inode=live_inode,
+                    existing_ranges=node_ranges,
+                )
+                node_ranges.update(fetched)
 
         batch_ranges: dict[int, tuple[str, int, int]] = {}
         for s in range(b_lo, b_hi + 1):
@@ -1468,6 +1686,28 @@ def _load_and_strip_span_bounded(
                 continue
             rng = node_ranges.get(s)
             if rng is None:
+                if allow_adjacent_replay_holes and _witness_adjacent_replay_hole(
+                    journal,
+                    s,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_index,
+                    covered_end=covered_end,
+                    covered_rows=covered_rows,
+                    live_inode=live_inode,
+                    live_size=live_size,
+                    appended_entries=appended_entries,
+                    node_ranges=node_ranges,
+                    fetch_ranges=fetch_ranges,
+                ):
+                    # Witnessed ts-only twin of ``s + 1``: emit nothing here; the
+                    # canonical row is read at its own (later) ordinal.
+                    continue
+                if fetch_ranges is not None and resident_index is not None:
+                    # Eager reads can recover a real hole from the resident
+                    # index. Reproduce that path from scratch rather than mix
+                    # an unwitnessed repair into this span's pinned ranges.
+                    raise _DeferredRedo(f"resident recovery for missing seq {s}")
                 raise _CompanionMismatch(f"missing byte range for seq {s}")
             batch_ranges[s] = rng
 
@@ -1504,8 +1744,6 @@ def _load_and_strip_span_bounded(
         w_entries, r_entries, e_seqs = _strip_and_clip_entries(
             pairs,
             session_id=session_id,
-            supplements=supplements,
-            diff_bindings=diff_bindings,
             journal_order=journal_order,
             clip_reason="open_frame_cap",
             memo=strip_memo,
@@ -1563,15 +1801,21 @@ def _load_and_strip_span_bounded(
         acc_bytes = 0
         cur_hi = span_hi
         omitted_older = False
-        while cur_hi >= span_lo:
-            cur_lo = max(span_lo, cur_hi - _RAW_RUN_BATCH_ROWS + 1)
-            w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi)
-            chunks.append((w_e, r_e, e_sq))
-            acc_bytes += b_bytes
-            cur_hi = cur_lo - 1
-            if acc_bytes >= budget_bytes:
-                omitted_older = cur_hi >= span_lo
-                break
+        reader = (
+            index_read_model.raw_range_reader(raw_ranges.witness)
+            if raw_ranges is not None
+            else nullcontext()
+        )
+        with reader as fetch_ranges:
+            while cur_hi >= span_lo:
+                cur_lo = max(span_lo, cur_hi - _RAW_RUN_BATCH_ROWS + 1)
+                w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi, fetch_ranges)
+                chunks.append((w_e, r_e, e_sq))
+                acc_bytes += b_bytes
+                cur_hi = cur_lo - 1
+                if acc_bytes >= budget_bytes:
+                    omitted_older = cur_hi >= span_lo
+                    break
         chunks.reverse()
         out_w, out_r, out_s = _flatten(chunks)
         return out_w, out_r, out_s, acc_bytes, omitted_older, False
@@ -1672,6 +1916,23 @@ def _assemble_indexed_page(
     total_covered_rows = selection.covered_rows
     cursor_seq = selection.cursor_seq
     target_seq = selection.target_seq
+    # Deferred older runs (``condensed_window(defer_older_runs=True)``): ``runs``
+    # holds only the newest, unsettled run and the ``deferred_runs`` older ones are
+    # decoded only if Step 1 does not saturate the budget on the newest alone. Until
+    # then the newest run's LOGICAL index is ``deferred_runs`` (what the eager path
+    # calls it), and every index-sensitive decision below must use that.
+    deferred = selection.deferred_older
+    if deferred is not None and (
+        around_id is not None or selection.is_prefix or len(runs) != 1 or runs[-1].settled
+    ):
+        # The selector only defers for an exact tail/before_id read of an unsettled
+        # newest run; anything else is materialized upfront (the eager shape).
+        older_runs, older_ranges = _materialize_deferred(deferred)
+        runs = older_runs + runs
+        for k, v in older_ranges.items():
+            node_ranges.setdefault(k, v)
+        deferred = None
+    deferred_runs = len(deferred.rows) if deferred is not None else 0
 
     # Append-prefix hybrid: when the live journal has grown past the companion's
     # coverage on the same inode (<= 8 MiB), read ONLY the appended suffix and
@@ -1843,12 +2104,15 @@ def _assemble_indexed_page(
 
     # Classify each run upfront so ``cursor_seq`` upper bounds apply uniformly to
     # both settled and unsettled runs (``before_id`` is strictly exclusive).
-    run_modes: list[tuple[bool, bool, int]] = []
-    for idx, run in enumerate(runs):
+    def _run_mode(idx: int, run: CondensedRunSummary, n_runs: int) -> tuple[bool, bool, int]:
         is_mid_cut = cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq
-        is_raw_run = (not run.settled) or (force_tail_raw and idx == len(runs) - 1)
+        is_raw_run = (not run.settled) or (force_tail_raw and idx == n_runs - 1)
         hi_seq = (cursor_seq - 1) if (is_mid_cut and cursor_seq is not None) else run.last_seq
-        run_modes.append((is_raw_run, is_mid_cut, hi_seq))
+        return (is_raw_run, is_mid_cut, hi_seq)
+
+    run_modes: list[tuple[bool, bool, int]] = [
+        _run_mode(idx, run, len(runs)) for idx, run in enumerate(runs)
+    ]
 
     binding_view = session_id if diff_bindings and session_id else None
     strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
@@ -1869,7 +2133,8 @@ def _assemble_indexed_page(
     # that cannot fit alongside them.
     if around_id is None:
         raw_acc_bytes = 0
-        for idx in range(len(runs) - 1, -1, -1):
+        idx = len(runs) - 1
+        while idx >= 0:
             is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
             if not is_raw_run:
                 break
@@ -1896,15 +2161,46 @@ def _assemble_indexed_page(
                 diff_bindings=diff_bindings,
                 journal_order=journal_order,
                 strip_memo=strip_memo,
+                # Only the tail raw-run loader tolerates witnessed replay holes;
+                # settled runs, around_id, pre-expanded segments keep failing closed.
+                allow_adjacent_replay_holes=True,
+                raw_ranges=selection.raw_ranges if idx == len(runs) - 1 else None,
             )
             preloaded_raw[idx] = (w_e, r_e, e_sq)
             raw_acc_bytes += b_bytes
-            if om_older or (raw_acc_bytes >= max_wire_bytes and idx > 0):
+            # ``idx + deferred_runs`` is the LOGICAL index (the eager path's): with
+            # deferred older runs the newest sits at physical 0 but older runs DO
+            # exist, so an exact budget hit must saturate here exactly as eager does.
+            if om_older or (raw_acc_bytes >= max_wire_bytes and idx + deferred_runs > 0):
+                # Saturated: older runs are never read. Physical indices stay valid
+                # from here on: everything below only touches ``start_run_idx..``
+                # (this raw run), and ``next_before_id`` comes from the surviving
+                # items because ``batched_capped_older`` is set.
                 batched_capped_older = True
                 start_run_idx = idx
                 if e_sq:
                     lo_seq_cut = e_sq[0]
                 break
+            if deferred is not None:
+                # Not saturated: the eager path would now look at the older runs, so
+                # decode and fetch them (same publication, witnessed) and splice them
+                # in front. The newest run's Step-1 load is REUSED by shifting its
+                # physical index to the logical one; it is never loaded twice.
+                older_runs, older_ranges = _materialize_deferred(deferred)
+                if len(older_runs) != deferred_runs:
+                    raise _DeferredSelectFailed("deferred run count mismatch")
+                runs = older_runs + runs
+                for k, v in older_ranges.items():
+                    node_ranges.setdefault(k, v)
+                preloaded_raw = {k + deferred_runs: v for k, v in preloaded_raw.items()}
+                run_modes = [
+                    _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
+                ] + run_modes
+                idx += deferred_runs
+                end_run_idx = len(runs) - 1
+                deferred = None
+                deferred_runs = 0
+            idx -= 1
     else:
         for idx, run in enumerate(runs):
             is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
@@ -2266,8 +2562,6 @@ def _assemble_indexed_page(
     settled_entries, settled_raw, settled_seqs = _strip_and_clip_entries(
         settled_raw_pairs,
         session_id=session_id,
-        supplements=supplements,
-        diff_bindings=diff_bindings,
         journal_order=journal_order,
         clip_reason="open_frame_cap",
         memo=strip_memo,
@@ -2338,6 +2632,7 @@ def _assemble_indexed_page(
     # Step 4: Enforce total SSE wire-byte page budget across entries, collapsed
     # segments, journal ordinals, and inline_ui.
     bounded = _bound_condensed_page(
+        memo=strip_memo,
         entries=merged_entries,
         raw_entries=merged_raw,
         entry_seqs=ordered_seqs,
@@ -2962,16 +3257,18 @@ def read_condensed_tail_streaming(
                         ]
                         pre_capped_older = True
                 break
+    binding_view = session_id if diff_bindings and session_id else None
+    strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
     entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
         active_visible,
         session_id=session_id,
-        supplements=supplements,
-        diff_bindings=diff_bindings,
+        memo=strip_memo,
         journal_order=False,
         clip_reason="open_frame_cap",
     )
 
     bounded = _bound_condensed_page(
+        memo=strip_memo,
         entries=entries,
         raw_entries=surviving_raw,
         entry_seqs=entry_seqs,
@@ -2992,15 +3289,16 @@ def read_condensed_tail_streaming(
         # shrank the pre-capped slice below ``wire_budget``. Fall back to the
         # untrimmed visible rows and full collapsed segments for exact parity.
         pre_capped_older = False
+        strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
         entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
             full_visible_raw_pairs,
             session_id=session_id,
-            supplements=supplements,
-            diff_bindings=diff_bindings,
+            memo=strip_memo,
             journal_order=False,
             clip_reason="open_frame_cap",
         )
         bounded = _bound_condensed_page(
+            memo=strip_memo,
             entries=entries,
             raw_entries=surviving_raw,
             entry_seqs=entry_seqs,
@@ -3091,13 +3389,40 @@ def read_condensed_page(
             else CONDENSED_HISTORY_MAX_WIRE_BYTES
         )
     )
-    plain = _plain_journal_sig(session_dir)
     coords = _store_coords(session_dir)
 
-    if plain is not None and coords is not None:
+    def _indexed_attempt(defer_older_runs: bool) -> CondensedPageResult | None:
+        """Paths 1-2 from a fresh source stat; ``None`` means fall to streaming."""
+        plain = _plain_journal_sig(session_dir)
+        if plain is None or coords is None:
+            return None
         journal, live_source = plain
         root, sid = coords
         resident_idx = ti.resident(root, sid)
+
+        def _assemble(selection: index_read_model.CondensedWindowSelection) -> CondensedPageResult:
+            return _assemble_indexed_page(
+                journal,
+                root=root,
+                sid=sid,
+                resident_index=resident_idx,
+                selection=selection,
+                live_source=live_source,
+                before_id=before_id,
+                around_id=around_id,
+                limit_turns=limit_clamped,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                live=live,
+                session_id=session_id or sid,
+                journal_order=journal_order,
+                order_ids=order_ids,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                max_wire_bytes=wire_budget,
+            )
+
         # Path 1: SQLite companion (exact or append-prefix hybrid).
         selection: index_read_model.CondensedWindowSelection | None = None
         try:
@@ -3110,6 +3435,8 @@ def read_condensed_page(
                 display_mode=display_mode,
                 source=live_source,
                 prefix_ok=True,
+                defer_older_runs=defer_older_runs,
+                raw_batch_rows=_RAW_RUN_BATCH_ROWS if defer_older_runs else None,
             )
             if res.state == "ready" and isinstance(
                 res.value, index_read_model.CondensedWindowSelection
@@ -3118,8 +3445,19 @@ def read_condensed_page(
         except Exception:  # noqa: BLE001 — fall through to resident / streaming
             selection = None
 
+        if selection is not None:
+            try:
+                return _assemble(selection)
+            except _DeferredSelectFailed:
+                # The eager selector would have failed on this same error, leaving
+                # Path 1 without a selection: continue to Path 2 exactly as it would.
+                selection = None
+            except _CompanionMismatch:
+                # Corrupt or racing companion -> fall back transparently to streaming.
+                return None
+
         # Path 2: Resident in-memory TranscriptIndex.
-        if selection is None and resident_idx is not None:
+        if resident_idx is not None:
             try:
                 selection = _resident_condensed_window(
                     resident_idx,
@@ -3131,33 +3469,22 @@ def read_condensed_page(
                 )
             except Exception:  # noqa: BLE001
                 selection = None
+            if selection is not None:
+                try:
+                    return _assemble(selection)
+                except _CompanionMismatch:
+                    return None
+        return None
 
-        if selection is not None:
-            try:
-                return _assemble_indexed_page(
-                    journal,
-                    root=root,
-                    sid=sid,
-                    resident_index=resident_idx,
-                    selection=selection,
-                    live_source=live_source,
-                    before_id=before_id,
-                    around_id=around_id,
-                    limit_turns=limit_clamped,
-                    display_mode=display_mode,
-                    hide_cross_session=hide_cross_session,
-                    live=live,
-                    session_id=session_id or sid,
-                    journal_order=journal_order,
-                    order_ids=order_ids,
-                    supplements=supplements,
-                    diff_bindings=diff_bindings,
-                    inline_ui=inline_ui,
-                    max_wire_bytes=wire_budget,
-                )
-            except _CompanionMismatch:
-                # Corrupt or racing companion -> fall back transparently to streaming.
-                pass
+    try:
+        page = _indexed_attempt(defer_older_runs=True)
+    except (_DeferredRedo, index_read_model.DeferredWitnessLost):
+        # A witness moved (including at span close) or a hole needs resident
+        # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
+        # selection, i.e. exactly the pre-deferral path at a later instant.
+        page = _indexed_attempt(defer_older_runs=False)
+    if page is not None:
+        return page
 
     # Path 3: Bounded cold backward streaming fallback.
     return read_condensed_tail_streaming(

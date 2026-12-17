@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1833,10 +1834,204 @@ def test_apply_removes_the_tree_and_the_receipt_carries_the_measurements(
     assert item["category"] == "build-output" and item["outcome"] == "removed"
     assert item["evidence"]["manifests"] == ["Cargo.toml"]
     assert item["evidence"]["allocated_bytes_at_removal"] > 0
+    assert item["evidence"]["entries_removed_observed"] == 5  # three files and two directories
     assert receipt["disk_usage_before"] and receipt["disk_usage_after"]
     on_disk = json.loads(list((fx.cfg / dp.RECEIPT_DIRNAME).glob("*.json"))[0].read_text())
     assert on_disk["confirmation"] == "--yes"
     assert on_disk["items"][0]["outcome"] == "removed"
+    assert on_disk == receipt
+
+
+@pytest.mark.parametrize(
+    ("fault", "observed", "actual"),
+    [
+        ("error-before", 0, 0),
+        ("error-after", 1, 1),
+        ("interrupt-after", 1, 1),
+        ("interrupt-during", 0, 1),
+        ("missing", 3, 4),
+    ],
+)
+def test_build_output_receipt_counts_only_observed_removals(
+    fx: Fx, monkeypatch: Any, fault: str, observed: int, actual: int
+) -> None:
+    monkeypatch.setattr(dp, "default_build_probes", _bo_probes)
+    first, later = (_project(fx.root / name) for name in ("first", "later"))
+    shape, later_shape = (_shape(root, entries=2) for root in (first, later))
+    _idle(first)
+    _idle(later)
+    paths = tuple(str(root) for root in (first, later))
+    plan = dp.plan(dp.Selection(build_output=paths), fx.cfg)
+    assert [item.path for item in plan.reclaimable] == [str(shape), str(later_shape)]
+
+    unlink = os.unlink
+    calls = 0
+
+    def inject(path: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        if not Path(path).is_relative_to(shape):
+            return unlink(path, *args, **kwargs)
+        calls += 1
+        if calls == 1:
+            receipts = list((fx.cfg / dp.RECEIPT_DIRNAME).glob("*.json"))
+            pending = json.loads(receipts[0].read_text())
+            assert pending["status"] == "in-progress"
+            assert [row["outcome"] for row in pending["items"]] == ["in-flight", "planned"]
+            assert "entries_at_removal" not in pending["items"][0]["evidence"]
+            assert "entries_removed_observed" not in pending["items"][0]["evidence"]
+            if fault == "error-before":
+                raise OSError("synthetic removal error")
+            if fault in ("interrupt-during", "missing"):
+                unlink(path, *args, **kwargs)
+                if fault == "missing":
+                    raise FileNotFoundError(path)
+                raise KeyboardInterrupt
+        elif fault == "interrupt-after":
+            raise KeyboardInterrupt
+        elif fault == "error-after":
+            raise OSError("synthetic removal error")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", inject)
+    result = dp.apply(plan, fx.cfg, confirmation=dp.CONFIRMATION_YES)
+    assert result.receipt_path is not None
+    receipt = json.loads(result.receipt_path.read_text())
+    assert receipt == json.loads(json.dumps(result.payload))
+    assert receipt["finished_at"] is not None
+    item, next_item = receipt["items"]
+    assert item["evidence"]["entries_removed_observed"] == observed
+    assert 4 - (int(shape.exists()) + len(list(shape.rglob("*")))) == actual
+    if fault.startswith("interrupt"):
+        assert (result.exit_code, receipt["status"], item["outcome"]) == (
+            130,
+            "interrupted",
+            "interrupted",
+        )
+        assert item["detail"].split("; ")[1] == (
+            "removal effects observed" if observed else "no removal effects observed"
+        )
+        assert next_item["outcome"] == "planned"
+        assert len(list(later_shape.rglob("*.o"))) == 2
+    elif fault.startswith("error"):
+        assert (result.exit_code, receipt["status"], item["outcome"]) == (1, "partial", "failed")
+        assert "synthetic removal error" in item["detail"]
+        assert ("partial" in item["detail"]) is bool(observed)
+        assert next_item["outcome"] == "removed" and not later_shape.exists()
+    else:
+        assert (result.exit_code, receipt["status"], item["outcome"]) == (0, "complete", "removed")
+
+
+@pytest.mark.parametrize("boundary", ["post-item", "final"])
+def test_build_output_receipt_rename_interrupt_preserves_completed_items(
+    fx: Fx, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], boundary: str
+) -> None:
+    monkeypatch.setattr(dp, "default_build_probes", _bo_probes)
+    names = ("first", "later") if boundary == "post-item" else ("first",)
+    roots = tuple(_project(fx.root / name) for name in names)
+    shapes = tuple(_shape(root, entries=2) for root in roots)
+    for root in roots:
+        _idle(root)
+    replace = os.replace
+    hit = False
+
+    def interrupt_receipt_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal hit
+        if not hit and Path(dst).parent == fx.cfg / dp.RECEIPT_DIRNAME:
+            receipt = json.loads(Path(src).read_text())
+            status = "in-progress" if boundary == "post-item" else "complete"
+            if receipt["status"] == status and receipt["items"][0]["outcome"] == "removed":
+                assert not shapes[0].exists()  # Inject only after the real removal succeeded.
+                hit = True
+                raise KeyboardInterrupt
+        replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", interrupt_receipt_rename)
+    try:
+        code = reclaim_command(
+            _args(build_output=tuple(map(str, roots)), apply=True, yes=True, json=True)
+        )
+    except KeyboardInterrupt:
+        pytest.fail(f"interrupt at {boundary} receipt rename escaped without terminal JSON")
+    assert hit and code == 130
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["status"] == "interrupted" and receipt["finished_at"] is not None
+    assert receipt == json.loads(Path(receipt["receipt_path"]).read_text())
+    first, *later = receipt["items"]
+    assert first["outcome"] == "removed" and first["evidence"]["entries_removed_observed"] == 4
+    if boundary == "post-item":
+        assert [row["outcome"] for row in later] == ["planned"]
+        assert len(list(shapes[1].rglob("*.o"))) == 2
+
+
+@pytest.mark.parametrize("reuse_plan", [False, True])
+def test_build_output_does_not_mutate_when_the_in_flight_checkpoint_fails(
+    fx: Fx, monkeypatch: pytest.MonkeyPatch, reuse_plan: bool
+) -> None:
+    monkeypatch.setattr(dp, "default_build_probes", _bo_probes)
+    root = _project(fx.root / "checkpoint")
+    shape = _shape(root, entries=2)
+    _idle(root)
+    plan = dp.plan(dp.Selection(build_output=(str(root),)), fx.cfg)
+    assert len(plan.reclaimable) == 1
+    if reuse_plan:
+        assert dp.apply(plan, fx.cfg, confirmation=dp.CONFIRMATION_YES).exit_code == 0
+        assert plan.items[0].evidence["entries_removed_observed"] == 4
+        _shape(root, entries=2)
+        _idle(root)
+    write = dp.write_receipt_atomic
+
+    def fail_in_flight(path: Path, payload: dict[str, Any]) -> None:
+        row = payload["items"][0]
+        if payload["status"] == "intent":
+            assert row["outcome"] == "planned"
+        if row["outcome"] in ("planned", "in-flight"):
+            assert "entries_removed_observed" not in row["evidence"]
+            assert "entries_at_removal" not in row["evidence"]
+        if row["outcome"] == "in-flight":
+            raise OSError(errno.ENOSPC, "synthetic checkpoint error")
+        write(path, payload)
+
+    monkeypatch.setattr(dp, "write_receipt_atomic", fail_in_flight)
+    result = dp.apply(plan, fx.cfg, confirmation=dp.CONFIRMATION_YES)
+    assert (result.exit_code, result.payload["status"]) == (1, "partial")
+    assert result.receipt_path is not None
+    receipt = json.loads(result.receipt_path.read_text())
+    assert receipt == json.loads(json.dumps(result.payload))
+    assert receipt["items"][0]["outcome"] == "failed"
+    assert receipt["items"][0]["evidence"]["entries_removed_observed"] == 0
+    assert any("synthetic checkpoint error" in warning for warning in receipt["receipt_warnings"])
+    assert len(list(shape.rglob("*.o"))) == 2
+
+
+def test_a_tree_that_went_fresh_during_the_in_flight_checkpoint_is_skipped(
+    fx: Fx, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dp, "default_build_probes", _bo_probes)
+    root = _project(fx.root / "checkpoint-fresh")
+    shape = _shape(root, entries=2)
+    _idle(root)
+    rebuilt = shape / "debug" / "obj0.o"
+    replace = os.replace
+    hit = False
+
+    def rebuild_during_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal hit
+        if Path(dst).parent == fx.cfg / dp.RECEIPT_DIRNAME:
+            receipt = json.loads(Path(src).read_text())
+            if receipt["items"][0]["outcome"] == "in-flight":
+                hit = True
+                rebuilt.write_bytes(b"rebuilt while the checkpoint was being published")
+        replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", rebuild_during_rename)
+    code = reclaim_command(_args(build_output=(str(root),), apply=True, yes=True, json=True))
+    assert hit and code == 1
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["status"] == "partial"
+    assert receipt == json.loads(Path(receipt["receipt_path"]).read_text())
+    item = receipt["items"][0]
+    assert item["outcome"] == "skipped" and "recent" in item["detail"]
+    assert rebuilt.read_bytes() == b"rebuilt while the checkpoint was being published"
 
 
 def test_a_tree_that_went_fresh_between_preview_and_apply_is_skipped(fx: Fx, capsys: Any) -> None:

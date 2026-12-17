@@ -1,0 +1,9 @@
+{
+  "cli.guard_help.days": "要分析的本地询问历史天数（1-90，默认14）",
+  "cli.guard_help.diagnose_asks": "将本地询问历史与仓库、团队、智能体及技能文件关联分析，找出引发不必要审批暂停的指令",
+  "cli.guard_help.guard": "本地Radient Guard诊断（离线）",
+  "cli.guard_help.json": "以JSON格式输出完整诊断报告",
+  "cli.guard_help.max_findings": "最多显示的排序发现数（1-200，默认15）",
+  "cli.guard_help.repo": "将仓库扫描和询问关联限制在单个本地目录",
+  "cli.guard_help.team": "将询问关联和团队扫描限制在单个团队名称"
+}

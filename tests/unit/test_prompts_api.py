@@ -596,6 +596,80 @@ def test_system_md_never_lets_authorization_reach_a_destructive_step_by_implicat
     assert "Fix it and report it when the fix is reversible; ask first when it is not" in text
 
 
+def test_system_md_domain_expert_autonomy_rides_ask_arm_only() -> None:
+    """Domain-expert autonomy, passive-click brake, and zero-legwork-offload
+    guidance live inside ``{{#if has_ask}}`` so top-level ask-holding sessions
+    get them while child subagents (which never hold ``ask``) pay 0 extra wire
+    tokens."""
+    top = " ".join(render_template("system.md", {"has_ask": True, "no_ask": False}).split())
+    for phrase in (
+        "You are the domain expert",
+        "consult specialist subagents",
+        "clearly right and reversible, decide and act",
+        "never ask for a passive click",
+        "Never offload legwork",
+        "naming apps/service accounts/owners",
+        "launch interactive auth yourself and hand off only an unavoidable browser/2FA click",
+    ):
+        assert phrase in top
+
+    child = " ".join(render_template("system.md", {"has_ask": False, "no_ask": True}).split())
+    for phrase in (
+        "You are the domain expert",
+        "passive click",
+        "Never offload legwork",
+        "launch interactive auth yourself",
+    ):
+        assert phrase not in child
+
+
+def test_team_manager_preamble_carries_domain_expert_autonomy_and_zero_offload() -> None:
+    """Custom team managers skip ``manager.md``, so ``Team.manager_preamble``
+    must carry specialist-consultation, zero passive-click, and zero legwork
+    guidance directly."""
+    from datetime import datetime, timezone
+
+    from local_operator.teams import Team
+
+    team = Team(
+        id="12345678-1234-1234-1234-123456789099",
+        name="autonomy-check",
+        manager="custom-lead",
+        created_date=datetime.now(timezone.utc),
+    )
+    preamble = team.manager_preamble()
+    assert "domain experts" in preamble
+    assert "`architect`" in preamble and "`designer`" in preamble and "`scout`" in preamble
+    assert "passive-click confirmations" in preamble
+    assert "naming apps/service accounts/owners" in preamble
+    assert "legwork/manual QA" in preamble
+    assert "authorized release owner" in preamble
+    assert "no per-step asks" in preamble
+
+
+def test_system_md_release_ownership_and_irreversible_scope_ride_ask_arm_only() -> None:
+    """Concrete destructive examples, narrow trust-boundary phrasing, and
+    end-to-end reversible delivery guidance stay inside ``{{#if has_ask}}`` so
+    child subagents (``no_ask``) pay 0 extra wire bytes."""
+    top = " ".join(render_template("system.md", {"has_ask": True, "no_ask": False}).split())
+    for phrase in (
+        "(delete, stateful replace, pay, external submit)",
+        "(a missing credential, a new trust boundary)",
+        "An authorized ship, deploy, migration, or cleanup covers its reversible in-model steps",
+        "no per-step asks; stop only for unapproved destructive steps or real API/policy refusals",
+    ):
+        assert phrase in top
+
+    child = " ".join(render_template("system.md", {"has_ask": False, "no_ask": True}).split())
+    for phrase in (
+        "(delete, stateful replace, pay, external submit)",
+        "(a missing credential, a new trust boundary)",
+        "An authorized ship, deploy, migration, or cleanup covers its reversible in-model steps",
+        "no per-step asks",
+    ):
+        assert phrase not in child
+
+
 def test_compaction_summary_renders_optional_sections() -> None:
     full = render_template(
         "compaction_summary.md",
@@ -822,6 +896,11 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
     from local_operator.tools import music_tool
 
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
+    # `computer` is createIf-gated on a live companion host.json discovery
+    # record a bare CI host does not hold — presence-only stub.
+    from local_operator.computer_use import state as computer_use_state
+
+    monkeypatch.setattr(computer_use_state, "advertisable", lambda *a, **k: True)
 
     tools = create_tools(
         ToolContext(
@@ -879,6 +958,7 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
             # The music trio also needs the session's ``music_job_v1`` journal
             # door — presence-only, never called by an ordering test.
             journal_music_job=_music_journal_for_blocks,
+            journal_music_reference=_music_journal_for_blocks,
             # ``integrations`` is createIf-gated on ``ask_user`` (above), the
             # session's consent seam, and a Team Integrations client door (or a
             # persisted bridge login a bare CI host does not hold) — both
@@ -2032,7 +2112,8 @@ def test_tail_splits_into_sections_built_by_the_real_renderer() -> None:
     cases: list[tuple[dict[str, Any], set[str]]] = [
         ({}, {"knowledge"}),
         ({"goal": "ship it"}, {"knowledge", "goal"}),
-        ({"team_brief": "brief"}, {"knowledge", "team"}),
+        ({"team_brief": "brief"}, {"knowledge", "team", "coordination"}),
+        ({"coordinator": True}, {"knowledge", "coordination"}),
         ({"agent_brief": "role"}, {"knowledge", "agent"}),
         ({"interactive": True, "channel": CHANNEL_NONE}, {"knowledge", "interactivity"}),
         ({"credentials": ["FOO"]}, {"knowledge", "credentials"}),
@@ -2049,10 +2130,10 @@ def test_tail_splits_into_sections_built_by_the_real_renderer() -> None:
             {"open_asks": "<open-asks>\n- a-1\n</open-asks>", "credentials": ["FOO"]},
             {"knowledge", "open_asks", "credentials"},
         ),
-        ({"goal": "ship it", "team_brief": "brief"}, {"knowledge", "goal", "team"}),
+        ({"goal": "ship it", "team_brief": "brief"}, {"knowledge", "goal", "team", "coordination"}),
         (
             {"team_brief": "brief", "interactive": True, "channel": CHANNEL_NONE},
-            {"knowledge", "team", "interactivity"},
+            {"knowledge", "team", "coordination", "interactivity"},
         ),
         (
             {"interactive": True, "channel": CHANNEL_NONE, "credentials": ["FOO"]},
@@ -2073,6 +2154,7 @@ def test_tail_splits_into_sections_built_by_the_real_renderer() -> None:
                 "goal",
                 "team",
                 "agent",
+                "coordination",
                 "interactivity",
                 "open_asks",
                 "credentials",
@@ -2124,7 +2206,7 @@ def test_the_knowledge_argument_splits_into_its_own_pieces() -> None:
         TOOLS, "\n\n".join([listing, catalogue, recs]), ENV, DATE, team_brief="brief"
     )[3]
     sections = split_tail_sections(tail)
-    assert set(sections) == {"knowledge", "mcps", "recs", "team"}
+    assert set(sections) == {"knowledge", "mcps", "recs", "team", "coordination"}
     assert sections["knowledge"] == listing
     assert sections["mcps"] == catalogue
     assert sections["recs"] == recs
@@ -2369,6 +2451,53 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     assert "healthy checks, progress. Nothing actionable means `no_reply`." in bare
 
 
+def test_background_job_completion_guidance_is_gated_on_wait_tool() -> None:
+    """Spec §2.3: model-facing job-completion clarification renders ONLY when
+    the session holds ``wait`` (never describing ``wait`` to roles lacking it)."""
+    guidance = (
+        "Starting a required job is not finishing it. Do other independent work, "
+        "then wait for its result and verify it before answering. If the user "
+        "asked only to start the job, report the job ID instead."
+    )
+
+    def _tools_region_defects(head: str) -> list[str]:
+        end_marker = "### Resources" if "### Resources" in head else "### Deciding and asking"
+        region = head[head.index("## Tools") : head.index(end_marker)]
+        defects: list[str] = []
+        for line in region.splitlines():
+            if "  " in line or line.startswith(" ") or line.endswith(" "):
+                defects.append(f"spacing: {line!r}")
+            if glued := _GLUED_JOIN.search(line):
+                defects.append(f"glued at {glued.start()}: {line!r}")
+        return defects
+
+    for tools_with_wait in (
+        ["wait"],
+        ["jobs", "wait"],
+        ["bash", "jobs", "wait"],
+        ["task", "wait"],
+        ["read", "eval", "wait"],
+    ):
+        head = _gated_blocks(tools_with_wait)[0]
+        assert guidance in head, tools_with_wait
+        assert _tools_region_defects(head) == [], tools_with_wait
+
+    # Deferred ``wait`` still counts as held.
+    deferred_head = _gated_blocks(["read", "bash", "wait"], deferred_tools=("wait",))[0]
+    assert guidance in deferred_head
+
+    # Roles lacking ``wait`` (including ``jobs``-only or ``bash``-only) omit it.
+    for tools_without_wait in (
+        ["read", "bash"],
+        ["read", "bash", "jobs"],
+        ["read", "grep"],
+        ["mcp__bd_search"],
+    ):
+        head = _gated_blocks(tools_without_wait)[0]
+        assert guidance not in head, tools_without_wait
+        assert _tools_region_defects(head) == [], tools_without_wait
+
+
 # ---------------------------------------------------------------------------
 # Operator-gated items must never be parked silently
 #
@@ -2441,8 +2570,10 @@ def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bo
         },
     )
     todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
-    assert "use `todo` only for complex multi-phase work" in todo
-    assert "never spend a solo turn on `todo` alone" in todo
+    assert "use `todo` only for 6+ items or multi-stage work" in todo
+    assert "always batch `todo` calls in the same turn as real tool work" in todo
+    assert "(never a solo `todo` turn)" in todo
+    assert "for requests with 3+ distinct requirements" not in todo
     assert "operator-only decision not yet raised with the operator" in todo
     assert "Do not repeat an unchanged decision already raised with the operator." in todo
     assert "Re-check each `block`ed item" in todo

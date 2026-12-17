@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.hub_pull",
-  "history_sha256": "6bdbf8993da83eab3dec606132abbdc4ba206fca23cd31bb3a99748b96a2b5ef",
+  "history_sha256": "73b6fcccfb25fd850aa54db66c7a82fe3ba711f92e42461764dcf3998b9714a1",
   "entries": [
     {
       "locale": "hi",
@@ -75,6 +75,151 @@
         "unresolved_blocker_major": 0,
         "first_audit_session": "9ad76a20d5e8",
         "note": "0 blocker/0 major. Checked safety meaning: approve adds new items and updates existing ones while own edits are kept or merged, never overwritten; decline changes nothing; no string implies local edits are discarded or that anything happens without consent. Placeholder/ICU parity ({org},{names},{count},#), CLDR plural arms, leading '* ' kept, no Cf/bidi controls, copy_scan 0 findings. Same model family as translator and first auditor (claude-opus-5-5): disclosed."
+      }
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.hub_pull",
+      "source_sha256": "1d0b5af1a4d8dde721153136ec14170f9937f2f088eb37dc57d3b74d5993daed",
+      "context_sha256": "3c58cf3afda2f7e1449d9f7cb282c4c7772e421afb5319718c523148df241555",
+      "target_sha256": "44f86ee3f1f1e8ded4d347521fdcbe74614deaf3b285d5ab57aa558c6bb0ce1d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.2-sol",
+        "session": "2aaf5caf4cdd",
+        "date": "2026-12-10"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.2-sol",
+        "session": "d0ae2b92110f",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "finding_detail": "0 blocker, 0 major, 0 minor, 0 nit; applicable Wave 1 findings resolved",
+        "finding_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "translator_session": "2aaf5caf4cdd",
+        "scope": "First independent safety-copy auditor, Wave 2 delta: wire.hub_pull.team_subscription.ask.title. Retained Wave 1 for byte-identical text. Not the second independent safety audit."
+      },
+      "status": "passed",
+      "note": "First auditor verified the corrected TUI at 40×24 with Radient visible. Separate safety auditor passed these exact bytes. Arbitrary-length names and native RTL shaping were not verified.",
+      "findings": [],
+      "second_audit": {
+        "agent": "i18n-auditor",
+        "session": "679d766e6038",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-10",
+        "fallback": "none",
+        "status": "passed",
+        "scope": "Three subscription consent keys and the unchanged decline pair on the final catalogue hashes.",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "first_audit_session": "d0ae2b92110f",
+        "note": "Organization first; assent covers only auto-adding newly shared teams here; decline makes no change. Semantic and formatter checks, not a second visual capture."
+      }
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.hub_pull",
+      "source_sha256": "1efeac81bf961f09527bb79a6fe079949844cde872dd5aa70547900724016719",
+      "context_sha256": "8cc7a040cf4c974ab487bdf6314cf91985f1019591819202f8771b3152dc0d20",
+      "target_sha256": "fb828f068a13d9df18113b042c49e6da84a2b9be5c8cb14e44d3b4a7afb913a9",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "session": "73ccb95d57d8",
+        "job": "c8e514f86f36",
+        "date": "2026-12-16",
+        "fallback": "none reported",
+        "provenance": "Identity for the single changed message supplied by the manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "session": "aa840b37f2f1",
+        "date": "2026-12-16",
+        "fallback": "none reported",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "finding_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "translator_session": "73ccb95d57d8",
+        "scope": "First independent safety copy audit of wire.hub_pull.ask.new and its English context. No authorship or translation edits."
+      },
+      "status": "passed",
+      "note": "Manual pull adds items and keeps them updated; automated downloads are a separate opt-in for updates. Both independent safety audits passed. Compact TUI truncation predates this delta.",
+      "findings": [],
+      "base": "ac19c079ad51c2cb55fed953b2fa3a398b1b8d5a",
+      "keys_audited": [
+        "wire.hub_pull.ask.new"
+      ],
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5",
+      "prior_history_sha256": "8c62f801935f8e6e2efe2b02abc7c54c2997b02f93d8cbb997d71f2f1a3d76c5",
+      "evidence": {
+        "scope": "Exactly one changed line per file. Other 12 messages byte-identical to the prior audited catalogue. No explicit cell or character cap.",
+        "semantics": "जोड़ा जाएगा और अपडेट होता रहेगा and जोड़े जाएँगे और अपडेट होते रहेंगे preserve both steps with natural number agreement. Standard nukta and vowel marks; count follows Hindi one/other.",
+        "runtime": {
+          "categories_exercised": [
+            "one",
+            "other"
+          ],
+          "counts": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            11,
+            12,
+            20,
+            21,
+            22,
+            25,
+            101,
+            111,
+            1000000,
+            1.5
+          ],
+          "args": {
+            "count": "plural",
+            "names": "simple"
+          },
+          "preview": "ask_question: zero omits the line, 1/2/3 and 10 (8 shown + 2 more) keep the count and original agent/skill/team labels. Reject controls: renamed names, missing #, bidi mark, malformed brace."
+        },
+        "fit": {
+          "single_item_cells": 45,
+          "surface": "Synthetic Radient / agent Atlas in OperatorApp queued AskPickerScreen. Full line at 100x30 and after Ctrl+E at 80x24. Initial 80x24 frame truncated before and after. No native terminal shaping claim."
+        }
+      },
+      "second_audit": {
+        "agent": "i18n-auditor",
+        "session": "9836328a5431",
+        "job": "7edc5d7e7258",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-16",
+        "fallback": "none reported",
+        "status": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "first_audit_session": "aa840b37f2f1",
+        "source_sha256": "1efeac81bf961f09527bb79a6fe079949844cde872dd5aa70547900724016719",
+        "scope": "Manager-relayed independent safety audit of all 13 wire.hub_pull keys in seven locales. 240 plural renders and all eight consent previews passed, wraps at 32/40/80; Urdu logical order and punctuation checked. No native terminal shaping claim."
       }
     }
   ]

@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from local_operator import sdk
 from local_operator.atomic_files import (
@@ -66,10 +66,6 @@ from local_operator.atomic_files import (
     unique_temp,
 )
 from local_operator.evaluation.adapters.api import bound_screen_frame
-from local_operator.evaluation.completion_verifier import (
-    INSPECT_OUTPUT_CHARS,
-    obvious_write,
-)
 from local_operator.evaluation.desktop_mcp import (
     ASK_USER_TOOL,
     DEFAULT_SERVICE_PREFIX,
@@ -88,8 +84,10 @@ from local_operator.evaluation.desktop_mcp import (
 )
 from local_operator.evaluation.receipts import CappedAllowance
 from local_operator.harness.completion_gate import (
+    build_warm_audit_tool_nudge_prompt,
     build_warm_completion_audit_prompt,
     detect_self_reported_caveats,
+    should_run_warm_audit_tool_nudge,
     should_run_warm_completion_audit,
 )
 from local_operator.harness.request_admission import (
@@ -99,16 +97,12 @@ from local_operator.harness.request_admission import (
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
-    AgentTool,
     CompactionEndEvent,
     ImageContent,
     MessageEndEvent,
-    TextContent,
     ToolExecutionEndEvent,
-    ToolResult,
 )
 from local_operator.harness.verifier import (
-    NOT_DISPATCHED_DETAIL,
     VerifierLimits,
     build_verdict_challenge,
     unmet_requirements,
@@ -116,6 +110,10 @@ from local_operator.harness.verifier import (
 from local_operator.harness.verifier_evidence import (
     VerifierEvidence,
     VerifierEvidenceItem,
+)
+from local_operator.harness.verifier_tools import (
+    VERIFIER_SHELL_SAFE_INHERIT_VARS,
+    build_local_verifier_inspector,
 )
 from local_operator.headless_print import printable_event
 from local_operator.mcp.tool_bridge import create_mcp_tool_name
@@ -135,8 +133,6 @@ from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
 from local_operator.tools.shell_env import (
     MODE_ALLOWLIST,
-    ShellEnvironmentPolicy,
-    child_environment,
     is_credential_shaped,
     provider_credential_names,
 )
@@ -147,10 +143,11 @@ from local_operator.tools.shell_env import (
 #: ``task``, ``jobs``, ``wait``, ``agent``, ``hub``, ``team``,
 #: ``web_search``, ``web_read``, ``web_fetch``, ``browser``, ``bridge``,
 #: ``network``, ``sessions``, ``send``, ``wake``, ``monitor``, ``notify``,
-#: ``ask``, and ``ask_withdraw``. Retaining ``todo`` lets multi-step planning
-#: models track discrete requirements across complex workflows without hurting
-#: models that omit it. Persistent daemons use ``mcp__desktop_start_service``
-#: and long commands run synchronously via ``bash(timeout=...)``.
+#: ``ask``, ``ask_withdraw``, and ``todo`` (headless single-task workers have
+#: no interactive todo panel, and omitting ``todo`` strips both its JSON schema
+#: and system-prompt todo block while preventing solo ``todo`` turn churn).
+#: Persistent daemons use ``mcp__desktop_start_service`` and long commands run
+#: synchronously via ``bash(timeout=...)``.
 GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "read",
     "write",
@@ -159,12 +156,15 @@ GUEST_WORKER_NATIVE_TOOLS: tuple[str, ...] = (
     "grep",
     "bash",
     "eval",
-    "todo",
 )
 
 #: Per-server MCP client request timeout (milliseconds). Sized above the 300 s
 #: ``ask_user`` default so the MCP client never cuts a legitimate user reply.
 DESKTOP_MCP_TIMEOUT_MS = 360_000
+
+#: Default Critic v5 limits for guest-worker completion verification.
+DEFAULT_VERIFIER_MAX_COMMANDS = 5
+DEFAULT_VERIFIER_WALL_S = 135.0
 
 #: Minimum remaining wall-clock budget (seconds) required to start another
 #: completion verification round.
@@ -194,11 +194,20 @@ WALL_ABORT_GRACE_S = 30.0
 #: or X11 display never stalls a wall-timeout exit past host kill thresholds.
 TEARDOWN_STEP_TIMEOUT_S = 20.0
 
-#: Soft wrap-up steering lead time (seconds before ``wall_s``) and minimum wall
-#: budget required to arm it.
+#: Soft wrap-up steering lead times (seconds before ``wall_s``) and minimum wall
+#: budgets required to arm them. The convergence nudge fires 6 minutes before
+#: timeout on long episodes so remaining work wraps up and deliverables are
+#: verified on disk before the final 3-minute flush steer.
+CONVERGENCE_STEER_LEAD_S = 360.0
+MIN_WALL_FOR_CONVERGENCE_STEER_S = 1200.0
 WRAPUP_STEER_LEAD_S = 180.0
 MIN_WALL_FOR_WRAPUP_STEER_S = 300.0
 
+_CONVERGENCE_STEER_PROMPT = (
+    "Time check (~6 min left): if close to timeout, start wrapping up remaining "
+    "work, render/save every deliverable to its exact target path, and verify "
+    "all requirements on the saved state."
+)
 _WRAPUP_STEER_PROMPT = (
     "Approaching time limit (~3 min left): immediately save/flush all open "
     "deliverables to disk, verify persisted state, and conclude cleanly."
@@ -316,29 +325,7 @@ _DESKTOP_MCP_PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
 
 #: Safe desktop and shell environment variables allowed into model ``bash``/``eval``
 #: and verifier inspection child processes (strictly excluding provider API keys).
-_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = (
-    "DISPLAY",
-    "XAUTHORITY",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "WAYLAND_DISPLAY",
-    "XDG_SESSION_TYPE",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "TERM",
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-)
-
-#: Bounds for the verifier's read-only local ``inspect_target`` host tool.
-_VERIFIER_INSPECT_DEFAULT_TIMEOUT_S = 15
-_VERIFIER_INSPECT_MAX_TIMEOUT_S = 30
-_VERIFIER_INSPECT_MAX_COMMAND_CHARS = 8192
-_VERIFIER_INSPECT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
+_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = VERIFIER_SHELL_SAFE_INHERIT_VARS
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Use "_AUTH" rather than "AUTH" so XAUTHORITY is never misclassified as a secret.
@@ -381,15 +368,22 @@ class GuestWorkerConfig(BaseModel):
     allow_ambient: bool = True
     wall_s: float = Field(default=3600.0, gt=0.0)
     max_usd: float | None = Field(default=None, gt=0.0)
-    verifier_rounds: int = Field(default=1, ge=0, le=2)
-    warm_audit_rounds: int = Field(default=1, ge=0, le=2)
+    verifier_rounds: int = Field(default=0, ge=0, le=2)
+    warm_audit_rounds: int = Field(default=0, ge=0, le=2)
+    completion_verification: Literal["off", "auto", "on"] = "auto"
+    completion_verification_strategy: Literal["verified", "deterministic", "finisher", "critic"] = (
+        "deterministic"
+    )
+    finisher_max_requests: int = Field(default=12, ge=1)
+    finisher_wall_s: float = Field(default=180.0, gt=0.0)
     warm_audit_only_on_caveats: bool = False
-    warm_audit_max_requests: int = Field(default=6, ge=1, le=24)
-    warm_audit_clean_max_requests: int = Field(default=4, ge=1, le=24)
+    warm_audit_require_tool_check: bool = True
+    warm_audit_max_requests: int = Field(default=14, ge=1, le=24)
+    warm_audit_clean_max_requests: int = Field(default=10, ge=1, le=24)
     verifier_challenge_on_inconclusive: bool = False
-    verifier_max_commands: int = Field(default=3, ge=1)
-    verifier_wall_s: float = Field(default=300.0, gt=0.0)
-    verifier_reasoning_effort: str | None = Field(default=None)
+    verifier_max_commands: int = Field(default=DEFAULT_VERIFIER_MAX_COMMANDS, ge=1)
+    verifier_wall_s: float = Field(default=DEFAULT_VERIFIER_WALL_S, gt=0.0)
+    verifier_reasoning_effort: str | None = Field(default="adaptive")
     verifier_repair_max_requests: int | None = Field(default=18, ge=1)
     subagent_max_requests: int | None = Field(default=20, ge=1)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
@@ -433,6 +427,7 @@ class GuestWorkerConfig(BaseModel):
     @field_validator(
         "wall_s",
         "verifier_wall_s",
+        "finisher_wall_s",
         "settle_s",
         "mcp_ready_timeout_s",
         "recoverable_retry_backoff_s",
@@ -494,22 +489,30 @@ class GuestWorkerConfig(BaseModel):
         stripped = value.strip()
         if not stripped or stripped.lower() == "inherit":
             return None
+        if stripped.lower() == "adaptive":
+            return "adaptive"
         return stripped
 
-    @field_validator("warm_audit_only_on_caveats", mode="before")
+    @field_validator(
+        "warm_audit_only_on_caveats",
+        "warm_audit_require_tool_check",
+        mode="before",
+    )
     @classmethod
     def _require_strict_bool(cls, value: Any) -> Any:
         if not isinstance(value, bool):
-            raise ValueError("warm_audit_only_on_caveats must be a bool")
+            raise ValueError("value must be a bool")
         return value
 
     @field_validator(
         "compaction_threshold_tokens",
         "verifier_repair_max_requests",
         "subagent_max_requests",
+        "verifier_rounds",
         "warm_audit_rounds",
         "warm_audit_max_requests",
         "warm_audit_clean_max_requests",
+        "finisher_max_requests",
         mode="before",
     )
     @classmethod
@@ -519,6 +522,19 @@ class GuestWorkerConfig(BaseModel):
         if isinstance(value, bool):
             raise ValueError("integer budget/round field must be an integer, not bool")
         return value
+
+    @model_validator(mode="after")
+    def _prevent_double_verification(self) -> "GuestWorkerConfig":
+        # When an ablation or legacy caller explicitly enables an outer
+        # verification loop (``verifier_rounds > 0`` or ``warm_audit_rounds > 0``)
+        # without explicitly opting into core ``completion_verification``, turn
+        # core completion verification off so the episode never runs multiple
+        # verifiers back to back (or inside a warm-audit retry turn).
+        if (
+            self.verifier_rounds > 0 or self.warm_audit_rounds > 0
+        ) and "completion_verification" not in self.model_fields_set:
+            object.__setattr__(self, "completion_verification", "off")
+        return self
 
 
 def load_config(path: str | Path) -> GuestWorkerConfig:
@@ -844,8 +860,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     lines = [
         "You are operating directly inside the target desktop machine.",
         (
-            "You have your native local tools (read, write, edit, glob, grep, bash, eval, "
-            "todo) for direct file, shell, and Python work alongside desktop GUI MCP tools:"
+            "You have your native local tools (read, write, edit, glob, grep, bash, eval) "
+            "for direct file, shell, and Python work alongside desktop GUI MCP tools:"
         ),
         (
             f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
@@ -871,24 +887,59 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
         )
     lines.extend(
         [
+            "Operating rules:",
             (
-                "Prefer direct native file/shell/Python tools (`bash`, persistent `eval`, "
-                "`read`, `edit`) whenever they are faster and more reliable than GUI driving, "
-                "and use the desktop tools whenever GUI state or visual interaction is needed. "
-                "Combine independent shell/Python checks into one call (or persistent `eval`), "
-                "inspect multiple frames/pages via a single labeled contact-sheet grid + one "
-                "`read` rather than one-image-per-turn loops, and batch predictable GUI action "
-                "sequences in one call (avoid standalone screenshot-only turns). When layout "
-                "or spatial adjacency matters, verify it directly on the rendered view or "
-                "element coordinates rather than inferring it from raw IDs. Treat the task "
-                "below as explicit user authorization for every action it requests (including "
-                "submitting forms, confirming bookings/purchases, or updating/replacing target "
-                "files in this desktop environment). Keep scripts and printed outputs concise, "
-                "and verify every requirement on the final saved state before giving your "
-                "final answer."
+                "- **Native tools & origins:** Prefer direct native file/shell/Python tools "
+                "(`bash`, persistent `eval`, `read`, `edit`) whenever faster or more reliable "
+                "than GUI driving — including reading/parsing data, calling local app HTTP/CDP "
+                "APIs, and running one coarse script per phase (never micro-probing or writing "
+                "`pyautogui` click-loops inside `eval` when DOM/Playwright/APIs work) — while "
+                "keeping interactive web-app submissions and session cookies on the app's "
+                "original browser origin/port (never proxy a local app onto another port)."
+            ),
+            (
+                "- **In-place OOXML & visual checks:** Inspect documents/slides/videos via "
+                "`read` (`visual=true`) or `eval` `show_image`, and update existing "
+                "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
+                "template layouts, filenames, and exact source precision — edit existing XML "
+                "shapes/text/data directly and never clear slide `spTree` or redraw template "
+                "slides/native charts from scratch."
+            ),
+            (
+                "- **Spatial UI & completing flows:** For spatial UI selections (venue seating "
+                "maps, grids, itineraries), visually verify physical adjacency on the rendered "
+                "map (never assume consecutive seat numbers are adjacent) and compare all "
+                "in-budget options against every preference; complete requested bookings, "
+                "purchases, and submissions even when a site marks a selected preference "
+                "(such as seat letters) as best-effort (report any unguaranteed detail in your "
+                "summary rather than abandoning checkout), and finish requested GUI "
+                "import/save/submit dialogs rather than stopping on a preview window."
+            ),
+            (
+                "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one "
+                "concise verification pass (1 script/turn) before your final reply checking "
+                "every clause of the request and every read message/chat/memo update against "
+                "the final saved deliverables and companion reports/decks/tables/project XML "
+                "(`.docx`, `.pptx`, `.tex`, `.mlt`, `.xlsx`) to confirm zero missing sections, "
+                "exact metric match to the final data artifact, and zero residual observed "
+                "visual defects (fix any real defect instead of caveating) — only take "
+                "follow-up steps if that check uncovers a real defect or mismatch, and never "
+                "re-verify items already confirmed clean."
+            ),
+            (
+                "- **Isolated multi-item checks:** When verifying checklists or multiple "
+                "items, test each item against clean state so one failure does not contaminate "
+                "unrelated items."
             ),
         ]
     )
+    if config.ask_dir:
+        lines.append(
+            f"- **User clarification:** In this session, `{ask_tool}` is your active "
+            "user-clarification channel: clarify genuinely ambiguous, missing, or "
+            f"unavailable requirements via `{ask_tool}` instead of guessing, and do not "
+            "abandon orders over best-effort preference notices."
+        )
     if config.current_date and config.current_date.strip():
         lines.append(f"Current date: {config.current_date.strip()}")
     lines.extend(["", "Task:", config.instruction])
@@ -1215,6 +1266,86 @@ def _extract_error_text(event_or_error: AgentEndEvent | str | None) -> str:
     return err if isinstance(err, str) else ""
 
 
+def _resolve_guest_worker_terminal_outcome(
+    *,
+    status: str,
+    terminal_reason: str,
+    error_diagnostic: str | None,
+    wall_fired: bool,
+    admission_stop_reason: str | None,
+    last_agent_end: AgentEndEvent | None,
+    repair_stopped_at_budget: bool,
+    unverified_check_stopped_at_budget: bool,
+    integrity_gate_stopped_at_budget: bool,
+    visual_gate_stopped_at_budget: bool,
+    skipped_verification_stopped_at_budget: bool,
+    warm_verify_stopped_at_budget: bool,
+    warm_audit_stopped_at_budget: bool,
+) -> tuple[str, str, str | None]:
+    """Resolve terminal ``(status, terminal_reason, error_diagnostic)`` for a run.
+
+    Priority:
+    1. ``wall_fired`` -> ``("wall_timeout", "wall-timeout")``
+    2. ``admission_stop_reason`` -> ``("budget_cap", admission_stop_reason)``
+    3. ``stop_reason == "error"`` -> ``("failed", "error")`` (never masked as
+       ``status="completed"`` by any scoped-gate budget hit; note that
+       ``ScopedRequestBudgetExceeded`` emits ``stop_reason="aborted"``, never
+       ``"error"``)
+    4. Any ``*_stopped_at_budget`` flag -> ``("completed", "<gate>-request-budget")``
+    5. Any remaining unclean turn end -> ``("failed", stop_reason or "turn-error")``
+    """
+    if wall_fired:
+        return "wall_timeout", "wall-timeout", error_diagnostic
+    if admission_stop_reason is not None:
+        return "budget_cap", admission_stop_reason, error_diagnostic
+
+    last_stop_reason = _extract_stop_reason(last_agent_end)
+    # Existing post-kickoff verifier repair contract: when kickoff already
+    # succeeded and a transient upstream error occurs with zero repair requests
+    # remaining, ``_prompt_with_recovery`` intentionally marks ``repair_budget``
+    # exhausted rather than sleeping backoff or failing the episode.
+    if repair_stopped_at_budget and (
+        last_stop_reason != "error" or _is_transient_upstream_error(last_agent_end)
+    ):
+        return "completed", "repair-request-budget", error_diagnostic
+
+    budget_reason: str | None = None
+    if unverified_check_stopped_at_budget:
+        budget_reason = "unverified-check-request-budget"
+    elif integrity_gate_stopped_at_budget:
+        budget_reason = "integrity-gate-request-budget"
+    elif visual_gate_stopped_at_budget:
+        budget_reason = "visual-gate-request-budget"
+    elif skipped_verification_stopped_at_budget:
+        budget_reason = "skipped-verification-request-budget"
+    elif warm_verify_stopped_at_budget:
+        budget_reason = "warm-verify-request-budget"
+    elif warm_audit_stopped_at_budget:
+        budget_reason = "warm-audit-request-budget"
+
+    if last_stop_reason == "error" or (
+        budget_reason is None and not _turn_ended_cleanly(last_agent_end)
+    ):
+        failed_reason = last_stop_reason or "turn-error"
+        resolved_error = error_diagnostic
+        if resolved_error is None:
+            turn_err = _extract_error_text(last_agent_end).strip()
+            if not turn_err:
+                for msg in reversed(getattr(last_agent_end, "messages", None) or ()):
+                    if getattr(msg, "role", None) == "assistant":
+                        msg_err = getattr(msg, "error_message", None) or getattr(msg, "error", None)
+                        if isinstance(msg_err, str) and msg_err.strip():
+                            turn_err = msg_err.strip()
+                        break
+            resolved_error = turn_err or f"turn ended with stop_reason={failed_reason}"
+        return "failed", failed_reason, resolved_error
+
+    if budget_reason is not None:
+        return "completed", budget_reason, error_diagnostic
+
+    return status, terminal_reason, error_diagnostic
+
+
 def _is_permanent_error(event_or_error: AgentEndEvent | str | None) -> bool:
     """Whether an error is a permanent auth/billing/refusal/no-progress failure.
 
@@ -1484,300 +1615,6 @@ async def _capture_bounded_screenshot_async(
         return None, None, None
 
 
-def build_local_verifier_inspector(
-    *,
-    cwd: Path,
-    excluded_env_names: frozenset[str],
-    secrets: Sequence[str],
-    deadline: float | None = None,
-) -> AgentTool:
-    """Build the read-only local ``inspect_target`` host tool for ``Session.verify_completion``.
-
-    Passed via ``host_tools=[...]`` so ``counted_host_tools`` enforces
-    ``config.verifier_max_commands`` and ``typed_evidence.record_result`` stamps
-    ``Evidence ID: inspection-N`` receipts for both text and image inspections.
-    """
-    shell_policy = ShellEnvironmentPolicy(
-        mode=MODE_ALLOWLIST,
-        inherit=_SHELL_SAFE_INHERIT_VARS,
-        exclude=excluded_env_names,
-    )
-    shell_bin = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
-
-    async def execute(  # type: ignore[no-untyped-def]
-        tool_call_id, args, signal=None, on_update=None, context=None
-    ):
-        del signal, on_update, context
-        arguments = dict(args or {})
-        unknown = set(arguments) - {"command", "image_path", "timeout_s"}
-        has_command = "command" in arguments and arguments["command"] is not None
-        has_image = "image_path" in arguments and arguments["image_path"] is not None
-
-        if unknown or (has_command == has_image):
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "Invalid arguments: supply either 'command' (with optional integer "
-                            "'timeout_s' 1-30) OR 'image_path' alone."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-
-        if deadline is not None and time.monotonic() >= deadline:
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "No time left for another inspection: return your JSON assessment "
-                            "object now from what you have already observed."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-
-        if has_image:
-            if "timeout_s" in arguments:
-                return ToolResult(
-                    tool_call_id=tool_call_id,
-                    tool_name="inspect_target",
-                    content=[
-                        TextContent(
-                            text="Invalid arguments: 'timeout_s' cannot be used with 'image_path'."
-                        )
-                    ],
-                    is_error=True,
-                    details={NOT_DISPATCHED_DETAIL: True},
-                )
-            raw_path = arguments["image_path"]
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                return ToolResult(
-                    tool_call_id=tool_call_id,
-                    tool_name="inspect_target",
-                    content=[TextContent(text="'image_path' must be a non-empty file path.")],
-                    is_error=True,
-                    details={NOT_DISPATCHED_DETAIL: True},
-                )
-            candidate = Path(raw_path.strip()).expanduser()
-            if not candidate.is_absolute():
-                candidate = cwd / candidate
-            try:
-                stat = candidate.stat()
-                if not candidate.is_file():
-                    raise FileNotFoundError(str(candidate))
-                if stat.st_size > _VERIFIER_INSPECT_MAX_IMAGE_BYTES:
-                    return ToolResult(
-                        tool_call_id=tool_call_id,
-                        tool_name="inspect_target",
-                        content=[
-                            TextContent(
-                                text=(
-                                    f"Image file exceeds {_VERIFIER_INSPECT_MAX_IMAGE_BYTES} "
-                                    f"bytes limit: {candidate}"
-                                )
-                            )
-                        ],
-                        is_error=True,
-                        details={NOT_DISPATCHED_DETAIL: True},
-                    )
-                raw_bytes = candidate.read_bytes()
-                bounded = bound_screen_frame(raw_bytes)
-            except Exception as error:  # noqa: BLE001 — non-dispatched file/image error
-                return ToolResult(
-                    tool_call_id=tool_call_id,
-                    tool_name="inspect_target",
-                    content=[
-                        TextContent(
-                            text=scrub_secrets(
-                                f"Unable to inspect image {raw_path!r}: "
-                                f"{type(error).__name__}: {error}",
-                                secrets,
-                            )
-                        )
-                    ],
-                    is_error=True,
-                    details={NOT_DISPATCHED_DETAIL: True},
-                )
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    ImageContent(
-                        data=base64.b64encode(bounded.payload).decode("ascii"),
-                        mime_type=bounded.media_type,
-                    )
-                ],
-                is_error=False,
-            )
-
-        # Read-only shell inspection path.
-        command = arguments.get("command")
-        timeout = arguments.get("timeout_s", _VERIFIER_INSPECT_DEFAULT_TIMEOUT_S)
-        if (
-            not isinstance(command, str)
-            or not command.strip()
-            or type(timeout) is not int
-            or not 1 <= timeout <= _VERIFIER_INSPECT_MAX_TIMEOUT_S
-        ):
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "Invalid arguments: supply a non-empty 'command' and an integer "
-                            f"'timeout_s' between 1 and {_VERIFIER_INSPECT_MAX_TIMEOUT_S}."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-        if len(command) > _VERIFIER_INSPECT_MAX_COMMAND_CHARS:
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[TextContent(text="Refused: command is too long.")],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-        if obvious_write(command):
-            return ToolResult(
-                tool_call_id=tool_call_id,
-                tool_name="inspect_target",
-                content=[
-                    TextContent(
-                        text=(
-                            "Refused: that command looks like it writes or changes state. "
-                            "Only read the deliverable."
-                        )
-                    )
-                ],
-                is_error=True,
-                details={NOT_DISPATCHED_DETAIL: True},
-            )
-
-        effective_timeout = float(timeout)
-        if deadline is not None:
-            effective_timeout = min(effective_timeout, max(0.5, deadline - time.monotonic()))
-
-        clean_env = child_environment(shell_policy)
-        proc = await asyncio.create_subprocess_exec(
-            shell_bin,
-            "-c",
-            command,
-            cwd=str(cwd),
-            env=clean_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        timed_out = False
-        try:
-            stdout_raw, stderr_raw = await asyncio.wait_for(
-                proc.communicate(), timeout=effective_timeout
-            )
-        except asyncio.TimeoutError:
-            timed_out = True
-            _terminate_process_group(proc.pid)
-            try:
-                stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            except Exception:  # noqa: BLE001 — best-effort drain after kill
-                stdout_raw, stderr_raw = b"", b""
-        except BaseException:
-            _terminate_process_group(proc.pid)
-            try:
-                await proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-
-        stdout_text = scrub_secrets(stdout_raw.decode("utf-8", errors="replace"), secrets)
-        stderr_text = scrub_secrets(stderr_raw.decode("utf-8", errors="replace"), secrets)
-        if len(stdout_text) > INSPECT_OUTPUT_CHARS:
-            stdout_text = (
-                stdout_text[:INSPECT_OUTPUT_CHARS] + f"\n[TRUNCATED: {len(stdout_text)} chars]"
-            )
-        if len(stderr_text) > INSPECT_OUTPUT_CHARS:
-            stderr_text = (
-                stderr_text[:INSPECT_OUTPUT_CHARS] + f"\n[TRUNCATED: {len(stderr_text)} chars]"
-            )
-        exit_label = "none" if timed_out or proc.returncode is None else str(proc.returncode)
-        text = (
-            f"exit_code: {exit_label}\n"
-            f"timed_out: {str(timed_out).lower()}\n"
-            f"stdout:\n{stdout_text}\n"
-            f"stderr:\n{stderr_text}\n"
-        )
-        return ToolResult(
-            tool_call_id=tool_call_id,
-            tool_name="inspect_target",
-            content=[TextContent(text=text)],
-            is_error=False,
-        )
-
-    return AgentTool(
-        name="inspect_target",
-        label="Inspect target",
-        description=(
-            "Run a READ-ONLY inspection on the target desktop machine. Pass 'command' to run a "
-            "read-only shell command (cat, ls, python3 -c to read a file, pdftotext, sqlite3 "
-            "SELECT, etc.) with optional timeout_s (1-30), OR pass 'image_path' alone to inspect "
-            "a local image file visually. Never modify files or state. Successful calls return "
-            "Evidence IDs (inspection-N) you can cite in your JSON assessment."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Read-only shell command to run inside the target workspace.",
-                },
-                "image_path": {
-                    "type": "string",
-                    "description": (
-                        "Local image file path to inspect visually (mutually exclusive with "
-                        "'command' and 'timeout_s')."
-                    ),
-                },
-                "timeout_s": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": _VERIFIER_INSPECT_MAX_TIMEOUT_S,
-                    "description": (
-                        "Command timeout in seconds (1-"
-                        f"{_VERIFIER_INSPECT_MAX_TIMEOUT_S}, default "
-                        f"{_VERIFIER_INSPECT_DEFAULT_TIMEOUT_S})."
-                    ),
-                },
-            },
-            "additionalProperties": False,
-        },
-        approval_tier="read",
-        execute=execute,
-    )
-
-
-def _terminate_process_group(pid: int | None) -> None:
-    """Best-effort SIGKILL of an inspect child's process group."""
-    if pid is None or pid <= 0:
-        return
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
 def _copy_scrubbed_verifier_transcripts(
     output_dir: Path,
     transcript_dirs: Mapping[str, str],
@@ -1960,6 +1797,8 @@ async def run_guest_worker(
     teardown_timeout_s: float = TEARDOWN_STEP_TIMEOUT_S,
     wrapup_steer_lead_s: float = WRAPUP_STEER_LEAD_S,
     min_wall_for_wrapup_steer_s: float = MIN_WALL_FOR_WRAPUP_STEER_S,
+    convergence_steer_lead_s: float = CONVERGENCE_STEER_LEAD_S,
+    min_wall_for_convergence_steer_s: float = MIN_WALL_FOR_CONVERGENCE_STEER_S,
 ) -> dict[str, Any]:
     """Run one desktop task episode through ``sdk.open_session`` and write artifacts.
 
@@ -2018,9 +1857,13 @@ async def run_guest_worker(
     verifier_verdicts: list[dict[str, Any]] = []
     verifier_transcript_dirs: dict[str, str] = {}
     executed_tool_calls = 0
+    event_todo_calls = 0
+    core_cv_telemetry: dict[str, Any] = {}
     warm_audit_triggered = False
     warm_audit_rounds_completed = 0
     warm_audit_caveats_detected: list[str] = []
+    warm_audit_tool_nudge_triggered = False
+    warm_audit_tool_calls = 0
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
     compaction_after_error = False
@@ -2048,6 +1891,13 @@ async def run_guest_worker(
             ask_enabled=bool(config.ask_dir),
             mode=config.tool_surface_mode,
         )
+
+        async def _provide_completion_screenshot() -> ImageContent | None:
+            _, screen_img, _ = await _capture_bounded_screenshot_async(
+                capture_fn, timeout_s=teardown_timeout_s
+            )
+            return screen_img
+
         spec = SessionSpec(
             hosting=config.provider,
             model=config.model,
@@ -2060,6 +1910,10 @@ async def run_guest_worker(
             # does not use interactive lop <guides>/<skills> catalogs.
             include_tool_intent=False,
             include_resources_catalog=False,
+            completion_verification=config.completion_verification,
+            completion_verification_effort=config.verifier_reasoning_effort,
+            completion_verification_strategy=config.completion_verification_strategy,
+            completion_screenshot_provider=_provide_completion_screenshot,
         )
         roots = SessionRoots(
             config_dir=config_dir,
@@ -2076,6 +1930,7 @@ async def run_guest_worker(
         admission_uninstall: Callable[[], None] | None = None
         event_unsubscribe: Callable[[], None] | None = None
         wall_timer: asyncio.TimerHandle | None = None
+        convergence_timer: asyncio.TimerHandle | None = None
         wrapup_timer: asyncio.TimerHandle | None = None
 
         session: Any = await context.__aenter__()
@@ -2095,12 +1950,38 @@ async def run_guest_worker(
                 session.set_economic_compaction_enabled(False)
             if hasattr(session, "set_ephemeral_sandbox_deletes"):
                 session.set_ephemeral_sandbox_deletes(True)
+            if hasattr(session, "set_completion_verification"):
+                try:
+                    session.set_completion_verification(
+                        config.completion_verification,
+                        effort=config.verifier_reasoning_effort,
+                        screenshot_provider=_provide_completion_screenshot,
+                        strategy=config.completion_verification_strategy,
+                        finisher_max_requests=config.finisher_max_requests,
+                        finisher_wall_s=config.finisher_wall_s,
+                    )
+                except TypeError:
+                    # Reduced test doubles may only accept the legacy signature.
+                    session.set_completion_verification(
+                        config.completion_verification,
+                        effort=config.verifier_reasoning_effort,
+                        screenshot_provider=_provide_completion_screenshot,
+                    )
+            if hasattr(session, "set_completion_verification_context"):
+                session.set_completion_verification_context(
+                    remaining_wall_s_provider=lambda: max(0.0, deadline - time.monotonic()),
+                    remaining_usd_provider=(
+                        admission.remaining_usd if admission is not None else None
+                    ),
+                    excluded_env_names=excluded_creds,
+                    secrets=secrets,
+                )
 
             touched_event_paths: list[str] = []
 
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error
-                nonlocal executed_tool_calls
+                nonlocal executed_tool_calls, event_todo_calls
                 if (
                     isinstance(event, MessageEndEvent)
                     and getattr(event.message, "role", None) == "assistant"
@@ -2125,6 +2006,8 @@ async def run_guest_worker(
                 ):
                     executed_tool_calls += 1
                     tool_name = getattr(event, "tool_name", None)
+                    if tool_name == "todo":
+                        event_todo_calls += 1
                     result = getattr(event, "result", None)
                     if (
                         tool_name in {"write", "edit"}
@@ -2179,7 +2062,7 @@ async def run_guest_worker(
             wall_event = asyncio.Event()
             in_active_prompt = False
 
-            def _on_wrapup_steer() -> None:
+            def _inject_steer(prompt_text: str) -> None:
                 # Only steer a currently active, streaming turn; calling
                 # Session.steer on an idle session (e.g. right as a turn
                 # finishes) would spawn a new turn during teardown.
@@ -2193,15 +2076,21 @@ async def run_guest_worker(
                 try:
                     try:
                         session.steer(
-                            _WRAPUP_STEER_PROMPT,
+                            prompt_text,
                             harness_injected=True,
                             owner_typed=False,
                             delivery="queue",
                         )
                     except TypeError:
-                        session.steer(_WRAPUP_STEER_PROMPT)
-                except Exception:  # noqa: BLE001 — best-effort soft wrap-up nudge
+                        session.steer(prompt_text)
+                except Exception:  # noqa: BLE001 — best-effort soft steer nudge
                     pass
+
+            def _on_convergence_steer() -> None:
+                _inject_steer(_CONVERGENCE_STEER_PROMPT)
+
+            def _on_wrapup_steer() -> None:
+                _inject_steer(_WRAPUP_STEER_PROMPT)
 
             def _on_wall() -> None:
                 nonlocal wall_fired
@@ -2216,6 +2105,15 @@ async def run_guest_worker(
             loop = asyncio.get_running_loop()
             remaining_initial = max(0.0, deadline - time.monotonic())
             wall_timer = loop.call_later(remaining_initial, _on_wall)
+            if (
+                float(config.wall_s) >= min_wall_for_convergence_steer_s
+                and 0.0 <= convergence_steer_lead_s < float(config.wall_s)
+                and convergence_steer_lead_s > wrapup_steer_lead_s
+            ):
+                convergence_delay = max(
+                    0.0, (deadline - convergence_steer_lead_s) - time.monotonic()
+                )
+                convergence_timer = loop.call_later(convergence_delay, _on_convergence_steer)
             if float(
                 config.wall_s
             ) >= min_wall_for_wrapup_steer_s and 0.0 <= wrapup_steer_lead_s < float(config.wall_s):
@@ -2226,6 +2124,7 @@ async def run_guest_worker(
                 text: str,
                 *,
                 images: Sequence[ImageContent] | None = None,
+                harness_injected: bool = False,
             ) -> None:
                 """Run ``session.prompt`` bounded by ``wall_event`` + ``wall_abort_grace_s``.
 
@@ -2251,6 +2150,8 @@ async def run_guest_worker(
                         prompt_kwargs["input_surface"] = "sdk"
                     if has_var_kw or "inline_ui" in params:
                         prompt_kwargs["inline_ui"] = False
+                    if harness_injected and (has_var_kw or "harness_injected" in params):
+                        prompt_kwargs["harness_injected"] = True
                     await session.prompt(text, **prompt_kwargs)
 
                 prompt_task: asyncio.Task[Any] = asyncio.create_task(_invoke_prompt())
@@ -2361,7 +2262,11 @@ async def run_guest_worker(
                     compaction_after_error = False
                     wire_budget_before = getattr(session, "_wire_budget_override", None)
                     images_rejected_before = bool(getattr(session, "_images_rejected", False))
-                    await _await_bounded_prompt(current_text, images=current_images)
+                    await _await_bounded_prompt(
+                        current_text,
+                        images=current_images,
+                        harness_injected=retries > 0,
+                    )
                     if (
                         _turn_ended_cleanly(last_agent_end)
                         or _extract_stop_reason(last_agent_end) != "error"
@@ -2430,6 +2335,11 @@ async def run_guest_worker(
             )
             kickoff = build_kickoff_prompt(config)
             repair_stopped_at_budget = False
+            unverified_check_stopped_at_budget = False
+            integrity_gate_stopped_at_budget = False
+            visual_gate_stopped_at_budget = False
+            skipped_verification_stopped_at_budget = False
+            warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
             try:
                 await _prompt_with_recovery(
@@ -2442,6 +2352,11 @@ async def run_guest_worker(
                 # never double-fire on the same episode.
                 has_visual_surface = any(
                     name.startswith(f"mcp__{DESKTOP_SERVER_NAME}_") for name in tool_surface
+                )
+                ask_tool_name = (
+                    create_mcp_tool_name(DESKTOP_SERVER_NAME, ASK_USER_TOOL)
+                    if config.ask_dir
+                    else None
                 )
                 while (
                     config.warm_audit_rounds > 0
@@ -2471,6 +2386,7 @@ async def run_guest_worker(
                     audit_prompt = build_warm_completion_audit_prompt(
                         caveat_signals=caveat_signals,
                         has_visual_surface=has_visual_surface,
+                        ask_tool=ask_tool_name,
                     )
                     warm_audit_triggered = True
                     tool_calls_before_audit = executed_tool_calls
@@ -2494,16 +2410,84 @@ async def run_guest_worker(
                     audit_uninstall: Callable[[], None] | None = None
                     if hasattr(session, "install_scoped_request_budget"):
                         audit_uninstall = session.install_scoped_request_budget(audit_budget)
+                    round_exhausted = False
                     try:
-                        await _prompt_with_recovery(
-                            audit_prompt,
-                            repair_budget=audit_budget,
-                        )
+                        try:
+                            await _prompt_with_recovery(
+                                audit_prompt,
+                                repair_budget=audit_budget,
+                            )
+                        finally:
+                            if audit_uninstall is not None:
+                                audit_uninstall()
+                                audit_uninstall = None
+                        round_exhausted = audit_budget.exhausted
+                        # Deterministic tool-verification enforcement: if no tool
+                        # ran across the warm audit so far (and no caveat-triggered
+                        # next round is already guaranteed to follow), issue at most
+                        # one tiny warm-cache nudge budgeted strictly from
+                        # ``audit_budget.remaining`` (>= 2 requests: 1 tool check +
+                        # 1 reply). Installing a fresh ScopedRequestBudget sized to
+                        # ``remaining`` avoids the cap>=3 reserve-handoff gate
+                        # blocking the nudge's tool call when ``remaining == 2``
+                        # while keeping total round+nudge requests <= round_request_cap.
+                        if (
+                            not round_exhausted
+                            and not wall_fired
+                            and (admission is None or admission.stop is None)
+                            and _turn_ended_cleanly(last_agent_end)
+                        ):
+                            has_next_caveat_round = bool(
+                                detect_self_reported_caveats(final_text)
+                            ) and (warm_audit_rounds_completed + 1 < config.warm_audit_rounds)
+                            if not has_next_caveat_round:
+                                cumulative_audit_tools = warm_audit_tool_calls + max(
+                                    0, executed_tool_calls - tool_calls_before_audit
+                                )
+                                remaining_audit_reqs = audit_budget.remaining
+                                nudge_ok, _nudge_reason = should_run_warm_audit_tool_nudge(
+                                    require_tool_check=config.warm_audit_require_tool_check,
+                                    audit_tool_calls=cumulative_audit_tools,
+                                    already_nudged=warm_audit_tool_nudge_triggered,
+                                    remaining_wall_s=max(0.0, deadline - time.monotonic()),
+                                    remaining_usd=(
+                                        admission.remaining_usd() if admission is not None else None
+                                    ),
+                                    aborted=wall_fired,
+                                    remaining_requests=remaining_audit_reqs,
+                                )
+                                if nudge_ok:
+                                    warm_audit_tool_nudge_triggered = True
+                                    nudge_prompt = build_warm_audit_tool_nudge_prompt(
+                                        has_visual_surface=has_visual_surface,
+                                    )
+                                    nudge_budget = ScopedRequestBudget(
+                                        remaining_audit_reqs,
+                                        scope="verifier-repair",
+                                    )
+                                    nudge_uninstall: Callable[[], None] | None = None
+                                    if hasattr(session, "install_scoped_request_budget"):
+                                        nudge_uninstall = session.install_scoped_request_budget(
+                                            nudge_budget
+                                        )
+                                    try:
+                                        await _prompt_with_recovery(
+                                            nudge_prompt,
+                                            repair_budget=nudge_budget,
+                                        )
+                                    finally:
+                                        if nudge_uninstall is not None:
+                                            nudge_uninstall()
+                                    if nudge_budget.exhausted:
+                                        round_exhausted = True
                     finally:
+                        warm_audit_tool_calls += max(
+                            0, executed_tool_calls - tool_calls_before_audit
+                        )
                         if audit_uninstall is not None:
                             audit_uninstall()
                     warm_audit_rounds_completed += 1
-                    if audit_budget.exhausted:
+                    if round_exhausted:
                         warm_audit_stopped_at_budget = True
                         break
                     # Fast-exit when the audit turn verified clean with zero tool
@@ -2590,6 +2574,18 @@ async def run_guest_worker(
                         secrets=secrets,
                         deadline=time.monotonic() + round_wall_s,
                     )
+                    legacy_verifier_effort = config.verifier_reasoning_effort
+                    if legacy_verifier_effort == "adaptive":
+                        from local_operator.harness.verifier import (
+                            should_escalate_critic_effort,
+                        )
+
+                        escalate_legacy = should_escalate_critic_effort(
+                            mutation_count=len(touched_paths),
+                            turn_tool_calls=executed_tool_calls,
+                            caveats=bool(detect_self_reported_caveats(final_text)),
+                        )
+                        legacy_verifier_effort = None if escalate_legacy else "medium"
                     # Host-inspector-only surface withdraws local tools
                     # (``verifier_ceiling``), so set ``local_tool_allowance=0``
                     # instead of padding the request cap for unavailable tools.
@@ -2605,7 +2601,7 @@ async def run_guest_worker(
                                 local_tool_allowance=0,
                                 wall_s=round_wall_s,
                             ),
-                            reasoning_effort=config.verifier_reasoning_effort,
+                            reasoning_effort=legacy_verifier_effort,
                         ),
                         timeout_s=round_wall_s + wall_abort_grace_s,
                     )
@@ -2682,6 +2678,33 @@ async def run_guest_worker(
                 terminal_reason = refusal.reason
                 status = "budget_cap"
             finally:
+                raw_cv_telemetry = getattr(session, "completion_verification_telemetry", None)
+                if isinstance(raw_cv_telemetry, Mapping):
+                    core_cv_telemetry = dict(raw_cv_telemetry)
+                    for row in (
+                        *(core_cv_telemetry.get("verdicts") or ()),
+                        *(core_cv_telemetry.get("finisher_runs") or ()),
+                    ):
+                        if isinstance(row, Mapping):
+                            jid = row.get("job_id")
+                            tdir = row.get("transcript_dir")
+                            if jid and tdir:
+                                verifier_transcript_dirs[str(jid)] = str(tdir)
+                    if core_cv_telemetry.get("repair_budget_hit"):
+                        repair_stopped_at_budget = True
+                    if core_cv_telemetry.get("unverified_check_budget_hit"):
+                        unverified_check_stopped_at_budget = True
+                    if core_cv_telemetry.get("integrity_gate_budget_hit"):
+                        integrity_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("visual_gate_budget_hit"):
+                        visual_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("skipped_verification_budget_hit"):
+                        skipped_verification_stopped_at_budget = True
+                    if core_cv_telemetry.get("warm_verify_budget_hit"):
+                        warm_verify_stopped_at_budget = True
+                if convergence_timer is not None:
+                    convergence_timer.cancel()
+                    convergence_timer = None
                 if wrapup_timer is not None:
                     wrapup_timer.cancel()
                     wrapup_timer = None
@@ -2702,6 +2725,9 @@ async def run_guest_worker(
         finally:
             # Unconditionally cancel timers even if cancellation or an error
             # struck before the inner prompt try-block (e.g. initial screenshot).
+            if convergence_timer is not None:
+                convergence_timer.cancel()
+                convergence_timer = None
             if wrapup_timer is not None:
                 wrapup_timer.cancel()
                 wrapup_timer = None
@@ -2729,21 +2755,25 @@ async def run_guest_worker(
                     admission_uninstall()
                     admission_uninstall = None
 
-        if wall_fired:
-            status = "wall_timeout"
-            terminal_reason = "wall-timeout"
-        elif admission is not None and admission.stop is not None:
-            status = "budget_cap"
-            terminal_reason = admission.stop.reason
-        elif repair_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "repair-request-budget"
-        elif warm_audit_stopped_at_budget:
-            status = "completed"
-            terminal_reason = "warm-audit-request-budget"
-        elif not _turn_ended_cleanly(last_agent_end):
-            status = "failed"
-            terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"
+        status, terminal_reason, error_diagnostic = _resolve_guest_worker_terminal_outcome(
+            status=status,
+            terminal_reason=terminal_reason,
+            error_diagnostic=error_diagnostic,
+            wall_fired=wall_fired,
+            admission_stop_reason=(
+                admission.stop.reason
+                if admission is not None and admission.stop is not None
+                else None
+            ),
+            last_agent_end=last_agent_end,
+            repair_stopped_at_budget=repair_stopped_at_budget,
+            unverified_check_stopped_at_budget=unverified_check_stopped_at_budget,
+            integrity_gate_stopped_at_budget=integrity_gate_stopped_at_budget,
+            visual_gate_stopped_at_budget=visual_gate_stopped_at_budget,
+            skipped_verification_stopped_at_budget=skipped_verification_stopped_at_budget,
+            warm_verify_stopped_at_budget=warm_verify_stopped_at_budget,
+            warm_audit_stopped_at_budget=warm_audit_stopped_at_budget,
+        )
     except (asyncio.CancelledError, KeyboardInterrupt) as cancel_err:
         status = "cancelled"
         terminal_reason = type(cancel_err).__name__
@@ -2800,6 +2830,313 @@ async def run_guest_worker(
                 request_usages, model_label=model_label, recorded_only=True
             )
 
+            core_verdicts_raw = core_cv_telemetry.get("verdicts")
+            core_verdicts = (
+                [dict(row) for row in core_verdicts_raw if isinstance(row, Mapping)]
+                if isinstance(core_verdicts_raw, Sequence)
+                and not isinstance(core_verdicts_raw, (str, bytes))
+                else []
+            )
+            core_finisher_runs_raw = core_cv_telemetry.get("finisher_runs")
+            core_finisher_runs = (
+                [dict(row) for row in core_finisher_runs_raw if isinstance(row, Mapping)]
+                if isinstance(core_finisher_runs_raw, Sequence)
+                and not isinstance(core_finisher_runs_raw, (str, bytes))
+                else []
+            )
+            latest_finisher = core_finisher_runs[-1] if core_finisher_runs else None
+            raw_strategy = core_cv_telemetry.get("strategy")
+            core_strategy = (
+                str(raw_strategy)
+                if raw_strategy in ("verified", "deterministic", "finisher", "critic")
+                else config.completion_verification_strategy
+            )
+            core_finisher_outcome = core_cv_telemetry.get("finisher_outcome")
+            if core_finisher_outcome is None and latest_finisher is not None:
+                core_finisher_outcome = latest_finisher.get("outcome")
+            core_finisher_mode = core_cv_telemetry.get("finisher_mode")
+            if core_finisher_mode is None and latest_finisher is not None:
+                core_finisher_mode = latest_finisher.get("mode")
+            core_finisher_mutated = bool(
+                core_cv_telemetry.get(
+                    "finisher_mutated",
+                    any(bool(row.get("mutated")) for row in core_finisher_runs),
+                )
+            )
+            raw_defects_fixed = core_cv_telemetry.get("finisher_defects_fixed")
+            if isinstance(raw_defects_fixed, Sequence) and not isinstance(
+                raw_defects_fixed, (str, bytes)
+            ):
+                core_finisher_defects_fixed = [str(item) for item in raw_defects_fixed if item]
+            else:
+                core_finisher_defects_fixed = [
+                    str(item)
+                    for row in core_finisher_runs
+                    for item in (row.get("defects_fixed") or ())
+                    if item
+                ]
+            raw_unfixed_risks = core_cv_telemetry.get("finisher_unfixed_risks")
+            if isinstance(raw_unfixed_risks, Sequence) and not isinstance(
+                raw_unfixed_risks, (str, bytes)
+            ):
+                core_finisher_unfixed_risks = [str(item) for item in raw_unfixed_risks if item]
+            else:
+                core_finisher_unfixed_risks = [
+                    str(item)
+                    for row in core_finisher_runs
+                    for item in (row.get("unfixed_risks") or ())
+                    if item
+                ]
+            core_finisher_effort = core_cv_telemetry.get("finisher_effort")
+            if core_finisher_effort is None and latest_finisher is not None:
+                core_finisher_effort = latest_finisher.get("effort")
+            raw_finisher_reqs = core_cv_telemetry.get("finisher_requests")
+            core_finisher_requests = (
+                int(raw_finisher_reqs)
+                if isinstance(raw_finisher_reqs, int) and not isinstance(raw_finisher_reqs, bool)
+                else sum(
+                    int(row.get("requests") or 0)
+                    for row in core_finisher_runs
+                    if isinstance(row.get("requests"), int)
+                    and not isinstance(row.get("requests"), bool)
+                )
+            )
+            raw_finisher_tools = core_cv_telemetry.get("finisher_tool_calls")
+            core_finisher_tool_calls = (
+                int(raw_finisher_tools)
+                if isinstance(raw_finisher_tools, int) and not isinstance(raw_finisher_tools, bool)
+                else sum(
+                    int(row.get("tool_calls") or 0)
+                    for row in core_finisher_runs
+                    if isinstance(row.get("tool_calls"), int)
+                    and not isinstance(row.get("tool_calls"), bool)
+                )
+            )
+            raw_finisher_mutating_tools = core_cv_telemetry.get("finisher_mutating_tool_calls")
+            core_finisher_mutating_tool_calls = (
+                int(raw_finisher_mutating_tools)
+                if isinstance(raw_finisher_mutating_tools, int)
+                and not isinstance(raw_finisher_mutating_tools, bool)
+                else sum(
+                    int(row.get("mutating_tool_calls") or 0)
+                    for row in core_finisher_runs
+                    if isinstance(row.get("mutating_tool_calls"), int)
+                    and not isinstance(row.get("mutating_tool_calls"), bool)
+                )
+            )
+            raw_finisher_cost = core_cv_telemetry.get("finisher_cost_usd")
+            if (
+                isinstance(raw_finisher_cost, (int, float))
+                and not isinstance(raw_finisher_cost, bool)
+                and math.isfinite(raw_finisher_cost)
+            ):
+                core_finisher_cost_usd = float(raw_finisher_cost)
+            else:
+                core_finisher_cost_usd = 0.0
+                for row in core_finisher_runs:
+                    row_cost = row.get("cost_usd")
+                    if (
+                        isinstance(row_cost, (int, float))
+                        and not isinstance(row_cost, bool)
+                        and math.isfinite(row_cost)
+                    ):
+                        core_finisher_cost_usd += float(row_cost)
+            core_finisher_ended_by = core_cv_telemetry.get("finisher_ended_by")
+            if core_finisher_ended_by is None and latest_finisher is not None:
+                core_finisher_ended_by = latest_finisher.get("ended_by")
+            core_triggered = bool(
+                core_cv_telemetry.get("triggered", bool(core_verdicts or core_finisher_runs))
+            )
+            core_repair_attempted = bool(core_cv_telemetry.get("repair_attempted", False))
+            raw_share = core_cv_telemetry.get("repair_cache_read_share")
+            core_repair_cache_read_share = (
+                float(raw_share)
+                if isinstance(raw_share, (int, float)) and not isinstance(raw_share, bool)
+                else None
+            )
+            core_unverified_check_attempted = bool(
+                core_cv_telemetry.get(
+                    "unverified_check_attempted",
+                    any(bool(row.get("unverified_check_attempted")) for row in core_verdicts),
+                )
+            )
+            raw_unverified_reqs = core_cv_telemetry.get("unverified_check_requests")
+            if isinstance(raw_unverified_reqs, int) and not isinstance(raw_unverified_reqs, bool):
+                core_unverified_check_requests = raw_unverified_reqs
+            else:
+                core_unverified_check_requests = sum(
+                    int(row.get("unverified_check_requests") or 0)
+                    for row in core_verdicts
+                    if isinstance(row.get("unverified_check_requests"), int)
+                    and not isinstance(row.get("unverified_check_requests"), bool)
+                )
+            raw_unverified_share = core_cv_telemetry.get("unverified_check_cache_read_share")
+            if raw_unverified_share is None:
+                for row in reversed(core_verdicts):
+                    if row.get("unverified_check_attempted"):
+                        candidate_share = row.get("unverified_check_cache_read_share")
+                        if candidate_share is not None:
+                            raw_unverified_share = candidate_share
+                            break
+            core_unverified_check_cache_read_share = (
+                float(raw_unverified_share)
+                if isinstance(raw_unverified_share, (int, float))
+                and not isinstance(raw_unverified_share, bool)
+                else None
+            )
+            raw_challenge_kinds = core_cv_telemetry.get("challenge_kinds")
+            if isinstance(raw_challenge_kinds, Sequence) and not isinstance(
+                raw_challenge_kinds, (str, bytes)
+            ):
+                core_challenge_kinds = [str(item) for item in raw_challenge_kinds if item]
+            else:
+                core_challenge_kinds = [
+                    str(row["challenge_kind"])
+                    for row in (*core_verdicts, *core_finisher_runs)
+                    if row.get("challenge_kind")
+                ]
+            raw_critic_efforts = core_cv_telemetry.get("critic_efforts")
+            if isinstance(raw_critic_efforts, Sequence) and not isinstance(
+                raw_critic_efforts, (str, bytes)
+            ):
+                core_critic_efforts = [str(item) for item in raw_critic_efforts if item]
+            else:
+                core_critic_efforts = [
+                    str(row["critic_effort_resolved"])
+                    for row in core_verdicts
+                    if row.get("critic_effort_resolved")
+                ] + [str(row["effort"]) for row in core_finisher_runs if row.get("effort")]
+            raw_needs_visual_audit = core_cv_telemetry.get("needs_visual_audit")
+            if isinstance(raw_needs_visual_audit, bool):
+                core_needs_visual_audit = raw_needs_visual_audit
+            else:
+                core_needs_visual_audit = any(
+                    bool(row.get("needs_visual_audit"))
+                    for row in (*core_verdicts, *core_finisher_runs)
+                )
+            raw_attached_unmet_images = core_cv_telemetry.get("repair_attached_unmet_images")
+            if isinstance(raw_attached_unmet_images, int) and not isinstance(
+                raw_attached_unmet_images, bool
+            ):
+                core_repair_attached_unmet_images = raw_attached_unmet_images
+            else:
+                core_repair_attached_unmet_images = sum(
+                    int(row.get("repair_attached_unmet_images") or 0)
+                    for row in core_verdicts
+                    if isinstance(row.get("repair_attached_unmet_images"), int)
+                    and not isinstance(row.get("repair_attached_unmet_images"), bool)
+                )
+            raw_mutations = core_cv_telemetry.get("artifact_ledger_mutation_count", 0)
+            core_ledger_mutation_count = (
+                int(raw_mutations)
+                if isinstance(raw_mutations, int) and not isinstance(raw_mutations, bool)
+                else 0
+            )
+            raw_session_todos = core_cv_telemetry.get("todo_calls")
+            total_todo_calls = (
+                max(event_todo_calls, int(raw_session_todos))
+                if isinstance(raw_session_todos, int) and not isinstance(raw_session_todos, bool)
+                else event_todo_calls
+            )
+            raw_integrity_count = core_cv_telemetry.get("integrity_gate_triggered_count", 0)
+            core_integrity_gate_triggered_count = (
+                int(raw_integrity_count)
+                if isinstance(raw_integrity_count, int)
+                and not isinstance(raw_integrity_count, bool)
+                else 0
+            )
+            raw_integrity_defects = core_cv_telemetry.get("integrity_gate_defects")
+            core_integrity_gate_defects = (
+                [str(item) for item in raw_integrity_defects if item]
+                if isinstance(raw_integrity_defects, Sequence)
+                and not isinstance(raw_integrity_defects, (str, bytes))
+                else []
+            )
+            raw_integrity_reqs = core_cv_telemetry.get("integrity_gate_requests", 0)
+            core_integrity_gate_requests = (
+                int(raw_integrity_reqs)
+                if isinstance(raw_integrity_reqs, int) and not isinstance(raw_integrity_reqs, bool)
+                else 0
+            )
+            core_integrity_gate_budget_hit = bool(
+                core_cv_telemetry.get("integrity_gate_budget_hit", False)
+            )
+            raw_visual_count = core_cv_telemetry.get("visual_gate_triggered_count", 0)
+            core_visual_gate_triggered_count = (
+                int(raw_visual_count)
+                if isinstance(raw_visual_count, int) and not isinstance(raw_visual_count, bool)
+                else 0
+            )
+            raw_visual_paths = core_cv_telemetry.get("visual_gate_paths")
+            core_visual_gate_paths = (
+                [str(item) for item in raw_visual_paths if item]
+                if isinstance(raw_visual_paths, Sequence)
+                and not isinstance(raw_visual_paths, (str, bytes))
+                else []
+            )
+            raw_visual_reqs = core_cv_telemetry.get("visual_gate_requests", 0)
+            core_visual_gate_requests = (
+                int(raw_visual_reqs)
+                if isinstance(raw_visual_reqs, int) and not isinstance(raw_visual_reqs, bool)
+                else 0
+            )
+            core_visual_gate_budget_hit = bool(
+                core_cv_telemetry.get("visual_gate_budget_hit", False)
+            )
+            core_skipped_verification_triggered = bool(
+                core_cv_telemetry.get("skipped_verification_triggered", False)
+            )
+            raw_skipped_snippets = core_cv_telemetry.get("skipped_verification_snippets")
+            core_skipped_verification_snippets = (
+                [str(item) for item in raw_skipped_snippets if item]
+                if isinstance(raw_skipped_snippets, Sequence)
+                and not isinstance(raw_skipped_snippets, (str, bytes))
+                else []
+            )
+            raw_skipped_reqs = core_cv_telemetry.get("skipped_verification_requests", 0)
+            core_skipped_verification_requests = (
+                int(raw_skipped_reqs)
+                if isinstance(raw_skipped_reqs, int) and not isinstance(raw_skipped_reqs, bool)
+                else 0
+            )
+            core_skipped_verification_budget_hit = bool(
+                core_cv_telemetry.get("skipped_verification_budget_hit", False)
+            )
+            core_warm_verify_triggered = bool(core_cv_telemetry.get("warm_verify_triggered", False))
+            raw_warm_verify_reqs = core_cv_telemetry.get("warm_verify_requests", 0)
+            core_warm_verify_requests = (
+                int(raw_warm_verify_reqs)
+                if isinstance(raw_warm_verify_reqs, int)
+                and not isinstance(raw_warm_verify_reqs, bool)
+                else 0
+            )
+            raw_warm_verify_tools = core_cv_telemetry.get("warm_verify_tool_calls", 0)
+            core_warm_verify_tool_calls = (
+                int(raw_warm_verify_tools)
+                if isinstance(raw_warm_verify_tools, int)
+                and not isinstance(raw_warm_verify_tools, bool)
+                else 0
+            )
+            core_warm_verify_nudge_sent = bool(
+                core_cv_telemetry.get("warm_verify_nudge_sent", False)
+            )
+            core_warm_verify_budget_hit = bool(
+                core_cv_telemetry.get("warm_verify_budget_hit", False)
+            )
+            raw_struct_defects = core_cv_telemetry.get("structural_diff_defects", 0)
+            core_structural_diff_defects = (
+                int(raw_struct_defects)
+                if isinstance(raw_struct_defects, int) and not isinstance(raw_struct_defects, bool)
+                else 0
+            )
+            raw_git_secret_defects = core_cv_telemetry.get("git_secret_leak_defects", 0)
+            core_git_secret_leak_defects = (
+                int(raw_git_secret_defects)
+                if isinstance(raw_git_secret_defects, int)
+                and not isinstance(raw_git_secret_defects, bool)
+                else 0
+            )
+
             elapsed_s = round(time.monotonic() - started_monotonic, 3)
             outcome: dict[str, Any] = {
                 "status": status,
@@ -2821,9 +3158,67 @@ async def run_guest_worker(
                 "final_text": final_text,
                 "verifier_verdicts": verifier_verdicts,
                 "verifier_transcripts": copied_transcripts,
+                "completion_verification_mode": config.completion_verification,
+                "completion_verification_strategy": core_strategy,
+                "completion_verification_triggered": core_triggered,
+                "completion_verification_verdicts": core_verdicts,
+                "completion_verification_finisher_runs": core_finisher_runs,
+                "completion_verification_finisher_outcome": core_finisher_outcome,
+                "completion_verification_finisher_mode": core_finisher_mode,
+                "completion_verification_finisher_mutated": core_finisher_mutated,
+                "completion_verification_finisher_defects_fixed": core_finisher_defects_fixed,
+                "completion_verification_finisher_unfixed_risks": core_finisher_unfixed_risks,
+                "completion_verification_finisher_effort": core_finisher_effort,
+                "completion_verification_finisher_requests": core_finisher_requests,
+                "completion_verification_finisher_tool_calls": core_finisher_tool_calls,
+                "completion_verification_finisher_mutating_tool_calls": (
+                    core_finisher_mutating_tool_calls
+                ),
+                "completion_verification_finisher_cost_usd": core_finisher_cost_usd,
+                "completion_verification_finisher_ended_by": core_finisher_ended_by,
+                "completion_verification_repair_attempted": core_repair_attempted,
+                "completion_verification_repair_cache_read_share": core_repair_cache_read_share,
+                "completion_verification_unverified_check_attempted": (
+                    core_unverified_check_attempted
+                ),
+                "completion_verification_unverified_check_requests": (
+                    core_unverified_check_requests
+                ),
+                "completion_verification_unverified_check_cache_read_share": (
+                    core_unverified_check_cache_read_share
+                ),
+                "completion_verification_challenge_kinds": core_challenge_kinds,
+                "completion_verification_critic_efforts": core_critic_efforts,
+                "completion_verification_needs_visual_audit": core_needs_visual_audit,
+                "completion_verification_repair_attached_unmet_images": (
+                    core_repair_attached_unmet_images
+                ),
+                "artifact_ledger_mutation_count": core_ledger_mutation_count,
+                "todo_calls": total_todo_calls,
+                "integrity_gate_triggered_count": core_integrity_gate_triggered_count,
+                "integrity_gate_defects": core_integrity_gate_defects,
+                "integrity_gate_requests": core_integrity_gate_requests,
+                "integrity_gate_budget_hit": core_integrity_gate_budget_hit,
+                "visual_gate_triggered_count": core_visual_gate_triggered_count,
+                "visual_gate_paths": core_visual_gate_paths,
+                "visual_gate_requests": core_visual_gate_requests,
+                "visual_gate_budget_hit": core_visual_gate_budget_hit,
+                "skipped_verification_triggered": core_skipped_verification_triggered,
+                "skipped_verification_snippets": core_skipped_verification_snippets,
+                "skipped_verification_requests": core_skipped_verification_requests,
+                "skipped_verification_budget_hit": core_skipped_verification_budget_hit,
+                "warm_verify_triggered": core_warm_verify_triggered,
+                "warm_verify_requests": core_warm_verify_requests,
+                "warm_verify_tool_calls": core_warm_verify_tool_calls,
+                "warm_verify_nudge_sent": core_warm_verify_nudge_sent,
+                "warm_verify_budget_hit": core_warm_verify_budget_hit,
+                "structural_diff_defects": core_structural_diff_defects,
+                "git_secret_leak_defects": core_git_secret_leak_defects,
                 "warm_audit_triggered": warm_audit_triggered,
                 "warm_audit_rounds_completed": warm_audit_rounds_completed,
                 "warm_audit_caveats_detected": warm_audit_caveats_detected,
+                "warm_audit_tool_nudge_triggered": warm_audit_tool_nudge_triggered,
+                "warm_audit_tool_calls": warm_audit_tool_calls,
                 "final_screen": final_screen_rel,
                 "events_file": events_file,
                 "artifact_errors": artifact_errors,
@@ -2884,8 +3279,62 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=(0, 1, 2),
         help=(
-            "Override config.warm_audit_rounds (0..2; default 1 in GuestWorkerConfig). "
-            "Runs an in-session warm-cache completion audit when verifier_rounds == 0."
+            "Override config.warm_audit_rounds (0..2; default 0 in GuestWorkerConfig). "
+            "Runs an in-session warm-cache completion audit when verifier_rounds == 0; "
+            "setting --warm-audit-rounds > 0 disables core completion_verification unless "
+            "--completion-verification is explicitly passed."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-rounds",
+        type=int,
+        default=None,
+        choices=(0, 1, 2),
+        help=(
+            "Override config.verifier_rounds (0..2; default 0 in GuestWorkerConfig). "
+            "Setting --verifier-rounds > 0 disables core completion_verification unless "
+            "--completion-verification is explicitly passed."
+        ),
+    )
+    parser.add_argument(
+        "--completion-verification",
+        choices=("off", "auto", "on"),
+        default=None,
+        help=(
+            "Override config.completion_verification ('off', 'auto', or 'on'; "
+            "default 'auto' in GuestWorkerConfig)."
+        ),
+    )
+    parser.add_argument(
+        "--completion-verification-strategy",
+        choices=("verified", "deterministic", "finisher", "critic"),
+        default=None,
+        help=(
+            "Override config.completion_verification_strategy "
+            "('verified', 'deterministic', 'finisher', or 'critic'; "
+            "default 'deterministic' in GuestWorkerConfig)."
+        ),
+    )
+    parser.add_argument(
+        "--finisher-max-requests",
+        type=int,
+        default=None,
+        help=("Override config.finisher_max_requests (default 12 in GuestWorkerConfig)."),
+    )
+    parser.add_argument(
+        "--finisher-wall-s",
+        type=float,
+        default=None,
+        help=("Override config.finisher_wall_s (default 180.0 in GuestWorkerConfig)."),
+    )
+    parser.add_argument(
+        "--verifier-reasoning-effort",
+        type=str,
+        default=None,
+        help=(
+            "Override config.verifier_reasoning_effort (default 'adaptive'; pass "
+            "'medium'/'low'/'high' to pin a rung, or 'inherit' to inherit the "
+            "parent model's effort)."
         ),
     )
     parser.add_argument(
@@ -2893,7 +3342,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Override config.warm_audit_clean_max_requests (1..24; default 4). "
+            "Override config.warm_audit_clean_max_requests (1..24; default 10). "
             "Caps clean-draft warm audit rounds while caveat-driven rounds keep "
             "config.warm_audit_max_requests."
         ),
@@ -2906,6 +3355,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Override config.warm_audit_only_on_caveats (default False): when enabled, "
             "skip warm audits on clean drafts and trigger only when the draft admits "
             "a genuine unresolved defect or unverified deliverable."
+        ),
+    )
+    parser.add_argument(
+        "--warm-audit-require-tool-check",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override config.warm_audit_require_tool_check (default True): when enabled, "
+            "issue at most one warm-cache follow-up nudge if Round 1 exits with zero tool "
+            "calls instead of inspecting actual saved/live state."
         ),
     )
     return parser
@@ -3036,10 +3495,32 @@ def _main_with_wedged_status(argv: Sequence[str] | None = None) -> tuple[int, bo
         )
     if args.warm_audit_rounds is not None:
         updates["warm_audit_rounds"] = int(args.warm_audit_rounds)
+    if args.verifier_rounds is not None:
+        updates["verifier_rounds"] = int(args.verifier_rounds)
+    if args.completion_verification is not None:
+        updates["completion_verification"] = str(args.completion_verification)
+    elif (args.verifier_rounds is not None and int(args.verifier_rounds) > 0) or (
+        args.warm_audit_rounds is not None and int(args.warm_audit_rounds) > 0
+    ):
+        # Caller explicitly asked for legacy outer --verifier-rounds > 0 or
+        # --warm-audit-rounds > 0 without explicitly requesting core
+        # --completion-verification on/auto: turn core completion verification
+        # off to avoid double/triple verification.
+        updates["completion_verification"] = "off"
+    if args.completion_verification_strategy is not None:
+        updates["completion_verification_strategy"] = str(args.completion_verification_strategy)
+    if args.finisher_max_requests is not None:
+        updates["finisher_max_requests"] = int(args.finisher_max_requests)
+    if args.finisher_wall_s is not None:
+        updates["finisher_wall_s"] = float(args.finisher_wall_s)
+    if args.verifier_reasoning_effort is not None:
+        updates["verifier_reasoning_effort"] = str(args.verifier_reasoning_effort)
     if args.warm_audit_clean_max_requests is not None:
         updates["warm_audit_clean_max_requests"] = int(args.warm_audit_clean_max_requests)
     if args.warm_audit_only_on_caveats is not None:
         updates["warm_audit_only_on_caveats"] = bool(args.warm_audit_only_on_caveats)
+    if args.warm_audit_require_tool_check is not None:
+        updates["warm_audit_require_tool_check"] = bool(args.warm_audit_require_tool_check)
     if updates:
         try:
             config = GuestWorkerConfig.model_validate({**config.model_dump(), **updates})

@@ -47,9 +47,11 @@ class Wire:
 
     def __init__(self) -> None:
         self.requests = 0
+        self.last_messages = ""
 
     async def stream(self, request: Any, api_key: Any, oauth_access: Any = None):
         self.requests += 1
+        self.last_messages = "\n".join(m.text for m in request.messages)
         yield StreamTextDelta(delta="done")
         yield StreamEndEvent(stop_reason="stop", usage=Usage(input_tokens=10, output_tokens=5))
 
@@ -322,6 +324,273 @@ async def test_the_row_is_journaled_and_a_resume_folds_it_back(
             (rows[0]["record_id"], 27, "ok")
         ]
         assert resumed.channels_started is True
+
+
+async def test_resumed_peer_wake_spends_only_the_chat_request(
+    scratch: Any, model_wire: Wire
+) -> None:
+    """A prior bill is retained, not repeated when an idle runtime wakes cold."""
+    from local_operator import sdk
+    from local_operator.session.transcript import Transcript
+
+    decisions = DecisionWire()
+    out = await _one_turn(scratch, decisions)
+    journal = Transcript(out["directory"])
+    before = journal.channel_spend_rows()
+    assert len(before) == len(decisions.hosts) == model_wire.requests == 1
+    async with sdk.open_session(
+        _spec(resume=out["session_id"], world_root=scratch.cwd_path), roots=scratch
+    ) as resumed_proto:
+        resumed = cast(Any, resumed_proto)
+        hooks = resumed._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        peer_id = "peer-" + "a" * 32
+        pending = set(resumed._background_tasks)
+        await resumed.receive_peer_message(
+            "Check guide://agents",
+            sender={"session_id": "synthetic-peer"},
+            message_id=peer_id,
+            wake=True,
+        )
+        await asyncio.gather(*(resumed._background_tasks - pending))
+        assert hooks.frozen_task_id == peer_id
+        assert "guide://agents" in hooks.frozen_block
+        assert not hooks.classification_outstanding
+        assert model_wire.requests == 2
+    assert decisions.hosts == ["api.radienthq.com"]
+    assert Transcript(out["directory"]).channel_spend_rows() == before
+
+
+def _project_skill(scratch: Any, name: str, description: str, *, hide: bool = False) -> None:
+    directory = scratch.cwd_path / ".local-operator" / "skills" / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {description}\n"
+        f"disable-model-invocation: {str(hide).lower()}\n---\n\nSynthetic skill.\n"
+    )
+
+
+async def _peer_wake(session: Any, text: str, **kwargs: Any) -> None:
+    mark = session.turns_settled
+    await session.receive_peer_message(
+        text, sender={"session_id": "synthetic-peer"}, wake=True, **kwargs
+    )
+    await session.wait_turn_settled(mark)
+
+
+async def test_peer_advice_rechecks_live_skill_opt_out(scratch: Any, model_wire: Wire) -> None:
+    from local_operator import sdk
+
+    description = "Grafting apricots on moonfruit trees"
+    url = "skill://moonfruit"
+    _project_skill(scratch, "moonfruit", description)
+    decisions = DecisionWire()
+    async with sdk.open_session(_spec(world_root=scratch.cwd_path), roots=scratch) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        await _peer_wake(session, description)
+        assert url in hooks.frozen_block
+        _project_skill(scratch, "moonfruit", description, hide=True)
+        matches = []
+        for phase in ("edited", "warm-roster"):
+            if phase == "warm-roster":
+                # The operator path advances its own roster fingerprint. This
+                # must not make the old index a source of live eligibility again.
+                await session.prompt("Check the train timetable")
+                await _settle(session, decisions)
+                assert hooks.skills_by_name["moonfruit"].hide
+            for text in (description, url):
+                await _peer_wake(session, text)
+                if url in hooks.frozen_block:
+                    matches.append((phase, text))
+        assert not matches
+        # The gate follows current eligibility, not a permanent ban after an edit.
+        _project_skill(scratch, "moonfruit", description)
+        for text in (description, url):
+            await _peer_wake(session, text)
+            assert url in hooks.frozen_block
+        assert model_wire.requests == 8
+        assert len(decisions.hosts) == 1
+
+
+async def _open_background_turn(session: Any, opener: str) -> None:
+    from local_operator.harness.message_types import TEAM_BRIDGE_MESSAGE_TYPE
+    from local_operator.harness.wake_types import DueWake, WakeSchedule
+    from local_operator.monitors.delivery import MonitorDelivery
+
+    mark = session.turns_settled
+    text = "Report toy inventory"
+    if opener == "bridge":
+        await _peer_wake(session, text, custom_type=TEAM_BRIDGE_MESSAGE_TYPE)
+        return
+    if opener == "monitor":
+        await session._deliver_monitor(
+            MonitorDelivery(
+                monitor_id="inventory",
+                name="watch",
+                tool="bash",
+                changes=1,
+                checks=2,
+                skipped=0,
+                delta_text=text,
+                at_ms=1_756_000_000_000,
+            )
+        )
+    elif opener == "resume_catchup":
+        session._resume_catchup_text = text
+        session._resume_grace_ends_ms = 0
+        session._handle_missed_wakes()
+    else:
+        assert opener == "wake"
+        # Hidden wakes open immediately even with a recently active operator.
+        schedule = WakeSchedule(
+            id="inventory", message=text, next_due_at=0, created_at=0, hidden=True
+        )
+        await session._deliver_wake(
+            DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+        )
+    await session.wait_turn_settled(mark)
+
+
+@pytest.mark.parametrize("opener", ["wake", "monitor", "resume_catchup", "bridge"])
+async def test_cold_background_turn_does_not_route_the_last_user(
+    scratch: Any, model_wire: Wire, opener: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator import sdk
+    from local_operator.session.transcript import Transcript
+    from local_operator.skills.index import SkillIndex
+
+    queries: list[str] = []
+    select = SkillIndex.select
+
+    async def record(index: SkillIndex, query: str, **kwargs: Any) -> Any:
+        queries.append(query)
+        return await select(index, query, **kwargs)
+
+    monkeypatch.setattr(SkillIndex, "select", record)
+    decisions = DecisionWire()
+    out = await _one_turn(scratch, decisions)
+    before = Transcript(out["directory"]).channel_spend_rows()
+    assert len(before) == len(decisions.hosts) == model_wire.requests == 1
+    assert PROMPT in queries
+    queries.clear()
+
+    async with sdk.open_session(
+        _spec(resume=out["session_id"], world_root=scratch.cwd_path), roots=scratch
+    ) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        await _open_background_turn(session, opener)
+        assert model_wire.requests == 2
+        assert not hooks.frozen_query and not hooks.classification_outstanding
+    assert not queries
+    assert decisions.hosts == ["api.radienthq.com"]
+    assert Transcript(out["directory"]).channel_spend_rows() == before
+
+
+@pytest.mark.parametrize("door", ["held-prompt", "held-steer", "typed-quote"])
+async def test_wake_harvests_paid_advice_even_without_a_wake_deferral_stamp(
+    scratch: Any, model_wire: Wire, door: str
+) -> None:
+    from local_operator import sdk
+    from local_operator.harness.types import Message
+    from local_operator.session.goal_judge import goal_continuation_prompt
+    from local_operator.session.transcript import Transcript
+    from tests.unit.classification.test_accounting import answer_body
+
+    out = await _one_turn(scratch, DecisionWire())
+    text = "Tell a peer about the inventory"
+    if door == "typed-quote":
+        # Genuine TUI input can quote the exact text of a harness continuation.
+        text = goal_continuation_prompt(text)
+    else:
+        # The interruption left the user row durable but unanswered. On resume
+        # a same-ID retry is already in live context, not a second append.
+        await Transcript(out["directory"]).append_message(Message.user(text, id="u42"))
+
+    release = asyncio.Event()
+
+    async def delayed(req: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return httpx.Response(200, json=answer_body(question="recommend_tool", choice="send"))
+
+    async with sdk.open_session(
+        _spec(resume=out["session_id"], world_root=scratch.cwd_path), roots=scratch
+    ) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(delayed))
+        if door == "held-steer":
+            mark = session.turns_settled
+            session.steer(text, message_id="u42")
+            await session.wait_turn_settled(mark)
+        else:
+            await session.prompt(text, message_id="u42")
+        assert session._last_operator_turn_end is None
+        assert "tool://send" not in model_wire.last_messages
+        (pending,) = hooks.classification_outstanding
+        assert pending.task_id == "u42"
+        release.set()
+        assert "tool://send" in (await pending.task).block
+        await _open_background_turn(session, "wake")
+        assert model_wire.requests == 3
+        assert "tool://send" in model_wire.last_messages
+        assert hooks.classification_answered_task_id == "u42"
+    rows = Transcript(out["directory"]).channel_spend_rows()
+    assert [(r["status"], r["amount_micro"]) for r in rows] == [("ok", 27), ("ok", 27)]
+
+
+async def test_catchup_folded_into_a_prompt_routes_only_the_new_user(
+    scratch: Any, model_wire: Wire
+) -> None:
+    """After an automation-only turn, a real user in the opening batch still wins."""
+    from local_operator import sdk
+
+    decisions = DecisionWire()
+    async with sdk.open_session(_spec(world_root=scratch.cwd_path), roots=scratch) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        await _open_background_turn(session, "monitor")
+        session._resume_catchup_text = "Report toy inventory"
+        session._resume_grace_ends_ms = 0
+        await session.prompt(PROMPT)
+        await _settle(session, decisions)
+        assert session._resume_catchup_sent
+        assert hooks.frozen_query == PROMPT
+        assert model_wire.requests == 2 and len(decisions.hosts) == 1
+
+
+@pytest.mark.parametrize("opener", ["wake", "bridge"])
+async def test_settled_peer_never_reroutes_on_unrelated_input(
+    scratch: Any, model_wire: Wire, opener: str
+) -> None:
+    from local_operator import sdk
+
+    decisions = DecisionWire()
+    async with sdk.open_session(_spec(world_root=scratch.cwd_path), roots=scratch) as proto:
+        session = cast(Any, proto)
+        hooks = session._knowledge_hooks
+        hooks.classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(decisions))
+        await session.prompt("Check the train timetable")
+        await _settle(session, decisions)
+        await _peer_wake(session, "Please consult skill://other-test-one on apricot grafting")
+        assert not session.is_streaming and "skill://other-test-one" not in hooks.frozen_block
+        before = len(session._transcript.entries())
+        _project_skill(scratch, "other-test-one", "Grafting apricots")
+        await _open_background_turn(session, opener)
+        assert model_wire.requests == 3
+        assert not hooks.classification_outstanding and len(decisions.hosts) == 1
+        assert not hooks.frozen_query  # No prior operator query, even on a decision cache hit.
+        # Old history is immutable. Check only the *new* advice and state deltas.
+        assert "skill://other-test-one" not in hooks.frozen_block
+        assert not any(
+            "skill://other-test-one" in str(entry.payload)
+            for entry in session._transcript.entries()[before:]
+            if entry.payload.get("custom_type") == "session_state"
+        )
 
 
 async def test_an_in_flight_request_abandoned_at_dispose_is_journaled(

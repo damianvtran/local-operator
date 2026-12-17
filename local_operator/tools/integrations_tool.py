@@ -40,9 +40,10 @@ from __future__ import annotations
 
 import json
 import logging
+import unicodedata
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from local_operator.harness.types import AgentTool, ToolContext, ToolResult
 from local_operator.tools.builtin import _error, _guard, _text, _validation_error
@@ -80,6 +81,7 @@ SERVER_ACTION = {
 _DESCRIPTION = (
     "Provision Radient Team Integrations for the user's organization (owner/admin; Team plan or "
     "trial). Read guide://team-bridge-integrations first. Ops: status, list, get_app, draft_app, "
+    "update_app (name/description only; empty description clears, no widening approval), "
     "publish_app, add_to_channel, update_channel, create_hook, enable_hook, disable_hook, "
     "mint_token, rotate_token, revoke. draft_app and widening ops (credentials, channel add, "
     "enable_hook, widening update_channel) file ONE approval ask and return state=queued: end the "
@@ -98,6 +100,7 @@ class IntegrationsParams(BaseModel):
         "list",
         "get_app",
         "draft_app",
+        "update_app",
         "publish_app",
         "add_to_channel",
         "update_channel",
@@ -113,9 +116,12 @@ class IntegrationsParams(BaseModel):
     )
     app_id: str | None = Field(default=None, description="iap_… app id.")
     name: str | None = Field(
-        default=None, description="draft_app: app name; create_hook: automation name."
+        default=None, description="draft_app/update_app: app name; create_hook: automation name."
     )
-    description: str | None = Field(default=None, description="draft_app: short description.")
+    description: str | None = Field(
+        default=None,
+        description="draft_app/update_app: short description (empty clears on update).",
+    )
     scopes: list[str] | None = Field(
         default=None,
         description=(
@@ -162,6 +168,31 @@ class IntegrationsParams(BaseModel):
     )
     ask_id: str | None = Field(default=None, description="The approval ask to act on.")
     reask: bool = Field(default=False, description="File a fresh approval after a timeout/expiry.")
+
+    @model_validator(mode="after")
+    def validate_app_metadata(self) -> IntegrationsParams:
+        if self.op != "update_app":
+            return self
+        fields = self.model_fields_set
+        if fields - {"op", "tenant_id", "app_id", "name", "description"}:
+            raise ValueError("update_app accepts only tenant_id, app_id, name and description.")
+        if any(getattr(self, field) is None for field in fields):
+            raise ValueError("Omit missing update_app fields; null is not accepted.")
+        if not self.app_id or not fields.intersection({"name", "description"}):
+            raise ValueError("update_app needs app_id and at least one of name or description.")
+        for field, limit in (("name", 40), ("description", 280)):
+            value = getattr(self, field)
+            if value is None:
+                continue
+            value = unicodedata.normalize("NFC", value.strip())
+            if (field == "name" and not value) or len(value) > limit:
+                raise ValueError(
+                    f"{field} must be within {limit} characters; name cannot be blank."
+                )
+            if any(unicodedata.category(char) in {"Cc", "Cs"} for char in value):
+                raise ValueError(f"{field} cannot contain control characters.")
+            setattr(self, field, value)
+        return self
 
 
 def _approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
@@ -594,6 +625,32 @@ class _Run:
         if visibility:
             out["visibility"] = visibility
         return _result(self.tool_call_id, out)
+
+    async def update_app(self) -> ToolResult:
+        from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
+
+        app_id = check_id("app", self.p.app_id)
+        out = await self.client.update_app(
+            self.tenant, app_id, name=self.p.name, description=self.p.description
+        )
+        app = out.get("app")
+        if not isinstance(app, dict) or app.get("id") != app_id:
+            raise IntegrationRefusal("refused", "Radient returned no matching app metadata.")
+        # Draft PATCH returns a fresh publish commitment; it never belongs in tool history.
+        return _result(
+            self.tool_call_id,
+            {
+                "ok": True,
+                "op": "update_app",
+                "state": "done",
+                "tenant_id": self.tenant,
+                "app_id": app_id,
+                "name": app.get("name"),
+                "description": app.get("description", ""),
+                "status": app.get("status"),
+                "revision": app.get("revision"),
+            },
+        )
 
     async def draft_app(self) -> ToolResult:
         from local_operator.team_bridge.integrations import (
@@ -1249,6 +1306,8 @@ async def execute_integrations(
             )
         if params.op == "get_app":
             return await run.get_app()
+        if params.op == "update_app":
+            return await run.update_app()
         if params.op == "draft_app":
             return await run.draft_app()
         if params.op == "disable_hook":

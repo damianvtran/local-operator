@@ -45,6 +45,77 @@ Text, and rendered frames:
 
 Left in their tree, this is litter they cannot tell apart from output.
 
+## Read handed-off artifacts between parent and child
+
+Plan a **fresh handoff** before running anything. Passing a parent's input
+**directory** to an external Python writer stays under dangerous-delete REVIEW,
+even offline with a separate new output: Guard cannot prove what the program
+will do to the directory. The same applies in the other direction. An exact
+file path alone doesn't prove a writer is read-only either. **After a refusal,
+stop and report it.** Don't retry, copy or reroute the refused material.
+
+1. **Pin the inputs.** The producer finishes writing and supplies exact absolute
+   paths and SHA-256 digests of the agreed non-sensitive regular files. Keep
+   the files and paths fixed until the reader finishes. Check components from
+   the top down (`ls -ld`); reject symlinks anywhere, multiply linked files,
+   credentials and anything still changing. If you can't establish this, stop.
+   For simple inspection use `read` on each named file and compare the pins
+   with a standalone checksum (`sha256sum` also works):
+
+```sh
+shasum -a 256 -- '/absolute/child/scratchpad/receipts/results.txt'
+```
+
+2. **For processing, separate the read from the writer.** In a standalone
+   `bash` call use bare `python3 -I -c` with a literal root and fixed leaves,
+   not a directory scan. `-I` keeps the working directory off the import path;
+   it isn't a sandbox. Guard can skip the dangerous-delete judge when it proves
+   the code read-only and verifies the sole stdout redirect to non-code data in
+   your own pad. Ordinary approvals and stricter rules still apply.
+
+   First check both output names are unused (including dangling links) and
+   no other writer can race you: `>` opens the file before Python runs. Here
+   the parent supplied four UTF-8 strings (`red`, `blue`, `green`, `gold`, no
+   newlines). Substitute only the agreed literal root, fixed basenames and
+   pins. Use simple paths without quotes, backslashes or `..` components.
+
+```sh
+python3 -I -c 'import hashlib, json
+from pathlib import Path
+root = Path("/absolute/parent/scratchpad/inputs")
+pins = {
+    "north.txt": "b1f51a511f1da0cd348b8f8598db32e61cb963e5fc69e2b41485bf99590ed75a",
+    "east.txt": "16477688c0e00699c6cfa4497a3612d7e83c532062b64b250fed8908128ed548",
+    "south.txt": "ba4788b226aa8dc2e6dc74248bb9f618cfa8c959e0c26c147be48f6839a0b088",
+    "west.txt": "24d7f03d8dc3c3666969e6fa5bb1fac4736d3f1353c28307ed51b320f9dc42d3",
+}
+rows = []
+for name, pin in pins.items():
+    path = root / name
+    assert not any(p.is_symlink() for p in reversed(path.parents))
+    assert not path.is_symlink() and path.is_file()
+    data = path.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == pin
+    rows.append((name, data.decode("utf-8")))
+print(json.dumps(dict(rows)))' > "$LOCAL_OPERATOR_SCRATCHPAD/verified.json"
+```
+
+   For a parent verifying a child's artifacts, the same read can produce a
+   checksum manifest instead: use the child's root and pins, replace the
+   append line with `rows.append((name, pin))` after the comparison, and
+   redirect to a fresh `manifest.json` in the parent's own pad.
+
+3. **Require exit code 0** and check the JSON has exactly the expected records.
+   Never consume an empty or partial redirect after a failed check. In a
+   **separate** call run your own reviewed offline writer on that data only,
+   with a fresh output. Never pass it parent paths or interpret data as code
+   or paths. For example, for a writer that accepts two positional arguments:
+
+```sh
+python3 -I "$LOCAL_OPERATOR_SCRATCHPAD/summary.py" \
+  "$LOCAL_OPERATOR_SCRATCHPAD/verified.json" "$LOCAL_OPERATOR_SCRATCHPAD/summary.txt"
+```
+
 ## Use something else for
 
 - Anything the user asked for as an output → the working directory, at the path
@@ -169,11 +240,10 @@ scratch — possibly your own — out of one is yours to do.
 
 ## A file another agent or session must read
 
-Your pad is per-session and another session cannot read it — but the PATH can
-be handed over: write the file to the pad and pass a subagent the absolute path
-the result prints, and the same holds for a path a later turn of your OWN
-session needs. The pad is private and the path is ordinary, and it is the path
-— not the pad — that crosses the boundary.
+`scratchpad://` always names the caller's own pad. For a fresh parent-to-child
+handoff, pass the finished files' absolute paths and SHA-256 pins, not access
+to the directory. Follow **Read handed-off artifacts between parent and child**
+above. A later turn of your own session can reuse its own pad directly.
 
 The opposite gesture looks identical and is the mistake to watch: handing a
 path to something that has to outlive this session. The pad is session-SCOPED,

@@ -69,6 +69,10 @@ def bridge_unavailable() -> Msg:
     return Msg("relay.transcript.bridge.unavailable", {})
 
 
+def checklist_failed() -> Msg:
+    return Msg("relay.transcript.checklist_failed", {})
+
+
 def composer_queued(*, count: int | float) -> Msg:
     return Msg("relay.transcript.composer.queued", {"count": count})
 
@@ -163,6 +167,34 @@ def older_start() -> Msg:
 
 def session_unread_refused() -> Msg:
     return Msg("relay.transcript.session.unread_refused", {})
+
+
+def todos_active() -> Msg:
+    return Msg("relay.transcript.todos.active", {})
+
+
+def todos_blocked() -> Msg:
+    return Msg("relay.transcript.todos.blocked", {})
+
+
+def todos_done() -> Msg:
+    return Msg("relay.transcript.todos.done", {})
+
+
+def todos_dropped() -> Msg:
+    return Msg("relay.transcript.todos.dropped", {})
+
+
+def todos_paused() -> Msg:
+    return Msg("relay.transcript.todos.paused", {})
+
+
+def todos_pending() -> Msg:
+    return Msg("relay.transcript.todos.pending", {})
+
+
+def todos_progress(*, closed: int | float, total: int | float) -> Msg:
+    return Msg("relay.transcript.todos.progress", {"closed": closed, "total": total})
 
 
 def tool_group_message_from(*, name: str) -> Msg:

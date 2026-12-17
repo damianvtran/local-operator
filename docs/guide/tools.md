@@ -79,6 +79,24 @@ spends can be rotated (or listed) ahead of a free leg.
 
 The same controls are available in-app via `/search`.
 
+## Photos from cited sources
+
+When a picture helps identify an item, `web_fetch(url=source, photo="auto")`
+reads the page and checks its Open Graph image. For a specific color or style,
+pass the direct HTTPS image URL as `photo` instead. This skips the page when
+the image succeeds unless you also ask for `query` or `raw`. A photo alone
+doesn't verify price, stock, or any other page claim.
+
+Cite the exact source as `[item name](source)` in the same answer, keeping
+variant parameters. The first three distinct available photos appear in link
+order on supporting clients. The viewer never loads them from the site, and
+the model never receives them. If a photo fails, or the client only displays
+text, the ordinary source link still works.
+
+Request photos only for likely picks. Each distinct successful download,
+even one you don't cite, uses local disk space in the attachment store.
+Unlike the page cache, those files don't expire.
+
 ## Skills and guides
 
 Drop a `SKILL.md` (with optional reference files) into

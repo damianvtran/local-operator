@@ -50,6 +50,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "browser",
         "classification",
         "code-requests",
+        "computer",
         "configuration",
         "console",
         "credentials",
@@ -58,6 +59,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "extensions",
         "failover",
         "first-run",
+        "gcloud-setup",
         "google-vertex",
         "guard",
         "guardrails",
@@ -153,6 +155,8 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("image to image edit of a product photo", "image-generation"),
         ("what are the highlights under my answer and how do I turn them off", "highlights"),
         ("create a Radient personal tunnel with OpenCode routes and billing", "tunnel"),
+        ("Ada, can you take a look and see if you can improve our teams?", "teams"),
+        ("check the latest public Hub updates for our teams", "teams"),
         ("why is my usage blank", "qwencloud"),
         ("my google vertex sign-in keeps expiring", "google-vertex"),
         (
@@ -532,6 +536,23 @@ def test_system_tools_guide_agrees_with_the_console_guide_on_approval() -> None:
     console = resolver("guide://console")
     assert console is not None
     assert "ask first, then relay the password by `secret_ref`" in console
+
+
+def test_system_tools_guide_allows_ephemeral_checksum_verified_scratchpad_binaries() -> None:
+    """Ephemeral, checksum-verified standalone CLI binaries unpacked into
+    ``$LOCAL_OPERATOR_SCRATCHPAD`` make zero persistent machine change and need
+    no ``ask``, while persistent installs still require explicit approval and
+    separate browser engines stay banned."""
+    resolver = make_guide_resolver({guide.name: guide for guide in discover_guides()})
+    body = resolver("guide://system-tools")
+    assert body is not None
+    flat = " ".join(body.split())
+    assert "Never install anything silently" in flat
+    assert "$LOCAL_OPERATOR_SCRATCHPAD" in flat
+    assert "shasum -a 256 --check" in flat
+    assert "sha256sum -c" in flat
+    assert "no browser engine (never Playwright/Chromium)" in flat
+    assert "makes zero persistent change to the machine and does not need approval" in flat
 
 
 def test_installing_a_missing_tool_is_reachable_from_the_console_surfaces() -> None:

@@ -329,3 +329,35 @@ async def test_a_listing_of_many_local_rows_reads_the_receipts_once(
     assert sorted(calls[0]) == sorted(unrecorded)
     assert details["team_attachment"][unrecorded[0]] == "detached"
     assert sum(1 for line in text.splitlines() if "(detached" in line) == 1, text
+
+
+@pytest.mark.asyncio
+async def test_a_deeply_nested_record_costs_its_row_not_the_listing(root: Path) -> None:
+    """Code+QA review of #5063, MINOR-1: a crafted sidecar is no claim, not a crash.
+
+    200,000 nested ``[`` made ``json`` raise ``RecursionError`` out of the
+    team-state and attachment readers and took down the whole local listing
+    and ``info``. Each bad row now reads as an invalid file does: the
+    team-state row keeps its name with no verdict, the attachment row has no
+    team, and the healthy detached row beside them is untouched.
+    """
+    from local_operator.resume import ATTACHMENT_SIDECAR_NAME, TEAM_STATE_SIDECAR_NAME
+
+    nested = "[" * 200_000
+    detached, bad_state, bad_attachment = "d5188ee17409", "dee9dee90001", "dee9dee90002"
+    write_team_state(_session(root, detached, "detached worker"), "lopdev", attached=False)
+    (_session(root, bad_state, "crafted state") / TEAM_STATE_SIDECAR_NAME).write_text(
+        nested, encoding="utf-8"
+    )
+    (_session(root, bad_attachment, "crafted attachment") / ATTACHMENT_SIDECAR_NAME).write_text(
+        nested, encoding="utf-8"
+    )
+
+    text, details = await _list(root)
+    assert _team_bit(_line(text, detached)) == "team: lopdev (detached at last run)", text
+    assert _team_bit(_line(text, bad_state)) == "team: lopdev", text
+    assert "team: " not in _line(text, bad_attachment), text
+    assert details["team_attachment"] == {detached: "detached"}
+    for sid in (bad_state, bad_attachment):
+        _, info_details = await _info(root, sid)
+        assert "team_attachment" not in info_details

@@ -657,7 +657,12 @@ def test_an_edit_keeps_a_locally_discarded_originals_parked_rows(api) -> None:  
     edit = store.supersede_for_edit(owner, MESSAGE_ID, REV2, 2, conversation_id=CONVERSATION_ID)
 
     # The revision is still forced into review; the settled original is left alone.
-    assert edit == {"stale": False, "force_review": True, "superseded": ()}
+    assert edit == {
+        "stale": False,
+        "force_review": True,
+        "superseded": (),
+        "prior_subjects": (MESSAGE_ID,),
+    }
     assert store.edit_supersession(owner, MESSAGE_ID) is None
     assert _hold_keys_naming(config_dir, MESSAGE_ID) == parked
     assert store.owner_release(owner, MESSAGE_ID)["outcome"] == LOCAL_TERMINAL
@@ -666,7 +671,12 @@ def test_an_edit_keeps_a_locally_discarded_originals_parked_rows(api) -> None:  
     assert after["decision"]["outcome"] == LOCAL_TERMINAL
     # A re-drive of the same revision keeps the forced review.
     again = store.supersede_for_edit(owner, MESSAGE_ID, REV2, 2, conversation_id=CONVERSATION_ID)
-    assert again == {"stale": False, "force_review": True, "superseded": ()}
+    assert again == {
+        "stale": False,
+        "force_review": True,
+        "superseded": (),
+        "prior_subjects": (MESSAGE_ID,),
+    }
 
 
 def test_a_revisions_lost_admit_recovers_from_the_originals_history_row(

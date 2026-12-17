@@ -45,17 +45,25 @@ _WAV_BYTES = b"RIFF\x00\x00\x00\x00WAVEfmt " + b"\x00" * 64
 
 
 class FakeStore:
-    def __init__(self, keys: dict[str, str] | None = None):
+    def __init__(self, keys: dict[str, str] | None = None, *, oauth_access: Any = None):
         self.keys = dict(keys or {})
+        self.oauth_access = oauth_access
 
     async def get_api_key(self, provider, session_id=None, *, read_only=False, **kwargs):
         return self.keys.get(provider)
 
     async def has_persisted_credential(self, provider, session_id=None):
-        return bool(self.keys.get(provider))
+        return bool(self.keys.get(provider)) or (
+            provider == "radient" and self.oauth_access is not None
+        )
 
     async def get_persisted_api_key(self, provider, session_id=None, *, kinds=None):
         return self.keys.get(provider)
+
+    async def get_oauth_access(self, provider, session_id=None, *, read_only=False):
+        if provider == "radient":
+            return self.oauth_access
+        return None
 
 
 @pytest.fixture
@@ -518,24 +526,40 @@ async def test_the_cascade_route_records_the_envelope_provider_and_correlates(
                 }
             )
 
+    async def not_reached(*args, **kwargs):
+        pytest.fail("a signed-in successful Radient take must not reach the BYOK rung")
+
     monkeypatch.setattr(cascade, "RadientClient", FakeRadient)
-    store_override(FakeStore({"radient": "stub"}))
+    monkeypatch.setattr(cascade, "_run_elevenlabs_rung", not_reached)
+    store_override(FakeStore({"radient": "stub", "elevenlabs": "fallback"}))
     captured: list[Any] = []
     monkeypatch.setattr(
         "local_operator.server.utils.voice_spend.enqueue_channel_record",
         captured.append,
     )
 
+    from local_operator.session.channel_spend import read_pending_records
+
+    directory = app.state.config_manager.config_dir / "sessions" / "sess-qa-cascade"
+    directory.mkdir(parents=True)
+    # A pre-desktop session has activity but no desktop marker.
+    (directory / "transcript.jsonl").touch()
     response = await test_app_client.post(
         "/v1/stt/transcriptions",
         files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
-        data={"session_id": "sess-qa-cascade"},
+        data={"session_id": "sess-qa-cascade", "composer": "true", "audio_duration_s": "56"},
     )
 
     assert response.status_code == 200, response.text
     assert response.json()["result"]["path"] == "provider_stt_radient"
-    assert captured, "the route must record the hub's charge"
-    record = captured[0]
+    # No owner-specific event may precede the receipt store's decision.
+    assert [(item.session_id, item.rev) for item in captured] == [("", 0), ("sess-qa-cascade", 1)]
+    record = captured[-1]
+    assert response.json()["result"]["spend"] == record.to_details()
+    assert response.json()["result"]["stt_receipt_id"] is None
+    assert read_pending_records(directory)[0]["record"] == record.to_details()
+    assert record.record_id == "stt:qa-cascade-0001"
+    assert record.funding == "usage_based"
     assert record.provider == "elevenlabs", "Q3: the envelope's own provider field"
     assert record.units == 3.0 and record.unit == "seconds"
     assert record.amount_micro == 1000 and record.billing_basis == "billed"
@@ -543,6 +567,133 @@ async def test_the_cascade_route_records_the_envelope_provider_and_correlates(
     assert sent, "the Radient rung must have run"
     assert sent[0]["session_id"] == "sess-qa-cascade", "Q4: the correlation id rides"
     assert len(sent[0]["client_request_id"]) == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", [None, "0"])
+async def test_included_take_keeps_funding_and_serving_vendor_without_a_price(
+    test_app_client, monkeypatch, amount
+) -> None:
+    from local_operator.clients.radient_cost import cost_from_payload
+    from local_operator.stt import SttOutcome
+
+    captured = []
+    monkeypatch.setattr(
+        "local_operator.server.utils.voice_spend.enqueue_channel_record", captured.append
+    )
+    cost = {"basis": "subscription-api-equivalent", "provider": "radient"}
+    if amount is not None:
+        cost["amount_usd"] = amount
+
+    async def transcribe(*args, **kwargs):
+        return SttOutcome(
+            text="included",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+            cost=cost_from_payload({"cost": cost}),
+        )
+
+    monkeypatch.setattr(stt_routes, "transcribe_audio", transcribe)
+    response = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    spend = result["spend"]
+    assert spend == captured[0].to_details()
+    assert result["provider"] == "elevenlabs" and spend["provider"] == "radient"
+    assert spend["funding"] == "subscription"
+    assert spend["amount_micro"] == (None if amount is None else 0)
+    assert spend["billing_basis"] == (
+        "not_tracked" if amount is None else "subscription_api_equivalent"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft_first", [True, False])
+async def test_one_usage_id_has_one_owner_across_current_and_draft_takes(
+    test_app_client, monkeypatch, draft_first
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from local_operator.analytics import recorder as recorder_module
+    from local_operator.analytics.store import AnalyticsStore
+    from local_operator.clients.radient_cost import RadientCost
+    from local_operator.server.utils.desktop_receipts import DesktopReceipts
+    from local_operator.session.channel_spend import read_pending_records
+    from local_operator.stt import SttOutcome
+    from tests.unit.session.test_channel_spend_session import _settle, make_session
+
+    root = app.state.config_manager.config_dir
+    sessions = root / "sessions"
+    for name in ("one", "two"):
+        directory = sessions / name
+        directory.mkdir(parents=True)
+        (directory / "desktop.json").write_text("{}")
+    usage = "replayed"
+
+    async def transcribe(*args, **kwargs):
+        return SttOutcome(
+            text="words",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            cost=RadientCost(amount_micro=127, basis="billed", usage_record_id=usage),
+        )
+
+    async def take(session_id=""):
+        response = await test_app_client.post(
+            "/v1/stt/transcriptions",
+            files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+            data={"composer": "true", "session_id": session_id},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["result"]
+
+    monkeypatch.setattr(stt_routes, "transcribe_audio", transcribe)
+    db = root / "analytics.db"
+    recorder = recorder_module.reset_recorder_for_test(AnalyticsStore(db_path=db))
+    try:
+        key = (await take())["stt_receipt_id"] if draft_first else None
+        if draft_first:
+            assert key
+            # A replay may repair a bound charge but never claim a new one.
+            app.state.desktop_receipts.claim_stt("two", [key], replay=True)
+            assert not read_pending_records(sessions / "two")
+        first = await take("one")
+        assert first["spend"]["session_id"] == "one" and first["stt_receipt_id"] is None
+        app.state.desktop_receipts.close()
+        app.state.desktop_receipts = DesktopReceipts(root)
+        if key:
+            app.state.desktop_receipts.claim_stt("two", [key])
+        for destination in ("one", "", "two"):
+            repeated = await take(destination)
+            assert repeated["stt_receipt_id"] is None
+            assert repeated["spend"] == first["spend"]
+        assert len(read_pending_records(sessions / "one")) == 1
+        assert not read_pending_records(sessions / "two")
+        usage = "distinct"
+        await take("two")
+        for name, record_id in (("one", "stt:replayed"), ("two", "stt:distinct")):
+            session = make_session(sessions, session_name=name)
+            await session.ingest_stt_handoffs()
+            await _settle(session)
+            rows = session.transcript.channel_spend_rows()
+            assert [row["record_id"] for row in rows] == [record_id]
+            session.transcript.close()
+        recorder.flush_for_test()
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute(
+                "SELECT record_id, session_id, amount_micro FROM channel_calls ORDER BY session_id"
+            ).fetchall() == [("stt:replayed", "one", 127), ("stt:distinct", "two", 127)]
+            assert conn.execute(
+                "SELECT SUM(calls), SUM(amount_micro) FROM channel_daily"
+            ).fetchone() == (2, 254)
+    finally:
+        recorder_module.reset_recorder_for_test()
 
 
 @pytest.mark.asyncio
@@ -644,3 +795,290 @@ async def test_paths_never_lists_groq_even_with_a_stored_groq_key(
     with_key = (await test_app_client.get("/v1/stt/paths")).json()
     assert with_key == baseline
     assert "groq" not in str(with_key).lower()
+    composer = (await test_app_client.get("/v1/stt/paths?composer=true")).json()["result"]
+    assert composer["path"] == "provider_stt_groq"
+    assert [rung["path"] for rung in composer["rungs"]][:4] == [
+        "provider_stt_radient",
+        "provider_stt_elevenlabs",
+        "provider_stt_openai",
+        "provider_stt_groq",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, model, payload, duration, units, micros",
+    [
+        ("elevenlabs", "scribe_v3", {}, "18", 18, 1000),
+        ("openai-key", "gpt-4o-transcribe", {"usage": {"seconds": 7}}, "18", 7, 700),
+        ("openai-key", "whisper-1", {"duration": 2.5}, "18", 2.5, 250),
+        ("groq", "whisper-large-v3-turbo", {}, "1.2", 10, 111),
+        ("elevenlabs", "scribe_v3", {}, "NaN", 0, None),
+        ("openai-key", "gpt-4o-transcribe", {"usage": {"seconds": 0}}, "18", 0, None),
+    ],
+)
+async def test_composer_prices_only_the_serving_byok_model(
+    test_app_client,
+    store_override,
+    elevenlabs_upstream,
+    monkeypatch,
+    key,
+    model,
+    payload,
+    duration,
+    units,
+    micros,
+) -> None:
+    from local_operator.stt import cascade, clients
+
+    def respond(request):
+        if model == "whisper-1" and b"gpt-4o-transcribe" in request["body"]:
+            return 404, {"error": {"code": "model_not_found"}}
+        return 200, {"text": "a draft", **payload}
+
+    upstream = elevenlabs_upstream(respond)
+    monkeypatch.setattr(clients, "OPENAI_STT_BASE_URL", upstream.base_url)
+    monkeypatch.setattr(cascade, "GROQ_STT_BASE_URL", upstream.base_url)
+    store_override(FakeStore({key: "synthetic"}))
+    response = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true", "audio_duration_s": duration, "amount_micro": "100000000"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    spend = result["spend"]
+    assert result["stt_receipt_id"] and not spend["session_id"]
+    assert spend["provider"] == key.removesuffix("-key")
+    assert (spend["model"], spend["funding"]) == (model, "api_key")
+    assert (spend["amount_micro"], spend["units"], spend["unit"]) == (micros, units, "seconds")
+    assert spend["billing_basis"] == ("estimated" if micros else "not_tracked")
+    assert spend["cost_source"] == ("catalogue" if micros else "none")
+
+
+@pytest.mark.asyncio
+async def test_composer_falls_forward_only_after_radient_fails(
+    test_app_client, store_override, elevenlabs_upstream, monkeypatch
+) -> None:
+    from local_operator.clients._http import APIError
+    from local_operator.stt import cascade
+
+    async def available(*args, **kwargs):
+        return True
+
+    async def refused(*args, **kwargs):
+        raise APIError("insufficient credits", status_code=402)
+
+    monkeypatch.setattr(cascade, "has_persisted_radient_credential", available)
+    monkeypatch.setattr(cascade, "_run_radient_rung", refused)
+    store_override(FakeStore({"elevenlabs": "synthetic"}))
+    elevenlabs_upstream(lambda request: (200, {"text": "fallback"}))
+    response = await test_app_client.post(
+        "/v1/stt/transcriptions",
+        files={"file": ("clip.wav", _WAV_BYTES, "audio/wav")},
+        data={"composer": "true", "audio_duration_s": "9"},
+    )
+    result = response.json()["result"]
+    assert [(a["path"], a["outcome"]) for a in result["attempts"]] == [
+        ("provider_stt_radient", "failed"),
+        ("provider_stt_elevenlabs", "ok"),
+    ]
+    assert result["spend"]["amount_micro"] == 500
+    assert result["spend"]["funding"] == "api_key"
+
+
+# -- Voice profile enrollment error promotion & sample_index propagation -----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream_code,details,expected_code,expected_sample_index",
+    [
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_too_short", "sample_index": 1},
+            "enrollment_too_short",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_low_snr", "sample_index": 0},
+            "enrollment_low_snr",
+            0,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_clipped", "sample_index": 1},
+            "enrollment_clipped",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_too_long", "sample_index": 0},
+            "enrollment_too_long",
+            0,
+        ),
+        (
+            "enrollment_multi_speaker_detected",
+            {"sample_index": 1},
+            "enrollment_multi_speaker_detected",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "unknown_untrusted_reason"},
+            "enrollment_audio_invalid",
+            None,
+        ),
+        (
+            "enrollment_audio_invalid",
+            None,
+            "enrollment_audio_invalid",
+            None,
+        ),
+    ],
+)
+async def test_voice_profile_enrollment_route_propagates_reason_and_sample_index(
+    test_app_client,
+    store_override,
+    monkeypatch,
+    upstream_code: str,
+    details: dict[str, Any] | None,
+    expected_code: str,
+    expected_sample_index: int | None,
+) -> None:
+    """``POST /v1/stt/voice-profiles`` promotes known quality reasons and ``sample_index``."""
+    from local_operator.env import EnvConfig
+    from local_operator.providers.auth_store import OAuthAccess
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    payload: dict[str, Any] = {
+        "error": "Sample failed quality validation.",
+        "code": upstream_code,
+    }
+    if details is not None:
+        payload["details"] = details
+
+    upstream = FakeUpstream(lambda _req: (400, payload))
+    try:
+        base_url = f"{upstream.base_url}/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", base_url)
+        app.state.env_config = EnvConfig(radient_api_base_url=base_url)
+        store_override(
+            FakeStore(
+                oauth_access=OAuthAccess(
+                    access_token="synthetic-personal-jwt",
+                    credential_id=1,
+                    kind="oauth",
+                    account_id="acct_human_1",
+                )
+            )
+        )
+
+        response = await test_app_client.post(
+            "/v1/stt/voice-profiles",
+            files=[
+                ("files", ("phrase-1.wav", _WAV_BYTES, "audio/wav")),
+                ("files", ("phrase-2.wav", _WAV_BYTES, "audio/wav")),
+            ],
+            data={
+                "consent_accepted": "true",
+                "consent_version": "voice-lock-consent@2026-12-15",
+            },
+        )
+    finally:
+        upstream.stop()
+
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == expected_code
+    assert detail["text"] == "Sample failed quality validation."
+    assert detail["params"]["error"] == "Sample failed quality validation."
+    if expected_sample_index is None:
+        assert "sample_index" not in detail["params"]
+    else:
+        assert detail["params"]["sample_index"] == expected_sample_index
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream_code,details,expected_code,expected_sample_index",
+    [
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_too_short", "sample_index": 1},
+            "enrollment_too_short",
+            1,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_clipped", "sample_index": 0},
+            "enrollment_clipped",
+            0,
+        ),
+        (
+            "enrollment_multi_speaker_detected",
+            {"sample_index": 0},
+            "enrollment_multi_speaker_detected",
+            0,
+        ),
+        (
+            "enrollment_audio_invalid",
+            {"reason": "enrollment_low_snr"},
+            "enrollment_low_snr",
+            None,
+        ),
+    ],
+)
+async def test_voice_profile_add_sample_route_propagates_reason_and_sample_index(
+    test_app_client,
+    store_override,
+    monkeypatch,
+    upstream_code: str,
+    details: dict[str, Any],
+    expected_code: str,
+    expected_sample_index: int | None,
+) -> None:
+    """``POST /v1/stt/voice-profiles/{id}/samples`` promotes reasons and ``sample_index``."""
+    from local_operator.env import EnvConfig
+    from local_operator.providers.auth_store import OAuthAccess
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    payload: dict[str, Any] = {
+        "error": "Calibration clip rejected.",
+        "code": upstream_code,
+        "details": details,
+    }
+
+    upstream = FakeUpstream(lambda _req: (400, payload))
+    try:
+        base_url = f"{upstream.base_url}/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", base_url)
+        app.state.env_config = EnvConfig(radient_api_base_url=base_url)
+        store_override(
+            FakeStore(
+                oauth_access=OAuthAccess(
+                    access_token="synthetic-personal-jwt",
+                    credential_id=1,
+                    kind="oauth",
+                    account_id="acct_human_1",
+                )
+            )
+        )
+
+        response = await test_app_client.post(
+            "/v1/stt/voice-profiles/vp_test_1/samples",
+            files={"file": ("calibration.wav", _WAV_BYTES, "audio/wav")},
+        )
+    finally:
+        upstream.stop()
+
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == expected_code
+    assert detail["text"] == "Calibration clip rejected."
+    assert detail["params"]["error"] == "Calibration clip rejected."
+    if expected_sample_index is None:
+        assert "sample_index" not in detail["params"]
+    else:
+        assert detail["params"]["sample_index"] == expected_sample_index

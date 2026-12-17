@@ -480,10 +480,12 @@ async def test_the_sweeper_hands_every_outcome_to_the_walk(
         session_id: str,
         cwd: str,
         due_ms: int,
-        moment: int,
+        now_ms: int | None,
         semaphore: object,
         *,
         on_outcome=None,
+        schedule_id: str = "",
+        probe_first: bool = False,
     ) -> bool:
         seen["on_outcome"] = on_outcome
         assert on_outcome is not None, "the sweeper must pass the walk's callback"

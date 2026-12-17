@@ -92,7 +92,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from local_operator.config import ConfigManager
@@ -108,6 +108,7 @@ from local_operator.server.models.desktop_team_bridge_owner_audit import (
     owner_audit_projection,
 )
 from local_operator.server.models.schemas import CRUDResponse
+from local_operator.server.routes import vault_onboarding
 from local_operator.server.routes.desktop_sessions import reply
 from local_operator.team_bridge.emoji_names import (
     ACCEPTED_FORMS_HINT,
@@ -117,9 +118,22 @@ from local_operator.team_bridge.types import (
     _CONVERSATION_MESSAGE_ID,
     ATTACHMENT_ID_PATTERN,
     CONVERSATION_ID_PATTERN,
+    CROSSING_CHANNEL_STATUSES,
+    CROSSING_INBOUND_APPROVAL_ID_PATTERN,
+    CROSSING_INBOUND_APPROVAL_STATUSES,
+    CROSSING_INBOUND_POLICIES,
+    CROSSING_OUTBOUND_APPROVAL_ID_PATTERN,
+    CROSSING_OUTBOUND_APPROVAL_STATUSES,
+    CROSSING_OUTBOUND_POLICIES,
+    CROSSING_REQUEST_DIRECTIONS,
+    CROSSING_REQUEST_ID_PATTERN,
+    CROSSING_REQUEST_MODES,
+    CROSSING_REQUEST_STATUSES,
+    CROSSING_TENANT_ID_PATTERN,
     VAULT_ID_PATTERN,
     VAULT_ITEM_ID_PATTERN,
     VAULT_ITEMS_MAX_PER_MESSAGE,
+    crossing_enabled_from_status,
     is_account_id,
     reply_window_params,
     validate_vault_items,
@@ -203,8 +217,14 @@ _VAULT_ITEM_ID = re.compile(VAULT_ITEM_ID_PATTERN)
 _VAULT_TENANT_UUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_VAULT_ONBOARDING_PATH = "/v1/desktop/vault/onboarding"
 _VAULT_CURSOR = re.compile(r"^[A-Za-z0-9._~:/+=-]{1,256}$")
 _VAULT_ITEMS = Field(default=None, min_length=1, max_length=VAULT_ITEMS_MAX_PER_MESSAGE)
+_CROSSING_REQUEST_ID = re.compile(CROSSING_REQUEST_ID_PATTERN)
+_CROSSING_OUTBOUND_APPROVAL_ID = re.compile(CROSSING_OUTBOUND_APPROVAL_ID_PATTERN)
+_CROSSING_INBOUND_APPROVAL_ID = re.compile(CROSSING_INBOUND_APPROVAL_ID_PATTERN)
+_CROSSING_TENANT_ID = re.compile(CROSSING_TENANT_ID_PATTERN)
+_CROSSING_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 def _normalize_vault_items_field(
@@ -266,8 +286,8 @@ def _template_attachment_path(path: str) -> str:
     return f"{match['prefix']}:conversationid{middle}{tail}{match['slash']}{query}"
 
 
-class _AttachmentPathRedaction(logging.Filter):
-    """Template the attachment routes' ids out of uvicorn access records.
+class _ScopedPathRedaction(logging.Filter):
+    """Keep private identifiers out of uvicorn access records for these routes.
 
     uvicorn logs ``'%s - "%s %s HTTP/%s" %d'`` with the path as ``args[2]``;
     only that argument is rewritten so the line keeps its format. A filter
@@ -279,7 +299,14 @@ class _AttachmentPathRedaction(logging.Filter):
         try:
             args = record.args
             if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-                templated = _template_attachment_path(args[2])
+                path = args[2].partition("?")[0]
+                # Onboarding needs caller and tenant ids on the wire but not in
+                # logs. Strip even rejected query input, before validation.
+                templated = (
+                    path
+                    if path.rstrip("/") == _VAULT_ONBOARDING_PATH
+                    else _template_attachment_path(args[2])
+                )
                 if templated != args[2]:
                     record.args = (*args[:2], templated, *args[3:])
         except Exception:  # noqa: BLE001 — never break the caller's logging
@@ -287,7 +314,7 @@ class _AttachmentPathRedaction(logging.Filter):
         return True
 
 
-_ACCESS_LOG_REDACTION = _AttachmentPathRedaction()
+_ACCESS_LOG_REDACTION = _ScopedPathRedaction()
 
 
 def install_access_log_redaction() -> None:
@@ -982,6 +1009,7 @@ async def status(
         # same number off ``GET /v1/capabilities``; it rides here so one
         # response can drive the whole surface decision).
         "capability": feature_flags()["team_bridge"],
+        "crossing_enabled": crossing_enabled_from_status(check.payload),
         # The slice's availability receipt (spec M-11 / §7), NEXT TO the capability
         # so one answer drives the surface decision: the capability says which read
         # shape a renderer is talking to, this says which read-family operations
@@ -1872,9 +1900,20 @@ class ScheduledCreateIn(_Strict):
     #: one cannot drift apart. Without it a scheduled thread reply was simply
     #: impossible: ``_Strict`` rejected the field, so callers could not ask.
     thread_root_id: str | None = Field(default=None, pattern=CONVERSATION_REPLY_ROOT_PATTERN)
+    #: Local dispatch receipt, never part of the hub's strict schedule body.
+    expected_account_id: str | None = Field(
+        default=None, min_length=1, max_length=128, exclude=True
+    )
 
     @model_validator(mode="after")
     def _date(self) -> "ScheduledCreateIn":
+        # Scheduling a reply is a thread write just like ConversationSendIn.
+        # Only legacy top-level schedules may omit the captured owner.
+        if self.thread_root_id is not None or self.expected_account_id is not None:
+            if self.expected_account_id is None or not self.expected_account_id.strip():
+                raise ValueError("a threaded reply needs expected_account_id")
+            if not self.tenant_id.strip():
+                raise ValueError("a guarded mutation needs an explicit tenant_id")
         _validate_schedule_time(self.send_at)
         _validate_attachment_ids(self.attachment_ids)
         if self.vault_items is not None:
@@ -1993,7 +2032,8 @@ async def scheduled_create(
                 # ``exclude_none`` too (review R1-04): an explicit
                 # ``attachment_ids: null`` is "no images", and an old hub
                 # refuses the unknown key even when its value is null.
-                {"body": body.body, **body.model_dump(exclude_unset=True, exclude_none=True)}
+                {"body": body.body, **body.model_dump(exclude_unset=True, exclude_none=True)},
+                expected_account_id=body.expected_account_id,
             )
         )
     )
@@ -3737,6 +3777,7 @@ _NOTIFICATION_AVATAR_PHOTO = frozenset({"v", "avatar_account_id"})
 #: shape (not a value of ``avatar_account_id``) so a person can never be drawn
 #: from an endpoint and an agent never from an account.
 _NOTIFICATION_AVATAR_AGENT = frozenset({"v", "avatar_endpoint_id"})
+_NOTIFICATION_AVATAR_OPTIONAL = frozenset({"conversation_id"})
 #: Set on a composite when the agent's own picture was requested but the glyph
 #: was drawn. The desktop main process reads it (local-operator-ui #1544).
 _AVATAR_FALLBACK_HEADER = "X-Avatar-Fallback"
@@ -3801,7 +3842,8 @@ async def get_notification_avatar(
 
     query = request.query_params
     names = set(query)
-    picture_names = names - _NOTIFICATION_AVATAR_REQUIRED
+    optional_names = names & _NOTIFICATION_AVATAR_OPTIONAL
+    picture_names = names - _NOTIFICATION_AVATAR_REQUIRED - optional_names
     photo_names = picture_names if picture_names == _NOTIFICATION_AVATAR_PHOTO else set()
     agent_names = picture_names if picture_names == _NOTIFICATION_AVATAR_AGENT else set()
     if (
@@ -3809,6 +3851,9 @@ async def get_notification_avatar(
         or (picture_names and not (photo_names or agent_names))
         or any(len(query.getlist(key)) != 1 for key in names)
     ):
+        _raise_read("invalid_request")
+    conversation_id = query.get("conversation_id") if optional_names else None
+    if conversation_id is not None and _CONVERSATION_ID.fullmatch(conversation_id) is None:
         _raise_read("invalid_request")
     if agent_names and (
         query["kind"] != "person_agent"
@@ -3831,18 +3876,23 @@ async def get_notification_avatar(
         _raise_read("invalid_request")
     fell_back: list[bool] = []
     try:
+        avatar_kwargs: dict[str, Any] = {
+            "tenant_id": query["tenant_id"],
+            "kind": cast(Literal["person", "person_agent"], query["kind"]),
+            "theme": cast(Literal["light", "dark"], query["theme"]),
+            "size": int(query["size"]),
+            "initials": query["initials"],
+            "v": query["v"] if photo_names else None,
+            "expected_account_id": query["expected_account_id"],
+            "endpoint": (query["avatar_endpoint_id"], query["v"]) if agent_names else None,
+            "on_fallback": lambda: fell_back.append(True),
+        }
+        if conversation_id is not None:
+            avatar_kwargs["conversation_id"] = conversation_id
         data = await _conversation_reply(
             _conversation_client(config_manager).notification_avatar(
                 target_account_id,
-                tenant_id=query["tenant_id"],
-                kind=cast(Literal["person", "person_agent"], query["kind"]),
-                theme=cast(Literal["light", "dark"], query["theme"]),
-                size=int(query["size"]),
-                initials=query["initials"],
-                v=query["v"] if photo_names else None,
-                expected_account_id=query["expected_account_id"],
-                endpoint=(query["avatar_endpoint_id"], query["v"]) if agent_names else None,
-                on_fallback=lambda: fell_back.append(True),
+                **avatar_kwargs,
             )
         )
     except na.RendererBusy:
@@ -5674,6 +5724,82 @@ async def desktop_vault_status(
     return reply(result)
 
 
+_VaultOnboardingResponse = (
+    CRUDResponse[vault_onboarding.VaultOnboardingResult]
+    | CRUDResponse[vault_onboarding.VaultGuidedOnboardingResult]
+)
+
+
+@router.get(
+    _VAULT_ONBOARDING_PATH,
+    response_model=_VaultOnboardingResponse,
+    dependencies=[Depends(require_desktop)],
+    # Inspect the raw multimap rather than allowing scalar query coercion to
+    # discard a conflicting account or workspace before validation.
+    openapi_extra={
+        "parameters": [
+            {
+                "name": "expected_account_id",
+                "in": "query",
+                "required": True,
+                "description": "The captured Radient account ID (UUID or legacy acc_ ID).",
+                "schema": {"type": "string"},
+            },
+            {
+                "name": "tenant_id",
+                "in": "query",
+                "required": False,
+                "schema": {"type": "string", "pattern": _VAULT_TENANT_UUID.pattern},
+            },
+            {
+                "name": "view",
+                "in": "query",
+                "required": False,
+                "description": "Omit for v1 discovery; guided returns a display-only v2 snapshot.",
+                "schema": {"type": "string", "const": "guided"},
+            },
+        ],
+    },
+    responses={
+        200: {
+            "headers": {"Cache-Control": {"schema": {"type": "string", "const": "no-store"}}},
+        },
+        401: {"description": "Sign-in required"},
+        404: {"description": "Workspace not found"},
+        409: {"description": "Signed-in account changed"},
+        422: {"description": "Invalid or ambiguous query"},
+        429: {
+            "description": "Guided discovery rate limited",
+            "headers": {"Retry-After": {"schema": {"type": "string"}}},
+        },
+        502: {"description": "Could not verify Radient identity and memberships"},
+    },
+)
+async def desktop_vault_onboarding(
+    request: Request,
+    response: Response,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> _VaultOnboardingResponse:
+    """Read Vault discovery for the captured person and a verified Team; never start setup."""
+    query = request.query_params
+    accounts, tenants = query.getlist("expected_account_id"), query.getlist("tenant_id")
+    views = query.getlist("view")
+    if (
+        set(query) - {"expected_account_id", "tenant_id", "view"}
+        or (views and views != ["guided"])
+        or len(accounts) != 1
+        or not is_account_id(accounts[0])
+        or len(tenants) > 1
+        or (tenants and _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None)
+    ):
+        vault_onboarding.refuse(422, "invalid_request", "Invalid Vault onboarding query")
+    result = await vault_onboarding.read_onboarding(
+        config_manager.config_dir, accounts[0], tenants[0] if tenants else None, guided=bool(views)
+    )
+    response.headers.update(vault_onboarding.NO_STORE)
+    return reply(result)
+
+
 _VAULT_SECRET_RESPONSE_FIELDS: frozenset[str] = frozenset(
     {
         "value",
@@ -5978,4 +6104,778 @@ async def desktop_vault_list_items(
                 for entry in items
             ]
         result = normalized
+    return reply(result)
+
+
+# -- Team Bridge Crossing desktop routes (RFC §5.1/§5.3, PR #745) ------------
+#
+# All 20 canonical `/v1/desktop/team-bridge/crossing/*` routes mirror
+# `agent-server`'s `/v1/messaging/crossing/*` surface (and `disconnect` on
+# `/v1/messaging/conversations/:id/disconnect`), preserving strict input
+# validation, lazy client imports (never pulling `httpx` at module scope),
+# structured `BridgeRefusal` error codes (`403`/`404`/`409`/`422`/`429`/`503`)
+# with `Retry-After`, and live `DesktopFeed` refresh signals on mutations.
+
+
+def _require_crossing_request_id(request_id: str) -> None:
+    if _CROSSING_REQUEST_ID.fullmatch(request_id) is None:
+        _raise_read("invalid_request")
+
+
+def _require_crossing_outbound_approval_id(approval_id: str) -> None:
+    if _CROSSING_OUTBOUND_APPROVAL_ID.fullmatch(approval_id) is None:
+        _raise_read("invalid_request")
+
+
+def _require_crossing_inbound_approval_id(approval_id: str) -> None:
+    if _CROSSING_INBOUND_APPROVAL_ID.fullmatch(approval_id) is None:
+        _raise_read("invalid_request")
+
+
+def _crossing_query(
+    request: Request,
+    allowed: frozenset[str],
+    *,
+    allowed_statuses: frozenset[str] | tuple[str, ...] | None = None,
+) -> dict[str, str]:
+    """Closed, single-valued query validator for Crossing GET/DELETE routes."""
+
+    names = set(request.query_params)
+    if names - allowed:
+        _raise_read("invalid_request")
+    out: dict[str, str] = {}
+    for name in names:
+        values = request.query_params.getlist(name)
+        if len(values) != 1:
+            _raise_read("invalid_request")
+        val = values[0].strip()
+        if not val or len(val) > 256:
+            _raise_read("invalid_request")
+        out[name] = val
+    if "expected_account_id" in out and not is_account_id(out["expected_account_id"]):
+        _raise_read("invalid_request")
+    if "tenant_id" in out and _CROSSING_TENANT_ID.fullmatch(out["tenant_id"]) is None:
+        _raise_read("invalid_request")
+    if "conversation_id" in out and _CONVERSATION_ID.fullmatch(out["conversation_id"]) is None:
+        _raise_read("invalid_request")
+    if "endpoint_id" in out and _ENDPOINT_ID.fullmatch(out["endpoint_id"]) is None:
+        _raise_read("invalid_request")
+    if "direction" in out and out["direction"] not in CROSSING_REQUEST_DIRECTIONS:
+        _raise_read("invalid_request")
+    if "status" in out and (allowed_statuses is None or out["status"] not in allowed_statuses):
+        _raise_read("invalid_request")
+    return out
+
+
+def _crossing_limit(query: Mapping[str, str]) -> int | None:
+    raw = query.get("limit")
+    if raw is None:
+        return None
+    if re.fullmatch(r"[0-9]+", raw) is None:
+        _raise_read("invalid_request")
+    val = int(raw)
+    if not 1 <= val <= 200:
+        _raise_read("invalid_request")
+    return val
+
+
+async def _crossing_reply(awaitable: Any) -> Any:
+    """Await a Crossing client call and surface structured refusals + Retry-After."""
+
+    from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
+
+    try:
+        return await awaitable
+    except BridgeSignInRequired as exc:
+        _raise_sign_in(exc)
+    except BridgeRefusal as exc:
+        if exc.retry_after_seconds is not None and exc.http_status is not None:
+            retry_s = max(0, int(exc.retry_after_seconds))
+            detail = _refusal_detail(exc)
+            detail["retry_after_seconds"] = retry_s
+            detail["retry_after_ms"] = retry_s * 1000
+            raise HTTPException(
+                exc.http_status,
+                detail,
+                headers={"Retry-After": str(retry_s)},
+            ) from None
+        _raise_bridge(exc)
+    except ValueError:
+        _raise_read("invalid_request")
+
+
+def _publish_crossing_refresh(request: Request, event_types: tuple[str, ...]) -> None:
+    """Best-effort live SSE refresh to connected desktop windows after Crossing writes."""
+
+    try:
+        desktop_feed = getattr(getattr(request, "app", None), "state", None)
+        feed_engine = getattr(desktop_feed, "desktop_feed", None)
+        publisher = getattr(feed_engine, "publish_team_bridge_crossing", None)
+        if callable(publisher):
+            publisher(event_types)
+    except Exception:  # noqa: BLE001 — live hint never fails an already-committed write
+        pass
+
+
+class _CrossingAccountGuardIn(_Strict):
+    expected_account_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _validate_account(self) -> "_CrossingAccountGuardIn":
+        if self.expected_account_id is not None and not is_account_id(self.expected_account_id):
+            raise ValueError("expected_account_id is outside the accepted grammar")
+        for tenant_field in ("tenant_id", "target_tenant_id"):
+            val = getattr(self, tenant_field, None)
+            if val is not None and _CROSSING_TENANT_ID.fullmatch(val) is None:
+                raise ValueError(f"{tenant_field} is outside the accepted grammar")
+        return self
+
+
+class CrossingCreateRequestIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+    mode: Literal["new_channel", "existing_channel"]
+    conversation_id: str | None = Field(default=None, max_length=128)
+    target_email: str = Field(min_length=3, max_length=320)
+    proposed_channel_name: str | None = Field(default=None, max_length=128)
+    proposed_topic: str | None = Field(default=None, max_length=512)
+    # Aligned with agent-server PR #745 Crossing note cap (500 chars).
+    note: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_mode(self) -> "CrossingCreateRequestIn":
+        if self.mode not in CROSSING_REQUEST_MODES:
+            raise ValueError("invalid crossing request mode")
+        if self.mode == "existing_channel":
+            if not self.conversation_id or _CONVERSATION_ID.fullmatch(self.conversation_id) is None:
+                raise ValueError("conversation_id is required for existing_channel mode")
+        elif (
+            self.conversation_id is not None
+            and _CONVERSATION_ID.fullmatch(self.conversation_id) is None
+        ):
+            raise ValueError("invalid conversation_id")
+        return self
+
+
+class CrossingAcceptRequestIn(_CrossingAccountGuardIn):
+    tenant_id: str = Field(min_length=1, max_length=128)
+    channel_name: str | None = Field(default=None, max_length=128)
+
+
+class CrossingDeclineRequestIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+
+
+class CrossingResendRequestIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+
+
+class CrossingUpdateChannelIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+    local_name: str | None = Field(default=None, max_length=128)
+    topic: str | None = Field(default=None, max_length=512)
+
+    @model_validator(mode="after")
+    def _has_field(self) -> "CrossingUpdateChannelIn":
+        if not ({"local_name", "topic"} & self.model_fields_set):
+            raise ValueError("local_name and/or topic must be provided")
+        return self
+
+
+class CrossingUpdatePolicyIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+    agent_outbound_policy: Literal["approval_required", "auto_send"] | None = None
+    agent_inbound_policy: Literal["auto_engage", "approval_required"] | None = None
+
+    @model_validator(mode="after")
+    def _has_policy(self) -> "CrossingUpdatePolicyIn":
+        if self.agent_outbound_policy is None and self.agent_inbound_policy is None:
+            raise ValueError("at least one agent policy must be specified")
+        if (
+            self.agent_outbound_policy is not None
+            and self.agent_outbound_policy not in CROSSING_OUTBOUND_POLICIES
+        ):
+            raise ValueError("invalid agent_outbound_policy")
+        if (
+            self.agent_inbound_policy is not None
+            and self.agent_inbound_policy not in CROSSING_INBOUND_POLICIES
+        ):
+            raise ValueError("invalid agent_inbound_policy")
+        return self
+
+
+class CrossingAddMembersIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+    members: list[ConversationMemberIn] = Field(min_length=1, max_length=200)
+
+
+class CrossingDisconnectIn(_CrossingAccountGuardIn):
+    tenant_id: str | None = Field(default=None, max_length=128)
+    target_tenant_id: str | None = Field(default=None, max_length=128)
+
+
+class CrossingApproveOutboundIn(_CrossingAccountGuardIn):
+    body: str | None = Field(default=None, max_length=32768)
+
+
+@router.get("/v1/desktop/team-bridge/crossing/summary", response_model=CRUDResponse[Any])
+async def crossing_summary(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Pending incoming Crossing requests and outbound/inbound agent approval counts."""
+
+    query = _crossing_query(request, frozenset({"expected_account_id"}))
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.get_crossing_summary(expected_account_id=query.get("expected_account_id"))
+        )
+    )
+
+
+@router.get("/v1/desktop/team-bridge/crossing/requests", response_model=CRUDResponse[Any])
+async def crossing_list_requests(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """List incoming and/or outgoing Team Bridge Crossing requests."""
+
+    query = _crossing_query(
+        request,
+        frozenset({"direction", "tenant_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_REQUEST_STATUSES,
+    )
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.list_crossing_requests(
+                direction=query.get("direction"),
+                tenant_id=query.get("tenant_id"),
+                status=query.get("status"),
+                limit=_crossing_limit(query),
+                expected_account_id=query.get("expected_account_id"),
+            )
+        )
+    )
+
+
+@router.post("/v1/desktop/team-bridge/crossing/requests", response_model=CRUDResponse[Any])
+async def crossing_create_request(
+    request: Request,
+    body: CrossingCreateRequestIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Create a new Team Bridge Crossing shared channel request."""
+
+    _refuse_write_scope(request)
+    raw_idem = request.headers.get("Idempotency-Key")
+    idempotency_key: str | None = None
+    if raw_idem is not None:
+        cleaned_idem = raw_idem.strip()
+        if not cleaned_idem or _CROSSING_IDEMPOTENCY_KEY.fullmatch(cleaned_idem) is None:
+            _raise_read("invalid_request")
+        idempotency_key = cleaned_idem
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.create_crossing_request(
+            mode=body.mode,
+            target_email=body.target_email,
+            idempotency_key=idempotency_key,
+            tenant_id=body.tenant_id,
+            conversation_id=body.conversation_id,
+            proposed_channel_name=body.proposed_channel_name,
+            proposed_topic=body.proposed_topic,
+            note=body.note,
+            expected_account_id=body.expected_account_id,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_request_changed",))
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/requests/{request_id}/accept",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_accept_request(
+    request_id: str,
+    request: Request,
+    body: CrossingAcceptRequestIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Accept an incoming Team Bridge Crossing request."""
+
+    _require_crossing_request_id(request_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.accept_crossing_request(
+            request_id,
+            tenant_id=body.tenant_id,
+            channel_name=body.channel_name,
+            expected_account_id=body.expected_account_id,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_request_changed",))
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/requests/{request_id}/decline",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_decline_request(
+    request_id: str,
+    request: Request,
+    body: CrossingDeclineRequestIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Decline a pending incoming Team Bridge Crossing request.
+
+    Optional ``tenant_id`` (body or query param) scopes an organization admin's
+    decline of an admin-escalated request to that organization; direct
+    recipients omit it and may send an empty body.
+    """
+
+    _require_crossing_request_id(request_id)
+    _refuse_write_scope(request)
+    query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
+    body_tenant_id = body.tenant_id if body is not None else None
+    query_tenant_id = query.get("tenant_id")
+    if (
+        body_tenant_id is not None
+        and query_tenant_id is not None
+        and body_tenant_id != query_tenant_id
+    ):
+        _raise_read("invalid_request")
+    body_account_id = body.expected_account_id if body is not None else None
+    query_account_id = query.get("expected_account_id")
+    if (
+        body_account_id is not None
+        and query_account_id is not None
+        and body_account_id != query_account_id
+    ):
+        _raise_read("invalid_request")
+    tenant_id = body_tenant_id or query_tenant_id
+    expected_account_id = body_account_id or query_account_id
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.decline_crossing_request(
+            request_id,
+            tenant_id=tenant_id,
+            expected_account_id=expected_account_id,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_request_changed",))
+    return reply(result)
+
+
+@router.delete(
+    "/v1/desktop/team-bridge/crossing/requests/{request_id}",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_withdraw_request(
+    request_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Withdraw a pending outgoing Team Bridge Crossing request."""
+
+    _require_crossing_request_id(request_id)
+    _refuse_write_scope(request)
+    query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.withdraw_crossing_request(
+            request_id,
+            tenant_id=query.get("tenant_id"),
+            expected_account_id=query.get("expected_account_id"),
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_request_changed",))
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/requests/{request_id}/resend",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_resend_request(
+    request_id: str,
+    request: Request,
+    body: CrossingResendRequestIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Resend an outgoing pending Crossing request."""
+
+    _require_crossing_request_id(request_id)
+    _refuse_write_scope(request)
+    query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
+    tenant_id = (body.tenant_id if body is not None else None) or query.get("tenant_id")
+    expected_account_id = (body.expected_account_id if body is not None else None) or query.get(
+        "expected_account_id"
+    )
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.resend_crossing_request(
+            request_id,
+            tenant_id=tenant_id,
+            expected_account_id=expected_account_id,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_request_changed",))
+    return reply(result)
+
+
+@router.get("/v1/desktop/team-bridge/crossing/channels", response_model=CRUDResponse[Any])
+async def crossing_list_channels(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """List external Crossing shared channels connected to an organization."""
+
+    query = _crossing_query(
+        request,
+        frozenset({"tenant_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_CHANNEL_STATUSES,
+    )
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.list_crossing_channels(
+                tenant_id=query.get("tenant_id"),
+                status=query.get("status"),
+                limit=_crossing_limit(query),
+                expected_account_id=query.get("expected_account_id"),
+            )
+        )
+    )
+
+
+@router.get(
+    "/v1/desktop/team-bridge/crossing/channels/{conversation_id}",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_get_channel(
+    conversation_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Get metadata and rosters for one external Crossing shared channel."""
+
+    _require_conversation_id(conversation_id)
+    query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.get_crossing_channel(
+                conversation_id,
+                tenant_id=query.get("tenant_id"),
+                expected_account_id=query.get("expected_account_id"),
+            )
+        )
+    )
+
+
+@router.patch(
+    "/v1/desktop/team-bridge/crossing/channels/{conversation_id}",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_update_channel(
+    conversation_id: str,
+    request: Request,
+    body: CrossingUpdateChannelIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Update local channel name and/or shared topic (Host org only) on a Crossing channel."""
+
+    _require_conversation_id(conversation_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    kwargs: dict[str, Any] = {
+        "tenant_id": body.tenant_id,
+        "expected_account_id": body.expected_account_id,
+    }
+    if "local_name" in body.model_fields_set:
+        kwargs["local_name"] = body.local_name
+    if "topic" in body.model_fields_set:
+        kwargs["topic"] = body.topic
+    return reply(await _crossing_reply(client.update_crossing_channel(conversation_id, **kwargs)))
+
+
+@router.patch(
+    "/v1/desktop/team-bridge/crossing/channels/{conversation_id}/policy",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_update_channel_policy(
+    conversation_id: str,
+    request: Request,
+    body: CrossingUpdatePolicyIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Update per-org outbound and/or inbound agent governance policies."""
+
+    _require_conversation_id(conversation_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.update_crossing_channel_policy(
+                conversation_id,
+                tenant_id=body.tenant_id,
+                agent_outbound_policy=body.agent_outbound_policy,
+                agent_inbound_policy=body.agent_inbound_policy,
+                expected_account_id=body.expected_account_id,
+            )
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/channels/{conversation_id}/members",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_add_channel_members(
+    conversation_id: str,
+    request: Request,
+    body: CrossingAddMembersIn,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Add own-organization members to an external Crossing shared channel."""
+
+    _require_conversation_id(conversation_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    members = [m.model_dump(exclude_none=True) for m in body.members]
+    return reply(
+        await _crossing_reply(
+            client.add_crossing_channel_members(
+                conversation_id,
+                members,
+                tenant_id=body.tenant_id,
+                expected_account_id=body.expected_account_id,
+            )
+        )
+    )
+
+
+@router.delete(
+    "/v1/desktop/team-bridge/crossing/channels/{conversation_id}/members/{account_id}",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_remove_channel_member(
+    conversation_id: str,
+    account_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Remove an own-organization member from an external Crossing shared channel."""
+
+    _require_conversation_id(conversation_id)
+    _require_account_id(account_id)
+    _refuse_write_scope(request)
+    query = _crossing_query(request, frozenset({"tenant_id", "endpoint_id", "expected_account_id"}))
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.remove_crossing_channel_member(
+                conversation_id,
+                account_id,
+                tenant_id=query.get("tenant_id"),
+                endpoint_id=query.get("endpoint_id"),
+                expected_account_id=query.get("expected_account_id"),
+            )
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/channels/{conversation_id}/disconnect",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_disconnect_channel(
+    conversation_id: str,
+    request: Request,
+    body: CrossingDisconnectIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Disconnect caller's org (or Host disconnecting another org) from a Crossing channel."""
+
+    _require_conversation_id(conversation_id)
+    _refuse_write_scope(request)
+    query = _crossing_query(request, frozenset({"tenant_id", "expected_account_id"}))
+    tenant_id = (body.tenant_id if body is not None else None) or query.get("tenant_id")
+    target_tenant_id = body.target_tenant_id if body is not None else None
+    expected_account_id = (body.expected_account_id if body is not None else None) or query.get(
+        "expected_account_id"
+    )
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.disconnect_crossing_channel(
+            conversation_id,
+            tenant_id=tenant_id,
+            target_tenant_id=target_tenant_id,
+            expected_account_id=expected_account_id,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_request_changed",))
+    return reply(result)
+
+
+@router.get(
+    "/v1/desktop/team-bridge/crossing/outbound-approvals",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_list_outbound_approvals(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Human-only: list staged outbound agent/MCP messages waiting for owner approval."""
+
+    query = _crossing_query(
+        request,
+        frozenset({"tenant_id", "conversation_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_OUTBOUND_APPROVAL_STATUSES,
+    )
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.list_crossing_outbound_approvals(
+                tenant_id=query.get("tenant_id"),
+                conversation_id=query.get("conversation_id"),
+                status=query.get("status"),
+                limit=_crossing_limit(query),
+                expected_account_id=query.get("expected_account_id"),
+            )
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/outbound-approvals/{approval_id}/approve",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_approve_outbound(
+    approval_id: str,
+    request: Request,
+    body: CrossingApproveOutboundIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Human-only: approve and send a staged outbound Crossing message."""
+
+    _require_crossing_outbound_approval_id(approval_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.approve_crossing_outbound(
+            approval_id,
+            body=body.body if body is not None else None,
+            expected_account_id=body.expected_account_id if body is not None else None,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_approval_changed",))
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/outbound-approvals/{approval_id}/reject",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_reject_outbound(
+    approval_id: str,
+    request: Request,
+    body: _CrossingAccountGuardIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Human-only: reject a staged outbound Crossing message."""
+
+    _require_crossing_outbound_approval_id(approval_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.reject_crossing_outbound(
+            approval_id,
+            expected_account_id=body.expected_account_id if body is not None else None,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_approval_changed",))
+    return reply(result)
+
+
+@router.get(
+    "/v1/desktop/team-bridge/crossing/inbound-approvals",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_list_inbound_approvals(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Human-only: list held incoming external messages awaiting owner release."""
+
+    query = _crossing_query(
+        request,
+        frozenset({"tenant_id", "conversation_id", "status", "limit", "expected_account_id"}),
+        allowed_statuses=CROSSING_INBOUND_APPROVAL_STATUSES,
+    )
+    client = _conversation_client(config_manager)
+    return reply(
+        await _crossing_reply(
+            client.list_crossing_inbound_approvals(
+                tenant_id=query.get("tenant_id"),
+                conversation_id=query.get("conversation_id"),
+                status=query.get("status"),
+                limit=_crossing_limit(query),
+                expected_account_id=query.get("expected_account_id"),
+            )
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/inbound-approvals/{approval_id}/release",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_release_inbound(
+    approval_id: str,
+    request: Request,
+    body: _CrossingAccountGuardIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Human-only: release a held inbound Crossing message to the owner's agents."""
+
+    _require_crossing_inbound_approval_id(approval_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.release_crossing_inbound(
+            approval_id,
+            expected_account_id=body.expected_account_id if body is not None else None,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_approval_changed",))
+    return reply(result)
+
+
+@router.post(
+    "/v1/desktop/team-bridge/crossing/inbound-approvals/{approval_id}/discard",
+    response_model=CRUDResponse[Any],
+)
+async def crossing_discard_inbound(
+    approval_id: str,
+    request: Request,
+    body: _CrossingAccountGuardIn | None = Body(default=None),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Human-only: discard a held inbound Crossing message so agents never see it."""
+
+    _require_crossing_inbound_approval_id(approval_id)
+    _refuse_write_scope(request)
+    client = _conversation_client(config_manager)
+    result = await _crossing_reply(
+        client.discard_crossing_inbound(
+            approval_id,
+            expected_account_id=body.expected_account_id if body is not None else None,
+        )
+    )
+    _publish_crossing_refresh(request, ("crossing_approval_changed",))
     return reply(result)

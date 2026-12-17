@@ -256,3 +256,31 @@ def test_an_unreadable_receipt_store_is_no_claim(
     monkeypatch.setattr(NotificationStore, "current_team_restore_claims", broken)
     rows = {row["session_id"]: row for row in _server(root).local_session_rows()}
     assert rows[RECEIPT_NO_RECORD]["binding"] == {"agent": None, "team": "lopdev"}
+
+
+def test_a_deeply_nested_record_is_no_claim_not_a_failed_listing(root: Path) -> None:
+    """Code+QA review of #5063, MINOR-1: one crafted sidecar must not fail the listing.
+
+    200,000 nested ``[`` made ``json`` raise ``RecursionError`` out of
+    ``_row_binding``'s readers, so the owner relay served no rows at all. A
+    bad ``team-state.json`` is now no record (the name stays, no
+    ``team_attached``); a bad ``attachment.json`` is no attachment; the
+    healthy detached row beside them still says ``false``.
+    """
+    from local_operator.resume import ATTACHMENT_SIDECAR_NAME, TEAM_STATE_SIDECAR_NAME
+
+    nested = "[" * 200_000
+    bad_state, bad_attachment = "dee9dee90001", "dee9dee90002"
+    bound = (TEAM_ID, "lopdev")
+    write_team_state(_stored(root, RECORD_FALSE, bound=bound), "lopdev", attached=False)
+    (_stored(root, bad_state, bound=bound) / TEAM_STATE_SIDECAR_NAME).write_text(
+        nested, encoding="utf-8"
+    )
+    (_stored(root, bad_attachment, bound=bound) / ATTACHMENT_SIDECAR_NAME).write_text(
+        nested, encoding="utf-8"
+    )
+
+    rows = {row["session_id"]: row for row in _server(root).local_session_rows()}
+    assert rows[RECORD_FALSE]["binding"]["team_attached"] is False
+    assert rows[bad_state]["binding"] == {"agent": None, "team": "lopdev"}
+    assert rows[bad_attachment]["binding"] == {"agent": None, "team": None}

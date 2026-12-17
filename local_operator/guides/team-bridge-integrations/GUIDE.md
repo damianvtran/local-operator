@@ -96,6 +96,13 @@ Scopes are a closed set: `alerts:ingest`, `chat:write`, `chat:write.thread`,
    on an automation that is already `"on"` short-circuits cleanly without
    filing a card.
 
+To rename an existing draft, active, or paused app, call
+`integrations op=update_app app_id=… name="New name"`. You can also supply
+`description`; pass `description=""` to clear it. Supply only the fields you
+want to change. This is a write, but it doesn't change reach or file a widening
+approval ask. App name, description, status and revision are returned, never a
+publish commitment or credential.
+
 Later changes use the same two steps — call, end the turn, repeat the
 **same** call after the answer: `add_to_channel`, widening `update_channel`,
 `create_hook`, `enable_hook`, `mint_token`, `rotate_token` (writes over the

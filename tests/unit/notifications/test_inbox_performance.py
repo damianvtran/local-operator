@@ -378,6 +378,83 @@ def test_session_counts_match_the_app_walk_and_ignore_page_filters(client, tmp_p
     assert "session_counts" not in client.get(URL, headers=AUTH).json()["result"]
 
 
+def test_agent_unread_clock_is_not_the_global_badge_or_a_park(tmp_path: Path) -> None:
+    store = NotificationStore(tmp_path)
+    # Badge-silent `low` notifications must NOT lift a session into Unread.
+    store.notify(SID, title="Quiet note", key="quiet", priority="low", now=50)
+    direct = store.notify(SID, title="Callout", key="build", priority="normal", now=100)
+    for key in ("gate:approval:1", "team-bridge-held", "remote-notice:d:s:remote-ask:a"):
+        store.notify(SID, title=key, key=key, now=200)
+    store.notify(OTHER, title="Remote", key="remote-notice:d:s:build", now=300)
+    answer = inbox.list_page(tmp_path, state="all", include_session_counts=True)
+    assert answer["agent_unread_at_ms"] == {SID: 100, OTHER: 300}
+    assert answer["agent_urgent_at_ms"] == {}
+    store.apply("read", ids=[(direct.item_id, 1)])
+    assert store.session_facts()[1] == {OTHER: 300}
+
+
+def test_session_attention_facts_separates_low_normal_and_high_priorities(tmp_path: Path) -> None:
+    store = NotificationStore(tmp_path)
+    low = store.notify(SID, title="Quiet", key="k-low", priority="low", now=100)
+    normal = store.notify(SID, title="Update", key="k-norm", priority="normal", now=200)
+    urgent = store.notify(SID, title="Disk full", key="k-high", priority="high", now=300)
+    # System/gate/remote-ask rows stay out of agent_unread & agent_urgent even at priority="high".
+    store.notify(OTHER, title="Gate", key="gate:approval:9", priority="high", now=350)
+    store.notify(
+        OTHER, title="Remote ask", key="remote-notice:d:s:remote-ask:x", priority="high", now=360
+    )
+    # Forwarded remote high-priority notice lifts agent_urgent as well as agent_unread.
+    remote_high = store.notify(
+        OTHER, title="Remote urgent", key="remote-notice:d:s:alert", priority="high", now=400
+    )
+
+    counts, unread_at, urgent_at = store.session_attention_facts()
+    assert counts[SID] == {"undismissed": 3, "unread": 2}
+    assert unread_at == {SID: 300, OTHER: 400}
+    assert urgent_at == {SID: 300, OTHER: 400}
+
+    answer = inbox.list_page(tmp_path, state="all", include_session_counts=True)
+    assert answer["agent_unread_at_ms"] == {SID: 300, OTHER: 400}
+    assert answer["agent_urgent_at_ms"] == {SID: 300, OTHER: 400}
+
+    # Reading the high-priority item removes urgent while leaving normal unread.
+    store.apply("read", ids=[(urgent.item_id, 1)])
+    _, unread_at, urgent_at = store.session_attention_facts()
+    assert unread_at == {SID: 200, OTHER: 400}
+    assert urgent_at == {OTHER: 400}
+
+    # Reading normal leaves only `low`, which stays out of agent_unread.
+    store.apply("read", ids=[(normal.item_id, 1)])
+    _, unread_at, urgent_at = store.session_attention_facts()
+    assert SID not in unread_at
+    assert SID not in urgent_at
+    assert low.priority == "low"
+    assert remote_high.priority == "high"
+
+    # Read-only helpers for push_worker: high_water, high_priority_since, get_item.
+    # high_priority_since returns only unread, undismissed priority='high' items.
+    hw = store.high_water()
+    assert hw >= 6
+    rows = store.high_priority_since(0)
+    ids = {r["id"] for r in rows}
+    assert urgent.item_id not in ids
+    assert remote_high.item_id in ids
+    assert all(r["priority"] == "high" for r in rows)
+    assert store.high_priority_since(hw) == []
+    # Single-snapshot high_priority_since_with_high_water pairs rows + high_water
+    # so callers can advance past trailing non-high / read rows safely.
+    snap_rows, snap_hw = store.high_priority_since_with_high_water(0)
+    assert snap_hw == hw
+    assert [r["id"] for r in snap_rows] == [r["id"] for r in rows]
+    store.notify(SID, title="Quiet trailing normal", priority="normal")
+    empty_rows, after_normal_hw = store.high_priority_since_with_high_water(hw)
+    assert empty_rows == []
+    assert after_normal_hw == store.high_water() > hw
+    fetched = store.get_item(urgent.item_id)
+    assert fetched is not None and fetched["id"] == urgent.item_id and fetched["read_rev"] == 1
+    assert store.get_item("nonexistent-id") is None
+
+
 def test_session_counts_are_taken_at_the_responses_high_water(tmp_path: Path) -> None:
     store = NotificationStore(tmp_path)
     store.notify(SID, title="before")

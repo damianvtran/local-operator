@@ -633,7 +633,7 @@
   "wire.settings.session_cleanup_remove_empty.label": "↳ supprimer les vides",
   "wire.settings.session_compression.description": "L’historique est conservé intégralement ; les anciennes transcriptions sont stockées compressées et relues automatiquement. Désactivé : chaque transcription reste un fichier non compressé.",
   "wire.settings.session_compression.title": "Compression des transcriptions",
-  "wire.settings.session_compression_after_days.help": "Nécessite la compression activée. Jours d’inactivité avant qu’une transcription soit compressée ; de 1 à 3650. Défaut : 30.",
+  "wire.settings.session_compression_after_days.help": "Nécessite la compression activée. Jours d’inactivité avant qu’une transcription soit compressée ; de 1 à 3650. Défaut : 14.",
   "wire.settings.session_compression_after_days.label": "↳ compresser après (jours)",
   "wire.settings.session_compression_enabled.choice.false.description": "laisser chaque transcription telle quelle",
   "wire.settings.session_compression_enabled.choice.true.description": "compresser les transcriptions plus anciennes que l’ancienneté ci-dessous",

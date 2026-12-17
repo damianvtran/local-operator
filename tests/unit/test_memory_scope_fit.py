@@ -255,6 +255,9 @@ WORK_SHAPES: tuple[tuple[str, str], ...] = (
     # the writer rephrases. Pinned so the bound cannot drift silently either way.
     ("PR1234 is the bay I use at the office garage.", "tracker-ref"),
     ("MR204567 at St Vincent's (Dr Okafor).", "tracker-ref"),
+    # PR 2 zero-FP work-shape additions: ephemeral scratchpad handles and numbered lane incidents.
+    ("Notes saved in scratchpad 79dacf78c3d6 for follow-up", "scratchpad-ref"),
+    ("Lane5 evidence loss on the verification pass", "lane-incident"),
 )
 
 # Sentences that a literal-phrase rule refuses BY OPERATOR DECISION (round 3, item 2:
@@ -322,7 +325,7 @@ def test_the_bias_is_store_the_fact(tmp_path):
     deciding which way it should fall is the mistake this catches.
     """
     assert len(PERSONAL_PROSE) == 46
-    assert len(WORK_SHAPES) == 16
+    assert len(WORK_SHAPES) == 18
     assert len(TASK_PROGRESS_REPORTS) == 5
     store = _store(tmp_path)
     for index, text in enumerate(PERSONAL_PROSE):
@@ -331,6 +334,21 @@ def test_the_bias_is_store_the_fact(tmp_path):
     for text, _shape in WORK_SHAPES:
         with pytest.raises(MemoryError):
             store.put("global", {"title": "work", "body": text, "tags": []})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Miikan Lane has a quiet bakery near the corner",
+        "Keep lane 3 reserved for lap swimming on Tuesdays",
+        "Paper scratchpad 123456789012 is the desk notebook SKU",
+        "Keep scratchpad notes tidy before trips",
+    ],
+)
+def test_scratchpad_and_lane_negative_controls_store_in_global(tmp_path, text):
+    """Street names, non-incident numbered lanes, and all-digit SKUs must still store."""
+    store = _store(tmp_path)
+    assert store.put("global", {"title": "Note", "body": text, "tags": []})["scope"] == "global"
 
 
 def test_session_todo_refusal_is_actionable_and_the_fact_itself_stores(tmp_path):

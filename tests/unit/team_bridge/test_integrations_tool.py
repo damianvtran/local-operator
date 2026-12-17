@@ -134,6 +134,21 @@ class FakeServer:
                 },
                 "commitment": self._commit("publish"),
             }
+        if path == f"{root}/apps/{APP}" and method == "PATCH":
+            self.app_revision += 1
+            payload = {
+                "app": {
+                    "id": APP,
+                    "name": body.get("name", "Alertmanager"),
+                    "description": body.get("description", "Prod alert ingestion"),
+                    "status": self.app_status,
+                    "revision": self.app_revision,
+                    "initial_credential": self.draft_credential,
+                }
+            }
+            if self.app_status == "draft":
+                payload["commitment"] = self._commit("publish")
+            return 200, payload
         if path == f"{root}/apps/{APP}" and method == "GET":
             return 200, {
                 "visibility": "full",
@@ -1356,6 +1371,57 @@ def test_enable_hook_decline_timeout_and_not_human_refuse_without_mutating(rig: 
     rig.answer(fourth["ask_id"], "go ahead")
     assert rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)["state"] == "not_human"
     assert rig.mutating_calls() == []
+
+
+@pytest.mark.parametrize("status", ["draft", "active", "paused"])
+def test_update_app_metadata_has_no_widening_ask_or_commitment(rig: Rig, status: str) -> None:
+    rig.server.app_status = status
+    assert integrations_tool._approval_tier({"op": "update_app", "app_id": APP}) == "write"
+    renamed = rig.call(op="update_app", app_id=APP, name="  Cafe\u0301  ")
+    assert renamed == {
+        "ok": True,
+        "op": "update_app",
+        "state": "done",
+        "tenant_id": TENANT,
+        "app_id": APP,
+        "name": "Café",
+        "description": "Prod alert ingestion",
+        "status": status,
+        "revision": 2,
+    }
+    out = rig.call(op="update_app", app_id=APP, description="")
+    assert out["ok"] and out["description"] == "" and out["status"] == status
+    path = f"/tenants/{TENANT}/integrations/apps/{APP}"
+    assert rig.mutating_calls() == [
+        ("PATCH", path, {"name": "Café"}),
+        ("PATCH", path, {"description": ""}),
+    ]
+    assert "confirmation_commitment" not in rig.transcript_text()
+    assert "initial_credential" not in rig.transcript_text()
+    assert all(secret not in rig.transcript_text() for secret in rig.server.commitments)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"name": None},
+        {"name": "  "},
+        {"description": None},
+        {"name": "界" * 41},
+        {"description": "界" * 281},
+        {"description": "a\nb"},
+        {"name": "Valid", "scopes": []},
+        {"name": "Valid", "status": "active"},
+        {"name": "Valid", "credential": "none"},
+        {"name": "Valid", "ask_id": "ask_fake"},
+    ],
+)
+def test_update_app_refuses_invalid_fields_before_transport(
+    rig: Rig, fields: dict[str, Any]
+) -> None:
+    assert rig.call(op="update_app", app_id=APP, **fields).get("ok") is not True
+    assert rig.server.calls == []
 
 
 def test_disable_hook_runs_ungated_patch_and_refuses_invalid_ids(rig: Rig) -> None:

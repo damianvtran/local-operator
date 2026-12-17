@@ -58,7 +58,6 @@ import base64
 import binascii
 import hashlib
 import math
-import re
 import shlex
 import time
 from dataclasses import dataclass
@@ -71,6 +70,7 @@ from local_operator.harness.verifier import (
     VerifierLimits,
 )
 from local_operator.harness.verifier_evidence import VerifierEvidence
+from local_operator.harness.verifier_tools import INSPECT_OUTPUT_CHARS, obvious_write
 
 #: Per-command bound for the verifier's guest reads. A read that needs more
 #: than this is not a read; the worker's own commands keep their 300 s.
@@ -135,9 +135,6 @@ def verifier_envelope_s(wall_s: float) -> float:
 
     return PROBE_ENVELOPE_S + float(wall_s) + CANCEL_JOIN_S
 
-
-#: How much of one command's output reaches the verifier's context.
-INSPECT_OUTPUT_CHARS = 12_000
 
 #: Maximum raw size accepted for visual artifact inspection via ``image_path``.
 MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024
@@ -385,67 +382,6 @@ _READ_IMAGE_SCRIPT = (
     "part=base64.b64encode(data[off:off+chk]).decode('ascii')\n"
     "print(f'OK:{len(data)}:{dig}:{part}')\n"
 )
-
-#: Lexical write-deny, applied in BOTH modes. It catches the obvious, not the
-#: determined: the sandbox (or, in ``audit``, the changed-file sweep) is the
-#: backstop. Tuned against plain reads that the first version refused, each
-#: of which burned one of the verifier's ten commands (review M4):
-#: ``open('a.xlsx','rb')`` (only an ``open()`` MODE argument counts now),
-#: ``awk '$3 > 5'`` (redirection is matched outside quotes only) and
-#: ``dpkg -l`` (package managers only on their mutating subcommands).
-_WRITE_PATTERNS = re.compile(
-    r"""
-    \b(?:rm|rmdir|mv|cp|tee|dd|truncate|touch|mkdir|ln|chmod|chown|chgrp|install
-          |shred|unlink|rsync|patch|kill|pkill|killall|reboot|shutdown|xdotool)\b
-    | \bsed\s+(?:-\w*\s+)*-i | \bperl\s+(?:-\w*\s+)*-i
-    | \b(?:apt|apt-get|aptitude)\s+(?:-\S+\s+)*(?:install|remove|purge|upgrade
-          |dist-upgrade|full-upgrade|autoremove|update|reinstall)\b
-    | \bdpkg\s+(?:-\S+\s+)*(?:-i|--install|-r|--remove|-P|--purge|--configure
-          |--unpack|--set-selections)\b
-    | \b(?:pip|pip3)\s+(?:-\S+\s+)*(?:install|uninstall)\b
-    | \bnpm\s+(?:install|i|uninstall|ci|update|link)\b
-    | \bsnap\s+(?:install|remove|refresh|revert)\b
-    | \b(?:soffice|libreoffice)\b.*--convert-to
-    | \bgit\s+(?:commit|checkout|reset|apply|stash|push|rm|mv|clean)\b
-    | \bgsettings\s+(?:set|reset)\b | \bdconf\s+(?:write|reset|load)\b
-    | \.save\s*\( | \.(?:write_text|write_bytes|unlink|rmdir|touch|mkdir|rename)\s*\(
-    | \bos\.(?:remove|unlink|rename|replace|rmdir|removedirs|makedirs|mkdir|kill|system)\b
-    | \bshutil\.(?:rmtree|move|copy\w*)\b
-    | \bopen\s*\(\s*[^,()]+,\s*(?:mode\s*=\s*)?[rbt]?['"][rbtU]*[wax+]
-    | \bmode\s*=\s*['"][rbtU]*[wax+]
-    """,
-    re.X,
-)
-#: A redirection into a file: not ``2>&1``/``>&2`` and not ``/dev/null``-ish.
-_REDIRECT = re.compile(r"(?<![0-9&])>(?!&|\s*/dev/(?:null|stderr|stdout)\b)")
-_QUOTED = re.compile(r"'[^']*'" + r'|"(?:\\.|[^"\\])*"')
-#: ``sh -c '...'`` (and bash/dash/zsh): its quoted argument is itself a shell
-#: line, so a redirection INSIDE it is still a redirection.
-_SHELL_C = re.compile(r"\b(?:ba|da|z)?sh\s+(?:-\w+\s+)*-\w*c\w*\s*$")
-
-
-def _redirects(command: str, depth: int = 0) -> bool:
-    """Whether ``command`` redirects into a file, ignoring quoted text.
-
-    A ``>`` inside quotes is data (``awk '$3 > 5'``, ``python3 -c "a > b"``),
-    except in the quoted argument of ``sh -c``, which is checked as a shell
-    line of its own (bounded recursion).
-    """
-
-    if _REDIRECT.search(_QUOTED.sub("''", command)):
-        return True
-    if depth >= 3:
-        return False
-    for match in _QUOTED.finditer(command):
-        if _SHELL_C.search(command[: match.start()]):
-            inner = match.group(0)[1:-1]
-            if _redirects(inner, depth + 1):
-                return True
-    return False
-
-
-def obvious_write(command: str) -> bool:
-    return _WRITE_PATTERNS.search(command) is not None or _redirects(command)
 
 
 RunCommand = Callable[[str, float], Awaitable[Any]]

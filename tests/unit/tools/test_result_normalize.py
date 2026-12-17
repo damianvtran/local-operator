@@ -290,3 +290,102 @@ def test_clean_terminal_output_collapses_repeated_runs_idempotently() -> None:
     assert cleaned == "start\nGTK-WARNING: noisy\n[... 5 repeated lines omitted ...]\nend"
     # Strictly idempotent.
     assert clean_terminal_output(cleaned) == cleaned
+
+
+@pytest.mark.parametrize(
+    "coord_header,coord_line",
+    [
+        ("UI tree (active_window, coords=model_visible):", 'item "Alpha button" [ref=a]'),
+        ("UI tree (active_window):", 'item "Alpha button" @(120,60)'),
+        ("UI tree (active_window):", 'item "Alpha button" @ (120, 60) [80x24]'),
+        ("UI tree (active_window):", 'item "Alpha button" pos=(120, 60)'),
+    ],
+)
+def test_elide_unchanged_snapshot_lines_bypasses_partial_for_coords_and_header_change(
+    coord_header: str, coord_line: str
+) -> None:
+    """Gen 14 3B: exact consecutive duplicates still elide (Case 1), while partial
+    line-elision is bypassed when coordinates are present or the header changes."""
+    from local_operator.tools.result_normalize import (
+        elide_unchanged_snapshot_lines,
+        snapshot_exact_hash,
+        snapshot_header_and_body_lines,
+    )
+
+    body = [f"{coord_line} row-{i:02d} description padding text" for i in range(45)]
+    snap1 = "\n".join([coord_header, *body])
+    hdr1, body1 = snapshot_header_and_body_lines(snap1)
+    hash1 = snapshot_exact_hash(snap1)
+
+    # Case 1 exact consecutive duplicate STILL elides even with coordinates.
+    exact_out, exact_changed = elide_unchanged_snapshot_lines(
+        snap1,
+        previous_header=hdr1,
+        previous_lines=frozenset(body1),
+        last_snapshot_lines=frozenset(body1),
+        last_exact_hash=hash1,
+        tool_name="ui_tree",
+    )
+    assert exact_changed is True
+    assert exact_out.startswith("[Unchanged snapshot: identical to previous ui_tree result")
+
+    # Partial update on coordinate-bearing snapshot MUST NOT elide unchanged lines.
+    body_mut = list(body)
+    body_mut[10] = f"{coord_line} row-10 UPDATED description padding text"
+    snap2 = "\n".join([coord_header, *body_mut])
+    partial_out, partial_changed = elide_unchanged_snapshot_lines(
+        snap2,
+        previous_header=hdr1,
+        previous_lines=frozenset(body1),
+        last_snapshot_lines=frozenset(body1),
+        last_exact_hash=hash1,
+        tool_name="ui_tree",
+    )
+    assert partial_changed is False
+    assert partial_out == snap2
+
+    # Non-coordinate same-header snapshot DOES elide, while changed/missing header bypasses.
+    plain_hdr = "Page snapshot (https://example.com/view-a):"
+    plain_body = [
+        f'uid=1_{i:02d} [link] "Navigation entry {i:02d} toolbar label"' for i in range(45)
+    ]
+    plain1 = "\n".join([plain_hdr, *plain_body])
+    p_hdr1, p_body1 = snapshot_header_and_body_lines(plain1)
+    p_hash1 = snapshot_exact_hash(plain1)
+    plain_body_mut = list(plain_body)
+    plain_body_mut[5] = 'uid=1_05 [link] "Navigation entry 05 ACTIVE label"'
+    plain2_same = "\n".join([plain_hdr, *plain_body_mut])
+    plain2_diff_hdr = "\n".join(["Page snapshot (https://example.com/view-b):", *plain_body_mut])
+
+    out_same, chg_same = elide_unchanged_snapshot_lines(
+        plain2_same,
+        previous_header=p_hdr1,
+        previous_lines=frozenset(p_body1),
+        last_snapshot_lines=frozenset(p_body1),
+        last_exact_hash=p_hash1,
+        tool_name="browser_snapshot",
+    )
+    assert chg_same is True
+    assert "unchanged lines from previous browser_snapshot snapshot omitted" in out_same
+
+    out_diff_hdr, chg_diff_hdr = elide_unchanged_snapshot_lines(
+        plain2_diff_hdr,
+        previous_header=p_hdr1,
+        previous_lines=frozenset(p_body1),
+        last_snapshot_lines=frozenset(p_body1),
+        last_exact_hash=p_hash1,
+        tool_name="browser_snapshot",
+    )
+    assert chg_diff_hdr is False
+    assert out_diff_hdr == plain2_diff_hdr
+
+    out_no_hdr, chg_no_hdr = elide_unchanged_snapshot_lines(
+        plain2_same,
+        previous_header=None,
+        previous_lines=frozenset(p_body1),
+        last_snapshot_lines=frozenset(p_body1),
+        last_exact_hash=p_hash1,
+        tool_name="browser_snapshot",
+    )
+    assert chg_no_hdr is False
+    assert out_no_hdr == plain2_same

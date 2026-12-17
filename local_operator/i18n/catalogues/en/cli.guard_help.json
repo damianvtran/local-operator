@@ -1,0 +1,9 @@
+{
+  "cli.guard_help.days": "Days of local ask history to analyze (1-90, default 14)",
+  "cli.guard_help.diagnose_asks": "Correlate local ask history with repo, team, agent, and skill files to find instructions causing unnecessary approval pauses",
+  "cli.guard_help.guard": "Local Radient Guard diagnostics (offline)",
+  "cli.guard_help.json": "Print the full diagnostic report as JSON",
+  "cli.guard_help.max_findings": "Maximum ranked findings to show (1-200, default 15)",
+  "cli.guard_help.repo": "Limit repository scan and ask correlation to one local directory",
+  "cli.guard_help.team": "Limit ask correlation and team scan to one team name"
+}

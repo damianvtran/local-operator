@@ -18,7 +18,11 @@ from local_operator.agents import AgentEditFields, AgentRegistry
 from local_operator.harness.types import StreamEndEvent
 from local_operator.network import move_team
 from local_operator.network import team_follow_adoption as follow
-from local_operator.network.team_follow_publisher import OUTBOX_FILE, OwnerSaveEvidence
+from local_operator.network.team_follow_publisher import (
+    OUTBOX_FILE,
+    OwnerSaveEvidence,
+    TeamFollowRefused,
+)
 from local_operator.network.team_follow_records import (
     FollowBaseline,
     FollowGrant,
@@ -30,7 +34,11 @@ from local_operator.network.team_follow_records import (
     commitment,
 )
 from local_operator.network.wire import b64u
-from local_operator.resume import bind_session_attachment
+from local_operator.resume import (
+    TEAM_STATE_SIDECAR_NAME,
+    bind_session_attachment,
+    team_attachment_verdicts,
+)
 from local_operator.session.errors import AttachmentUnavailable
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -160,22 +168,48 @@ def _session(root: Path, directory: Path, stream: ScriptedStream) -> Session:
     )
 
 
-async def _assert_moved_and_denied(server_a: Any, server_b: Any) -> None:
+def _assert_listed_detached(server_b: Any) -> None:
+    """B's relay row AND its local ``sessions`` verdict say detached before any open.
+
+    #5060 round 2 MINOR-1: a moved follower used to list as ``team: audit`` with
+    no claim until its first open journalled the refusal.
+    """
+    assert server_b._row_binding(SESSION) == {
+        "agent": None,
+        "team": "audit",
+        "team_attached": False,
+    }
+    rows = {row["session_id"]: row for row in server_b.local_session_rows()}
+    assert rows[SESSION]["binding"]["team_attached"] is False
+    assert team_attachment_verdicts(server_b.root, {SESSION: "audit"}) == {SESSION: False}
+
+
+async def _assert_denied_on_b(server_b: Any) -> None:
+    """The arrival holds only the rebind marker and runs no managed work."""
     arrived = server_b.root / "sessions" / SESSION
     assert arrived.is_dir()
     binding = move_team._local_binding(arrived)
     # No proofs, grant or baseline travel: only the rebind-required marker.
     assert not (isinstance(binding, dict) and follow.FOLLOW_KEY in binding)
     assert isinstance(binding, dict) and binding.get("team_follow_rebind") is True
+    assert move_team.managed_binding(arrived) is not None
     assert not (server_b.root / follow.STATE_DIR).exists()
+    _assert_listed_detached(server_b)
     stream = ScriptedStream([[StreamEndEvent(stop_reason="stop")]] * 4)
     moved = _session(server_b.root, arrived, stream)
     try:
         with pytest.raises(AttachmentUnavailable):
             await moved.prompt("managed work on B")
         assert stream.requests == []
+        assert moved.active_team is None
     finally:
         await moved.dispose()
+    # Opening it changes nothing about the listing: still detached.
+    _assert_listed_detached(server_b)
+
+
+async def _assert_moved_and_denied(server_a: Any, server_b: Any) -> None:
+    await _assert_denied_on_b(server_b)
     # The source retired its chain: no longer advertised, and tombstoned.
     assert follow.interest(server_a.root) == {}
     states = [
@@ -214,3 +248,70 @@ async def test_move_after_adoption_offers_the_accepted_image(pair, monkeypatch):
     result = _move(server_b, SESSION, monkeypatch=monkeypatch)
     assert result["ok"] is True, result
     await _assert_moved_and_denied(server_a, server_b)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["designation_withdrawn", "chain_refused"])
+async def test_move_with_an_unverifiable_chain_still_carries_the_marker(
+    pair, monkeypatch, cause  # noqa: F811
+):
+    """#5060 round 2 MINOR-1 / security MINOR-7: the error path fails CLOSED.
+
+    When the home cannot verify the follow chain at move time, the offer used
+    to be ``None``: B received no marker and ran the team's conversation
+    unmanaged (prompt ran, provider requests made), MORE permissive than the
+    healthy move. Now B holds the marker and is denied exactly as there.
+    """
+    server_a, server_b, _evidence = _enrolled(pair, monkeypatch)
+    if cause == "designation_withdrawn":
+        monkeypatch.setattr(follow, "HEAD_DESIGNATION", lambda _root, _scope: False)
+    else:
+
+        def refuse(*_args: Any, **_kwargs: Any) -> Any:
+            raise TeamFollowRefused("team follow chain is denied")
+
+        monkeypatch.setattr(follow, "accepted_team", refuse)
+    source = server_a.root / "sessions" / SESSION
+    offered = move_team.source_offer(server_a.root, source, supported=True)
+    result = _move(server_b, SESSION, monkeypatch=monkeypatch)
+    assert result["ok"] is True, result
+    await _assert_denied_on_b(server_b)
+    assert offered == {"name": "audit", "team_follow_rebind": True}
+    arrived = server_b.root / "sessions" / SESSION
+    assert move_team._local_binding(arrived) == {"name": "audit", "team_follow_rebind": True}
+    # A marker-only arrival can move on again: it offers the marker, never nothing.
+    assert move_team.source_offer(server_b.root, arrived, supported=True) == {
+        "name": "audit",
+        "team_follow_rebind": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_switch_off_unmanaged_team_move_is_unchanged(pair, monkeypatch):  # noqa: F811
+    """With the team-follow switch OFF an ordinary team move is exactly main's.
+
+    No marker, no ``team-state.json`` written on landing, and the listing row
+    carries no ``team_attached`` claim until the runtime observes the team.
+    """
+    server_a, server_b, _host, _port = pair
+    _pair_settled(pair, monkeypatch, role="admin")
+    monkeypatch.setenv("LOP_LANG", "en")
+    assert teams_module._TEAM_FOLLOW_PUBLICATION_ENABLED is False
+    for root in (server_a.root, server_b.root):
+        TeamRegistry(root).save_team(_team())
+        agents = AgentRegistry(root)
+        for role in ("lead", "writer", "reviewer"):
+            agents.create_agent(_fields(name=role, description=role, tags=["role"]))
+    source = _owned_session(server_a)
+    assert bind_session_attachment(source, agent="", team="audit", root=server_a.root)
+    offered = move_team.source_offer(server_a.root, source, supported=True)
+    assert isinstance(offered, dict) and "team_follow_rebind" not in offered
+    result = _move(server_b, SESSION, monkeypatch=monkeypatch)
+    assert result["ok"] is True, result
+    arrived = server_b.root / "sessions" / SESSION
+    binding = move_team._local_binding(arrived)
+    assert isinstance(binding, dict) and "delegation" in binding
+    assert "team_follow_rebind" not in binding
+    assert move_team.managed_binding(arrived) is None
+    assert not (arrived / TEAM_STATE_SIDECAR_NAME).exists()
+    assert server_b._row_binding(SESSION) == {"agent": None, "team": "audit"}

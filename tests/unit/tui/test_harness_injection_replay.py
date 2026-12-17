@@ -229,11 +229,12 @@ async def test_a_goal_continuation_row_never_mounts_a_user_bubble() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_guidance_does_not_mount_in_the_terminal() -> None:
-    """Real boot and reconnect paint genuine incidents, not the typed guidance."""
+async def test_internal_notices_do_not_mount_in_the_terminal() -> None:
+    """Real boot and reconnect paint genuine incidents, not agent guidance."""
     from local_operator.harness.message_types import (
         SESSION_INCIDENT_MESSAGE_TYPE,
         SESSION_MCP_UNAVAILABLE_MESSAGE_TYPE,
+        SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     )
     from local_operator.harness.types import CustomMessage
     from local_operator.incidents import (
@@ -252,11 +253,17 @@ async def test_mcp_guidance_does_not_mount_in_the_terminal() -> None:
         attribution="system",
         details={"text": format_mcp_unavailable_message("fixture", "/mcp reauth fixture")},
     )
-    quote = "I saw session_mcp_unavailable in this conversation"
+    switch = CustomMessage(
+        custom_type=SESSION_MODEL_SWITCH_MESSAGE_TYPE,
+        attribution="system",
+        details={"text": format_model_switch_message("test/new", "test/old")},
+    )
+    quote = "I saw session_mcp_unavailable and session_model_switch in this conversation"
     session = FakeSession()
     session._history = [
         Message.user(quote),
         warning,
+        switch,
         CustomMessage(
             custom_type=SESSION_INCIDENT_MESSAGE_TYPE,
             attribution="system",
@@ -269,7 +276,7 @@ async def test_mcp_guidance_does_not_mount_in_the_terminal() -> None:
         await pilot.pause()
         assert quote in _transcript_text(app)
         # The reconnect sends settled messages through the same TUI path.
-        app.post_message(HistoryRowsSettled([warning, Message.assistant("still visible")]))
+        app.post_message(HistoryRowsSettled([warning, switch, Message.assistant("still visible")]))
         await pilot.pause()
         notices = [
             block
@@ -283,6 +290,7 @@ async def test_mcp_guidance_does_not_mount_in_the_terminal() -> None:
     assert "previous turn ended" in incident._text
     assert "still visible" in shown
     assert "MCP server 'fixture' is unavailable" not in shown
+    assert "You are now running as test/new" not in shown
 
 
 @pytest.mark.asyncio

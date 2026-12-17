@@ -64,11 +64,11 @@ VariableType = Literal["str", "int", "float", "bool", "list", "dict"]
 VARIABLE_TYPES: tuple[str, ...] = get_args(VariableType)
 
 #: Names the kernel itself owns. ``secrets`` is the lazy secret alias, and
-#: ``display``/``tool`` are rebound on every request — none of them is memory the
-#: user made, and listing them would offer an "edit" that the next request
-#: silently overwrites. Dunders (``__builtins__`` especially, which ``exec``
-#: inserts) are excluded by predicate rather than by name.
-RESERVED_NAMES = frozenset({"secrets", "display", "tool"})
+#: ``display``/``tool``/``show_image`` are rebound on every request — none of
+#: them is memory the user made, and listing them would offer an "edit" that
+#: the next request silently overwrites. Dunders (``__builtins__`` especially,
+#: which ``exec`` inserts) are excluded by predicate rather than by name.
+RESERVED_NAMES = frozenset({"secrets", "display", "tool", "show_image"})
 
 #: Bounds mirrored from the frozen design: a key is a path segment that stays
 #: addressable as a dict key, and a value is capped where the worker's render cap

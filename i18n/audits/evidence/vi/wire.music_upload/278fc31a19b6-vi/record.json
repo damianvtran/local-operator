@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.music_upload",
+  "date": "2026-12-12",
+  "instance": "278fc31a19b6-vi",
+  "auditor": "i18n-auditor",
+  "session": "278fc31a19b6",
+  "model": "openai/gpt-6.3-astra",
+  "fallback": "None observed",
+  "independent_from_translator": true,
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "ffb9513ab8b8",
+    "model": "openai/gpt-6.3-astra",
+    "date": "2026-12-12",
+    "fallback": "None reported in delegation"
+  },
+  "provenance": "Independent consolidated i18n audit. Locale suffix scopes the receipt, not a new reviewer. Translator identity per manager delegation.",
+  "base_revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+  "scope": "Both upload keys: personal rights affirmation, Radient route, ElevenLabs storage and copyright review, full upload fee, half on copyright rejection, separate generation fee, no send or charge without approval.",
+  "keys": [
+    "wire.music_upload.consent",
+    "wire.music_upload.not_sent"
+  ],
+  "paths": {
+    "source": "local_operator/i18n/catalogues/en/wire.music_upload.json",
+    "context": "local_operator/i18n/catalogues/en/wire.music_upload.context.json",
+    "target": "local_operator/i18n/catalogues/vi/wire.music_upload.json"
+  },
+  "source_sha256": "693b9e44f8ad56a7feb1f76e2b86d29647f94abcd3a091168a7823102be86d4d",
+  "context_sha256": "3a927d98954c458aeae3fc7b1b0e2526fc4de950464c0d94b6ad2152b7b1e238",
+  "target_sha256": "b7c2d4bd20e1991bfa2798dfd23a05df754a93520cd0db5b3955cc16c66fa75c",
+  "style_reference": {
+    "repository": "local-operator",
+    "revision": "158fa6cd0d8a35a3190b97c46534753b93919652",
+    "sha256": {
+      "i18n/glossary.md": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "i18n/style-guides/vi.md": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51"
+    }
+  },
+  "status": "passed",
+  "findings": [],
+  "notes": {
+    "review": "Bạn and phê duyệt for a personal decision; một nửa phí tải lên is distinct from phí tạo nhạc. NFC text.",
+    "execution": "Generated keys → messages.render_record and envelope, synthetic 9.5 seconds and $0.34/$0.17 (not tariff evidence), 64-hex digest and version. Checked raw arguments, unknown-locale English fallback, missing half, unknown key, display-only Urdu isolates and Rich folding at 40/80 cells with and without ~35% pseudo expansion.",
+    "limitations": "No width cap in the sidecar. No app layout, font shaping, provider, billing or approval execution claim."
+  },
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/vi/wire.music_upload/278fc31a19b6-vi/render.json",
+      "sha256": "46f82ab84dc4f3e8d2928f6cb88dd5d0ed02f248e011a3ff5256a9c29a08ee63",
+      "kind": "Synthetic formatter results; not a screenshot or a provider transaction"
+    }
+  ]
+}

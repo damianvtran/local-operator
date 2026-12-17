@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.errors.desktop",
-  "history_sha256": "22802e93eecbedbf7874849ddf4c4e7500ab07602eaac8f7d8460040853210fd",
+  "history_sha256": "0757e1a94c23b1958b7fa8791ed81eb7ff6ffe93ae842e993b53e4436519edd9",
   "entries": [
     {
       "locale": "hi",
@@ -237,6 +237,108 @@
         "base": "5bb7d2454aea"
       },
       "note": "1-key delta audit of wire.errors.desktop.conversation_deleted against en + context, glossary and style guide; the other keys are byte-identical to the 2026-11-13 passed row (base 5bb7d2454aea en and target hashes match it) and were carried, not re-read. Value corrected by this auditor: I3 (deleted = मिटा, not the Dismiss verb हटा); that correction is the auditor's own wording, not independently re-audited. Translator and auditor ran the same model (anthropic/claude-opus-5-5): session independence only, single-model audit disclosed. 0 blocker/major."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "7e185938f4d0a7dd026e2b8026e2b26cbc7b5e7a0f6146469d04df267d85f852",
+      "context_sha256": "44868c365159ef28320d394387b6b87fb0a139ec2da451b6d63703ad329f3e5c",
+      "target_sha256": "597d2f1e3c423585fca121c2679160b983c0742253087951351ace1280543f94",
+      "changed_keys": [
+        "wire.errors.desktop.side_conversation_unavailable"
+      ],
+      "keys_audited": 1,
+      "round": "r1",
+      "translator": {
+        "agent": "i18n-translator",
+        "job": "b39c91b44fa4",
+        "session": "56c8b5dfb063",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none reported",
+        "provenance": "Job, session and served model per delegating manager; independent sessions, same model."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "job": "c01c27aad0ff",
+        "session": "ec23afda93cb",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "references": {
+        "base": "2739b2828285a3df56281b03a6ecec3f32d60b87",
+        "head": "550fb2c7ff29523a586654a8f04271f2c559f008",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Only side_conversation_unavailable: calm, session-specific refusal; no arguments or markup. Previous 106 values unchanged; prior en/target/context hashes verified. Catalogue validator and direct ICU render passed. No UI fit or activation claim."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "7e185938f4d0a7dd026e2b8026e2b26cbc7b5e7a0f6146469d04df267d85f852",
+      "context_sha256": "44868c365159ef28320d394387b6b87fb0a139ec2da451b6d63703ad329f3e5c",
+      "target_sha256": "336cee8fee2cf59c802c4d7d36a9cd5b08efe85e47488db786a38842a80126dc",
+      "changed_keys": [
+        "wire.errors.desktop.side_conversation_unavailable"
+      ],
+      "keys_audited": 1,
+      "round": "r2",
+      "translator": {
+        "agent": "i18n-translator",
+        "job": "44eeddb65e3a",
+        "session": "56c8b5dfb063",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none reported",
+        "provenance": "Resumed translator job, session and model per delegating manager."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "ec23afda93cb",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-12",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "references": {
+        "base": "911116dfd50c66989d07ebc5e8bca10336ce1a28",
+        "head": "4969e5066e1fb73d4cd96184f0a73bfa2b9d86d7",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Hindi delta only: बंद है conveys the feature is off in this session, without attributing a cause or suggesting a remedy. Same glossary terms; 106 other messages unchanged. Hindi wire envelope, catalogue check and eager budget passed: 77,819/77,824 B."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "9e60b00a0eeaea52c970a2fe2d83c4259afde633003b07b2d93232b9f72cbe80",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "44e41d37-fab3-4292-a61c-066a9ab85774",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor",
+        "session": "0498da03-ce4d-4ec3-a818-d8e91a4c6c01",
+        "model": "anthropic/claude-opus-4-6",
+        "date": "2026-12-14",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "note": "Independent audit of hi/wire.errors.desktop (2 changed keys) at a13eab62ed26 by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
     }
   ]
 }

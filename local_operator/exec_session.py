@@ -81,6 +81,44 @@ def session_cwd(session: Any) -> str:
     return str(getattr(session, "_cwd", "") or os.getcwd())
 
 
+def resume_start_cwd(base_dir: Any, resume: Any) -> str:
+    """The directory an exec run builds its session in: the session's own, on a resume.
+
+    ONE RESOLVER FOR BOTH EXEC COMPOSITION ROOTS. Exec constructs an in-process
+    Session, so it never reaches ``launch._spawn_runtime`` and has to call the
+    shared resolver (``cwd_move.spawn_cwd_for_session``) at its own start
+    boundary. The foreground factory did; the ``--background`` worker's did not,
+    and built the session wherever the launcher stood. That is the route the
+    ``sessions`` tool's ``resume`` takes, so a session that had handed its move
+    off was reopened in its OLD directory and its boot settled the move
+    ``superseded`` (observed 2026-12-10 on 0.120.0: ``pwd`` = the source, four
+    minutes after the tool promised the next start would be in the destination).
+    Two copies of this block is how the second one went missing; both roots call
+    this now.
+
+    A fresh run has no record to honour and keeps the process's directory. On a
+    resume the resolver keeps an explicit choice (a directory that is neither
+    the record's source nor its destination is returned untouched) and raises
+    ``RuntimeError`` — reported as "exec failed: <why>" — when the record cannot
+    be read or names a home that is gone, rather than starting in the wrong tree.
+    An unresolvable selector is the session factory's refusal to make, so it
+    falls through to the process's directory here.
+    """
+    here = os.getcwd()
+    if not resume:
+        return here
+    from local_operator.resume import resolve_resume_id
+    from local_operator.session import cwd_move
+
+    try:
+        resumed_id = resolve_resume_id(base_dir, str(resume))
+        return cwd_move.spawn_cwd_for_session(base_dir, resumed_id, here) or here
+    except cwd_move.HandoffRefused as refused:
+        raise RuntimeError(refused.message) from refused
+    except Exception:  # noqa: BLE001 -- an unresolvable selector is the factory's refusal
+        return here
+
+
 async def run_session(
     session: Any, prompt: str, args: Any, team: Any, *, detached: bool = False
 ) -> int:

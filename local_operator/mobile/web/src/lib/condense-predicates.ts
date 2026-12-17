@@ -165,6 +165,93 @@ export function isMusicGenTool(toolName: string): boolean {
 	return MUSIC_GEN_TOOL_NAMES.has(toolName);
 }
 
+/** Detached video-generation tool name, matching Desktop `image-gen-card-model.ts`. */
+export const VIDEO_GEN_TOOL_NAME = "generate_video";
+
+export function isVideoGenTool(toolName: string): boolean {
+	return toolName === VIDEO_GEN_TOOL_NAME;
+}
+
+const MEDIA_JOB_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const VIDEO_CONTENT_TYPE_RE = /^video\/[a-z0-9.+-]+$/i;
+
+/** Validate a detached media job id (matching Desktop `tool-result-details.ts::mediaJobId`). */
+export function mediaJobId(id: unknown): string | null {
+	return typeof id === "string" && MEDIA_JOB_ID_RE.test(id) ? id : null;
+}
+
+/** Exact Desktop `transcript-reducer.ts::videoReceiptOf` structural validation. */
+export function hasVideoReceiptDetails(details: unknown): boolean {
+	if (details === null || typeof details !== "object" || Array.isArray(details)) {
+		return false;
+	}
+	const record = details as Record<string, unknown>;
+	const job = mediaJobId(record.job ?? record.job_id);
+	if (
+		!job ||
+		!mediaJobId(record.job_id) ||
+		typeof record.content_type !== "string" ||
+		!VIDEO_CONTENT_TYPE_RE.test(record.content_type) ||
+		(record.media_result !== true && !mediaJobId(record.job)) ||
+		(record.material !== undefined && record.material !== "video")
+	) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Exact Desktop `tool-result-details.ts::videoStatusDetails` + `toolResultFacts`
+ * check for a completed `video_status` poll (either terminal `state: "completed"`
+ * or a direct cold poll omitting `state` and `job_id`).
+ */
+export function hasCompletedVideoStatusDetails(details: unknown): boolean {
+	if (details === null || typeof details !== "object" || Array.isArray(details)) {
+		return false;
+	}
+	const raw = details as Record<string, unknown>;
+	if (raw.__fault || (raw.material !== undefined && raw.material !== "video")) {
+		return false;
+	}
+	const direct = raw.state === undefined && raw.job_id === undefined;
+	const job = mediaJobId(direct ? raw.job : raw.job_id);
+	if (!job || (raw.job !== undefined && raw.job !== job)) return false;
+	if (!direct && raw.state !== "completed") return false;
+	return typeof raw.content_type === "string" && VIDEO_CONTENT_TYPE_RE.test(raw.content_type);
+}
+
+/**
+ * Detached video job registered by a settled, successful `generate_video` call,
+ * matching Desktop `image-gen-card-model.ts::videoJobIdOf`.
+ */
+export function videoJobIdOf(record: {
+	toolName: string;
+	phase: string;
+	isError: boolean;
+	stopped: boolean;
+	neverSent: boolean;
+	notRunKind?: string | null;
+	notRunReason?: string | null;
+	images?: readonly unknown[];
+	videos?: readonly unknown[];
+	details?: Record<string, unknown> | null;
+}): string | null {
+	const details = record.details;
+	return isVideoGenTool(record.toolName) &&
+		record.phase === "done" &&
+		!record.isError &&
+		!record.stopped &&
+		!record.neverSent &&
+		!record.notRunKind &&
+		!record.notRunReason &&
+		!record.images?.length &&
+		!record.videos?.length &&
+		details?.stage === "queued" &&
+		!details.__fault
+		? mediaJobId(details.job_id)
+		: null;
+}
+
 /** The detached job a music call registered, or null when it registered none. */
 export function musicJobIdOf(details: unknown): string | null {
 	if (details === null || typeof details !== "object" || Array.isArray(details)) {

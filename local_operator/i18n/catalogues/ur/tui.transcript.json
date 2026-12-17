@@ -17,5 +17,6 @@
   "tui.transcript.hub.steered": "رخ بدلا گیا",
   "tui.transcript.hub.from": "{identity} کی طرف سے",
   "tui.transcript.jump_to_latest": "تازہ ترین پر جائیں",
-  "tui.transcript.jump_to_latest.short": "تازہ"
+  "tui.transcript.jump_to_latest.short": "تازہ",
+  "tui.transcript.checklist_failed": "یہ چیک لسٹ اپ ڈیٹ نہیں ہو سکی۔ دوبارہ کوشش کریں۔"
 }

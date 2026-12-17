@@ -440,20 +440,23 @@ def pull_command(args: argparse.Namespace, base_dir: Path) -> int:
         else:
             print(_t(_ho.plan(count=len(todo), conflicts=len(conflicts))))
         return 1 if result.errors else 0
-    report = pull_all(
-        manager,
-        tenant,
-        kinds=kinds,
-        names=names or None,
-        subscribe=not getattr(args, "no_subscribe", False),
-        auto_push=bool(getattr(args, "auto_push", False)),
-        on_conflict=getattr(args, "on_conflict", "adopt-link"),
-        allow_llm=not getattr(args, "no_llm", False),
-        client=client,
-        # One line per item as it lands, so a large org is never minutes of a
-        # blank terminal (UX review U4); --json prints once, at the end.
-        progress=None if as_json else (lambda item: print(_outcome_line(item), flush=True)),
-    )
+    from local_operator.hub_sync import apply_origin
+
+    with apply_origin.applying_as(apply_origin.cli_trigger()):
+        report = pull_all(
+            manager,
+            tenant,
+            kinds=kinds,
+            names=names or None,
+            subscribe=not getattr(args, "no_subscribe", False),
+            auto_push=bool(getattr(args, "auto_push", False)),
+            on_conflict=getattr(args, "on_conflict", "adopt-link"),
+            allow_llm=not getattr(args, "no_llm", False),
+            client=client,
+            # One line per item as it lands, so a large org is never minutes of
+            # a blank terminal (UX review U4); --json prints once, at the end.
+            progress=None if as_json else (lambda item: print(_outcome_line(item), flush=True)),
+        )
     if as_json:
         print(json.dumps(report.to_json(), indent=2))
     else:

@@ -231,6 +231,7 @@ async def test_depth_two_and_three_carry_the_member_preamble(tmp_path, teams):
     mgr, t1, _ = await build(root, "manager", "job-mgr")
     assert mgr.active_team is not None and mgr.active_team.name == "org"
     assert (t1.depth, mgr._delegation_depth) == (1, 1)
+    assert (await mgr._prepare_system_blocks())[3].count("<coordination>") == 1
     assert mgr._team_lineage == (org.id,)
     worker, t2, text2 = await build(mgr, "task", "job-w")
     assert t2.depth == 2 and t2.team is not None and t2.team.name == "org"
@@ -260,6 +261,7 @@ async def test_a_team_launch_runs_as_the_sub_teams_manager(tmp_path, teams):
     assert "You are the manager of this team" in text and text.endswith("fix it")
     assert lead.active_team is not None and lead.active_team.id == pod.id
     assert lead._team_lineage == (org.id, pod.id)
+    assert (await lead._prepare_system_blocks())[3].count("<coordination>") == 1
     assert "task" in {tool.name for tool in lead._tools}
     await lead.dispose()
     await root.dispose()

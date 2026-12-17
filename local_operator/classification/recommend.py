@@ -390,6 +390,8 @@ def render_block(resources: Sequence[Candidate]) -> str:
 def build_decision_request(
     plan: QuestionPlan,
     state: dict[str, Any],
+    *,
+    radient_suggestions: bool = False,
 ) -> DecisionRequest:
     """Wrap a built state and plan into the vendor call's request object.
 
@@ -398,7 +400,21 @@ def build_decision_request(
     assembling a request inline, which is one more site that has to know both
     shapes.
     """
-    return DecisionRequest(state=state, questions=plan.questions)
+    # build_questions supplies v1's choice ids, instructions and `none`.
+    # The size ladder can still drop the entire roster, and a candidate can
+    # lack display text. Never expand the state or rubric to qualify for v1.
+    return DecisionRequest(
+        state=state,
+        questions=plan.questions,
+        radient_suggestions=(
+            radient_suggestions
+            and "candidates" in state
+            and all(
+                isinstance(q.criteria, dict) and all(text.strip() for text in q.criteria.values())
+                for q in plan.questions
+            )
+        ),
+    )
 
 
 __all__ = [

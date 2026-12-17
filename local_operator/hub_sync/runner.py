@@ -34,8 +34,9 @@ import random
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypeVar
 
+from local_operator.hub_sync import apply_origin
 from local_operator.hub_sync import service as svc
 from local_operator.hub_sync import store as st
 from local_operator.hub_sync.budget import OperationBudget
@@ -44,6 +45,9 @@ from local_operator.hub_sync.identity import LinkPolicy
 from local_operator.hub_sync.outbox import Outbox
 from local_operator.hub_sync.report import ItemMergeReport
 from local_operator.hub_sync.settings import DEFAULT_CHECK_INTERVAL_MIN, HubSyncSettings
+
+if TYPE_CHECKING:
+    from local_operator.hub_org.settings import TeamSubscription
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +139,8 @@ class HubSyncRunner:
         # now. Consumed by ``_sleep`` (cleared when it returns because of it), so
         # a wake that lands mid-tick still shortens the sleep that follows.
         self._wake = asyncio.Event()
+        self._team_wake = asyncio.Event()
+        self._team_gate_refreshes: dict[TeamSubscription, float] = {}
         # The loop ``run_forever`` runs on, recorded so ``wake()`` can hand the
         # event set to it from a thread (asyncio.Event is not thread-safe).
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -202,6 +208,53 @@ class HubSyncRunner:
                 loop.call_soon_threadsafe(self._wake.set)
         except Exception:  # noqa: BLE001 - a wake is a nicety; the sign-in must not fail
             logger.debug("could not wake the hub update runner", exc_info=True)
+
+    def wake_org_teams(self, refresh: TeamSubscription) -> None:
+        """Wake private agent, skill and team discovery, not a full Hub update check."""
+        self._team_gate_refreshes[refresh] = time.monotonic()
+        self._team_wake.set()
+
+    async def run_org_team_checks(self) -> None:
+        """The daemon's cheap per-tenant cadence, separate from linked updates."""
+        from local_operator.hub_org import enrol, team_catalogue
+
+        delay = random.uniform(0, STARTUP_JITTER_S)
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._team_wake.wait(), delay)
+            except TimeoutError:
+                pass
+            self._team_wake.clear()
+            await self._reload_admission.wait()
+            if self._stop.is_set():
+                return
+            now = time.monotonic()
+            pending = {ref for ref, due in self._team_gate_refreshes.items() if due <= now}
+            for ref in pending:
+                del self._team_gate_refreshes[ref]
+            try:
+                # Tracked by _offload so idle reload sees actual worker work,
+                # even if an async waiter was cancelled. The eligibility lock
+                # joins the other processes (sign-in, discovery, slow tick).
+                def check() -> tuple[float, set[TeamSubscription]]:
+                    root = self._cm.config_dir
+                    # Resolve the live desktop login on the worker, not a
+                    # potentially different credential from the daemon's disk.
+                    with team_catalogue.desktop_login(self._org_store()):
+                        retry = {ref for ref in pending if not enrol.refresh_team_gate(root, ref)}
+                        return enrol.sync_new_teams(root), retry
+
+                delay, retry = await self._offload(check)
+            except Exception:  # noqa: BLE001 - the loop must survive a bad local read
+                logger.debug("private Hub catalogue check failed", exc_info=True)
+                delay, retry = team_catalogue.POLL_SECONDS, pending
+            # Reuse the existing poll floor for membership retries. A team list
+            # due sooner (or a new tenant's enable) must not spin a failing GET.
+            now = time.monotonic()
+            for ref in retry:
+                self._team_gate_refreshes.setdefault(ref, now + team_catalogue.POLL_SECONDS)
+            if self._team_gate_refreshes:
+                delay = min(delay, max(0.0, min(self._team_gate_refreshes.values()) - now))
 
     def begin_reload(self) -> None:
         """Park future timer/manual dispatch; preserve the same runner/due state."""
@@ -324,12 +377,17 @@ class HubSyncRunner:
         self._last_check_started = self._clock()
         return await self._dispatch(lambda: self._tick_locked(reason))
 
-    @staticmethod
-    def _org_enrol(config_dir: Any) -> None:
-        try:
-            from local_operator.hub_org import enrol
+    def _org_store(self) -> Any | None:
+        # Both cadences must refresh and import as the same displayed person.
+        # A non-desktop runner has no store and retains the normal disk lookup.
+        return self._auth_store_provider() if self._auth_store_provider else self._auth_store
 
-            enrol.on_boundary(config_dir, "timer", background=False)
+    def _org_enrol(self, config_dir: Any) -> None:
+        try:
+            from local_operator.hub_org import enrol, team_catalogue
+
+            with team_catalogue.desktop_login(self._org_store()):
+                enrol.on_boundary(config_dir, "timer", background=False)
         except Exception:  # noqa: BLE001 - org enrol must never cost the update tick
             logger.debug("org hub enrol skipped", exc_info=True)
 
@@ -342,11 +400,11 @@ class HubSyncRunner:
             self._last_credential = ctx.credential
 
         settings = HubSyncSettings.read_fresh(self._cm)
-        # ORG AUTO-ENROL rides this tick (no new poller) and runs BEFORE the
-        # no-links early return below: a machine that has linked nothing yet is
+        # The slow org enrol/eligibility boundary runs BEFORE the no-links
+        # early return below: a machine that has linked nothing yet is
         # exactly the one that most needs its organization's catalogue. The
-        # call is gated (Radient Team members only), floored (6 h gate TTL, 60
-        # min per-org catalogue), single-flight and never raising; inline on a
+        # call is gated (Radient Team members only), floored (6 h gate TTL,
+        # per-kind catalogue deadlines), single-flight and never raising; inline on a
         # worker because this tick already holds the runner's lock.
         await self._offload(self._org_enrol, ctx.config_dir)
         links = await self._offload(list_links, ctx.agents(), ctx.teams())
@@ -424,7 +482,12 @@ class HubSyncRunner:
                 # inbound cadence and a just-pulled item is not re-fetched.
                 if not st.pull_due(item, settings.interval_min):
                     continue
-                result = await self._offload(svc.apply_one, ctx, c, auto=True)
+                # The trigger is set INSIDE the worker (``run_in_executor`` does
+                # not copy the context): a subscription-driven team edit is
+                # journaled as such (``hub_sync.apply_origin``).
+                result = await self._offload(
+                    apply_origin.run_as, apply_origin.RUNNER, None, svc.apply_one, ctx, c, auto=True
+                )
                 if result.outcome != "up-to-date":
                     report.reports.append(result)
                 if result.applied:

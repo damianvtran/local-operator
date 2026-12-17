@@ -162,8 +162,15 @@ def test_a_session_holding_every_class_renders_the_ungated_bytes() -> None:
         "only when observable;"
     ) in flat
     assert "cross-check other sources" not in flat
-    # Verify results warm-context end-of-task check stays gated on workspace.
-    assert "End multi-step tasks with one fast warm-context check" in flat
+    # Verify results reconciliation check stays workspace-gated and lean.
+    assert (
+        "Claim success only when observable; otherwise state the uncertainty. "
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
+    ) in flat
+    assert "On selection/optimization, compare all viable candidates" not in flat
     assert "combine dependent shell/file steps into one compound script/`eval` call" in flat
     assert "keep sequential or single-target work in warm context" in flat
     for marker in _CLASS_GATED_MARKERS:
@@ -525,13 +532,17 @@ def test_has_workspace_and_no_workspace_cannot_both_be_true() -> None:
 def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_without_ask() -> None:
     """Headless/non-interactive sessions (``no_ask=True``) receive concise
     zero-mid-turn narration and explicit in-scope task authorization, while
-    interactive sessions (``has_ask=True``) keep their exact interactive rules
-    and omit both ``no_ask`` clauses."""
+    interactive sessions (``has_ask=True``) receive natural mid-turn narration
+    guidance and omit both ``no_ask`` clauses."""
     headless = " ".join(_blocks(["read", "bash", "jobs", "wait"])[0].split())
     assert (
-        "Emit no prose between tool calls; invoke tools directly and save prose for the "
-        "final summary."
+        "Between-call text is re-billed each turn. Never restate the call's `i` intent or "
+        'open with filler ("Let me…"). Emit no prose between tool calls; invoke tools '
+        "directly and save prose for the final summary."
     ) in headless
+    assert "Communicate naturally" not in headless
+    assert "including brief visible text alongside tool calls" not in headless
+    assert "acknowledge non-trivial requests" not in headless
     assert "Speak only on material change" not in headless
     assert "user-visible and re-billed" not in headless
     assert (
@@ -557,9 +568,19 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
     ) in headless
 
     interactive = " ".join(_blocks(_EVERY_GATED_TOOL)[0].split())
-    assert "Between-call text is user-visible and re-billed each turn." in interactive
-    assert "Speak only on material change" in interactive
+    assert (
+        "Communicate naturally as you work by including brief visible text alongside tool "
+        "calls at meaningful moments: acknowledge non-trivial requests as you start, "
+        "share what you found and your plan once research clarifies the problem, and "
+        "surface direction changes, blockers, or useful intermediate info while "
+        "continuing. Keep updates concise (1–2 sentences) and skip commentary on routine "
+        "steps (each call's `i` intent already labels the action)."
+    ) in interactive
+    assert "Between-call text is" not in interactive
+    assert "Speak only on material change" not in interactive
     assert "Emit no prose between tool calls" not in interactive
+    assert 'open with filler ("Let me…")' not in interactive
+    assert 'bare filler ("Let me…")' not in interactive
     assert "In this non-interactive session, the submitted task request" not in interactive
     assert "No `ask` tool in this session" not in interactive
     assert "carry out fixes requested by the task" not in interactive
@@ -570,6 +591,39 @@ def test_no_ask_renders_autonomous_authorization_and_zero_mid_turn_prose_only_wi
         "Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for "
         "concurrent work."
     ) in interactive
+
+    # Interactive session with ``has_intent=False`` drops only the parenthetical
+    # ``i`` intent clause while keeping the natural narration sentence seamless.
+    interactive_no_intent_raw = build_system_blocks(
+        [_tool(name, intent=False) for name in _EVERY_GATED_TOOL],
+        skills_block=_KNOWLEDGE,
+        env_details="env",
+        date_str="2026-01-01",
+        host_has_browser=True,
+        host_has_console=True,
+    )[0]
+    interactive_no_intent = " ".join(interactive_no_intent_raw.split())
+    assert (
+        "Keep updates concise (1–2 sentences) and skip commentary on routine steps."
+        in interactive_no_intent
+    )
+    assert "(each call's `i` intent already labels the action)" not in interactive_no_intent
+    assert "`i` intent" not in interactive_no_intent
+    assert _seam_faults(interactive_no_intent_raw.split("## Session state updates")[0]) == []
+
+    # All four (has_ask/no_ask x has_intent) narration combinations join cleanly.
+    for ask_enabled in (True, False):
+        for intent_enabled in (True, False):
+            rendered = render_template(
+                "system.md",
+                {
+                    **_HOST,
+                    "has_ask": ask_enabled,
+                    "no_ask": not ask_enabled,
+                    "has_intent": intent_enabled,
+                },
+            )
+            assert _seam_faults(rendered) == [], (ask_enabled, intent_enabled)
 
     mcp_only = " ".join(_blocks(_MCP_ONLY)[0].split())
     assert "Run bounded `bash` commands synchronously" not in mcp_only
@@ -790,3 +844,63 @@ async def test_headless_sdk_subagent_reconcile_never_reinjects_absence_notes(
         assert "When the `console` tool is NOT in your tool list" not in child_system
     finally:
         await parent.dispose()
+
+
+def test_automation_pipeline_profile_gets_zero_extra_bytes_in_block_0_and_block_1() -> None:
+    """Gen 9 PR 1 invariant: an MCP-only ``automation_pipeline`` session
+    (``no_workspace=True``, ``has_todo=False``, ``no_ask=True``) receives ZERO
+    bytes from the upfront ``todo`` activation or the workspace irreversible-verb
+    discipline sentence, while workspace sessions receive both cleanly."""
+    auto_tools = ["mcp__catalog_search", "mcp__catalog_fetch"]
+    head, inventory, _env, _tail = _blocks(
+        auto_tools,
+        skills_block="",
+        interactive=False,
+        host_has_browser=False,
+        host_has_console=False,
+    )
+    for absent in (
+        'initialize `todo` (`op="init"',
+        "for requests with 3+ distinct requirements",
+        "6+ items or multi-stage work",
+        "Inspect rendered visuals.",
+        "End multi-step tasks with one fast check",
+        "Before finishing multi-step work",
+        "compare all viable candidates before committing",
+        "fully diff saved deliverables against raw sources",
+        "Before destructive actions (`delete`/`terminate`)",
+        "Before irreversible actions (terminate/delete/submit/pay)",
+        "`stop` vs `terminate`",
+    ):
+        assert absent not in head, absent
+        assert absent not in inventory, absent
+    assert inventory == "## Available tools\n\n- mcp__catalog_search\n- mcp__catalog_fetch"
+    assert _seam_faults(head.split("## Session state updates")[0]) == []
+
+    # Positive control: autonomous workspace session with todo gets BOTH cleanly.
+    ws_head = " ".join(
+        _blocks(
+            ["read", "write", "edit", "bash", "todo"],
+            skills_block="",
+            interactive=False,
+            host_has_browser=False,
+            host_has_console=False,
+        )[0].split()
+    )
+    assert (
+        "use `todo` only for 6+ items or multi-stage work, and always batch `todo` calls "
+        "in the same turn as real tool work (never a solo `todo` turn)."
+    ) in ws_head
+    assert "for requests with 3+ distinct requirements" not in ws_head
+    assert (
+        "Before finishing multi-step work, diff every requirement (including "
+        "updates in messages/files) against the final saved deliverables, "
+        "reconcile derived report/table values with the final artifact, and "
+        "fix any visual or constraint flaw you spot."
+    ) in ws_head
+    assert "On selection/optimization, compare all viable candidates" not in ws_head
+    assert (
+        "Before destructive actions (`delete`/`terminate`), verify the exact verb "
+        "(`stop` vs `terminate`) against the request."
+    ) in ws_head
+    assert "submit/pay" not in ws_head

@@ -190,6 +190,16 @@ class AdmissionJob:
     #: registered by an older build keeps verifying.
     sender_account_id: str = ""
     sender_kind: str = ""
+    #: Optional v10 screening prompt context binding (Security S-7):
+    #: ``prompt_context_digest`` is the SHA-256 over the rendered prior context,
+    #: continuity, sender class, and clamped trust tier; ``prompt_trust_tier``
+    #: is the closed trust tier. Both stay empty for pre-v10 dispatches and are
+    #: omitted from :attr:`digest` when both are empty so every v1-v9 digest
+    #: remains byte-identical. Encoded as a single mapping element when present
+    #: so an empty ``sender_account_id`` with v10 context can never collide with
+    #: the two-string ``[sender_account_id, sender_kind]`` tail.
+    prompt_context_digest: str = ""
+    prompt_trust_tier: str = ""
 
     @property
     def digest(self) -> str:
@@ -218,6 +228,16 @@ class AdmissionJob:
                 self.epoch,
                 self.turn,
                 *([self.sender_account_id, self.sender_kind] if self.sender_account_id else []),
+                *(
+                    [
+                        {
+                            "prompt_context_digest": self.prompt_context_digest,
+                            "prompt_trust_tier": self.prompt_trust_tier,
+                        }
+                    ]
+                    if (self.prompt_context_digest or self.prompt_trust_tier)
+                    else []
+                ),
             ],
             separators=(",", ":"),
         )

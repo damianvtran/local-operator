@@ -187,6 +187,19 @@
         "settings_io.py": 4
       }
     },
+    "wire.voice_lock": {
+      "reason": "Radient Voice Lock settings section, row labels, help text, and choice labels/descriptions rendered in-process by settings_io._t as plain strings; no envelope identity uses this namespace",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "Radient Voice Lock section title/description and stt.voice_lock.* row labels, help text, and choice labels/descriptions merged into the settings registry as plain strings; /v1/settings carries finished strings, never message IDs"
+        }
+      ],
+      "references": {
+        "settings_io.py": 28
+      }
+    },
     "wire.exec": {
       "reason": "exec CLI/TUI copy printed by exec_mode.py and exec_session.py (_t = tr(\"wire.exec\") at module level); the sentence is printed",
       "render_points": [
@@ -410,11 +423,19 @@
       "render_points": [
         {
           "path": "local_operator/harness_import/types.py",
-          "symbol": "SourceInfo.display_detail (render_resolved)",
-          "note": "SourceInfo.detail_message rendered for the desktop route and terminal Import screen; the English detail stays on the model tool"
+          "symbol": "SourceInfo.display_detail and display_warning (render_resolved)",
+          "note": "Source detail and typed warnings become localized strings at desktop serialization; import diagnostics retain only a key factory in-process while the tool and manifest get English strings."
+        },
+        {
+          "path": "local_operator/tui/widgets/harness_import_view.py",
+          "symbol": "HarnessImportView._append_warning (render_record)",
+          "note": "Empty, preview and result details render bound keys with the active terminal locale and local paint provenance. The scanner and job service bind key factories but send no catalogue identities to clients."
         }
       ],
       "references": {
+        "harness_import/service.py": 2,
+        "harness_import/sources/chatgpt.py": 19,
+        "harness_import/sources/grokbot.py": 11,
         "harness_import/types.py": 4
       }
     },
@@ -617,6 +638,31 @@
         "tui/app.py": 1
       }
     },
+    "wire.providers.connect": {
+      "reason": "provider-connect API-key check verdicts, rejected-key login CTA, and router suggestion display name rendered in-process by providers/key_check.py (_text = render_resolved), providers/registry.py (_t = tr(\"wire.providers.connect\")), and model/defaults.py (_keyed_name = render_resolved); all consumers carry finished strings, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/providers/key_check.py",
+          "symbol": "_text / invalid_characters_reason / classify / _unverified / check_api_key",
+          "note": "render_resolved finishes every verdict sentence in-process; KeyCheck.reason carries finished prose (painted inside refusal text or printed by CLI/TUI), never a catalogue key"
+        },
+        {
+          "path": "local_operator/providers/registry.py",
+          "symbol": "create_api_key_login (_t)",
+          "note": "_t = _tr(\"wire.providers.connect\") renders key_rejected (for comparison) and key_rejected_cta (raised as LoginError finished text), never an envelope identity"
+        },
+        {
+          "path": "local_operator/model/defaults.py",
+          "symbol": "_keyed_name",
+          "note": "render_resolved finishes the Radient router suggestion display name in-process; SuggestedModel.name carries the plain display string, never a catalogue key"
+        }
+      ],
+      "references": {
+        "model/defaults.py": 2,
+        "providers/key_check.py": 2,
+        "providers/registry.py": 2
+      }
+    },
     "wire.providers.reauth": {
       "reason": "Google sign-in recovery notice and login-status state words rendered in-process: providers/failover.py::sign_in_required_text (render_record) and providers/auth_cli.py::_sign_in_required_state (render_resolved); the session notice and the login-status line carry finished text, never a catalogue key",
       "render_points": [
@@ -666,6 +712,60 @@
       ],
       "references": {
         "team_bridge/integrations.py": 2
+      }
+    },
+    "wire.credential_delete": {
+      "reason": "Credential deletion consent rendered in-process by secrets/approval_copy.py; the approval detail and terminal prompt carry finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/secrets/approval_copy.py",
+          "symbol": "delete_detail / delete_confirmation",
+          "note": "each key is rendered with _t before secret_tool raises the approval with a string detail or session_factory prints the terminal question"
+        }
+      ],
+      "references": {
+        "secrets/approval_copy.py": 5
+      }
+    },
+    "wire.errors.approval": {
+      "reason": "Approval review refusal rendered in-process by session/errors.py; the runtime and HTTP responses carry finished text under a machine code",
+      "render_points": [
+        {
+          "path": "local_operator/session/errors.py",
+          "symbol": "ApprovalDetailReviewRequired.__init__",
+          "note": "render_resolved builds the human sentence before the socket or HTTP layer transmits it with the stable approval_detail_review_required category; clients do not resolve the catalogue key"
+        }
+      ],
+      "references": {
+        "session/errors.py": 2
+      }
+    },
+    "wire.hub_pull": {
+      "reason": "Hub pull and Team subscription consent copy rendered in-process by hub_org/consent.py; the queued questions, option labels and descriptions carry finished strings, never catalogue keys",
+      "render_points": [
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "_names",
+          "note": "tr renders the overflow phrase into the plain item-name preview used by plan_lines"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "plan_lines",
+          "note": "tr renders the title and preview lines before ask_question joins them into the pull question"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "ask_question",
+          "note": "tr renders the option labels and descriptions before the host queues the pull question and stores its answer labels as text"
+        },
+        {
+          "path": "local_operator/hub_org/consent.py",
+          "symbol": "team_subscription_question",
+          "note": "tr renders the question and option labels/descriptions before the host queues the subscription question and stores its answer labels as text"
+        }
+      ],
+      "references": {
+        "hub_org/consent.py": 8
       }
     },
     "wire.runtime_memory": {

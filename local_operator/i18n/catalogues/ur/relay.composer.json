@@ -12,5 +12,13 @@
   "relay.composer.delivery.steer_hint": "چلتے ٹول میں فوراً مداخلت",
   "relay.composer.delivery.queue_hint": "انتظار کریں؛ ٹولز کو کبھی نہ روکیں",
   "relay.composer.delivery.both_hint": "انتظار، پھر دیر ہو تو ہدایت",
-  "relay.composer.delivery.both_chip": "قطار→ہدایت"
+  "relay.composer.delivery.both_chip": "قطار→ہدایت",
+  "relay.composer.inline_reply.cards": "جواب کے کارڈ · {count, number}",
+  "relay.composer.inline_reply.replying_to": "{label} کا جواب",
+  "relay.composer.inline_reply.close": "جواب چھپائیں",
+  "relay.composer.inline_reply.review": "جواب دیکھ لیں",
+  "relay.composer.inline_reply.optional": "متن شامل کریں (اختیاری)",
+  "relay.composer.inline_reply.choose_one": "ایک چنیں",
+  "relay.composer.inline_reply.desktop": "صرف ڈیسک ٹاپ پر",
+  "relay.composer.inline_reply.sent": "بھیج دیا گیا"
 }

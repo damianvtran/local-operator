@@ -697,6 +697,117 @@ def test_pending_voice_records_mark_the_published_object(tmp_path: Path) -> None
     asyncio.run(scenario())
 
 
+def test_idle_composer_owner_journals_only_its_stt_once(tmp_path: Path, monkeypatch) -> None:
+    """No prompt or frontend refresh after a take; the owner must still publish."""
+    from types import SimpleNamespace
+
+    from local_operator.session.channel_spend import PENDING_SIDECAR_NAME
+    from local_operator.session.runtime import process
+
+    async def scenario() -> None:
+        session = make_session(tmp_path)
+        directory = session.transcript.directory
+        directory.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr("local_operator.analytics.enqueue_channel_record", lambda record: None)
+        stop = asyncio.Event()
+        arrived = asyncio.Event()
+        store = session._frontend_state_store
+        watch = session.subscribe_frontend(lambda _: arrived.set())
+        monkeypatch.setattr(process, "LIVE_INBOX_POLL_S", 0.01)
+        watcher = asyncio.create_task(
+            process._watch_live_inbox(SimpleNamespace(_session=session), stop)
+        )
+        charge = ChannelSpendRecord(
+            record_id="stt:voice",
+            channel="stt",
+            session_id=session.session_id,
+            provider="elevenlabs",
+            model="scribe_v2",
+            units=5,
+            unit="seconds",
+            amount_micro=306,
+            billing_basis="billed",
+            funding="usage_based",
+            cost_source="server_reported",
+        )
+        try:
+            with (directory / PENDING_SIDECAR_NAME).open("ab") as sidecar:
+                sidecar.write(b"broken\n")
+            # Older markers cannot be priced. A copied foreign record must
+            # not be silently re-stamped by this runtime's journal ingest.
+            for channel in ("tts", "stt"):
+                legacy = ChannelSpendRecord(record_id=f"{channel}:old", channel=channel)
+                assert write_pending_record(directory, legacy)
+            foreign = ChannelSpendRecord(record_id="stt:x", session_id="other", channel="stt")
+            assert write_pending_record(directory, foreign, handoff=True)
+            for _ in range(2):
+                assert write_pending_record(directory, charge, handoff=True)
+            async with asyncio.timeout(5):
+                while published(store).total_micro != 306:
+                    await arrived.wait()
+                    arrived.clear()
+            await _settle(session)
+            assert published(store).by_funding == {"usage_based": 306}
+            assert published(store).pending["calls"] == 3
+            assert len(session.transcript.channel_spend_rows()) == 1
+        finally:
+            stop.set()
+            await watcher
+            watch.unsubscribe()
+            session.transcript.close()
+        resumed = make_session(tmp_path)
+        await resumed.ingest_stt_handoffs()
+        await _settle(resumed)
+        assert resumed.channels.total_known_micro() == 306
+        assert len(resumed.transcript.channel_spend_rows()) == 1
+        resumed.transcript.close()
+
+    asyncio.run(scenario())
+
+
+def test_idle_stt_survives_cold_open_without_checkpointing_duplicate_reads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tests.unit.session.test_closing_checkpoint import checkpoint_rows
+    from tests.unit.session.test_ownerless_read import _cold_viewer
+
+    async def scenario() -> None:
+        monkeypatch.setattr("local_operator.analytics.enqueue_channel_record", lambda record: None)
+        root = tmp_path / "sessions"
+        original = make_session(root)
+        directory = original.transcript.directory
+        original.record_channel_spend(search_record(amount_micro=948))
+        await _settle(original)
+        await original._frontend_state_store.checkpoint(original.transcript)
+        original.transcript.close()
+
+        # No turn (or UI) in this runtime. A cold desktop open reads the
+        # checkpoint, unlike a resumed owner which can fold journal rows.
+        idle = make_session(root)
+        charge = search_record(
+            "stt:idle", channel="stt", session_id=idle.session_id, amount_micro=342
+        )
+        assert write_pending_record(directory, charge, handoff=True)
+        await idle.ingest_stt_handoffs()
+        await _settle(idle)
+        await idle.dispose()
+        viewer = await _cold_viewer(tmp_path, session_id=idle.session_id)
+        try:
+            channels = viewer.frontend_state.spend_channels
+            assert channels is not None and channels.total_micro == 1290
+        finally:
+            await viewer.dispose()
+        assert len(checkpoint_rows(directory)) == 2
+
+        # The sidecar is append-only. Replaying the same bytes isn't work.
+        reader = make_session(root)
+        await reader.ingest_stt_handoffs()
+        await reader.dispose()
+        assert len(checkpoint_rows(directory)) == 2
+
+    asyncio.run(scenario())
+
+
 def test_spend_channels_copy_is_the_wire_shape_bounded_and_fresh(tmp_path: Path) -> None:
     """PR-2: the phone's read — serialised, capped, fresh; None when unpublished.
 

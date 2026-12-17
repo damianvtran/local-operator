@@ -1,0 +1,4 @@
+{
+  "cli.network_join.attestation_requires_automated": "--attestation admite un miembro de pool, que no tiene código que esperar; añade --automated",
+  "cli.network_join.flag_attestation": "Atestación de una concesión de pool: el archivo que escribió el plano de aprovisionamiento (JSON con payload_b64, signature y key_id). Requiere --automated"
+}

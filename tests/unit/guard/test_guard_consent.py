@@ -13,7 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -676,7 +676,14 @@ class _Hooked:
         self.during_grant: Any = None
         self.grant_error: Exception | None = None
 
-    def guard_status(self, tenant_id: str, *, install_id: str | None = None) -> dict[str, Any]:
+    def guard_status(
+        self,
+        tenant_id: str,
+        *,
+        install_id: str | None = None,
+        offers: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        del offers
         self.calls.append("status")
         return {"status": "sharing"}
 

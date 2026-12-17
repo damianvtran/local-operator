@@ -818,6 +818,54 @@ async def test_a_cold_viewer_restores_the_roster_and_todos_from_disk(
 
 
 @pytest.mark.asyncio
+async def test_cold_goal_prefers_later_sidecars_but_never_replays_write_capabilities(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from local_operator.resume import write_goal_record, write_session_attachment
+    from local_operator.session.frontend_state import (
+        FRONTEND_CHECKPOINT_CUSTOM_TYPE,
+        FrontendSessionState,
+    )
+    from local_operator.session.goal import GoalState
+    from local_operator.session.transcript import Transcript
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    directory = _seed_transcript(tmp_path, SESSION_ID)
+    transcript = Transcript(directory)
+    old = FrontendSessionState(
+        session_id=SESSION_ID,
+        epoch="previous-owner",
+        goal="First",
+        goal_status="active",
+        goal_edit_revision="old",
+        goal_control_revision="old",
+    )
+    await transcript.append_custom(
+        FRONTEND_CHECKPOINT_CUSTOM_TYPE,
+        {"checkpoint_id": "c1", "state": old.model_dump(mode="json")},
+    )
+    record = GoalState()
+    record.arm("Second")
+    for status in ["active", "done", ""]:
+        if status == "done":
+            record.mark_done()
+        elif not status:
+            record.dismiss()
+        write_goal_record(directory, record.to_payload())
+        write_session_attachment(directory, team="", agent="", goal=record.text)
+        viewer = await AttachedSession.cold(
+            SESSION_ID, config_dir=tmp_path, cwd=str(tmp_path), takeover_factory=_never
+        )
+        try:
+            state = viewer.frontend_state
+            assert viewer.is_cold and state.goal == record.text and state.goal_status == status
+            assert state.goal_history == record.history_view()
+            assert state.goal_edit_revision is None and state.goal_control_revision is None
+        finally:
+            await viewer.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_cold_viewer_opens_when_the_checkpoint_is_unreadable(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1558,9 +1606,8 @@ async def test_a_cold_fork_does_not_list_its_parents_children(tmp_path: Path, mo
 
     ``fork.EXCLUDED_SIDECARS`` keeps the roster sidecar out of a fork precisely
     so it does not list children it cannot address, and the checkpoint was
-    smuggling equivalent rows past that exclusion. The rest of the durable
-    state — title, spend, occupancy — IS the conversation's and still restores,
-    and the identity the viewer reports is its own directory's.
+    smuggling equivalent rows past that exclusion. Title and occupancy belong
+    to the conversation, but spend and identity belong to the branch.
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     directory = _seed_transcript(tmp_path, SESSION_ID)
@@ -1596,7 +1643,7 @@ async def test_a_cold_fork_does_not_list_its_parents_children(tmp_path: Path, mo
         assert state.session_id == SESSION_ID
         assert state.jobs == ()
         assert state.conversation_title == "Parent's title"
-        assert state.cumulative_parent_cost == 4.5
+        assert state.cumulative_parent_cost is None
     finally:
         await viewer.dispose()
 

@@ -179,11 +179,12 @@ imports inside the functions that need them.
 The trigger staleness rule checks status in
 `planning`/`active`/`qa`/`validation`, honors `progress_refreshed_at` within
 `projects.stale_after_hours` (int hours, default 4, bounds 1–168, read from the
-published snapshot), and applies a `created_at` grace window for brand-new
-empty-progress / unstamped rows when `created_at > 0` (rows without `created_at`
-remain stale by construction). `proactive._trigger_project_still_stale` mirrors
-the exact same eligibility check at consume time while `projects.progress_is_stale`
-keeps its immediate-stale semantics for UI badges and the in-session guardrail.
+published snapshot), and applies the same window from `created_at` for
+empty-progress / unstamped rows (`created_at <= 0` means no known creation time
+and no grace). At consume time `proactive._trigger_project_still_stale` uses
+`projects.progress_is_stale`, the same derivation used by UI badges and the
+in-session guardrail. A recent refresh quiets the wake and the guardrail, not
+the badge.
 Payload per instance:
 `{name, display_name, status, progress_age_s, milestones_done, milestones_total,
 progress_snippet, refreshed_at_s, refreshed_age_s, sessions: [{id,

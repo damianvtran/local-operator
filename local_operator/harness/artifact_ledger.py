@@ -1,0 +1,4504 @@
+"""Deterministic, zero-LLM per-turn execution artifact ledger.
+
+Tracks the primary source files read, files created or modified (both via tool
+receipts and via a bounded turn-end workspace/git delta), visual deliverables,
+git activity, recent state-changing shell/eval commands, and mutation counts.
+
+WHY THIS EXISTS. A completion verifier that sees only raw trailing tool calls or
+explicit ``write``/``edit`` paths misses:
+
+* primary source documents read earlier in the turn (``.csv``, ``.xlsx``,
+  ``.pdf``, ``.docx``, ``.json``) that deliverables must be cross-checked against;
+* deliverables written outside ``write``/``edit`` (via ``bash``, ``eval``, GUI
+  applications, or browser downloads);
+* git commits, pushed refs, and dirty tracked/untracked files;
+* visual deliverables that require visual inspection rather than text-only reads.
+
+Pure stdlib + :mod:`local_operator.redaction_shapes` (which is itself stdlib-only):
+zero LLM tokens, negligible per-tool-call overhead, and strictly bounded turn-end
+filesystem/git delta scans.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+from collections import deque
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from local_operator.harness.artifact_integrity import (
+    STRUCTURAL_FINGERPRINT_EXTENSIONS,
+    StructuralFingerprint,
+    capture_structural_fingerprint,
+)
+from local_operator.harness.verifier_browser import _is_blank_browser_tab_url, scrub_url
+from local_operator.redaction_shapes import scrub_secrets
+
+#: Maximum unique source files retained in the manifest.
+MAX_SOURCE_FILES_READ = 16
+#: Maximum unique mutated files rendered in the manifest.
+MAX_MUTATED_FILES = 24
+#: Maximum state-changing commands retained (newest kept).
+MAX_MUTATING_COMMANDS = 8
+#: Maximum characters per rendered mutating-command summary.
+MAX_COMMAND_SUMMARY_CHARS = 160
+#: Internal cap for stored command text prior to render-time secret scrubbing
+#: and truncation to :data:`MAX_COMMAND_SUMMARY_CHARS`, ensuring runtime secrets
+#: that straddle character 160 are always scrubbed whole before truncation.
+_MAX_STORED_COMMAND_CHARS = 4_096
+#: Maximum dirty git files listed under Git activity.
+MAX_GIT_DIRTY_FILES = 15
+#: Maximum git commits listed since turn start.
+MAX_GIT_COMMITS = 10
+#: Maximum unique scrubbed HTTP(S) URLs retained per turn.
+MAX_REFERENCED_URLS = 8
+#: Maximum guardrail block summaries retained per turn.
+MAX_GUARDRAIL_BLOCKS = 4
+#: Maximum open browser tabs rendered in the manifest.
+MAX_OPEN_BROWSER_TABS = 8
+#: Per-entry display caps applied AFTER secret scrubbing in ``render_manifest()``
+#: so a single long URL or tab title can never starve source/mutated file lists.
+MAX_URL_DISPLAY_CHARS = 160
+MAX_TAB_TITLE_DISPLAY_CHARS = 80
+MAX_TAB_URL_DISPLAY_CHARS = 140
+#: Maximum path candidates extracted from a single bash/eval call.
+_MAX_EXTRACTED_PATHS_PER_CALL = 12
+#: Default manifest character ceiling (~850 tokens).
+DEFAULT_MANIFEST_MAX_CHARS = 3_800
+#: Default turn-end workspace scan budgets.
+DEFAULT_SCAN_BUDGET_MS = 200.0
+DEFAULT_SCAN_MAX_DENTRIES = 5_000
+DEFAULT_GIT_TIMEOUT_S = 2.0
+#: Default turn-start workspace baseline scan bounds (off-loop, zero-FP clock guard).
+DEFAULT_BASELINE_MAX_ENTRIES = 500
+DEFAULT_BASELINE_MAX_WALL_MS = 25.0
+DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
+#: Root-level subdirectories prioritized at the front of
+#: :func:`capture_workspace_baseline` BFS so noisy sibling folders (e.g.
+#: ``Downloads/`` with hundreds of files) never starve primary deliverable
+#: directories under the 500-entry / 25 ms budget.
+_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
+#: Root-level OS stub/system directories skipped during
+#: :func:`capture_workspace_baseline` (Linux XDG ``Templates/`` and macOS ``Library/``).
+_BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
+#: Hard cap on pre-mutation structural fingerprints retained per turn (<6 KiB).
+MAX_PRE_MUTATION_FINGERPRINTS = 32
+#: OOXML deliverable extensions eligible for bounded pre-mutation backup copies
+#: (restricted to the exact formats consumed by ``PPTX_TEMPLATE_WIPED``,
+#: ``PPTX_CHART_DROPPED``, and ``XLSX_CHART_DROPPED`` so unrelated formats never
+#: consume the 4-file per-turn backup cap).
+PRE_MUTATION_BACKUP_EXTENSIONS: frozenset[str] = frozenset({".pptx", ".xlsx", ".xlsm"})
+#: Maximum file size eligible for a pre-mutation OOXML backup copy (25 MiB).
+PRE_MUTATION_BACKUP_MAX_BYTES = 25 * 1024 * 1024
+#: Hard cap on pre-mutation OOXML backup copies per turn.
+PRE_MUTATION_BACKUP_MAX_COUNT = 4
+#: Dedicated hidden subdirectory under session scratchpad holding per-turn backups.
+PRE_MUTATION_BACKUP_DIRNAME = ".pre_mutation_backups"
+#: Upper clock-skew slack (2 s) on passive mtime delta scans so future-dated OS
+#: image files on backdated VMs never enter ``mutated_files``.
+_UPPER_MTIME_SLACK_NS = 2_000_000_000
+#: Ephemeral, lock, swap, and partial-download filename suffixes excluded from
+#: passive workspace delta scans and deterministic integrity gates.
+_EPHEMERAL_OR_LOCK_SUFFIXES: tuple[str, ...] = (
+    "#",
+    "~",
+    ".tmp",
+    ".temp",
+    ".part",
+    ".crdownload",
+    ".swp",
+    ".swo",
+    ".bak",
+    ".lock",
+)
+#: Git subcommands that stage, commit, rewrite, or push repository state.
+_GIT_WRITE_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "add",
+        "stage",
+        "commit",
+        "push",
+        "mv",
+        "rm",
+        "init",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "am",
+        "apply",
+    }
+)
+#: Bounded ``git diff --stat`` ceiling and fast timeout inside ``render_manifest``.
+MAX_GIT_DIFF_STAT_CHARS = 400
+DEFAULT_GIT_DIFF_STAT_TIMEOUT_S = 1.0
+
+#: Primary data and source extensions prioritized in ``source_files_read`` so the
+#: verifier always retains primary inputs even after many exploratory reads.
+PRIMARY_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".csv",
+        ".tsv",
+        ".xlsx",
+        ".xlsm",
+        ".xls",
+        ".docx",
+        ".doc",
+        ".pdf",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".md",
+        ".txt",
+        ".tex",
+        ".ics",
+        ".xml",
+        ".sql",
+        ".py",
+        ".mlt",
+        ".kdenlive",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".html",
+        ".htm",
+        ".srt",
+        ".vtt",
+    }
+)
+
+#: Deliverable extensions that can be visually inspected via ``render_preview``
+#: or ``image_path``.
+VISUAL_DELIVERABLE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".svg",
+        ".pdf",
+        ".pptx",
+        ".ppt",
+        ".docx",
+        ".doc",
+        ".xlsx",
+        ".xlsm",
+        ".xls",
+        ".odp",
+        ".odt",
+        ".ods",
+        ".html",
+        ".htm",
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".webm",
+        ".avi",
+        ".m4v",
+    }
+)
+
+#: Combined file extensions tracked from ``bash`` / ``eval`` invocations.
+_TRACKABLE_PATH_EXTENSIONS: frozenset[str] = (
+    PRIMARY_SOURCE_EXTENSIONS | VISUAL_DELIVERABLE_EXTENSIONS
+)
+#: Hostnames that mark local web-app activity for conditional CDP tab listing.
+_LOOPBACK_URL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+#: Common GUI desktop application binaries detected when launched via shell/service.
+_GUI_APP_LAUNCH_BINS: frozenset[str] = frozenset(
+    {
+        "soffice",
+        "libreoffice",
+        "lowriter",
+        "localc",
+        "loimpress",
+        "lodraw",
+        "gimp",
+        "chrome",
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "firefox",
+        "firefox-esr",
+        "shotcut",
+        "vlc",
+        "blender",
+        "code",
+        "inkscape",
+        "wps",
+        "et",
+        "wpp",
+        "freecad",
+        "kdenlive",
+        "audacity",
+        "obs",
+        "obs-studio",
+    }
+)
+#: Transparent command wrappers skipped when identifying the launched binary.
+_LAUNCHER_WRAPPER_BINS: frozenset[str] = frozenset(
+    {
+        "env",
+        "nohup",
+        "setsid",
+        "nice",
+        "ionice",
+        "sudo",
+        "dbus-launch",
+        "dbus-run-session",
+        "xvfb-run",
+        "timeout",
+    }
+)
+#: Per-wrapper flags that consume the following token as their argument value.
+_WRAPPER_VALUE_FLAGS: Mapping[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}),
+    "sudo": frozenset({"-u", "--user", "-g", "--group", "-C", "-h", "-p", "-r", "-t", "-U"}),
+    "xvfb-run": frozenset(
+        {
+            "-n",
+            "--server-num",
+            "-f",
+            "--auth-file",
+            "-e",
+            "--error-file",
+            "-s",
+            "--server-args",
+            "-w",
+            "--wait",
+        }
+    ),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "dbus-launch": frozenset({"--config-file"}),
+    "dbus-run-session": frozenset({"--config-file", "--dbus-daemon"}),
+}
+#: Non-GUI flags that turn a normally GUI binary into a CLI/headless query or converter.
+_NON_GUI_APP_FLAGS: frozenset[str] = frozenset(
+    {
+        "--headless",
+        "-headless",
+        "--convert-to",
+        "-convert-to",
+        "--print-to-pdf",
+        "--dump-dom",
+        "--version",
+        "-v",
+        "-V",
+        "--help",
+        "-h",
+    }
+)
+_NON_GUI_APP_FLAG_PREFIXES: tuple[str, ...] = (
+    "--headless=",
+    "--convert-to=",
+    "--print-to-pdf=",
+    "--screenshot=",
+)
+_BLENDER_NON_GUI_FLAGS: frozenset[str] = frozenset({"-b", "--background"})
+_GIMP_NON_GUI_FLAGS: frozenset[str] = frozenset({"-i", "--no-interface", "-b", "--batch"})
+_INKSCAPE_NON_GUI_FLAGS: frozenset[str] = frozenset({"--batch-process", "--without-gui", "-z"})
+_INKSCAPE_NON_GUI_PREFIXES: tuple[str, ...] = ("--export-",)
+_CODE_NON_GUI_FLAGS: frozenset[str] = frozenset(
+    {"--list-extensions", "--install-extension", "--uninstall-extension", "--status"}
+)
+#: Pure-read tools that are coordination/wait helpers rather than verification reads.
+_NON_CHECK_READ_TOOLS: frozenset[str] = frozenset(
+    {"todo", "ask", "wait", "jobs", "mcp__desktop_ask_user", "desktop_ask_user"}
+)
+#: Shell output-file flags whose immediate argument names a mutated destination.
+_SHELL_OUTPUT_FLAGS: frozenset[str] = frozenset({"-o", "--output", "--out", "-O"})
+#: Commands where ``-o`` means search/format/options rather than an output file path.
+_NON_OUTPUT_DASH_O_BINS: frozenset[str] = frozenset(
+    {
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "ack",
+        "ps",
+        "stat",
+        "lsof",
+        "mount",
+        "findmnt",
+        "ssh",
+        "scp",
+        "sftp",
+        "git",
+        "kubectl",
+        "lsblk",
+        "df",
+    }
+)
+_SHELL_COPY_MOVE_BINS: frozenset[str] = frozenset({"cp", "mv", "install"})
+_SHELL_FFMPEG_BINS: frozenset[str] = frozenset({"ffmpeg", "avconv"})
+#: Precompiled quoted file-path matcher for ``eval`` code and inline shell scripts.
+_QUOTED_PATH_RE = re.compile(r"""(?:['"])([^'"\n\r]{1,260}\.[A-Za-z0-9]{1,10})(?:['"])""")
+#: Precompiled HTTP(S) URL extractor.
+_HTTP_URL_RE = re.compile(r"""https?://[^\s'"<>`\\|;{}()\[\]]+""", re.IGNORECASE)
+#: Narrow local write-sink detectors around a quoted path in Python ``eval`` code.
+_EVAL_WRITE_BEFORE_RE = re.compile(
+    r"""(?:\.(?:to_csv|to_excel|to_parquet|to_json|to_html|to_markdown|to_pickle|save|savefig"""
+    r"""|write_videofile|write_audiofile|dump)\s*\(\s*$"""
+    r"""|\b(?:shutil\.(?:copy\w*|move))\s*\([^,\n]+,\s*$)"""
+)
+_EVAL_WRITE_AFTER_RE = re.compile(
+    r"""^(?:\s*\)\s*\.(?:write_text|write_bytes|write|touch)\s*\("""
+    r"""|\s*,\s*(?:mode\s*=\s*)?[rbt]?['"][rbtU]*[wax+])"""
+)
+
+#: Heavy or non-deliverable directory names skipped during bounded workspace scans.
+SKIP_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "site-packages",
+        "__pycache__",
+        "__MACOSX",
+        ".cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".mozilla",
+        ".thunderbird",
+        ".npm",
+        ".yarn",
+        ".pnpm-store",
+        ".cargo",
+        ".rustup",
+        ".conda",
+        ".pyenv",
+        ".nvm",
+        ".gradle",
+        ".m2",
+        ".docker",
+        ".var",
+        ".snap",
+        ".thumbnails",
+        ".nv",
+        PRE_MUTATION_BACKUP_DIRNAME,
+    }
+)
+
+#: Ambient browser/desktop runtime directory prefixes under ``$HOME`` skipped
+#: during ``snapshot_workspace_delta`` directory walking so background app state
+#: never pollutes ``mutated_files``. Explicit worker tool edits to files inside
+#: these paths (e.g. ``write``/``edit`` on editor settings) are still recorded.
+_SKIP_RUNTIME_SUBPATHS: tuple[str, ...] = (
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/Code",
+    ".config/libreoffice",
+    ".config/Kingsoft",
+    ".config/pulse",
+    ".config/dconf",
+    ".local/share/gvfs-metadata",
+    ".local/share/Kingsoft",
+    ".local/state",
+    ".fontconfig",
+    ".ipython",
+    ".matplotlib",
+    ".mesa_shader_cache",
+    ".dbus",
+    ".pki",
+    ".gnupg",
+)
+_SKIP_RUNTIME_SUBPATH_PARTS: tuple[tuple[str, ...], ...] = tuple(
+    tuple(sub.split("/")) for sub in _SKIP_RUNTIME_SUBPATHS
+)
+
+#: Non-dot runtime directories anchored strictly to ``$HOME/<name>`` (never
+#: matched as unanchored suffixes so legitimate project/test directories like
+#: ``projects/myapp/snap/`` or ``tests/snap/`` are always discovered).
+_SKIP_HOME_RUNTIME_DIRS: frozenset[str] = frozenset({"snap"})
+
+#: Sensitive basenames and suffixes excluded from manifest path listings so the
+#: ledger never directs a verifier toward local credential files.
+_SENSITIVE_BASENAMES: frozenset[str] = frozenset(
+    {
+        ".env",
+        "credentials",
+        "credentials.env",
+        "credentials.json",
+        "credentials.yml",
+        "credentials.yaml",
+        "credentials.ini",
+        "auth.json",
+        "auth_store.sqlite",
+        "auth_store.sqlite-wal",
+        "auth_store.sqlite-shm",
+        "secrets.db",
+        "secrets.db-wal",
+        "secrets.db-shm",
+        "secrets.enc",
+        "secrets.json",
+        "secrets.yml",
+        "secrets.yaml",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".htpasswd",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "authorized_keys",
+        "shadow",
+    }
+)
+_SENSITIVE_SUFFIXES: frozenset[str] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn"}
+)
+_BENIGN_ENV_SUFFIXES: tuple[str, ...] = (".example", ".sample", ".template", ".dist")
+_SERVICE_ACCOUNT_RE = re.compile(r"(?:^|[_.\-])service[_.\-]?account.*\.json$", re.IGNORECASE)
+
+#: Tool categories used to classify reads vs. state-changing mutations.
+_READ_SOURCE_TOOLS: frozenset[str] = frozenset({"read", "read_file", "grep", "view_file"})
+_EXPLICIT_MUTATION_TOOLS: frozenset[str] = frozenset(
+    {
+        "write",
+        "write_file",
+        "edit",
+        "edit_file",
+        "generate_image",
+        "apply_patch",
+        "notebook_edit",
+        "delete",
+        "delete_file",
+        "move",
+        "move_file",
+    }
+)
+_PURE_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "read",
+        "read_file",
+        "view_file",
+        "grep",
+        "glob",
+        "todo",
+        "list",
+        "list_dir",
+        "ls",
+        "find",
+        "search",
+        "fetch",
+        "web_search",
+        "web_fetch",
+        "web_read",
+        "ask",
+        "wait",
+        "jobs",
+        "mcp__catalog_search",
+        "mcp__catalog_fetch",
+        "mcp__desktop_ui_tree",
+        "mcp__desktop_inspect_region",
+        "mcp__desktop_screenshot",
+        "mcp__desktop_ask_user",
+    }
+)
+_READ_ONLY_BROWSER_ACTIONS: frozenset[str] = frozenset(
+    {
+        "screenshot",
+        "snapshot",
+        "get",
+        "read",
+        "list",
+        "tabs",
+        "url",
+        "title",
+        "console",
+        "network",
+        "inspect",
+        "status",
+    }
+)
+#: Desktop ``actions`` batch entry ``type`` values that only observe/navigate
+#: without mutating application or document state.
+_READ_ONLY_DESKTOP_ACTION_TYPES: frozenset[str] = frozenset(
+    {"screenshot", "wait", "move", "scroll"}
+)
+
+#: Shell commands that are strictly read-only when used without redirection or
+#: mutating subcommands.
+_READ_ONLY_SHELL_BINS: frozenset[str] = frozenset(
+    {
+        "ls",
+        "dir",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "pwd",
+        "which",
+        "type",
+        "whoami",
+        "id",
+        "uname",
+        "date",
+        "stat",
+        "file",
+        "du",
+        "df",
+        "readlink",
+        "realpath",
+        "basename",
+        "dirname",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "cut",
+        "sort",
+        "uniq",
+        "tr",
+        "diff",
+        "cmp",
+        "comm",
+        "md5sum",
+        "sha256sum",
+        "shasum",
+        "cksum",
+        "ps",
+        "env",
+        "printenv",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "test",
+        "[",
+        "pdftotext",
+        "pdfinfo",
+        "jq",
+        "tree",
+        "nl",
+        "strings",
+        "xxd",
+        "hexdump",
+        "od",
+    }
+)
+_READ_ONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "log",
+        "diff",
+        "show",
+        "branch",
+        "tag",
+        "rev-parse",
+        "rev-list",
+        "ls-files",
+        "ls-tree",
+        "describe",
+        "blame",
+        "shortlog",
+        "grep",
+        "remote",
+    }
+)
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_FIND_MUTATING_FLAGS: frozenset[str] = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+_GIT_REMOTE_MUTATING_SUBS: frozenset[str] = frozenset(
+    {"add", "remove", "rm", "rename", "set-url", "prune", "set-head", "set-branches", "update"}
+)
+_AWK_BINS: frozenset[str] = frozenset({"awk", "gawk", "mawk", "nawk"})
+_AWK_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-F", "-v", "-W", "-b", "-e", "-f", "-i", "-l", "--field-separator", "--assign", "--source"}
+)
+_AWK_PRINT_RE = re.compile(r"\b(?:print|printf)\b")
+_AWK_SYSTEM_RE = re.compile(r"\bsystem\s*\(")
+_BENIGN_REDIRECT_TARGETS: frozenset[str] = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
+_SHELL_SEGMENT_OPS: frozenset[str] = frozenset({";", "&", "&&", "|", "||", "|&", "\n"})
+_SHELL_REDIRECT_OPS: frozenset[str] = frozenset({">", ">>", ">|", "&>", ">&", "<>"})
+_GIT_BRANCH_MUTATING_FLAGS: frozenset[str] = frozenset(
+    {
+        "-d",
+        "-D",
+        "--delete",
+        "-m",
+        "-M",
+        "--move",
+        "-c",
+        "-C",
+        "--copy",
+        "-f",
+        "--force",
+        "-u",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--edit-description",
+        "--create-reflog",
+        "-t",
+        "--track",
+        "--no-track",
+    }
+)
+_GIT_BRANCH_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--sort",
+        "--format",
+        "--color",
+        "--column",
+        "--abbrev",
+    }
+)
+_GIT_TAG_MUTATING_FLAGS: frozenset[str] = frozenset(
+    {
+        "-a",
+        "--annotate",
+        "-s",
+        "--sign",
+        "-u",
+        "--local-user",
+        "-d",
+        "--delete",
+        "-f",
+        "--force",
+        "-m",
+        "--message",
+        "-F",
+        "--file",
+        "--cleanup",
+    }
+)
+_GIT_TAG_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--sort",
+        "--format",
+        "--color",
+        "--column",
+        "-n",
+    }
+)
+
+#: Narrowed fallback regex used ONLY when ``ast.parse`` fails on ``eval`` code
+#: (e.g. ``SyntaxError``). Excludes bare ``str.replace(...)`` and read-only SQL
+#: ``SELECT``/``EXPLAIN`` while preserving real file/OS/subprocess/HTTP writes.
+_EVAL_MUTATING_FALLBACK_RE = re.compile(
+    r"""
+    \bopen\s*\(\s*[^,()]+,\s*(?:mode\s*=\s*)?[rbt]?['"][rbtU]*[wax+]
+    | \bmode\s*=\s*['"][rbtU]*[wax+]
+    | \.(?:write_text|write_bytes|write|writelines|save|savefig|imwrite|imsave
+           |savetxt|savez|savez_compressed|ez_save|to_csv|to_excel|to_parquet
+           |to_json|to_html|to_markdown|to_pickle|to_sql|write_videofile|write_audiofile
+           |unlink|rmdir|touch|mkdir|rename|chmod|symlink_to|hardlink_to
+           |dump|safe_dump|dump_all|safe_dump_all|commit|executemany|executescript)\s*\(
+    | \b(?:os\.(?:remove|unlink|rename|renames|replace|rmdir|removedirs|makedirs|mkdir
+                  |chmod|chown|symlink|link|kill|system|popen)
+           |shutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)
+           |subprocess\.(?:run|Popen|call|check_call|check_output|getoutput|getstatusoutput)
+           |requests\.(?:post|put|patch|delete)
+           |httpx\.(?:post|put|patch|delete)
+           |urllib\.request\.urlretrieve)\b
+    """,
+    re.X,
+)
+
+#: Strict Python file-open mode pattern (including ``tarfile`` ``:`` and ``|``
+#: streaming compression modes) so filenames like ``Image.open("raw_chart.png")``
+#: are never misread as modes.
+_FILE_MODE_RE = re.compile(r"^[rbtUwax+]+(?:[:|](?:gz|bz2|xz|\*)?)?$")
+#: Read-only curl HTTP methods permitted with ``-X``/``--request``.
+_CURL_READONLY_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+#: Read-only Python HTTP client methods permitted with ``.request(...)``.
+_HTTP_READONLY_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+#: Curl long flags that write local files, upload/send mutating payloads, or
+#: read external option files that can hide mutating flags.
+_CURL_MUTATING_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--data",
+        "--data-ascii",
+        "--data-binary",
+        "--data-raw",
+        "--data-urlencode",
+        "--json",
+        "--form",
+        "--form-string",
+        "--form-escape",
+        "--upload-file",
+        "--output",
+        "--output-dir",
+        "--remote-name",
+        "--remote-name-all",
+        "--remote-header-name",
+        "--cookie-jar",
+        "--dump-header",
+        "--trace",
+        "--trace-ascii",
+        "--config",
+        "--quote",
+        "--stderr",
+        "--etag-save",
+        "--hsts",
+        "--alt-svc",
+        "--mail-from",
+        "--mail-rcpt",
+    }
+)
+_CURL_MUTATING_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"d", "F", "T", "o", "O", "c", "D", "J", "K", "Q"}
+)
+#: Read-only curl short flags that consume the following argument token.
+_CURL_READONLY_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"H", "A", "e", "b", "u", "U", "m", "w", "x", "r", "y", "Y", "z", "E", "t"}
+)
+_CURL_READONLY_VALUE_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--header",
+        "--user-agent",
+        "--referer",
+        "--cookie",
+        "--user",
+        "--proxy-user",
+        "--max-time",
+        "--connect-timeout",
+        "--write-out",
+        "--proxy",
+        "--range",
+        "--resolve",
+        "--cacert",
+        "--capath",
+        "--cert",
+        "--key",
+        "--interface",
+        "--max-redirs",
+        "--retry",
+        "--retry-delay",
+        "--retry-max-time",
+    }
+)
+
+#: Python ``eval`` AST classifier sets.
+_EVAL_MUTATING_METHODS: frozenset[str] = frozenset(
+    {
+        "write_text",
+        "write_bytes",
+        "write",
+        "writelines",
+        "save",
+        "savefig",
+        "imwrite",
+        "imsave",
+        "savetxt",
+        "savez",
+        "savez_compressed",
+        "ez_save",
+        "to_csv",
+        "to_excel",
+        "to_parquet",
+        "to_json",
+        "to_html",
+        "to_markdown",
+        "to_pickle",
+        "to_sql",
+        "to_feather",
+        "to_hdf",
+        "to_xml",
+        "to_latex",
+        "to_stata",
+        "write_videofile",
+        "write_audiofile",
+        "unlink",
+        "rmdir",
+        "touch",
+        "mkdir",
+        "rename",
+        "chmod",
+        "lchmod",
+        "symlink_to",
+        "hardlink_to",
+        "dump",
+        "safe_dump",
+        "dump_all",
+        "safe_dump_all",
+        "commit",
+        "executemany",
+        "executescript",
+        "extract",
+        "extractall",
+        "writestr",
+    }
+)
+_EVAL_NON_MUTATING_WRITE_CALLS: frozenset[str] = frozenset({"sys.stdout.write", "sys.stderr.write"})
+_EVAL_MUTATING_DOTTED_FUNCS: frozenset[str] = frozenset(
+    {
+        "exec",
+        "builtins.exec",
+        "eval",
+        "builtins.eval",
+        "os.remove",
+        "os.unlink",
+        "os.rename",
+        "os.renames",
+        "os.replace",
+        "os.rmdir",
+        "os.removedirs",
+        "os.makedirs",
+        "os.mkdir",
+        "os.chmod",
+        "os.chown",
+        "os.lchmod",
+        "os.lchown",
+        "os.symlink",
+        "os.link",
+        "os.truncate",
+        "os.utime",
+        "os.kill",
+        "os.killpg",
+        "os.system",
+        "os.popen",
+        "os.mkfifo",
+        "os.mknod",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execlpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "os.spawnl",
+        "os.spawnle",
+        "os.spawnlp",
+        "os.spawnlpe",
+        "pathlib.Path.replace",
+        "Path.replace",
+        "PosixPath.replace",
+        "WindowsPath.replace",
+        "shutil.rmtree",
+        "shutil.move",
+        "shutil.chown",
+        "shutil.make_archive",
+        "shutil.unpack_archive",
+        "requests.post",
+        "requests.put",
+        "requests.patch",
+        "requests.delete",
+        "httpx.post",
+        "httpx.put",
+        "httpx.patch",
+        "httpx.delete",
+        "urllib.request.urlretrieve",
+        "webbrowser.open",
+        "webbrowser.open_new",
+        "webbrowser.open_new_tab",
+        "cv2.imwrite",
+        "imageio.imwrite",
+        "imageio.v3.imwrite",
+        "matplotlib.pyplot.imsave",
+        "numpy.savetxt",
+        "numpy.savez",
+        "numpy.savez_compressed",
+        "yaml.dump",
+        "yaml.safe_dump",
+        "yaml.dump_all",
+        "yaml.safe_dump_all",
+        "json.dump",
+        "pickle.dump",
+    }
+)
+_EVAL_SUBPROCESS_FUNCS: frozenset[str] = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+    }
+)
+#: ``shelve`` / ``dbm`` open helpers use ``flag`` (``"r"``/``"w"``/``"c"``/``"n"``)
+#: rather than standard Python file modes, and ``shelve.open`` defaults to ``"c"``.
+_EVAL_DBM_OPEN_FUNCS: frozenset[str] = frozenset(
+    {
+        "shelve.open",
+        "dbm.open",
+        "dbm.ndbm.open",
+        "dbm.gnu.open",
+        "dbm.dumb.open",
+        "dbm.sqlite3.open",
+    }
+)
+_EVAL_PATH_OPEN_FUNCS: frozenset[str] = frozenset(
+    {
+        "open",
+        "builtins.open",
+        "io.open",
+        "codecs.open",
+        "gzip.open",
+        "bz2.open",
+        "lzma.open",
+        "tarfile.open",
+        "wave.open",
+        "zipfile.ZipFile",
+        "ZipFile",
+        "tarfile.TarFile",
+        "TarFile",
+    }
+)
+_EVAL_NON_PATH_OPEN_MODULES: frozenset[str] = frozenset(
+    {
+        "Image",
+        "PIL.Image",
+        "fitz",
+        "pymupdf",
+        "pdfplumber",
+        "tarfile",
+        "gzip",
+        "bz2",
+        "lzma",
+        "io",
+        "codecs",
+        "wave",
+        "shelve",
+        "dbm",
+        "webbrowser",
+    }
+)
+_EVAL_HTTP_RECEIVER_HINTS: tuple[str, ...] = ("http", "client", "session", "req", "api")
+_EVAL_HTTP_CLIENT_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "requests.Session",
+        "requests.session",
+        "httpx.Client",
+        "httpx.AsyncClient",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
+        "aiohttp.ClientSession",
+        "urllib3.PoolManager",
+        "urllib3.ProxyManager",
+        "urllib3.HTTPConnectionPool",
+        "urllib3.HTTPSConnectionPool",
+        "urllib3.connection_from_url",
+    }
+)
+_EVAL_HTTP_CALL_KWARGS: frozenset[str] = frozenset(
+    {"json", "headers", "files", "cookies", "auth", "timeout", "url"}
+)
+_SQL_MUTATING_KEYWORD_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|VACUUM|ATTACH|DETACH|MERGE|"
+    r"TRUNCATE|GRANT|REVOKE|REINDEX)\b|\bREPLACE\s+INTO\b",
+    re.IGNORECASE,
+)
+_SQL_SELECT_HEAD_RE = re.compile(r"^SELECT(?:\s|\(|$)", re.IGNORECASE)
+_SQL_EXPLAIN_HEAD_RE = re.compile(r"^EXPLAIN\s", re.IGNORECASE)
+_SQL_PRAGMA_HEAD_RE = re.compile(r"^PRAGMA\s", re.IGNORECASE)
+_SQL_WITH_HEAD_RE = re.compile(r"^WITH\s", re.IGNORECASE)
+_SQL_SELECT_INTO_RE = re.compile(r"\bINTO\b", re.IGNORECASE)
+_SQL_MUTATING_PRAGMA_RE = re.compile(
+    r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
+    r"(?:optimize|incremental_vacuum|wal_checkpoint|shrink_memory)\b",
+    re.IGNORECASE,
+)
+_SQL_BARE_PRAGMA_RE = re.compile(
+    r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*$",
+    re.IGNORECASE,
+)
+_SQL_CALL_PRAGMA_RE = re.compile(
+    r"^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)$",
+    re.IGNORECASE,
+)
+#: SQLite PRAGMAs that accept a parenthesized argument solely to query metadata
+#: or run read-only checks. All other ``PRAGMA name(val)`` forms set state
+#: (equivalent to ``PRAGMA name = val``) and are classified as mutating.
+_SQL_READONLY_CALL_PRAGMAS: frozenset[str] = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "table_list",
+        "index_list",
+        "index_info",
+        "index_xinfo",
+        "foreign_key_list",
+        "foreign_key_check",
+        "database_list",
+        "collation_list",
+        "function_list",
+        "module_list",
+        "pragma_list",
+        "compile_options",
+        "integrity_check",
+        "quick_check",
+        "stats",
+    }
+)
+
+#: Exit status extraction patterns from bash/eval tool result text.
+_EXIT_CODE_RE = re.compile(
+    r"(?:\bexit[_\s-]?code\s*[:=]\s*(-?\d+)\b|\bexited\s+with\s+(?:status|code)\s+(-?\d+)\b"
+    r"|\breturncode\s*[:=]\s*(-?\d+)\b)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class MutatingCommandEntry:
+    """One recorded state-changing shell or eval invocation."""
+
+    tool: str
+    summary: str
+    exit_status: str
+
+
+@dataclass(frozen=True)
+class _StoredCommandEntry:
+    """Internal pre-truncation command record so render-time secrets scrub whole."""
+
+    tool: str
+    raw_summary: str
+    exit_status: str
+
+
+@dataclass(frozen=True)
+class _StoredGuardrailBlock:
+    """Internal pre-truncation guardrail refusal record for render-time scrubbing."""
+
+    rule: str
+    raw_target: str
+
+
+@dataclass(frozen=True)
+class GitActivitySnapshot:
+    """Bounded git repository status captured at turn end."""
+
+    branch: str | None = None
+    commits: tuple[str, ...] = ()
+    dirty_files: tuple[str, ...] = ()
+    pushed_refs: tuple[str, ...] = ()
+    diff_stat: str | None = None
+
+    @property
+    def has_activity(self) -> bool:
+        return bool(
+            self.branch or self.commits or self.dirty_files or self.pushed_refs or self.diff_stat
+        )
+
+
+@dataclass(frozen=True)
+class WorkspaceDelta:
+    """Result of :meth:`ExecutionArtifactLedger.snapshot_workspace_delta`."""
+
+    discovered_files: tuple[str, ...] = ()
+    git: GitActivitySnapshot | None = None
+    visual_deliverables: tuple[str, ...] = ()
+    scanned_dentries: int = 0
+    truncated: bool = False
+    elapsed_ms: float = 0.0
+
+
+def _collapse_ws(text: str) -> str:
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+
+
+def _truncate_command_summary(text: str, limit: int = MAX_COMMAND_SUMMARY_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    cut = limit - 3
+    marker = "[redacted]"
+    marker_start = text.rfind(marker, 0, cut)
+    if marker_start != -1 and marker_start + len(marker) > cut:
+        # Avoid slicing a ``[redacted]`` marker in half (e.g. ``[reda...``).
+        cut = marker_start
+    return text[:cut].rstrip() + "..."
+
+
+def _is_sensitive_path(raw: str) -> bool:
+    """Return True when ``raw`` names a credential, key, or secret store file."""
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned:
+        return True
+    posix = cleaned.replace("\\", "/")
+    parts = [p for p in posix.split("/") if p and p != "."]
+    if not parts:
+        return True
+    lowered_parts = [p.lower() for p in parts]
+    base = lowered_parts[-1]
+
+    if base in _SENSITIVE_BASENAMES:
+        return True
+    if base.startswith(".env.") and not any(base.endswith(sfx) for sfx in _BENIGN_ENV_SUFFIXES):
+        return True
+    if any(base.endswith(sfx) for sfx in _SENSITIVE_SUFFIXES):
+        return True
+    if base.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa.")):
+        return True
+    if _SERVICE_ACCOUNT_RE.search(base):
+        return True
+    if ".ssh" in lowered_parts or ".gnupg" in lowered_parts:
+        return True
+    if ".aws" in lowered_parts and base in {"credentials", "config"}:
+        return True
+    if lowered_parts[:2] == ["etc", "shadow"]:
+        return True
+    return False
+
+
+def _is_ephemeral_or_lock_filename(name: str) -> bool:
+    """Return True for dot-prefixed files, Office locks, Emacs autosaves, and temp/swap files.
+
+    Catches WPS/LibreOffice locks (``.~q1_board_deck.pptx``, ``.~lock.*``),
+    Microsoft Office owner locks (``~$budget.xlsx``), Emacs locks/autosaves
+    (``.#file``, ``#file#``), macOS AppleDouble/metadata (``._file``,
+    ``.DS_Store``), and temp/swap/download artifacts (``.tmp``, ``.part``,
+    ``.swp``, ``.swo``, ``.bak``, ``~``).
+    """
+    base = os.path.basename((name or "").strip())
+    if not base:
+        return False
+    if base.startswith(".") or base.startswith("~$"):
+        return True
+    return base.lower().endswith(_EPHEMERAL_OR_LOCK_SUFFIXES)
+
+
+is_ephemeral_or_lock_filename = _is_ephemeral_or_lock_filename
+
+
+def _is_xdg_template_path(rel_path: str) -> bool:
+    """Return True when ``rel_path`` sits under Linux XDG's ``Templates/`` stub directory.
+
+    Matches exact capitalized ``Templates`` / ``Templates/...`` only so ordinary
+    project directories named lowercase ``templates/`` (e.g. Jinja/HTML templates)
+    are never excluded.
+    """
+    cleaned = (rel_path or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    return cleaned == "Templates" or cleaned.startswith("Templates/")
+
+
+is_xdg_template_path = _is_xdg_template_path
+
+
+def _canonical_backup_key(path: Path | str) -> str:
+    """Return a canonical resolved path string used to key pre-mutation backups."""
+    expanded = Path(path).expanduser()
+    try:
+        return os.path.realpath(str(expanded))
+    except OSError:
+        return str(expanded)
+
+
+def _maybe_copy_pre_mutation_backup(
+    disk_path: Path,
+    backup_dir: Path | None,
+    backups: dict[str, Path],
+    *,
+    max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
+    max_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
+) -> Path | None:
+    """Copy a pristine pre-mutation OOXML file into ``backup_dir`` when eligible.
+
+    Bounded to ``max_backups`` files per turn and ``<= max_bytes`` per file,
+    deduplicated by canonical resolved path, collision-free across identically
+    named files in different subdirectories, and never raises on ``OSError``.
+    """
+    if backup_dir is None or max_backups <= 0:
+        return None
+    if disk_path.suffix.lower() not in PRE_MUTATION_BACKUP_EXTENSIONS:
+        return None
+    canon = _canonical_backup_key(disk_path)
+    existing = backups.get(canon)
+    if existing is not None:
+        return existing
+    if len(backups) >= max_backups:
+        return None
+    try:
+        st = disk_path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        real_backup_root = Path(os.path.realpath(str(backup_dir)))
+        try:
+            Path(canon).relative_to(real_backup_root)
+            return None
+        except ValueError:
+            pass
+        if backup_dir.is_symlink():
+            return None
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        sha8 = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:8]
+        safe_base = Path(disk_path.name).name
+        dest = backup_dir / f"{sha8}_{safe_base}"
+        # Guard against both regular collisions and dangling symlinks inside
+        # ``backup_dir`` (``Path.exists()`` is False for dangling symlinks).
+        if os.path.lexists(dest) or dest.is_symlink():
+            fd, unique_name = tempfile.mkstemp(
+                prefix=f"{sha8}_",
+                suffix=f"_{safe_base}",
+                dir=str(backup_dir),
+            )
+            os.close(fd)
+            dest = Path(unique_name)
+        # Copy data only (never ``copy2``) so read-only ``0o444`` source bits
+        # are not preserved onto backups (keeping Windows ``rmtree`` reliable).
+        shutil.copyfile(disk_path, dest)
+    except OSError:
+        return None
+    backups[canon] = dest
+    return dest
+
+
+def cleanup_pre_mutation_backups(backup_dir: Path | str | None) -> None:
+    """Remove the dedicated per-turn ``.pre_mutation_backups`` directory safely."""
+    if backup_dir is None:
+        return
+    try:
+        target = Path(backup_dir)
+        if target.name != PRE_MUTATION_BACKUP_DIRNAME:
+            return
+        shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def capture_workspace_baseline(
+    cwd: Path | str,
+    *,
+    max_entries: int = DEFAULT_BASELINE_MAX_ENTRIES,
+    max_wall_ms: float = DEFAULT_BASELINE_MAX_WALL_MS,
+    max_fingerprints: int = DEFAULT_BASELINE_MAX_FINGERPRINTS,
+    backup_dir: Path | str | None = None,
+    backups_out: dict[str, Path] | None = None,
+    max_backups: int = PRE_MUTATION_BACKUP_MAX_COUNT,
+    max_backup_bytes: int = PRE_MUTATION_BACKUP_MAX_BYTES,
+) -> tuple[dict[str, tuple[int, int]], dict[str, StructuralFingerprint]]:
+    """Bounded off-loop turn-start snapshot of workspace file stats & structural fingerprints.
+
+    Walks non-hidden user directories under ``cwd`` (prioritizing root
+    ``Desktop/`` and ``Documents/`` ahead of noisy siblings such as
+    ``Downloads/``, and skipping runtime subpaths, hidden directories,
+    lock/temp filenames, sensitive paths, XDG ``Templates/``, and macOS
+    ``Library/``) within ``max_entries`` and ``max_wall_ms``, returning
+    ``(baseline_stats, initial_fingerprints)``. Captures up to
+    ``max_fingerprints`` structural fingerprints for existing ``.pptx``,
+    ``.xlsx``/``.xlsm``, ``.docx``, and ``.tex`` deliverables while wall budget
+    remains.
+    """
+    scan_start = time.monotonic()
+    budget_s = max(0.001, float(max_wall_ms) / 1000.0)
+    deadline = scan_start + budget_s
+    entry_limit = max(1, int(max_entries))
+    fp_limit = max(0, int(max_fingerprints))
+    # Reserve up to 25% (capped at 5 ms) of wall budget for fingerprinting
+    # discovered deliverables so a slow trailing sibling (e.g. Downloads/)
+    # never starves Desktop/Documents fingerprinting under the wall cap.
+    fp_reserve_s = min(0.005, budget_s * 0.25) if fp_limit > 0 else 0.0
+
+    try:
+        cwd_path = Path(cwd).expanduser()
+        if not cwd_path.is_dir():
+            return {}, {}
+        resolved_cwd = Path(os.path.realpath(str(cwd_path)))
+    except OSError:
+        return {}, {}
+
+    baseline_stats: dict[str, tuple[int, int]] = {}
+    fp_candidates: list[tuple[str, Path]] = []
+    priority_dirs: deque[Path] = deque()
+    other_dirs: deque[Path] = deque([resolved_cwd])
+    visited_dirs: set[str] = {str(resolved_cwd)}
+    scanned = 0
+    priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
+
+    while priority_dirs or other_dirs:
+        walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
+        if scanned >= entry_limit or time.monotonic() >= walk_deadline:
+            break
+        if priority_dirs:
+            current_dir = priority_dirs.popleft()
+            is_priority = True
+        else:
+            current_dir = other_dirs.popleft()
+            is_priority = False
+        is_root = current_dir == resolved_cwd
+        root_priority_children: list[tuple[int, Path]] = []
+        root_other_children: list[tuple[str, Path]] = []
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    scanned += 1
+                    walk_deadline = deadline - fp_reserve_s if fp_candidates else deadline
+                    if scanned > entry_limit or time.monotonic() >= walk_deadline:
+                        break
+                    entry_name = entry.name
+                    if entry_name in SKIP_DIR_NAMES or entry_name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if is_root and entry_name in _BASELINE_SKIP_ROOT_DIRS:
+                                continue
+                            child_dir = Path(entry.path)
+                            if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
+                                continue
+                            dir_key = str(child_dir)
+                            if dir_key not in visited_dirs:
+                                visited_dirs.add(dir_key)
+                                if is_root:
+                                    rank = priority_rank.get(entry_name)
+                                    if rank is not None:
+                                        root_priority_children.append((rank, child_dir))
+                                    else:
+                                        root_other_children.append((entry_name.lower(), child_dir))
+                                elif is_priority:
+                                    priority_dirs.append(child_dir)
+                                else:
+                                    other_dirs.append(child_dir)
+                        elif entry.is_file(follow_symlinks=False):
+                            if _is_ephemeral_or_lock_filename(entry_name) or _is_sensitive_path(
+                                entry.path
+                            ):
+                                continue
+                            rel_path = _normalize_path_str(entry.path, resolved_cwd)
+                            if (
+                                not rel_path
+                                or _is_xdg_template_path(rel_path)
+                                or _is_sensitive_path(rel_path)
+                            ):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            baseline_stats[rel_path] = (st.st_mtime_ns, st.st_size)
+                            if (
+                                fp_limit > 0
+                                and len(fp_candidates) < fp_limit
+                                and Path(entry_name).suffix.lower()
+                                in STRUCTURAL_FINGERPRINT_EXTENSIONS
+                            ):
+                                fp_candidates.append((rel_path, Path(entry.path)))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        if is_root:
+            for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
+                priority_dirs.append(child_dir)
+            for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
+                other_dirs.append(child_dir)
+
+    initial_fingerprints: dict[str, StructuralFingerprint] = {}
+    fingerprinted_ooxml: list[Path] = []
+    for rel_path, file_path in fp_candidates:
+        if time.monotonic() >= deadline:
+            break
+        fp = capture_structural_fingerprint(file_path)
+        if fp is not None:
+            initial_fingerprints[rel_path] = fp
+            if file_path.suffix.lower() in PRE_MUTATION_BACKUP_EXTENSIONS:
+                fingerprinted_ooxml.append(file_path)
+
+    if backup_dir is not None and backups_out is not None and fingerprinted_ooxml:
+        resolved_backup_dir = Path(backup_dir).expanduser()
+        for file_path in fingerprinted_ooxml:
+            if len(backups_out) >= max_backups:
+                break
+            _maybe_copy_pre_mutation_backup(
+                file_path,
+                resolved_backup_dir,
+                backups_out,
+                max_backups=max_backups,
+                max_bytes=max_backup_bytes,
+            )
+
+    return baseline_stats, initial_fingerprints
+
+
+def _is_trash_dir(path: Path) -> bool:
+    parts = path.parts
+    if len(parts) >= 3 and parts[-3:] == (".local", "share", "Trash"):
+        return True
+    return False
+
+
+def _is_skipped_runtime_dir(path: Path) -> bool:
+    """Return True when ``path`` matches a noisy desktop/browser runtime prefix."""
+    parts = path.parts
+    for seq in _SKIP_RUNTIME_SUBPATH_PARTS:
+        seq_len = len(seq)
+        if len(parts) >= seq_len and parts[-seq_len:] == seq:
+            return True
+    if any(part in _SKIP_HOME_RUNTIME_DIRS for part in parts):
+        try:
+            home_dir = Path.home().resolve()
+            resolved_path = path.resolve()
+        except (OSError, RuntimeError):
+            return False
+        for name in _SKIP_HOME_RUNTIME_DIRS:
+            anchored = home_dir / name
+            if resolved_path == anchored or anchored in resolved_path.parents:
+                return True
+    return False
+
+
+def _has_skipped_path_segment(raw_path: str) -> bool:
+    """Return True if ``raw_path`` lives inside an excluded cache/vendor/trash dir."""
+    parts = [p for p in raw_path.replace("\\", "/").split("/") if p and p != "."]
+    if any(part in SKIP_DIR_NAMES for part in parts):
+        return True
+    for idx in range(len(parts) - 2):
+        if parts[idx : idx + 3] == [".local", "share", "Trash"]:
+            return True
+    return False
+
+
+def _is_visual_path(path_str: str) -> bool:
+    return Path(path_str).suffix.lower() in VISUAL_DELIVERABLE_EXTENSIONS
+
+
+def _is_primary_source_path(path_str: str) -> bool:
+    return Path(path_str).suffix.lower() in PRIMARY_SOURCE_EXTENSIONS
+
+
+def _is_sensitive_candidate(raw_path: str, cwd: Path | None) -> bool:
+    """Return True if ``raw_path`` or its symlink/resolved target is sensitive.
+
+    Defends against symlinked workspace paths (e.g. ``notes.txt -> ../.env`` or
+    a directory symlink pointing into ``~/.ssh``) leaking into ``source_files_read``,
+    ``mutated_files``, or ``git.dirty_files``.
+    """
+    if _is_sensitive_path(raw_path):
+        return True
+    cleaned = raw_path.strip().strip("\"'")
+    if not cleaned:
+        return True
+    try:
+        expanded = Path(cleaned).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    candidate = (
+        expanded if expanded.is_absolute() else ((cwd / expanded) if cwd is not None else expanded)
+    )
+    try:
+        if candidate.is_symlink():
+            link_target = os.readlink(candidate)
+            if _is_sensitive_path(link_target):
+                return True
+            target_path = Path(link_target)
+            joined_target = (
+                target_path if target_path.is_absolute() else (candidate.parent / target_path)
+            )
+            if _is_sensitive_path(os.path.normpath(str(joined_target))):
+                return True
+    except OSError:
+        # Unreadable/broken symlink check failed; fail closed on the link.
+        return True
+    try:
+        real_str = os.path.realpath(str(candidate))
+        if real_str and _is_sensitive_path(real_str):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _normalize_path_str(raw: str, cwd: Path | None) -> str:
+    """Normalize a path string consistently relative to ``cwd`` when under it.
+
+    Resolves directory symlinks (such as macOS ``/var`` -> ``/private/var``) on
+    both ``cwd`` and the candidate's parent directory so absolute and relative
+    references to the same file deduplicate cleanly without collapsing leaf
+    file symlinks.
+    """
+    collapsed = _collapse_ws(raw)
+    if not collapsed:
+        return ""
+    try:
+        expanded = Path(collapsed).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return collapsed
+    if cwd is not None:
+        try:
+            resolved_cwd = Path(os.path.realpath(str(cwd)))
+            candidate = expanded if expanded.is_absolute() else (resolved_cwd / expanded)
+            norm_candidate = Path(os.path.normpath(str(candidate)))
+            if norm_candidate.name:
+                real_parent = Path(os.path.realpath(str(norm_candidate.parent)))
+                resolved_candidate = real_parent / norm_candidate.name
+            else:
+                resolved_candidate = Path(os.path.realpath(str(norm_candidate)))
+            try:
+                rel = resolved_candidate.relative_to(resolved_cwd)
+                rel_str = rel.as_posix()
+                if rel_str and rel_str != ".":
+                    return rel_str
+            except ValueError:
+                return resolved_candidate.as_posix()
+        except OSError:
+            pass
+    return expanded.as_posix()
+
+
+def _has_command_substitution(command: str) -> bool:
+    """Return True if ``command`` has ``$(...)`` or backticks outside single quotes."""
+    in_single = False
+    in_double = False
+    idx = 0
+    length = len(command)
+    while idx < length:
+        ch = command[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            idx += 1
+            continue
+        if ch == "`":
+            return True
+        if ch == "$" and idx + 1 < length and command[idx + 1] == "(":
+            return True
+        idx += 1
+    return False
+
+
+@dataclass(frozen=True)
+class _ShellToken:
+    value: str
+    is_op: bool = False
+    adjacent_prev: bool = False
+
+
+def _tokenize_shell(command: str) -> list[_ShellToken]:
+    """Quote-aware POSIX shell tokenizer preserving unquoted operators and newlines.
+
+    Unquoted newlines emit a ``"\\n"`` segment-separator operator (respecting
+    backslash line continuations and skipping ``<<`` / ``<<-`` heredoc bodies)
+    so newline-separated multi-line shell scripts split into per-command
+    segments just like ``;``-separated commands. Raises ``ValueError`` on
+    unterminated quotes or trailing escapes.
+    """
+    tokens: list[_ShellToken] = []
+    idx = 0
+    length = len(command)
+    two_char_ops = ("&&", "||", "|&", ">>", ">&", "&>", ">|", "<<", "<>")
+    one_char_ops = frozenset({";", "&", "|", ">", "<"})
+    prev_was_space = True
+    pending_heredocs: list[tuple[str, bool]] = []
+    expect_heredoc_strip: bool | None = None
+
+    while idx < length:
+        ch = command[idx]
+        if ch == "\\" and idx + 1 < length:
+            # Backslash line continuation joins lines inside the same command segment.
+            if command[idx + 1] == "\n":
+                prev_was_space = True
+                idx += 2
+                continue
+            if command[idx + 1] == "\r" and idx + 2 < length and command[idx + 2] == "\n":
+                prev_was_space = True
+                idx += 3
+                continue
+        if ch in " \t\r":
+            prev_was_space = True
+            idx += 1
+            continue
+        if ch == "\n":
+            expect_heredoc_strip = None
+            tokens.append(_ShellToken("\n", is_op=True, adjacent_prev=False))
+            prev_was_space = True
+            idx += 1
+            if pending_heredocs:
+                # Consume queued heredoc bodies verbatim so literal lines inside
+                # heredocs (e.g. README/script text) are never parsed as commands.
+                for delim, strip_tabs in pending_heredocs:
+                    while idx < length:
+                        nl = command.find("\n", idx)
+                        if nl == -1:
+                            line = command[idx:]
+                            idx = length
+                        else:
+                            line = command[idx:nl]
+                            idx = nl + 1
+                        candidate = line.rstrip("\r")
+                        if strip_tabs:
+                            candidate = candidate.lstrip("\t")
+                        if candidate == delim:
+                            break
+                pending_heredocs.clear()
+            continue
+        if ch == "#":
+            # Unquoted comment runs to end of line.
+            while idx < length and command[idx] != "\n":
+                idx += 1
+            prev_was_space = True
+            continue
+        # Unquoted operators.
+        if command[idx : idx + 3] == "<<<":
+            expect_heredoc_strip = None
+            tokens.append(_ShellToken("<<<", is_op=True, adjacent_prev=not prev_was_space))
+            idx += 3
+            prev_was_space = False
+            continue
+        if command[idx : idx + 3] == "<<-":
+            expect_heredoc_strip = True
+            tokens.append(_ShellToken("<<", is_op=True, adjacent_prev=not prev_was_space))
+            idx += 3
+            prev_was_space = False
+            continue
+        if idx + 1 < length and command[idx : idx + 2] in two_char_ops:
+            op = command[idx : idx + 2]
+            expect_heredoc_strip = False if op == "<<" else None
+            tokens.append(_ShellToken(op, is_op=True, adjacent_prev=not prev_was_space))
+            idx += 2
+            prev_was_space = False
+            continue
+        if ch in one_char_ops:
+            expect_heredoc_strip = None
+            tokens.append(_ShellToken(ch, is_op=True, adjacent_prev=not prev_was_space))
+            idx += 1
+            prev_was_space = False
+            continue
+
+        # Word token (may combine unquoted, single-quoted, and double-quoted runs).
+        adjacent_prev = not prev_was_space
+        buf: list[str] = []
+        while idx < length:
+            c = command[idx]
+            if c in " \t\r\n" or c in one_char_ops:
+                break
+            if c == "'":
+                idx += 1
+                start = idx
+                while idx < length and command[idx] != "'":
+                    idx += 1
+                if idx >= length:
+                    raise ValueError("unterminated single quote")
+                buf.append(command[start:idx])
+                idx += 1
+            elif c == '"':
+                idx += 1
+                while idx < length and command[idx] != '"':
+                    if command[idx] == "\\" and idx + 1 < length:
+                        nxt = command[idx + 1]
+                        if nxt in ('"', "\\", "$", "`", "\n"):
+                            buf.append(nxt)
+                        else:
+                            buf.append("\\" + nxt)
+                        idx += 2
+                    else:
+                        buf.append(command[idx])
+                        idx += 1
+                if idx >= length:
+                    raise ValueError("unterminated double quote")
+                idx += 1
+            elif c == "\\":
+                if idx + 1 >= length:
+                    raise ValueError("trailing escape")
+                if command[idx + 1] == "\n":
+                    idx += 2
+                elif command[idx + 1] == "\r" and idx + 2 < length and command[idx + 2] == "\n":
+                    idx += 3
+                else:
+                    buf.append(command[idx + 1])
+                    idx += 2
+            else:
+                buf.append(c)
+                idx += 1
+        word_val = "".join(buf)
+        if expect_heredoc_strip is not None:
+            if word_val:
+                pending_heredocs.append((word_val, expect_heredoc_strip))
+            expect_heredoc_strip = None
+        tokens.append(_ShellToken(word_val, is_op=False, adjacent_prev=adjacent_prev))
+        prev_was_space = False
+    return tokens
+
+
+def _split_shell_segments(tokens: Sequence[_ShellToken]) -> list[list[_ShellToken]]:
+    """Split shell tokens on unquoted ``;``, ``&``, ``&&``, ``|``, ``||``, ``|&``, ``\\n``."""
+    segments: list[list[_ShellToken]] = []
+    current: list[_ShellToken] = []
+    for tok in tokens:
+        if tok.is_op and tok.value in _SHELL_SEGMENT_OPS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _extract_segment_words_and_check_redirects(
+    segment: Sequence[_ShellToken],
+) -> tuple[list[str], bool]:
+    """Return ``(command_words, has_mutating_redirect)`` for one command segment."""
+    words: list[str] = []
+    idx = 0
+    length = len(segment)
+    while idx < length:
+        tok = segment[idx]
+        if tok.is_op and tok.value in _SHELL_REDIRECT_OPS:
+            # Drop an immediately preceding bare fd digit (e.g. ``2`` in ``2>/dev/null``).
+            if tok.adjacent_prev and words and words[-1].isdigit():
+                words.pop()
+            if idx + 1 >= length or segment[idx + 1].is_op:
+                return words, True
+            target = segment[idx + 1].value
+            if tok.value == ">&":
+                if target not in {"0", "1", "2", "-"} and target not in _BENIGN_REDIRECT_TARGETS:
+                    return words, True
+            elif target not in _BENIGN_REDIRECT_TARGETS:
+                return words, True
+            idx += 2
+            continue
+        if tok.is_op and tok.value in {"<", "<<", "<<<"}:
+            # Input redirection / heredoc is read-only; drop optional fd prefix & target.
+            if tok.adjacent_prev and words and words[-1].isdigit():
+                words.pop()
+            idx += 2 if idx + 1 < length else 1
+            continue
+        words.append(tok.value)
+        idx += 1
+    return words, False
+
+
+def _is_mutating_awk_program(program: str) -> bool:
+    """Return True if an ``awk`` program writes files, pipes output, or runs ``system()``."""
+    # Replace double-quoted strings with empty quotes and strip ``#`` comments so
+    # literal text cannot mask or forge syntax.
+    cleaned_chars: list[str] = []
+    idx = 0
+    length = len(program)
+    in_double = False
+    while idx < length:
+        ch = program[idx]
+        if in_double:
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+                cleaned_chars.append('"')
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            cleaned_chars.append('"')
+            idx += 1
+            continue
+        if ch == "#":
+            while idx < length and program[idx] != "\n":
+                idx += 1
+            continue
+        cleaned_chars.append(ch)
+        idx += 1
+    cleaned = "".join(cleaned_chars)
+
+    if _AWK_SYSTEM_RE.search(cleaned) is not None:
+        return True
+    if ">>" in cleaned or "|&" in cleaned:
+        return True
+    for match in _AWK_PRINT_RE.finditer(cleaned):
+        pos = match.end()
+        depth = 0
+        while pos < len(cleaned):
+            ch = cleaned[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth > 0:
+                    depth -= 1
+            elif depth == 0:
+                if ch in ";}\n":
+                    break
+                if ch == ">":
+                    return True
+                if ch == "|":
+                    # Single ``|`` is output pipe; ``||`` is logical OR.
+                    if pos + 1 < len(cleaned) and cleaned[pos + 1] == "|":
+                        pos += 2
+                        continue
+                    return True
+            pos += 1
+    return False
+
+
+def _is_mutating_awk_invocation(args: Sequence[str]) -> bool:
+    """Classify an ``awk``/``gawk``/``mawk``/``nawk`` command's argument list."""
+    programs: list[str] = []
+    idx = 0
+    saw_source_flag = False
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            if not saw_source_flag and idx < len(args):
+                programs.append(args[idx])
+            break
+        if tok in {"-i", "--inplace"} or tok.startswith("-i") or tok.startswith("--inplace"):
+            return True
+        if tok in {"-f", "--file"} or tok.startswith("-f") or tok.startswith("--file="):
+            # External script file contents are unknown; conservatively mutating.
+            return True
+        if tok in {"-e", "--source"}:
+            saw_source_flag = True
+            if idx + 1 < len(args):
+                programs.append(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--source="):
+            saw_source_flag = True
+            programs.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if tok in _AWK_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if not saw_source_flag:
+            programs.append(tok)
+            saw_source_flag = True
+        idx += 1
+    return any(_is_mutating_awk_program(prog) for prog in programs)
+
+
+def _is_mutating_git_branch(sub_args: Sequence[str]) -> bool:
+    """Return False only for pure listing/querying ``git branch`` invocations."""
+    list_mode = False
+    positional: list[str] = []
+    idx = 0
+    while idx < len(sub_args):
+        tok = sub_args[idx]
+        if tok == "--":
+            positional.extend(sub_args[idx + 1 :])
+            break
+        if tok in {"-l", "--list"}:
+            list_mode = True
+            idx += 1
+            continue
+        if tok in _GIT_BRANCH_MUTATING_FLAGS or any(
+            tok.startswith(f"{flag}=") for flag in ("--set-upstream-to", "--delete", "--move")
+        ):
+            return True
+        if tok in _GIT_BRANCH_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            # Combined short flags such as ``-df`` or ``-m`` mutate.
+            if not tok.startswith("--") and any(ch in tok[1:] for ch in "dDmMcCfut"):
+                return True
+            idx += 1
+            continue
+        positional.append(tok)
+        idx += 1
+    if positional and not list_mode:
+        return True
+    return False
+
+
+def _is_mutating_git_tag(sub_args: Sequence[str]) -> bool:
+    """Return False only for pure listing/verifying ``git tag`` invocations."""
+    read_mode = False
+    positional: list[str] = []
+    idx = 0
+    while idx < len(sub_args):
+        tok = sub_args[idx]
+        if tok == "--":
+            positional.extend(sub_args[idx + 1 :])
+            break
+        if tok in {"-l", "--list", "-v", "--verify"}:
+            read_mode = True
+            idx += 1
+            continue
+        if tok in _GIT_TAG_MUTATING_FLAGS or any(
+            tok.startswith(f"{flag}=")
+            for flag in ("--message", "--file", "--local-user", "--cleanup")
+        ):
+            return True
+        if tok in _GIT_TAG_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            if not tok.startswith("--") and any(ch in tok[1:] for ch in "asudfmF"):
+                return True
+            idx += 1
+            continue
+        positional.append(tok)
+        idx += 1
+    if positional and not read_mode:
+        return True
+    return False
+
+
+def _git_subcommand_and_args(args: Sequence[str]) -> tuple[str | None, list[str]]:
+    """Extract ``(subcommand, sub_args)`` skipping global git flags like ``-C <dir>``."""
+    takes_value = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in takes_value:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok.lower(), list(args[idx + 1 :])
+    return None, []
+
+
+def _is_mutating_curl_invocation(args: Sequence[str]) -> bool:
+    """Return False only for pure HTTP GET/HEAD ``curl`` calls without local writes."""
+    idx = 0
+    length = len(args)
+    while idx < length:
+        tok = args[idx]
+        if tok == "--":
+            break
+        if tok == "--request":
+            if idx + 1 >= length:
+                return True
+            if args[idx + 1].strip().upper() not in _CURL_READONLY_METHODS:
+                return True
+            idx += 2
+            continue
+        if tok.startswith("--request="):
+            if tok.split("=", 1)[1].strip().upper() not in _CURL_READONLY_METHODS:
+                return True
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            flag_name = tok.split("=", 1)[0]
+            is_expand = flag_name.startswith("--expand-")
+            effective_flag = f"--{flag_name[len('--expand-'):]}" if is_expand else flag_name
+            if (
+                flag_name in _CURL_MUTATING_LONG_FLAGS
+                or effective_flag in _CURL_MUTATING_LONG_FLAGS
+                or effective_flag.startswith(("--data", "--form"))
+                or (is_expand and effective_flag == "--request")
+            ):
+                return True
+            if "=" not in tok and (
+                flag_name in _CURL_READONLY_VALUE_LONG_FLAGS
+                or effective_flag in _CURL_READONLY_VALUE_LONG_FLAGS
+            ):
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            chars = tok[1:]
+            consumed_next = False
+            for pos, ch in enumerate(chars):
+                if ch in _CURL_MUTATING_SHORT_FLAGS:
+                    return True
+                if ch == "X":
+                    method = chars[pos + 1 :]
+                    if not method:
+                        if idx + 1 >= length:
+                            return True
+                        method = args[idx + 1]
+                        consumed_next = True
+                    if method.strip().upper() not in _CURL_READONLY_METHODS:
+                        return True
+                    break
+                if ch in _CURL_READONLY_VALUE_SHORT_FLAGS:
+                    if pos + 1 >= len(chars):
+                        consumed_next = True
+                    break
+            idx += 2 if consumed_next else 1
+            continue
+        idx += 1
+    return False
+
+
+def _is_mutating_shell_command(command: str) -> bool:
+    """Conservatively classify whether a shell command may mutate state."""
+    stripped = command.strip()
+    if not stripped:
+        return False
+    if _has_command_substitution(stripped):
+        return True
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        return True
+    segments = _split_shell_segments(tokens)
+    if not segments:
+        return False
+    for segment in segments:
+        words, has_mutating_redirect = _extract_segment_words_and_check_redirects(segment)
+        if has_mutating_redirect:
+            return True
+        idx = 0
+        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+            idx += 1
+        if idx >= len(words):
+            continue
+        cmd = os.path.basename(words[idx]).lower()
+        rest = words[idx + 1 :]
+        if cmd in _READ_ONLY_SHELL_BINS:
+            continue
+        if cmd == "curl":
+            if _is_mutating_curl_invocation(rest):
+                return True
+            continue
+        if cmd in _AWK_BINS:
+            if _is_mutating_awk_invocation(rest):
+                return True
+            continue
+        if cmd == "find":
+            if any(tok in _FIND_MUTATING_FLAGS for tok in rest):
+                return True
+            continue
+        if cmd == "sed":
+            if any(tok == "-i" or tok.startswith("-i") or tok == "--in-place" for tok in rest):
+                return True
+            continue
+        if cmd == "git":
+            sub, sub_args = _git_subcommand_and_args(rest)
+            if sub not in _READ_ONLY_GIT_SUBCOMMANDS:
+                return True
+            if sub == "branch" and _is_mutating_git_branch(sub_args):
+                return True
+            if sub == "tag" and _is_mutating_git_tag(sub_args):
+                return True
+            if sub == "remote" and any(tok in _GIT_REMOTE_MUTATING_SUBS for tok in sub_args):
+                return True
+            continue
+        return True
+    return False
+
+
+def _detect_git_write_activity(command: str) -> bool:
+    """Return True when ``command`` invokes a state-changing git subcommand (add/commit/push)."""
+    stripped = (command or "").strip()
+    if not stripped or "git" not in stripped.lower():
+        return False
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        return bool(
+            re.search(
+                r"\bgit\b[^\n;&|]*\b(?:add|stage|commit|push|mv|rm|init|merge|rebase)\b",
+                stripped,
+                re.IGNORECASE,
+            )
+        )
+    for segment in _split_shell_segments(tokens):
+        words, _ = _extract_segment_words_and_check_redirects(segment)
+        idx = 0
+        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+            idx += 1
+        if idx >= len(words) or os.path.basename(words[idx]).lower() != "git":
+            continue
+        sub, _ = _git_subcommand_and_args(words[idx + 1 :])
+        if sub in _GIT_WRITE_SUBCOMMANDS:
+            return True
+    return False
+
+
+def _extract_git_push_refs(command: str, secrets: Sequence[str] = ()) -> list[str]:
+    """Parse pushed remote/refspecs from ``git push`` invocations in ``command``."""
+    pushed: list[str] = []
+    try:
+        tokens = _tokenize_shell(command)
+    except ValueError:
+        return pushed
+    takes_value = {
+        "-o",
+        "--push-option",
+        "--receive-pack",
+        "--exec",
+        "--repo",
+        "--force-with-lease",
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+    }
+    for segment in _split_shell_segments(tokens):
+        words, _ = _extract_segment_words_and_check_redirects(segment)
+        idx = 0
+        while idx < len(words) and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+            idx += 1
+        if idx >= len(words) or os.path.basename(words[idx]).lower() != "git":
+            continue
+        sub, push_args = _git_subcommand_and_args(words[idx + 1 :])
+        if sub != "push":
+            continue
+        positional: list[str] = []
+        flags: list[str] = []
+        pidx = 0
+        while pidx < len(push_args):
+            tok = push_args[pidx]
+            if tok == "--":
+                positional.extend(push_args[pidx + 1 :])
+                break
+            if tok in takes_value:
+                pidx += 2
+                continue
+            if tok.startswith("-"):
+                if tok in {"--tags", "--all", "--mirror", "--delete", "-d"}:
+                    flags.append(tok)
+                pidx += 1
+                continue
+            positional.append(tok)
+            pidx += 1
+        if positional:
+            ref_desc = " ".join(positional[:3])
+            if flags:
+                ref_desc = f"{ref_desc} ({' '.join(flags)})"
+        elif flags:
+            ref_desc = f"(default remote) {' '.join(flags)}"
+        else:
+            ref_desc = "(default remote/branch)"
+        scrubbed = scrub_secrets(_collapse_ws(ref_desc), secrets).strip()
+        if scrubbed:
+            pushed.append(scrubbed)
+    return pushed
+
+
+def _is_mutating_file_mode(value: str) -> bool:
+    """Return True when ``value`` is a Python file mode that writes or creates."""
+    return bool(_FILE_MODE_RE.fullmatch(value)) and any(ch in value for ch in "wax+")
+
+
+def _extract_constant_str(node: ast.AST) -> str | None:
+    """Extract a static string literal (including constant ``+`` concatenations)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_constant_str(node.left)
+        right = _extract_constant_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _is_constant_none(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _sanitize_sql_for_classification(sql: str) -> str:
+    """Strip SQL comments and replace quoted literals with spaces for keyword inspection.
+
+    Returns an empty string on unclosed comments or string literals so malformed
+    SQL fails closed as mutating.
+    """
+    out: list[str] = []
+    idx = 0
+    length = len(sql)
+    while idx < length:
+        ch = sql[idx]
+        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
+            idx += 2
+            while idx < length and sql[idx] != "\n":
+                idx += 1
+            out.append(" ")
+            continue
+        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
+            end = sql.find("*/", idx + 2)
+            if end == -1:
+                return ""
+            idx = end + 2
+            out.append(" ")
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            idx += 1
+            closed = False
+            while idx < length:
+                if sql[idx] == quote:
+                    if idx + 1 < length and sql[idx + 1] == quote:
+                        idx += 2
+                        continue
+                    idx += 1
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                return ""
+            out.append(" ")
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out).strip().rstrip(" \t\r\n;")
+
+
+def _is_readonly_sql(sql: str) -> bool:
+    """Return True only when ``sql`` is a single clearly read-only SQL statement."""
+    cleaned = _sanitize_sql_for_classification(sql)
+    if not cleaned or ";" in cleaned:
+        return False
+    if _SQL_SELECT_HEAD_RE.match(cleaned) is not None:
+        # Reject ``SELECT ... INTO <table|OUTFILE|DUMPFILE>`` table/file writes.
+        return _SQL_SELECT_INTO_RE.search(cleaned) is None
+    if _SQL_EXPLAIN_HEAD_RE.match(cleaned) is not None:
+        # Postgres ``EXPLAIN ANALYZE <DML>`` executes the inner statement; verify
+        # that any ANALYZE-bearing EXPLAIN wraps a read-only query.
+        if re.search(r"\bANALYZE\b", cleaned, re.IGNORECASE):
+            return bool(
+                re.search(r"\bSELECT\b", cleaned, re.IGNORECASE)
+                and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+                and _SQL_SELECT_INTO_RE.search(cleaned) is None
+            )
+        return True
+    if _SQL_PRAGMA_HEAD_RE.match(cleaned) is not None:
+        if "=" in cleaned or _SQL_MUTATING_PRAGMA_RE.match(cleaned) is not None:
+            return False
+        if "(" in cleaned:
+            pragma_match = _SQL_CALL_PRAGMA_RE.match(cleaned)
+            if pragma_match is None:
+                return False
+            return pragma_match.group(1).lower() in _SQL_READONLY_CALL_PRAGMAS
+        return _SQL_BARE_PRAGMA_RE.match(cleaned) is not None
+    if _SQL_WITH_HEAD_RE.match(cleaned) is not None:
+        return bool(
+            re.search(r"\bSELECT\b", cleaned, re.IGNORECASE)
+            and _SQL_MUTATING_KEYWORD_RE.search(cleaned) is None
+            and _SQL_SELECT_INTO_RE.search(cleaned) is None
+        )
+    return False
+
+
+def _collect_eval_imports(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
+    """Collect ``import`` and ``from ... import`` aliases for AST call resolution."""
+    module_aliases: dict[str, str] = {}
+    symbol_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    module_aliases[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".")[0]
+                    module_aliases[top] = top
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                symbol_aliases[local] = f"{node.module}.{alias.name}"
+    return module_aliases, symbol_aliases
+
+
+def _raw_ast_dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _raw_ast_dotted_name(node.value)
+        if base:
+            return f"{base}.{node.attr}"
+    return None
+
+
+def _resolve_ast_dotted_name(
+    node: ast.AST,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> str | None:
+    if isinstance(node, ast.Name):
+        if node.id in symbol_aliases:
+            return symbol_aliases[node.id]
+        return module_aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        base = _resolve_ast_dotted_name(node.value, module_aliases, symbol_aliases)
+        if base:
+            return f"{base}.{node.attr}"
+    return None
+
+
+def _is_http_client_ctor_call(
+    node: ast.AST,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    dotted = _resolve_ast_dotted_name(node.func, module_aliases, symbol_aliases) or ""
+    return dotted in _EVAL_HTTP_CLIENT_CONSTRUCTORS
+
+
+def _collect_eval_http_clients(
+    tree: ast.AST,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> set[str]:
+    """Collect locally assigned and ``with``/``async with``-bound HTTP client names."""
+    clients: set[str] = set()
+    aliases: list[tuple[str, str]] = []
+
+    def _record_binding(target: ast.AST, value: ast.AST) -> None:
+        target_name = _raw_ast_dotted_name(target)
+        if not target_name:
+            return
+        if _is_http_client_ctor_call(value, module_aliases, symbol_aliases):
+            clients.add(target_name)
+        else:
+            src_name = _raw_ast_dotted_name(value)
+            if src_name:
+                aliases.append((target_name, src_name))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                _record_binding(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _record_binding(node.target, node.value)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _record_binding(item.optional_vars, item.context_expr)
+        elif isinstance(node, ast.NamedExpr):
+            _record_binding(node.target, node.value)
+
+    changed = True
+    while changed:
+        changed = False
+        for dst, src in aliases:
+            if src in clients and dst not in clients:
+                clients.add(dst)
+                changed = True
+    return clients
+
+
+def _looks_like_http_url_node(node: ast.AST) -> bool:
+    static = _extract_constant_str(node)
+    if static is not None:
+        return static.strip().lower().startswith(("http://", "https://"))
+    if isinstance(node, ast.JoinedStr) and node.values:
+        first = node.values[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return first.value.strip().lower().startswith(("http://", "https://"))
+    return False
+
+
+def _is_http_client_receiver(
+    receiver: ast.AST,
+    http_clients: AbstractSet[str],
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+    dotted: str,
+) -> bool:
+    if _is_http_client_ctor_call(receiver, module_aliases, symbol_aliases):
+        return True
+    raw_receiver = _raw_ast_dotted_name(receiver)
+    if raw_receiver and raw_receiver in http_clients:
+        return True
+    return any(hint in dotted.lower() for hint in _EVAL_HTTP_RECEIVER_HINTS)
+
+
+def _get_call_keyword(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _is_safe_subprocess_stream(
+    node: ast.expr, module_aliases: Mapping[str, str], symbol_aliases: Mapping[str, str]
+) -> bool:
+    if _is_constant_none(node):
+        return True
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+        and node.value < 0
+    ):
+        return True
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+    ):
+        val = node.operand.value
+        return isinstance(val, int) and not isinstance(val, bool) and val > 0
+    resolved = _resolve_ast_dotted_name(node, module_aliases, symbol_aliases) or ""
+    leaf = resolved.rsplit(".", 1)[-1]
+    return leaf in {"PIPE", "DEVNULL", "STDOUT"}
+
+
+def _is_mutating_subprocess_call(
+    call: ast.Call,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+) -> bool:
+    if any(kw.arg is None for kw in call.keywords) or any(
+        isinstance(arg, ast.Starred) for arg in call.args
+    ):
+        return True
+    # Fail closed on ``executable=`` / ``preexec_fn=`` overrides and positional
+    # ``Popen(args, bufsize, executable, stdin, stdout, stderr, preexec_fn, ...)``.
+    for dangerous_kw in ("executable", "preexec_fn"):
+        val = _get_call_keyword(call, dangerous_kw)
+        if val is not None and not _is_constant_none(val):
+            return True
+    if len(call.args) >= 3 and not _is_constant_none(call.args[2]):
+        return True
+    if len(call.args) >= 5 and not _is_safe_subprocess_stream(
+        call.args[4], module_aliases, symbol_aliases
+    ):
+        return True
+    if len(call.args) >= 6 and not _is_safe_subprocess_stream(
+        call.args[5], module_aliases, symbol_aliases
+    ):
+        return True
+    if len(call.args) >= 7:
+        return True
+    for stream_kw in ("stdout", "stderr"):
+        val = _get_call_keyword(call, stream_kw)
+        if val is not None and not _is_safe_subprocess_stream(val, module_aliases, symbol_aliases):
+            return True
+    cmd_node = call.args[0] if call.args else _get_call_keyword(call, "args")
+    if cmd_node is None:
+        return True
+    shell_kw = _get_call_keyword(call, "shell")
+    if shell_kw is not None and not isinstance(shell_kw, ast.Constant):
+        return True
+    shell_is_true = isinstance(shell_kw, ast.Constant) and bool(shell_kw.value)
+    cmd_str = _extract_constant_str(cmd_node)
+    if cmd_str is not None:
+        return _is_mutating_shell_command(cmd_str)
+    if isinstance(cmd_node, (ast.List, ast.Tuple)) and cmd_node.elts:
+        parts: list[str] = []
+        for elt in cmd_node.elts:
+            piece = _extract_constant_str(elt)
+            if piece is None:
+                return True
+            parts.append(piece)
+        if shell_is_true:
+            return _is_mutating_shell_command(parts[0]) if len(parts) == 1 else True
+        return _is_mutating_shell_command(" ".join(shlex.quote(p) for p in parts))
+    return True
+
+
+def _is_mutating_eval_call(
+    call: ast.Call,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, str],
+    http_clients: AbstractSet[str] = frozenset(),
+) -> bool:
+    dotted = _resolve_ast_dotted_name(call.func, module_aliases, symbol_aliases) or ""
+    attr = call.func.attr if isinstance(call.func, ast.Attribute) else None
+    has_kw_unpack = any(kw.arg is None for kw in call.keywords)
+    has_arg_unpack = any(isinstance(arg, ast.Starred) for arg in call.args)
+
+    if dotted in _EVAL_MUTATING_DOTTED_FUNCS:
+        return True
+    if dotted.startswith("shutil.copy"):
+        return True
+
+    # 1) Subprocess invocations: read-only only when the command is static and
+    #    passes ``_is_mutating_shell_command`` with no file stdout/stderr sink.
+    if dotted in _EVAL_SUBPROCESS_FUNCS:
+        return _is_mutating_subprocess_call(call, module_aliases, symbol_aliases)
+
+    # 2a) ``shelve.open`` / ``dbm.open``: mutating unless ``flag`` / ``args[1]``
+    #     is explicitly the constant string ``"r"``.
+    if dotted in _EVAL_DBM_OPEN_FUNCS:
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        flag_kw = _get_call_keyword(call, "flag")
+        if flag_kw is not None and len(call.args) >= 2:
+            return True
+        flag_node = (
+            flag_kw if flag_kw is not None else (call.args[1] if len(call.args) >= 2 else None)
+        )
+        if flag_node is None:
+            return True
+        return _extract_constant_str(flag_node) != "r"
+
+    # 2b) ``open(...)`` / ``Path.open(...)`` / ``ZipFile(...)`` / ``mode=...``.
+    mode_kw = _get_call_keyword(call, "mode")
+    if mode_kw is not None:
+        mode_str = _extract_constant_str(mode_kw)
+        if mode_str is not None and _is_mutating_file_mode(mode_str):
+            return True
+        if mode_str is None and (dotted in _EVAL_PATH_OPEN_FUNCS or attr == "open"):
+            return True
+
+    if dotted in _EVAL_PATH_OPEN_FUNCS:
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        if len(call.args) >= 2:
+            arg_mode = _extract_constant_str(call.args[1])
+            if arg_mode is None or _is_mutating_file_mode(arg_mode):
+                return True
+        return False
+
+    if attr == "open":
+        assert isinstance(call.func, ast.Attribute)
+        receiver_dotted = (
+            _resolve_ast_dotted_name(call.func.value, module_aliases, symbol_aliases) or ""
+        )
+        if receiver_dotted in _EVAL_NON_PATH_OPEN_MODULES:
+            if len(call.args) >= 2:
+                arg_mode = _extract_constant_str(call.args[1])
+                if arg_mode is not None and _is_mutating_file_mode(arg_mode):
+                    return True
+            return False
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        if len(call.args) >= 1:
+            first_str = _extract_constant_str(call.args[0])
+            if first_str is None:
+                return True
+            if _is_mutating_file_mode(first_str):
+                return True
+            if _FILE_MODE_RE.fullmatch(first_str):
+                return False
+            if len(call.args) >= 2:
+                second_str = _extract_constant_str(call.args[1])
+                if second_str is None or _is_mutating_file_mode(second_str):
+                    return True
+        return False
+
+    if dotted == "os.open":
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        if len(call.args) >= 2:
+            flag_name = _resolve_ast_dotted_name(call.args[1], module_aliases, symbol_aliases) or ""
+            if flag_name in {"os.O_RDONLY", "O_RDONLY"}:
+                return False
+        return True
+
+    # 3) ``.replace(...)``: ``os.replace``/``Path.replace`` only — never bare
+    #    ``str.replace(old, new[, count])`` or string-literal ``.replace(...)``.
+    if attr == "replace":
+        assert isinstance(call.func, ast.Attribute)
+        if isinstance(call.func.value, ast.Constant) and isinstance(
+            call.func.value.value, (str, bytes)
+        ):
+            return False
+        if len(call.args) == 1 and not call.keywords:
+            return not isinstance(call.args[0], (ast.Dict, ast.List, ast.Set))
+        if not call.args and len(call.keywords) == 1 and call.keywords[0].arg == "target":
+            return True
+        return False
+
+    # 4) SQLite/DB ``.execute(...)``: allow static read-only SELECT/EXPLAIN/
+    #    read-only PRAGMA/WITH...SELECT; flag DML/DDL and dynamic SQL.
+    if attr == "execute":
+        sql_node = (
+            call.args[0]
+            if call.args
+            else (
+                _get_call_keyword(call, "sql")
+                or _get_call_keyword(call, "statement")
+                or _get_call_keyword(call, "query")
+            )
+        )
+        if sql_node is None:
+            return True
+        sql_str = _extract_constant_str(sql_node)
+        if sql_str is None:
+            return True
+        return not _is_readonly_sql(sql_str)
+
+    # 5) HTTP mutations via ``urllib.request``, ``requests``, ``httpx``,
+    #    ``http.client``, ``aiohttp``, or ``urllib3`` clients.
+    if dotted in {"urllib.request.urlopen", "urlopen"}:
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        if len(call.args) >= 2 and not _is_constant_none(call.args[1]):
+            return True
+        data_kw = _get_call_keyword(call, "data")
+        if data_kw is not None and not _is_constant_none(data_kw):
+            return True
+        return False
+
+    if dotted in {"urllib.request.Request", "Request"}:
+        if has_kw_unpack or has_arg_unpack:
+            return True
+        if len(call.args) >= 2 and not _is_constant_none(call.args[1]):
+            return True
+        data_kw = _get_call_keyword(call, "data")
+        if data_kw is not None and not _is_constant_none(data_kw):
+            return True
+        method_kw = _get_call_keyword(call, "method")
+        if method_kw is not None:
+            method_str = _extract_constant_str(method_kw)
+            if method_str is None or method_str.strip().upper() not in _HTTP_READONLY_METHODS:
+                return True
+        return False
+
+    has_http_kwarg = any(kw.arg in _EVAL_HTTP_CALL_KWARGS for kw in call.keywords)
+    if dotted in {"requests.request", "httpx.request", "urllib3.request"} or (
+        attr in {"request", "putrequest"}
+        and isinstance(call.func, ast.Attribute)
+        and (
+            _is_http_client_receiver(
+                call.func.value, http_clients, module_aliases, symbol_aliases, dotted
+            )
+            or has_http_kwarg
+            or (len(call.args) >= 2 and _looks_like_http_url_node(call.args[1]))
+        )
+    ):
+        method_node = call.args[0] if call.args else _get_call_keyword(call, "method")
+        if method_node is None:
+            return True
+        method_str = _extract_constant_str(method_node)
+        return method_str is None or method_str.strip().upper() not in _HTTP_READONLY_METHODS
+
+    if attr in {"post", "put", "patch", "delete"} and isinstance(call.func, ast.Attribute):
+        if _is_http_client_receiver(
+            call.func.value, http_clients, module_aliases, symbol_aliases, dotted
+        ):
+            return True
+        if has_http_kwarg:
+            return True
+        url_node = call.args[0] if call.args else _get_call_keyword(call, "url")
+        if url_node is not None and _looks_like_http_url_node(url_node):
+            return True
+
+    # 6) General mutating file/save/export/archive/DB methods.
+    if attr in _EVAL_MUTATING_METHODS:
+        if dotted in _EVAL_NON_MUTATING_WRITE_CALLS:
+            return False
+        return True
+
+    return False
+
+
+def _is_mutating_eval_code(code: str) -> bool:
+    """Return True when ``eval`` code shows state-changing operations.
+
+    Uses ``ast.parse`` so comments, string literals, bare ``str.replace(...)``,
+    and read-only SQL ``SELECT``/``EXPLAIN``/query-``PRAGMA``/``WITH ... SELECT``
+    queries never inflate ``mutation_count``, falling back to a narrowed regex
+    only on syntax/parse errors.
+    """
+    stripped = code.strip()
+    if not stripped:
+        return False
+    try:
+        tree = ast.parse(stripped)
+    except (SyntaxError, ValueError):
+        return _EVAL_MUTATING_FALLBACK_RE.search(stripped) is not None
+    module_aliases, symbol_aliases = _collect_eval_imports(tree)
+    http_clients = _collect_eval_http_clients(tree, module_aliases, symbol_aliases)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_mutating_eval_call(
+            node, module_aliases, symbol_aliases, http_clients
+        ):
+            return True
+    return False
+
+
+def _is_readonly_desktop_actions(arguments: Mapping[str, Any]) -> bool:
+    """Return True when ``arguments['actions']`` is a non-empty batch of read-only GUI ops."""
+    actions = arguments.get("actions")
+    if not isinstance(actions, Sequence) or isinstance(actions, (str, bytes, bytearray)):
+        return False
+    if not actions:
+        return False
+    for entry in actions:
+        if not isinstance(entry, Mapping):
+            return False
+        action_type = entry.get("type")
+        if not isinstance(action_type, str):
+            return False
+        if action_type.strip().lower() not in _READ_ONLY_DESKTOP_ACTION_TYPES:
+            return False
+    return True
+
+
+def _is_localhost_url(url: str) -> bool:
+    """Return True when ``url`` targets loopback (localhost / 127.0.0.1 / ::1)."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    return (parsed.hostname or "").strip().lower() in _LOOPBACK_URL_HOSTS
+
+
+def _extract_urls_from_text(text: str, *, limit: int = MAX_REFERENCED_URLS) -> list[str]:
+    """Extract candidate HTTP(S) URLs from command, code, or tool arguments."""
+    if not text or "http" not in text.lower():
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _HTTP_URL_RE.finditer(text):
+        raw = match.group(0).rstrip(".,;:!?")
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        found.append(raw)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _clean_path_candidate(raw: str) -> str | None:
+    """Validate and clean one shell/eval path token against basic noise filters."""
+    cleaned = (raw or "").strip().strip("\"'")
+    if not cleaned:
+        return None
+    if cleaned.startswith("-") or cleaned.startswith("$"):
+        return None
+    if any(ch in cleaned for ch in "*?[]\n\r\x00`") or "://" in cleaned or "$(" in cleaned:
+        return None
+    suffix = Path(cleaned).suffix.lower()
+    if not suffix or suffix not in _TRACKABLE_PATH_EXTENSIONS:
+        return None
+    if cleaned.lower() == suffix:
+        return None
+    if _has_skipped_path_segment(cleaned):
+        return None
+    return cleaned
+
+
+def _is_non_gui_app_invocation(base: str, rest_args: Sequence[str]) -> bool:
+    """Return True when flags turn a GUI desktop binary into a headless/batch CLI call."""
+    lowered_args = [w.lower() for w in rest_args]
+    flag_set = set(lowered_args)
+    if flag_set & _NON_GUI_APP_FLAGS:
+        return True
+    if any(arg.startswith(_NON_GUI_APP_FLAG_PREFIXES) for arg in lowered_args):
+        return True
+    if base == "blender" and (flag_set & _BLENDER_NON_GUI_FLAGS):
+        return True
+    if base == "gimp":
+        if flag_set & _GIMP_NON_GUI_FLAGS:
+            return True
+        # Combined short flags such as ``gimp -idf`` or ``gimp -ib``.
+        if any(
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and len(arg) > 2
+            and any(ch in arg[1:] for ch in ("i", "b"))
+            for arg in lowered_args
+        ):
+            return True
+    if base == "inkscape":
+        if flag_set & _INKSCAPE_NON_GUI_FLAGS:
+            return True
+        if any(arg.startswith(_INKSCAPE_NON_GUI_PREFIXES) for arg in lowered_args):
+            return True
+    if base == "code" and (flag_set & _CODE_NON_GUI_FLAGS):
+        return True
+    return False
+
+
+def _detect_gui_app_launch(command: str) -> bool:
+    """Return True when ``command`` launches a common interactive GUI desktop app."""
+    stripped = (command or "").strip()
+    if not stripped:
+        return False
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        tokens = [_ShellToken(part) for part in stripped.split()]
+    for segment in _split_shell_segments(tokens):
+        words, _ = _extract_segment_words_and_check_redirects(segment)
+        idx = 0
+        while idx < len(words):
+            tok = words[idx]
+            if _SHELL_ENV_ASSIGN_RE.match(tok):
+                idx += 1
+                continue
+            base = os.path.basename(tok).lower()
+            if base in _LAUNCHER_WRAPPER_BINS:
+                idx += 1
+                value_flags = _WRAPPER_VALUE_FLAGS.get(base, frozenset())
+                while idx < len(words):
+                    w = words[idx]
+                    if w == "--":
+                        idx += 1
+                        break
+                    if base == "env" and _SHELL_ENV_ASSIGN_RE.match(w):
+                        idx += 1
+                        continue
+                    if w in value_flags:
+                        idx += 2
+                        continue
+                    if w.startswith("-"):
+                        idx += 1
+                        continue
+                    break
+                if base == "timeout" and idx < len(words):
+                    idx += 1  # skip duration argument (e.g. ``10`` or ``30s``)
+                continue
+            if base in _GUI_APP_LAUNCH_BINS:
+                if _is_non_gui_app_invocation(base, words[idx + 1 :]):
+                    break
+                return True
+            break
+    return False
+
+
+def _extract_quoted_paths_from_code(
+    code: str, *, limit: int = _MAX_EXTRACTED_PATHS_PER_CALL
+) -> list[tuple[str, bool]]:
+    """Extract up to ``limit`` quoted path candidates and write-sink hints from code."""
+    results: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for match in _QUOTED_PATH_RE.finditer(code):
+        candidate = _clean_path_candidate(match.group(1))
+        if candidate is None or candidate in seen:
+            continue
+        before = code[max(0, match.start() - 60) : match.start()]
+        after = code[match.end() : min(len(code), match.end() + 48)]
+        looks_write = bool(
+            _EVAL_WRITE_BEFORE_RE.search(before) or _EVAL_WRITE_AFTER_RE.search(after)
+        )
+        seen.add(candidate)
+        results.append((candidate, looks_write))
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _extract_bash_path_candidates(
+    command: str, *, limit: int = _MAX_EXTRACTED_PATHS_PER_CALL
+) -> list[tuple[str, bool]]:
+    """Extract up to ``limit`` ``(raw_path, is_write_target)`` pairs from a shell command."""
+    candidates: list[tuple[str, bool]] = []
+    seen_index: dict[str, int] = {}
+
+    def _add(raw: str, is_write: bool) -> None:
+        cleaned = _clean_path_candidate(raw)
+        if cleaned is None:
+            return
+        if cleaned in seen_index:
+            if is_write:
+                candidates[seen_index[cleaned]] = (cleaned, True)
+            return
+        if len(candidates) >= limit:
+            return
+        seen_index[cleaned] = len(candidates)
+        candidates.append((cleaned, is_write))
+
+    try:
+        tokens = _tokenize_shell(command)
+    except ValueError:
+        for part in command.split():
+            if len(candidates) >= limit:
+                break
+            _add(part, False)
+        for path_str, looks_write in _extract_quoted_paths_from_code(command, limit=limit):
+            if len(candidates) >= limit:
+                break
+            _add(path_str, looks_write)
+        return candidates
+
+    for segment in _split_shell_segments(tokens):
+        if len(candidates) >= limit:
+            break
+        # Determine the leading command binary in this segment.
+        cmd_bin = ""
+        cmd_idx = -1
+        for i, tok in enumerate(segment):
+            if tok.is_op:
+                break
+            if _SHELL_ENV_ASSIGN_RE.match(tok.value):
+                continue
+            cmd_bin = os.path.basename(tok.value).lower()
+            cmd_idx = i
+            break
+
+        # Collect non-flag positional indices for cp/mv/tee/ffmpeg output heuristics.
+        positionals: list[int] = []
+        has_target_dir_flag = False
+        idx = cmd_idx + 1 if cmd_idx >= 0 else 0
+        seg_len = len(segment)
+        skip_next = False
+        while idx < seg_len:
+            tok = segment[idx]
+            if skip_next:
+                skip_next = False
+                idx += 1
+                continue
+            if tok.is_op and tok.value in _SHELL_REDIRECT_OPS:
+                if idx + 1 < seg_len and not segment[idx + 1].is_op:
+                    target = segment[idx + 1].value
+                    if target not in _BENIGN_REDIRECT_TARGETS:
+                        _add(target, True)
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            if tok.is_op and tok.value in {"<", "<<", "<<<"}:
+                if idx + 1 < seg_len and not segment[idx + 1].is_op and tok.value == "<":
+                    _add(segment[idx + 1].value, False)
+                idx += 2
+                continue
+            if tok.is_op:
+                idx += 1
+                continue
+
+            val = tok.value
+            if val in _SHELL_OUTPUT_FLAGS:
+                is_readonly_dash_o = (val == "-o" and cmd_bin in _NON_OUTPUT_DASH_O_BINS) or (
+                    cmd_bin in _READ_ONLY_SHELL_BINS
+                )
+                if is_readonly_dash_o:
+                    idx += 1
+                    continue
+                if idx + 1 < seg_len and not segment[idx + 1].is_op:
+                    _add(segment[idx + 1].value, True)
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            if val.startswith(("--output=", "--out=")):
+                if cmd_bin not in _READ_ONLY_SHELL_BINS and cmd_bin not in _NON_OUTPUT_DASH_O_BINS:
+                    _add(val.split("=", 1)[1], True)
+                idx += 1
+                continue
+            if cmd_bin in _SHELL_COPY_MOVE_BINS and (
+                val in {"-t", "--target-directory"} or val.startswith("--target-directory=")
+            ):
+                has_target_dir_flag = True
+                if val in {"-t", "--target-directory"}:
+                    skip_next = True
+                idx += 1
+                continue
+            if cmd_bin in _SHELL_FFMPEG_BINS and val == "-i":
+                if idx + 1 < seg_len and not segment[idx + 1].is_op:
+                    _add(segment[idx + 1].value, False)
+                    idx += 2
+                    continue
+            if val.startswith("-"):
+                idx += 1
+                continue
+
+            positionals.append(idx)
+            # Inline script snippets (e.g. ``python3 -c "open('data.csv')"``).
+            if any(ch in val for ch in ("'", '"', "\n")):
+                for qpath, _looks_write in _extract_quoted_paths_from_code(
+                    val, limit=max(1, limit - len(candidates))
+                ):
+                    _add(qpath, False)
+            idx += 1
+
+        # Classify positional tokens by command semantics.
+        for pos_rank, tok_i in enumerate(positionals):
+            if len(candidates) >= limit:
+                break
+            val = segment[tok_i].value
+            is_last = pos_rank == len(positionals) - 1
+            is_write = False
+            if (
+                cmd_bin in _SHELL_COPY_MOVE_BINS
+                and len(positionals) >= 2
+                and not has_target_dir_flag
+            ):
+                is_write = is_last
+            elif cmd_bin == "tee":
+                is_write = True
+            elif cmd_bin in _SHELL_FFMPEG_BINS and is_last:
+                is_write = True
+            _add(val, is_write)
+
+    # Also scan heredoc bodies (e.g. ``python3 <<'PY' ... PY``) for quoted paths.
+    if "<<" in command and len(candidates) < limit:
+        for qpath, _looks_write in _extract_quoted_paths_from_code(
+            command, limit=max(1, limit - len(candidates))
+        ):
+            _add(qpath, False)
+
+    return candidates
+
+
+def _extract_exit_status(result_text: str, is_error: bool) -> str:
+    match = _EXIT_CODE_RE.search(result_text or "")
+    if match is not None:
+        code = next((group for group in match.groups() if group is not None), None)
+        if code is not None:
+            return code
+    return "error" if is_error else "0"
+
+
+def _find_git_root(cwd: Path) -> Path | None:
+    """Locate enclosing ``.git`` without spawning any subprocess."""
+    try:
+        current = cwd.resolve()
+    except OSError:
+        return None
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def _run_git(cwd: Path, args: Sequence[str], *, timeout_s: float) -> str | None:
+    """Run one bounded, non-interactive git read command, returning stdout or None."""
+    if timeout_s <= 0.05:
+        return None
+    env = {
+        key: val
+        for key, val in os.environ.items()
+        if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = "/bin/false"
+    try:
+        completed = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+_GIT_BRACE_RENAME_RE = re.compile(
+    r"^(?P<prefix>[^{]*)\{(?P<old>[^{}]*)\s+=>\s+(?P<new>[^{}]*)\}(?P<suffix>.*)$"
+)
+
+
+def _expand_git_stat_paths(path_part: str) -> tuple[str, ...]:
+    """Expand ``git diff --stat`` path specs (including ``a => b`` and ``{a => b}`` renames)."""
+    cleaned = path_part.strip()
+    if not cleaned:
+        return ()
+
+    def _norm(p: str) -> str:
+        s = p.strip().strip('"').strip("'")
+        while "//" in s:
+            s = s.replace("//", "/")
+        return s.strip("/") if s.startswith("/") and not path_part.startswith("/") else s
+
+    m = _GIT_BRACE_RENAME_RE.match(cleaned)
+    if m is not None:
+        prefix = m.group("prefix")
+        suffix = m.group("suffix")
+        old_p = _norm(f"{prefix}{m.group('old')}{suffix}")
+        new_p = _norm(f"{prefix}{m.group('new')}{suffix}")
+        return tuple(p for p in (old_p, new_p) if p)
+    if " => " in cleaned:
+        old_raw, new_raw = cleaned.split(" => ", 1)
+        old_p = _norm(old_raw)
+        new_p = _norm(new_raw)
+        return tuple(p for p in (old_p, new_p) if p)
+    normed = _norm(cleaned)
+    return (normed,) if normed else ()
+
+
+def _collect_git_diff_stat(
+    cwd: Path,
+    *,
+    git_root: Path,
+    git_start_head: str | None = None,
+    timeout_s: float = DEFAULT_GIT_DIFF_STAT_TIMEOUT_S,
+    secrets: Sequence[str] = (),
+    max_chars: int = MAX_GIT_DIFF_STAT_CHARS,
+) -> str | None:
+    """Collect a bounded, secret-scrubbed ``git diff --stat`` summary (<= ``max_chars``)."""
+    bounded_timeout = min(DEFAULT_GIT_DIFF_STAT_TIMEOUT_S, max(0.0, float(timeout_s)))
+    if bounded_timeout <= 0.05 or max_chars <= 0:
+        return None
+    raw: str | None = None
+    if git_start_head and git_start_head.strip():
+        raw = _run_git(
+            cwd,
+            ("diff", "--stat", git_start_head.strip()),
+            timeout_s=bounded_timeout,
+        )
+    if raw is None:
+        raw = _run_git(cwd, ("diff", "--stat", "HEAD"), timeout_s=bounded_timeout)
+    if raw is None:
+        raw = _run_git(cwd, ("diff", "--stat"), timeout_s=bounded_timeout)
+    if not raw or not raw.strip():
+        return None
+
+    safe_lines: list[str] = []
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if "|" in stripped:
+            path_part = stripped.split("|", 1)[0].strip()
+            candidates = _expand_git_stat_paths(path_part)
+            if not candidates or any(
+                _has_skipped_path_segment(cand)
+                or _is_sensitive_candidate(str(git_root / cand), cwd)
+                or _is_sensitive_path(cand)
+                for cand in candidates
+            ):
+                continue
+        safe_lines.append(scrub_secrets(stripped, secrets))
+    if not safe_lines:
+        return None
+    joined = "\n".join(safe_lines)
+    if len(joined) <= max_chars:
+        return joined
+    return _truncate_command_summary(joined, max_chars)
+
+
+def _parse_git_status_porcelain_z(raw: str) -> list[str]:
+    """Parse ``git status --porcelain -z`` into clean workspace-relative paths."""
+    paths: list[str] = []
+    tokens = raw.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        path_str = entry[3:]
+        # Renames/copies emit ``XY new\0old\0``; consume the old path token.
+        if "R" in status or "C" in status:
+            if idx < len(tokens):
+                idx += 1
+        cleaned = path_str.strip()
+        if cleaned:
+            paths.append(cleaned)
+    return paths
+
+
+class ExecutionArtifactLedger:
+    """Per-turn deterministic tracker of reads, mutations, git state, and commands."""
+
+    def __init__(
+        self,
+        *,
+        cwd: Path | str | None = None,
+        secrets: Sequence[str] = (),
+        turn_start_ns: int | None = None,
+        baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+        initial_fingerprints: Mapping[str, StructuralFingerprint] | None = None,
+        git_start_head: str | None = None,
+        scratchpad_dir: Path | str | None = None,
+        initial_backups: Mapping[str, Path] | None = None,
+    ) -> None:
+        self._cwd: Path | None = Path(cwd) if cwd is not None else None
+        self._secrets: tuple[str, ...] = tuple(secrets)
+        self._turn_start_ns: int = (
+            int(turn_start_ns) if turn_start_ns is not None else time.time_ns()
+        )
+        # Preserve recency via insertion-ordered dicts (pop + reinsert on reuse).
+        self._primary_source_reads: dict[str, None] = {}
+        self._other_source_reads: dict[str, None] = {}
+        self._mutated_files: dict[str, None] = {}
+        # Mutated files tracked directly from explicit tool executions (write/edit/
+        # bash/eval), excluding passive turn-end filesystem/git delta scans.
+        self._explicit_mutated_files: dict[str, None] = {}
+        self._mutating_commands: deque[_StoredCommandEntry] = deque(maxlen=MAX_MUTATING_COMMANDS)
+        self._referenced_urls: dict[str, None] = {}
+        self._guardrail_blocks: list[_StoredGuardrailBlock] = []
+        self._git_pushed_refs: dict[str, None] = {}
+        self._git_activity: GitActivitySnapshot | None = None
+        self._git_start_head: str | None = (
+            git_start_head.strip()
+            if isinstance(git_start_head, str) and git_start_head.strip()
+            else None
+        )
+        self._has_git_write_activity: bool = False
+        self._baseline_stats: dict[str, tuple[int, int]] = (
+            dict(baseline_stats) if baseline_stats else {}
+        )
+        self._pre_mutation_fingerprints: dict[str, StructuralFingerprint] = (
+            dict(initial_fingerprints) if initial_fingerprints else {}
+        )
+        self._backup_dir: Path | None = (
+            Path(scratchpad_dir).expanduser() / PRE_MUTATION_BACKUP_DIRNAME
+            if scratchpad_dir is not None and str(scratchpad_dir).strip()
+            else None
+        )
+        self._pre_mutation_backups: dict[str, Path] = {}
+        if initial_backups:
+            for raw_key, backup_path in initial_backups.items():
+                if len(self._pre_mutation_backups) >= PRE_MUTATION_BACKUP_MAX_COUNT:
+                    break
+                canon = _canonical_backup_key(raw_key)
+                self._pre_mutation_backups[canon] = Path(backup_path)
+        self._file_mutation_count: int = 0
+        self._gui_tool_calls: int = 0
+        self._gui_mutation_count: int = 0
+        self._has_gui_app_launch: bool = False
+        self._has_localhost_url: bool = False
+        self._post_mutation_read_checks: int = 0
+        # Monotonic tool-execution sequence, last image-inspection timestamp,
+        # and per-path explicit mutation/direct-write sequences for Step 2.30.
+        self._step_seq: int = 0
+        self._last_image_inspection_seq: int = 0
+        self._last_image_inspection_ns: int = 0
+        self._mutated_file_seqs: dict[str, int] = {}
+        self._explicit_write_file_seqs: dict[str, int] = {}
+        self._mutated_file_mtimes: dict[str, int] = {}
+
+    @staticmethod
+    def is_ephemeral_or_lock_filename(name: str) -> bool:
+        """Return True for dot-prefixed, Office lock, autosave, or temp/swap filenames."""
+        return _is_ephemeral_or_lock_filename(name)
+
+    @staticmethod
+    def is_xdg_template_path(rel_path: str) -> bool:
+        """Return True when ``rel_path`` sits under the XDG ``Templates/`` stub directory."""
+        return _is_xdg_template_path(rel_path)
+
+    def set_workspace_baseline(
+        self,
+        baseline_stats: Mapping[str, tuple[int, int]],
+        initial_fingerprints: Mapping[str, StructuralFingerprint] | None = None,
+        *,
+        git_start_head: str | None = None,
+        initial_backups: Mapping[str, Path] | None = None,
+    ) -> None:
+        """Attach a turn-start workspace baseline without overwriting prior fingerprints."""
+        self._baseline_stats = dict(baseline_stats)
+        if initial_fingerprints:
+            for rel_path, fp in initial_fingerprints.items():
+                if (
+                    rel_path not in self._pre_mutation_fingerprints
+                    and len(self._pre_mutation_fingerprints) < MAX_PRE_MUTATION_FINGERPRINTS
+                ):
+                    self._pre_mutation_fingerprints[rel_path] = fp
+        if initial_backups:
+            for raw_key, backup_path in initial_backups.items():
+                canon = _canonical_backup_key(raw_key)
+                if (
+                    canon not in self._pre_mutation_backups
+                    and len(self._pre_mutation_backups) < PRE_MUTATION_BACKUP_MAX_COUNT
+                ):
+                    self._pre_mutation_backups[canon] = Path(backup_path)
+        if isinstance(git_start_head, str) and git_start_head.strip():
+            self._git_start_head = git_start_head.strip()
+
+    def clear_backups(self) -> None:
+        """Remove any per-turn pre-mutation OOXML backups without dropping telemetry."""
+        cleanup_pre_mutation_backups(self._backup_dir)
+        self._pre_mutation_backups.clear()
+
+    def clear(self) -> None:
+        """Reset tracked turn artifacts and remove any per-turn pre-mutation backups."""
+        self.clear_backups()
+        self._pre_mutation_fingerprints.clear()
+        self._baseline_stats.clear()
+        self._primary_source_reads.clear()
+        self._other_source_reads.clear()
+        self._mutated_files.clear()
+        self._explicit_mutated_files.clear()
+        self._mutating_commands.clear()
+        self._referenced_urls.clear()
+        self._guardrail_blocks.clear()
+        self._git_pushed_refs.clear()
+        self._git_activity = None
+        self._has_git_write_activity = False
+        self._file_mutation_count = 0
+        self._gui_tool_calls = 0
+        self._gui_mutation_count = 0
+        self._has_gui_app_launch = False
+        self._has_localhost_url = False
+        self._post_mutation_read_checks = 0
+        self._step_seq = 0
+        self._last_image_inspection_seq = 0
+        self._last_image_inspection_ns = 0
+        self._mutated_file_seqs.clear()
+        self._explicit_write_file_seqs.clear()
+        self._mutated_file_mtimes.clear()
+
+    def capture_pre_mutation_fingerprint(
+        self, raw_path: str | Path
+    ) -> StructuralFingerprint | None:
+        """Lazily capture a pre-mutation :class:`StructuralFingerprint` for ``raw_path``.
+
+        No-ops if the file is unsupported, already fingerprinted, already marked
+        mutated in this turn, missing, or once the per-turn cap is reached.
+        """
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            return None
+        normalized = _normalize_path_str(raw_str, self._cwd)
+        if not normalized:
+            return None
+        cleaned = scrub_secrets(normalized, self._secrets).strip()
+        if not cleaned:
+            return None
+        existing = self._pre_mutation_fingerprints.get(cleaned)
+        if existing is not None:
+            return existing
+        if cleaned in self._mutated_files:
+            return None
+        if len(self._pre_mutation_fingerprints) >= MAX_PRE_MUTATION_FINGERPRINTS:
+            return None
+        if Path(cleaned).suffix.lower() not in STRUCTURAL_FINGERPRINT_EXTENSIONS:
+            return None
+        try:
+            expanded = Path(raw_str).expanduser()
+            disk_path = (
+                expanded
+                if expanded.is_absolute()
+                else ((self._cwd / expanded) if self._cwd is not None else expanded)
+            )
+            if not disk_path.is_file():
+                return None
+            # Never fingerprint or re-back-up files already residing inside a
+            # pre-mutation backup directory (e.g. when a session inspects its
+            # own backup copy during Step 2.25 remediation).
+            real_disk_path = Path(os.path.realpath(str(disk_path)))
+            if PRE_MUTATION_BACKUP_DIRNAME in real_disk_path.parts:
+                return None
+            if self._backup_dir is not None:
+                real_backup_root = Path(os.path.realpath(str(self._backup_dir)))
+                try:
+                    real_disk_path.relative_to(real_backup_root)
+                    return None
+                except ValueError:
+                    pass
+        except OSError:
+            return None
+        fp = capture_structural_fingerprint(disk_path)
+        if fp is not None:
+            self._pre_mutation_fingerprints[cleaned] = fp
+            _maybe_copy_pre_mutation_backup(
+                disk_path,
+                self._backup_dir,
+                self._pre_mutation_backups,
+            )
+        return fp
+
+    @property
+    def file_mutation_count(self) -> int:
+        """Non-GUI state-changing executions (file edits, mutating bash/eval, services)."""
+        return self._file_mutation_count
+
+    @property
+    def mutation_count(self) -> int:
+        return self._file_mutation_count + self._gui_mutation_count
+
+    @property
+    def gui_tool_calls(self) -> int:
+        """Total desktop/GUI/browser tool executions observed in this turn."""
+        return self._gui_tool_calls
+
+    @property
+    def gui_mutation_count(self) -> int:
+        """State-changing desktop/GUI/browser tool executions observed in this turn."""
+        return self._gui_mutation_count
+
+    @property
+    def has_gui_app_launch(self) -> bool:
+        """True when a shell or service command launched an interactive GUI app."""
+        return self._has_gui_app_launch
+
+    @property
+    def has_localhost_url(self) -> bool:
+        """True when any recorded HTTP(S) URL targeted localhost / 127.0.0.1 / ::1."""
+        return self._has_localhost_url
+
+    @property
+    def post_mutation_read_checks(self) -> int:
+        """Successful read/inspection checks executed after at least one mutation."""
+        return self._post_mutation_read_checks
+
+    @property
+    def step_seq(self) -> int:
+        """Monotonic count of recorded tool executions in this turn."""
+        return self._step_seq
+
+    @property
+    def last_image_inspection_seq(self) -> int:
+        """Step sequence of the most recent non-error tool execution with image content."""
+        return self._last_image_inspection_seq
+
+    @property
+    def last_image_inspection_ns(self) -> int:
+        """Wall-clock timestamp (ns) of the most recent non-error image-returning tool call."""
+        return self._last_image_inspection_ns
+
+    @property
+    def mutated_file_seqs(self) -> dict[str, int]:
+        """Read-only copy of per-path step sequences for explicitly mutated files."""
+        return dict(self._mutated_file_seqs)
+
+    @property
+    def explicit_write_file_seqs(self) -> dict[str, int]:
+        """Read-only copy of per-path step sequences for direct write tools/sinks.
+
+        Updated only on non-error explicit file-mutation tools (``write``,
+        ``edit``, ``generate_image``, etc.) and direct ``bash``/``eval`` write
+        targets, never on conservative read-only script invocations referencing
+        an already-tracked file. Used by Step 2.30 to defeat 1s-coarse-mtime /
+        same-tick races without false-positiving on ``python verify.py`` runs.
+        """
+        return dict(self._explicit_write_file_seqs)
+
+    @property
+    def referenced_urls(self) -> tuple[str, ...]:
+        """Up to 8 unique scrubbed HTTP(S) URLs referenced during this turn."""
+        return tuple(self._referenced_urls.keys())[:MAX_REFERENCED_URLS]
+
+    @property
+    def guardrail_blocks(self) -> list[str]:
+        """Up to 4 secret-scrubbed guardrail block summaries encountered in this turn."""
+        rendered: list[str] = []
+        for entry in self._guardrail_blocks[:MAX_GUARDRAIL_BLOCKS]:
+            rendered.append(self._format_guardrail_block(entry, self._secrets))
+        return rendered
+
+    @staticmethod
+    def _scrub_embedded_urls(text: str, secrets: Sequence[str]) -> str:
+        """Scrub embedded HTTP(S) URLs (including short query params) inside free text."""
+        if not text or "http" not in text.lower():
+            return text
+        return _HTTP_URL_RE.sub(lambda m: scrub_url(m.group(0), secrets), text)
+
+    def _format_guardrail_block(self, entry: _StoredGuardrailBlock, secrets: Sequence[str]) -> str:
+        clean_rule = scrub_secrets(_collapse_ws(entry.rule), secrets).strip() or "guardrail"
+        scrubbed_target = scrub_secrets(
+            self._scrub_embedded_urls(_collapse_ws(entry.raw_target), secrets),
+            secrets,
+        ).strip()
+        clean_target = _truncate_command_summary(scrubbed_target, 140)
+        return f"[{clean_rule}] {clean_target}" if clean_target else f"[{clean_rule}]"
+
+    def record_guardrail_block(self, rule: str, target_summary: str = "") -> None:
+        """Record a triggered built-in guardrail block (capped at 4, secret-scrubbed)."""
+        clean_rule = scrub_secrets(_collapse_ws(str(rule or "")), self._secrets).strip()
+        if not clean_rule:
+            return
+        collapsed_target = _collapse_ws(str(target_summary or ""))
+        raw_target = scrub_secrets(
+            self._scrub_embedded_urls(collapsed_target, self._secrets),
+            self._secrets,
+        )[:_MAX_STORED_COMMAND_CHARS].strip()
+        entry = _StoredGuardrailBlock(rule=clean_rule, raw_target=raw_target)
+        if entry in self._guardrail_blocks:
+            return
+        if len(self._guardrail_blocks) >= MAX_GUARDRAIL_BLOCKS:
+            return
+        self._guardrail_blocks.append(entry)
+
+    @property
+    def source_files_read(self) -> tuple[str, ...]:
+        """Top 16 unique non-sensitive source files read, primary formats first."""
+        primary = list(self._primary_source_reads.keys())[-MAX_SOURCE_FILES_READ:]
+        remaining = MAX_SOURCE_FILES_READ - len(primary)
+        if remaining <= 0:
+            return tuple(primary)
+        others = list(self._other_source_reads.keys())[-remaining:]
+        return tuple(primary + others)
+
+    @property
+    def mutated_files(self) -> tuple[str, ...]:
+        return tuple(self._mutated_files.keys())
+
+    @property
+    def explicit_mutated_files(self) -> tuple[str, ...]:
+        """Mutated files recorded directly from tool executions (excluding passive delta scans)."""
+        return tuple(self._explicit_mutated_files.keys())
+
+    @property
+    def visual_deliverables(self) -> tuple[str, ...]:
+        return tuple(path for path in self._mutated_files if _is_visual_path(path))
+
+    @property
+    def mutating_commands(self) -> tuple[MutatingCommandEntry, ...]:
+        return tuple(
+            MutatingCommandEntry(
+                tool=entry.tool,
+                summary=_truncate_command_summary(
+                    scrub_secrets(entry.raw_summary, self._secrets),
+                    MAX_COMMAND_SUMMARY_CHARS,
+                ),
+                exit_status=entry.exit_status,
+            )
+            for entry in self._mutating_commands
+        )
+
+    @property
+    def git_pushed_refs(self) -> tuple[str, ...]:
+        return tuple(self._git_pushed_refs.keys())
+
+    @property
+    def git_activity(self) -> GitActivitySnapshot | None:
+        return self._git_activity
+
+    @property
+    def has_git_write_activity(self) -> bool:
+        """True when git add/commit/push or tracked git changes occurred in this turn."""
+        if self._has_git_write_activity or self._git_pushed_refs:
+            return True
+        if self._git_activity is not None and bool(
+            self._git_activity.commits
+            or self._git_activity.dirty_files
+            or self._git_activity.pushed_refs
+        ):
+            return True
+        return False
+
+    @property
+    def git_start_head(self) -> str | None:
+        """Turn-start git HEAD SHA when captured inside a git repository."""
+        return self._git_start_head
+
+    @property
+    def baseline_stats(self) -> dict[str, tuple[int, int]]:
+        """Read-only copy of turn-start ``rel_path -> (st_mtime_ns, st_size)`` baseline."""
+        return dict(self._baseline_stats)
+
+    @property
+    def pre_mutation_fingerprints(self) -> dict[str, StructuralFingerprint]:
+        """Read-only copy of captured pre-mutation structural fingerprints."""
+        return dict(self._pre_mutation_fingerprints)
+
+    @property
+    def pre_mutation_backups(self) -> dict[str, Path]:
+        """Read-only copy of canonical resolved path -> pristine pre-mutation OOXML backup."""
+        return dict(self._pre_mutation_backups)
+
+    def _add_source_read(
+        self,
+        raw_path: Any,
+        *,
+        require_file_like: bool = False,
+        force_primary: bool = False,
+        preserve_existing_order: bool = False,
+    ) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        if _has_skipped_path_segment(raw_path) or _is_sensitive_candidate(raw_path, self._cwd):
+            return
+        normalized = _normalize_path_str(raw_path, self._cwd)
+        if (
+            not normalized
+            or _has_skipped_path_segment(normalized)
+            or _is_sensitive_candidate(normalized, self._cwd)
+        ):
+            return
+        if require_file_like and not Path(normalized).suffix:
+            return
+        cleaned = scrub_secrets(normalized, self._secrets).strip()
+        if not cleaned:
+            return
+        if force_primary or _is_primary_source_path(cleaned):
+            if preserve_existing_order and cleaned in self._primary_source_reads:
+                return
+            self._primary_source_reads.pop(cleaned, None)
+            self._primary_source_reads[cleaned] = None
+            self._other_source_reads.pop(cleaned, None)
+        elif cleaned not in self._primary_source_reads:
+            if preserve_existing_order and cleaned in self._other_source_reads:
+                return
+            self._other_source_reads.pop(cleaned, None)
+            self._other_source_reads[cleaned] = None
+        if (
+            cleaned not in self._pre_mutation_fingerprints
+            and cleaned not in self._mutated_files
+            and Path(cleaned).suffix.lower() in STRUCTURAL_FINGERPRINT_EXTENSIONS
+        ):
+            self.capture_pre_mutation_fingerprint(raw_path)
+
+    def _add_mutated_file(
+        self,
+        raw_path: Any,
+        *,
+        secrets: Sequence[str] = (),
+        explicit: bool = False,
+        step_seq: int | None = None,
+        direct_write_seq: int | None = None,
+        mtime_ns: int | None = None,
+    ) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        if _has_skipped_path_segment(raw_path) or _is_sensitive_candidate(raw_path, self._cwd):
+            return
+        normalized = _normalize_path_str(raw_path, self._cwd)
+        if (
+            not normalized
+            or _has_skipped_path_segment(normalized)
+            or _is_sensitive_candidate(normalized, self._cwd)
+        ):
+            return
+        all_secrets = (*self._secrets, *secrets) if secrets else self._secrets
+        cleaned = scrub_secrets(normalized, all_secrets).strip()
+        if not cleaned:
+            return
+        self._mutated_files.pop(cleaned, None)
+        self._mutated_files[cleaned] = None
+        if explicit:
+            self._explicit_mutated_files.pop(cleaned, None)
+            self._explicit_mutated_files[cleaned] = None
+            if mtime_ns is None and step_seq is not None and step_seq > 0:
+                try:
+                    expanded = Path(raw_path).expanduser()
+                    disk_path = (
+                        expanded
+                        if expanded.is_absolute()
+                        else ((self._cwd / expanded) if self._cwd is not None else expanded)
+                    )
+                    st = disk_path.stat()
+                    if stat.S_ISREG(st.st_mode):
+                        mtime_ns = st.st_mtime_ns
+                except OSError:
+                    pass
+            if step_seq is not None and step_seq > 0:
+                self._mutated_file_seqs[cleaned] = step_seq
+            if direct_write_seq is not None and direct_write_seq > 0:
+                self._explicit_write_file_seqs[cleaned] = direct_write_seq
+            if mtime_ns is not None:
+                prev_mtime = self._mutated_file_mtimes.get(cleaned, -1)
+                if mtime_ns > prev_mtime:
+                    self._mutated_file_mtimes[cleaned] = mtime_ns
+
+    def _add_url(self, raw_url: Any) -> None:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return
+        scrubbed = scrub_url(raw_url, self._secrets).strip()
+        if not scrubbed or not scrubbed.lower().startswith(("http://", "https://")):
+            return
+        if _is_localhost_url(scrubbed):
+            self._has_localhost_url = True
+        if scrubbed in self._referenced_urls:
+            self._referenced_urls.pop(scrubbed, None)
+            self._referenced_urls[scrubbed] = None
+            return
+        if len(self._referenced_urls) >= MAX_REFERENCED_URLS:
+            oldest = next(iter(self._referenced_urls))
+            self._referenced_urls.pop(oldest, None)
+        self._referenced_urls[scrubbed] = None
+
+    def _record_extracted_path(
+        self,
+        raw_path: str,
+        *,
+        is_write_target: bool,
+        is_error: bool,
+        from_eval: bool = False,
+        is_mutating_call: bool = True,
+    ) -> None:
+        """Filter and classify one bash/eval path candidate as mutated or read."""
+        cleaned = _clean_path_candidate(raw_path)
+        if cleaned is None:
+            return
+        if _is_sensitive_candidate(cleaned, self._cwd):
+            return
+        normalized = _normalize_path_str(cleaned, self._cwd)
+        if (
+            not normalized
+            or _has_skipped_path_segment(normalized)
+            or _is_sensitive_candidate(normalized, self._cwd)
+        ):
+            return
+
+        exists_regular = False
+        mtime_ns: int | None = None
+        try:
+            expanded = Path(cleaned).expanduser()
+            disk_path = (
+                expanded
+                if expanded.is_absolute()
+                else ((self._cwd / expanded) if self._cwd is not None else expanded)
+            )
+            st = disk_path.stat()
+            if stat.S_ISREG(st.st_mode):
+                exists_regular = True
+                mtime_ns = st.st_mtime_ns
+        except OSError:
+            pass
+
+        modified_this_turn = (
+            exists_regular and mtime_ns is not None and mtime_ns >= self._turn_start_ns
+        )
+        if modified_this_turn or (
+            is_write_target and not is_error and (not from_eval or exists_regular)
+        ):
+            scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
+            # Only bump ``mutated_file_seqs`` on non-error steps that actually
+            # mutated this file: either this path is an explicit write target of
+            # a mutating call, or the file was modified this turn and either has
+            # not yet been recorded or its on-disk mtime strictly advanced during
+            # a mutating/write call. Read-only shell/eval inspections referencing
+            # an already-tracked file keep ``_mutated_file_mtimes`` fresh without
+            # bumping ``mutated_file_seqs`` (avoiding Step 2.30 false positives
+            # after an external GUI Ctrl+S save following visual inspection).
+            record_seq: int | None = None
+            direct_write_seq: int | None = None
+            if not is_error:
+                prev_mtime = self._mutated_file_mtimes.get(scrubbed_norm)
+                mtime_advanced = mtime_ns is not None and (
+                    prev_mtime is None or mtime_ns > prev_mtime
+                )
+                if is_write_target and is_mutating_call:
+                    record_seq = self._step_seq
+                    direct_write_seq = self._step_seq
+                elif modified_this_turn and (
+                    scrubbed_norm not in self._mutated_file_seqs
+                    or (mtime_advanced and (is_mutating_call or is_write_target))
+                ):
+                    record_seq = self._step_seq
+            self._add_mutated_file(
+                cleaned,
+                explicit=True,
+                step_seq=record_seq,
+                direct_write_seq=direct_write_seq,
+                mtime_ns=mtime_ns,
+            )
+            return
+
+        if is_error:
+            return
+        if from_eval and is_write_target:
+            # Non-existent write target in mock/dry eval code: do not invent a read.
+            return
+        scrubbed_norm = scrub_secrets(normalized, self._secrets).strip()
+        if scrubbed_norm in self._mutated_files:
+            return
+        if _is_primary_source_path(cleaned) or exists_regular:
+            self._add_source_read(
+                cleaned,
+                force_primary=True,
+                preserve_existing_order=True,
+            )
+
+    def _note_post_mutation_read_check(self, is_error: bool) -> None:
+        if not is_error and self.mutation_count > 0:
+            self._post_mutation_read_checks += 1
+
+    def record_tool_execution(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any] | None,
+        result_text: str = "",
+        is_error: bool = False,
+        *,
+        details: Mapping[str, Any] | None = None,
+        has_image_content: bool = False,
+    ) -> None:
+        """Record one completed tool execution into the ledger."""
+        name = (tool_name or "").strip().lower()
+        arguments = args if isinstance(args, Mapping) else {}
+        detail_map = details if isinstance(details, Mapping) else {}
+
+        if not name:
+            return
+
+        self._step_seq += 1
+        if not is_error and has_image_content:
+            self._last_image_inspection_seq = self._step_seq
+            self._last_image_inspection_ns = time.time_ns()
+
+        # 1) Read / grep source tracking (successful calls only).
+        if name in _READ_SOURCE_TOOLS:
+            if is_error:
+                return
+            self._note_post_mutation_read_check(is_error)
+            canonical = detail_map.get("path")
+            if isinstance(canonical, str) and canonical.strip():
+                self._add_source_read(canonical, require_file_like=(name == "grep"))
+                return
+            for key in ("path", "file_path"):
+                val = arguments.get(key)
+                if isinstance(val, str):
+                    self._add_source_read(val, require_file_like=(name == "grep"))
+            paths_val = arguments.get("paths")
+            if isinstance(paths_val, Sequence) and not isinstance(paths_val, (str, bytes)):
+                for item in paths_val:
+                    self._add_source_read(item, require_file_like=(name == "grep"))
+            return
+
+        # 2) Explicit file-mutation tools.
+        if name in _EXPLICIT_MUTATION_TOOLS:
+            if not is_error:
+                self._file_mutation_count += 1
+                canonical = detail_map.get("path")
+                if isinstance(canonical, str) and canonical.strip():
+                    self._add_mutated_file(
+                        canonical,
+                        explicit=True,
+                        step_seq=self._step_seq,
+                        direct_write_seq=self._step_seq,
+                    )
+                else:
+                    for key in ("path", "file_path", "output_path", "target_path", "destination"):
+                        val = arguments.get(key)
+                        if isinstance(val, str) and val.strip():
+                            self._add_mutated_file(
+                                val,
+                                explicit=True,
+                                step_seq=self._step_seq,
+                                direct_write_seq=self._step_seq,
+                            )
+            return
+
+        # 3) Shell execution (``bash`` / ``shell``).
+        if name in {"bash", "shell"}:
+            command = arguments.get("command") or arguments.get("cmd")
+            if not isinstance(command, str) or not command.strip():
+                return
+            if _detect_git_write_activity(command):
+                self._has_git_write_activity = True
+            if not is_error:
+                for ref in _extract_git_push_refs(command, self._secrets):
+                    self._git_pushed_refs.pop(ref, None)
+                    self._git_pushed_refs[ref] = None
+                if _detect_gui_app_launch(command):
+                    self._has_gui_app_launch = True
+                for url in _extract_urls_from_text(command):
+                    self._add_url(url)
+            is_mutating_cmd = _is_mutating_shell_command(command)
+            for candidate, is_write_target in _extract_bash_path_candidates(command):
+                self._record_extracted_path(
+                    candidate,
+                    is_write_target=(is_write_target and is_mutating_cmd),
+                    is_error=is_error,
+                    from_eval=False,
+                    is_mutating_call=is_mutating_cmd,
+                )
+            if is_mutating_cmd:
+                self._file_mutation_count += 1
+                stored = scrub_secrets(_collapse_ws(command), self._secrets)[
+                    :_MAX_STORED_COMMAND_CHARS
+                ]
+                self._mutating_commands.append(
+                    _StoredCommandEntry(
+                        tool="bash",
+                        raw_summary=stored,
+                        exit_status=_extract_exit_status(result_text, is_error),
+                    )
+                )
+            else:
+                self._note_post_mutation_read_check(is_error)
+            return
+
+        # 4) Python ``eval`` execution.
+        if name == "eval":
+            code = arguments.get("code") or arguments.get("script") or arguments.get("expression")
+            if not isinstance(code, str) or not code.strip():
+                return
+            if not is_error:
+                for url in _extract_urls_from_text(code):
+                    self._add_url(url)
+            is_mutating_eval = _is_mutating_eval_code(code)
+            for candidate, looks_write in _extract_quoted_paths_from_code(code):
+                self._record_extracted_path(
+                    candidate,
+                    is_write_target=looks_write,
+                    is_error=is_error,
+                    from_eval=True,
+                    is_mutating_call=is_mutating_eval,
+                )
+            if is_mutating_eval:
+                self._file_mutation_count += 1
+                stored = scrub_secrets(_collapse_ws(code), self._secrets)[
+                    :_MAX_STORED_COMMAND_CHARS
+                ]
+                self._mutating_commands.append(
+                    _StoredCommandEntry(
+                        tool="eval",
+                        raw_summary=stored,
+                        exit_status=_extract_exit_status(result_text, is_error),
+                    )
+                )
+            else:
+                self._note_post_mutation_read_check(is_error)
+            return
+
+        # 4b) Background service launcher (may start a GUI desktop app or local web app).
+        if name in {"start_service", "mcp__desktop_start_service", "desktop_start_service"}:
+            svc_cmd = arguments.get("command")
+            if isinstance(svc_cmd, str) and svc_cmd.strip() and not is_error:
+                if _detect_gui_app_launch(svc_cmd):
+                    self._has_gui_app_launch = True
+                for url in _extract_urls_from_text(svc_cmd):
+                    self._add_url(url)
+            if not is_error:
+                self._file_mutation_count += 1
+            return
+
+        # 5) GUI / desktop / browser action tools (checked before _PURE_READ_TOOLS so
+        # read-only desktop/browser observations still record GUI presence for
+        # ``frame:final_screen`` without inflating ``mutation_count``).
+        if name in {"browser", "computer"} or name.startswith(("mcp__desktop_", "desktop_")):
+            self._gui_tool_calls += 1
+            if name == "browser" and not is_error:
+                self._add_url(arguments.get("url"))
+            if name in _PURE_READ_TOOLS:
+                if name not in _NON_CHECK_READ_TOOLS:
+                    self._note_post_mutation_read_check(is_error)
+                return
+            action = str(arguments.get("action") or "").strip().lower()
+            if action and action in _READ_ONLY_BROWSER_ACTIONS:
+                self._note_post_mutation_read_check(is_error)
+                return
+            if (
+                not action
+                and (
+                    name in {"mcp__desktop_actions", "desktop_actions"}
+                    or name.endswith("__desktop_actions")
+                )
+                and _is_readonly_desktop_actions(arguments)
+            ):
+                self._note_post_mutation_read_check(is_error)
+                return
+            self._gui_mutation_count += 1
+            return
+
+        # 6) Pure read-only tools never count as mutations.
+        if name in _PURE_READ_TOOLS:
+            if not is_error and name in {"web_fetch", "web_read", "fetch"}:
+                self._add_url(arguments.get("url"))
+                urls_val = arguments.get("urls")
+                if isinstance(urls_val, Sequence) and not isinstance(urls_val, (str, bytes)):
+                    for item in urls_val:
+                        self._add_url(item)
+            if name not in _NON_CHECK_READ_TOOLS:
+                self._note_post_mutation_read_check(is_error)
+            return
+
+    def snapshot_workspace_delta(
+        self,
+        cwd: Path | str,
+        *,
+        turn_start_ns: int,
+        extra_roots: Sequence[Path | str] = (),
+        git_start_head: str | None = None,
+        secrets: Sequence[str] = (),
+        scan_budget_ms: float = DEFAULT_SCAN_BUDGET_MS,
+        max_dentries: int = DEFAULT_SCAN_MAX_DENTRIES,
+        git_timeout_s: float = DEFAULT_GIT_TIMEOUT_S,
+        baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+    ) -> WorkspaceDelta:
+        """Scan workspace mtime changes and git delta within strict time/dentry bounds."""
+        scan_start = time.monotonic()
+        scan_start_ns = time.time_ns()
+        upper_mtime_ns = scan_start_ns + _UPPER_MTIME_SLACK_NS
+        current_euid: int | None = None
+        if hasattr(os, "geteuid"):
+            current_euid = os.geteuid()
+        effective_baseline = baseline_stats if baseline_stats is not None else self._baseline_stats
+        effective_git_start_head = (
+            git_start_head if git_start_head is not None else self._git_start_head
+        )
+        if (
+            self._git_start_head is None
+            and isinstance(git_start_head, str)
+            and git_start_head.strip()
+        ):
+            self._git_start_head = git_start_head.strip()
+
+        cwd_path = Path(cwd).expanduser()
+        if self._cwd is None:
+            self._cwd = cwd_path
+
+        deadline = scan_start + max(0.01, float(scan_budget_ms) / 1000.0)
+        dentry_limit = max(1, int(max_dentries))
+        scanned = 0
+        truncated = False
+        discovered: list[str] = []
+
+        # Deduplicate scan roots so overlapping extra_roots are not walked twice.
+        roots: list[Path] = []
+        seen_real: set[str] = set()
+        for raw_root in (cwd_path, *(Path(r).expanduser() for r in extra_roots)):
+            try:
+                if not raw_root.is_dir():
+                    continue
+                real = str(raw_root.resolve())
+            except OSError:
+                continue
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+            roots.append(Path(real))
+
+        # Two-tier BFS: completely drain non-hidden user directories before
+        # descending into dot-directories (e.g. ``.config`` / ``.local``) so
+        # Deliverables in ``Desktop``/``Documents``/project trees are always
+        # discovered ahead of hidden runtime state.
+        user_dirs: deque[Path] = deque(roots)
+        dot_dirs: deque[Path] = deque()
+        visited_dirs: set[str] = set(seen_real)
+
+        while user_dirs or dot_dirs:
+            if time.monotonic() >= deadline or scanned >= dentry_limit:
+                truncated = True
+                break
+            current_dir = user_dirs.popleft() if user_dirs else dot_dirs.popleft()
+            try:
+                with os.scandir(current_dir) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > dentry_limit or time.monotonic() >= deadline:
+                            truncated = True
+                            break
+                        entry_name = entry.name
+                        if entry_name in SKIP_DIR_NAMES:
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                child_dir = Path(entry.path)
+                                if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
+                                    continue
+                                if entry_name == "Templates":
+                                    dir_norm = _normalize_path_str(entry.path, self._cwd)
+                                    if _is_xdg_template_path(dir_norm):
+                                        continue
+                                dir_key = str(child_dir)
+                                if dir_key not in visited_dirs:
+                                    visited_dirs.add(dir_key)
+                                    if entry_name.startswith("."):
+                                        dot_dirs.append(child_dir)
+                                    else:
+                                        user_dirs.append(child_dir)
+                            elif entry.is_file(follow_symlinks=False):
+                                if _is_ephemeral_or_lock_filename(entry_name):
+                                    continue
+                                st = entry.stat(follow_symlinks=False)
+                                if not (turn_start_ns <= st.st_mtime_ns <= upper_mtime_ns):
+                                    continue
+                                if (
+                                    current_euid is not None
+                                    and current_euid != 0
+                                    and st.st_uid != current_euid
+                                ):
+                                    continue
+                                if _is_sensitive_path(entry.path):
+                                    continue
+                                norm = _normalize_path_str(entry.path, self._cwd)
+                                if (
+                                    not norm
+                                    or _is_sensitive_path(norm)
+                                    or _is_xdg_template_path(norm)
+                                ):
+                                    continue
+                                stat_sig = (st.st_mtime_ns, st.st_size)
+                                if effective_baseline and (
+                                    effective_baseline.get(norm) == stat_sig
+                                    or effective_baseline.get(entry.path) == stat_sig
+                                ):
+                                    continue
+                                self._add_mutated_file(norm, secrets=secrets)
+                                discovered.append(norm)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+        # Fast git inspection (only when inside a git repo; zero subprocesses otherwise).
+        git_snapshot: GitActivitySnapshot | None = None
+        git_root = _find_git_root(cwd_path)
+        if git_root is not None:
+            git_deadline = time.monotonic() + max(0.1, float(git_timeout_s))
+            all_secrets = (*self._secrets, *secrets) if secrets else self._secrets
+
+            branch_raw = _run_git(
+                cwd_path,
+                ("rev-parse", "--abbrev-ref", "HEAD"),
+                timeout_s=git_deadline - time.monotonic(),
+            )
+            branch = scrub_secrets(branch_raw.strip(), all_secrets) if branch_raw else None
+
+            status_raw = _run_git(
+                cwd_path,
+                ("status", "--porcelain", "-z"),
+                timeout_s=git_deadline - time.monotonic(),
+            )
+            dirty_list: list[str] = []
+            if status_raw:
+                for rel_path in _parse_git_status_porcelain_z(status_raw):
+                    # Skip untracked directory stubs (``dir/``) and excluded vendor/cache/trash.
+                    if rel_path.endswith("/") or _has_skipped_path_segment(rel_path):
+                        continue
+                    full_candidate = git_root / rel_path
+                    if _is_sensitive_candidate(str(full_candidate), self._cwd):
+                        continue
+                    norm = _normalize_path_str(str(full_candidate), self._cwd)
+                    if (
+                        norm
+                        and not _is_sensitive_candidate(norm, self._cwd)
+                        and not _has_skipped_path_segment(norm)
+                    ):
+                        cleaned = scrub_secrets(norm, all_secrets)
+                        dirty_list.append(cleaned)
+                        self._add_mutated_file(cleaned, secrets=secrets)
+                        if cleaned not in discovered:
+                            discovered.append(cleaned)
+
+            commits_list: list[str] = []
+            if effective_git_start_head and effective_git_start_head.strip():
+                rev_range = f"{effective_git_start_head.strip()}..HEAD"
+                log_raw = _run_git(
+                    cwd_path,
+                    ("log", rev_range, "--oneline", f"-n{MAX_GIT_COMMITS}"),
+                    timeout_s=git_deadline - time.monotonic(),
+                )
+                if log_raw:
+                    for line in log_raw.splitlines():
+                        cleaned_line = scrub_secrets(line.strip(), all_secrets)
+                        if cleaned_line:
+                            commits_list.append(cleaned_line)
+                diff_names_raw = _run_git(
+                    cwd_path,
+                    ("diff", "--name-only", rev_range),
+                    timeout_s=git_deadline - time.monotonic(),
+                )
+                if diff_names_raw:
+                    for rel_path in diff_names_raw.splitlines():
+                        rel_path = rel_path.strip()
+                        if not rel_path or _has_skipped_path_segment(rel_path):
+                            continue
+                        full_candidate = git_root / rel_path
+                        if _is_sensitive_candidate(str(full_candidate), self._cwd):
+                            continue
+                        norm = _normalize_path_str(str(full_candidate), self._cwd)
+                        if (
+                            norm
+                            and not _is_sensitive_candidate(norm, self._cwd)
+                            and not _has_skipped_path_segment(norm)
+                        ):
+                            cleaned = scrub_secrets(norm, all_secrets)
+                            self._add_mutated_file(cleaned, secrets=secrets)
+                            if cleaned not in discovered:
+                                discovered.append(cleaned)
+
+            diff_stat = _collect_git_diff_stat(
+                cwd_path,
+                git_root=git_root,
+                git_start_head=effective_git_start_head,
+                timeout_s=min(DEFAULT_GIT_DIFF_STAT_TIMEOUT_S, git_deadline - time.monotonic()),
+                secrets=all_secrets,
+            )
+
+            git_snapshot = GitActivitySnapshot(
+                branch=branch,
+                commits=tuple(commits_list[:MAX_GIT_COMMITS]),
+                dirty_files=tuple(dirty_list[:MAX_GIT_DIRTY_FILES]),
+                pushed_refs=self.git_pushed_refs,
+                diff_stat=diff_stat,
+            )
+            self._git_activity = git_snapshot
+        elif self._git_pushed_refs:
+            git_snapshot = GitActivitySnapshot(pushed_refs=self.git_pushed_refs)
+            self._git_activity = git_snapshot
+
+        elapsed_ms = (time.monotonic() - scan_start) * 1000.0
+        return WorkspaceDelta(
+            discovered_files=tuple(discovered),
+            git=git_snapshot,
+            visual_deliverables=self.visual_deliverables,
+            scanned_dentries=scanned,
+            truncated=truncated,
+            elapsed_ms=round(elapsed_ms, 2),
+        )
+
+    def render_manifest(
+        self,
+        *,
+        max_chars: int = DEFAULT_MANIFEST_MAX_CHARS,
+        secrets: Sequence[str] = (),
+        todo_state: str | None = None,
+        open_browser_tabs: Sequence[Any] | None = None,
+    ) -> str:
+        """Render a compact, secret-scrubbed structured manifest strictly <= ``max_chars``."""
+        if max_chars <= 0:
+            return ""
+        all_secrets = (*self._secrets, *secrets) if secrets else self._secrets
+
+        def _clean(text: str) -> str:
+            return scrub_secrets(text, all_secrets)
+
+        def _format_path_with_size(path_str: str) -> str:
+            label = _clean(path_str)
+            try:
+                candidate = Path(path_str).expanduser()
+                if not candidate.is_absolute():
+                    if self._cwd is None:
+                        return label
+                    candidate = self._cwd / candidate
+                st = candidate.stat()
+                if stat.S_ISREG(st.st_mode):
+                    return f"{label} ({st.st_size} B)"
+            except OSError:
+                return label
+            return label
+
+        # Resolve git info once outside compaction passes so lazy ``git diff --stat``
+        # runs at most once (only when inside a git repo and not already captured).
+        resolved_git_info = self._git_activity
+        if resolved_git_info is None:
+            lazy_diff_stat: str | None = None
+            if self._cwd is not None:
+                git_root = _find_git_root(self._cwd)
+                if git_root is not None:
+                    lazy_diff_stat = _collect_git_diff_stat(
+                        self._cwd,
+                        git_root=git_root,
+                        timeout_s=DEFAULT_GIT_DIFF_STAT_TIMEOUT_S,
+                        secrets=all_secrets,
+                    )
+            if self._git_pushed_refs or lazy_diff_stat:
+                resolved_git_info = GitActivitySnapshot(
+                    pushed_refs=self.git_pushed_refs,
+                    diff_stat=lazy_diff_stat,
+                )
+
+        normalized_tabs: list[tuple[str, str, str]] = []
+        if open_browser_tabs:
+            for fallback_idx, tab in enumerate(open_browser_tabs):
+                if isinstance(tab, Mapping):
+                    raw_idx = tab.get("index", fallback_idx)
+                    raw_title = str(tab.get("title") or "").strip()
+                    raw_url = str(tab.get("url") or "").strip()
+                else:
+                    raw_idx = getattr(tab, "index", fallback_idx)
+                    raw_title = str(getattr(tab, "title", "") or "").strip()
+                    raw_url = str(getattr(tab, "url", "") or "").strip()
+                if _is_blank_browser_tab_url(raw_url):
+                    continue
+                safe_url = _truncate_command_summary(
+                    scrub_url(raw_url, all_secrets).strip(),
+                    MAX_TAB_URL_DISPLAY_CHARS,
+                )
+                if not safe_url:
+                    continue
+                safe_title = _truncate_command_summary(
+                    _clean(raw_title or "(untitled)"),
+                    MAX_TAB_TITLE_DISPLAY_CHARS,
+                )
+                normalized_tabs.append((str(raw_idx), safe_title, safe_url))
+                if len(normalized_tabs) >= MAX_OPEN_BROWSER_TABS:
+                    break
+
+        def _build_body(
+            *,
+            src_limit: int,
+            mut_limit: int,
+            vis_limit: int,
+            url_limit: int,
+            tab_limit: int,
+            block_limit: int,
+            dirty_limit: int,
+            cmd_limit: int,
+            include_diff_stat: bool,
+        ) -> str:
+            sections: list[str] = []
+
+            sources = self.source_files_read
+            if sources:
+                shown_src = sources[:src_limit]
+                lines = ["Source files read:"] + [
+                    f"- {_format_path_with_size(p)}" for p in shown_src
+                ]
+                if len(sources) > len(shown_src):
+                    lines.append(f"- (+{len(sources) - len(shown_src)} more)")
+                sections.append("\n".join(lines))
+
+            all_mutated = list(self._mutated_files.keys())
+            if all_mutated:
+                shown_mut = all_mutated[-mut_limit:]
+                lines = ["Files created/modified:"] + [
+                    f"- {_format_path_with_size(p)}" for p in shown_mut
+                ]
+                if len(all_mutated) > len(shown_mut):
+                    lines.append(f"- (+{len(all_mutated) - len(shown_mut)} earlier)")
+                sections.append("\n".join(lines))
+
+            all_visuals = self.visual_deliverables
+            if all_visuals:
+                shown_vis = all_visuals[-vis_limit:]
+                lines = ["Visual deliverables (inspect via render_preview or image_path):"] + [
+                    f"- {_clean(p)}" for p in shown_vis
+                ]
+                if len(all_visuals) > len(shown_vis):
+                    lines.append(f"- (+{len(all_visuals) - len(shown_vis)} earlier)")
+                sections.append("\n".join(lines))
+
+            all_urls = list(self._referenced_urls.keys())
+            if all_urls and url_limit > 0:
+                shown_urls = all_urls[-url_limit:]
+                lines = ["Referenced URLs:"]
+                for u in shown_urls:
+                    safe_u = _truncate_command_summary(
+                        scrub_url(u, all_secrets), MAX_URL_DISPLAY_CHARS
+                    )
+                    lines.append(f"- {safe_u}")
+                if len(all_urls) > len(shown_urls):
+                    lines.append(f"- (+{len(all_urls) - len(shown_urls)} earlier)")
+                sections.append("\n".join(lines))
+
+            if normalized_tabs and tab_limit > 0:
+                shown_tabs = normalized_tabs[:tab_limit]
+                lines = ["Open browser tabs (inspect directly via browser_inspect=<idx>):"] + [
+                    f"- [{idx}] {title} — {url}" for idx, title, url in shown_tabs
+                ]
+                if len(normalized_tabs) > len(shown_tabs):
+                    lines.append(f"- (+{len(normalized_tabs) - len(shown_tabs)} more)")
+                sections.append("\n".join(lines))
+
+            if self._guardrail_blocks and block_limit > 0:
+                shown_blocks = self._guardrail_blocks[:block_limit]
+                block_lines = ["Guardrail blocks encountered (verify clean recovery):"] + [
+                    f"- {self._format_guardrail_block(entry, all_secrets)}"
+                    for entry in shown_blocks
+                ]
+                sections.append("\n".join(block_lines))
+
+            if resolved_git_info is not None and resolved_git_info.has_activity:
+                git_lines = ["Git activity:"]
+                if resolved_git_info.branch:
+                    git_lines.append(f"- branch: {_clean(resolved_git_info.branch)}")
+                if resolved_git_info.commits:
+                    git_lines.append("- commits:")
+                    git_lines.extend(
+                        f"  - {_clean(c)}" for c in resolved_git_info.commits[:MAX_GIT_COMMITS]
+                    )
+                if resolved_git_info.pushed_refs:
+                    git_lines.append("- pushed refs:")
+                    git_lines.extend(f"  - {_clean(r)}" for r in resolved_git_info.pushed_refs)
+                if resolved_git_info.dirty_files:
+                    git_lines.append("- dirty/untracked files:")
+                    git_lines.extend(
+                        f"  - {_clean(d)}" for d in resolved_git_info.dirty_files[:dirty_limit]
+                    )
+                if include_diff_stat and resolved_git_info.diff_stat:
+                    cleaned_stat = _truncate_command_summary(
+                        _clean(resolved_git_info.diff_stat), MAX_GIT_DIFF_STAT_CHARS
+                    )
+                    git_lines.append("- diff stat:")
+                    git_lines.extend(f"  {line}" for line in cleaned_stat.splitlines())
+                if len(git_lines) > 1:
+                    sections.append("\n".join(git_lines))
+
+            if self._mutating_commands and cmd_limit > 0:
+                cmds = list(self._mutating_commands)[-cmd_limit:]
+                cmd_lines = ["Recent mutating commands:"]
+                for entry in cmds:
+                    # Scrub against ALL runtime secrets BEFORE truncating to 160 chars
+                    # so a secret straddling the boundary never leaks a plaintext prefix.
+                    scrubbed_summary = _truncate_command_summary(
+                        _clean(entry.raw_summary), MAX_COMMAND_SUMMARY_CHARS
+                    )
+                    cmd_lines.append(
+                        f"- [{entry.tool} exit={entry.exit_status}] {scrubbed_summary}"
+                    )
+                sections.append("\n".join(cmd_lines))
+
+            if (
+                self.mutation_count > 0
+                or self._mutated_files
+                or self._post_mutation_read_checks > 0
+            ):
+                sections.append(
+                    f"Worker post-mutation read checks: {self._post_mutation_read_checks}"
+                )
+
+            if todo_state and todo_state.strip():
+                sections.append(f"Todo state:\n{_clean(todo_state.strip())}")
+
+            if not sections:
+                return _clean("No workspace mutations or source reads recorded.")
+            return _clean("\n\n".join(sections))
+
+        # Progressive budget passes: shrink secondary sections (URLs, tabs, blocks,
+        # commands) FIRST so primary source reads and mutated deliverables are never
+        # starved by long URLs or noisy auxiliary sections.
+        compaction_passes = (
+            {
+                "src_limit": MAX_SOURCE_FILES_READ,
+                "mut_limit": MAX_MUTATED_FILES,
+                "vis_limit": MAX_MUTATED_FILES,
+                "url_limit": MAX_REFERENCED_URLS,
+                "tab_limit": MAX_OPEN_BROWSER_TABS,
+                "block_limit": MAX_GUARDRAIL_BLOCKS,
+                "dirty_limit": MAX_GIT_DIRTY_FILES,
+                "cmd_limit": MAX_MUTATING_COMMANDS,
+                "include_diff_stat": True,
+            },
+            {
+                "src_limit": MAX_SOURCE_FILES_READ,
+                "mut_limit": MAX_MUTATED_FILES,
+                "vis_limit": MAX_MUTATED_FILES,
+                "url_limit": 4,
+                "tab_limit": 4,
+                "block_limit": MAX_GUARDRAIL_BLOCKS,
+                "dirty_limit": 10,
+                "cmd_limit": 4,
+                "include_diff_stat": True,
+            },
+            {
+                "src_limit": MAX_SOURCE_FILES_READ,
+                "mut_limit": MAX_MUTATED_FILES,
+                "vis_limit": 8,
+                "url_limit": 2,
+                "tab_limit": 2,
+                "block_limit": 2,
+                "dirty_limit": 6,
+                "cmd_limit": 2,
+                "include_diff_stat": False,
+            },
+            {
+                "src_limit": 8,
+                "mut_limit": 8,
+                "vis_limit": 6,
+                "url_limit": 2,
+                "tab_limit": 2,
+                "block_limit": 2,
+                "dirty_limit": 6,
+                "cmd_limit": 3,
+                "include_diff_stat": False,
+            },
+        )
+        body = ""
+        for limits in compaction_passes:
+            body = _build_body(**limits)
+            if len(body) <= max_chars:
+                return body
+        suffix = "\n[... truncated]"
+        if max_chars <= len(suffix):
+            return body[:max_chars]
+        return body[: max_chars - len(suffix)].rstrip() + suffix

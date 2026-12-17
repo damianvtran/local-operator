@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "relay.fork_point",
+  "history_sha256": "d679f6d51658a66a2de635d72b534169b7c67647cde039cf73acfa3ee250becb",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "relay.fork_point",
+      "source_sha256": "20ac023136ef76c32eefad97df09667bf2aa6de29bc717ac0e607355ae6432cf",
+      "target_sha256": "9a9d9894cb8289b3d08483741b67ee8c031625a70048e5ef044deab6362b11ef",
+      "context_sha256": "97905eaeb5d6254a267969855e35084184d2c616661ea426504d976d7ec6689e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "aded610f75dc",
+        "job": "4a4f7492a49a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "provenance": "Session, job and actual model from the manager brief; no fallback reported."
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "b6bf24964100",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-15",
+        "independent_from_translator": true,
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "changed_keys": [
+        "relay.fork_point.label"
+      ],
+      "note": "R1: 1 new status label. Se bifurcó is a completed event in neutral Spanish. Aquí anchors it to this position, unlike an infinitive action label. Evidence: i18n/audits/evidence/es/relay.fork_point/fork-point-b6bf24964100/record.json"
+    }
+  ]
+}

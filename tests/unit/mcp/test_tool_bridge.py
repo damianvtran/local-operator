@@ -1788,14 +1788,36 @@ class TestSnapshotDiffLedger:
                 )
         return "\n".join(lines)
 
+    @staticmethod
+    def _make_ref_snapshot(
+        header: str = "Page snapshot (https://example.com/orders):",
+        *,
+        count: int = 45,
+        changed_rows: dict[int, str] | None = None,
+    ) -> str:
+        """Non-coordinate DOM/a11y ref snapshot eligible for same-header partial elision."""
+        changed = changed_rows or {}
+        lines = [header]
+        for idx in range(count):
+            if idx in changed:
+                lines.append(changed[idx])
+            else:
+                lines.append(
+                    f'uid=1_{idx:02d} [button] "Control item {idx:02d} toolbar action" '
+                    f"[ref=e{idx:02d}]"
+                )
+        return "\n".join(lines)
+
     def test_elides_identical_and_high_overlap_snapshots_and_resets_on_compaction(
         self, tmp_path: Any
     ) -> None:
         from local_operator.mcp.manager import McpManager
         from local_operator.mcp.tool_bridge import SnapshotDiffLedger
 
+        assert SnapshotDiffLedger.MAX_HISTORY_PER_TOOL == 1
+
         ledger = SnapshotDiffLedger()
-        snap1 = self._make_snapshot()
+        snap1 = self._make_snapshot("UI tree (active_window, coords=model_visible, nodes=45):")
         r1 = format_mcp_result(
             {"content": [{"type": "text", "text": snap1}], "is_error": False},
             tool_call_id="c1",
@@ -1805,7 +1827,8 @@ class TestSnapshotDiffLedger:
         )
         assert r1.text == snap1
 
-        # Exact duplicate -> compact single-line receipt.
+        # Exact consecutive duplicate -> compact single-line receipt (Case 1 preserved even
+        # for coordinate-bearing UI trees!).
         r2 = format_mcp_result(
             {"content": [{"type": "text", "text": snap1}], "is_error": False},
             tool_call_id="c2",
@@ -1816,26 +1839,75 @@ class TestSnapshotDiffLedger:
         assert r2.text.startswith("[Unchanged snapshot: identical to previous ui_tree result")
         assert len(r2.text) < 120
 
-        # Small mutation (2 lines changed out of 45) -> header + 2 changed lines + omission markers.
-        snap3 = self._make_snapshot(
-            "UI tree (active_window, nodes=60, focused=1):",
+        # Coordinate-bearing UI tree partial update (same header OR changed header) MUST
+        # bypass partial line-elision so clickable (x, y) coordinates are never dropped.
+        snap3_same_hdr = self._make_snapshot(
+            "UI tree (active_window, coords=model_visible, nodes=45):",
             changed_rows={
                 10: '[entry] "Email Address" value="alice@example.com" @ (300,200) [240x32]',
                 30: '[push-button] "Submit Order" enabled=true @ (400,500) [120x36]',
             },
         )
-        r3 = format_mcp_result(
-            {"content": [{"type": "text", "text": snap3}], "is_error": False},
+        r3_coord = format_mcp_result(
+            {"content": [{"type": "text", "text": snap3_same_hdr}], "is_error": False},
             tool_call_id="c3",
             tool_name="mcp__ui_tree",
             mcp_tool_name="ui_tree",
             snapshot_diffs=ledger,
         )
-        assert r3.text.startswith("UI tree (active_window, nodes=60, focused=1):")
-        assert 'value="alice@example.com"' in r3.text
-        assert '"Submit Order"' in r3.text
-        assert "unchanged lines from previous ui_tree snapshot omitted" in r3.text
-        assert len(r3.text) < len(snap3) // 2
+        assert r3_coord.text == snap3_same_hdr
+        assert "unchanged line" not in r3_coord.text
+
+        # Non-coordinate, same-header DOM/ref snapshot with small mutation (2 lines changed
+        # out of 45) STILL gets partial line-elision cleanly.
+        dom_ledger = SnapshotDiffLedger()
+        dom1 = self._make_ref_snapshot()
+        r_dom1 = format_mcp_result(
+            {"content": [{"type": "text", "text": dom1}], "is_error": False},
+            tool_call_id="d1",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
+            snapshot_diffs=dom_ledger,
+        )
+        assert r_dom1.text == dom1
+
+        dom2 = self._make_ref_snapshot(
+            changed_rows={
+                10: 'uid=1_10 [textbox] "Email Address" value="alice@example.com" [ref=e10]',
+                30: 'uid=1_30 [button] "Submit Order" enabled=true [ref=e30]',
+            }
+        )
+        r_dom2 = format_mcp_result(
+            {"content": [{"type": "text", "text": dom2}], "is_error": False},
+            tool_call_id="d2",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
+            snapshot_diffs=dom_ledger,
+        )
+        assert r_dom2.text.startswith("Page snapshot (https://example.com/orders):")
+        assert 'value="alice@example.com"' in r_dom2.text
+        assert '"Submit Order"' in r_dom2.text
+        assert "unchanged lines from previous browser_snapshot snapshot omitted" in r_dom2.text
+        assert len(r_dom2.text) < len(dom2) // 2
+
+        # Non-coordinate snapshot whose top-level header changed (e.g. URL/view change)
+        # MUST bypass partial elision even with >90% shared body lines.
+        dom3_new_hdr = self._make_ref_snapshot(
+            header="Page snapshot (https://example.com/settings):",
+            changed_rows={
+                10: 'uid=1_10 [textbox] "Email Address" value="alice@example.com" [ref=e10]',
+                30: 'uid=1_30 [button] "Submit Order" enabled=true [ref=e30]',
+            },
+        )
+        r_dom3 = format_mcp_result(
+            {"content": [{"type": "text", "text": dom3_new_hdr}], "is_error": False},
+            tool_call_id="d3",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
+            snapshot_diffs=dom_ledger,
+        )
+        assert r_dom3.text == dom3_new_hdr
+        assert "unchanged line" not in r_dom3.text
 
         # McpManager.forget_seen_urls clears both seen_urls and snapshot_diffs on compaction.
         manager = McpManager(str(tmp_path))
@@ -2092,25 +2164,28 @@ class TestSnapshotDiffLedger:
         assert "Unchanged snapshot" not in r_mb1.text
 
     def test_deletions_reorders_and_alternating_views_never_falsely_claim_identical(self) -> None:
-        """BLOCKER-2 regression: deletions, reorders, and view switches must
-        never emit the identical-snapshot receipt or hide removals."""
+        """BLOCKER-2 + Gen 14 3B regression: deletions, reorders, and View A ->
+        Dialog B -> View A view switches must never emit false identical receipts,
+        hide removals, or drop live coordinates."""
         from local_operator.mcp.tool_bridge import SnapshotDiffLedger
 
+        # 1. Non-coordinate DOM/ref snapshots: small pure deletion still surfaces
+        #    removed lines; reorder and large deletion emit the full snapshot.
         ledger = SnapshotDiffLedger()
-        snap45 = self._make_snapshot("UI tree (nodes=45):", count=45)
+        snap45 = self._make_ref_snapshot("Page snapshot (items):", count=45)
         format_mcp_result(
             {"content": [{"type": "text", "text": snap45}], "is_error": False},
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             snapshot_diffs=ledger,
         )
 
         # Pure small deletion (3 of 45 removed) -> surfaces all 3 removed lines explicitly.
-        snap42 = self._make_snapshot("UI tree (nodes=45):", count=42)
+        snap42 = self._make_ref_snapshot("Page snapshot (items):", count=42)
         r_del3 = format_mcp_result(
             {"content": [{"type": "text", "text": snap42}], "is_error": False},
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             snapshot_diffs=ledger,
         )
         assert "identical to previous" not in r_del3.text
@@ -2124,22 +2199,160 @@ class TestSnapshotDiffLedger:
         snap42_rev = "\n".join([rev_lines[0], *reversed(rev_lines[1:])])
         r_rev = format_mcp_result(
             {"content": [{"type": "text", "text": snap42_rev}], "is_error": False},
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             snapshot_diffs=ledger,
         )
         assert "identical to previous" not in r_rev.text
         assert r_rev.text == snap42_rev
 
         # Pure large deletion (20 of 42 removed > max surfaced) -> emits full snapshot.
-        snap22 = self._make_snapshot("UI tree (nodes=45):", count=22)
+        snap22 = self._make_ref_snapshot("Page snapshot (items):", count=22)
         r_del20 = format_mcp_result(
             {"content": [{"type": "text", "text": snap22}], "is_error": False},
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             snapshot_diffs=ledger,
         )
         assert r_del20.text == snap22
+
+        # 2. View A -> Dialog B -> View A oscillation on coordinate-bearing UI tree:
+        #    MAX_HISTORY_PER_TOOL == 1 ensures returning to View A emits FULL View A
+        #    coordinates, while an immediate consecutive repeat of View A still elides!
+        ui_ledger = SnapshotDiffLedger()
+        view_a = self._make_snapshot(
+            "UI tree (active_window, coords=model_visible, nodes=45):", count=45
+        )
+        dialog_b = "\n".join(
+            [
+                "UI tree (active_window, coords=model_visible, nodes=25):",
+                *[
+                    f'[push-button] "Dialog option {idx:02d} confirmation button" '
+                    f"@ ({220 + idx},310) [110x28]"
+                    for idx in range(25)
+                ],
+            ]
+        )
+        r_a1 = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_a1.text == view_a
+
+        r_b = format_mcp_result(
+            {"content": [{"type": "text", "text": dialog_b}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_b.text == dialog_b
+
+        r_a2 = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_a2.text == view_a
+        assert "@ (100,60)" in r_a2.text
+        assert "unchanged" not in r_a2.text.lower()
+
+        # Immediate consecutive View A repeat STILL elides via Case 1!
+        r_a3 = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_a3.text.startswith("[Unchanged snapshot: identical to previous ui_tree result")
+
+        # Partial deletion on coordinate-bearing UI tree returns full coordinates.
+        view_a_del3 = self._make_snapshot(
+            "UI tree (active_window, coords=model_visible, nodes=45):", count=42
+        )
+        r_a_del = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a_del3}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_a_del.text == view_a_del3
+
+        # 2b. Short modal dialog (< 1,500 chars / < 20 lines) between two identical
+        #     View A snapshots MUST evict View A so returning to View A never emits a
+        #     false "identical to previous" receipt pointing at the closed dialog!
+        short_dialog = (
+            "UI tree (active_window, coords=model_visible, nodes=2):\n"
+            '[push-button] "Save" @ (420,310) [80x28]\n'
+            '[push-button] "Cancel" @ (510,310) [80x28]'
+        )
+        r_before_short = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_before_short.text == view_a
+        r_short = format_mcp_result(
+            {"content": [{"type": "text", "text": short_dialog}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_short.text == short_dialog
+        r_after_short = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_after_short.text == view_a
+        # Immediately consecutive View A after that STILL elides via Case 1!
+        r_after_short_dup = format_mcp_result(
+            {"content": [{"type": "text", "text": view_a}], "is_error": False},
+            tool_name="mcp__ui_tree",
+            mcp_tool_name="ui_tree",
+            snapshot_diffs=ui_ledger,
+        )
+        assert r_after_short_dup.text.startswith(
+            "[Unchanged snapshot: identical to previous ui_tree result"
+        )
+
+        # 3. View A -> Dialog B -> View A on non-coordinate DOM/ref snapshots ALSO
+        #    returns FULL View A because MAX_HISTORY_PER_TOOL == 1 evicted View A!
+        dom_osc = SnapshotDiffLedger()
+        dom_a = self._make_ref_snapshot("Page snapshot (https://example.com/list):", count=45)
+        dom_b = "\n".join(
+            [
+                "Page snapshot (https://example.com/modal):",
+                *[
+                    f'uid=2_{idx:02d} [button] "Modal choice {idx:02d} dialog entry" '
+                    f"[ref=m{idx:02d}]"
+                    for idx in range(25)
+                ],
+            ]
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": dom_a}], "is_error": False},
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
+            snapshot_diffs=dom_osc,
+        )
+        format_mcp_result(
+            {"content": [{"type": "text", "text": dom_b}], "is_error": False},
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
+            snapshot_diffs=dom_osc,
+        )
+        r_dom_a_back = format_mcp_result(
+            {"content": [{"type": "text", "text": dom_a}], "is_error": False},
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
+            snapshot_diffs=dom_osc,
+        )
+        assert r_dom_a_back.text == dom_a
 
     def test_spilled_or_truncated_snapshot_never_records_unseen_tail_lines(
         self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
@@ -2150,15 +2363,17 @@ class TestSnapshotDiffLedger:
         from local_operator.harness.types import ToolContext
         from local_operator.mcp.tool_bridge import SnapshotDiffLedger
 
+        # Use non-coordinate DOM/ref snapshot so partial line-elision WOULD fire if
+        # unseen spilled lines had leaked into SnapshotDiffLedger.
         ledger = SnapshotDiffLedger()
-        big_snap = self._make_snapshot("UI tree (nodes=250):", count=250)
+        big_snap = self._make_ref_snapshot("Page snapshot (nodes=250):", count=250)
         assert len(big_snap) > 15_000
         ctx = ToolContext(cwd=str(tmp_path), session_id="sess-spill", spill_readable=True)
         r1 = format_mcp_result(
             {"content": [{"type": "text", "text": big_snap}], "is_error": False},
             tool_call_id="sp1",
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             context=ctx,
             snapshot_diffs=ledger,
         )
@@ -2166,20 +2381,21 @@ class TestSnapshotDiffLedger:
         assert "Control item 120" not in r1.text
 
         # Follow-up snapshot containing ONLY unseen cut middle lines (100..145) must NOT be elided.
-        mid_lines = ["UI tree (nodes=250):"] + [
-            f'[push-button] "Control item {idx:02d} toolbar action" @ ({100 + idx},60) [80x24]'
+        mid_lines = ["Page snapshot (nodes=250):"] + [
+            f'uid=1_{idx:02d} [button] "Control item {idx:02d} toolbar action" [ref=e{idx:02d}]'
             for idx in range(100, 145)
         ]
         mid_snap = "\n".join(mid_lines)
         r2 = format_mcp_result(
             {"content": [{"type": "text", "text": mid_snap}], "is_error": False},
             tool_call_id="sp2",
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             context=ctx,
             snapshot_diffs=ledger,
         )
         assert "Unchanged snapshot" not in r2.text
+        assert "unchanged line" not in r2.text
         assert "Control item 120" in r2.text
 
         # Degraded unrouted_truncate path (spill writer returns None -> details has no 'spill').
@@ -2188,8 +2404,8 @@ class TestSnapshotDiffLedger:
         r_deg1 = format_mcp_result(
             {"content": [{"type": "text", "text": big_snap}], "is_error": False},
             tool_call_id="deg1",
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             context=ctx,
             snapshot_diffs=degraded_ledger,
         )
@@ -2198,10 +2414,11 @@ class TestSnapshotDiffLedger:
         r_deg2 = format_mcp_result(
             {"content": [{"type": "text", "text": mid_snap}], "is_error": False},
             tool_call_id="deg2",
-            tool_name="mcp__ui_tree",
-            mcp_tool_name="ui_tree",
+            tool_name="mcp__browser_snapshot",
+            mcp_tool_name="browser_snapshot",
             context=ctx,
             snapshot_diffs=degraded_ledger,
         )
         assert "Unchanged snapshot" not in r_deg2.text
+        assert "unchanged line" not in r_deg2.text
         assert "Control item 120" in r_deg2.text

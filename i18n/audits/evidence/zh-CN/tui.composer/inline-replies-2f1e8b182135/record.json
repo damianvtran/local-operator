@@ -1,0 +1,101 @@
+{
+  "locale": "zh-CN",
+  "namespace": "tui.composer",
+  "source_sha256": "6dbbde7eac7f07e43a8b9ae069593ffa281b4a366eabb0db8511bde8b44b754d",
+  "target_sha256": "7824f989b4c5c49468480e9c5617060a54f8255ac80e83ecc625295a188a54fd",
+  "context_sha256": "ee7aaf7416b72de1b8121827323b66dd9bfec9d7deba0a5ec3a2e8020dd6f96a",
+  "base": "d72b72bc16ead6a83e154683c43a1fc6effee0d3",
+  "base_source_sha256": "1164aebe2e66934357cecbda131b79ce7d73064016b8f188c5e835fc0bd98be6",
+  "base_target_sha256": "b919c123edec4f22a8d88d7808fc046bddf66640b98756b17d53ada12822bb2d",
+  "base_keys_byte_identical": 2,
+  "keys": [
+    "tui.composer.inline_reply.open",
+    "tui.composer.inline_reply.choose",
+    "tui.composer.inline_reply.edit",
+    "tui.composer.inline_reply.send",
+    "tui.composer.inline_reply.other",
+    "tui.composer.inline_reply.review",
+    "tui.composer.inline_reply.multi",
+    "tui.composer.inline_reply.single"
+  ],
+  "rich_cells": {
+    "open": 15,
+    "choose": 40,
+    "edit": 19,
+    "send": 19,
+    "other": 4,
+    "review": 8,
+    "multi": 12,
+    "single": 10
+  },
+  "render_samples": {
+    "open": "F3 · 回复（21）",
+    "choose": "↑↓浏览 · Space选择 · Tab下一步 · Esc返回",
+    "edit": "Tab下一步 · Esc返回",
+    "send": "Enter发送 · Esc返回",
+    "other": "其他",
+    "review": "预览回复",
+    "multi": "可多选或不选",
+    "single": "请选择一项"
+  },
+  "parameter_samples": {
+    "open": [
+      "F3 · 回复（0）",
+      "F3 · 回复（1）",
+      "F3 · 回复（2）",
+      "F3 · 回复（21）",
+      "F3 · 回复（10,000）",
+      "F3 · 回复（1,234,567）"
+    ]
+  },
+  "rich_wrap_choose": {
+    "32": [
+      "↑↓浏览 · Space选择 · Tab下一步 ·",
+      "Esc返回"
+    ],
+    "40": [
+      "↑↓浏览 · Space选择 · Tab下一步 · Esc返回"
+    ],
+    "60": [
+      "↑↓浏览 · Space选择 · Tab下一步 · Esc返回"
+    ]
+  },
+  "composed_header": {
+    "review_cells": 29,
+    "at_40_cells": "Enter发送 · Esc返回  预览回复"
+  },
+  "translator": {
+    "agent": "i18n-translator",
+    "session": "31097182a148",
+    "job": "f5be15a76739",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16"
+  },
+  "auditor": {
+    "agent": "i18n-auditor",
+    "session": "2f1e8b182135",
+    "model": "openai/gpt-6.3-astra",
+    "fallback": "none",
+    "date": "2026-12-16",
+    "result": "passed",
+    "findings": 0,
+    "independent_from_translator": true
+  },
+  "provenance": "Translator identity per manager brief; independent auditor self-reported. No MT.",
+  "status": "passed",
+  "round": 1,
+  "findings": [],
+  "scope": "Eight new inline_reply values in this pair. Review stages an ordinary draft, never sends, approves or saves preferences.",
+  "terminology": "简体中文; 浏览 moves the highlight, 选择 picks, 预览回复 previews. 请选择一项 is a field instruction. Full-width parentheses/colon and no terminal stop on labels.",
+  "style_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52",
+  "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+  "checks": [
+    "Strict JSON, exact key and ICU argument parity, shortcut/arrow order, no markup or manual bidi controls. No plural/select arms or declared width limits on new strings.",
+    "All old serialized entries identical to git base; only appended keys, with JSON comma before first addition. Source and English context sidecar checked too.",
+    "scripts/i18n/check.py --catalogues-only: 0 problems; test_every_missing_key_is_covered_by_the_shrink_only_allowance: 1 passed.",
+    "Python ICU render_message; count samples 0, 1, 2, 21, 10000, 1234567. Missing parameter negative control. Rich cell widths use count 21 or label Plan A; not pixel or screen proof.",
+    "TUI generated key IDs/arguments, Rich wrap at 32/40/60, expanded pseudo copy at 32. Urdu localized_display with declared technical_literals retains key bytes, balanced isolates and width. No native shaping claim.",
+    "Composite send + two spaces + review title modeled with Rich ellipsis. If narrow, keep full Enter/Esc hints and wrap the review title rather than shorten its meaning."
+  ]
+}

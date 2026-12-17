@@ -233,6 +233,102 @@ def test_a_launcher_context_builds_it() -> None:
     assert tool.call_interruptible is builtin._sessions_interruptible
 
 
+@pytest.mark.asyncio
+async def test_session_controls_are_only_offered_and_callable_when_held(root: Path) -> None:
+    control = AsyncMock()
+    assert build_sessions_tool(ToolContext(session_control=control)) is None
+    held = _context(root, session_control=control)
+    plain = _context(root)
+    # Alternate builds: pruning the schema for one context must not mutate another.
+    for context, enabled in ((plain, False), (held, True), (plain, False)):
+        (tool,) = create_tools(context, ["sessions"])
+        fields = tool.parameters["properties"]
+        result = await tool.execute("h", {"op": "help"}, None, None, context)
+        assert not result.is_error and result.text == render_sessions_reference(tool)
+        assert len(result.text.encode()) <= 8 * 1024
+        for op in ("goal", "loop"):
+            assert (op in fields["op"]["enum"]) is enabled
+            assert (op in fields["prompt"]["description"]) is enabled
+            assert (op in tool.description) is enabled
+            assert (f"`{op}` —" in result.text) is enabled
+            if not enabled:
+                denied = await tool.execute("x", {"op": op, "prompt": "go"}, None, None, context)
+                assert denied.is_error and "The ops are" in denied.text
+        for name in ("iterations", "stop"):
+            assert (name in fields) is enabled
+    control.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("args", "action", "summary"),
+    [
+        ({"op": "goal"}, "status", "goal · status"),
+        ({"op": "goal", "prompt": "Fix\n export ✓"}, "set", "goal · set · Fix export ✓"),
+        ({"op": "loop"}, "status", "loop · status"),
+        ({"op": "loop", "prompt": "--stop"}, "start", "loop · start · --stop"),
+        ({"op": "loop", "prompt": "123"}, "start", "loop · start · 123"),
+        ({"op": "loop", "iterations": 3}, "start", "loop · start · ×3"),
+        ({"op": "loop", "stop": True}, "stop", "loop · stop"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_session_control_dispatch_preserves_literal_intent_and_receipt(
+    root: Path, args: dict[str, Any], action: str, summary: str
+) -> None:
+    receipt = {"status": "accepted", "revision": 7}
+    control = AsyncMock(return_value=receipt)
+    context = _context(root, session_control=control)
+    (tool,) = create_tools(context, ["sessions"])
+    assert _sessions_tier(args) == ("read" if action == "status" else "write")
+    assert builtin._sessions_interruptible(args) is (action == "status")
+    assert _describe_sessions_approval(args, ".") == summary
+    result = await tool.execute("self", args, None, None, context)
+    control.assert_awaited_once_with(
+        args["op"], action, prompt=args.get("prompt"), iterations=args.get("iterations")
+    )
+    assert not result.is_error and result.details == receipt and json.loads(result.text) == receipt
+
+
+@pytest.mark.asyncio
+async def test_session_controls_refuse_mixed_empty_and_cross_session_inputs(root: Path) -> None:
+    control = AsyncMock(side_effect=ValueError("Set a standing goal first"))
+    context = _context(root, session_control=control)
+    for op in ("goal", "loop"):
+        for extra in (
+            {"target": "other"},
+            {"session": None},
+            {"pid": 12},
+            {"peer": "device"},
+            {"prompt": " \n"},
+            {"prompt": None},
+            {"force": False},
+            {"unknown": True},
+            {"prompt": "draft", "iterations": 3},
+            {"prompt": "draft", "stop": True},
+        ):
+            args = {"op": op, **extra}
+            assert (await execute_sessions("x", args, context=context)).is_error, args
+    for extra in (
+        {"stop": False},
+        {"stop": 1},
+        {"stop": "true"},
+        {"stop": True, "iterations": 2},
+        *(
+            {"iterations": value}
+            for value in (None, 0, -1, True, 1.0, "3", builtin.MAX_LOOP_ITERATIONS + 1)
+        ),
+    ):
+        args = {"op": "loop", **extra}
+        assert (await execute_sessions("x", args, context=context)).is_error, args
+    for op in ("goal", "list", "stop"):
+        for field in ({"iterations": 1}, {"stop": True}):
+            assert (await execute_sessions("x", {"op": op, **field}, context=context)).is_error
+    control.assert_not_awaited()
+    refused = await execute_sessions("x", {"op": "loop", "iterations": 1}, context=context)
+    assert refused.is_error and refused.text == "Set a standing goal first"
+    control.assert_awaited_once()
+
+
 def test_default_set_drops_sessions_without_a_launcher_and_appends_it_with_one() -> None:
     without = [tool.name for tool in create_tools(ToolContext(cwd="."))]
     assert "sessions" not in without
@@ -2087,15 +2183,15 @@ def test_the_reference_is_deterministic_bounded_and_never_raises(
     """The renderer contract the audit lane's ``read tool://sessions`` serves:
     same bytes on every call, bounded, and a fallback instead of a raise."""
 
-    first = render_sessions_reference()
-    assert first == render_sessions_reference()
-    assert len(first) <= 8 * 1024, "the shared reference must stay under its 8 KiB cap"
+    first = render_sessions_reference(controls=True)
+    assert first == render_sessions_reference(controls=True)
+    assert len(first.encode()) <= 8 * 1024, "the shared reference must stay under its 8 KiB cap"
     for op in _SESSIONS_OP_FIELDS:
         assert f"`{op}` —" in first
 
     import local_operator.tools.builtin as builtin
 
-    def boom() -> str:
+    def boom(*, controls: bool) -> str:
         raise RuntimeError("boom")
 
     monkeypatch.setattr(builtin, "_sessions_reference_body", boom)

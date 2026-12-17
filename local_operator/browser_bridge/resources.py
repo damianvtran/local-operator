@@ -16,11 +16,16 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from local_operator.browser_bridge import state as state_store
-from local_operator.browser_bridge.backend import BridgeClient, BridgeError
+from local_operator.browser_bridge.backend import (
+    BridgeClient,
+    BridgeError,
+    BridgeUnreachable,
+)
 from local_operator.browser_bridge.protocol import (
+    COMMAND_TIMEOUTS,
     OWNERSHIP_MIN_EXTENSION_VERSION,
     ErrorCode,
     extension_older,
@@ -88,10 +93,10 @@ STRANDED_FIELD = "stranded_surfaces"
 #: ``ASK_HANDOFFS_FIELD`` — ``{ask_id, surface_id, origin, expires_at}`` — at
 #: the moment it queues the question, naming the exact tab and the origin the
 #: user is being sent to. A binding holds only while ALL of these are true:
-#: its own ask is still ``open`` in the session's ask log; the record's live
-#: surface is still that exact handle; and the last origin the agent observed
-#: on it (``SURFACE_ORIGIN_FIELD``) is still the bound origin. So an unrelated
-#: ask neither creates a hold nor, by settling, releases one; a tab the agent
+#: its own ask has not been proven settled or reached its saved deadline; the
+#: record's live surface is still that exact handle; and the last origin the
+#: agent observed on it (``SURFACE_ORIGIN_FIELD``) is still the bound origin.
+#: An unrelated ask neither creates nor releases a hold. A tab the agent
 #: navigated elsewhere or closed is not held for a handoff it no longer shows.
 #: It is distinguishable from an explicit ``retain`` by ``ASK_HOLD_PREFIX`` and
 #: never overwrites one. Its expiry (``ASK_HOLD_EXPIRES_FIELD``) is the latest
@@ -164,19 +169,30 @@ def url_origin(url: Any) -> str:
     return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port is not None else "")
 
 
-def open_ask_ids(directory: Path) -> set[str]:
-    """Ids of the asks still ``open`` in the session log at ``directory``.
-
-    The same durable log and the same ``fold`` the ask queue uses, so "open"
-    here cannot disagree with the ask bar: answered, declined, withdrawn and
-    timed-out asks are settled. Raises ``OSError``/``ValueError`` on an
-    unreadable log so each caller chooses which way an unknown fails.
-    """
+def _settled_handoff_ask_ids(directory: Path) -> set[str]:
+    """Positive evidence that particular local asks no longer need a tab."""
     from local_operator.asks import store as ask_store
 
-    # STRICT: an unreadable log must not read as "no open asks" (review R1-2).
-    records = ask_store.fold(ask_store.read_events(directory, strict=True), _now_ms())
-    return {str(r.get("ask_id", "")) for r in ask_store.outstanding_asks(records)}
+    try:
+        # The inbox's tolerant read can skip a torn row even in strict mode.
+        # Missing ids or incomplete evidence never prove settlement; callers
+        # still have each binding's own saved deadline as an independent limit.
+        events = ask_store.read_complete_events(directory)
+        if not events:
+            return set()
+        records = ask_store.fold(events, _now_ms())
+    except (OSError, TypeError, ValueError, OverflowError):
+        return set()
+    settled = {
+        ask_store.STATUS_ANSWERED,
+        ask_store.STATUS_DECLINED,
+        ask_store.STATUS_DISMISSED,
+        ask_store.STATUS_WITHDRAWN,
+        ask_store.STATUS_TIMED_OUT,
+        ask_store.STATUS_LATE,
+        ask_store.STATUS_EXPIRED,
+    }
+    return {r["ask_id"] for r in records if "relay" not in r and r.get("status") in settled}
 
 
 def is_ask_hold(retention: Any) -> bool:
@@ -364,6 +380,13 @@ class BrowserCleanupResult:
     state: str
     detail: str = ""
     admission_skipped: bool = False
+
+
+@dataclass(frozen=True)
+class CanvasHandoffObservation:
+    status: Literal["verified", "unavailable", "unknown"]
+    origin_matches: bool = False
+    hint: dict[str, str] | None = None
 
 
 #: The only keys of a peer's `owner_recover` refusal receipt that are ever rendered,
@@ -1790,21 +1813,79 @@ class BrowserResource:
         self._save()
 
     def handoff_reference(self) -> dict[str, Any] | None:
-        """The REDACTED reference for an ask queued now, or ``None`` (no live tab).
-
-        Safe for the ask row: origin and public tab label only (see
-        ``HANDOFF_REFS_FIELD``).
-        """
+        """The legacy reopen reference to the last page the agent observed."""
         from local_operator.browser_bridge.handoff import public_surface_label
 
         surface = str(self.record.get("surface_id", ""))
-        url = str(self.record.get(SURFACE_URL_FIELD, ""))
-        if not surface or not url_origin(url):
+        origin = url_origin(self.record.get(SURFACE_URL_FIELD, ""))
+        if not surface or not origin:
             return None
-        return {
-            "origin": url_origin(url),
-            "surface": public_surface_label(surface),
-        }
+        return {"origin": origin, "surface": public_surface_label(surface)}
+
+    async def canvas_handoff(self, surface: str) -> CanvasHandoffObservation:
+        """Distinguish a live owned tab, proven loss, and an inconclusive probe."""
+        from local_operator.asks.browser_handoff import for_owned_tab, owned_tab_label
+
+        if self.record.get("surface_id") != surface or self.record.get("terminal"):
+            return CanvasHandoffObservation("unavailable")
+        if not owned_tab_label(surface):
+            # No Desktop metadata on the extension lane. It can still honor
+            # the owner's local hold without a Browser Canvas shortcut.
+            return CanvasHandoffObservation("unknown")
+        try:
+            # Desktop `tabs` accepts the normal exact-tab ownership fence and
+            # returns the full token only for tabs this session may drive. Its
+            # URL is host metadata, not a page read or an origin grant. Use the
+            # command budget without the normal client margin for human prompts.
+            # The native shortcut still rejects loading/failed pages and origin
+            # drift; this listing is not a document-commit or activation proof.
+            async with asyncio.timeout(COMMAND_TIMEOUTS["tabs"]):
+                result = await self.client().call("tabs", {**self.params(), "tab": surface})
+            self.assert_current()
+        except BridgeError as exc:
+            if exc.code in (ErrorCode.OWNER_REFUSED, ErrorCode.TAB_CLOSED):
+                return CanvasHandoffObservation("unavailable")
+            return CanvasHandoffObservation("unknown")
+        except (BridgeUnreachable, BrowserOwnershipError, OSError, ValueError):
+            # Host errors can include a private URL; do not render or log them.
+            return CanvasHandoffObservation("unknown")
+        if self.record.get("surface_id") != surface or self.record.get("terminal"):
+            return CanvasHandoffObservation("unavailable")
+        tabs = result.get("tabs")
+        if not isinstance(tabs, list) or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("tab"), str)
+            or row.get("owner") not in ("agent", "user")
+            or not isinstance(row.get("url"), str)
+            for row in tabs
+        ):
+            return CanvasHandoffObservation("unknown")
+        # Never use a public label, the active tab, or the last local lifecycle
+        # result (retained/released tabs can still be live and session-owned).
+        matches = [row for row in tabs if row["tab"] == surface]
+        if not matches:
+            return CanvasHandoffObservation("unavailable")
+        if len(matches) != 1:
+            return CanvasHandoffObservation("unknown")
+        row = matches[0]
+        if row["owner"] == "user":
+            handed = row.get("handed_to_you")
+            if handed is False:
+                return CanvasHandoffObservation("unavailable")
+            if handed is not True:
+                return CanvasHandoffObservation("unknown")
+        url = row["url"]
+        if not url:
+            return CanvasHandoffObservation("unknown")
+        # Compare the observed origin even when it has no public shortcut.
+        # Prefer the shortcut's HTTP(S) normalization (e.g. default ports).
+        hint = for_owned_tab(surface, url)
+        cached_hint = for_owned_tab(surface, self.record.get(SURFACE_URL_FIELD, ""))
+        origin = hint["origin"] if hint else url_origin(url)
+        cached_origin = (
+            cached_hint["origin"] if cached_hint else self.record.get(SURFACE_ORIGIN_FIELD, "")
+        )
+        return CanvasHandoffObservation("verified", bool(origin and origin == cached_origin), hint)
 
     def record_handoff_ref(self, ask_id: str) -> None:
         """Keep the private reopen target for ``ask_id`` (full URL, host lane)."""
@@ -1877,26 +1958,43 @@ class BrowserResource:
             self.assert_current()
             self._save()
 
-    def _live_handoffs(self, open_ids: set[str] | None) -> list[dict[str, Any]]:
-        """Bindings that still hold. ``open_ids=None`` means the ask log could not
-        be read: every binding on the same tab and origin is kept, because the
-        safe failure for a tab a person may be using is to keep it (its own
-        deadline still bounds the hold), never to close it on a guess."""
+    def _live_handoffs(self, settled_ids: set[str]) -> list[dict[str, Any]]:
+        """Match the exact tab and last observed origin until settlement or deadline."""
         surface = str(self.record.get("surface_id", ""))
         origin = str(self.record.get(SURFACE_ORIGIN_FIELD, ""))
-        if not surface:
+        if not (surface and origin):
             return []
-        return [
-            b
-            for b in self.record.get(ASK_HANDOFFS_FIELD, [])
-            if isinstance(b, dict)
-            and (open_ids is None or b.get("ask_id") in open_ids)
-            and b.get("surface_id") == surface
-            # Origin isolation: a binding made for origin A never holds the tab
-            # once the agent has seen it on origin B (or lost track of where it
-            # is). Both sides must be known and equal.
-            and b.get("origin") and b.get("origin") == origin
-        ]
+        now = _now_ms()
+        live = []
+        for binding in self.record.get(ASK_HANDOFFS_FIELD, []):
+            if not isinstance(binding, dict):
+                continue
+            ask_id = binding.get("ask_id")
+            if not isinstance(ask_id, str) or not ask_id:
+                continue
+            if ask_id in settled_ids:
+                continue
+            if binding.get("surface_id") != surface or binding.get("origin") != origin:
+                continue
+            # Use the saved deadline even when the journal proves nothing
+            # about this id. It was copied from the receipt at bind time.
+            deadline = binding.get("expires_at")
+            if type(deadline) is int and deadline <= now:
+                continue
+            live.append(binding)
+        return live
+
+    def has_pending_ask_handoff(self, surface: str) -> bool:
+        """Close admission, under the resource lock; no host or journal read on unbound tabs."""
+        if (
+            not surface
+            or self.record.get("surface_id") != surface
+            or not self.record.get(ASK_HANDOFFS_FIELD)
+            or self.ownership_mode() is False
+        ):
+            return False
+        self.assert_current()
+        return bool(self._live_handoffs(_settled_handoff_ask_ids(self.directory)))
 
     async def _refresh_ask_hold(self, *, may_add: bool) -> None:
         """Make this scope's pending-ask hold match its live handoff bindings.
@@ -1913,20 +2011,16 @@ class BrowserResource:
         * Bindings that can never hold again (ask settled, other tab, other
           origin) are pruned so a later ask cannot revive them.
 
-        An unreadable ask log keeps (or writes) the hold for bindings on the
-        same tab and origin — a read failure never looks like an empty log.
+        Incomplete Ask evidence keeps (or writes) an unexpired hold for the
+        same tab and origin; a missing row never means the user is done.
         """
         current = self.record.get("retention")
         if current and not is_ask_hold(current):
             return
         if not current and not self.record.get(ASK_HANDOFFS_FIELD):
             return
-        open_ids: set[str] | None
-        try:
-            open_ids = open_ask_ids(self.directory)
-        except (OSError, ValueError):
-            open_ids = None
-        live = self._live_handoffs(open_ids)
+        settled_ids = _settled_handoff_ask_ids(self.directory)
+        live = self._live_handoffs(settled_ids)
         if live != self.record.get(ASK_HANDOFFS_FIELD):
             if live:
                 self.record[ASK_HANDOFFS_FIELD] = live
@@ -1942,16 +2036,13 @@ class BrowserResource:
             )
             self._save()
         elif current and not live:
-            if open_ids is not None:
-                # A hold that settled because its ask did spends that ask's
-                # reopen reference too (review R2-4): the ask it served is
-                # over, so its page must not come back later. A hold lifted
-                # only because the TAB vanished keeps the reference of a still
-                # open ask: that is exactly the case the reopen floor serves.
+            if settled_ids:
+                # Spend the reopen ref of a positively settled Ask. If only
+                # the tab vanished, a still-open Ask can use its reopen floor.
                 refs = [
                     r
                     for r in self.record.get(HANDOFF_REFS_FIELD, [])
-                    if isinstance(r, dict) and r.get("ask_id") in open_ids
+                    if isinstance(r, dict) and r.get("ask_id") not in settled_ids
                 ]
                 if refs:
                     self.record[HANDOFF_REFS_FIELD] = refs
@@ -1960,7 +2051,7 @@ class BrowserResource:
             await self._release_ask_hold()
 
     async def drop_ask_handoffs(self) -> None:
-        """The owner's explicit ``close`` wins: forget every binding, lift the hold."""
+        """After an admitted close: forget every binding and lift any old ask hold."""
         had_hold = is_ask_hold(self.record.get("retention"))
         if self.record.pop(ASK_HANDOFFS_FIELD, None) is not None and not had_hold:
             self._save()

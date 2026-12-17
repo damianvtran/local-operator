@@ -70,9 +70,11 @@ from local_operator.harness.approval import (
 from local_operator.mobile.types import (
     PROTOCOL_VERSION,
     ContinuationCommand,
+    ImageRefsUnsupported,
     SessionProjection,
     SessionRecord,
     _projection_from_json,
+    has_image_refs,
 )
 from local_operator.operator.keychain import KeyBackendError
 from local_operator.operator.sign import effect_copy, sign_challenge
@@ -2339,6 +2341,18 @@ class AttachClient:
         # A local-operator ask answer's opt-in (see ``authority_proof``): a
         # private keyword, popped so it never reaches the wire.
         operator_ask = bool(fields.pop("_operator_ask", False))
+        if (
+            op in ("prompt", "steer")
+            and has_image_refs(fields.get("images"))
+            and self._origin == "mobile"
+        ):
+            # A cold mobile wake may have discovered an old serving process.
+            # Sending refs to it risks an acknowledged caption without photos.
+            if not self._image_refs_supported:
+                raise ImageRefsUnsupported()
+            # A TUI can rebind after the welcome. Carry the original dial
+            # target through admission, including any busy-to-steer retry.
+            fields["session_id"] = self._session_id
         fields = self._strip_unsupported_annotation(fields)
         if (
             op not in ("prompt", "steer")
@@ -2655,7 +2669,9 @@ class AttachClient:
     async def abort(self) -> str:
         return await self._request("abort")
 
-    async def acknowledge_attention_state(self, token: str) -> dict[str, Any]:
+    async def acknowledge_attention_state(
+        self, token: str, *, human: bool = False
+    ) -> dict[str, Any]:
         """Acknowledge a completion and return the state the OWNER computed.
 
         The follower's own projection cannot answer "did my receipt land?": the
@@ -2669,7 +2685,14 @@ class AttachClient:
         """
         if not self._attention_supported:
             raise RuntimeError("update the owner to acknowledge completions")
-        reply = await self._request_frame("acknowledge_attention", completion_token=token)
+        # An older owner ignores the extra field and safely refuses a non-head
+        # token. Never swap in the latest (unobserved) token on that refusal.
+        if human:
+            reply = await self._request_frame(
+                "acknowledge_attention", completion_token=token, target="human_unread"
+            )
+        else:
+            reply = await self._request_frame("acknowledge_attention", completion_token=token)
         self._raise_for_reply_error(reply)
         attention = reply.get("attention")
         return dict(attention) if isinstance(attention, dict) else {}

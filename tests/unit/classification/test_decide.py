@@ -288,6 +288,8 @@ async def test_an_unexpected_exception_from_a_leg_never_escapes(manager, install
 
 async def test_a_cancelled_decide_stays_cancelled(manager, install_legs) -> None:
     subject, legs = service(manager, install_legs, radient={"delay_s": 0.05})
+    # Cancel during inference, not while the cold login fence is off-loop.
+    assert await subject.provider_available()
     task = asyncio.create_task(subject.decide(state="delta", question=QUESTION))
     await asyncio.sleep(0)
     task.cancel()

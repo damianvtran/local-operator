@@ -2590,6 +2590,11 @@ def _destination_move(
             unattended=unattended,
         ),
     )
+    # A rebind-marked arrival lists as detached from the promote on, not only
+    # after its first open (#5060 round 2 MINOR-1). Into STAGING, beside the
+    # stamp, so no reader ever sees the session without it; ``team-state.json``
+    # is outside the copy set, so neither content digest covers it.
+    move_team.mark_arrival_detached(staging, team_identity)
     # ORIGIN_FORK FOR BOTH MODES, and this is not cosmetic: ``resume`` decides
     # whether an install's picker shows a directory as the USER's conversation from
     # ``origin.json`` alone (``resume.USER_ORIGINS`` is ``{fork}``, and
@@ -7582,7 +7587,9 @@ def _receipt_on_owner(
         # hold - travel as documents whose codes a front end branches on.
         raise _peer_error("bad_request", "a receipt needs a conversation id")
     try:
-        state = acknowledge_session_receipt(server.root, session_id, token)
+        state = acknowledge_session_receipt(
+            server.root, session_id, token, human=frame.get("human") is True
+        )
     except KeyError:
         return {
             "refused": True,
@@ -9342,6 +9349,8 @@ def local_receipt_handler(server: "RelayServer") -> Any:
             "session_id": session_id,
             "token": token,
         }
+        if frame.get("human") is True:
+            request["human"] = True
         try:
             detail = LinkTransport(server, link, session_id).ask(request)
         except Moved as refusal:
@@ -9687,6 +9696,7 @@ def receipt(
     token: str,
     peer: str,
     root: Path | None = None,
+    human: bool = False,
 ) -> dict[str, object]:
     """Clear one read receipt on ``peer``, where the conversation (and its mark) lives.
 
@@ -9708,6 +9718,7 @@ def receipt(
         session_id=session_id,
         token=token,
         peer=peer,
+        **({"human": True} if human else {}),
     )
     if reply is None:
         return {"ok": False, "code": "relay_unavailable", "message": _relay_message()}
