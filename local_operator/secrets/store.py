@@ -284,6 +284,17 @@ class SecretRecord:
     origin: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True, repr=False)
+class SecretRevision:
+    """Host-only CAS pin; the random record nonce changes on every reseal."""
+
+    path: Path
+    record_id: str
+    key_generation: int
+    nonce: bytes
+    kind: str
+
+
 @dataclass(frozen=True)
 class SecretDeleteTarget:
     """Host-held identity of one approved record version, never its value."""
@@ -1038,7 +1049,28 @@ class SecretStore:
             origin=new_origin,
         )
 
-    def get(self, name: str, *, role: str = "agent", session_id: str | None = None) -> bytes:
+    def _revision(self, row: Sequence[Any]) -> SecretRevision:
+        return SecretRevision(self.path, str(row[0]), int(row[2]), bytes(row[4]), str(row[6]))
+
+    def revision(self, name: str) -> SecretRevision:
+        """Pin an agent record WITHOUT opening it while a recipient is verified.
+
+        The pin can veto a read, never authorize one. The later audited read
+        still authenticates the ciphertext and its name, kind and generation.
+        """
+        canonical = validate_name(name)
+        _validate_role(canonical, "agent")
+        with closing(self._open(for_write=False)) as connection:
+            return self._revision(self._row_for(connection, canonical))
+
+    def get(
+        self,
+        name: str,
+        *,
+        role: str = "agent",
+        session_id: str | None = None,
+        expected_revision: SecretRevision | None = None,
+    ) -> bytes:
         """Return the exact stored bytes, or raise.
 
         ``last_used_at`` and the audit row are written on the way out, which is
@@ -1063,7 +1095,10 @@ class SecretStore:
         with closing(self._open(for_write=True)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                record, value = self._decode(self._row_for(connection, canonical))
+                row = self._row_for(connection, canonical)
+                if expected_revision is not None and self._revision(row) != expected_revision:
+                    raise SecretChanged("The saved credential changed while awaiting approval.")
+                record, value = self._decode(row)
                 connection.execute(
                     "UPDATE secrets SET last_used_at = ? WHERE id = ?", (now, record.record_id)
                 )

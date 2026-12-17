@@ -8446,6 +8446,20 @@ class Session:
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
         synced = self._filter_declared(self._tools)
+        # The factory's warm context has no owner-turn witness. Unlike an
+        # inventory merge, this can only extend an existing local secret tool;
+        # it must never mount one in a restricted session that omitted it.
+        if (
+            self._owner_prompt_consent
+            and self._has_ui
+            and not self._origin_parent_session_id
+            and getattr(self.bridge_runtime, "transfer_device", None) is not None
+        ):
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            for index, tool in enumerate(synced):
+                if tool.name == "secret":
+                    synced[index] = with_transfer_schema(tool, self._build_tool_context())
         if synced != self._tools:
             self._tools = synced
             self._context.tools = self._tools
@@ -23049,7 +23063,29 @@ class Session:
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            _, operator_opened = session_lineage(self._session_id)
+            if owner_turn.transfer_command(required_text):
+                # No second card for an exact transfer command. The default
+                # notification surface (including headless argv) is NOT evidence
+                # of a local person, nor is an old row in another run.
+                if (
+                    not self._owner_turn_from_local_ui
+                    or not self._run_control_input
+                    or not self._has_local_foreground_approval_input()
+                    or self._job_id is not None
+                    or self._confinement_root is not None
+                    or self._shell_write_root is not None
+                ):
+                    return owner_turn.OwnerTurnWitness(
+                        False, reason=owner_turn.REASON_NOT_OWNER_HOST
+                    )
+                _, operator_opened = session_lineage(
+                    self._session_id,
+                    self._ancestor_session_ids(),
+                    state_root=self._config_dir,
+                    strict=True,
+                )
+            else:
+                _, operator_opened = session_lineage(self._session_id)
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False

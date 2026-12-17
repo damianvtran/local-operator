@@ -696,6 +696,9 @@ class BridgeRuntime:
     #: of queueing their own fetch, and it is cancelled/discarded when the
     #: bound authority is revoked. Lazily created (no loop-bound default).
     _admission_task: Any = None
+    # Native sign-in alone may attach an inbox Device; the normal Bridge
+    # enrollment and its OAuth token never constitute transfer authority.
+    transfer_device: Any = field(default=None, repr=False, compare=False, kw_only=True)
     #: session id -> sha256 of the last served §11.3 guidance note appended to
     #: a bridge result in that session. WHY: the note (hub-served, up to 2 KiB)
     #: was appended to EVERY successful bridge result, re-billing identical
