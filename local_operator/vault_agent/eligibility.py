@@ -63,6 +63,7 @@ from local_operator.vault_agent import wire
 from local_operator.vault_agent.client import VAULT_ID_RE
 
 if TYPE_CHECKING:
+    from local_operator.hub_org.eligibility import TeamRead
     from local_operator.vault_agent import trust
 
 logger = logging.getLogger(__name__)
@@ -656,6 +657,18 @@ def gate(config_dir: Path | None) -> Gate | None:
         return None
 
 
+def _account_matches(config_dir: Path, data: Mapping[str, Any]) -> bool:
+    from local_operator.hub_org.eligibility import read_record
+
+    # Older records predate desktop binding. A bound result, however, is
+    # never evidence for another member of the very same Team and device.
+    if "account_id" not in data:
+        return True
+    return bool(data["account_id"]) and data["account_id"] == (read_record(config_dir) or {}).get(
+        "account_id"
+    )
+
+
 def _gate(config_dir: Path) -> Gate | None:
     from local_operator.hub_org.eligibility import eligible_orgs
 
@@ -674,7 +687,11 @@ def _gate(config_dir: Path) -> Gate | None:
         if enr.state != "active" or enr.tenant_id not in orgs:
             return None
         data = _read_json(vault_dir(config_dir) / ELIGIBILITY_NAME)
-        if data is None or not _native_record_open(data, enr, _configured_base_url(config_dir)):
+        if (
+            data is None
+            or not _account_matches(config_dir, data)
+            or not _native_record_open(data, enr, _configured_base_url(config_dir))
+        ):
             return None
         return Gate(
             tenant_id=enr.tenant_id,
@@ -696,7 +713,7 @@ def _gate(config_dir: Path) -> Gate | None:
     # The record before the owner: a JSON read is cheaper than opening SQLite,
     # and the record is absent on every machine that never ran a refresh.
     data = _read_json(vault_dir(config_dir) / ELIGIBILITY_NAME)
-    if data is None:
+    if data is None or not _account_matches(config_dir, data):
         return None
     owner = _owner(config_dir)
     if owner is None or owner.tenant_id not in orgs:
@@ -734,17 +751,93 @@ class Observation:
     tenant_name: str | None = None
 
 
-def _write_closed(config_dir: Path, **fields: Any) -> None:
-    _write_json(
-        vault_dir(config_dir) / ELIGIBILITY_NAME,
-        {
-            "base_url": _configured_base_url(config_dir),
-            "checked_at": time.time(),
-            "delegations_available": False,
-            "eligible": False,
-            **fields,
-        },
+def is_unbound_closed_cache(cache: Mapping[str, Any] | None) -> bool:
+    """Only this legacy first-run shape can be refreshed without a device."""
+    return bool(
+        cache is not None
+        and type(cache.get("schema")) is int
+        and cache["schema"] == SCHEMA
+        and cache.get("eligible") is False
+        and cache.get("delegations_available") is False
+        and isinstance(cache.get("base_url"), str)
+        and type(cache.get("checked_at")) in (int, float)
+        and cache.keys()
+        <= {
+            "schema",
+            "base_url",
+            "checked_at",
+            "eligible",
+            "delegations_available",
+            "tenant_id",
+            "closed_by",
+        }
     )
+
+
+# Serialize only the final admission + rename, not either remote read. A
+# delayed writer cannot land *after* a newer writer that passed its own check.
+_ELIGIBILITY_WRITE_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _RefreshCache:
+    """One publication path for positive, refused, closed and backoff records."""
+
+    config_dir: Path
+    read: TeamRead | None = None
+    unbound: os.stat_result | None = None
+
+    @property
+    def path(self) -> Path:
+        return vault_dir(self.config_dir) / ELIGIBILITY_NAME
+
+    def write(self, payload: Mapping[str, Any]) -> None:
+        if self.read is not None:
+            self.read.require_current()
+            if payload.get("endpoint_id"):
+                payload = dict(payload, account_id=self.read.login.account)
+
+        def check() -> None:
+            if self.read is not None:
+                self.read.require_current()
+            if self.unbound is not None:
+                now = self.path.lstat()
+                if (
+                    not os.path.samestat(now, self.unbound)
+                    or now.st_ctime_ns != self.unbound.st_ctime_ns
+                ):
+                    raise PermissionError("Vault cache changed during refresh")
+
+        with _ELIGIBILITY_WRITE_LOCK:
+            _write_json(self.path, payload, before_replace=check)
+
+    def closed(self, **fields: Any) -> None:
+        self.write(
+            {
+                "base_url": _configured_base_url(self.config_dir),
+                "checked_at": time.time(),
+                "delegations_available": False,
+                "eligible": False,
+                **fields,
+            }
+        )
+
+    def no_owner(self) -> None:
+        # Absence of a Bridge owner already closes the gate. Never turn a
+        # corrupt/device cache or a lone grant lock into first-run evidence.
+        # Only refresh an existing, ordinary, known-unbound negative.
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return
+        if is_unbound_closed_cache(_read_json(self.path)):
+            replace(self, unbound=info).closed()
+
+
+def _write_closed(config_dir: Path, **fields: Any) -> None:
+    _RefreshCache(config_dir).closed(**fields)
 
 
 def close(config_dir: Path, *, reason: str) -> None:
@@ -754,12 +847,14 @@ def close(config_dir: Path, *, reason: str) -> None:
         _write_closed(Path(config_dir), closed_by=reason)
 
 
-def refresh(config_dir: Path, *, boundary: str, force: bool = False) -> Observation:
+def refresh(
+    config_dir: Path, *, boundary: str, force: bool = False, read: TeamRead | None = None
+) -> Observation:
     """Re-read route 1 for the owner tenant and rewrite the record. Never raises."""
 
     config_dir = Path(config_dir)
     try:
-        return _refresh(config_dir, boundary=boundary, force=force)
+        return _refresh(config_dir, boundary=boundary, force=force, read=read)
     except Exception:  # noqa: BLE001 - boundaries must never fail on the gate
         logger.debug("vault agent gate refresh failed (%s)", boundary, exc_info=True)
         return Observation(state="error")
@@ -780,7 +875,7 @@ def _reports_native_custody(body: Mapping[str, Any], tenant: str) -> bool:
 
 
 def _native_status(
-    config_dir: Path,
+    cache: _RefreshCache,
     *,
     body: Mapping[str, Any],
     base: str,
@@ -798,7 +893,7 @@ def _native_status(
         or not isinstance(rows[0], Mapping)
         or rows[0].get("tenant_id") != tenant
     ):
-        _write_closed(config_dir)
+        cache.closed()
         return Observation(state="error", tenant_id=tenant) if enr is not None else fallback
     org = rows[0]
     tenant_state = org.get("tenant_state")
@@ -812,8 +907,7 @@ def _native_status(
     )
     base_obs = {"tenant_id": tenant, "endpoint_id": enr.eid if enr else None, "tenant_name": name}
     if enr is not None:
-        _write_json(
-            vault_dir(config_dir) / ELIGIBILITY_NAME,
+        cache.write(
             {
                 **_native_binding(enr),
                 "base_url": base,
@@ -825,7 +919,7 @@ def _native_status(
             },
         )
     else:
-        _write_closed(config_dir, tenant_id=tenant)
+        cache.closed(tenant_id=tenant)
     if tenant_state in ("paused", "frozen", "disabled"):
         return Observation(state=str(tenant_state), **base_obs)
     if hub_org is None:
@@ -837,11 +931,14 @@ def _native_status(
     return Observation(state="open" if enr is not None else "enroll_required", **base_obs)
 
 
-def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
+def _refresh(
+    config_dir: Path, *, boundary: str, force: bool, read: TeamRead | None = None
+) -> Observation:
     from local_operator.hub_org import eligibility as hub
     from local_operator.vault_agent import trust
 
-    path = vault_dir(config_dir) / ELIGIBILITY_NAME
+    cache = _RefreshCache(config_dir, read)
+    path = cache.path
     try:
         hwm, stored, pinned = _read_enrollment_state(config_dir)
         enr = _native_enrollment(stored, hwm)
@@ -864,14 +961,16 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             if enr is not None:
                 fresh = _native_recent(checked, now=now, seconds=REFRESH_TTL_SECONDS)
                 backing_off = _native_recent(failed, now=now, seconds=ERROR_BACKOFF_SECONDS)
-            if not enr_changed and (fresh or backing_off):
+            if not enr_changed and (fresh or backing_off) and _account_matches(config_dir, data):
                 current = gate(config_dir)
                 return Observation(state="open" if current else "cached")
 
     base = _configured_base_url(config_dir)
-    resolved = hub.person_client(config_dir, base)
+    resolved = (
+        hub.person_client(config_dir, base) if read is None else (read.client(), read.login.account)
+    )
     if resolved is None:
-        _write_closed(config_dir)
+        cache.closed()
         return Observation(state="signed_out")
     orgs = {org.tenant_id: org for org in hub.eligible_orgs(config_dir)}
     explicit = boundary == "explicit"
@@ -886,7 +985,7 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     # ``no_endpoint`` — while keeping ``eligibility.json`` and ``gate()``
     # strictly closed.
     if not explicit and not orgs:
-        _write_closed(config_dir)
+        cache.closed()
         return Observation(state="not_team")
 
     tenant: str
@@ -894,15 +993,15 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     if enr is not None:
         if enr.state != "active" or (not explicit and enr.tenant_id not in orgs):
             if not orgs:
-                _write_closed(config_dir)
+                cache.closed()
                 return Observation(state="not_team")
-            _write_closed(config_dir, tenant_id=enr.tenant_id, endpoint_id=enr.eid)
+            cache.closed(tenant_id=enr.tenant_id, endpoint_id=enr.eid)
             return Observation(state="no_endpoint", tenant_id=enr.tenant_id, endpoint_id=enr.eid)
         tenant = enr.tenant_id
         endpoint_id = enr.eid
     elif pinned or is_floor_pinned_gen2(config_dir):
         # An initially legacy root can pin Gen 2 during credential lookup.
-        _write_closed(config_dir)
+        cache.closed()
         return Observation(state="not_team" if not orgs else "no_endpoint")
     else:
         owner = _owner(config_dir)
@@ -910,11 +1009,11 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             # A clean native device has no Bridge owner. Only an explicit read
             # for an unambiguous Team may diagnose native enrollment here.
             if not explicit or len(orgs) != 1:
-                _write_closed(config_dir)
+                cache.no_owner()
                 return Observation(state="not_team" if not orgs else "no_endpoint")
             tenant, endpoint_id = next(iter(orgs)), None
         elif not explicit and owner.tenant_id not in orgs:
-            _write_closed(config_dir)
+            cache.closed(tenant_id=owner.tenant_id, endpoint_id=owner.endpoint_id)
             return Observation(state="not_team" if not orgs else "no_endpoint")
         else:
             tenant, endpoint_id = owner.tenant_id, owner.endpoint_id
@@ -930,22 +1029,26 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
     from local_operator.vault_agent.client import VaultClient
 
     client = VaultClient.for_person(resolved[0])
+    if read is not None:
+        read.require_current()
     try:
         body = client.status(tenant)
     except Exception as exc:  # noqa: BLE001 - classified below
+        if read is not None:
+            read.require_current()
         if endpoint_id is None:
-            _write_closed(config_dir)
+            cache.closed()
             return fallback_obs
         status = getattr(exc, "status_code", None)
         if status == 404:
             # VAULT_ENABLED off: route 1 is not registered at all (VAULT.md
             # §6.12), which is the dark gate, not an outage.
-            _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
+            cache.closed(tenant_id=tenant, endpoint_id=endpoint_id)
             return Observation(state="unavailable", tenant_id=tenant) if entitled else fallback_obs
         if status in (401, 403):
             code = getattr(exc, "code", None)
             closed_extra = {"closed_by": "team_trial_ended"} if code == "team_trial_ended" else {}
-            _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id, **closed_extra)
+            cache.closed(tenant_id=tenant, endpoint_id=endpoint_id, **closed_extra)
             if status == 401:
                 return Observation(state="signed_out", tenant_id=tenant, endpoint_id=endpoint_id)
             if code == "team_trial_ended":
@@ -961,26 +1064,30 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
                 else fallback_obs
             )
         if not entitled:
-            _write_closed(config_dir, tenant_id=tenant, endpoint_id=endpoint_id)
+            cache.closed(tenant_id=tenant, endpoint_id=endpoint_id)
             return fallback_obs
         if enr is not None:
-            _write_closed(
-                config_dir, **_native_binding(enr), checked_at=None, last_error_at=time.time()
-            )
+            cache.closed(**_native_binding(enr), checked_at=None, last_error_at=time.time())
             return Observation(state="error", tenant_id=tenant)
         data = _read_json(path) or {}
+        if not _account_matches(config_dir, data) or (
+            read is not None and data.get("account_id") != read.login.account
+        ):
+            data = {}  # never re-label a previous person's positive as this person's
         data["last_error_at"] = time.time()
-        _write_json(path, data)
+        cache.write(data)
         logger.debug("vault status read failed (%s)", boundary, exc_info=True)
         return Observation(state="error", tenant_id=tenant)
 
+    if read is not None:
+        read.require_current()
     custody = body.get("custody")
     if enr is not None or (
         isinstance(custody, Mapping)
         and (custody.get("generation") == 2 or custody.get("human_auth_mode") == "console_session")
     ):
         return _native_status(
-            config_dir,
+            cache,
             body=body,
             base=base,
             tenant=tenant,
@@ -989,7 +1096,7 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             fallback=fallback_obs,
         )
     if endpoint_id is None:
-        _write_closed(config_dir)
+        cache.closed()
         return fallback_obs
 
     org = next(
@@ -1016,7 +1123,7 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
             "endpoint_id": endpoint_id,
             "tenant_state": tenant_state,
         }
-        _write_closed(config_dir, **closed_fields)
+        cache.closed(**closed_fields)
         if tenant_state in ("frozen", "disabled", "paused"):
             return Observation(
                 state=str(tenant_state),
@@ -1038,7 +1145,7 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
         "principal_state": principal.get("state") if isinstance(principal, Mapping) else None,
         "last_error_at": None,
     }
-    _write_json(path, record)
+    cache.write(record)
     base_obs = {"tenant_id": tenant, "endpoint_id": endpoint_id, "tenant_name": name}
     # Frozen, disabled, and trial-paused first: route 1 answers all three with
     # ``eligible:false`` too (VAULT.md §14 / paused Team trial), and the tenant

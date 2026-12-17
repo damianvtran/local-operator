@@ -978,10 +978,8 @@ async def status(
     # A newly eligible workspace can first appear on return from checkout
     # or an invitation. Never act on a cached answer, a retained endpoint,
     # or a stale payload served through a throttle.
-    host = getattr(request.app.state, "desktop_auth", None)
     if (
-        host is not None
-        and check.state == STATE_READY
+        check.state == STATE_READY
         and not check.from_cache
         and check.error is None
         and check.account_id
@@ -999,6 +997,11 @@ async def status(
                 and tenant
             }
             if tenants:
+                # Status can be the first desktop read after a restart; use the
+                # same lazy host as /auth, never a second selection or store.
+                from local_operator.server.routes.auth import get_desktop_auth
+
+                host = await get_desktop_auth(request, config_manager)
                 enrol.on_desktop_team_change(
                     config_manager.config_dir,
                     host.store,

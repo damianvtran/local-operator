@@ -136,12 +136,20 @@ def run_boundary(
 
     try:
         try:
+            store = el._desktop_store.get()
+            login = (
+                el.DesktopLogin.capture(store, el._configured_base_url(config_dir))
+                if store is not None
+                else None
+            )
             orgs = el.refresh(Path(config_dir), boundary=boundary, force=force)
         finally:
             if refreshed is not None:
                 refreshed.set()
         if orgs:
-            refresh_team_tools(Path(config_dir), boundary, force=force)
+            refresh_team_tools(
+                Path(config_dir), boundary, force=force, read=el.TeamRead.capture(login)
+            )
             sync_new_teams(Path(config_dir))
         else:
             # Even a lapsed member may have a pending revoke (§5.4). With no
@@ -151,33 +159,28 @@ def run_boundary(
         logger.debug("org hub enrol failed (%s)", boundary, exc_info=True)
 
 
-def refresh_team_tools(config_dir: Path, boundary: str, *, force: bool = True) -> None:
-    """After a verified Team change, recheck even a fresh negative Vault gate.
+def refresh_team_tools(
+    config_dir: Path,
+    boundary: str,
+    *,
+    force: bool = True,
+    read: el.TeamRead | None = None,
+) -> None:
+    """Recheck even a fresh negative gate. This is not enrollment or consent.
 
-    This is the existing sign-in admission path, not an enrollment or consent
-    decision. Run outside the Hub lock, with the verifying login still in scope.
+    Do not hold the membership lock across either network call. Carry the
+    original login through both reads, not whichever person is selected later.
     """
-    store = el._desktop_store.get()
-
-    def current() -> bool:
-        if store is None:
-            return True
-        record = el.read_record(config_dir) or {}
-        account = store.current_local_oauth_account("radient")
-        return bool(account) and (
-            record.get("account_id") == account
-            and record.get("base_url") == el._configured_base_url(config_dir)
-        )
-
-    if current():
-        _refresh_vault_gate(config_dir, boundary, force=force)
-    # Vault can spend time on the network. Don't ask as a sibling login when
-    # the desktop changed while its answer was in flight.
-    if current():
-        _guard_check_point(config_dir, boundary)
+    if read is None and el._desktop_store.get() is not None:
+        return  # Never fall back to anonymous rotation on a desktop pass.
+    if read is not None and not read.current():
+        return
+    _refresh_vault_gate(config_dir, boundary, force=force, read=read)
+    if read is None or read.current():
+        _guard_check_point(config_dir, boundary, read=read)
 
 
-def _guard_check_point(config_dir: Path, boundary: str) -> None:
+def _guard_check_point(config_dir: Path, boundary: str, *, read: el.TeamRead | None = None) -> None:
     """Queue any Guard consent prompt the org raised. Never raises, never prompts.
 
     ``guard.consent.check_point`` re-reads the same zero-network gate itself,
@@ -187,18 +190,28 @@ def _guard_check_point(config_dir: Path, boundary: str) -> None:
     try:
         from local_operator.guard import consent as guard_consent
 
-        guard_consent.check_point(config_dir, boundary=boundary)
+        if read is None:
+            guard_consent.check_point(config_dir, boundary=boundary)
+        else:
+            guard_consent.check_point(
+                config_dir, boundary=boundary, transport_factory=read.client, admit=read.current
+            )
     except Exception:  # noqa: BLE001 - a Guard read never fails a boundary
         logger.debug("guard consent check point failed (%s)", boundary, exc_info=True)
 
 
-def _refresh_vault_gate(config_dir: Path, boundary: str, *, force: bool) -> None:
+def _refresh_vault_gate(
+    config_dir: Path, boundary: str, *, force: bool, read: el.TeamRead | None = None
+) -> None:
     """Refresh ``vault_agent.eligibility`` at this boundary. Never raises."""
 
     try:
         from local_operator.vault_agent import eligibility as vault_gate
 
-        vault_gate.refresh(config_dir, boundary=boundary, force=force)
+        if read is None:
+            vault_gate.refresh(config_dir, boundary=boundary, force=force)
+        else:
+            vault_gate.refresh(config_dir, boundary=boundary, force=force, read=read)
     except Exception:  # noqa: BLE001 - a gate refresh never fails a boundary
         logger.debug("vault agent gate refresh failed (%s)", boundary, exc_info=True)
 
@@ -403,7 +416,12 @@ def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
     """
     from local_operator.hub_org.team_catalogue import current_subscription
 
+    store = el._desktop_store.get()
+    login = el.DesktopLogin.capture(store, ref.base_url) if store is not None else None
+
     def selected() -> tuple[Any, str | None] | None:
+        if store is not None and (login is None or not login.current()):
+            return None
         base = el._configured_base_url(config_dir)
         choices = ref.selection(config_dir)
         if base != ref.base_url or not any(choices[kind] for kind in KINDS):
@@ -435,13 +453,20 @@ def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
                 selected=person,
                 admit=lambda: selected() is not None,
             )
+            read = el.TeamRead.capture(login)
         except PermissionError:
             # The login or choice moved while the membership response was in flight.
             return True
     if complete and current_subscription(config_dir, ref.tenant_id, ref.account_id) == ref:
         if selected() is not None:
-            refresh_team_tools(config_dir, "team-subscription")
+            refresh_team_tools(config_dir, "team-subscription", read=read)
     return complete
+
+
+# Only waiters coalesce: once the GET starts, a later mutation requires a
+# new read. Never hold this mutex over file locking, login checks or I/O.
+_trial_waiters: dict[el.DesktopLogin, threading.Thread] = {}
+_trial_mutex = threading.Lock()
 
 
 def on_desktop_team_change(
@@ -461,9 +486,6 @@ def on_desktop_team_change(
     A rotating proxy bearer must not wake a different displayed person's tools.
     """
     from local_operator.hub_org import team_catalogue
-    from local_operator.providers.radient_credentials import (
-        org_oauth_destination_allowed,
-    )
 
     if (
         not tenants
@@ -471,23 +493,18 @@ def on_desktop_team_change(
         or store.db_path != (config_dir / "auth.db").resolve()
     ):
         return
-    row = store.current_local_oauth_credential("radient", allow_refresh=True)
-    if row is None or not isinstance(account := row.data.get("account_id"), str) or not account:
-        return
-    if account_id is not None and account_id != account:
-        return
-    if bearer is not None and row.data.get("access") != bearer:
-        return
-    identity = row.id, row.created_at, account
+    login = el.DesktopLogin.capture(store, base, bearer=bearer)
+    if login is None or (account_id is not None and account_id != login.account):
+        return None
+    account = login.account
+    current = login.current
+    trial = boundary == "team-trial"
 
-    def current() -> bool:
-        live = store.current_local_oauth_credential("radient", allow_refresh=True)
-        return (
-            live is not None
-            and (live.id, live.created_at, live.data.get("account_id")) == identity
-            and el._configured_base_url(config_dir) == base
-            and org_oauth_destination_allowed(base)
-        )
+    def stop_waiting() -> None:
+        if trial:
+            with _trial_mutex:
+                if _trial_waiters.get(login) is thread:
+                    del _trial_waiters[login]
 
     def needed() -> bool:
         if boundary == "team-trial":
@@ -505,7 +522,8 @@ def on_desktop_team_change(
             with team_catalogue.desktop_login(store, refresh=False):
                 if not current():
                     return
-                with el.refresh_lock(config_dir) as held:
+                with el.refresh_lock(config_dir, wait=trial) as held:
+                    stop_waiting()
                     if not held or not current() or not needed():
                         return
                     selected = el.person_client(config_dir, base)
@@ -515,19 +533,31 @@ def on_desktop_team_change(
                         config_dir, boundary=boundary, selected=selected, admit=current
                     ):
                         return
+                    read = el.TeamRead.capture(login)
                 if current() and tenants.intersection(
                     o.tenant_id for o in el.eligible_orgs(config_dir)
                 ):
-                    refresh_team_tools(config_dir, boundary)
+                    refresh_team_tools(config_dir, boundary, read=read)
                     if current():
                         sync_new_teams(config_dir)
         except Exception:  # noqa: BLE001 - best effort, including a login change at replace
             logger.debug("desktop Team refresh skipped (%s)", boundary, exc_info=True)
+        finally:
+            stop_waiting()
 
     if not needed():
         return None
     thread = threading.Thread(target=run, name="hub-org-team-change", daemon=True)
-    thread.start()
+    if trial:
+        with _trial_mutex:
+            if login in _trial_waiters:
+                return None
+            _trial_waiters[login] = thread
+    try:
+        thread.start()
+    except RuntimeError:
+        stop_waiting()
+        raise
     return thread
 
 

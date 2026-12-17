@@ -268,11 +268,12 @@ def _atomic_write(
 
 
 @contextlib.contextmanager
-def refresh_lock(config_dir: Path) -> Iterator[bool]:
-    """Single-flight, non-blocking: yields ``True`` to the holder, ``False`` to a loser.
+def refresh_lock(config_dir: Path, *, wait: bool = False) -> Iterator[bool]:
+    """Single-flight, non-blocking by default: yields ``True`` to the holder, ``False`` to a loser.
 
     A loser skips its refresh/enrol rather than queueing — the holder is already
     doing the same work, and a TUI start must never wait on a daemon's pull.
+    Only a post-mutation worker waits: the holder may have read the old plan.
     """
 
     path = _lock_path(config_dir)
@@ -284,11 +285,14 @@ def refresh_lock(config_dir: Path) -> Iterator[bool]:
         return
     try:
         try:
-            import fcntl
+            if os.name == "nt":  # pragma: no cover - same lock across desktop and daemon
+                import msvcrt
 
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except ImportError:  # Windows: no flock; best-effort, still serial per process
-            pass
+                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             yield False
             return
@@ -417,43 +421,115 @@ def _fetch_memberships(config_dir: Path, base_url: str) -> tuple[str | None, lis
     return account_id, client.list_memberships()
 
 
-def refresh_displayed_login(store: Any) -> bool:
-    """Return true only when a newly displayed person freshly verified a Team."""
-    account = store.displayed_oauth_account("radient")
-    if not account:
-        return False
+@dataclass(frozen=True)
+class DesktopLogin:
+    """One local OAuth row at one approved destination, never a rotating bearer."""
+
+    store: Any
+    base: str
+    account: str
+    row_id: int
+    created_at: int
+
+    @classmethod
+    def capture(cls, store: Any, base: str, *, bearer: str | None = None) -> DesktopLogin | None:
+        row = store.current_local_oauth_credential("radient", allow_refresh=True)
+        if row is None or (bearer is not None and row.data.get("access") != bearer):
+            return None
+        account = row.data.get("account_id")
+        if not isinstance(account, str) or not account:
+            return None
+        return cls(store, base, account, row.id, row.created_at)
+
+    def current(self) -> bool:
+        from local_operator.providers.radient_credentials import (
+            org_oauth_destination_allowed,
+        )
+
+        return (
+            self == self.capture(self.store, self.base)
+            and _configured_base_url(self.store.db_path.parent) == self.base
+            and org_oauth_destination_allowed(self.base)
+        )
+
+
+@dataclass(frozen=True)
+class TeamRead:
+    """Tie both status reads to the login and the membership verdict that launched them."""
+
+    login: DesktopLogin
+    checked_at: float
+
+    @classmethod
+    def capture(cls, login: DesktopLogin | None) -> TeamRead | None:
+        # Forced refreshes take this snapshot before releasing refresh_lock.
+        if login is None:
+            return None
+        stamp = (read_record(login.store.db_path.parent) or {}).get("checked_at")
+        return cls(login, stamp) if isinstance(stamp, (float, int)) else None
+
+    def current(self) -> bool:
+        # A more recent refresh for the SAME person also supersedes this one.
+        # Catalogue writes, on the other hand, preserve the membership stamp.
+        data = read_record(self.login.store.db_path.parent) or {}
+        return (
+            data.get("account_id") == self.login.account
+            and data.get("base_url") == self.login.base
+            and data.get("checked_at") == self.checked_at
+            and self.login.current()
+        )
+
+    def require_current(self) -> None:
+        if not self.current():
+            raise PermissionError("Team eligibility changed during status read")
+
+    def client(self) -> Any:
+        self.require_current()
+        person = person_client(self.login.store.db_path.parent, self.login.base)
+        if person is None or person[1] != self.login.account:
+            raise PermissionError("Team login is no longer available")
+        self.require_current()
+        return person[0]
+
+
+def refresh_displayed_login(store: Any) -> TeamRead | None:
+    """Return a freshly verified Team verdict for a newly displayed login."""
     root = store.db_path.parent
     base = _configured_base_url(root)
+    login = DesktopLogin.capture(store, base)
+    if login is None or store.displayed_oauth_account("radient") != login.account:
+        return None
 
     def matches() -> bool:
         data = read_record(root) or {}
-        return (data.get("base_url"), data.get("account_id")) == (base, account)
+        return (data.get("base_url"), data.get("account_id")) == (base, login.account)
 
     if not matches():
         with refresh_lock(root) as held:
             if held and not matches():
                 selected = person_client(root, base)
-                if selected is None or selected[1] != account:
-                    return False
+                if selected is None or selected[1] != login.account:
+                    return None
 
                 def current() -> bool:
                     return (
-                        _configured_base_url(root) == base
-                        and store.displayed_oauth_account("radient") == account
+                        login.current()
+                        and store.displayed_oauth_account("radient") == login.account
                     )
 
                 # Recheck even a refused GET before publishing: the display
                 # may have changed again while the request was in flight.
                 if current():
                     with contextlib.suppress(PermissionError):
-                        return (
+                        if (
                             refresh_memberships_locked(
                                 root, boundary="desktop-login", selected=selected, admit=current
                             )
                             and current()
-                            and bool(eligible_orgs(root))
-                        )
-    return False
+                            and eligible_orgs(root)
+                        ):
+                            return TeamRead.capture(login)
+    return None
 
 
 def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:

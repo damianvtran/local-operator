@@ -39,10 +39,10 @@ def desktop_login(store: Any | None, *, refresh: bool = True) -> Iterator[bool]:
         # A new /me can precede a preference edit (or need none). Do this
         # before either cadence reads the gate, even when the old list is empty.
         # A verified activation already owns the guarded memberships read.
-        if store is not None and refresh and el.refresh_displayed_login(store):
+        if store is not None and refresh and (read := el.refresh_displayed_login(store)):
             from local_operator.hub_org import enrol
 
-            enrol.refresh_team_tools(store.db_path.parent, "desktop-login")
+            enrol.refresh_team_tools(store.db_path.parent, "desktop-login", read=read)
             yield True
         else:
             yield False

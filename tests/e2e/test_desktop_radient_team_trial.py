@@ -18,6 +18,7 @@ import asyncio
 import json
 import secrets
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -185,6 +186,7 @@ async def test_activation_rechecks_fresh_negative_gate_once(
     (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
     stub = TrialStub()
     member = TeamHub.member(TENANT, "member", "active")
+    entered, release = asyncio.Event(), asyncio.Event()
     reads = []
     workers = []
     activate = enrol.on_desktop_team_change
@@ -205,6 +207,10 @@ async def test_activation_rechecks_fresh_negative_gate_once(
     async def memberships(request: Request):
         assert request.headers["Authorization"] == "Bearer member-a"
         reads.append("memberships")
+        if trigger == "team_trial.start" and not entered.is_set():
+            entered.set()
+            await release.wait()
+            return {"result": {"memberships": []}}
         return {"result": {"memberships": [member]}}
 
     @stub.app.get("/v1/guard/status")
@@ -238,8 +244,15 @@ async def test_activation_rechecks_fresh_negative_gate_once(
                 base_url=desktop, headers={"Authorization": "Bearer " + token}
             ) as client,
         ):
-            await client.get("/v1/auth/status")
-            _login(app.state.desktop_auth.store, "a")
+            # On a cold start the stored login exists before /auth/status or
+            # any other route has initialized the in-process desktop host.
+            from local_operator.providers.auth_store import AuthStore
+
+            store = AuthStore(root / "auth.db", config_dir=root)
+            try:
+                _login(store, "a")
+            finally:
+                store.close()
             body = _start() if trigger == "team_trial.start" else {"operation": trigger}
 
             async def request():
@@ -250,9 +263,37 @@ async def test_activation_rechecks_fresh_negative_gate_once(
             if trigger == "window_focus":
                 assert (await request()).status_code == 200
                 assert not workers  # a cached positive is not an activation event
+                assert getattr(app.state, "desktop_auth", None) is None
                 cached = False
-            response = await request()
-            assert response.status_code == 200, response.text
+            if trigger == "team_trial.start":
+                # The timer already holds refresh_lock, with a pre-trial [] in
+                # flight. A receipt replay never starts a second worker.
+                old = asyncio.create_task(
+                    asyncio.to_thread(el.refresh, root, boundary="timer", force=True)
+                )
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    response = await request()
+                    assert response.status_code == 200, response.text
+                    assert (await request()).status_code == 200
+                    assert len(workers) == 1 and workers[0].is_alive()
+                    assert (
+                        enrol.on_desktop_team_change(
+                            root,
+                            app.state.desktop_auth.store,
+                            base=hub,
+                            boundary="team-trial",
+                            tenants={TENANT},
+                            account_id="a",
+                        )
+                        is None
+                    )
+                finally:
+                    release.set()
+                    await old
+            else:
+                response = await request()
+                assert response.status_code == 200, response.text
             assert len(workers) == 1
             await asyncio.to_thread(workers[0].join, 5)
             assert not workers[0].is_alive()
@@ -264,8 +305,193 @@ async def test_activation_rechecks_fresh_negative_gate_once(
             # No repeat activation for a replay or a matching foreground read.
             assert len(workers) == 1
             proxy_reads = ["memberships"] if trigger == "memberships.list" else []
-            assert reads == proxy_reads + ["memberships", "guard"] + proxy_reads
+            timer_reads = ["memberships"] if trigger == "team_trial.start" else []
+            assert reads == timer_reads + proxy_reads + ["memberships", "guard"] + proxy_reads
             assert len(stub.requests) == int(trigger == "team_trial.start")
+
+
+@asynccontextmanager
+async def _vault_trial(root, monkeypatch, stub):
+    """Use an isolated synthetic provider for both activation and guided reads."""
+    from types import SimpleNamespace
+
+    from local_operator import env
+    from local_operator.hub_org import enrol
+    from local_operator.providers import radient_credentials
+    from local_operator.server.app import app
+    from local_operator.server.routes import desktop_radient
+    from tests.e2e.test_desktop_radient import serve
+    from tests.e2e.test_org_team_subscription import _login
+    from tests.unit.server.test_desktop_vault_onboarding import ACCOUNT
+    from tests.unit.server.test_desktop_vault_onboarding import TENANT as team
+    from tests.unit.server.test_desktop_vault_onboarding import membership
+
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
+    workers = []
+    activate = enrol.on_desktop_team_change
+
+    def observe(*args, **kwargs):
+        worker = activate(*args, **kwargs)
+        if worker is not None:
+            workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(enrol, "on_desktop_team_change", observe)
+
+    @stub.app.get("/v1/me/memberships")
+    async def memberships():
+        return {"result": {"memberships": [membership(team)]}}
+
+    async with serve(stub.app) as upstream:
+        base = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", base)
+        monkeypatch.setattr(env, "DEFAULT_RADIENT_API_BASE_URL", base)
+        monkeypatch.setattr(
+            radient_credentials, "get_provider_definition", lambda _: SimpleNamespace(base_url=base)
+        )
+        monkeypatch.setattr(desktop_radient, "base_url", lambda: base)
+        async with (
+            serve(app) as desktop,
+            httpx.AsyncClient(
+                base_url=desktop, headers={"Authorization": "Bearer " + token}
+            ) as client,
+        ):
+            assert (await client.get("/v1/auth/status")).status_code == 200
+            store = app.state.desktop_auth.store
+            _login(store, ACCOUNT)
+
+            async def start(*, switch=False):
+                before = len(workers)
+                body = {"operation": "account"} if switch else {**_start(), "tenant_id": team}
+                response = await client.post("/v1/desktop/radient", json=body)
+                assert response.status_code == 200, response.text
+                assert len(workers) == before + 1
+                return workers[-1]
+
+            try:
+                yield client, store, start
+            finally:
+                for worker in workers:
+                    await asyncio.to_thread(worker.join, 5)
+                    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("change", ["login", "same_login", "base", "none"])
+async def test_late_vault_status_cannot_publish(headless_tui_env, monkeypatch, change):
+    """A's delayed positive cannot replace a newer denial on the same device."""
+    from local_operator.vault_agent import eligibility as vault
+    from local_operator.vault_agent.trust import TrustHWM
+    from tests.e2e.test_org_team_subscription import _login
+    from tests.unit.server.test_desktop_vault_onboarding import ACCOUNT
+    from tests.unit.server.test_desktop_vault_onboarding import TENANT as team
+    from tests.unit.server.test_desktop_vault_onboarding import native_status
+
+    root = headless_tui_env
+    # This test needs only the public enrollment metadata, never a signer.
+    eid = "vep_" + "1" * 32
+    enrollment = vault.Enrollment(eid, team, 1, 1, 1, 2, "f" * 64)
+    hwm = TrustHWM(generation=2, endpoint_row_revs={eid: 1}, endpoint_ae={eid: 1})
+    monkeypatch.setattr(vault, "_read_enrollment_state", lambda _: (hwm, enrollment, True))
+    entered, release = asyncio.Event(), asyncio.Event()
+    stub = TrialStub()
+    reads = []
+
+    @stub.app.get("/v1/me")
+    async def switch(request: Request):
+        from tests.unit.server.test_desktop_vault_onboarding import membership
+
+        assert request.headers["authorization"] == "Bearer member-b"
+        return {"result": {"account": {"id": "b"}, "memberships": [membership(team)]}}
+
+    @stub.app.get("/v1/vaults/status")
+    async def status(request: Request, tenant_id: str):
+        assert tenant_id == team
+        reads.append(request.headers["authorization"])
+        if len(reads) == 1:
+            entered.set()
+            await release.wait()
+            return native_status(team)
+        return native_status(team, eligible=False)
+
+    path = vault.vault_dir(root) / vault.ELIGIBILITY_NAME
+    before = None
+    async with _vault_trial(root, monkeypatch, stub) as (_, store, start):
+        if change == "login":
+            _login(store, "b")
+        await start()
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            if change in {"login", "same_login"}:
+                newer = await start(switch=change == "login")
+                await asyncio.to_thread(newer.join, 5)
+                assert not newer.is_alive()
+                before = path.read_bytes()
+                assert json.loads(before)["eligible"] is False
+            elif change == "base":
+                monkeypatch.setenv("RADIENT_API_BASE_URL", "https://other.invalid/v1")
+        finally:
+            release.set()
+    assert reads[0] == "Bearer member-" + ACCOUNT
+    if change in {"login", "same_login"}:
+        assert reads[1:] == ["Bearer member-" + ("b" if change == "login" else ACCOUNT)]
+        assert path.read_bytes() == before
+    elif change == "base":
+        assert not path.exists()
+    assert vault.is_open(root) is (change == "none")
+
+
+@pytest.mark.parametrize("mode", ["corrupt", "endpoint", "orphan", "clean"])
+async def test_activation_preserves_ambiguous_device_state(headless_tui_env, monkeypatch, mode):
+    from fastapi.responses import Response
+
+    from local_operator.hub_org import eligibility as el
+    from local_operator.vault_agent import eligibility as vault
+    from tests.unit.server.test_desktop_vault_onboarding import ACCOUNT, GUIDED, PATH
+    from tests.unit.server.test_desktop_vault_onboarding import TENANT as team
+    from tests.unit.server.test_desktop_vault_onboarding import membership, readiness
+
+    root = headless_tui_env
+    stub = TrialStub()
+    calls = []
+
+    @stub.app.get("/v1/me")
+    async def profile():
+        calls.append("profile")
+        return {
+            "result": {
+                "identity": {"account_id": ACCOUNT},
+                "account": {"id": ACCOUNT},
+                "memberships": [membership(team)],
+            }
+        }
+
+    @stub.app.get("/v1" + GUIDED)
+    async def guided():
+        calls.append("guided")
+        return Response(readiness(), media_type="application/json")
+
+    async with _vault_trial(root, monkeypatch, stub) as (client, _, start):
+        directory = vault.vault_dir(root)
+        directory.mkdir(parents=True, exist_ok=True)
+        if mode == "corrupt":
+            (directory / vault.ELIGIBILITY_NAME).write_bytes(b"{")
+        elif mode == "endpoint":
+            vault._write_closed(root, endpoint_id="vep_existing", tenant_id=team)
+        elif mode == "orphan":
+            assert vault.grant_cache_revision(root) == 0
+        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        worker = await start()
+        await asyncio.to_thread(worker.join, 5)
+        assert not worker.is_alive() and [org.tenant_id for org in el.eligible_orgs(root)] == [team]
+        result = await client.get(PATH, params={"view": "guided", "expected_account_id": ACCOUNT})
+        assert result.status_code == 200, result.text
+        state = result.json()["result"]
+        assert state["state"] == ("guided_readiness" if mode == "clean" else "unavailable")
+        assert state["guided_admissible"] is (mode == "clean")
+        assert calls == ["profile"] + (["guided"] if mode == "clean" else [])
+        assert {p.name: p.read_bytes() for p in directory.iterdir()} == before
 
 
 async def test_status_reads_the_trial_block(headless_tui_env, monkeypatch) -> None:

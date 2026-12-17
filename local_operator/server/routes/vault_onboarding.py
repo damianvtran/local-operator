@@ -359,23 +359,7 @@ def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavai
                 if vault._GRANT_LOCK_NAME in names
                 else _read_local_record(path, vault.SCHEMA)
             )
-            if (
-                cache is None
-                or cache.get("eligible") is not False
-                or cache.get("delegations_available") is not False
-                or not isinstance(cache.get("base_url"), str)
-                or type(cache.get("checked_at")) not in (int, float)
-                or cache.keys()
-                - {
-                    "schema",
-                    "base_url",
-                    "checked_at",
-                    "eligible",
-                    "delegations_available",
-                    "tenant_id",
-                    "closed_by",
-                }
-            ):
+            if not vault.is_unbound_closed_cache(cache):
                 return "unavailable"
         elif names:
             # Any other entry, including a broken link, could be an enrollment,
