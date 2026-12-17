@@ -49,12 +49,23 @@ POLICY_FILENAME = "computer-use-policy.json"
 MAX_APP_ID_LENGTH = 256
 
 #: Hard non-overridable exact bundle/process identifiers (lowercased).
+#:
+#: Each desktop companion names an app differently, so every credential surface
+#: needs an entry in the vocabulary of every platform it ships on: macOS reports
+#: a bundle id (``com.1password.1password``), Windows the executable image name
+#: (``1password.exe``, from ``GetModuleBaseNameW``) and Linux the X11
+#: ``WM_CLASS`` (``1password``). Blanket access makes anything missing here
+#: reachable by default, so a bundle-id-only entry protects macOS alone.
+#: Matching is spelling-tolerant (see :func:`_app_id_match_forms`); entries stay
+#: literal so this list can be diffed against the companions' own deny-lists.
 HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
     {
-        # macOS security / TCC / Keychain / LocalAuthentication / Passwords
+        # --- macOS (bundle ids) ---
+        # Security / TCC / Keychain / LocalAuthentication / Passwords
         "com.apple.securityagent",
         "com.apple.keychainaccess",
         "com.apple.authorizationhost",
+        "com.apple.ctkahp",  # CryptoTokenKit "Smartcard Agent" (token PIN prompt)
         "com.apple.tcc",
         "com.apple.usernotificationcenter",
         "com.apple.systempreferences",
@@ -63,7 +74,8 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.apple.localauthenticationremoteservice",
         "com.apple.coreauthui",
         "com.apple.passwords",
-        # Password & credential managers (non-overridable secret vaults)
+        # Password & credential managers (non-overridable secret vaults); the
+        # vendor prefixes in HARD_DENIED_APP_PREFIXES cover their helper apps.
         "com.1password.1password",
         "com.agilebits.onepassword7",
         "com.agilebits.onepassword-osx",
@@ -72,20 +84,55 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.dashlane.dashlane",
         "com.dashlane.dashlanephonefinal",
         "org.keepassxc.keepassxc",
-        # Companion's own permission/approval controls
+        # --- All platforms: the companion's own permission/approval controls ---
         "com.local-operator.computer",
+        "com.local-operator.computer.hotkey-helper",
         "local-operator-computer",
         "local-operator-computer.exe",
         "localoperatorcomputer",
         "local operator computer",
-        # Windows UAC / Secure Desktop / Credential UI
+        # --- Windows + Linux (process / executable names) ---
+        # Password managers and authenticators. The macOS bundle ids above never
+        # match here: Windows reports ``<name>.exe`` and Linux ``<name>``, so
+        # both spellings are listed for each vault.
+        "1password",
+        "1password.exe",
+        "bitwarden",
+        "bitwarden.exe",
+        "keepassxc",
+        "keepassxc.exe",
+        "keepass",
+        "keepass.exe",
+        "keepass2",
+        "keepass2.exe",
+        "lastpass",
+        "lastpass.exe",
+        "dashlane",
+        "dashlane.exe",
+        "authy",
+        "authy.exe",
+        "yubico authenticator",
+        "yubico authenticator.exe",
+        "yubioath-desktop",
+        "yubioath-desktop.exe",
+        # Image names these two actually ship under, which their product names
+        # above do not match: Authy Desktop installs ``Authy Desktop.exe`` and
+        # Yubico Authenticator installs ``authenticator.exe`` (per the Yubico
+        # Authenticator User Guide).
+        "authy desktop",
+        "authy desktop.exe",
+        "authenticator",
+        "authenticator.exe",
+        # --- Windows: UAC / Secure Desktop / Credential UI / lock screen ---
         "consent.exe",
         "credentialuibroker.exe",
         "winlogon.exe",
         "logonui.exe",
+        "lockapp.exe",
         "securesystem",
         "microsoft.windows.secureassessmentbrowser",
-        # Linux polkit / pinentry / secret prompters
+        "microsoft.windows.sechealthui",  # Windows Security (Defender) app
+        # --- Linux: polkit / pinentry / keyrings / secret prompters ---
         "polkit-gnome-authentication-agent-1",
         "polkit-mate-authentication-agent-1",
         "polkit-kde-authentication-agent-1",
@@ -101,16 +148,36 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "pinentry-curses",
         "gcr-prompter",
         "ssh-askpass",
+        "gnome-keyring-daemon",
+        "seahorse",  # GNOME "Passwords and Keys"
+        "kwalletmanager5",
+        "kwalletd5",
+        "kwalletd6",
     }
 )
 
 #: Hard non-overridable app-ID prefixes (lowercased).
+#:
+#: Prefixes are reserved for namespaced identifiers (reverse-DNS bundle ids and
+#: the ``pinentry-<toolkit>`` family). Bare process names such as ``keepassxc``
+#: are deliberately exact-only above: a ``keepass`` prefix would also swallow
+#: unrelated apps that merely share the leading letters.
 HARD_DENIED_APP_PREFIXES: tuple[str, ...] = (
-    "com.1password.",
-    "com.agilebits.onepassword",
+    # macOS system security surfaces
     "com.apple.localauthentication.",
     "com.apple.security.",
     "com.apple.tcc.",
+    # macOS password managers / authenticators (main app plus helpers, browser
+    # bridges and per-channel variants published under the vendor namespace)
+    "com.1password.",
+    "com.agilebits.onepassword",
+    "com.bitwarden.",
+    "org.keepassxc.",
+    "com.lastpass.",
+    "com.dashlane.",
+    "com.authy.",
+    "com.yubico.",
+    # Linux polkit / pinentry
     "org.freedesktop.policykit.",
     "pinentry-",
 )
@@ -171,6 +238,85 @@ def normalize_app_id(app_id: str) -> str:
     return app_id.strip().lower()
 
 
+#: Suffix Windows appends to executable image names.
+_WINDOWS_EXECUTABLE_SUFFIX = ".exe"
+
+#: ``/`` and ``\`` both separate path components regardless of the host OS: the
+#: backend may evaluate an id that came from (or is aimed at) a companion on a
+#: different platform, and treating either as a separator only ever widens what
+#: the deny/block lists catch.
+_APP_ID_PATH_SEPARATORS = "/\\"
+
+
+def _app_id_match_forms(app_id: str) -> tuple[str, ...]:
+    """Return the distinct spellings under which ``app_id`` is deny/block matched.
+
+    The same application reaches policy under different names depending on who
+    reports it: ``1password.exe`` (Windows image name), ``1password`` (Linux
+    ``WM_CLASS``), or a full executable path. Comparing only the normalized
+    string would let any of those spellings bypass an entry written in another,
+    so every id is tested in up to three forms:
+
+    1. the normalized id, exactly as before;
+    2. its basename after splitting on ``/`` and ``\\``;
+    3. that basename with ONE trailing ``.exe`` removed.
+
+    Forms are compared for equality (or against the namespaced prefixes) only --
+    never as substrings -- so ``notslack.exe`` does not match ``slack`` and
+    ``com.apple.finder`` does not match ``finder``. A macOS bundle id has no
+    separator and no ``.exe`` suffix, so its three forms collapse to one and
+    macOS matching is unchanged. Empty forms are dropped so a degenerate id
+    (``.exe``, ``/``) can never match an entry by reducing to ``""``.
+    """
+    norm = normalize_app_id(app_id)
+    # Ignore trailing separators (and whitespace between them) before taking the
+    # basename, as ``pathlib`` does, so ``keepassxc/`` cannot reduce to an empty
+    # basename and slip past the process-name entries. Plain index scans keep
+    # this linear on any input; callers do not all bound the length first.
+    end = len(norm)
+    while end and (norm[end - 1] in _APP_ID_PATH_SEPARATORS or norm[end - 1].isspace()):
+        end -= 1
+    start = max(norm.rfind(sep, 0, end) for sep in _APP_ID_PATH_SEPARATORS) + 1
+    basename = norm[start:end]
+    stem = basename.removesuffix(_WINDOWS_EXECUTABLE_SUFFIX)
+    forms: list[str] = []
+    for form in (norm, basename, stem):
+        if form and form not in forms:
+            forms.append(form)
+    return tuple(forms)
+
+
+#: Every spelling of every exact hard-deny entry. Entries are expanded with the
+#: same forms as the ids tested against them so matching is symmetric: an entry
+#: written ``consent.exe`` also refuses an id reported as ``consent``, and the
+#: list cannot be bypassed by whichever spelling it happens not to carry.
+_HARD_DENIED_MATCH_IDS: frozenset[str] = frozenset(
+    form for entry in HARD_DENIED_APP_IDS for form in _app_id_match_forms(entry)
+)
+
+
+def _find_blocking_entry(app_id: str, blocked_apps: Collection[str]) -> str | None:
+    """Return the user block-list entry that covers ``app_id``, or ``None``.
+
+    Both sides are compared in all of their :func:`_app_id_match_forms`, so a
+    user who blocked ``slack.exe`` is also protected from ``slack``,
+    ``Slack.EXE`` and ``C:\\Program Files\\Slack\\slack.exe`` -- without that,
+    blocking an app on Windows/Linux would hold only for the one spelling typed.
+    The exact entry wins when present so denial messages name the id the user
+    actually stored (``unblock_app`` removes by exact entry).
+    """
+    forms = _app_id_match_forms(app_id)
+    if not forms:
+        return None
+    if forms[0] in blocked_apps:
+        return forms[0]
+    wanted = frozenset(forms)
+    for entry in blocked_apps:
+        if not wanted.isdisjoint(_app_id_match_forms(entry)):
+            return entry
+    return None
+
+
 def _validate_operator_authority(authority: str) -> None:
     """Enforce V7 and explicit operator authority for policy mutations."""
     norm_authority = str(authority).strip().lower()
@@ -223,6 +369,11 @@ def is_hard_denied_app(app_id: str) -> bool:
     Fails closed (returns ``True``) for non-strings, empty/oversized IDs, or
     identifiers containing control characters, NUL bytes, or invisible format
     characters so malformed inputs can never bypass deny-list matching.
+
+    The id is matched in every :func:`_app_id_match_forms` spelling, so
+    ``1Password.exe``, ``1password`` and
+    ``C:\\Program Files\\1Password\\1Password.exe`` are all refused by the same
+    entry.
     """
     if (
         not isinstance(app_id, str)
@@ -230,12 +381,15 @@ def is_hard_denied_app(app_id: str) -> bool:
         or len(app_id) > MAX_APP_ID_LENGTH
     ):
         return True
-    norm = normalize_app_id(app_id)
-    if not norm:
+    forms = _app_id_match_forms(app_id)
+    if not forms:
         return True
-    if norm in HARD_DENIED_APP_IDS:
-        return True
-    return any(norm.startswith(prefix) for prefix in HARD_DENIED_APP_PREFIXES)
+    # Test every spelling (normalized id, path basename, basename without
+    # ``.exe``) so a process name or executable path cannot dodge an entry.
+    return any(
+        form in _HARD_DENIED_MATCH_IDS or form.startswith(HARD_DENIED_APP_PREFIXES)
+        for form in forms
+    )
 
 
 def is_hard_denied_node(node: Node | Mapping[str, Any] | None) -> bool:
@@ -459,11 +613,14 @@ class ComputerPolicyStore:
         return sorted(merged)
 
     def is_user_blocked_app(self, app_id: str) -> bool:
-        """Return True if ``app_id`` is on the user-configured block list."""
-        norm = normalize_app_id(app_id)
-        if not norm:
+        """Return True if ``app_id`` is covered by the user-configured block list.
+
+        Matches every spelling of the same process (see
+        :func:`_find_blocking_entry`), not just the literal stored entry.
+        """
+        if not normalize_app_id(app_id):
             return False
-        return norm in self.list_blocked_apps()
+        return _find_blocking_entry(app_id, self.list_blocked_apps()) is not None
 
     def block_app(self, app_id: str, *, authority: str = "operator_ui") -> list[str]:
         """Add ``app_id`` to the user-configured block list and persist v2 policy."""
@@ -589,14 +746,19 @@ class ComputerPolicyStore:
                 app_id=norm_app,
             )
 
-        if norm_app in blocked_apps:
+        blocking_entry = _find_blocking_entry(norm_app, blocked_apps)
+        if blocking_entry is not None:
+            # Name the STORED entry in the removal hint: when the target matched
+            # through another spelling (``slack`` vs a stored ``slack.exe``),
+            # removing the requested id would report "not on the block list".
+            blocked_as = "" if blocking_entry == norm_app else f" (blocked as {blocking_entry!r})"
             return PolicyDecision(
                 allowed=False,
                 code=ErrorCode.POLICY_DENIED,
                 reason=(
-                    f"application {raw_app_id!r} is on your Computer block list. "
+                    f"application {raw_app_id!r} is on your Computer block list{blocked_as}. "
                     f"Remove it in Settings -> Computer or via "
-                    f"'lop computer blocklist remove {norm_app}'."
+                    f"'lop computer blocklist remove {blocking_entry}'."
                 ),
                 app_id=norm_app,
                 blocked_by_user=True,

@@ -1050,3 +1050,397 @@ def test_wave1_control_char_bypass_hard_deny_block_app_and_strict_version(
         d_corrupt = store.evaluate("com.example.Notes", session_id="s-sec")
         assert d_corrupt.allowed is False
         assert d_corrupt.code is ErrorCode.POLICY_DENIED
+
+
+# --- Windows/Linux process-name coverage ------------------------------------------
+#
+# Under blanket access an app missing from the hard deny-list is reachable by
+# default. The Windows companion reports ``<image>.exe`` and the Linux one the
+# X11 WM_CLASS, so entries written only as macOS bundle ids protected macOS
+# alone: ``1password.exe``, ``bitwarden`` and ``keepassxc`` were all ALLOWED.
+
+#: Ids that must be refused as ``hard_denied_surface`` however they are spelled.
+_HARD_DENIED_BY_PROCESS_NAME: tuple[str, ...] = (
+    "1password.exe",
+    "1Password.exe",
+    "1password",
+    r"C:\Program Files\1Password\app\8\1Password.exe",
+    "/usr/bin/keepassxc",
+    "bitwarden",
+    "Bitwarden.exe",
+    "seahorse",
+    "lockapp.exe",
+    "com.yubico.authenticator",
+    "com.apple.ctkahp",
+)
+
+#: Every exact entry this change added, spelled out literally so that dropping
+#: one from ``HARD_DENIED_APP_IDS`` fails here rather than silently re-opening it.
+_ADDED_HARD_DENIED_IDS: tuple[str, ...] = (
+    "1password",
+    "1password.exe",
+    "bitwarden",
+    "bitwarden.exe",
+    "keepassxc",
+    "keepassxc.exe",
+    "keepass",
+    "keepass.exe",
+    "keepass2",
+    "keepass2.exe",
+    "lastpass",
+    "lastpass.exe",
+    "dashlane",
+    "dashlane.exe",
+    "authy",
+    "authy.exe",
+    "authy desktop",
+    "authy desktop.exe",
+    "yubico authenticator",
+    "yubico authenticator.exe",
+    "yubioath-desktop",
+    "yubioath-desktop.exe",
+    "authenticator",
+    "authenticator.exe",
+    "lockapp.exe",
+    "microsoft.windows.sechealthui",
+    "gnome-keyring-daemon",
+    "seahorse",
+    "kwalletmanager5",
+    "kwalletd5",
+    "kwalletd6",
+    "com.apple.ctkahp",
+    "com.local-operator.computer.hotkey-helper",
+)
+
+#: One id under each added vendor prefix (none is an exact entry).
+_ADDED_HARD_DENIED_PREFIX_SAMPLES: tuple[str, ...] = (
+    "com.bitwarden.desktop.helper",
+    "org.keepassxc.KeePassXC.Proxy",
+    "com.lastpass.LastPassSafariExtension",
+    "com.dashlane.Dashlane.Helper",
+    "com.authy.authy-mac",
+    "com.yubico.yubioath",
+)
+
+#: Ordinary apps that must stay ALLOWED with an empty block list: no substring
+#: or prefix leakage from the process-name entries.
+_ALLOWED_WITH_EMPTY_BLOCK_LIST: tuple[str, ...] = (
+    "com.apple.iWork.Numbers",
+    "com.apple.finder",
+    "notepad.exe",
+    "slack.exe",
+    "firefox",
+    "passwords-demo.exe",
+    "keepassxc-helper-not-real",
+)
+
+
+def _spelling_variants(app_id: str) -> tuple[str, ...]:
+    """Spellings under which one process can reach policy (case, ``.exe``, path)."""
+    bare = app_id[: -len(".exe")] if app_id.lower().endswith(".exe") else app_id
+    return (
+        app_id,
+        app_id.upper(),
+        app_id.lower(),
+        app_id.swapcase(),
+        f"  {app_id}  ",
+        bare,
+        f"{app_id}.exe",
+        f"{app_id}.EXE",
+        f"{bare}.Exe",
+        rf"C:\Program Files\Vendor\{app_id}",
+        rf"C:\Program Files\Vendor\{bare}.exe",
+        rf"\\server\share\{app_id}",
+        f"/usr/bin/{app_id}",
+        f"/opt/vendor/bin/{bare}",
+        rf"C:\mixed/separators\{app_id}",
+        f"{app_id}/",
+        f"/usr/bin/{app_id}/",
+        f"{app_id}\\",
+    )
+
+
+@pytest.mark.parametrize("app_id", _HARD_DENIED_BY_PROCESS_NAME)
+def test_hard_deny_covers_credential_apps_by_process_name(
+    isolated_config_root: Path,
+    app_id: str,
+) -> None:
+    store = ComputerPolicyStore(isolated_config_root)
+
+    assert is_hard_denied_app(app_id) is True
+    decision = store.evaluate(Target(app_id=app_id), session_id="s-proc")
+    assert decision.allowed is False
+    assert decision.code is ErrorCode.HARD_DENIED_SURFACE
+    assert decision.blocked_by_user is False
+
+    # Narrowing app_ids can never re-admit a hard-denied process name.
+    narrowed = store.evaluate(
+        Target(app_id=app_id),
+        session_id="s-proc",
+        allowed_app_ids=[app_id],
+    )
+    assert narrowed.allowed is False
+    assert narrowed.code is ErrorCode.HARD_DENIED_SURFACE
+
+
+@pytest.mark.parametrize("app_id", _ALLOWED_WITH_EMPTY_BLOCK_LIST)
+def test_process_name_deny_entries_do_not_leak_to_unrelated_apps(
+    isolated_config_root: Path,
+    app_id: str,
+) -> None:
+    store = ComputerPolicyStore(isolated_config_root)
+    assert store.list_blocked_apps() == []
+
+    assert is_hard_denied_app(app_id) is False
+    decision = store.evaluate(Target(app_id=app_id), session_id="s-proc")
+    assert decision.allowed is True
+    assert decision.code is None
+    assert decision.blocked_by_user is False
+
+
+def test_hard_deny_added_entries_and_prefixes_are_enforced(
+    isolated_config_root: Path,
+) -> None:
+    store = ComputerPolicyStore(isolated_config_root)
+    for app_id in (*_ADDED_HARD_DENIED_IDS, *_ADDED_HARD_DENIED_PREFIX_SAMPLES):
+        assert is_hard_denied_app(app_id) is True, app_id
+        decision = store.evaluate(app_id, session_id="s-proc")
+        assert decision.code is ErrorCode.HARD_DENIED_SURFACE, app_id
+
+    # An entry written with ``.exe`` also refuses the same image reported
+    # without it, so the Windows system surfaces hold on either spelling.
+    for stem in ("consent", "credentialuibroker", "winlogon", "logonui", "lockapp"):
+        assert is_hard_denied_app(stem) is True, stem
+        assert is_hard_denied_app(f"/usr/bin/{stem}") is True, stem
+
+    # A doubled suffix still reduces to a listed image name.
+    assert is_hard_denied_app("1password.exe.exe") is True
+
+
+def test_hard_deny_spelling_sweep_denied_stays_denied_allowed_stays_allowed(
+    isolated_config_root: Path,
+) -> None:
+    """No case, ``.exe`` or path spelling flips a decision in either direction."""
+    store = ComputerPolicyStore(isolated_config_root)
+
+    denied_seeds = (*_HARD_DENIED_BY_PROCESS_NAME, *_ADDED_HARD_DENIED_IDS)
+    for seed in denied_seeds:
+        for variant in _spelling_variants(seed):
+            assert is_hard_denied_app(variant) is True, (seed, variant)
+            decision = store.evaluate(variant, session_id="s-sweep")
+            assert decision.allowed is False, (seed, variant)
+            assert decision.code is ErrorCode.HARD_DENIED_SURFACE, (seed, variant)
+
+    for seed in _ALLOWED_WITH_EMPTY_BLOCK_LIST:
+        for variant in _spelling_variants(seed):
+            assert is_hard_denied_app(variant) is False, (seed, variant)
+            decision = store.evaluate(variant, session_id="s-sweep")
+            assert decision.allowed is True, (seed, variant)
+
+    # Equality only, never substring/suffix: a denied name embedded in a longer
+    # process name, or a bare name that is the tail of a bundle id, is unrelated.
+    for unrelated in (
+        "finder",
+        "my1password.exe",
+        "1password-cli-wrapper",
+        "not-bitwarden",
+        "keepassxcx",
+        "seahorses.exe",
+        "authenticator-demo",
+        "com.example.1password",
+        "com.example.keepassxc",
+        "org.example.seahorse",
+    ):
+        assert is_hard_denied_app(unrelated) is False, unrelated
+        assert store.evaluate(unrelated, session_id="s-sweep").allowed is True, unrelated
+
+
+def test_user_block_list_matches_every_spelling_of_a_process(
+    isolated_config_root: Path,
+) -> None:
+    store = ComputerPolicyStore(isolated_config_root)
+    assert store.block_app("slack.exe", authority="operator_ui") == ["slack.exe"]
+
+    for blocked in (
+        "slack.exe",
+        "slack",
+        "Slack.EXE",
+        r"C:\Program Files\Slack\slack.exe",
+        "/opt/slack/slack",
+    ):
+        assert store.is_user_blocked_app(blocked) is True, blocked
+        decision = store.evaluate(Target(app_id=blocked), session_id="s-ubl")
+        assert decision.allowed is False, blocked
+        assert decision.code is ErrorCode.POLICY_DENIED, blocked
+        assert decision.blocked_by_user is True, blocked
+        # The removal hint names the STORED entry: removing the requested
+        # spelling would report "not on the block list".
+        assert "lop computer blocklist remove slack.exe'" in decision.reason, blocked
+        # Narrowing app_ids never overrides the user block list.
+        narrowed = store.evaluate(blocked, session_id="s-ubl", allowed_app_ids=[blocked])
+        assert narrowed.blocked_by_user is True, blocked
+
+    exact = store.evaluate("slack.exe", session_id="s-ubl")
+    assert "blocked as" not in exact.reason
+    via_variant = store.evaluate("slack", session_id="s-ubl")
+    assert "(blocked as 'slack.exe')" in via_variant.reason
+
+    for allowed in ("notslack.exe", "slackware", "slack-helper.exe", "com.tinyspeck.slackmacgap"):
+        assert store.is_user_blocked_app(allowed) is False, allowed
+        decision = store.evaluate(Target(app_id=allowed), session_id="s-ubl")
+        assert decision.allowed is True, allowed
+        assert decision.blocked_by_user is False, allowed
+
+    # Removal stays by exact stored entry, and lifts every spelling at once.
+    assert store.unblock_app("slack", authority="operator_ui") is False
+    assert store.is_user_blocked_app("slack") is True
+    assert store.unblock_app("slack.exe", authority="operator_ui") is True
+    for restored in ("slack.exe", "slack", "Slack.EXE", "/opt/slack/slack"):
+        assert store.evaluate(restored, session_id="s-ubl").allowed is True, restored
+
+    # The stored entry's own forms are compared too: a bare name or a full path
+    # on the list covers the ``.exe`` image and other install locations.
+    store.block_app("Discord", authority="operator_ui")
+    store.block_app(r"C:\Tools\Zoom\Zoom.exe", authority="operator_ui")
+    assert store.list_blocked_apps() == [r"c:\tools\zoom\zoom.exe", "discord"]
+    for blocked in ("discord.exe", r"C:\Users\me\AppData\Local\Discord\Discord.exe", "zoom"):
+        decision = store.evaluate(blocked, session_id="s-ubl")
+        assert decision.blocked_by_user is True, blocked
+    assert store.evaluate("zoom", session_id="s-ubl").reason.count("blocked as") == 1
+    for allowed in ("discordptb", "zoomit.exe"):
+        assert store.evaluate(allowed, session_id="s-ubl").allowed is True, allowed
+
+
+def test_user_block_list_bundle_id_matching_is_unchanged(
+    isolated_config_root: Path,
+) -> None:
+    store = ComputerPolicyStore(isolated_config_root)
+    store.block_app("com.apple.iWork.Numbers", authority="operator_ui")
+
+    denied = store.evaluate(Target(app_id="com.apple.iwork.numbers"), session_id="s-mac")
+    assert denied.allowed is False
+    assert denied.code is ErrorCode.POLICY_DENIED
+    assert denied.blocked_by_user is True
+    assert "lop computer blocklist remove com.apple.iwork.numbers'" in denied.reason
+    assert "blocked as" not in denied.reason
+
+    for allowed in ("com.apple.iWork.Pages", "com.apple.iWork", "numbers", "iwork.numbers"):
+        decision = store.evaluate(Target(app_id=allowed), session_id="s-mac")
+        assert decision.allowed is True, allowed
+        assert store.is_user_blocked_app(allowed) is False, allowed
+
+
+def test_block_app_refuses_hard_denied_process_names(
+    isolated_config_root: Path,
+) -> None:
+    store = ComputerPolicyStore(isolated_config_root)
+
+    # Already protected by the non-overridable list, so it must not be storable
+    # (a stored copy would look removable) nor "unblockable".
+    for denied in (
+        "1password.exe",
+        "1Password.EXE",
+        "1password",
+        r"C:\Program Files\1Password\app\8\1Password.exe",
+        "/usr/bin/keepassxc",
+        "seahorse",
+    ):
+        with pytest.raises(PolicyError) as block_exc:
+            store.block_app(denied, authority="operator_ui")
+        assert block_exc.value.code is ErrorCode.HARD_DENIED_SURFACE, denied
+        with pytest.raises(PolicyError) as unblock_exc:
+            store.unblock_app(denied, authority="operator_cli")
+        assert unblock_exc.value.code is ErrorCode.HARD_DENIED_SURFACE, denied
+    assert store.list_blocked_apps() == []
+    assert not store.policy_path.exists()
+
+    # A policy file written before these entries existed may already hold one:
+    # it is filtered from the removable list and stays hard-denied.
+    store.policy_path.write_text(
+        json.dumps({"version": 2, "blocked_apps": ["1password.exe", "slack.exe"]}),
+        encoding="utf-8",
+    )
+    assert store.list_blocked_apps() == ["slack.exe"]
+    decision = store.evaluate("1password.exe", session_id="s-proc")
+    assert decision.code is ErrorCode.HARD_DENIED_SURFACE
+    assert decision.blocked_by_user is False
+
+
+@pytest.mark.asyncio
+async def test_computer_tool_refuses_credential_app_process_names_on_the_real_path(
+    mock_computer_host: MockComputerHostServer,
+) -> None:
+    """The tool refuses a vault by process name both as requested and as returned."""
+    store = ComputerPolicyStore(mock_computer_host.config_root)
+    store.block_app("slack.exe", authority="operator_ui")
+    controller = ComputerUseWorkerController(
+        session_id="sess-proc",
+        config_dir=mock_computer_host.config_root,
+    )
+    ctx = ToolContext(
+        session_id="sess-proc",
+        memory_config_dir=str(mock_computer_host.config_root),
+        computer_worker=controller,
+    )
+    tool = build_computer_tool(ctx)
+    assert tool is not None
+    try:
+        # Requested directly, in the spellings the Windows/Linux companions use.
+        for call_id, app_id in (
+            ("c-win", "1Password.exe"),
+            ("c-linux", "keepassxc"),
+            ("c-path", r"C:\Program Files\1Password\app\8\1Password.exe"),
+        ):
+            res = await tool.execute(
+                call_id,
+                {"op": "observe", "app_id": app_id, "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert res.is_error is True, app_id
+            assert res.details is not None
+            assert res.details["code"] == "hard_denied_surface", app_id
+
+        # Requested as an ordinary app, but the companion resolved the target to
+        # a vault and reports its process name: refused before anything is
+        # emitted or cached.
+        mock_computer_host.next_observe_overrides.append(
+            {"target": {"app_id": "1password.exe", "window_id": "w-vault"}}
+        )
+        res_redirect = await tool.execute(
+            "c-redirect",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_redirect.is_error is True
+        assert res_redirect.details is not None
+        assert res_redirect.details["code"] == "hard_denied_surface"
+
+        # User block list holds on the real path for a spelling the user never typed.
+        res_blocked = await tool.execute(
+            "c-user-blocked",
+            {"op": "observe", "app_id": "slack", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_blocked.is_error is True
+        assert res_blocked.details is not None
+        assert res_blocked.details["code"] == "policy_denied"
+        assert res_blocked.details["details"]["blocked_by_user"] is True
+        assert "blocklist remove slack.exe'" in res_blocked.details["message"]
+
+        # Control: an ordinary process name is still observable.
+        res_ok = await tool.execute(
+            "c-ok",
+            {"op": "observe", "app_id": "notepad.exe", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_ok.is_error is False
+    finally:
+        await controller.dispose()
