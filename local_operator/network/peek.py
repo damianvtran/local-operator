@@ -457,6 +457,19 @@ def local_handler(server: "RelayServer") -> Any:
                     f"({wire.SESSION_PEEK_V1}); update it there to read its journal"
                 ),
             }
+        if (
+            "scan_before" in request.given
+            and link is not None
+            and wire.SESSION_PEEK_SCAN_BEFORE_V1 not in link.capabilities
+        ):
+            # An older owner drops the unknown field and answers the newest
+            # window — the walk's FIRST call again, never the next older one.
+            raise MeshRefusal(
+                "peer_too_old",
+                f"{server._peer_label(peer)} runs a build too old to continue a peek "
+                f"search ({wire.SESSION_PEEK_SCAN_BEFORE_V1}); update it there, or search "
+                "without `scan_before` (the newest window only).",
+            )
         fields = peek.wire_request(request, request.given)
         started = time.monotonic()
         try:

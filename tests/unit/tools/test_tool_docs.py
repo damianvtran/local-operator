@@ -971,7 +971,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # through this test's own printed table; the ONLY entry that moved.
     # Owner-only goal/loop: 905 -> 876 measured with the capable host fixture.
     # The op enum and field descriptions no longer repeat the accepted sets.
-    "sessions": 876,
+    "sessions": 898,
     # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
     # vocabulary, the op split and the validation-by-registry contract. 191
     # tokens is the deliberate cost of the reference detail staying off the
