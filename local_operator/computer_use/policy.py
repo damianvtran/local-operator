@@ -1,66 +1,71 @@
-"""Default-deny per-app approval store and hard safety policy for Computer Use.
+"""Blanket computer-use access with user block list and hard security deny-list.
 
-Enforces three non-negotiable security layers before any desktop observation or
-input action reaches the companion host:
+Enforces three security layers before any desktop observation or input action
+reaches the companion host:
 
 1. **Hard non-overridable deny-list:** System security prompts, credential
-   stores, OS consent sheets, the companion's own approval/permission controls,
-   and password/secure input fields are ALWAYS refused — they cannot be granted
-   via approvals, ``app_ids`` filters, or yolo/auto modes.
-2. **Signed default-deny per-app approvals:** Unapproved applications are
-   refused by default. Operators grant session-scoped or persistent per-app
-   approvals through authenticated UI/CLI/signed paths; every grant is bound
-   with domain-separated length-prefixed framing (mirroring
-   :mod:`local_operator.browser_bridge.site_approval` and
-   :mod:`local_operator.operator.verify`) and verified via either an operator
-   ES256 signature or the local ``0600`` HMAC signing key so tampered JSON
-   records fail closed.
-3. **Narrowing-only ``app_ids`` & V7 voice-never-approves:** Passing ``app_ids``
-   to a worker or tool call can only NARROW the set of approved apps — it never
-   grants access to an unapproved app. Any attempt to record an approval from
-   ``voice`` authority is unconditionally refused (V7 invariant).
+   stores, OS consent sheets, password managers, the companion's own controls,
+   and password/secure input fields are ALWAYS refused — they can never be
+   unblocked or bypassed via ``app_ids`` filters or auto modes.
+2. **Blanket access + optional user app block list:** Once the user has granted
+   OS permissions to Local Operator Computer, all non-restricted desktop apps
+   are allowed without per-app approvals unless listed in
+   ``<config_dir>/computer-use-policy.json`` (mode ``0600``). Corrupt or
+   symlinked policy files fail closed (``policy_denied``) so disk corruption
+   can never silently bypass a user's block list.
+3. **Narrowing-only ``app_ids`` & V7 voice-never-modifies-policy:** Passing
+   ``app_ids`` to a worker or tool call can only NARROW the set of targetable
+   apps — it never overrides the user block list or hard deny-list. Any attempt
+   to modify computer-use policy from ``voice`` authority is unconditionally
+   refused (V7 invariant).
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
+import errno
 import json
 import os
 import re
-import secrets
-import struct
+import stat
 import tempfile
-import time
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from local_operator.computer_use.protocol import ErrorCode, Node, Target
+from local_operator.computer_use.protocol import (
+    ErrorCode,
+    Node,
+    Target,
+    has_forbidden_app_id_chars,
+)
 from local_operator.paths import config_dir
 
 POLICY_FILENAME = "computer-use-policy.json"
-POLICY_KEY_RELPATH = Path("run") / "computer-use" / "policy.key"
 
-#: Versioned domain separator for computer-use app approvals. Kept distinct
-#: from ``operator.verify`` domains so signatures/MACs cannot cross protocols.
-COMPUTER_APPROVAL_DOMAIN = b"lop-computer-approval-v1\x00"
-
-ApprovalScope = Literal["session", "persistent"]
-ApprovalAuthority = Literal["operator_ui", "operator_cli", "operator_signed"]
-ApprovalDecision = Literal["allow", "deny"]
+#: Maximum allowed length for a normalized application identifier.
+MAX_APP_ID_LENGTH = 256
 
 #: Hard non-overridable exact bundle/process identifiers (lowercased).
+#:
+#: Each desktop companion names an app differently, so every credential surface
+#: needs an entry in the vocabulary of every platform it ships on: macOS reports
+#: a bundle id (``com.1password.1password``), Windows the executable image name
+#: (``1password.exe``, from ``GetModuleBaseNameW``) and Linux the X11
+#: ``WM_CLASS`` (``1password``). Blanket access makes anything missing here
+#: reachable by default, so a bundle-id-only entry protects macOS alone.
+#: Matching is spelling-tolerant (see :func:`_app_id_match_forms`); entries stay
+#: literal so this list can be diffed against the companions' own deny-lists.
 HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
     {
-        # macOS security / TCC / Keychain / LocalAuthentication / Passwords
+        # --- macOS (bundle ids) ---
+        # Security / TCC / Keychain / LocalAuthentication / Passwords
         "com.apple.securityagent",
         "com.apple.keychainaccess",
         "com.apple.authorizationhost",
+        "com.apple.ctkahp",  # CryptoTokenKit "Smartcard Agent" (token PIN prompt)
         "com.apple.tcc",
         "com.apple.usernotificationcenter",
         "com.apple.systempreferences",
@@ -69,7 +74,8 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.apple.localauthenticationremoteservice",
         "com.apple.coreauthui",
         "com.apple.passwords",
-        # Password & credential managers (non-overridable secret vaults)
+        # Password & credential managers (non-overridable secret vaults); the
+        # vendor prefixes in HARD_DENIED_APP_PREFIXES cover their helper apps.
         "com.1password.1password",
         "com.agilebits.onepassword7",
         "com.agilebits.onepassword-osx",
@@ -78,20 +84,55 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.dashlane.dashlane",
         "com.dashlane.dashlanephonefinal",
         "org.keepassxc.keepassxc",
-        # Companion's own permission/approval controls
+        # --- All platforms: the companion's own permission/approval controls ---
         "com.local-operator.computer",
+        "com.local-operator.computer.hotkey-helper",
         "local-operator-computer",
         "local-operator-computer.exe",
         "localoperatorcomputer",
         "local operator computer",
-        # Windows UAC / Secure Desktop / Credential UI
+        # --- Windows + Linux (process / executable names) ---
+        # Password managers and authenticators. The macOS bundle ids above never
+        # match here: Windows reports ``<name>.exe`` and Linux ``<name>``, so
+        # both spellings are listed for each vault.
+        "1password",
+        "1password.exe",
+        "bitwarden",
+        "bitwarden.exe",
+        "keepassxc",
+        "keepassxc.exe",
+        "keepass",
+        "keepass.exe",
+        "keepass2",
+        "keepass2.exe",
+        "lastpass",
+        "lastpass.exe",
+        "dashlane",
+        "dashlane.exe",
+        "authy",
+        "authy.exe",
+        "yubico authenticator",
+        "yubico authenticator.exe",
+        "yubioath-desktop",
+        "yubioath-desktop.exe",
+        # Image names these two actually ship under, which their product names
+        # above do not match: Authy Desktop installs ``Authy Desktop.exe`` and
+        # Yubico Authenticator installs ``authenticator.exe`` (per the Yubico
+        # Authenticator User Guide).
+        "authy desktop",
+        "authy desktop.exe",
+        "authenticator",
+        "authenticator.exe",
+        # --- Windows: UAC / Secure Desktop / Credential UI / lock screen ---
         "consent.exe",
         "credentialuibroker.exe",
         "winlogon.exe",
         "logonui.exe",
+        "lockapp.exe",
         "securesystem",
         "microsoft.windows.secureassessmentbrowser",
-        # Linux polkit / pinentry / secret prompters
+        "microsoft.windows.sechealthui",  # Windows Security (Defender) app
+        # --- Linux: polkit / pinentry / keyrings / secret prompters ---
         "polkit-gnome-authentication-agent-1",
         "polkit-mate-authentication-agent-1",
         "polkit-kde-authentication-agent-1",
@@ -107,16 +148,36 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "pinentry-curses",
         "gcr-prompter",
         "ssh-askpass",
+        "gnome-keyring-daemon",
+        "seahorse",  # GNOME "Passwords and Keys"
+        "kwalletmanager5",
+        "kwalletd5",
+        "kwalletd6",
     }
 )
 
 #: Hard non-overridable app-ID prefixes (lowercased).
+#:
+#: Prefixes are reserved for namespaced identifiers (reverse-DNS bundle ids and
+#: the ``pinentry-<toolkit>`` family). Bare process names such as ``keepassxc``
+#: are deliberately exact-only above: a ``keepass`` prefix would also swallow
+#: unrelated apps that merely share the leading letters.
 HARD_DENIED_APP_PREFIXES: tuple[str, ...] = (
-    "com.1password.",
-    "com.agilebits.onepassword",
+    # macOS system security surfaces
     "com.apple.localauthentication.",
     "com.apple.security.",
     "com.apple.tcc.",
+    # macOS password managers / authenticators (main app plus helpers, browser
+    # bridges and per-channel variants published under the vendor namespace)
+    "com.1password.",
+    "com.agilebits.onepassword",
+    "com.bitwarden.",
+    "org.keepassxc.",
+    "com.lastpass.",
+    "com.dashlane.",
+    "com.authy.",
+    "com.yubico.",
+    # Linux polkit / pinentry
     "org.freedesktop.policykit.",
     "pinentry-",
 )
@@ -157,21 +218,19 @@ class PolicyError(RuntimeError):
         self.message = message
 
 
-class VoiceApprovalForbiddenError(PolicyError):
-    """Raised whenever a voice surface attempts to grant a computer approval (V7)."""
+class VoicePolicyForbiddenError(PolicyError):
+    """Raised whenever a voice surface attempts to modify computer-use policy (V7)."""
 
     def __init__(self) -> None:
         super().__init__(
             ErrorCode.POLICY_DENIED,
-            "V7 invariant: voice input can never grant or modify computer-use app approvals; "
-            "approve explicitly on screen or via the CLI.",
+            "V7 invariant: voice input can never modify computer-use policy or grant "
+            "permissions; update Computer settings on screen or via the CLI.",
         )
 
 
-def _lp(value: str) -> bytes:
-    """4-byte big-endian length-prefixed UTF-8 framing (mirrors ``operator.verify``)."""
-    raw = value.encode("utf-8", "surrogatepass")
-    return struct.pack(">I", len(raw)) + raw
+#: Backward-compatible alias for callers referring to the prior exception name.
+VoiceApprovalForbiddenError = VoicePolicyForbiddenError
 
 
 def normalize_app_id(app_id: str) -> str:
@@ -179,14 +238,158 @@ def normalize_app_id(app_id: str) -> str:
     return app_id.strip().lower()
 
 
-def is_hard_denied_app(app_id: str) -> bool:
-    """Return True if ``app_id`` is on the non-overridable security deny-list."""
+#: Suffix Windows appends to executable image names.
+_WINDOWS_EXECUTABLE_SUFFIX = ".exe"
+
+#: ``/`` and ``\`` both separate path components regardless of the host OS: the
+#: backend may evaluate an id that came from (or is aimed at) a companion on a
+#: different platform, and treating either as a separator only ever widens what
+#: the deny/block lists catch.
+_APP_ID_PATH_SEPARATORS = "/\\"
+
+
+def _app_id_match_forms(app_id: str) -> tuple[str, ...]:
+    """Return the distinct spellings under which ``app_id`` is deny/block matched.
+
+    The same application reaches policy under different names depending on who
+    reports it: ``1password.exe`` (Windows image name), ``1password`` (Linux
+    ``WM_CLASS``), or a full executable path. Comparing only the normalized
+    string would let any of those spellings bypass an entry written in another,
+    so every id is tested in up to three forms:
+
+    1. the normalized id, exactly as before;
+    2. its basename after splitting on ``/`` and ``\\``;
+    3. that basename with ONE trailing ``.exe`` removed.
+
+    Forms are compared for equality (or against the namespaced prefixes) only --
+    never as substrings -- so ``notslack.exe`` does not match ``slack`` and
+    ``com.apple.finder`` does not match ``finder``. A macOS bundle id has no
+    separator and no ``.exe`` suffix, so its three forms collapse to one and
+    macOS matching is unchanged. Empty forms are dropped so a degenerate id
+    (``.exe``, ``/``) can never match an entry by reducing to ``""``.
+    """
+    norm = normalize_app_id(app_id)
+    # Ignore trailing separators (and whitespace between them) before taking the
+    # basename, as ``pathlib`` does, so ``keepassxc/`` cannot reduce to an empty
+    # basename and slip past the process-name entries. Plain index scans keep
+    # this linear on any input; callers do not all bound the length first.
+    end = len(norm)
+    while end and (norm[end - 1] in _APP_ID_PATH_SEPARATORS or norm[end - 1].isspace()):
+        end -= 1
+    start = max(norm.rfind(sep, 0, end) for sep in _APP_ID_PATH_SEPARATORS) + 1
+    basename = norm[start:end]
+    stem = basename.removesuffix(_WINDOWS_EXECUTABLE_SUFFIX)
+    forms: list[str] = []
+    for form in (norm, basename, stem):
+        if form and form not in forms:
+            forms.append(form)
+    return tuple(forms)
+
+
+#: Every spelling of every exact hard-deny entry. Entries are expanded with the
+#: same forms as the ids tested against them so matching is symmetric: an entry
+#: written ``consent.exe`` also refuses an id reported as ``consent``, and the
+#: list cannot be bypassed by whichever spelling it happens not to carry.
+_HARD_DENIED_MATCH_IDS: frozenset[str] = frozenset(
+    form for entry in HARD_DENIED_APP_IDS for form in _app_id_match_forms(entry)
+)
+
+
+def _find_blocking_entry(app_id: str, blocked_apps: Collection[str]) -> str | None:
+    """Return the user block-list entry that covers ``app_id``, or ``None``.
+
+    Both sides are compared in all of their :func:`_app_id_match_forms`, so a
+    user who blocked ``slack.exe`` is also protected from ``slack``,
+    ``Slack.EXE`` and ``C:\\Program Files\\Slack\\slack.exe`` -- without that,
+    blocking an app on Windows/Linux would hold only for the one spelling typed.
+    The exact entry wins when present so denial messages name the id the user
+    actually stored (``unblock_app`` removes by exact entry).
+    """
+    forms = _app_id_match_forms(app_id)
+    if not forms:
+        return None
+    if forms[0] in blocked_apps:
+        return forms[0]
+    wanted = frozenset(forms)
+    for entry in blocked_apps:
+        if not wanted.isdisjoint(_app_id_match_forms(entry)):
+            return entry
+    return None
+
+
+def _validate_operator_authority(authority: str) -> None:
+    """Enforce V7 and explicit operator authority for policy mutations."""
+    norm_authority = str(authority).strip().lower()
+    if norm_authority == "voice" or norm_authority.startswith("voice"):
+        raise VoicePolicyForbiddenError()
+    if authority not in ("operator_ui", "operator_cli"):
+        raise PolicyError(
+            ErrorCode.POLICY_DENIED,
+            f"invalid policy authority {authority!r}; must be 'operator_ui' or 'operator_cli'",
+        )
+
+
+def validate_app_id(app_id: str) -> str:
+    """Validate and normalize an application identifier."""
+    if not isinstance(app_id, str):
+        raise PolicyError(
+            ErrorCode.INVALID_REQUEST,
+            "app_id must be a non-empty string",
+        )
+    if has_forbidden_app_id_chars(app_id):
+        raise PolicyError(
+            ErrorCode.INVALID_REQUEST,
+            "app_id must not contain control characters, NUL bytes, or invisible format characters",
+        )
+    if len(app_id) > MAX_APP_ID_LENGTH:
+        raise PolicyError(
+            ErrorCode.INVALID_REQUEST,
+            f"app_id exceeds maximum length of {MAX_APP_ID_LENGTH} characters",
+        )
     norm = normalize_app_id(app_id)
     if not norm:
+        raise PolicyError(
+            ErrorCode.INVALID_REQUEST,
+            "app_id must be non-empty",
+        )
+    if len(norm) > MAX_APP_ID_LENGTH:
+        raise PolicyError(
+            ErrorCode.INVALID_REQUEST,
+            f"app_id exceeds maximum length of {MAX_APP_ID_LENGTH} characters",
+        )
+    return norm
+
+
+_validate_app_id = validate_app_id
+
+
+def is_hard_denied_app(app_id: str) -> bool:
+    """Return True if ``app_id`` is on the non-overridable security deny-list.
+
+    Fails closed (returns ``True``) for non-strings, empty/oversized IDs, or
+    identifiers containing control characters, NUL bytes, or invisible format
+    characters so malformed inputs can never bypass deny-list matching.
+
+    The id is matched in every :func:`_app_id_match_forms` spelling, so
+    ``1Password.exe``, ``1password`` and
+    ``C:\\Program Files\\1Password\\1Password.exe`` are all refused by the same
+    entry.
+    """
+    if (
+        not isinstance(app_id, str)
+        or has_forbidden_app_id_chars(app_id)
+        or len(app_id) > MAX_APP_ID_LENGTH
+    ):
         return True
-    if norm in HARD_DENIED_APP_IDS:
+    forms = _app_id_match_forms(app_id)
+    if not forms:
         return True
-    return any(norm.startswith(prefix) for prefix in HARD_DENIED_APP_PREFIXES)
+    # Test every spelling (normalized id, path basename, basename without
+    # ``.exe``) so a process name or executable path cannot dodge an entry.
+    return any(
+        form in _HARD_DENIED_MATCH_IDS or form.startswith(HARD_DENIED_APP_PREFIXES)
+        for form in forms
+    )
 
 
 def is_hard_denied_node(node: Node | Mapping[str, Any] | None) -> bool:
@@ -211,74 +414,39 @@ def is_hard_denied_window_title(window_title: str | None) -> bool:
     return _HARD_DENIED_TITLE_RE.search(window_title) is not None
 
 
-def approval_signed_payload(
-    *,
-    app_id: str,
-    scope: ApprovalScope,
-    session_id: str,
-    decision: ApprovalDecision,
-    granted_at: int,
-    expires_at: int,
-    authority: str,
-) -> bytes:
-    """Build the canonical domain-separated bytes covered by a grant signature/MAC."""
-    return b"".join(
-        (
-            COMPUTER_APPROVAL_DOMAIN,
-            _lp(normalize_app_id(app_id)),
-            _lp(scope),
-            _lp(session_id),
-            _lp(decision),
-            _lp(str(granted_at)),
-            _lp(str(expires_at)),
-            _lp(authority),
-        )
-    )
-
-
-class AppApprovalGrant(BaseModel):
-    """One signed/authenticated per-app approval record."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    grant_id: str = Field(min_length=1, max_length=128)
-    app_id: str = Field(min_length=1, max_length=256)
-    scope: ApprovalScope
-    session_id: str = ""
-    decision: ApprovalDecision = "allow"
-    authority: ApprovalAuthority
-    granted_at: int = Field(ge=0)
-    expires_at: int = Field(default=0, ge=0)
-    sig_alg: Literal["hmac-sha256", "es256"] = "hmac-sha256"
-    signature: str = Field(min_length=16, max_length=512)
-    key_id: str = ""
-    note: str = Field(default="", max_length=512)
-
-    def canonical_payload(self) -> bytes:
-        return approval_signed_payload(
-            app_id=self.app_id,
-            scope=self.scope,
-            session_id=self.session_id,
-            decision=self.decision,
-            granted_at=self.granted_at,
-            expires_at=self.expires_at,
-            authority=self.authority,
-        )
-
-    def is_expired(self, *, now: float | None = None) -> bool:
-        if self.expires_at <= 0:
-            return False
-        current = time.time() if now is None else now
-        return current >= float(self.expires_at)
-
-
 class PolicyFile(BaseModel):
-    """On-disk representation of ``<config_dir>/computer-use-policy.json``."""
+    """On-disk representation of ``<config_dir>/computer-use-policy.json``.
+
+    Accepts v2 ``blocked_apps`` as well as legacy v1 ``denied_apps`` (merged on
+    read), while ignoring removed v1 fields (``grants``, ``allowed_apps``,
+    ``mode``).
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    version: Literal[1] = 1
-    grants: list[AppApprovalGrant] = Field(default_factory=list)
+    version: Literal[1, 2] = 2
+    blocked_apps: list[str] = Field(default_factory=list)
+    denied_apps: list[str] = Field(default_factory=list)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _validate_strict_version(cls, value: Any) -> Any:
+        # Reject booleans (True/False coerce to 1/0 under non-strict Literal)
+        # and non-integer representations so corrupt policy files fail closed.
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (1, 2):
+            raise ValueError(f"policy version must be integer 1 or 2, got {value!r}")
+        return value
+
+    @field_validator("blocked_apps", "denied_apps")
+    @classmethod
+    def _reject_malformed_app_entries(cls, entries: list[str]) -> list[str]:
+        for item in entries:
+            if has_forbidden_app_id_chars(item) or len(item) > MAX_APP_ID_LENGTH:
+                raise ValueError(
+                    f"policy entry {item!r} contains forbidden characters "
+                    f"or exceeds {MAX_APP_ID_LENGTH} characters"
+                )
+        return entries
 
 
 @dataclass(frozen=True)
@@ -289,8 +457,7 @@ class PolicyDecision:
     code: ErrorCode | None
     reason: str
     app_id: str
-    requires_approval: bool = False
-    grant_id: str | None = None
+    blocked_by_user: bool = False
 
 
 def _atomic_write_0600(path: Path, data: bytes) -> None:
@@ -319,18 +486,10 @@ def _atomic_write_0600(path: Path, data: bytes) -> None:
 
 
 class ComputerPolicyStore:
-    """Signed default-deny per-app approval store backed by ``config_dir``."""
+    """User-managed app block list and hard security policy backed by ``config_dir``."""
 
-    def __init__(
-        self,
-        root: Path | None = None,
-        *,
-        hmac_secret: bytes | None = None,
-        operator_public_key_pem: bytes | None = None,
-    ) -> None:
+    def __init__(self, root: Path | None = None) -> None:
         self._root = root
-        self._explicit_hmac_secret = hmac_secret
-        self._operator_public_key_pem = operator_public_key_pem
 
     @property
     def root(self) -> Path:
@@ -340,320 +499,192 @@ class ComputerPolicyStore:
     def policy_path(self) -> Path:
         return self.root / POLICY_FILENAME
 
-    @property
-    def key_path(self) -> Path:
-        return self.root / POLICY_KEY_RELPATH
+    def _read_raw(self) -> PolicyFile:
+        """Read ``computer-use-policy.json`` fail-closed on corruption or symlinks.
 
-    def _load_or_create_hmac_secret(self, *, create: bool) -> bytes | None:
-        if self._explicit_hmac_secret is not None:
-            return self._explicit_hmac_secret
-        key_file = self.key_path
-        if key_file.is_symlink():
-            if create:
+        A missing policy file yields an empty v2 policy (blanket allow for all
+        non-hard-denied apps). Any symlink, non-regular file, unreadable file,
+        or unparseable/invalid JSON raises :class:`PolicyError` with
+        ``ErrorCode.POLICY_DENIED`` so corruption can never silently drop a
+        user-configured block list.
+        """
+        path = self.policy_path
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return PolicyFile()
+        except OSError as exc:
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"cannot inspect computer-use policy file {path}: {exc}",
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"refusing symlinked computer-use policy file: {path}",
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"computer-use policy path is not a regular file: {path}",
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return PolicyFile()
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
                 raise PolicyError(
                     ErrorCode.POLICY_DENIED,
-                    f"refusing symlinked computer-use policy signing key: {key_file}",
-                )
-            return None
-        if key_file.exists():
-            if not key_file.is_file():
-                if create:
-                    raise PolicyError(
-                        ErrorCode.INTERNAL_ERROR,
-                        f"computer-use policy signing key is not a regular file: {key_file}",
-                    )
-                return None
-            try:
-                raw = key_file.read_bytes().strip()
-                if len(raw) >= 32:
-                    return bytes.fromhex(raw.decode("ascii"))
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
-            # Corrupt or truncated key file: never silently overwrite (which would
-            # invalidate existing grants without operator awareness) and never assert.
-            if create:
+                    f"refusing symlinked computer-use policy file: {path}",
+                ) from exc
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"computer-use policy file {path} is unreadable: {exc}",
+            ) from exc
+
+        fd_owned = True
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
                 raise PolicyError(
-                    ErrorCode.INTERNAL_ERROR,
-                    f"computer-use policy signing key is corrupt or unreadable: {key_file}",
+                    ErrorCode.POLICY_DENIED,
+                    f"computer-use policy path is not a regular file: {path}",
                 )
-            return None
-        if not create:
-            return None
-        key_bytes = secrets.token_bytes(32)
-        _atomic_write_0600(key_file, key_bytes.hex().encode("ascii"))
-        return key_bytes
-
-    def _compute_hmac(self, payload: bytes, secret_bytes: bytes) -> str:
-        return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
-
-    def _verify_grant_signature(self, grant: AppApprovalGrant) -> bool:
-        # Defense-in-depth: operator_signed grants MUST carry a verified ES256
-        # signature and can never downgrade to local HMAC verification.
-        if grant.authority == "operator_signed" and grant.sig_alg != "es256":
-            return False
-        payload = grant.canonical_payload()
-        if grant.sig_alg == "hmac-sha256":
-            secret_bytes = self._load_or_create_hmac_secret(create=False)
-            if secret_bytes is None:
-                return False
-            expected = self._compute_hmac(payload, secret_bytes)
-            return hmac.compare_digest(expected, grant.signature)
-        if grant.sig_alg == "es256":
-            return self._verify_es256(payload, grant.signature)
-        return False
-
-    def _verify_es256(self, payload: bytes, signature_b64: str) -> bool:
-        """Verify an ES256/DER operator signature when a public key/anchor is present.
-
-        Supports the operator trust anchor's 65-byte uncompressed P-256 point
-        (``OperatorAnchor.spki``), DER SubjectPublicKeyInfo bytes, and explicit
-        PEM-encoded public keys.
-        """
-        try:
-            from cryptography.exceptions import InvalidSignature
-            from cryptography.hazmat.primitives import hashes, serialization
-            from cryptography.hazmat.primitives.asymmetric import ec
-        except Exception:  # noqa: BLE001
-            return False
-
-        key_bytes: bytes | None = self._operator_public_key_pem
-        if key_bytes is None:
-            try:
-                from local_operator.operator import trust as op_trust
-
-                loaded = op_trust.load_anchor()
-                if not loaded.usable or loaded.anchor is None:
-                    return False
-                key_bytes = loaded.anchor.spki
-            except Exception:  # noqa: BLE001
-                return False
+            with os.fdopen(fd, "rb") as handle:
+                fd_owned = False
+                raw_bytes = handle.read()
+        except PolicyError:
+            raise
+        except OSError as exc:
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"computer-use policy file {path} could not be read: {exc}",
+            ) from exc
+        finally:
+            if fd_owned:
+                os.close(fd)
 
         try:
-            sig_bytes = base64.b64decode(signature_b64.encode("ascii"), validate=True)
-            if len(key_bytes) == 65 and key_bytes[0] == 0x04:
-                pub: Any = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key_bytes)
-            elif key_bytes.lstrip().startswith(b"-----BEGIN "):
-                pub = serialization.load_pem_public_key(key_bytes)
-            else:
-                pub = serialization.load_der_public_key(key_bytes)
-            if not isinstance(pub, ec.EllipticCurvePublicKey):
-                return False
-            pub.verify(sig_bytes, payload, ec.ECDSA(hashes.SHA256()))
-            return True
-        except (InvalidSignature, ValueError, TypeError):
-            return False
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("policy root must be a JSON object")
+            return PolicyFile.model_validate(parsed)
+        except (UnicodeDecodeError, ValueError, ValidationError) as exc:
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"computer-use policy file {path} is corrupt ({exc}); "
+                "refusing computer access until the file is repaired.",
+            ) from exc
 
-    def _read_raw(self) -> PolicyFile:
+    def _write_blocked_apps(self, blocked_apps: list[str]) -> None:
         path = self.policy_path
-        if not path.is_file():
-            return PolicyFile()
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            return PolicyFile.model_validate(raw)
-        except Exception:  # noqa: BLE001 - corrupt policy fails closed (empty grants)
-            return PolicyFile()
-
-    def _write_raw(self, policy: PolicyFile) -> None:
+        if path.is_symlink():
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                f"refusing symlinked computer-use policy file: {path}",
+            )
+        payload = {
+            "version": 2,
+            "blocked_apps": blocked_apps,
+        }
         encoded = json.dumps(
-            policy.model_dump(mode="json"),
+            payload,
             indent=2,
             sort_keys=True,
             ensure_ascii=False,
         ).encode("utf-8")
-        _atomic_write_0600(self.policy_path, encoded + b"\n")
+        _atomic_write_0600(path, encoded + b"\n")
 
-    def list_grants(
-        self,
-        *,
-        session_id: str | None = None,
-        include_expired: bool = False,
-        now: float | None = None,
-    ) -> list[AppApprovalGrant]:
-        """Return verified grants (tampered or hard-denied records are dropped)."""
+    def list_blocked_apps(self) -> list[str]:
+        """Return sorted unique normalized app IDs from the user block list."""
         policy = self._read_raw()
-        verified: list[AppApprovalGrant] = []
-        for grant in policy.grants:
-            if is_hard_denied_app(grant.app_id):
-                continue
-            if not self._verify_grant_signature(grant):
-                continue
-            if not include_expired and grant.is_expired(now=now):
-                continue
-            if (
-                session_id is not None
-                and grant.scope == "session"
-                and grant.session_id != session_id
-            ):
-                continue
-            verified.append(grant)
-        return verified
+        merged: set[str] = set()
+        for item in (*policy.blocked_apps, *policy.denied_apps):
+            norm = normalize_app_id(item)
+            # Filter out built-in hard-denied entries (e.g. from legacy v1
+            # denied_apps) so they cannot stay trapped in the user-removable
+            # block list; hard-denied apps remain unconditionally enforced.
+            if norm and not is_hard_denied_app(norm):
+                merged.add(norm)
+        return sorted(merged)
 
-    def grant_app(
-        self,
-        app_id: str,
-        *,
-        scope: ApprovalScope = "session",
-        session_id: str | None = "",
-        authority: str = "operator_ui",
-        ttl_s: int | None = None,
-        expires_at: float | None = None,
-        note: str = "",
-        es256_signature: str | None = None,
-        key_id: str = "",
-        now: float | None = None,
-    ) -> AppApprovalGrant:
-        """Record a signed per-app approval grant.
+    def is_user_blocked_app(self, app_id: str) -> bool:
+        """Return True if ``app_id`` is covered by the user-configured block list.
 
-        Enforces:
-        - V7: ``authority == "voice"`` is unconditionally rejected.
-        - Hard deny-list: system security apps and companion controls can NEVER
-          be granted.
-        - Session scope requires a non-empty ``session_id``.
+        Matches every spelling of the same process (see
+        :func:`_find_blocking_entry`), not just the literal stored entry.
         """
-        if authority == "voice" or str(authority).strip().lower().startswith("voice"):
-            raise VoiceApprovalForbiddenError()
-        if authority not in ("operator_ui", "operator_cli", "operator_signed"):
-            raise PolicyError(
-                ErrorCode.POLICY_DENIED,
-                f"invalid approval authority {authority!r}; must be explicit operator authority",
-            )
-        norm_app = normalize_app_id(app_id)
-        if is_hard_denied_app(norm_app):
+        if not normalize_app_id(app_id):
+            return False
+        return _find_blocking_entry(app_id, self.list_blocked_apps()) is not None
+
+    def block_app(self, app_id: str, *, authority: str = "operator_ui") -> list[str]:
+        """Add ``app_id`` to the user-configured block list and persist v2 policy."""
+        _validate_operator_authority(authority)
+        norm = validate_app_id(app_id)
+        if is_hard_denied_app(norm):
             raise PolicyError(
                 ErrorCode.HARD_DENIED_SURFACE,
-                f"application {app_id!r} is on the hard non-overridable security deny-list",
+                f"application {app_id!r} is already blocked by the non-overridable "
+                "security deny-list.",
             )
-        raw_session = (session_id or "").strip()
-        if scope == "session" and not raw_session:
+        current = self.list_blocked_apps()
+        updated = sorted(set(current) | {norm})
+        self._write_blocked_apps(updated)
+        return updated
+
+    def unblock_app(self, app_id: str, *, authority: str = "operator_ui") -> bool:
+        """Remove ``app_id`` from the user-configured block list.
+
+        Raises :class:`PolicyError` with ``ErrorCode.HARD_DENIED_SURFACE`` if
+        ``app_id`` is on the built-in non-overridable security deny-list.
+        Returns ``True`` if an entry was removed, else ``False``.
+        """
+        _validate_operator_authority(authority)
+        norm = validate_app_id(app_id)
+        if is_hard_denied_app(norm):
             raise PolicyError(
-                ErrorCode.INVALID_REQUEST,
-                "session-scoped computer approval requires a non-empty session_id",
+                ErrorCode.HARD_DENIED_SURFACE,
+                f"application {app_id!r} is on the non-overridable security deny-list "
+                "and cannot be unblocked.",
             )
-        bound_session = raw_session if scope == "session" else ""
-        granted_at = int(time.time() if now is None else now)
-        if expires_at is not None and expires_at > 0:
-            computed_expires_at = int(expires_at)
-        elif ttl_s is not None and ttl_s > 0:
-            computed_expires_at = granted_at + int(ttl_s)
-        else:
-            computed_expires_at = 0
-
-        payload = approval_signed_payload(
-            app_id=norm_app,
-            scope=scope,
-            session_id=bound_session,
-            decision="allow",
-            granted_at=granted_at,
-            expires_at=computed_expires_at,
-            authority=authority,
-        )
-        if authority == "operator_signed" and not es256_signature:
-            raise PolicyError(
-                ErrorCode.UNAUTHORIZED,
-                "authority='operator_signed' requires a valid es256_signature "
-                "(HMAC downgrade forbidden)",
-            )
-        if es256_signature is not None:
-            if not self._verify_es256(payload, es256_signature):
-                raise PolicyError(
-                    ErrorCode.UNAUTHORIZED,
-                    "operator ES256 signature verification failed for computer approval",
-                )
-            sig_alg: Literal["hmac-sha256", "es256"] = "es256"
-            signature = es256_signature
-        else:
-            secret_bytes = self._load_or_create_hmac_secret(create=True)
-            if secret_bytes is None:
-                raise PolicyError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "could not load or initialize computer-use policy signing key",
-                )
-            sig_alg = "hmac-sha256"
-            signature = self._compute_hmac(payload, secret_bytes)
-
-        grant = AppApprovalGrant(
-            grant_id=f"cgrant_{secrets.token_hex(8)}",
-            app_id=norm_app,
-            scope=scope,
-            session_id=bound_session,
-            decision="allow",
-            authority=authority,  # type: ignore[arg-type]
-            granted_at=granted_at,
-            expires_at=computed_expires_at,
-            sig_alg=sig_alg,
-            signature=signature,
-            key_id=key_id,
-            note=note[:512],
-        )
-        policy = self._read_raw()
-        # Replace any prior grant for the same (app_id, scope, session_id).
-        retained = [
-            existing
-            for existing in policy.grants
-            if not (
-                normalize_app_id(existing.app_id) == norm_app
-                and existing.scope == scope
-                and existing.session_id == bound_session
-            )
-        ]
-        retained.append(grant)
-        self._write_raw(PolicyFile(grants=retained))
-        return grant
-
-    def revoke_app(
-        self,
-        app_id: str,
-        *,
-        scope: ApprovalScope | None = None,
-        session_id: str | None = None,
-    ) -> int:
-        """Revoke matching grants for ``app_id``; returns number of removed grants."""
-        norm_app = normalize_app_id(app_id)
-        policy = self._read_raw()
-        retained: list[AppApprovalGrant] = []
-        removed = 0
-        for existing in policy.grants:
-            same_app = normalize_app_id(existing.app_id) == norm_app
-            same_scope = scope is None or existing.scope == scope
-            same_session = session_id is None or existing.session_id == session_id
-            if same_app and same_scope and same_session:
-                removed += 1
-            else:
-                retained.append(existing)
-        if removed:
-            self._write_raw(PolicyFile(grants=retained))
-        return removed
-
-    def revoke_session_grants(self, session_id: str) -> int:
-        """Remove all session-scoped grants belonging to ``session_id``."""
-        if not session_id:
-            return 0
-        policy = self._read_raw()
-        retained = [
-            g for g in policy.grants if not (g.scope == "session" and g.session_id == session_id)
-        ]
-        removed = len(policy.grants) - len(retained)
-        if removed:
-            self._write_raw(PolicyFile(grants=retained))
-        return removed
+        current = self.list_blocked_apps()
+        if norm not in current:
+            return False
+        updated = [item for item in current if item != norm]
+        self._write_blocked_apps(updated)
+        return True
 
     def evaluate_target(
         self,
         target: Target | str,
         *,
-        session_id: str,
+        session_id: str = "",
         allowed_app_ids: Collection[str] | None = None,
         node: Node | Mapping[str, Any] | None = None,
         is_secure_input: bool = False,
         window_title: str | None = None,
         now: float | None = None,
     ) -> PolicyDecision:
-        """Evaluate whether ``session_id`` may observe/act on ``target``.
+        """Evaluate whether ``target`` may be observed or automated.
 
-        ``allowed_app_ids`` strictly NARROWS authority: a target must be BOTH
-        inside ``allowed_app_ids`` (when provided) AND backed by a valid signed
-        grant in the policy store, and NEVER on the hard deny-list.
+        Evaluation order (fail-closed at every security layer):
+        1. Active Secure Input -> ``SECURE_INPUT_ACTIVE``
+        2. Malformed target ``app_id`` (control/NUL/invisible chars, empty,
+           oversized) -> ``POLICY_DENIED``
+        3. Built-in hard security deny-list app -> ``HARD_DENIED_SURFACE``
+        4. Protected OS security/consent window title -> ``HARD_DENIED_SURFACE``
+        5. Password / redacted AX node -> ``HARD_DENIED_SURFACE``
+        6. Corrupt or symlinked policy file -> ``POLICY_DENIED``
+        7. User-configured block list -> ``POLICY_DENIED`` (``blocked_by_user=True``)
+        8. Narrowing ``allowed_app_ids`` scope -> ``POLICY_DENIED``
+        9. Otherwise -> allowed (blanket access once OS permissions are granted)
         """
+        del session_id, now
         raw_app_id = target.app_id if isinstance(target, Target) else str(target)
         norm_app = normalize_app_id(raw_app_id)
 
@@ -665,6 +696,16 @@ class ComputerPolicyStore:
                     "Secure Input is active (password or sensitive field); "
                     "desktop input refused."
                 ),
+                app_id=norm_app,
+            )
+
+        try:
+            norm_app = validate_app_id(raw_app_id)
+        except PolicyError as exc:
+            return PolicyDecision(
+                allowed=False,
+                code=ErrorCode.POLICY_DENIED,
+                reason=f"invalid target application identifier: {exc.message}",
                 app_id=norm_app,
             )
 
@@ -695,9 +736,44 @@ class ComputerPolicyStore:
                 app_id=norm_app,
             )
 
-        # Narrowing filter: `app_ids` can only restrict, NEVER grant.
+        try:
+            blocked_apps = self.list_blocked_apps()
+        except PolicyError as exc:
+            return PolicyDecision(
+                allowed=False,
+                code=ErrorCode.POLICY_DENIED,
+                reason=exc.message,
+                app_id=norm_app,
+            )
+
+        blocking_entry = _find_blocking_entry(norm_app, blocked_apps)
+        if blocking_entry is not None:
+            # Name the STORED entry in the removal hint: when the target matched
+            # through another spelling (``slack`` vs a stored ``slack.exe``),
+            # removing the requested id would report "not on the block list".
+            blocked_as = "" if blocking_entry == norm_app else f" (blocked as {blocking_entry!r})"
+            return PolicyDecision(
+                allowed=False,
+                code=ErrorCode.POLICY_DENIED,
+                reason=(
+                    f"application {raw_app_id!r} is on your Computer block list{blocked_as}. "
+                    f"Remove it in Settings -> Computer or via "
+                    f"'lop computer blocklist remove {blocking_entry}'."
+                ),
+                app_id=norm_app,
+                blocked_by_user=True,
+            )
+
+        # Narrowing filter: `app_ids` can only restrict, NEVER override denials.
         if allowed_app_ids is not None:
-            narrowed = {normalize_app_id(item) for item in allowed_app_ids if item.strip()}
+            narrowed = {
+                normalize_app_id(item)
+                for item in allowed_app_ids
+                if isinstance(item, str)
+                and not has_forbidden_app_id_chars(item)
+                and len(item) <= MAX_APP_ID_LENGTH
+                and item.strip()
+            }
             if norm_app not in narrowed:
                 return PolicyDecision(
                     allowed=False,
@@ -709,55 +785,33 @@ class ComputerPolicyStore:
                     app_id=norm_app,
                 )
 
-        # Check verified grants (session-scoped for this session OR persistent).
-        for grant in self.list_grants(session_id=session_id, now=now):
-            if normalize_app_id(grant.app_id) == norm_app and grant.decision == "allow":
-                return PolicyDecision(
-                    allowed=True,
-                    code=None,
-                    reason="approved",
-                    app_id=norm_app,
-                    grant_id=grant.grant_id,
-                )
-
         return PolicyDecision(
-            allowed=False,
-            code=ErrorCode.POLICY_DENIED,
-            reason=(
-                f"application {raw_app_id!r} is not approved for computer use "
-                "(default-deny policy). Approve it in Settings -> Computer or via "
-                "'lop computer' / desktop approval controls."
-            ),
+            allowed=True,
+            code=None,
+            reason="allowed",
             app_id=norm_app,
-            requires_approval=True,
         )
 
     # Concise aliases shared across CLI, Desktop API routes, and tool callers.
-    grant = grant_app
-    revoke = revoke_app
     evaluate = evaluate_target
     check_target = evaluate_target
 
 
 __all__ = [
-    "COMPUTER_APPROVAL_DOMAIN",
     "HARD_DENIED_APP_IDS",
     "HARD_DENIED_APP_PREFIXES",
     "HARD_DENIED_ROLES",
+    "MAX_APP_ID_LENGTH",
     "POLICY_FILENAME",
-    "POLICY_KEY_RELPATH",
-    "AppApprovalGrant",
-    "ApprovalAuthority",
-    "ApprovalDecision",
-    "ApprovalScope",
     "ComputerPolicyStore",
     "PolicyDecision",
     "PolicyError",
     "PolicyFile",
     "VoiceApprovalForbiddenError",
-    "approval_signed_payload",
+    "VoicePolicyForbiddenError",
     "is_hard_denied_app",
     "is_hard_denied_node",
     "is_hard_denied_window_title",
     "normalize_app_id",
+    "validate_app_id",
 ]

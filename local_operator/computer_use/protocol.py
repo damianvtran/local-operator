@@ -26,6 +26,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 from typing import Annotated, Any, Literal, Self, TypeAlias
 
 from pydantic import (
@@ -286,9 +287,31 @@ class Display(_WireModel):
     scale_y: float = Field(gt=0.0)
 
 
+def has_forbidden_app_id_chars(app_id: str) -> bool:
+    """Return True if ``app_id`` contains control, NUL, or invisible format chars."""
+    return any(
+        ord(ch) < 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        for ch in app_id
+    )
+
+
 class Target(_WireModel):
     app_id: str = Field(min_length=1, max_length=256)
     window_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("app_id")
+    @classmethod
+    def _validate_target_app_id(cls, value: str) -> str:
+        if has_forbidden_app_id_chars(value):
+            raise ValueError(
+                "app_id must not contain control characters, NUL bytes, "
+                "or invisible format characters"
+            )
+        if not value.strip():
+            raise ValueError("app_id must be non-empty")
+        return value
 
 
 class Window(_WireModel):
@@ -920,6 +943,7 @@ __all__ = [
     "canonical_computer_key",
     "decode_strict_json",
     "encode_strict_json",
+    "has_forbidden_app_id_chars",
     "map_model_visible_axis",
     "parse_health_bytes",
     "parse_request_bytes",

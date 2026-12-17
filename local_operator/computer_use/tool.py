@@ -18,8 +18,8 @@ Security & UX invariants enforced at every call:
    unchecked batch. Every concrete action inside ``batch`` is individually
    schema-validated, checked against cached (merged) observation geometry /
    refs, checked against :class:`ComputerPolicyStore` (hard deny-list +
-   narrowed ``app_ids`` + anti-spoofing target identity match + ``secure_input``
-   + signed per-app approval), verified through
+   user block list + narrowed ``app_ids`` + anti-spoofing target identity match
+   + ``secure_input``), verified through
    :func:`local_operator.guardrails.check.check_tool_call`, and (when an
    explicit ``request_approval`` gate is installed on the context) authorized
    via :func:`local_operator.harness.approval.ask_approval` before hitting the
@@ -70,6 +70,7 @@ from local_operator.computer_use.protocol import (
     Target,
     Tree,
     apply_tree_diff,
+    has_forbidden_app_id_chars,
     validate_action,
     validate_action_for_observation,
 )
@@ -174,7 +175,7 @@ class ComputerParams(BaseModel):
     goal: str | None = Field(default=None, description="Task goal for op='worker_start'.")
     app_ids: list[str] | None = Field(
         default=None,
-        description="Narrowing-only app_id allowlist for direct ops and worker_start.",
+        description="Narrowing-only app_id scope for direct ops and worker_start.",
     )
     max_steps: int | None = Field(
         default=None, ge=1, le=200, description="Step cap for op='worker_start'."
@@ -429,12 +430,26 @@ def _effective_allowed_app_ids(
     if closure_allowed is None and param_allowed is None:
         return None
     if closure_allowed is not None and param_allowed is not None:
-        base = {normalize_app_id(item) for item in closure_allowed if item.strip()}
-        narrow = {normalize_app_id(item) for item in param_allowed if item.strip()}
+        base = {
+            normalize_app_id(item)
+            for item in closure_allowed
+            if not has_forbidden_app_id_chars(item) and item.strip()
+        }
+        narrow = {
+            normalize_app_id(item)
+            for item in param_allowed
+            if not has_forbidden_app_id_chars(item) and item.strip()
+        }
         return sorted(base & narrow)
     chosen = closure_allowed if closure_allowed is not None else param_allowed
     assert chosen is not None
-    return sorted({normalize_app_id(item) for item in chosen if item.strip()})
+    return sorted(
+        {
+            normalize_app_id(item)
+            for item in chosen
+            if not has_forbidden_app_id_chars(item) and item.strip()
+        }
+    )
 
 
 def _cache_merged_observation(
@@ -489,18 +504,19 @@ def _ok_result(
 
 def _build_permission_handoff(
     *,
-    reason: Literal["os_permission_missing", "app_approval_required"],
+    reason: Literal["os_permission_missing"],
     missing_permissions: Sequence[str] = (),
     app_id: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build the structured Approval Card -> Drag-to-Settings handoff contract."""
+    """Build the structured OS-permission -> Drag-to-Settings handoff contract."""
     return {
         "kind": "computer_permission_required",
         "reason": reason,
         "missing_permissions": list(missing_permissions),
         "app_id": app_id,
         "session_id": session_id,
+        "guide_route": "/v1/desktop/computer/permissions/guide",
         "approve_and_guide_route": "/v1/desktop/computer/permissions/approve-and-guide",
         "wizard_command": "lop permissions wizard",
         "can_resume_after_grant": True,
@@ -531,23 +547,16 @@ def _policy_denied_result(
     *,
     session_id: str,
 ) -> ToolResult:
-    """Emit a structured policy refusal, attaching ``permission_handoff`` when approvable."""
-    handoff: dict[str, Any] | None = None
-    if decision.requires_approval and decision.code == ErrorCode.POLICY_DENIED:
-        handoff = _build_permission_handoff(
-            reason="app_approval_required",
-            missing_permissions=[],
-            app_id=decision.app_id,
-            session_id=session_id,
-        )
+    """Emit a structured policy refusal (never emits ``permission_handoff``)."""
+    del session_id
     return _error_result(
         decision.code.value if decision.code else ErrorCode.POLICY_DENIED.value,
         decision.reason,
         details={
             "app_id": decision.app_id,
-            "requires_approval": decision.requires_approval,
+            "blocked_by_user": decision.blocked_by_user,
         },
-        permission_handoff=handoff,
+        permission_handoff=None,
     )
 
 
@@ -678,7 +687,7 @@ def _check_policy_for_action(
         if isinstance(obs_target, Mapping):
             maybe_app = obs_target.get("app_id")
             if isinstance(maybe_app, str) and maybe_app.strip():
-                obs_app_id = maybe_app.strip()
+                obs_app_id = maybe_app
             maybe_win = obs_target.get("window_id")
             if isinstance(maybe_win, str) and maybe_win.strip():
                 obs_window_id = maybe_win.strip()
@@ -697,6 +706,13 @@ def _check_policy_for_action(
                             target_node = None
                         break
 
+    if target_app_id is not None and has_forbidden_app_id_chars(target_app_id):
+        return None, _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            "app_id must not contain control characters, NUL bytes, "
+            "or invisible format characters.",
+        )
+
     # Anti-spoofing check: if caller supplies app_id AND cached observation names
     # a target app_id, they MUST match (fail closed).
     if (
@@ -713,7 +729,7 @@ def _check_policy_for_action(
         )
 
     resolved_app = (
-        target_app_id.strip() if isinstance(target_app_id, str) and target_app_id.strip() else None
+        target_app_id if isinstance(target_app_id, str) and target_app_id.strip() else None
     ) or obs_app_id
     if not resolved_app:
         return None, _error_result(
@@ -895,7 +911,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     )
     # Re-check returned observation target & window_title against policy before
     # caching or emitting any content (blocks OS security sheets hosted inside
-    # an approved app or unexpected app redirects).
+    # an allowed app or unexpected app redirects).
     post_err = _check_returned_observation_policy(oc, observation, requested_app_id=params.app_id)
     if post_err is not None:
         return post_err
@@ -1189,6 +1205,12 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
         assert cached_frame is not None
         resolved_app = cached_frame.app_id or target_app
     else:
+        if params.app_id is not None and has_forbidden_app_id_chars(params.app_id):
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "app_id must not contain control characters, NUL bytes, "
+                "or invisible format characters.",
+            )
         # Enforce policy & anti-spoofing on cached frames too (fail-closed).
         if (
             params.app_id
@@ -1205,14 +1227,10 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 },
             )
         resolved_app = (
-            cached_frame.app_id.strip()
+            cached_frame.app_id
             if isinstance(cached_frame.app_id, str) and cached_frame.app_id.strip()
             else None
-        ) or (
-            params.app_id.strip()
-            if isinstance(params.app_id, str) and params.app_id.strip()
-            else None
-        )
+        ) or (params.app_id if isinstance(params.app_id, str) and params.app_id.strip() else None)
         if not resolved_app:
             return _error_result(
                 ErrorCode.POLICY_DENIED.value,
@@ -2030,13 +2048,6 @@ def build_computer_tool(
                 handoff = _build_permission_handoff(
                     reason="os_permission_missing",
                     missing_permissions=_extract_missing_permissions(exc.details, params),
-                    app_id=handoff_app_id,
-                    session_id=session_id,
-                )
-            elif exc.code == ErrorCode.POLICY_DENIED.value and exc.details.get("requires_approval"):
-                handoff = _build_permission_handoff(
-                    reason="app_approval_required",
-                    missing_permissions=[],
                     app_id=handoff_app_id,
                     session_id=session_id,
                 )

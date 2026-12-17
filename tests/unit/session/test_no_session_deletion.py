@@ -5528,8 +5528,7 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/computer_use/policy.py::_atomic_write_0600",
         "os.replace",
         "Atomically publishes this call's sibling mkstemp .*.tmp FILE onto "
-        "<config_dir>/computer-use-policy.json or <config_dir>/run/computer-use/policy.key; "
-        "never touches sessions/.",
+        "<config_dir>/computer-use-policy.json; never touches sessions/.",
     ),
     (
         "local_operator/computer_use/policy.py::_atomic_write_0600",

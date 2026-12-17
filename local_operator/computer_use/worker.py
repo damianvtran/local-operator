@@ -44,8 +44,10 @@ from local_operator.computer_use.backend import (
 )
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
+    PolicyError,
     is_hard_denied_app,
     normalize_app_id,
+    validate_app_id,
 )
 from local_operator.computer_use.protocol import (
     ErrorCode,
@@ -517,18 +519,23 @@ class ComputerUseWorkerController:
             raise ValueError("worker goal must be non-empty")
         bounded_steps = max(1, min(int(max_steps), MAX_WORKER_MAX_STEPS))
 
-        # Validate hard deny-list up front (fail fast before spawning a child).
+        # Validate app_ids & hard deny-list up front (fail fast before spawning a child).
         normalized_apps: tuple[str, ...] | None = None
         if app_ids is not None:
-            cleaned = tuple(normalize_app_id(item) for item in app_ids if str(item).strip())
-            if not cleaned:
-                raise ValueError("app_ids, when provided, must contain at least one app_id")
-            for app_id in cleaned:
-                if is_hard_denied_app(app_id):
+            validated: list[str] = []
+            for item in app_ids:
+                try:
+                    norm_item = validate_app_id(item)
+                except PolicyError as exc:
+                    raise ValueError(exc.message) from exc
+                if is_hard_denied_app(norm_item):
                     raise ValueError(
-                        f"app_id {app_id!r} is on the non-overridable security deny-list"
+                        f"app_id {norm_item!r} is on the non-overridable security deny-list"
                     )
-            normalized_apps = cleaned
+                validated.append(norm_item)
+            if not validated:
+                raise ValueError("app_ids, when provided, must contain at least one app_id")
+            normalized_apps = tuple(validated)
         if target is not None:
             if is_hard_denied_app(target.app_id):
                 raise ValueError(
@@ -637,8 +644,10 @@ class ComputerUseWorkerController:
             if ErrorCode.USER_INTERRUPTED.value in combined:
                 record.state = "interrupted"
                 record.last_error = "user_interrupted"
-            elif "not approved for computer use" in combined or "policy_denied" in combined:
+            elif ErrorCode.PERMISSION_DENIED.value in combined:
                 record.state = "waiting_approval"
+                record.last_error = "permission_denied"
+            elif ErrorCode.POLICY_DENIED.value in combined:
                 record.last_error = "policy_denied"
 
         # Use an empty ceiling plus `host_tools=(worker_tool,)` so the child

@@ -4,14 +4,20 @@ Endpoints (all gated by ``Depends(require_desktop)``):
 * ``GET  /v1/desktop/computer/status`` — strictly read-only companion liveness,
   staged bundle verification, and live ``/status`` snapshot (never launches or
   prompts).
-* ``GET  /v1/desktop/computer/approvals`` — list verified signed per-app grants.
-* ``POST /v1/desktop/computer/approvals`` — record an operator-authorized
-  per-app grant (``authority="operator_ui"``; V7 voice authority refused).
-* ``DELETE /v1/desktop/computer/approvals/{app_id}`` — revoke per-app grant(s).
-* ``POST /v1/desktop/computer/permissions/approve-and-guide`` — atomic
-  Approval Card follow-through: approves an app (enforcing the hard deny-list),
-  inspects live OS permissions, and immediately opens the native Drag-to-Settings
-  guide when any required OS permission is missing.
+* ``GET  /v1/desktop/computer/blocklist`` — list user-blocked app IDs alongside
+  the built-in non-overridable security deny-list.
+* ``POST /v1/desktop/computer/blocklist`` — add an app ID to the user block
+  list (``authority="operator_ui"``; V7 voice authority refused).
+* ``DELETE /v1/desktop/computer/blocklist/{app_id}`` — remove an app ID from
+  the user block list (hard-denied apps refused with HTTP 403).
+* ``GET  /v1/desktop/computer/apps`` — strictly read-only query of live
+  companion ``/apps`` (never launches the companion).
+* ``POST /v1/desktop/computer/permissions/guide`` — inspects live OS
+  permissions and immediately opens the native Drag-to-Settings guide for the
+  first missing permission.
+* ``POST /v1/desktop/computer/permissions/approve-and-guide`` — compatibility
+  alias for OS permission guidance only (never grants or stores per-app
+  approvals; hard-denied ``app_id`` refused with HTTP 403).
 * ``GET  /v1/desktop/computer/workers`` — list live workers across active
   sessions for Desktop UI peering.
 * ``GET  /v1/desktop/computer/workers/{worker_id}`` — inspect one worker and
@@ -43,10 +49,14 @@ from local_operator.computer_use.backend import (
     verify_staged_companion,
 )
 from local_operator.computer_use.policy import (
-    ApprovalScope,
+    HARD_DENIED_APP_IDS,
+    HARD_DENIED_APP_PREFIXES,
     ComputerPolicyStore,
     PolicyError,
-    VoiceApprovalForbiddenError,
+    VoicePolicyForbiddenError,
+    is_hard_denied_app,
+    normalize_app_id,
+    validate_app_id,
 )
 from local_operator.computer_use.protocol import ErrorCode, PermissionName
 from local_operator.computer_use.worker import (
@@ -76,15 +86,11 @@ def _config_root(request: Request) -> Path:
     return config_dir()
 
 
-class GrantApprovalBody(BaseModel):
+class BlockAppBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     app_id: str = Field(min_length=1, max_length=256)
-    scope: ApprovalScope = "persistent"
-    session_id: str | None = None
     authority: str = "operator_ui"
-    note: str = Field(default="", max_length=512)
-    expires_at: float | None = None
 
 
 class WorkerSteerBody(BaseModel):
@@ -94,12 +100,20 @@ class WorkerSteerBody(BaseModel):
     instruction: str | None = Field(default=None, max_length=4096)
 
 
+class PermissionGuideBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    required_permissions: list[PermissionName] = Field(default_factory=lambda: ["accessibility"])
+    session_id: str | None = None
+
+
 class ApproveAndGuideBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     app_id: str | None = Field(default=None, min_length=1, max_length=256)
     session_id: str | None = None
-    scope: ApprovalScope = "persistent"
+    # Ignored legacy field retained for wire compatibility with older clients.
+    scope: str | None = None
     required_permissions: list[PermissionName] = Field(default_factory=lambda: ["accessibility"])
 
 
@@ -169,152 +183,180 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
     )
 
 
-@router.get("/v1/desktop/computer/approvals", response_model=CRUDResponse[dict[str, Any]])
-async def list_computer_approvals(
-    request: Request,
-    session_id: str | None = Query(default=None),
-) -> CRUDResponse[dict[str, Any]]:
-    """List verified per-app computer-use approvals."""
+@router.get("/v1/desktop/computer/blocklist", response_model=CRUDResponse[dict[str, Any]])
+async def list_computer_blocklist(request: Request) -> CRUDResponse[dict[str, Any]]:
+    """List user-blocked app IDs and built-in non-overridable security restrictions."""
     store = ComputerPolicyStore(_config_root(request))
-    grants = store.list_grants(session_id=session_id)
+    try:
+        blocked = store.list_blocked_apps()
+    except PolicyError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": exc.code.value, "message": str(exc)},
+        ) from exc
     return CRUDResponse[dict[str, Any]](
         status=200,
-        message="Computer approvals retrieved",
+        message="Computer block list retrieved",
         result={
-            "approvals": [g.model_dump(mode="json") for g in grants],
-            "count": len(grants),
+            "blocked_apps": blocked,
+            "count": len(blocked),
+            "hard_denied_apps": sorted(HARD_DENIED_APP_IDS),
+            "hard_denied_prefixes": list(HARD_DENIED_APP_PREFIXES),
         },
     )
 
 
-@router.post("/v1/desktop/computer/approvals", response_model=CRUDResponse[dict[str, Any]])
-async def grant_computer_approval(
+@router.post("/v1/desktop/computer/blocklist", response_model=CRUDResponse[dict[str, Any]])
+async def add_computer_blocklist_app(
     request: Request,
-    body: GrantApprovalBody,
+    body: BlockAppBody,
 ) -> CRUDResponse[dict[str, Any]]:
-    """Grant a signed per-app computer-use approval via operator UI authority."""
+    """Add an app ID to the user-configured Computer block list via operator UI."""
     store = ComputerPolicyStore(_config_root(request))
     try:
         # Preserve explicit V7 403 for voice attempts; enforce operator_ui on
-        # this Desktop UI route so callers cannot spoof CLI/signed authorities.
+        # this Desktop UI route so callers cannot spoof CLI/other authorities.
         normalized_authority = body.authority.strip().lower()
         if normalized_authority == "voice" or normalized_authority.startswith("voice"):
-            raise VoiceApprovalForbiddenError()
+            raise VoicePolicyForbiddenError()
         if body.authority != "operator_ui":
             raise PolicyError(
                 ErrorCode.POLICY_DENIED,
-                "desktop approvals route only accepts authority='operator_ui', "
+                "desktop blocklist route only accepts authority='operator_ui', "
                 f"got {body.authority!r}",
             )
-        grant = store.grant(
-            body.app_id,
-            scope=body.scope,
-            session_id=body.session_id,
-            authority="operator_ui",
-            note=body.note,
-            expires_at=body.expires_at,
-        )
-    except VoiceApprovalForbiddenError as exc:
+        blocked = store.block_app(body.app_id, authority="operator_ui")
+        norm = normalize_app_id(body.app_id)
+    except VoicePolicyForbiddenError as exc:
         raise HTTPException(
             status_code=403,
-            detail={"code": "voice_approval_forbidden", "message": str(exc)},
+            detail={"code": "voice_policy_forbidden", "message": str(exc)},
         ) from exc
     except PolicyError as exc:
+        status_code = 403 if exc.code == ErrorCode.HARD_DENIED_SURFACE else 400
         raise HTTPException(
-            status_code=400,
+            status_code=status_code,
             detail={"code": exc.code.value, "message": str(exc)},
         ) from exc
 
     return CRUDResponse[dict[str, Any]](
         status=200,
-        message="Computer app approval granted",
-        result={"approval": grant.model_dump(mode="json")},
+        message="Application added to Computer block list",
+        result={
+            "app_id": norm,
+            "blocked_apps": blocked,
+            "count": len(blocked),
+        },
     )
 
 
 @router.delete(
-    "/v1/desktop/computer/approvals/{app_id:path}", response_model=CRUDResponse[dict[str, Any]]
+    "/v1/desktop/computer/blocklist/{app_id:path}",
+    response_model=CRUDResponse[dict[str, Any]],
 )
-async def revoke_computer_approval(
+async def remove_computer_blocklist_app(
     request: Request,
     app_id: str,
-    scope: ApprovalScope | None = Query(default=None),
-    session_id: str | None = Query(default=None),
+    authority: str = Query(default="operator_ui"),
 ) -> CRUDResponse[dict[str, Any]]:
-    """Revoke matching per-app computer-use approval grant(s)."""
+    """Remove an app ID from the user-configured Computer block list."""
     store = ComputerPolicyStore(_config_root(request))
-    removed = store.revoke(app_id, scope=scope, session_id=session_id)
+    try:
+        # Preserve V7 403 parity with POST /v1/desktop/computer/blocklist.
+        normalized_authority = authority.strip().lower()
+        if normalized_authority == "voice" or normalized_authority.startswith("voice"):
+            raise VoicePolicyForbiddenError()
+        if authority != "operator_ui":
+            raise PolicyError(
+                ErrorCode.POLICY_DENIED,
+                "desktop blocklist route only accepts authority='operator_ui', "
+                f"got {authority!r}",
+            )
+        removed = store.unblock_app(app_id, authority="operator_ui")
+        blocked = store.list_blocked_apps()
+        norm = normalize_app_id(app_id)
+    except VoicePolicyForbiddenError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "voice_policy_forbidden", "message": str(exc)},
+        ) from exc
+    except PolicyError as exc:
+        status_code = 403 if exc.code == ErrorCode.HARD_DENIED_SURFACE else 400
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exc.code.value, "message": str(exc)},
+        ) from exc
+
     return CRUDResponse[dict[str, Any]](
         status=200,
-        message="Computer app approval revoked",
-        result={"app_id": app_id, "removed": removed},
+        message="Application removed from Computer block list",
+        result={
+            "app_id": norm,
+            "removed": removed,
+            "blocked_apps": blocked,
+            "count": len(blocked),
+        },
     )
 
 
-@router.post(
-    "/v1/desktop/computer/permissions/approve-and-guide",
-    response_model=CRUDResponse[dict[str, Any]],
-)
-async def approve_and_guide_computer_permissions(
-    request: Request,
-    body: ApproveAndGuideBody,
-) -> CRUDResponse[dict[str, Any]]:
-    """Approval Card follow-through: grant per-app approval + open Drag-to-Settings guide.
-
-    1. If ``app_id`` is provided, records an ``operator_ui`` grant while strictly
-       enforcing the non-overridable hard deny-list (credential managers,
-       System Settings, Keychain, SecurityAgent stay refused with HTTP 403).
-    2. Queries companion ``/status`` for live OS permissions.
-    3. Computes ``missing_permissions`` against ``required_permissions`` and,
-       when non-empty and the companion is running, immediately calls
-       ``POST /permissions/guide`` for the first missing permission to open
-       System Settings + the docked Drag-to-Settings accessory panel.
-    """
+@router.get("/v1/desktop/computer/apps", response_model=CRUDResponse[dict[str, Any]])
+async def list_computer_apps(request: Request) -> CRUDResponse[dict[str, Any]]:
+    """Strictly read-only query of live companion ``/apps`` (never launches)."""
     root = _config_root(request)
-    store = ComputerPolicyStore(root)
+    liv, _record = state_store.liveness(root)
+    if liv is state_store.Liveness.ABSENT:
+        return CRUDResponse[dict[str, Any]](
+            status=200,
+            message="Computer companion is not running",
+            result={"running": False, "apps": [], "error": None},
+        )
 
-    approved = False
-    resolved_app_id: str | None = None
-    if body.app_id is not None:
+    async with ComputerHostClient(root) as client:
         try:
-            grant = store.grant_app(
-                app_id=body.app_id,
-                authority="operator_ui",
-                scope=body.scope,
-                session_id=body.session_id,
+            res = await client.apps(
+                operation="list",
+                session_id="desktop-api-apps",
+                auto_start=False,
+                timeout_s=3.0,
             )
-        except VoiceApprovalForbiddenError as exc:
-            raise HTTPException(
-                status_code=403,
-                detail={"code": "voice_approval_forbidden", "message": str(exc)},
-            ) from exc
-        except PolicyError as exc:
-            status_code = (
-                403
-                if exc.code
-                in (
-                    ErrorCode.HARD_DENIED_SURFACE,
-                    ErrorCode.POLICY_DENIED,
-                    ErrorCode.UNAUTHORIZED,
-                )
-                else 400
+            raw_apps = res.get("apps")
+            apps = list(raw_apps) if isinstance(raw_apps, list) else []
+            return CRUDResponse[dict[str, Any]](
+                status=200,
+                message="Computer apps retrieved",
+                result={"running": True, "apps": apps, "error": None},
             )
-            raise HTTPException(
-                status_code=status_code,
-                detail={"code": exc.code.value, "message": str(exc)},
-            ) from exc
-        approved = True
-        resolved_app_id = grant.app_id
+        except ComputerHostUnreachable as exc:
+            return CRUDResponse[dict[str, Any]](
+                status=200,
+                message="Computer companion unreachable",
+                result={"running": False, "apps": [], "error": str(exc)},
+            )
+        except ComputerHostError as exc:
+            return CRUDResponse[dict[str, Any]](
+                status=200,
+                message="Computer apps query failed",
+                result={"running": True, "apps": [], "error": str(exc)},
+            )
 
+
+async def _run_os_permissions_guide(
+    request: Request,
+    root: Path,
+    *,
+    required_permissions: list[PermissionName] | None,
+    session_id: str | None,
+) -> dict[str, Any]:
+    """Query live companion OS permissions and open Drag-to-Settings guide if missing."""
     requested_permissions: list[PermissionName] = list(
-        dict.fromkeys(body.required_permissions or ["accessibility"])
+        dict.fromkeys(required_permissions or ["accessibility"])
     )
     permissions: dict[str, str] = {}
     liv, _record = state_store.liveness(root)
     companion_live = False
     guide_opened = False
     guide_permission: str | None = None
-    call_session_id = (body.session_id or "").strip() or "desktop-api-permissions"
+    call_session_id = (session_id or "").strip() or "desktop-api-permissions"
 
     if liv is not state_store.Liveness.ABSENT:
         async with ComputerHostClient(root) as client:
@@ -323,7 +365,7 @@ async def approve_and_guide_computer_permissions(
                 permissions = dict(live.permissions.model_dump(mode="json"))
                 companion_live = True
             except (ComputerHostUnreachable, ComputerHostError) as exc:
-                logger.warning("approve-and-guide: companion /status failed: %s", exc)
+                logger.warning("permissions/guide: companion /status failed: %s", exc)
 
             missing_permissions: list[PermissionName] = [
                 perm for perm in requested_permissions if permissions.get(perm) != "granted"
@@ -343,7 +385,7 @@ async def approve_and_guide_computer_permissions(
                     guide_permission = first_missing if guide_opened else None
                 except (ComputerHostUnreachable, ComputerHostError) as exc:
                     logger.warning(
-                        "approve-and-guide: companion /permissions/guide(%s) failed: %s",
+                        "permissions/guide: companion /permissions/guide(%s) failed: %s",
                         first_missing,
                         exc,
                     )
@@ -351,21 +393,91 @@ async def approve_and_guide_computer_permissions(
         missing_permissions = list(requested_permissions)
 
     ready = companion_live and len(missing_permissions) == 0
+    return {
+        "missing_permissions": missing_permissions,
+        "permissions": permissions,
+        "guide_opened": guide_opened,
+        "guide_permission": guide_permission,
+        "ready": ready,
+    }
+
+
+@router.post(
+    "/v1/desktop/computer/permissions/guide",
+    response_model=CRUDResponse[dict[str, Any]],
+)
+async def guide_computer_permissions(
+    request: Request,
+    body: PermissionGuideBody,
+) -> CRUDResponse[dict[str, Any]]:
+    """Inspect live OS permissions and open the native Drag-to-Settings guide if missing."""
+    root = _config_root(request)
+    guide_result = await _run_os_permissions_guide(
+        request,
+        root,
+        required_permissions=body.required_permissions,
+        session_id=body.session_id,
+    )
+    ready = bool(guide_result["ready"])
     return CRUDResponse[dict[str, Any]](
         status=200,
-        message=(
-            "Computer permissions ready"
-            if ready
-            else "Computer approval processed; OS permission onboarding required"
-        ),
+        message=("Computer permissions ready" if ready else "OS permission onboarding required"),
+        result=guide_result,
+    )
+
+
+@router.post(
+    "/v1/desktop/computer/permissions/approve-and-guide",
+    response_model=CRUDResponse[dict[str, Any]],
+)
+async def approve_and_guide_computer_permissions(
+    request: Request,
+    body: ApproveAndGuideBody,
+) -> CRUDResponse[dict[str, Any]]:
+    """Compatibility alias for OS permissions guidance only (no per-app approvals).
+
+    Never stores or grants per-app approvals. If an optional ``app_id`` is
+    supplied and is on the built-in hard security deny-list, refuses with HTTP
+    403 ``hard_denied_surface``. Otherwise checks live OS permissions and opens
+    the native Drag-to-Settings guide for the first missing permission.
+    """
+    root = _config_root(request)
+    resolved_app_id: str | None = None
+    if body.app_id is not None:
+        try:
+            norm_app = validate_app_id(body.app_id)
+        except PolicyError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": exc.code.value, "message": str(exc)},
+            ) from exc
+        if is_hard_denied_app(norm_app):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": ErrorCode.HARD_DENIED_SURFACE.value,
+                    "message": (
+                        f"application {body.app_id!r} is on the hard non-overridable "
+                        "security deny-list"
+                    ),
+                },
+            )
+        resolved_app_id = norm_app
+
+    guide_result = await _run_os_permissions_guide(
+        request,
+        root,
+        required_permissions=body.required_permissions,
+        session_id=body.session_id,
+    )
+    ready = bool(guide_result["ready"])
+    return CRUDResponse[dict[str, Any]](
+        status=200,
+        message=("Computer permissions ready" if ready else "OS permission onboarding required"),
         result={
-            "approved": approved,
+            "approved": True,
             "app_id": resolved_app_id,
-            "missing_permissions": missing_permissions,
-            "permissions": permissions,
-            "guide_opened": guide_opened,
-            "guide_permission": guide_permission,
-            "ready": ready,
+            **guide_result,
         },
     )
 

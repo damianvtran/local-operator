@@ -1955,7 +1955,7 @@ app.include_router(desktop_voice.router)
 # voice router's `require_desktop` dependency cannot bind a WebSocket; the route
 # applies the same Host/Origin/bearer rules itself before accepting.
 app.include_router(desktop_voice.live_router)
-# Native Computer Use companion status, signed per-app approvals, and live worker peering.
+# Native Computer Use companion status, app block list, and live worker peering.
 app.include_router(desktop_computer.router)
 
 # Install the loop-local work fence before lifespan publishes its reload

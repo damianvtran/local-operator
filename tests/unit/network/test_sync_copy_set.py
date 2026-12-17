@@ -1693,11 +1693,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "(mirrors ``ui_browser/state.py``), never entries of a session directory",
     ),
     "local_operator/computer_use/policy.py": (
-        1,
+        2,
         "``POLICY_FILENAME`` (``computer-use-policy.json``) lives at the config root "
-        "``<config_dir>/computer-use-policy.json`` and carries machine-local signed per-app "
-        "approvals bound to this device's policy key / operator anchor; never an entry of a "
-        "session directory",
+        "``<config_dir>/computer-use-policy.json`` and carries this device's user-managed "
+        "Computer app block list; never an entry of a session directory. "
+        "``_WINDOWS_EXECUTABLE_SUFFIX`` (``.exe``) is a file-name suffix stripped when "
+        "comparing app ids against the deny-list and block list; it names no file on disk "
+        "and is never an entry of a session directory",
     ),
     "local_operator/ui_browser/backend.py": (
         1,

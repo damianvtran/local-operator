@@ -73,7 +73,6 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
 ) -> None:
     monkeypatch.setenv("RADIENT_API_KEY", "rad-ground-key")
     policy = ComputerPolicyStore(mock_host.config_root)
-    policy.grant("com.example.Notes", scope="persistent", authority="operator_ui")
 
     def jev_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -211,7 +210,7 @@ async def test_computer_tool_ground_end_to_end_records_trajectory_and_is_clickab
 
 
 @pytest.mark.asyncio
-async def test_computer_tool_permission_handoff_on_policy_and_os_permission_denied(
+async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
     mock_host: MockComputerHostServer,
     tmp_path: Path,
 ) -> None:
@@ -231,30 +230,35 @@ async def test_computer_tool_permission_handoff_on_policy_and_os_permission_deni
             memory_config_dir=str(mock_host.config_root),
         )
 
-        # 1. Unapproved normal app -> policy_denied WITH structured permission_handoff
-        res_unapproved = await tool.execute(
-            "c-pol",
+        # 1. Blanket access: normal app succeeds immediately with zero prior approvals
+        res_blanket = await tool.execute(
+            "c-blanket",
             {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
             None,
             None,
             ctx,
         )
-        assert res_unapproved.is_error is True
-        assert res_unapproved.details is not None
-        assert res_unapproved.details["code"] == "policy_denied"
-        handoff = res_unapproved.details["permission_handoff"]
-        assert handoff == {
-            "kind": "computer_permission_required",
-            "reason": "app_approval_required",
-            "missing_permissions": [],
-            "app_id": "com.example.notes",
-            "session_id": "sess-handoff",
-            "approve_and_guide_route": "/v1/desktop/computer/permissions/approve-and-guide",
-            "wizard_command": "lop permissions wizard",
-            "can_resume_after_grant": True,
-        }
+        assert res_blanket.is_error is False
 
-        # 2. Hard deny-list app (1Password / System Settings) -> hard_denied_surface, NO handoff!
+        # 2. User-blocked app -> policy_denied with blocked_by_user=True and NO permission_handoff!
+        policy.block_app("com.example.Blocked", authority="operator_ui")
+        res_blocked = await tool.execute(
+            "c-pol",
+            {"op": "observe", "app_id": "com.example.Blocked", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_blocked.is_error is True
+        assert res_blocked.details is not None
+        assert res_blocked.details["code"] == "policy_denied"
+        assert res_blocked.details["details"] == {
+            "app_id": "com.example.blocked",
+            "blocked_by_user": True,
+        }
+        assert "permission_handoff" not in res_blocked.details
+
+        # 3. Hard deny-list app (1Password / System Settings) -> hard_denied_surface, NO handoff!
         for denied_app in ("com.1password.1password", "com.apple.systempreferences"):
             res_hard = await tool.execute(
                 "c-hard",
@@ -268,8 +272,49 @@ async def test_computer_tool_permission_handoff_on_policy_and_os_permission_deni
             assert res_hard.details["code"] == "hard_denied_surface"
             assert "permission_handoff" not in res_hard.details
 
-        # 3. Approved app hitting OS permission_denied -> os_permission_missing handoff
-        policy.grant("com.example.Notes", scope="persistent", authority="operator_ui")
+        # 3b. Control-char / NUL suffixes cannot bypass hard-deny or user block list (BLOCKER-1)
+        obs_count_before = len(mock_host.requests)
+        for bad_app in (
+            "com.apple.securityagent\x00",
+            "com.apple.securityagent\n",
+            "com.example.Blocked\x00",
+            "com.example.Blocked\r",
+            "com.example.Notes\x1f",
+            "com.example.Notes\x7f",
+        ):
+            res_bad = await tool.execute(
+                "c-bad",
+                {"op": "observe", "app_id": bad_app, "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert res_bad.is_error is True, bad_app
+            assert res_bad.details is not None
+            assert res_bad.details["code"] == "invalid_request"
+            assert "permission_handoff" not in res_bad.details
+        assert len(mock_host.requests) == obs_count_before
+
+        # 4. Companion returning policy_denied with legacy requires_approval emits NO handoff!
+        mock_host.next_observe_error = (
+            403,
+            "policy_denied",
+            "Blocked by companion policy",
+            {"requires_approval": True, "app_id": "com.example.Notes"},
+        )
+        res_host_pol = await tool.execute(
+            "c-host-pol",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert res_host_pol.is_error is True
+        assert res_host_pol.details is not None
+        assert res_host_pol.details["code"] == "policy_denied"
+        assert "permission_handoff" not in res_host_pol.details
+
+        # 5. Ordinary app hitting OS permission_denied -> os_permission_missing handoff
         mock_host.next_observe_error = (
             403,
             "permission_denied",
@@ -293,12 +338,13 @@ async def test_computer_tool_permission_handoff_on_policy_and_os_permission_deni
             "missing_permissions": ["accessibility"],
             "app_id": "com.example.Notes",
             "session_id": "sess-handoff",
+            "guide_route": "/v1/desktop/computer/permissions/guide",
             "approve_and_guide_route": "/v1/desktop/computer/permissions/approve-and-guide",
             "wizard_command": "lop permissions wizard",
             "can_resume_after_grant": True,
         }
 
-        # 4. PERMISSION_DENIED handoff falls back to exc.details["app_id"] / worker target (m3)
+        # 6. PERMISSION_DENIED handoff falls back to exc.details["app_id"] / worker target (m3)
         worker_traj = TrajectoryStore(tmp_path / "sess", "cw-perm", "sess-handoff")
         worker_rec = ComputerUseWorkerRecord(
             worker_id="cw-perm",
@@ -422,7 +468,6 @@ async def test_computer_tool_ground_to_act_multidisplay_and_cropped_geometry(
     """M1: op='ground' -> op='act' uses frame-local model_visible coords on all displays."""
     monkeypatch.setenv("RADIENT_API_KEY", "rad-geom-test-key")
     policy = ComputerPolicyStore(mock_host.config_root)
-    policy.grant("com.example.Notes", scope="persistent", authority="operator_ui")
 
     def jev_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -542,7 +587,7 @@ async def test_computer_tool_ground_enforces_policy_on_targetless_cache_and_cont
     """M3: Targetless cached frames fail closed on policy & out-of-root/non-image artifacts."""
     monkeypatch.setenv("RADIENT_API_KEY", "rad-m3-test-key")
     policy = ComputerPolicyStore(mock_host.config_root)
-    policy.grant("com.example.Notes", scope="persistent", authority="operator_ui")
+    policy.block_app("com.example.Blocked", authority="operator_ui")
     http_calls = 0
 
     def jev_handler(request: httpx.Request) -> httpx.Response:
@@ -686,22 +731,22 @@ async def test_computer_tool_ground_enforces_policy_on_targetless_cache_and_cont
             assert r_1p.details is not None
             assert r_1p.details["code"] == "hard_denied_surface"
 
-            # B. Targetless cached frame + unapproved app -> policy_denied!
-            r_unapproved = await tool.execute(
-                "c-unapp",
+            # B. Targetless cached frame + user-blocked app -> policy_denied!
+            r_blocked = await tool.execute(
+                "c-blocked",
                 {
                     "op": "ground",
                     "observation_id": "obs-notarget",
-                    "app_id": "com.example.Unapproved",
+                    "app_id": "com.example.Blocked",
                     "target_description": "button",
                 },
                 None,
                 None,
                 ctx,
             )
-            assert r_unapproved.is_error is True
-            assert r_unapproved.details is not None
-            assert r_unapproved.details["code"] == "policy_denied"
+            assert r_blocked.is_error is True
+            assert r_blocked.details is not None
+            assert r_blocked.details["code"] == "policy_denied"
 
             # C. Targetless cached frame + NO app_id -> fail-closed policy_denied!
             r_noapp = await tool.execute(

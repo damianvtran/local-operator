@@ -30,7 +30,7 @@ def _never_streams(request: Any, signal: Any) -> Any:
     return gen()
 
 
-def test_lop_computer_cli_status_approvals_and_observe(
+def test_lop_computer_cli_status_blocklist_and_observe(
     mock_computer_host: MockComputerHostServer,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -46,22 +46,64 @@ def test_lop_computer_cli_status_approvals_and_observe(
     assert snap["live_status"]["permissions"]["accessibility"] == "granted"
     assert "session_key" not in snap["host"]
 
-    # 2. `lop computer observe` fails closed before approval
+    # 2. Blanket access: `lop computer observe` succeeds immediately with no prior approval
     args_obs = parser.parse_args(["computer", "observe", "--app", "com.example.Notes", "--json"])
-    assert computer_cli.main(args_obs) == 1
-    assert "not approved" in capsys.readouterr().err
-
-    # 3. `lop computer approvals grant` -> observe succeeds
-    args_grant = parser.parse_args(
-        ["computer", "approvals", "grant", "com.example.Notes", "--json"]
-    )
-    assert computer_cli.main(args_grant) == 0
-    _ = json.loads(capsys.readouterr().out)
-
     assert computer_cli.main(args_obs) == 0
     obs = json.loads(capsys.readouterr().out)
     assert obs["observation_id"].startswith("obs-")
     assert any(n["ref"] == "e2" for n in obs["tree"]["nodes"])
+
+    # 3. `lop computer blocklist list` starts empty
+    args_list = parser.parse_args(["computer", "blocklist", "list", "--json"])
+    assert computer_cli.main(args_list) == 0
+    bl_empty = json.loads(capsys.readouterr().out)
+    assert bl_empty == {"blocked_apps": [], "count": 0}
+
+    # 4. `lop computer blocklist add` blocks the app so observe fails closed
+    args_add = parser.parse_args(["computer", "blocklist", "add", "com.example.Notes", "--json"])
+    assert computer_cli.main(args_add) == 0
+    added = json.loads(capsys.readouterr().out)
+    assert added["ok"] is True
+    assert added["app_id"] == "com.example.notes"
+    assert added["blocked_apps"] == ["com.example.notes"]
+    assert added["count"] == 1
+
+    assert computer_cli.main(args_obs) == 1
+    assert "block list" in capsys.readouterr().err
+
+    # 5. Attempting to add or remove a hard-denied app fails with exit code 2
+    args_add_hard = parser.parse_args(
+        ["computer", "blocklist", "add", "com.1password.1password", "--json"]
+    )
+    assert computer_cli.main(args_add_hard) == 2
+    assert "non-overridable" in capsys.readouterr().err
+
+    args_rm_hard = parser.parse_args(
+        ["computer", "blocklist", "remove", "com.1password.1password", "--json"]
+    )
+    assert computer_cli.main(args_rm_hard) == 2
+    assert "non-overridable" in capsys.readouterr().err
+
+    # 5b. Observe with control-char / NUL app_id fails cleanly with exit code 2
+    args_obs_nul = parser.parse_args(
+        ["computer", "observe", "--app", "com.apple.securityagent\x00", "--json"]
+    )
+    assert computer_cli.main(args_obs_nul) == 2
+    assert "Invalid target" in capsys.readouterr().err
+
+    # 6. `lop computer blocklist remove` restores blanket access
+    args_rm = parser.parse_args(["computer", "blocklist", "remove", "com.example.Notes", "--json"])
+    assert computer_cli.main(args_rm) == 0
+    removed = json.loads(capsys.readouterr().out)
+    assert removed["ok"] is True
+    assert removed["app_id"] == "com.example.notes"
+    assert removed["removed"] is True
+    assert removed["blocked_apps"] == []
+    assert removed["count"] == 0
+
+    assert computer_cli.main(args_obs) == 0
+    obs2 = json.loads(capsys.readouterr().out)
+    assert obs2["observation_id"].startswith("obs-")
 
 
 def test_lop_permissions_status_includes_companion_section_read_only(
