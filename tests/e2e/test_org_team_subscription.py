@@ -686,6 +686,7 @@ async def test_first_sync_retries_one_membership_failure_on_its_own_cadence(
             assert response.status_code == 200, response.text
             await asyncio.wait_for(imported.wait(), 5)
             assert stub.calls.count("me/memberships") == before + 3
+            assert stub.calls.count("guard/status") == 1  # only after the verified retry
             assert stub.team_reads == [(TEAM_ONE, "Bearer member-a")]
             assert not app.state.hub_sync._team_gate_refreshes
 
@@ -1258,6 +1259,7 @@ async def test_displayed_login_change_refreshes_fresh_gate_without_an_edit(
             assert (el.read_record(root) or {})["account_id"] == "b"
             await poll()
             assert stub.calls.count("me/memberships") == 1
+            assert stub.calls.count("guard/status") == 1  # even on a slow tick, never twice
             if case == "off":
                 assert not any(path.startswith("tenants/") for path in stub.calls)
                 assert not stub.skill_downloads

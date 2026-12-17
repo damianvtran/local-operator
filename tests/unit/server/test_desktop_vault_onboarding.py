@@ -511,17 +511,19 @@ async def test_unreadable_vault_directory_is_not_absent(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["empty", "closed_cache", "device_cache"])
+@pytest.mark.parametrize("mode", ["empty", "closed_cache", "checked_cache", "device_cache"])
 async def test_existing_directory_only_allows_absent_device_state(
     desktop: AsyncClient, signed_in: None, tmp_path: Path, mode: str
 ) -> None:
     directory = vault.vault_dir(tmp_path)
     directory.mkdir()
-    if mode == "closed_cache":
-        # The legacy background refresh writes precisely this on a clean install.
+    if mode in {"closed_cache", "checked_cache"}:
         vault._write_closed(tmp_path)
     elif mode == "device_cache":
         vault._write_closed(tmp_path, endpoint_id="vep_synthetic")
+    if mode in {"checked_cache", "device_cache"}:
+        # A read-only CAS snapshot leaves an empty grant lock, not a revision.
+        assert vault.grant_cache_revision(tmp_path) == 0
     before = files(tmp_path)
     response = await read(desktop)
     assert response.status_code == 200, response.text
@@ -532,6 +534,83 @@ async def test_existing_directory_only_allows_absent_device_state(
         else ("enroll_required", "identity_binding_unavailable")
     )
     assert (result["state"], result["setup"]) == expected
+    assert files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["busy", "missing_cache", "nonempty", "directory", "extra", "denied", "swapped", "written"],
+)
+async def test_closed_cache_requires_an_idle_unchanged_lock(
+    desktop: AsyncClient,
+    signed_in: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    vault._write_closed(tmp_path)
+    assert vault.grant_cache_revision(tmp_path) == 0
+    directory = vault.vault_dir(tmp_path)
+    lock = directory / vault._GRANT_LOCK_NAME
+    if case == "busy":
+        with vault._grant_lock(tmp_path):
+            response = await read(desktop)
+    else:
+        if case == "missing_cache":
+            (directory / vault.ELIGIBILITY_NAME).unlink()
+        elif case == "nonempty":
+            lock.write_bytes(b"unknown")
+        elif case == "directory":
+            lock.unlink()
+            lock.mkdir()
+        elif case == "extra":
+            (directory / "other").touch()
+        elif case == "denied":
+            real_open = os.open
+
+            def deny_lock(path, *args, **kwargs):
+                if path == lock:
+                    raise PermissionError(lock)
+                return real_open(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "open", deny_lock)
+        else:
+            original = vault_onboarding._read_local_record
+
+            def race(path, schema):
+                if case == "swapped":
+                    lock.unlink()
+                    lock.touch()
+                else:
+                    lock.write_bytes(b"changed")
+                return original(path, schema)
+
+            monkeypatch.setattr(vault_onboarding, "_read_local_record", race)
+        response = await read(desktop)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["state"] == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="symlinks require elevated privileges on Windows")
+@pytest.mark.parametrize("name", [vault.ELIGIBILITY_NAME, vault._GRANT_LOCK_NAME])
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+async def test_linked_first_run_files_are_not_absence(
+    desktop: AsyncClient, signed_in: None, tmp_path: Path, name: str, kind: str
+) -> None:
+    vault._write_closed(tmp_path)
+    assert vault.grant_cache_revision(tmp_path) == 0
+    path = vault.vault_dir(tmp_path) / name
+    outside = path.rename(tmp_path / name)
+    if kind == "symlink":
+        path.symlink_to(outside)
+    else:
+        path.hardlink_to(outside)
+    before = files(tmp_path)
+    response = await read(desktop)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["state"] == "unavailable"
     assert files(tmp_path) == before
 
 
