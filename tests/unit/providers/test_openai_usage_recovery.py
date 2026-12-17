@@ -155,6 +155,27 @@ async def test_concurrent_rejections_share_one_renewal(controller, monkeypatch):
     assert results == ["new", "new"] and posts == ["POST"]
 
 
+async def test_logout_during_renewal_prevents_the_usage_replay(controller, monkeypatch):
+    calls = []
+
+    async def respond(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            await controller.logout("openai")
+            return httpx.Response(200, json={"access_token": "new"})
+        if request.headers["ChatGPT-Account-Id"] == "one":
+            return _usage("one")
+        if request.headers["Authorization"] == "Bearer new":
+            return _usage("two", upgraded=True)
+        return httpx.Response(401)
+
+    _intercept(monkeypatch, respond)
+    _, two = await controller.fetch_usage(["openai"], force_refresh=True)
+    assert controller.auth_store.list_credentials("openai") == []
+    assert calls == ["GET", "GET", "POST"]
+    assert not two.limits
+
+
 async def test_relogin_during_401_does_not_refresh_the_replacement(controller, monkeypatch):
     store = controller.auth_store
     calls = []

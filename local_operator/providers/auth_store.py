@@ -5493,7 +5493,20 @@ class AuthStore:
         if not data or not same_login(data):
             return None
         token = data.get("access")
-        return token if isinstance(token, str) and token != access.access_token else None
+        if not isinstance(token, str) or not token or token == access.access_token:
+            return None
+        # The store can return the minted token even if logout won during
+        # the POST. A new request needs an active login, not just that result.
+        current = self._refreshable_row(access.credential_id)
+        if current is None or current.data.get("access") != token:
+            return None
+        check_login(current)
+        if (
+            self._grant_dead_at(current.data) is not None
+            or self._family_moved_at(current.data) is not None
+        ):
+            return None
+        return token
 
     def refresh_deferred(self, credential_id: int) -> bool:
         """Whether an unsettled send is holding this row's refresh off right now.
