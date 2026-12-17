@@ -196,6 +196,7 @@ def require_source(
         or row.disabled_cause
         or not isinstance(row.data, Mapping)
         or row.data.get("account_id") != owner.account_id
+        or row.data.get("org_id") not in (None, owner.tenant_id)
     ):
         raise StoreRefused("credential_changed", "transfer identity changed")
 

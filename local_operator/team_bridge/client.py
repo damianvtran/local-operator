@@ -3662,7 +3662,11 @@ class TeamBridgeClient:
             or row.disabled_cause is not None
         ):
             raise BridgeSignInRequired(SIGN_IN_SENTENCE)
-        if not isinstance(row.data, Mapping) or row.data.get("account_id") != owner.account_id:
+        if (
+            not isinstance(row.data, Mapping)
+            or row.data.get("account_id") != owner.account_id
+            or row.data.get("org_id") not in (None, owner.tenant_id)
+        ):
             raise BridgeRefusal(ACCOUNT_MISMATCH_CODE, ACCOUNT_MISMATCH_SENTENCE, http_status=409)
 
     def _roster_pinned_row(self, binding: RosterReadBinding) -> StoredCredential:
@@ -3923,6 +3927,7 @@ class TeamBridgeClient:
         body: Mapping[str, Any] | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        expected_org_id: str | None = None,
         empty_result: bool = False,
         refresh_on_401: bool = True,
         observe_first_attempt_only: bool = False,
@@ -3953,6 +3958,7 @@ class TeamBridgeClient:
             content=content,
             extra_headers=extra_headers,
             expected_account_id=expected_account_id,
+            expected_org_id=expected_org_id,
             pre_http_guard=pre_http_guard,
             refresh_on_401=refresh_on_401,
             observe_first_attempt_only=observe_first_attempt_only,
@@ -4062,6 +4068,7 @@ class TeamBridgeClient:
         content: bytes | None = None,
         max_response_bytes: int | None = None,
         expected_account_id: str | None = None,
+        expected_org_id: str | None = None,
         accept: str | None = None,
         pre_http_guard: Callable[[], None] | None = None,
         files: Mapping[str, tuple[str, bytes, str]] | None = None,
@@ -4091,6 +4098,7 @@ class TeamBridgeClient:
             dispatch_guard = pre_http_guard
         else:
             pinned = await self._fresh_roster_access(roster_binding)
+            expected_org_id = roster_binding.owner.tenant_id
 
             def roster_dispatch_guard() -> None:
                 if pre_http_guard is not None:
@@ -4098,6 +4106,16 @@ class TeamBridgeClient:
                 self._roster_pinned_row(roster_binding)
 
             dispatch_guard = roster_dispatch_guard
+
+        def check_org(snapshot: OAuthAccess) -> None:
+            # Also check the snapshot that supplied the bearer. A live row
+            # re-read alone can miss a switch back during an OAuth refresh.
+            if expected_org_id is not None and snapshot.org_id not in (None, expected_org_id):
+                raise BridgeRefusal(
+                    ACCOUNT_MISMATCH_CODE, ACCOUNT_MISMATCH_SENTENCE, http_status=409
+                )
+
+        check_org(pinned)
         try:
             response = await self._dispatch(
                 method,
@@ -4128,6 +4146,7 @@ class TeamBridgeClient:
                 if roster_binding is not None
                 else await self._refreshed_access(pinned)
             )
+            check_org(refreshed)
             if observe_first_attempt_only and isinstance(body, dict):
                 # Signed admit owns this dict. The outer 400 handlers must see
                 # the key absent too: they must not retry or latch on a block-free 400.
@@ -6062,6 +6081,7 @@ class TeamBridgeClient:
             access=access,
             pre_http_guard=pre_http_guard,
             expected_account_id=_transfer_account,
+            expected_org_id=tenant_id if _transfer_account is not None else None,
             strict_response=_transfer_account is not None,
         )
         return page if _transfer_account is not None else _presentation_page(page)
@@ -6713,6 +6733,7 @@ class TeamBridgeClient:
                     body={**body, "refusal_class": refusal_class},
                     access=access,
                     expected_account_id=expected_account_id,
+                    expected_org_id=tenant_id if transfer_digest is not None else None,
                     pre_http_guard=pre_http_guard,
                 )
             except BridgeRefusal as refusal:
@@ -6732,6 +6753,7 @@ class TeamBridgeClient:
             body=body,
             access=access,
             expected_account_id=expected_account_id,
+            expected_org_id=tenant_id if transfer_digest is not None else None,
             pre_http_guard=pre_http_guard,
             observe_first_attempt_only=observe_first_attempt_only,
         )

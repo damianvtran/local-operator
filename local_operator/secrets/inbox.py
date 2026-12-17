@@ -17,6 +17,7 @@ import sqlite3
 import struct
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import astuple, dataclass, replace
 from enum import Enum
 
@@ -27,9 +28,12 @@ from local_operator.secrets import audit
 from local_operator.secrets.crypto import NONCE_BYTES, _hkdf, name_index
 from local_operator.secrets.errors import SecretCorrupt, SecretExists
 from local_operator.secrets.store import (
+    _CLAIM_SCHEMA_VERSION,
     _RECORD_COLUMNS,
     SecretStore,
+    _enable_claim_schema,
     _enable_inbox_schema,
+    _read_meta_int,
     _write_meta_blob,
 )
 
@@ -149,6 +153,7 @@ def _write(db: sqlite3.Connection, master: bytes, ledger: _Ledger, anchor: bytes
 # A separately domain-separated seal lets the receipt format stay unchanged.
 _CLAIMS = "inbox_claims_v1"
 _CLAIM_DOMAIN = b"local-operator/secret-store/inbox-claims/v1"
+_LAST_CLAIM_ANCHOR = "SELECT hash FROM audit WHERE event='inbox_claims' ORDER BY rowid DESC LIMIT 1"
 
 
 @dataclass(frozen=True, repr=False)
@@ -171,12 +176,21 @@ _Claims = dict[tuple[bytes, bytes], _Claim]
 
 def _claims(db: sqlite3.Connection, master: bytes) -> _Claims:
     row = db.execute("SELECT v FROM meta WHERE k = ?", (_CLAIMS,)).fetchone()
-    if row is None:
+    last = db.execute(_LAST_CLAIM_ANCHOR).fetchone()
+    # Only a store that never reserved a return key can have an empty queue.
+    # A missing or stale seal must not authorize another irrevocable claim.
+    if (
+        row is None
+        and last is None
+        and _read_meta_int(db, "schema_version", 1) < _CLAIM_SCHEMA_VERSION
+    ):
         return {}
+    if row is None or last is None or type(row[0]) is not bytes or type(last[0]) is not bytes:
+        raise SecretCorrupt("invalid_inbox_claims")
     try:
         raw = row[0]
         data = AESGCM(_hkdf(master, _CLAIM_DOMAIN)).decrypt(
-            raw[:NONCE_BYTES], raw[NONCE_BYTES:], _CLAIM_DOMAIN
+            raw[:NONCE_BYTES], raw[NONCE_BYTES:], _CLAIM_DOMAIN + last[0]
         )
         claims: _Claims = {}
         for fields in json.loads(data):
@@ -184,6 +198,8 @@ def _claims(db: sqlite3.Connection, master: bytes) -> _Claims:
             if claim.index in claims:
                 raise ValueError
             claims[claim.index] = claim
+        if not claims:
+            raise ValueError
         return claims
     except (InvalidTag, ValueError, TypeError):
         raise SecretCorrupt("invalid_inbox_claims") from None
@@ -192,12 +208,17 @@ def _claims(db: sqlite3.Connection, master: bytes) -> _Claims:
 def _write_claims(db: sqlite3.Connection, master: bytes, claims: _Claims) -> None:
     data = json.dumps([[f.hex() for f in astuple(c)] for c in claims.values()]).encode()
     nonce = os.urandom(NONCE_BYTES)
-    sealed = AESGCM(_hkdf(master, _CLAIM_DOMAIN)).encrypt(nonce, data, _CLAIM_DOMAIN)
-    _enable_inbox_schema(db)
+    # Witness every version (including a re-seal), without logging a route,
+    # claim identifier, receipt, or fingerprint of the return key.
+    anchor = audit.append(db, event="inbox_claims", ts=time.time(), outcome="ok", pid=os.getpid())
+    sealed = AESGCM(_hkdf(master, _CLAIM_DOMAIN)).encrypt(nonce, data, _CLAIM_DOMAIN + anchor)
+    _enable_claim_schema(db)
     _write_meta_blob(db, _CLAIMS, nonce + sealed)
 
 
-def _enqueue(store: SecretStore, candidate: _Claim) -> _Claim | ReceiptBinding:
+def _enqueue(
+    store: SecretStore, candidate: _Claim, *, guard: Callable[[], None]
+) -> _Claim | ReceiptBinding:
     """First writer pins the return key. The connector owns the durable feed ref."""
     with store._write_transaction() as db:
         master = store._master_key
@@ -222,6 +243,7 @@ def _enqueue(store: SecretStore, candidate: _Claim) -> _Claim | ReceiptBinding:
             raise SecretExists("inbox_route_conflict")
         claims[candidate.index] = candidate
         _write_claims(db, master, claims)
+        guard()
         return candidate
 
 
@@ -296,7 +318,12 @@ def recover(store: SecretStore, binding: ReceiptBinding) -> ReceiptState | None:
 
 
 def _save(
-    store: SecretStore, binding: ReceiptBinding, released: bytes, value: bytes
+    store: SecretStore,
+    binding: ReceiptBinding,
+    released: bytes,
+    value: bytes,
+    *,
+    guard: Callable[[], None] | None,
 ) -> ReceiptState:
     """Called only after signature verification, HPKE open and local redaction."""
     if not released or hashlib.sha256(released).digest() != binding.release:
@@ -316,6 +343,10 @@ def _save(
             # the same commit, even if the caller never sees this result.
             claims[binding.key] = replace(claim, key=b"", nonce=b"", admit=b"")
             _write_claims(db, store._master_key, claims)
+        # BEGIN IMMEDIATE may have waited behind another writer. Check last,
+        # so withdrawal rolls back the copy, audit, outbox and key retirement.
+        if guard is not None:
+            guard()
     return ReceiptState.SAVED
 
 
@@ -337,7 +368,9 @@ def _for_publication(store: SecretStore, binding: ReceiptBinding) -> bytes:
         return ledger[binding.key].released
 
 
-def _acknowledge(store: SecretStore, binding: ReceiptBinding) -> None:
+def _acknowledge(
+    store: SecretStore, binding: ReceiptBinding, *, guard: Callable[[], None] | None
+) -> None:
     """Only the authenticated publication path may retire the exact outbox entry."""
     with store._write_transaction() as db:
         ledger = _read(db, store._master_key)
@@ -346,3 +379,5 @@ def _acknowledge(store: SecretStore, binding: ReceiptBinding) -> None:
             raise SecretExists("inbox_release_conflict")
         if entry.released:
             _change(db, store, ledger, _Entry(binding, entry.record_id, b""))
+            if guard is not None:
+                guard()

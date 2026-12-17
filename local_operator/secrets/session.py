@@ -106,14 +106,16 @@ class SessionRegistration:
         with self._inbox_redactor(base) as sink:
             return sink if self._broker_pid == broker_pid else None
 
-    @contextmanager
-    def _inbox_redactor(self, base: Path) -> Iterator[VariableStore | None]:
-        """Pin this exact registration for local redaction and commit, never RPC."""
+    def _inbox_snapshot(self, base: Path) -> VariableStore | None:
+        """Dispatch check only. A local commit must pin the redactor instead."""
         from local_operator.secrets import client
         from local_operator.secrets.keys import store_path
         from local_operator.variables import VariableStore
 
-        with client._registration_lock, self._swap_lock:
+        # This also runs from the last authority check *inside* a pin. The
+        # registration lock is reentrant; the channel swap lock is not. No
+        # broker RPC or master key access belongs in this check.
+        with client._registration_lock:
             if (
                 self._variables is None
                 or not self._connected
@@ -123,10 +125,17 @@ class SessionRegistration:
                 or store_path(self._base) != store_path(base)
                 or not client._current_registration(base, self._channel)
             ):
-                yield None
-                return
+                return None
             sink = self._variables()
-            yield sink if isinstance(sink, VariableStore) else None
+            return sink if isinstance(sink, VariableStore) else None
+
+    @contextmanager
+    def _inbox_redactor(self, base: Path) -> Iterator[VariableStore | None]:
+        """Pin this exact registration for local redaction and commit, never RPC."""
+        from local_operator.secrets import client
+
+        with client._registration_lock, self._swap_lock:
+            yield self._inbox_snapshot(base)
 
     def _read_loop(self) -> None:
         """Register each notified value with the redactor, THEN acknowledge.

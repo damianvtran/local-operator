@@ -231,9 +231,7 @@ def receive(
             sink.register_redaction(text)
             if text.strip() not in sink.redaction_values():
                 return ReceiptState.WAITING
-            if guard is not None:
-                guard()
-            return journal._save(store, expected, release.released, value)
+            return journal._save(store, expected, release.released, value, guard=guard)
     except SecretExists:
         return ReceiptState.CONFLICT
     except SecretCorrupt:
@@ -306,10 +304,15 @@ def publish_saved(
                     return ReceiptState.CONFLICT
             except Exception:
                 return ReceiptState.RETRY
-            store, _ = access._inbox_store(base, registration)
-            if guard is not None:
-                guard()
-            journal._acknowledge(store, expected)
+            store, sink = access._inbox_store(base, registration)
+            if registration is None:
+                return ReceiptState.WAITING
+            # Match the save's lock order and pin the redactor through the
+            # commit, not across the publication RPC.
+            with registration._inbox_redactor(base) as live:
+                if live is not sink:
+                    return ReceiptState.WAITING
+                journal._acknowledge(store, expected, guard=guard)
         return ReceiptState.PUBLISHED
     except SecretExists:
         return ReceiptState.CONFLICT

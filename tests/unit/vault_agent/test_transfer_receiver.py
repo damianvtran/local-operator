@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
+import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
@@ -14,6 +17,7 @@ import pytest
 from local_operator.secrets import inbox as journal
 from local_operator.secrets import keys
 from local_operator.secrets.broker import SecretBroker
+from local_operator.secrets.errors import IncompatibleStore, SecretCorrupt
 from local_operator.secrets.session import register_variable_store_session
 from local_operator.secrets.store import SecretStore
 from local_operator.team_bridge import pull, screening
@@ -435,6 +439,197 @@ async def test_no_claim_without_authority(lane, fault, monkeypatch):
         endpoint.row.data["account_id"] = "other"
     assert (await run())["action"] == "hold"
     assert not endpoint.attempts and not store.list() and not endpoint.saves
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdraw", ["device", "account", "org", "designation"])
+async def test_authority_lost_while_save_waits_for_writer(lane, rig, monkeypatch, withdraw):
+    endpoint, store, variables, run = lane
+    _, bridge, owner = rig
+    event_loop = asyncio.get_running_loop()
+    waiting = event_loop.create_future()
+    original = SecretStore._open
+
+    def observe(self, *, for_write):
+        connection = original(self, for_write=for_write)
+        if (
+            for_write
+            and self.path == store.path
+            and endpoint.r.secret in variables.redaction_values()
+        ):
+            # Only the save opens the DB after redaction. Start a competing
+            # write before SQLite tries to take that transaction's lock.
+            blocker.execute("BEGIN IMMEDIATE")
+
+            def trace(sql):
+                if sql == "BEGIN IMMEDIATE":
+                    event_loop.call_soon_threadsafe(waiting.set_result, None)
+
+            connection.set_trace_callback(trace)
+        return connection
+
+    with closing(sqlite3.connect(store.path, check_same_thread=False)) as blocker:
+        with monkeypatch.context() as patch:
+            patch.setattr(SecretStore, "_open", observe)
+            task = asyncio.create_task(run())
+            await asyncio.wait((task, waiting), return_when=asyncio.FIRST_COMPLETED)
+        assert waiting.done() and blocker.in_transaction
+        assert blocker.execute("SELECT count(*) FROM secrets").fetchone() == (0,)
+        if withdraw == "device":
+            endpoint.suppressed = True
+        elif withdraw == "designation":
+            bridge.update_designated_session(owner, None)
+        else:
+            endpoint.row.data[withdraw + "_id"] = "changed"
+        blocker.rollback()
+        assert (await task)["action"] == "hold"
+    assert len(endpoint.attempts) == 1 and not endpoint.saves
+    assert not store.list() and store.verify_audit()[0]
+    assert not {"set", "inbox_save"} & {a.event for a in store.audit_entries()}
+    with store._write_transaction() as db:
+        assert not journal._read(db, store._master_key)
+        [claim] = journal._claims(db, store._master_key).values()
+        assert claim.key and claim.admit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "boundary", ["bootstrap", "screen", "admit", "challenge", "claim", "before_saved", "saved"]
+)
+@pytest.mark.parametrize("withdraw", ["registration", "org"])
+async def test_no_dispatch_after_authority_change(lane, monkeypatch, boundary, withdraw):
+    endpoint, store, _, run = lane
+    screen = conversation.screen_item
+    http = endpoint.http
+    changed = False
+
+    def revoke():
+        nonlocal changed
+        changed = True
+        if withdraw == "registration":
+            endpoint.host.registration.close()
+        else:
+            endpoint.row.data["org_id"] = "other"
+
+    async def after_screen(*args, **kwargs):
+        result = await screen(*args, **kwargs)
+        if boundary == "screen":
+            revoke()
+        return result
+
+    async def after_response(req):
+        result = await http(req)
+        if req.url.path.endswith("/" + boundary) or (
+            boundary == "before_saved"
+            and req.url.path.endswith("/challenge")
+            and json.loads(req.content)["verb"] == "saved"
+        ):
+            revoke()
+        return result
+
+    monkeypatch.setattr(conversation, "screen_item", after_screen)
+    monkeypatch.setattr(endpoint, "http", after_response)
+    result = await run()
+    assert changed and result["action"] == "hold"
+    if boundary in ("bootstrap", "screen"):
+        assert not endpoint.hub.admits
+    if boundary in ("bootstrap", "screen", "admit"):
+        assert not any(path.endswith("/bridge/delivery") for path in endpoint.paths)
+    committed = boundary in ("before_saved", "saved")
+    assert len(endpoint.attempts) == int(boundary == "claim" or committed)
+    assert endpoint.saves == int(boundary == "saved")
+    assert len(store.list()) == int(committed)
+    if committed:
+        # An authenticated ack cannot retire the proof after a withdrawal.
+        with store._write_transaction() as db:
+            [entry] = journal._read(db, store._master_key).values()
+            assert entry.released
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["bootstrap", "admit"])
+async def test_foreign_refresh_snapshot_never_dispatched(lane, monkeypatch, verb):
+    endpoint, store, _, run = lane
+    refresh = endpoint.auth.ensure_oauth_fresh_or_raise
+    http = endpoint.http
+    rejected = []
+
+    async def expire(req):
+        if req.url.path.endswith("/" + verb):
+            rejected.append(verb)
+            return httpx.Response(401)
+        return await http(req)
+
+    async def switched(*args, **kwargs):
+        snapshot = await refresh(*args, **kwargs)
+        # The live row still matches by dispatch time. Only the snapshot
+        # returned with this forced refresh belongs to the other tenant.
+        if kwargs["force"]:
+            snapshot["org_id"] = "other"
+        return snapshot
+
+    monkeypatch.setattr(endpoint, "http", expire)
+    monkeypatch.setattr(endpoint.auth, "ensure_oauth_fresh_or_raise", switched)
+    assert (await run())["action"] == "hold"
+    assert rejected == [verb] and any(force for _, force in endpoint.auth.refresh_calls)
+    assert not endpoint.attempts and not endpoint.saves and not store.list()
+
+
+@pytest.mark.asyncio
+async def test_first_pending_claim_fences_a_rotator_already_open_on_v2(lane, monkeypatch):
+    from local_operator.secrets import store as store_module
+
+    endpoint, store, _, run = lane
+    with store._write_transaction() as db:
+        store_module._enable_inbox_schema(db)
+    with closing(store._open(for_write=True)) as old:
+        assert old.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone() == (b"2",)
+        endpoint.fault = "lost"
+        assert (await run())["action"] == "hold"
+        assert len(endpoint.attempts) == 1 and not store.list()
+        # v0.127.9 checks schema on open, then only reseals receipts. Replay
+        # its writes even if it satisfied the old receipt fence.
+        with pytest.raises(sqlite3.IntegrityError, match="inbox"), old:
+            old.execute("BEGIN IMMEDIATE")
+            store_module._write_meta_int(old, "inbox_rotation", 2)
+            store_module._write_meta_int(old, "key_generation", 2)
+        with pytest.raises(sqlite3.IntegrityError, match="inbox"), old:
+            store_module._write_meta_int(old, "schema_version", 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "SCHEMA_VERSION", 2)
+        with pytest.raises(IncompatibleStore):
+            store.rotate(secrets.token_bytes(32))
+    assert store.key_generation() == 1 and store.verify_audit()[0]
+    endpoint.fault = ""
+    assert (await run(retry=True))["action"] == "delivered"
+    assert len(set(endpoint.attempts)) == len(store.list()) == endpoint.saves == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["delete", "rollback"])
+async def test_damaged_queue_cannot_mint_a_second_claim(lane, damage):
+    endpoint, store, _, run = lane
+    previous = None
+    if damage == "rollback":
+        # A valid but older seal omits the ambiguous request just as surely
+        # as deleting the queue. Keep the independent witness intact.
+        previous_claim = journal._Claim(*(secrets.token_bytes(32) for _ in range(7)))
+        journal._enqueue(store, previous_claim, guard=lambda: None)
+        with store._write_transaction() as db:
+            previous = db.execute("SELECT v FROM meta WHERE k='inbox_claims_v1'").fetchone()
+    endpoint.fault = "lost"
+    assert (await run())["action"] == "hold" and len(endpoint.attempts) == 1
+    with store._write_transaction() as db:
+        if damage == "delete":
+            db.execute("DELETE FROM meta WHERE k='inbox_claims_v1'")
+        else:
+            assert previous is not None
+            db.execute("UPDATE meta SET v=? WHERE k='inbox_claims_v1'", previous)
+    endpoint.fault = ""
+    assert (await run(retry=True))["action"] == "hold"
+    assert len(endpoint.attempts) == 1 and not endpoint.saves and not store.list()
+    with store._write_transaction() as db, pytest.raises(SecretCorrupt):
+        journal._claims(db, store._master_key)
 
 
 @pytest.mark.asyncio

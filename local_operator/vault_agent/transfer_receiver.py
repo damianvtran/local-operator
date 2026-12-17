@@ -49,10 +49,16 @@ class TransferHost:
             require(isinstance(self.registration, SessionRegistration))
             require(self.registration._session_id == designation)
             await asyncio.to_thread(access._inbox_store, base, self.registration)
-            relay = TransferClient(client, self.device, guard)
+
+            def live_guard() -> None:
+                guard()
+                require(self.registration._session_id == designation)
+                require(self.registration._inbox_snapshot(base) is not None)
+
+            relay = TransferClient(client, self.device, live_guard)
             verifier, actor = await relay.bootstrap(base)
             relay.check()
-            return Receiver(base, self, client, verifier, actor, allow_guard)
+            return Receiver(base, self, client, verifier, actor, designation, allow_guard)
         except Exception:
             raise StoreRefused("transfer_unavailable", "receiver unavailable") from None
 
@@ -69,11 +75,18 @@ class Receiver:
     client: TeamBridgeClient
     verifier: Verifier
     actor: Party
+    designation: str
     allow_guard: Callable[[], None]
 
     def verified_for(self, owner: OwnerSnapshot) -> bool:
         self.host.device.check_current()
-        return self.host.device.owner == owner
+        # The connector rechecks this at admission, relay dispatch and local
+        # commit. A replacement channel (even for the same PID) is not ours.
+        return (
+            self.host.device.owner == owner
+            and self.host.registration._session_id == self.designation
+            and self.host.registration._inbox_snapshot(self.base) is not None
+        )
 
     async def enqueue(self, delivery: TransferDelivery) -> Literal["queued", "duplicate"]:
         try:
@@ -131,7 +144,7 @@ class Receiver:
         require(ready.state is ReceiptState.READY)
 
         def reserve() -> journal._Claim | ReceiptBinding:
-            store, _ = access._inbox_store(self.base, registration)
+            store, sink = access._inbox_store(self.base, registration)
             relay.check()
             key, _ = crypto.generate_ephemeral_p256_keypair()
             # A refreshed allow may have a later timestamp. Reverify it above,
@@ -146,17 +159,17 @@ class Receiver:
                 + digest(delivery.commit)
                 + digest(delivery.published)
             )
-            return journal._enqueue(
-                store,
-                journal._Claim(
-                    *index.key,
-                    digest(index.recipient + wire.s(hint.message_id)),
-                    bound,
-                    os.urandom(16),
-                    key.private_numbers().private_value.to_bytes(32, "big"),
-                    delivery.admit,
-                ),
+            candidate = journal._Claim(
+                *index.key,
+                digest(index.recipient + wire.s(hint.message_id)),
+                bound,
+                os.urandom(16),
+                key.private_numbers().private_value.to_bytes(32, "big"),
+                delivery.admit,
             )
+            with registration._inbox_redactor(self.base) as live:
+                require(live is sink)
+                return journal._enqueue(store, candidate, guard=relay.check)
 
         entry = await asyncio.to_thread(reserve)
         if isinstance(entry, ReceiptBinding):
