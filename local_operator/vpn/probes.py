@@ -132,7 +132,7 @@ def get_last_wake_time() -> dt.datetime | None:
     The coordinator compares this with the start of a sign-in it did not
     begin: a sign-in older than the last wake was suspended by a system sleep,
     so its browser hand-off may never have run (see
-    ``VpnCoordinator._signin_predates_last_wake``). The kernel stamps it from
+    ``VpnCoordinator._unattended_evidence``). The kernel stamps it from
     the same wall clock AWS VPN Client stamps its attempt with, so the two
     compare directly.
 
