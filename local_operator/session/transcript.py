@@ -600,6 +600,11 @@ SHRUNK_KEY = "context_shrunk_here"
 #: ``session.session.TODO_SNAPSHOT_CUSTOM_TYPE`` and
 #: ``harness.wake.WAKE_SCHEDULES_CUSTOM_TYPE``, and
 #: ``tests/unit/session/test_transcript_footprint.py`` pins both.
+#: ``system_prefix`` and ``active_model_route`` are also strictly newest-wins
+#: (verified: ``session.py`` reads both exclusively through ``latest_custom`` /
+#: ``latest_custom_entry``; nothing renders or iterates older snapshots).
+#: ``mesh_credential_binding.v1``, ``hub_communication``, ``file_provenance_v1``
+#: and ``NATIVE_TYPES`` remain strictly EXCLUDED.
 _COLLAPSIBLE_CUSTOM_TYPES = frozenset(
     {
         "subagent_roster",
@@ -607,6 +612,8 @@ _COLLAPSIBLE_CUSTOM_TYPES = frozenset(
         "frontend_state_checkpoint_v1",
         "todo_snapshot",
         "wake_schedules",
+        "system_prefix",
+        "active_model_route",
     }
 )
 
@@ -2065,16 +2072,24 @@ def _externalize_attachments(payload: dict[str, Any], attachments: AttachmentSto
 
 
 def _resolve_attachments(payload: dict[str, Any], attachments: AttachmentStore) -> None:
-    """Inline the bytes an externalized block references, in place.
+    """Inline the bytes an externalized block references, on a cloned content list.
 
     The mirror of :func:`_externalize_attachments` on the read path. A
     reference that no longer resolves degrades to an empty image rather than
     raising, for the same reason malformed transcript lines are dropped
     individually: one missing attachment must not take down a resume.
+
+    Clones ``content`` and every dict block before mutating so callers that
+    shallow-copied ``entry.payload`` (such as :func:`_entry_to_message`) never
+    mutate the resident :class:`TranscriptEntry` in place — otherwise a
+    ``build_llm_history()`` followed by :meth:`Transcript.compact_file` would
+    re-inline full base64 payloads (or ``data=""``) back into ``transcript.jsonl``.
     """
-    content = payload.get("content")
-    if not isinstance(content, list):
+    raw_content = payload.get("content")
+    if not isinstance(raw_content, list):
         return
+    content = [dict(block) if isinstance(block, dict) else block for block in raw_content]
+    payload["content"] = content
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -2662,6 +2677,7 @@ def _read_around_page(
     anchor_end: int | None = None,
     expected_source: tuple[int, int, int, int, int] | None = None,
     archive_proof: compression.ArchiveReadProof | None = None,
+    source_is_plain: bool | None = None,
     visible_only: bool = False,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
@@ -2695,12 +2711,42 @@ def _read_around_page(
     like the cursors: this is the one answer that cannot send a caller paging
     into rows they have already seen.
     """
+    with path.open("rb") as handle:
+        return _read_around_page_from_handle(
+            handle,
+            around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            cursor_offset_hint=cursor_offset_hint,
+            anchor_end=anchor_end,
+            expected_source=expected_source,
+            archive_proof=archive_proof,
+            source_is_plain=source_is_plain,
+            visible_only=visible_only,
+        )
+
+
+def _read_around_page_from_handle(
+    handle: BinaryIO,
+    around_id: str,
+    *,
+    before: int | None,
+    after: int | None,
+    limit: int,
+    cursor_offset_hint: int | None = None,
+    anchor_end: int | None = None,
+    expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
+    source_is_plain: bool | None = None,
+    visible_only: bool = False,
+) -> TranscriptPage:
     if before is None:
         before = limit // 2
     if after is None:
         after = max(0, limit - before - 1)
     strict = expected_source is not None
-    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
+    with _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
@@ -2788,6 +2834,7 @@ def _read_around_page(
             False,
             has_newer,
             source_signature=verified,
+            source_is_plain=source_is_plain,
             archive_generation=(
                 archive_proof.for_descriptor(end_stat) if verified and archive_proof else None
             ),
@@ -2938,25 +2985,29 @@ def read_transcript_page(
     """
     validate_page_request(before_id, through_id, around_id, before, after, limit)
     archive_proof: list[compression.ArchiveReadProof] = []
-    path = _resolved_transcript_path(directory, read_only=read_only, archive_proof=archive_proof)
-    if path is None:
+    opened = compression.open_seekable_transcript(
+        directory, read_only=read_only, archive_proof=archive_proof
+    )
+    if opened is None:
         # Same answer the plain-only reader gave for an absent file: the
         # callers distinguish "no journal" with FileNotFoundError, and a
         # compressed journal is NOT absent.
         raise FileNotFoundError(Path(directory) / TRANSCRIPT_FILENAME)
-    page = _read_resolved_transcript_page(
-        path,
-        before_id=before_id,
-        through_id=through_id,
-        around_id=around_id,
-        before=before,
-        after=after,
-        limit=limit,
-        cursor_offset_hint=cursor_offset_hint,
-        archive_proof=archive_proof[0] if archive_proof else None,
-        source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
-        visible_only=visible_only,
-    )
+    handle, _logical_size, source_is_plain = opened
+    with handle:
+        page = _read_transcript_page_from_handle(
+            handle,
+            before_id=before_id,
+            through_id=through_id,
+            around_id=around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            cursor_offset_hint=cursor_offset_hint,
+            archive_proof=archive_proof[0] if archive_proof else None,
+            source_is_plain=source_is_plain,
+            visible_only=visible_only,
+        )
     if before_id is not None and page.reconciled:
         # Legacy fallback asks for the current tail, which can now belong to a
         # different source generation. Resolve it again and keep its receipt.
@@ -2986,9 +3037,44 @@ def _read_resolved_transcript_page(
     visible_only: bool = False,
 ) -> TranscriptPage:
     """Read one resolved path; an expected source also requires strict parsing."""
+    with path.open("rb") as handle:
+        return _read_transcript_page_from_handle(
+            handle,
+            before_id=before_id,
+            through_id=through_id,
+            around_id=around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            cursor_offset_hint=cursor_offset_hint,
+            anchor_end=anchor_end,
+            expected_source=expected_source,
+            archive_proof=archive_proof,
+            source_is_plain=source_is_plain,
+            visible_only=visible_only,
+        )
+
+
+def _read_transcript_page_from_handle(
+    handle: BinaryIO,
+    *,
+    before_id: str | None = None,
+    through_id: str | None = None,
+    around_id: str | None = None,
+    before: int | None = None,
+    after: int | None = None,
+    limit: int,
+    cursor_offset_hint: int | None = None,
+    anchor_end: int | None = None,
+    expected_source: tuple[int, int, int, int, int] | None = None,
+    archive_proof: compression.ArchiveReadProof | None = None,
+    source_is_plain: bool | None = None,
+    visible_only: bool = False,
+) -> TranscriptPage:
+    """Read one page from an open seekable handle (plain, seekable .zst, or cache)."""
     if around_id is not None:
-        return _read_around_page(
-            path,
+        return _read_around_page_from_handle(
+            handle,
             around_id,
             before=before,
             after=after,
@@ -2997,6 +3083,7 @@ def _read_resolved_transcript_page(
             anchor_end=anchor_end,
             expected_source=expected_source,
             archive_proof=archive_proof,
+            source_is_plain=source_is_plain,
             visible_only=visible_only,
         )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
@@ -3010,7 +3097,7 @@ def _read_resolved_transcript_page(
     # only ends the skip.
     skipping = before_id is not None or through_id is not None
     strict = expected_source is not None
-    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
+    with _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
@@ -4252,8 +4339,8 @@ def read_replay_suffix(
     :func:`_iter_complete_lines_backward`, shared with the display page reader
     so the two cannot drift on where a row begins.
     """
-    path = _resolved_transcript_path(directory)
-    if path is None:
+    opened = compression.open_seekable_transcript(directory)
+    if opened is None:
         # ``Transcript(directory)`` treats an absent journal as empty history
         # — a session that has not written yet, or whose directory a sweep
         # removed. The attach path relies on that, so the suffix reader
@@ -4266,48 +4353,54 @@ def read_replay_suffix(
             bytes_read=0,
             reached_bof=False,
         )
-    # Normalise the request ONCE, so every stop/collect site below reads the
-    # same tuple: an empty request means "no custom rows wanted" (the cheapest
-    # read), and a bare string is one type — the spelling every existing caller
-    # already uses.
-    wanted: tuple[str, ...] = (
-        (checkpoint_types,) if isinstance(checkpoint_types, str) else tuple(checkpoint_types or ())
-    )
-    # Collected but never required: see the stop-condition note in the docstring.
-    opportunistic: tuple[str, ...] = (
-        (opportunistic_types,)
-        if isinstance(opportunistic_types, str)
-        else tuple(opportunistic_types or ())
-    )
-    collectible = wanted + opportunistic
-    # A REQUIRED TYPE MAY ALREADY BE PROVEN ABSENT (``session.tail_anchor``).
-    # Without the proof, "this journal has no checkpoint row anywhere" is a
-    # whole-file fact, so the walk below is a scan to BOF — 570-650 ms of CPU on a
-    # 35 MB checkpointless journal, once per fresh process, and the one cost the
-    # replay cache in ``attached`` cannot remove. The sidecar is written by the
-    # pre-warm job (see ``index_prewarm``), never by a reader, and it is believed
-    # only after validation against THIS journal version (inode, a file that has
-    # not shrunk, and a scan of the bytes appended since the record). What it
-    # relaxes is one requirement of the stop condition below; the compaction
-    # boundary is still required, so a proven-absent checkpoint can never cut a
-    # journal short of the replay's own boundary.
-    proven_absent: set[str] = set()
-    if wanted:
-        from local_operator.session.tail_anchor import ANCHOR_CUSTOM_TYPE, proves_absent
+    handle, _logical_size, source_is_plain = opened
+    with handle:
+        # Normalise the request ONCE, so every stop/collect site below reads the
+        # same tuple: an empty request means "no custom rows wanted" (the cheapest
+        # read), and a bare string is one type — the spelling every existing caller
+        # already uses.
+        wanted: tuple[str, ...] = (
+            (checkpoint_types,)
+            if isinstance(checkpoint_types, str)
+            else tuple(checkpoint_types or ())
+        )
+        # Collected but never required: see the stop-condition note in the docstring.
+        opportunistic: tuple[str, ...] = (
+            (opportunistic_types,)
+            if isinstance(opportunistic_types, str)
+            else tuple(opportunistic_types or ())
+        )
+        collectible = wanted + opportunistic
+        # A REQUIRED TYPE MAY ALREADY BE PROVEN ABSENT (``session.tail_anchor``).
+        # Without the proof, "this journal has no checkpoint row anywhere" is a
+        # whole-file fact, so the walk below is a scan to BOF — 570-650 ms of CPU on a
+        # 35 MB checkpointless journal, once per fresh process, and the one cost the
+        # replay cache in ``attached`` cannot remove. The sidecar is written by the
+        # pre-warm job (see ``index_prewarm``), never by a reader, and it is believed
+        # only after validation against THIS journal version (inode, a file that has
+        # not shrunk, and a scan of the bytes appended since the record). What it
+        # relaxes is one requirement of the stop condition below; the compaction
+        # boundary is still required, so a proven-absent checkpoint can never cut a
+        # journal short of the replay's own boundary.
+        proven_absent: set[str] = set()
+        if wanted and source_is_plain:
+            from local_operator.session.tail_anchor import (
+                ANCHOR_CUSTOM_TYPE,
+                proves_absent,
+            )
 
-        if ANCHOR_CUSTOM_TYPE in wanted and proves_absent(path.parent):
-            proven_absent.add(ANCHOR_CUSTOM_TYPE)
-    checkpoints: dict[str, dict[str, Any]] = {}
-    checkpoint_order: dict[str, int] = {}
-    met = 0  # 1-based: the scan walks newest-first, so lower means newer
-    compaction: TranscriptEntry | None = None
-    first_kept_id: str | None = None
-    seen_ids: set[str] = set()
-    cursor_reached = through_id is None
-    parsed: list[TranscriptEntry] = []  # newest first while reading backward
-    bytes_read = 0
-    reached_bof = False
-    with path.open("rb") as handle:
+            if ANCHOR_CUSTOM_TYPE in wanted and proves_absent(Path(directory)):
+                proven_absent.add(ANCHOR_CUSTOM_TYPE)
+        checkpoints: dict[str, dict[str, Any]] = {}
+        checkpoint_order: dict[str, int] = {}
+        met = 0  # 1-based: the scan walks newest-first, so lower means newer
+        compaction: TranscriptEntry | None = None
+        first_kept_id: str | None = None
+        seen_ids: set[str] = set()
+        cursor_reached = through_id is None
+        parsed: list[TranscriptEntry] = []  # newest first while reading backward
+        bytes_read = 0
+        reached_bof = False
         handle.seek(0, os.SEEK_END)
         # EOF as the handle saw it. Re-stat'ing after the close would measure a
         # file an appending runtime may have grown in between, reporting bytes
@@ -7062,6 +7155,12 @@ class Transcript:
         (see the constant's note). Keeping the newest is load-bearing: it is the
         one ``latest_custom`` returns and a resume restores from.
         """
+        protected_anchor_ids = {
+            str(entry.payload["first_kept_entry_id"])
+            for entry in self._entries
+            if entry.type == ENTRY_COMPACTION
+            and isinstance(entry.payload.get("first_kept_entry_id"), str)
+        }
         newest_by_type: dict[str, int] = {}
         for index, entry in enumerate(self._entries):
             if entry.type != ENTRY_CUSTOM:
@@ -7076,24 +7175,49 @@ class Transcript:
             if entry.type == ENTRY_CUSTOM
             and entry.payload.get("custom_type") in _COLLAPSIBLE_CUSTOM_TYPES
             and index not in keep
+            and entry.id not in protected_anchor_ids
         }
+
+    def _is_session_held(self) -> bool:
+        """Whether an operator hold protects this session from structural folding.
+
+        Fail-closed: an unreadable holds file counts as held so live or archive
+        compaction never alters a protected session's historical payloads.
+        """
+        try:
+            from local_operator.session import cleanup
+            from local_operator.session.retention import SESSIONS_DIRNAME
+
+            if self.directory.parent.name != SESSIONS_DIRNAME:
+                return False
+            return cleanup.hold_for(self.directory.parent, self.directory.name) is not None
+        except Exception:  # noqa: BLE001 — fail closed on unreadable holds
+            return True
 
     def reclaimable_bytes(self) -> int:
         """Bytes :meth:`compact_file` would free right now.
 
-        The dead weight is the difference between each pruned row as written
-        and the one-line notice that replaces it, plus the journal entries
-        themselves — MINUS the few bytes the fold adds back, which is the
-        boundary mark it leaves in place of the journal entry's position (see
-        :func:`_shrink_marked`) — PLUS every superseded collapsible custom entry
-        dropped whole (see :meth:`_superseded_custom_indices`). Small for the
-        prune half, but this figure is compared for equality against what
-        :meth:`compact_file` actually reclaims, so it must price every byte the
-        fold really frees, the roster-bloat drop included.
+        The dead weight is the difference between each pruned/structurally-folded
+        row as written and its folded form, plus the journal entries themselves
+        — MINUS the few bytes the fold adds back, which is the boundary mark it
+        leaves in place of the journal entry's position (see :func:`_shrink_marked`)
+        — PLUS every superseded collapsible custom entry dropped whole (see
+        :meth:`_superseded_custom_indices`). Priced identically to
+        :meth:`compact_file` so equality assertions hold to the byte.
         """
         prunes = self._foldable_prunes()
         superseded = self._superseded_custom_indices()
-        if not prunes and not superseded and not self._load_collapsed_bytes:
+        skip_structural = self._is_session_held()
+        cut_idx, superseded_compactions = (
+            (0, set()) if skip_structural else _structural_fold_plan(self._entries)
+        )
+        structural_candidates = bool(superseded_compactions) or cut_idx > 0
+        if (
+            not prunes
+            and not superseded
+            and not self._load_collapsed_bytes
+            and not structural_candidates
+        ):
             return 0
         # Rows the open skipped in memory but left on disk: a fold frees them too.
         total = self._load_collapsed_bytes
@@ -7114,9 +7238,22 @@ class Transcript:
             if entry.type == ENTRY_PRUNE and not self._keeps_prune_row(entry):
                 total += len(entry.to_json()) + 1
                 continue
+            original_entry = entry
+            modified = False
             if entry.type == ENTRY_MESSAGE and entry.id in prunes:
                 entry = _pruned_entry(entry, prunes[entry.id])
-                total += len(self._entries[index].to_json()) - len(entry.to_json())
+                modified = True
+            if not skip_structural:
+                entry, struct_changed = _fold_structural_entry(
+                    index,
+                    entry,
+                    cut_idx=cut_idx,
+                    superseded_compactions=superseded_compactions,
+                )
+                if struct_changed:
+                    modified = True
+            if modified:
+                total += len(original_entry.to_json()) - len(entry.to_json())
             if index <= newest_prune:
                 boundary = entry
         if boundary is not None:
@@ -7124,7 +7261,7 @@ class Transcript:
         return max(total, 0)
 
     async def compact_file(self, min_reclaim_bytes: int = COMPACT_FILE_THRESHOLD_BYTES) -> int:
-        """Fold the prune journal into the message rows and rewrite the file.
+        """Fold prunes, superseded customs and structural bloat, then rewrite the file.
 
         This is the half of the footprint story that the in-context caps do
         not cover. A tool output the session already blanked still occupies
@@ -7136,14 +7273,12 @@ class Transcript:
         :meth:`build_llm_history` produces the same messages either way.
 
         It ALSO drops superseded collapsible custom entries (see
-        :meth:`_superseded_custom_indices`) — the pre-v0.40.0 roster bloat that
-        left ~247 giant ``subagent_roster`` snapshots in one file. That is
-        equally invisible: those types are read only through
-        :meth:`latest_custom`, which returns the newest, and the newest is
-        exactly the one kept. This is why the method now runs when there are
-        superseded customs even with NO pending prunes: a legacy bloated
-        transcript never journals a prune, so gating on prunes alone would leave
-        it bloated forever.
+        :meth:`_superseded_custom_indices`) and — when the session is NOT held
+        by an operator hold — folds superseded compaction payloads (beyond the
+        newest 2 compactions), pre-compaction assistant ``native_replay`` blobs,
+        and oversized (> 4 KiB) non-allowlisted pre-compaction tool ``details``
+        keys so live long-running sessions stop growing quadratically across
+        compactions.
 
         Returns the bytes reclaimed (0 when below ``min_reclaim_bytes``, so
         the caller can invoke it every turn without rewriting a large file
@@ -7163,7 +7298,17 @@ class Transcript:
         async with self._lock:
             prunes = self._foldable_prunes()
             superseded = self._superseded_custom_indices()
-            if not prunes and not superseded and not self._load_collapsed_bytes:
+            skip_structural = self._is_session_held()
+            cut_idx, superseded_compactions = (
+                (0, set()) if skip_structural else _structural_fold_plan(self._entries)
+            )
+            structural_candidates = bool(superseded_compactions) or cut_idx > 0
+            if (
+                not prunes
+                and not superseded
+                and not self._load_collapsed_bytes
+                and not structural_candidates
+            ):
                 return 0
             before = self.path.stat().st_size if self.path.exists() else 0
             # WHERE the newest prune sat, before the entries carrying that fact
@@ -7184,6 +7329,7 @@ class Transcript:
             )
             folded: list[TranscriptEntry] = []
             boundary = -1
+            any_structural_change = False
             for index, entry in enumerate(self._entries):
                 if entry.type == ENTRY_PRUNE and not self._keeps_prune_row(entry):
                     continue
@@ -7194,6 +7340,15 @@ class Transcript:
                     continue
                 if entry.type == ENTRY_MESSAGE and entry.id in prunes:
                     entry = _pruned_entry(entry, prunes[entry.id])
+                if not skip_structural:
+                    entry, struct_changed = _fold_structural_entry(
+                        index,
+                        entry,
+                        cut_idx=cut_idx,
+                        superseded_compactions=superseded_compactions,
+                    )
+                    if struct_changed:
+                        any_structural_change = True
                 folded.append(entry)
                 # Remember which SURVIVING entry is the last one at or before
                 # the newest prune. Marked after the loop rather than inside it,
@@ -7203,6 +7358,13 @@ class Transcript:
                 # history instead of the part that predates the blanking.
                 if index <= newest_prune:
                     boundary = len(folded) - 1
+            if (
+                not prunes
+                and not superseded
+                and not self._load_collapsed_bytes
+                and not any_structural_change
+            ):
+                return 0
             if boundary >= 0:
                 folded[boundary] = _shrink_marked(folded[boundary])
             # Re-serializing and rewriting the WHOLE transcript is proportional
@@ -7474,6 +7636,363 @@ def _shrink_marked(entry: TranscriptEntry) -> TranscriptEntry:
     provider_payload[SHRUNK_KEY] = True
     payload["provider_payload"] = provider_payload
     return replace(entry, payload=payload)
+
+
+# ---------------------------------------------------------------------------
+# Safe structural transcript folding (shared by compact_file & pre-compression)
+# ---------------------------------------------------------------------------
+
+#: ``tool.provider_payload.details`` keys preserved unconditionally when folding
+#: pre-compaction tool rows. Covers every load-bearing reader audited across the
+#: harness: money/profile receipts (:data:`_SKELETON_DETAIL_KEYS`), attachment
+#: artifacts, ask gates, fault markers, bridge conversation taint, async job ids,
+#: and lightweight structured op metadata. Only non-allowlisted keys whose
+#: serialized JSON exceeds :data:`_FOLD_TOOL_DETAIL_MAX_BYTES` are dropped;
+#: sibling ``provider_payload`` keys (``context_shrunk_here``, ``pruned``) are
+#: always preserved.
+_FOLD_PRESERVED_TOOL_DETAIL_KEYS: frozenset[str] = frozenset(_SKELETON_DETAIL_KEYS) | frozenset(
+    {
+        "artifacts",
+        "ask_gate",
+        "__fault",
+        "conversation_id",
+        "ask_id",
+        "job_id",
+        "video_job_id",
+        "op",
+        "path",
+        "exit_code",
+        "timed_out",
+    }
+)
+
+#: Non-allowlisted pre-compaction ``tool.provider_payload.details`` values
+#: strictly larger than 4 KiB (serialized JSON bytes) are dropped during folding.
+_FOLD_TOOL_DETAIL_MAX_BYTES = 4 * 1024
+
+#: Number of newest ``compaction`` entries kept 100% intact (giving a 1-compaction
+#: ``/fork`` buffer at < 1 MB cost while reclaiming superseded snapcompact payloads).
+_FOLD_KEEP_COMPACTIONS = 2
+
+
+def _serialized_json_bytes(value: Any) -> int:
+    """Serialized JSON byte length using the transcript's compact encoder."""
+    return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+
+
+def _fold_compaction_entry(entry: TranscriptEntry) -> tuple[TranscriptEntry, bool]:
+    """Strip superseded ``snapcompact`` / ``preserved_user_turns`` from a compaction row.
+
+    Keeps ``id``, ``ts``, ``summary``, ``first_kept_entry_id``, ``carried_asks``,
+    ``carried_decisions``, ``tokens_before``, ``trigger`` and any non-snapcompact
+    ``preserve_data`` keys (such as ``attachments``) intact. Returns ``(entry, False)``
+    when the row carries neither field.
+    """
+    if entry.type != ENTRY_COMPACTION:
+        return entry, False
+    payload = entry.payload
+    has_turns = "preserved_user_turns" in payload
+    preserve_data = payload.get("preserve_data")
+    has_snap = isinstance(preserve_data, dict) and "snapcompact" in preserve_data
+    if not has_turns and not has_snap:
+        return entry, False
+    new_payload = dict(payload)
+    new_payload.pop("preserved_user_turns", None)
+    if has_snap and isinstance(preserve_data, dict):
+        new_pd = {k: v for k, v in preserve_data.items() if k != "snapcompact"}
+        if new_pd:
+            new_payload["preserve_data"] = new_pd
+        else:
+            new_payload.pop("preserve_data", None)
+    return replace(entry, payload=new_payload), True
+
+
+def _fold_pre_cut_message_entry(entry: TranscriptEntry) -> tuple[TranscriptEntry, bool]:
+    """Fold provider ciphertext and oversized non-allowlisted tool details pre-cut.
+
+    Only called on ``message`` entries strictly before ``context_cut_index``:
+    - ``assistant``: pops ``provider_payload["native_replay"]`` (drops
+      ``provider_payload`` if empty).
+    - ``tool``: preserves all :data:`_FOLD_PRESERVED_TOOL_DETAIL_KEYS` and all
+      sibling ``provider_payload`` keys (e.g. ``context_shrunk_here``, ``pruned``),
+      dropping ONLY non-allowlisted ``details`` keys exceeding 4 KiB serialized JSON.
+    """
+    if entry.type != ENTRY_MESSAGE:
+        return entry, False
+    payload = entry.payload
+    provider_payload = payload.get("provider_payload")
+    if not isinstance(provider_payload, dict):
+        return entry, False
+    role = payload.get("role")
+    if role == "assistant":
+        if "native_replay" not in provider_payload:
+            return entry, False
+        new_pp = {k: v for k, v in provider_payload.items() if k != "native_replay"}
+        new_payload = dict(payload)
+        if new_pp:
+            new_payload["provider_payload"] = new_pp
+        else:
+            new_payload.pop("provider_payload", None)
+        return replace(entry, payload=new_payload), True
+    if role == "tool":
+        details = provider_payload.get("details")
+        if not isinstance(details, dict):
+            return entry, False
+        drop_keys = [
+            key
+            for key, val in details.items()
+            if key not in _FOLD_PRESERVED_TOOL_DETAIL_KEYS
+            and _serialized_json_bytes(val) > _FOLD_TOOL_DETAIL_MAX_BYTES
+        ]
+        if not drop_keys:
+            return entry, False
+        drop_set = set(drop_keys)
+        new_details = {k: v for k, v in details.items() if k not in drop_set}
+        new_pp = dict(provider_payload)
+        if new_details:
+            new_pp["details"] = new_details
+        else:
+            new_pp.pop("details", None)
+        new_payload = dict(payload)
+        if new_pp:
+            new_payload["provider_payload"] = new_pp
+        else:
+            new_payload.pop("provider_payload", None)
+        return replace(entry, payload=new_payload), True
+    return entry, False
+
+
+def _structural_fold_plan(entries: Sequence[TranscriptEntry]) -> tuple[int, set[int]]:
+    """Compute ``(context_cut_index, superseded_compaction_indices)`` for folding."""
+    cut_idx = context_cut_index(entries, quiet=True)
+    compaction_indices = [i for i, e in enumerate(entries) if e.type == ENTRY_COMPACTION]
+    if len(compaction_indices) > _FOLD_KEEP_COMPACTIONS:
+        superseded_compactions = set(compaction_indices[:-_FOLD_KEEP_COMPACTIONS])
+    else:
+        superseded_compactions = set()
+    return cut_idx, superseded_compactions
+
+
+def _fold_structural_entry(
+    index: int,
+    entry: TranscriptEntry,
+    *,
+    cut_idx: int,
+    superseded_compactions: set[int],
+) -> tuple[TranscriptEntry, bool]:
+    """Apply the safe structural fold rule to one entry at ``index``."""
+    if index in superseded_compactions:
+        return _fold_compaction_entry(entry)
+    if index < cut_idx and entry.type == ENTRY_MESSAGE:
+        return _fold_pre_cut_message_entry(entry)
+    return entry, False
+
+
+def fold_transcript_entries(
+    entries: Sequence[TranscriptEntry],
+    *,
+    lossless: bool = False,
+) -> tuple[list[TranscriptEntry], bool]:
+    """Pure, testable transcript folding over a parsed entry sequence.
+
+    Applies all four safe archive-folding rules:
+    1. Keep the newest 2 ``compaction`` entries 100% intact.
+    2. Strip ``preserve_data["snapcompact"]`` and ``preserved_user_turns`` from
+       older superseded ``compaction`` entries.
+    3. Strictly before ``context_cut_index``, strip ``assistant`` ``native_replay``
+       and oversized (> 4 KiB) non-allowlisted ``tool.provider_payload.details`` keys.
+    4. Collapse superseded :data:`_COLLAPSIBLE_CUSTOM_TYPES` and fold ``prune``
+       entries using :meth:`Transcript.compact_file`'s exact boundary-mark semantics.
+
+    When ``lossless=True`` (held sessions), returns ``(list(entries), False)``
+    completely untouched.
+    """
+    if lossless:
+        return list(entries), False
+    prunes = collect_prunes(entries)
+    cut_idx, superseded_compactions = _structural_fold_plan(entries)
+    protected_anchor_ids = {
+        str(e.payload["first_kept_entry_id"])
+        for e in entries
+        if e.type == ENTRY_COMPACTION and isinstance(e.payload.get("first_kept_entry_id"), str)
+    }
+    newest_by_type: dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if entry.type == ENTRY_CUSTOM:
+            custom_type = entry.payload.get("custom_type")
+            if custom_type in _COLLAPSIBLE_CUSTOM_TYPES:
+                newest_by_type[custom_type] = index
+    keep_custom = set(newest_by_type.values())
+    superseded_customs = {
+        index
+        for index, entry in enumerate(entries)
+        if entry.type == ENTRY_CUSTOM
+        and entry.payload.get("custom_type") in _COLLAPSIBLE_CUSTOM_TYPES
+        and index not in keep_custom
+        and entry.id not in protected_anchor_ids
+    }
+    newest_prune = max(
+        (index for index, entry in enumerate(entries) if entry.type == ENTRY_PRUNE),
+        default=-1,
+    )
+    folded: list[TranscriptEntry] = []
+    changed = False
+    boundary = -1
+    for index, entry in enumerate(entries):
+        if entry.type == ENTRY_PRUNE:
+            changed = True
+            continue
+        if index in superseded_customs:
+            changed = True
+            continue
+        if entry.type == ENTRY_MESSAGE and entry.id in prunes:
+            entry = _pruned_entry(entry, prunes[entry.id])
+            changed = True
+        entry, struct_changed = _fold_structural_entry(
+            index,
+            entry,
+            cut_idx=cut_idx,
+            superseded_compactions=superseded_compactions,
+        )
+        if struct_changed:
+            changed = True
+        folded.append(entry)
+        if index <= newest_prune:
+            boundary = len(folded) - 1
+    if boundary >= 0:
+        folded[boundary] = _shrink_marked(folded[boundary])
+    return folded, changed
+
+
+def fold_transcript_file_lines(
+    source: Path,
+    *,
+    lossless: bool = False,
+) -> tuple[bool, Iterator[bytes] | None]:
+    """Two-pass streaming pre-compression folder over a plain ``transcript.jsonl``.
+
+    Pass 1 scans lines with bounded RAM (discarding each parsed dict immediately)
+    to decide whether ANY row is foldable. If nothing needs folding — or when
+    ``lossless=True`` (operator holds) — returns ``(False, None)`` so the caller
+    streams raw bytes verbatim without touching formatting or malformed rows.
+
+    When folding IS needed, returns ``(True, byte_iterator)`` where Pass 2 streams
+    untouched and malformed lines verbatim and re-serializes only modified rows,
+    applying the exact same rules as :func:`fold_transcript_entries`.
+    """
+    if lossless:
+        return False, None
+    first_line_of: dict[str, int] = {}
+    msg_lines_by_id: dict[str, list[int]] = {}
+    compaction_rows: list[tuple[int, str | None, bool]] = []
+    prune_lines: set[int] = set()
+    prunes: dict[str, str | dict[str, Any]] = {}
+    newest_prune = -1
+    custom_lines_by_type: dict[str, list[tuple[int, str]]] = {}
+    pre_cut_bloat_lines: set[int] = set()
+    parsed_lines: list[int] = []
+
+    with source.open("rb") as fh:
+        for line_idx, raw_line in enumerate(fh):
+            if not raw_line.strip():
+                continue
+            entry = TranscriptEntry.from_json(
+                raw_line.decode("utf-8", errors="replace"), warn_malformed=False
+            )
+            if entry is None:
+                continue
+            parsed_lines.append(line_idx)
+            first_line_of.setdefault(entry.id, line_idx)
+            if entry.type == ENTRY_COMPACTION:
+                fk = entry.payload.get("first_kept_entry_id")
+                fk_str = fk if isinstance(fk, str) else None
+                _, has_bloat = _fold_compaction_entry(entry)
+                compaction_rows.append((line_idx, fk_str, has_bloat))
+            elif entry.type == ENTRY_PRUNE:
+                prune_lines.add(line_idx)
+                newest_prune = line_idx
+                target = entry.payload.get("target")
+                if target:
+                    prunes[str(target)] = entry.payload.get(
+                        "replacement", str(entry.payload.get("notice", ""))
+                    )
+            elif entry.type == ENTRY_CUSTOM:
+                custom_type = entry.payload.get("custom_type")
+                if isinstance(custom_type, str) and custom_type in _COLLAPSIBLE_CUSTOM_TYPES:
+                    custom_lines_by_type.setdefault(custom_type, []).append((line_idx, entry.id))
+            elif entry.type == ENTRY_MESSAGE:
+                msg_lines_by_id.setdefault(entry.id, []).append(line_idx)
+                _, has_msg_bloat = _fold_pre_cut_message_entry(entry)
+                if has_msg_bloat:
+                    pre_cut_bloat_lines.add(line_idx)
+
+    # Compute compaction cut line identically to ``context_cut_index``.
+    if not compaction_rows:
+        cut_idx = 0
+    else:
+        newest_comp_line, newest_fk, _ = compaction_rows[-1]
+        if newest_fk is None:
+            cut_idx = newest_comp_line + 1
+        else:
+            cut_idx = first_line_of.get(newest_fk, 0)
+
+    protected_anchor_ids = {fk for _, fk, _ in compaction_rows if fk is not None}
+    if len(compaction_rows) > _FOLD_KEEP_COMPACTIONS:
+        superseded_compactions = {
+            idx for idx, _, has_bloat in compaction_rows[:-_FOLD_KEEP_COMPACTIONS] if has_bloat
+        }
+    else:
+        superseded_compactions = set()
+
+    superseded_customs = {
+        idx
+        for rows in custom_lines_by_type.values()
+        for idx, entry_id in rows[:-1]
+        if entry_id not in protected_anchor_ids
+    }
+    fold_pre_cut = {idx for idx in pre_cut_bloat_lines if idx < cut_idx}
+    drop_lines = prune_lines | superseded_customs
+    if not (drop_lines or superseded_compactions or fold_pre_cut):
+        return False, None
+
+    boundary_line = -1
+    if newest_prune >= 0:
+        boundary_line = max(
+            (idx for idx in parsed_lines if idx <= newest_prune and idx not in drop_lines),
+            default=-1,
+        )
+    prune_target_lines = {
+        idx for target in prunes for idx in msg_lines_by_id.get(target, ()) if idx not in drop_lines
+    }
+    modify_lines = superseded_compactions | fold_pre_cut | prune_target_lines
+    if boundary_line >= 0:
+        modify_lines.add(boundary_line)
+
+    def _stream() -> Iterator[bytes]:
+        with source.open("rb") as fh:
+            for line_idx, raw_line in enumerate(fh):
+                if line_idx in drop_lines:
+                    continue
+                if line_idx not in modify_lines:
+                    yield raw_line
+                    continue
+                entry = TranscriptEntry.from_json(
+                    raw_line.decode("utf-8", errors="replace"), warn_malformed=False
+                )
+                if entry is None:
+                    yield raw_line
+                    continue
+                if entry.type == ENTRY_MESSAGE and entry.id in prunes:
+                    entry = _pruned_entry(entry, prunes[entry.id])
+                if line_idx in superseded_compactions:
+                    entry, _ = _fold_compaction_entry(entry)
+                elif line_idx < cut_idx and entry.type == ENTRY_MESSAGE:
+                    entry, _ = _fold_pre_cut_message_entry(entry)
+                if line_idx == boundary_line:
+                    entry = _shrink_marked(entry)
+                yield (entry.to_json() + "\n").encode("utf-8")
+
+    return True, _stream()
 
 
 def _journal_injection_ids(entries: Sequence[TranscriptEntry]) -> set[str]:

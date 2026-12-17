@@ -1802,7 +1802,7 @@ ACTIVE_ROUTE_CUSTOM_TYPE = "active_model_route"
 SUBAGENT_ROSTER_CUSTOM_TYPE = _roster_sidecar.SUBAGENT_ROSTER_CUSTOM_TYPE
 SUBAGENT_ROSTER_SIDECAR = _roster_sidecar.SUBAGENT_ROSTER_SIDECAR
 _SUBAGENT_ROSTER_VERSION = _roster_sidecar.SUBAGENT_ROSTER_VERSION
-_SUBAGENT_SUMMARY_CHARS = 500
+_SUBAGENT_SUMMARY_CHARS = _roster_sidecar.SUBAGENT_SUMMARY_CHARS
 #: The Librarian's duty-session tools when her packaged seed cannot be read
 #: (#3028, review round 2 m2): the seed 1.1.0 list, every entry read-tier.
 #: Kept equal to the seed by ``test_librarian_tool_surface``.
@@ -5145,12 +5145,7 @@ def _subagent_job_row(job: AsyncJob) -> dict[str, Any]:
 
 def _compact_subagent_record(record: dict[str, Any]) -> dict[str, Any]:
     """Bound list-surface text while preserving the exact resume directory."""
-    compact = dict(record)
-    for key in ("prompt", "error_text", "result_text"):
-        value = compact.get(key)
-        if value is not None:
-            compact[key] = str(value)[:_SUBAGENT_SUMMARY_CHARS]
-    return compact
+    return _roster_sidecar.compact_subagent_record(record)
 
 
 # Bounded retry for the roster sidecar's ``os.replace`` on non-POSIX hosts.

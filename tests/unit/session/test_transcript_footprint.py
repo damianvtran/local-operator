@@ -1208,3 +1208,196 @@ async def test_torn_newest_todo_and_wake_rows_never_supersede_the_last_valid_cop
     on_disk = _journal_lines(path)
     assert valid_todo in on_disk and valid_wake in on_disk, "the last VALID rows must survive"
     reopened.close()
+
+
+def test_collapsible_custom_types_include_system_prefix_and_active_route_and_exclude_protected():
+    """Pin new collapsible members and strictly excluded accumulating/per-key types."""
+    from local_operator.session.file_provenance import (
+        RECEIPT as FILE_PROVENANCE_RECEIPT,
+    )
+    from local_operator.session.session import ACTIVE_ROUTE_CUSTOM_TYPE
+    from local_operator.session.transcript import (
+        _COLLAPSIBLE_CUSTOM_TYPES,
+        SESSION_BINDING_CUSTOM_TYPE,
+    )
+
+    assert "system_prefix" in _COLLAPSIBLE_CUSTOM_TYPES
+    assert ACTIVE_ROUTE_CUSTOM_TYPE in _COLLAPSIBLE_CUSTOM_TYPES
+    assert SESSION_BINDING_CUSTOM_TYPE not in _COLLAPSIBLE_CUSTOM_TYPES
+    assert "hub_communication" not in _COLLAPSIBLE_CUSTOM_TYPES
+    assert FILE_PROVENANCE_RECEIPT not in _COLLAPSIBLE_CUSTOM_TYPES
+
+
+@pytest.mark.asyncio
+async def test_resolve_attachments_does_not_mutate_resident_entries_before_compact_file(tmp_path):
+    """Regression: build_llm_history() followed by compact_file() must NEVER inline base64
+    or empty data back into transcript.jsonl on disk."""
+    import base64
+
+    from local_operator.harness.types import ImageContent
+
+    directory = tmp_path / "sess"
+    transcript = Transcript(directory)
+    raw_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"A" * 4096).decode("ascii")
+    img_msg = Message(
+        role="user",
+        content=[
+            TextContent(text="look at this"),
+            ImageContent(data=raw_b64, mime_type="image/png"),
+        ],
+    )
+    await transcript.append_message(img_msg)
+    # Also add a foldable prune so compact_file() actually rewrites the file.
+    big_tool = Message(
+        role="tool",
+        content=[TextContent(text="x" * 2048)],
+        tool_call_id="call-1",
+        tool_name="bash",
+    )
+    await transcript.append_message(big_tool)
+    await transcript.append_prune(big_tool.id, "[pruned]")
+
+    # Replay calls _resolve_attachments on every message.
+    history = transcript.build_llm_history()
+    resolved_img = next(
+        b
+        for m in history
+        if isinstance(m, Message) and m.id == img_msg.id
+        for b in m.content
+        if getattr(b, "type", None) == "image"
+    )
+    assert resolved_img.data == raw_b64
+
+    # Resident entry payload must still hold the attachment digest, NEVER inline data.
+    resident = next(e for e in transcript.entries() if e.id == img_msg.id)
+    img_block = resident.payload["content"][1]
+    assert "attachment" in img_block and "data" not in img_block
+
+    # compact_file() rewrites transcript.jsonl: disk must still carry the ref, not base64!
+    reclaimed = await transcript.compact_file(min_reclaim_bytes=1)
+    assert reclaimed > 0
+    on_disk = (directory / "transcript.jsonl").read_text(encoding="utf-8")
+    assert raw_b64 not in on_disk
+    assert f'"attachment":"{img_block["attachment"]}"' in on_disk
+    transcript.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_file_folds_structural_bloat_and_skips_when_held(tmp_path):
+    """Live compact_file() folds superseded compactions (>2), pre-cut native_replay,
+    and oversized non-allowlisted tool details with exact reclaimable_bytes() parity,
+    and skips structural folding when the session has an operator hold."""
+    from local_operator.session import cleanup
+
+    sessions = tmp_path / "sessions"
+    unheld_dir = sessions / "liveunheld01"
+    held_dir = sessions / "liveheld0001"
+    held_dir.mkdir(parents=True)
+    assert cleanup.set_hold(sessions, "liveheld0001", reason="evidence", by="tests")
+
+    async def _populate(directory: Path) -> Transcript:
+        t = Transcript(directory)
+        m1 = Message.user("first")
+        await t.append_message(m1)
+        a1 = Message(
+            role="assistant",
+            content=[TextContent(text="reply 1")],
+            provider_payload={"native_replay": {"opaque": "R" * 12_000}},
+        )
+        await t.append_message(a1)
+        tool1 = Message(
+            role="tool",
+            content=[TextContent(text="ok")],
+            tool_call_id="tc1",
+            tool_name="bash",
+            provider_payload={
+                "context_shrunk_here": True,
+                "details": {
+                    "cost_usd": 0.02,
+                    "artifacts": [{"digest": "a" * 32, "blob": "K" * 6000}],
+                    "exit_code": 0,
+                    "small_note": "keep",
+                    "huge_stdout": "S" * 10_000,
+                },
+            },
+        )
+        await t.append_message(tool1)
+        m2 = Message.user("second")
+        await t.append_message(m2)
+        await t.append_compaction(
+            "sum-0",
+            m2.id,
+            100,
+            preserved_user_turns=[{"id": m1.id, "text": "first" * 1000}],
+            preserve_data={"snapcompact": {"blob": "X" * 10_000}, "attachments": [{"id": "a0"}]},
+        )
+        m3 = Message.user("third")
+        await t.append_message(m3)
+        await t.append_compaction(
+            "sum-1",
+            m3.id,
+            200,
+            preserved_user_turns=[{"id": m2.id, "text": "second"}],
+            preserve_data={"snapcompact": {"blob": "Y" * 5000}},
+        )
+        m4 = Message.user("fourth")
+        await t.append_message(m4)
+        a_kept = Message(
+            role="assistant",
+            content=[TextContent(text="kept reply")],
+            provider_payload={"native_replay": {"opaque": "KEEP_ME"}},
+        )
+        await t.append_message(a_kept)
+        await t.append_compaction(
+            "sum-2",
+            m4.id,
+            300,
+            preserved_user_turns=[{"id": m3.id, "text": "third"}],
+            preserve_data={"snapcompact": {"blob": "Z" * 5000}},
+        )
+        return t
+
+    unheld = await _populate(unheld_dir)
+    expected = unheld.reclaimable_bytes()
+    assert expected > 25_000
+    reclaimed = await unheld.compact_file(min_reclaim_bytes=1)
+    assert reclaimed == expected
+    assert unheld.reclaimable_bytes() == 0
+
+    reopened = Transcript(unheld_dir)
+    compactions = [e for e in reopened.entries() if e.type == "compaction"]
+    assert len(compactions) == 3
+    # Oldest compaction stripped of snapcompact + preserved_user_turns, keeps attachments + summary.
+    assert compactions[0].payload["summary"] == "sum-0"
+    assert "preserved_user_turns" not in compactions[0].payload
+    assert compactions[0].payload.get("preserve_data") == {"attachments": [{"id": "a0"}]}
+    # Newest 2 compactions kept 100% intact.
+    assert "snapcompact" in compactions[1].payload.get("preserve_data", {})
+    assert "snapcompact" in compactions[2].payload.get("preserve_data", {})
+    # Pre-cut assistant native_replay dropped; post-cut assistant native_replay kept.
+    assistants = [
+        e
+        for e in reopened.entries()
+        if e.type == "message" and e.payload.get("role") == "assistant"
+    ]
+    assert "provider_payload" not in assistants[0].payload
+    assert assistants[1].payload["provider_payload"]["native_replay"] == {"opaque": "KEEP_ME"}
+    # Pre-cut tool dropped huge_stdout, kept allowlisted keys + small_note + sibling key.
+    tool_entry = next(
+        e for e in reopened.entries() if e.type == "message" and e.payload.get("role") == "tool"
+    )
+    assert tool_entry.payload["provider_payload"]["context_shrunk_here"] is True
+    details = tool_entry.payload["provider_payload"]["details"]
+    assert "huge_stdout" not in details
+    assert details["cost_usd"] == 0.02
+    assert details["exit_code"] == 0
+    assert details["small_note"] == "keep"
+    assert len(details["artifacts"]) == 1
+    reopened.close()
+    unheld.close()
+
+    # Held session skips structural folding completely in compact_file().
+    held = await _populate(held_dir)
+    assert held.reclaimable_bytes() == 0
+    assert await held.compact_file(min_reclaim_bytes=1) == 0
+    held.close()
