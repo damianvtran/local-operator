@@ -201,6 +201,7 @@ def bind_native_context(
     extra_native_tokens: int = 0,
     *,
     selected_native: list[Any] | None = None,
+    replay_floor: str | None = None,
 ) -> ChatRequest:
     """Finalize native admission after credentials and replay validity are known.
 
@@ -229,6 +230,19 @@ def bind_native_context(
     )
     validity = []
     reasoning = extra_native_tokens
+    # The inline-UI replay floor: messages before it are rendered WITHOUT their
+    # native thinking blocks, so counting those blocks as replayed input would
+    # over-state admission. Mirrors the Anthropic renderer's gate.
+    floor_index: int | None = None
+    if replay_floor is not None and protocol == "anthropic-messages":
+        floor_index = next(
+            (
+                index
+                for index, message in enumerate(request.messages)
+                if getattr(message, "id", None) == replay_floor
+            ),
+            len(request.messages),
+        )
     for index, message in enumerate(request.messages):
         # Bedrock serializers can supply the exact selection from their prefix
         # check so admission cannot revive a rejected block.
@@ -237,6 +251,8 @@ def bind_native_context(
             if selected_native is not None
             else replay_items(message, request.model, endpoint, protocol, scope)
         )
+        if floor_index is not None and index < floor_index:
+            native = None
         if selected_native is not None and protocol == "anthropic-messages":
             # A splice may keep some thinking in this row. A boolean would
             # reuse an authoritative baseline that includes the removed blocks.

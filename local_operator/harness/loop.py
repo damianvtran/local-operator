@@ -6199,6 +6199,11 @@ class AgentLoop:
                 preparation_ms=(time.monotonic() - preparing_at) * 1000,
                 same_route_retry=same_route_retry,
                 inline_ui_hint=_inline_ui_hint_for(config, model),
+                native_replay_floor=(
+                    config.get_native_replay_floor()
+                    if config.get_native_replay_floor is not None
+                    else None
+                ),
             )
             request = self._arm_one_turn_secrets(context, request)
             secret_active = request.has_one_turn_secrets

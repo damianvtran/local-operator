@@ -544,3 +544,69 @@ async def test_thinking_tool_loop_resends_every_earlier_turn_byte_identically(
             body["messages"][0] == {"role": "user", "content": [{"type": "text", "text": hint}]}
             for body in bodies
         )
+
+
+async def test_inline_ui_replay_floor_gates_native_thinking_before_it() -> None:
+    """A request with ``native_replay_floor`` never replays signed thinking signed
+    without the latched inline-UI head row: pre-floor turns render visible-only,
+    the head hint row is first, and every thinking block left is after the floor."""
+    hint = "Inline charts, data grids, and interactive preference/action cards are available."
+    first = _persisted(await _stream(_thinking_turn()))
+    first.id = "a-before-floor"
+    second = _persisted(await _stream(_thinking_turn()))
+    second.id = "a-after-floor"
+    history = [
+        Message.user("go", id="u-1"),
+        first,
+        Message(
+            role="tool",
+            tool_call_id="tu_1",
+            tool_name="bash",
+            content=[TextContent(text="a b c")],
+        ),
+        Message.user("next", id="u-floor"),
+        second,
+        Message(
+            role="tool",
+            tool_call_id="tu_1",
+            tool_name="bash",
+            content=[TextContent(text="a b c")],
+        ),
+    ]
+    request = ChatRequest(
+        model=THINKING_SPEC,
+        messages=history,
+        inline_ui_hint=hint,
+        native_replay_floor="u-floor",
+    )
+    body = AnthropicClient()._build_body(request, scope=credential_scope(KEY))
+    assert body["messages"][0] == {"role": "user", "content": [{"type": "text", "text": hint}]}
+    floor_row = next(
+        index
+        for index, message in enumerate(body["messages"])
+        if message["role"] == "user"
+        and any(
+            isinstance(block, dict) and block.get("text") == "next"
+            for block in message["content"]
+        )
+    )
+    thinking_rows = [
+        index
+        for index, message in enumerate(body["messages"])
+        if message["role"] == "assistant"
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking")
+    ]
+    assert thinking_rows, "the post-floor turn's signed thinking must still replay"
+    assert all(index >= floor_row for index in thinking_rows)
+    # The pre-floor assistant rendered visible-only: text + tool_use, no signature.
+    pre_floor = next(
+        message
+        for message in body["messages"][1:floor_row]
+        if message["role"] == "assistant"
+    )
+    assert [block["type"] for block in pre_floor["content"]] == ["text", "tool_use"]
+    # Admission counts only the replayed (post-floor) thinking, not the dropped one.
+    assert body["model"] == "claude-sonnet-5-5"
+    assert "sig-AB" in json.dumps(body["messages"][floor_row:])
+    assert "sig-AB" not in json.dumps(body["messages"][:floor_row])
