@@ -550,7 +550,7 @@ def test_a_cold_process_naming_patch_writes_only_the_head(tmp_path):
 
 
 def test_snapshot_compression_roundtrip_and_legacy_snapshot_cleanup(tmp_path):
-    """Snapshots write .snapshot.zst (3.14+) or .snapshot.gz (<3.14), read legacy
+    """Snapshots write .snapshot.zst (3.14+) or .snapshot zlib-1 (<3.14), read legacy
     .snapshot transparently, and clean up legacy .snapshot files on rewrite."""
     import sys
 
@@ -563,8 +563,8 @@ def test_snapshot_compression_roundtrip_and_legacy_snapshot_cleanup(tmp_path):
         assert store["encoding"] == "zstd"
         assert snap_path.name.endswith(".snapshot.zst")
     else:
-        assert store["encoding"] == "gzip"
-        assert snap_path.name.endswith(".snapshot.gz")
+        assert store["encoding"] == "zlib"
+        assert snap_path.name.endswith(".snapshot")
     assert snap_path.exists()
 
     # Craft a legacy zlib-encoded .snapshot file + head and verify transparent read.

@@ -165,7 +165,7 @@ if TYPE_CHECKING:
     from local_operator.session.index_read_model import FrameSelection
     from local_operator.session.transcript import TranscriptPage
 
-try:  # PEP 784 — Python 3.14+ stdlib zstd; <3.14 falls back to gzip for writing.
+try:  # PEP 784 — Python 3.14+ stdlib zstd; <3.14 keeps zlib-1 for writing.
     from compression import zstd as _zstd  # pyright: ignore[reportAttributeAccessIssue]
 except ImportError:
     _zstd = None
@@ -1932,8 +1932,8 @@ def _publish_store(
         compressed = _zstd.compress(body, level=1)
         encoding = "zstd"
     else:
-        compressed = gzip.compress(body, compresslevel=1)
-        encoding = "gzip"
+        compressed = zlib.compress(body, 1)
+        encoding = "zlib"
     # Keep snapshot_bytes as the uncompressed JSON byte count so paint-hold
     # hydration pricing and delta-compaction fraction stay honest.
     new_store = _new_store(len(body), encoding=encoding, compact=1 if compact else 0)
