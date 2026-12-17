@@ -939,6 +939,7 @@ def _apply_screening_choice(config_dir: Path, value: str | None) -> str | None:
 
 @router.get("/v1/desktop/team-bridge/status", response_model=CRUDResponse[Any])
 async def status(
+    request: Request,
     boundary: str = Query(default="surface_open"),
     config_manager: ConfigManager = Depends(get_config_manager),
 ) -> CRUDResponse[Any]:
@@ -953,6 +954,7 @@ async def status(
     """
 
     from local_operator.team_bridge.client import (
+        STATE_READY,
         attachments_capability,
         consent_for_display,
         default_on_in_force,
@@ -971,7 +973,44 @@ async def status(
     from local_operator.team_bridge.settings import TeamBridgeSettings
     from local_operator.team_bridge.store import read_screening_status
 
-    check = await get_status_discipline(config_manager.config_dir).check(boundary)
+    discipline = get_status_discipline(config_manager.config_dir)
+    check = await discipline.check(boundary)
+    # A newly eligible workspace can first appear on return from checkout
+    # or an invitation. Never act on a cached answer, a retained endpoint,
+    # or a stale payload served through a throttle.
+    host = getattr(request.app.state, "desktop_auth", None)
+    if (
+        host is not None
+        and check.state == STATE_READY
+        and not check.from_cache
+        and check.error is None
+        and check.account_id
+        and check.payload
+    ):
+        try:
+            from local_operator.hub_org import enrol
+
+            tenants = {
+                tenant
+                for row in check.payload.get("tenants", [])
+                if isinstance(row, Mapping)
+                and row.get("eligible") is True
+                and isinstance(tenant := row.get("tenant_id"), str)
+                and tenant
+            }
+            if tenants:
+                enrol.on_desktop_team_change(
+                    config_manager.config_dir,
+                    host.store,
+                    base=discipline.base_url,
+                    boundary="team-bridge",
+                    tenants=tenants,
+                    account_id=check.account_id,
+                )
+        except Exception:  # noqa: BLE001 - best-effort recovery cannot cost the status reply
+            logging.getLogger(__name__).debug(
+                "could not start Team Bridge eligibility refresh", exc_info=True
+            )
     # The local keys come from the DIRECTORY-scoped process watcher's last-good
     # snapshot, NOT the injected manager's cache: the server constructs ONE
     # manager (``server/app.py``) and never reloads it, so an external write

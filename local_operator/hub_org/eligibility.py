@@ -417,11 +417,11 @@ def _fetch_memberships(config_dir: Path, base_url: str) -> tuple[str | None, lis
     return account_id, client.list_memberships()
 
 
-def refresh_displayed_login(store: Any) -> None:
-    """A fresh membership record is only fresh for the person who fetched it."""
+def refresh_displayed_login(store: Any) -> bool:
+    """Return true only when a newly displayed person freshly verified a Team."""
     account = store.displayed_oauth_account("radient")
     if not account:
-        return
+        return False
     root = store.db_path.parent
     base = _configured_base_url(root)
 
@@ -434,7 +434,7 @@ def refresh_displayed_login(store: Any) -> None:
             if held and not matches():
                 selected = person_client(root, base)
                 if selected is None or selected[1] != account:
-                    return
+                    return False
 
                 def current() -> bool:
                     return (
@@ -446,9 +446,14 @@ def refresh_displayed_login(store: Any) -> None:
                 # may have changed again while the request was in flight.
                 if current():
                     with contextlib.suppress(PermissionError):
-                        refresh_memberships_locked(
-                            root, boundary="desktop-login", selected=selected, admit=current
+                        return (
+                            refresh_memberships_locked(
+                                root, boundary="desktop-login", selected=selected, admit=current
+                            )
+                            and current()
+                            and bool(eligible_orgs(root))
                         )
+    return False
 
 
 def _refresh_locked(config_dir: Path, *, boundary: str) -> list[OrgRef]:
@@ -482,7 +487,10 @@ def refresh_memberships_locked(
         def bind_failure(data: dict[str, Any]) -> None:
             # Backoff/refusal belongs to the newly verified login. Never leave
             # the previous person's memberships open or retry on every poll.
-            if boundary == "desktop-login" and selected is not None:
+            if selected is not None and (
+                boundary == "desktop-login"
+                or (data.get("base_url"), data.get("account_id")) != (base_url, selected[1])
+            ):
                 data.update(
                     base_url=base_url,
                     account_id=selected[1],

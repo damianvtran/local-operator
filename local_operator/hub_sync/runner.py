@@ -386,8 +386,13 @@ class HubSyncRunner:
         try:
             from local_operator.hub_org import enrol, team_catalogue
 
-            with team_catalogue.desktop_login(self._org_store()):
-                enrol.on_boundary(config_dir, "timer", background=False)
+            with team_catalogue.desktop_login(self._org_store()) as refreshed:
+                if refreshed:
+                    # A login switch already rechecked membership, Vault and
+                    # Guard. Don't repeat the offer read on this same tick.
+                    enrol.sync_new_teams(config_dir)
+                else:
+                    enrol.on_boundary(config_dir, "timer", background=False)
         except Exception:  # noqa: BLE001 - org enrol must never cost the update tick
             logger.debug("org hub enrol skipped", exc_info=True)
 

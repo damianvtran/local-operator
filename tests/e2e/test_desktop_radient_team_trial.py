@@ -14,9 +14,13 @@ Nothing contacts Radient: the host is a stub on loopback and the credential is
 fabricated in the test's own isolated config dir.
 """
 
+import asyncio
 import json
+import secrets
+import time
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -155,6 +159,113 @@ async def test_a_start_drops_the_cached_team_bridge_status(headless_tui_env, mon
         response = await client.post("/v1/desktop/radient", json=_start())
         assert response.status_code == 200, response.text
     assert dropped == ["invalidate"]
+
+
+@pytest.mark.parametrize(
+    "trigger", ["team_trial.start", "account", "memberships.list", "window_focus"]
+)
+async def test_activation_rechecks_fresh_negative_gate_once(
+    headless_tui_env, monkeypatch, trigger
+) -> None:
+    """A trial, or an externally accepted invite/subscription, beats the 6 h TTL."""
+    from local_operator.hub_org import eligibility as el
+    from local_operator.hub_org import enrol
+    from local_operator.server.app import app
+    from local_operator.server.routes import desktop_radient
+    from local_operator.team_bridge import client as bridge
+    from local_operator.vault_agent import eligibility as vault
+    from tests.e2e.test_desktop_radient import serve
+    from tests.e2e.test_org_team_subscription import TeamHub, _login
+    from tests.unit.server.test_desktop_team_bridge import _status_check
+
+    root = headless_tui_env
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    (root / "config.yml").write_text("values: {hub: {org: {auto_enrol: false}}}\n")
+    stub = TrialStub()
+    member = TeamHub.member(TENANT, "member", "active")
+    reads = []
+    workers = []
+    activate = enrol.on_desktop_team_change
+
+    def observe(*args, **kwargs):
+        worker = activate(*args, **kwargs)
+        if worker is not None:
+            workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(enrol, "on_desktop_team_change", observe)
+
+    @stub.app.get("/v1/me")
+    async def profile():
+        return {"result": {"account": {"id": "a"}, "memberships": [member]}}
+
+    @stub.app.get("/v1/me/memberships")
+    async def memberships(request: Request):
+        assert request.headers["Authorization"] == "Bearer member-a"
+        reads.append("memberships")
+        return {"result": {"memberships": [member]}}
+
+    @stub.app.get("/v1/guard/status")
+    async def guard(request: Request, tenant: str):
+        assert request.headers["Authorization"] == "Bearer member-a" and tenant == TENANT
+        reads.append("guard")
+        return {"status": "org_off"}
+
+    cached = True
+
+    async def status(self, boundary):
+        return _status_check(
+            account_id="a",
+            boundary=boundary,
+            from_cache=cached,
+            payload={"tenants": [{"tenant_id": TENANT, "eligible": True}]},
+        )
+
+    monkeypatch.setattr(bridge.StatusDiscipline, "check", status)
+    async with serve(stub.app) as upstream:
+        hub = upstream + "/v1"
+        monkeypatch.setenv("RADIENT_API_BASE_URL", hub)
+        monkeypatch.setattr(desktop_radient, "base_url", lambda: hub)
+        el.update_record(
+            root, lambda r: r.update(base_url=hub, account_id="a", orgs=[], checked_at=time.time())
+        )
+        vault._write_closed(root, closed_by="stale")
+        async with (
+            serve(app) as desktop,
+            httpx.AsyncClient(
+                base_url=desktop, headers={"Authorization": "Bearer " + token}
+            ) as client,
+        ):
+            await client.get("/v1/auth/status")
+            _login(app.state.desktop_auth.store, "a")
+            body = _start() if trigger == "team_trial.start" else {"operation": trigger}
+
+            async def request():
+                if trigger == "window_focus":
+                    return await client.get("/v1/desktop/team-bridge/status?boundary=window_focus")
+                return await client.post("/v1/desktop/radient", json=body)
+
+            if trigger == "window_focus":
+                assert (await request()).status_code == 200
+                assert not workers  # a cached positive is not an activation event
+                cached = False
+            response = await request()
+            assert response.status_code == 200, response.text
+            assert len(workers) == 1
+            await asyncio.to_thread(workers[0].join, 5)
+            assert not workers[0].is_alive()
+            assert [org.tenant_id for org in el.eligible_orgs(root)] == [TENANT]
+            record = json.loads((vault.vault_dir(root) / vault.ELIGIBILITY_NAME).read_text())
+            assert record["eligible"] is False and "closed_by" not in record
+            assert not (vault.vault_dir(root) / vault.GRANT_NAME).exists()
+            assert (await request()).status_code == 200
+            # No repeat activation for a replay or a matching foreground read.
+            assert len(workers) == 1
+            proxy_reads = ["memberships"] if trigger == "memberships.list" else []
+            assert reads == proxy_reads + ["memberships", "guard"] + proxy_reads
+            assert len(stub.requests) == int(trigger == "team_trial.start")
 
 
 async def test_status_reads_the_trial_block(headless_tui_env, monkeypatch) -> None:

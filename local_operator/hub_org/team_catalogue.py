@@ -32,15 +32,20 @@ MAX_BACKOFF_SECONDS = 15 * 60
 
 
 @contextmanager
-def desktop_login(store: Any | None) -> Iterator[None]:
-    """Use the desktop's live login choice through gate refresh and actual delivery."""
+def desktop_login(store: Any | None, *, refresh: bool = True) -> Iterator[bool]:
+    """Use the live login throughout delivery; report a completed Team refresh."""
     token = el._desktop_store.set(store)
     try:
         # A new /me can precede a preference edit (or need none). Do this
         # before either cadence reads the gate, even when the old list is empty.
-        if store is not None:
-            el.refresh_displayed_login(store)
-        yield
+        # A verified activation already owns the guarded memberships read.
+        if store is not None and refresh and el.refresh_displayed_login(store):
+            from local_operator.hub_org import enrol
+
+            enrol.refresh_team_tools(store.db_path.parent, "desktop-login")
+            yield True
+        else:
+            yield False
     finally:
         el._desktop_store.reset(token)
 

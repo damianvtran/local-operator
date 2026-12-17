@@ -376,6 +376,76 @@ def test_background_boundary_runs_on_a_thread(cfg: Path, monkeypatch) -> None:
     assert seen == ["daemon-start"]
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["proxy_rotated", "wrong_account", "destination", "switch", "refused", "outage", "not_member"],
+)
+def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) -> None:
+    from local_operator.providers.auth_store import AuthStore
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    store = AuthStore(db_path=cfg / "auth.db")
+    seen = []
+
+    class Client:
+        def list_memberships(self):
+            seen.append("GET")
+            if case == "switch":
+                store.observe_desktop_login("radient", "synthetic-b", "b")
+            if case in {"outage", "refused"}:
+
+                class Unavailable(Exception):
+                    status_code = 503 if case == "outage" else 403
+
+                raise Unavailable()
+            if case == "not_member":
+                return []
+            return [
+                dict(tenant_id="t-1", role="member", status="active", plan={"status": "active"})
+            ]
+
+    monkeypatch.setattr(el, "person_client", lambda *_: (Client(), "a"))
+    monkeypatch.setattr(enrol, "refresh_team_tools", lambda *_: seen.append("tools"))
+    monkeypatch.setattr(enrol, "sync_new_teams", lambda *_: seen.append("sync"))
+    try:
+        for account in ("a", "b"):
+            store.upsert_credential(
+                "radient",
+                {
+                    "type": "oauth",
+                    "account_id": account,
+                    "access": f"synthetic-{account}",
+                    "expires": int(time.time() * 1000) + 3_600_000,
+                },
+            )
+        store.observe_desktop_login("radient", "synthetic-a", "a")
+        before = el.record_path(cfg).read_bytes()
+        thread = enrol.on_desktop_team_change(
+            cfg,
+            store,
+            base=BASE + "/other" if case == "destination" else BASE,
+            tenants={ORG.tenant_id},
+            boundary="team-trial",
+            account_id="b" if case == "wrong_account" else "a",
+            bearer="synthetic-b" if case == "proxy_rotated" else "synthetic-a",
+        )
+        if thread is not None:
+            thread.join(5)
+            assert not thread.is_alive()
+        if case in {"proxy_rotated", "wrong_account", "destination"}:
+            assert seen == []
+        else:
+            assert seen == ["GET"]
+        if case in {"refused", "outage", "not_member"}:
+            # The old person's Team cannot survive a failed switch to A.
+            assert not el.eligible_orgs(cfg)
+            assert _record(cfg)["account_id"] == "a"
+        else:
+            assert el.record_path(cfg).read_bytes() == before
+    finally:
+        store.close()
+
+
 def test_radient_sign_in_fires_the_boundary_once_and_logout_clears(
     tmp_path: Path, monkeypatch
 ) -> None:
