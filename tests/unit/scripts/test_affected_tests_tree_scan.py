@@ -739,7 +739,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: from `_Loopback(tmp_path)`. Line 304 checks the held guard in `path.parent`:
 #: the rename callback receives `target` under `tmp_path/cache/store`. None of
 #: these five walks scans product code.
-_UNSEEN_WALKS = 459
+#: 459 -> 460 after #5423 (bc04dc9a66, 2026-12-17):
+#: tests/unit/secrets/test_transfer_inbox.py:257 calls
+#: `store.path.parent.glob(store.path.name + "*")` to check for secret spills
+#: in the SQLite database and its sidecars. The `store` fixture in conftest.py
+#: puts `store.db` under `tmp_path/config/secrets`, never in product code.
+_UNSEEN_WALKS = 460
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
