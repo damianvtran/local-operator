@@ -8325,20 +8325,20 @@ async def create_session(
     # Completion verification policy: for workspace sessions where config.yml
     # does NOT explicitly override ``completion_verification``, default to
     # Gen 16 deterministic gates (``mode="auto"``, ``strategy="deterministic"``).
-    # No-workspace sessions stay ``"off"``; SDK (``SessionSpec``, including
-    # ``automation_pipeline``) and ``lop exec`` explicitly apply their own
-    # policy via ``Session.set_completion_verification`` after construction.
+    # No-workspace sessions stay ``"off"``. The SDK applies its own policy;
+    # exec re-evaluates only the default after installing its final inventory.
     config_values = getattr(config_manager.get_config(), "values", None)
     cv_opt_in = _config_completion_verification(config_values)
     cv_strategy = _config_completion_verification_strategy(config_values) or "deterministic"
-    has_explicit_cv_mode = (
-        isinstance(config_values, Mapping)
-        and _normalize_config_completion_verification_mode(
-            config_values.get("completion_verification")
-        )
-        is not None
+    explicit_cv_mode = (
+        _normalize_config_completion_verification_mode(config_values.get("completion_verification"))
+        if isinstance(config_values, Mapping)
+        else None
     )
-    if cv_opt_in is not None and has_explicit_cv_mode:
+    # The effective mode alone cannot distinguish YAML `off` from a default
+    # (including an effort-only config). Carry the normalized choice to exec.
+    setattr(session, "_configured_completion_verification", explicit_cv_mode)
+    if cv_opt_in is not None and explicit_cv_mode is not None:
         cv_mode, cv_effort = cv_opt_in
         session.set_completion_verification(cv_mode, effort=cv_effort, strategy=cv_strategy)
     else:

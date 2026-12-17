@@ -40,6 +40,7 @@ THE SHAPE, and why each piece is what it is:
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -54,7 +55,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import unquote, urlsplit
 
-from local_operator.network import sync, wire
+from local_operator.network import _windows_files, sync, wire
 from local_operator.network.types import MeshRefusal
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -202,7 +203,9 @@ def _resolve_source(
             "a file pull names exactly one source: a scratchpad:// path or an attachment digest",
         )
     directory = sync.session_dir(root, session_id)
-    if not directory.is_dir():
+    if (
+        os.name == "nt" and not _windows_files.valid_component(session_id)
+    ) or not directory.is_dir():
         raise _refuse("session_not_found", f"session {session_id} is not on this device")
     if attachment:
         if not _ATTACHMENT.fullmatch(attachment):
@@ -212,24 +215,35 @@ def _resolve_source(
         # REFERENCED, NOT MERELY PRESENT (the sound route's rule): the store is shared
         # across every conversation on this device, so serving any digest it holds
         # would let a view member of ONE session probe the bytes of all of them.
-        if attachment not in sync.referenced_attachments_in(directory):
+        session_scope = (
+            _read_scope(Path(root), directory, f"attachment:{attachment}")
+            if os.name == "nt"
+            else None
+        )
+        if attachment not in sync.referenced_attachments_in(directory, scope=session_scope):
             raise _refuse(
                 "not_referenced",
                 f"attachment:{attachment} is not part of session {session_id} on {owner}, so "
                 "it is not served; only files that conversation references can be pulled",
             )
         store_root = Path(root) / ATTACHMENTS_DIRNAME
+        scope = _read_scope(Path(root), store_root, f"attachment:{attachment}")
         mime = "application/octet-stream"
         try:
-            meta = json.loads((store_root / f"{attachment}.json").read_text(encoding="utf-8"))
+            sidecar = store_root / f"{attachment}.json"
+            if os.name == "nt":
+                with os.fdopen(sync.open_for_read(sidecar, scope, nonblock=True), "rb") as handle:
+                    meta = json.load(handle)
+            else:
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
             if isinstance(meta, dict) and isinstance(meta.get("mime_type"), str):
                 mime = meta["mime_type"] or mime
-        except (OSError, ValueError):
+        except (OSError, ValueError, sync.SyncRefused):
             pass
         extension = mimetypes.guess_extension(mime) or ".bin"
         return _Source(
             path=store_root / f"{attachment}.bin",
-            scope=_read_scope(Path(root), store_root, f"attachment:{attachment}"),
+            scope=scope,
             name=f"{attachment}{extension}",
             mime=mime,
             attachment=attachment,
@@ -239,6 +253,18 @@ def _resolve_source(
     if pad is None or not pad.is_dir():
         raise _refuse("missing", f"session {session_id} has no scratchpad on this device")
     try:
+        url = urlsplit(path_ref)
+    except ValueError as error:
+        raise _refuse("outside_scratchpad", str(error)) from None
+    parts = [part for part in unquote(url.netloc + url.path).split("/") if part]
+    if os.name == "nt" and not all(map(_windows_files.valid_component, parts)):
+        # Do not give a Windows device, drive, ADS or backslash path even to
+        # the parser's resolve(). POSIX permits names such as 'report:1'.
+        raise _refuse(
+            "unsafe_path",
+            f"{path_ref} is not a regular file (a link, pipe or device), so it is not served",
+        )
+    try:
         # The scratchpad's OWN parser: it already refuses absolute paths, ``..``,
         # dotfiles, nested schemes and a symlink that resolves outside the pad. A
         # second parser here would be a second definition of "inside the pad".
@@ -247,13 +273,7 @@ def _resolve_source(
         raise _refuse("outside_scratchpad", str(error)) from None
     if target.directory:
         raise _refuse("not_a_file", f"{path_ref} names a directory; pull one file at a time")
-    written = pad.joinpath(
-        *[
-            part
-            for part in unquote(urlsplit(path_ref).netloc + urlsplit(path_ref).path).split("/")
-            if part
-        ]
-    )
+    written = pad.joinpath(*parts)
     # BOTH FORMS, because a pad entry can be a link inside the pad: ``notes.txt`` that
     # resolves to ``id_rsa`` is judged by the name it resolves to, and ``id_rsa`` that
     # resolves to a harmless file by the name it was asked as. The carve-out lifts only
@@ -264,7 +284,9 @@ def _resolve_source(
         if reason:
             raise _refuse("sensitive", _sensitive_sentence(path_ref, reason))
     return _Source(
-        path=target.path,
+        # A junction inside the pad can resolve to another path *in* the pad.
+        # Inspect the components the peer actually named, not their referent.
+        path=written if os.name == "nt" else target.path,
         scope=_read_scope(Path(root), pad, path_ref),
         name=target.path.name,
         mime=_mime_for(target.path.name),
@@ -308,12 +330,13 @@ def _open_source(source: _Source, session_id: str, owner: str) -> tuple[int, os.
     only CLASSIFIES; the open below is what decides, and it never creates a parent.
     """
     label = source.label
-    try:
-        os.lstat(source.path)
-    except (FileNotFoundError, NotADirectoryError):
-        raise _not_found(label, session_id, owner) from None
-    except OSError:
-        pass  # the open below gives the real answer
+    if os.name != "nt":
+        try:
+            os.lstat(source.path)
+        except (FileNotFoundError, NotADirectoryError):
+            raise _not_found(label, session_id, owner) from None
+        except OSError:
+            pass  # the open below gives the real answer
     try:
         fd = sync.open_for_read(source.path, source.scope, nonblock=True)
     except sync.SyncRefused as refusal:
@@ -357,13 +380,36 @@ def _open_source(source: _Source, session_id: str, owner: str) -> tuple[int, os.
     return fd, info
 
 
+def _read_at(fd: int, count: int, offset: int) -> bytes:
+    # Each phase owns its source fd, and each part has exactly one writer under
+    # _part_lock. On Windows there is no pread, but no shared cursor to race.
+    if hasattr(os, "pread"):
+        return os.pread(fd, count, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, count)
+
+
+def _write_at(fd: int, data: bytes, offset: int) -> None:
+    # Advance the resume point only after we have written the entire chunk.
+    positional = getattr(os, "pwrite", None)
+    if positional is None:
+        os.lseek(fd, offset, os.SEEK_SET)
+    remaining = memoryview(data)
+    while remaining:
+        n = positional(fd, remaining, offset) if positional else os.write(fd, remaining)
+        if n <= 0:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        remaining = remaining[n:]
+        offset += n
+
+
 def _read_span(fd: int, offset: int, limit: int) -> bytes:
     """``limit`` bytes at ``offset``. A function so a corruption control can wrap it."""
     chunks: list[bytes] = []
     remaining = limit
     position = offset
     while remaining > 0:
-        block = os.pread(fd, remaining, position)
+        block = _read_at(fd, remaining, position)
         if not block:
             break
         chunks.append(block)
@@ -377,7 +423,7 @@ def _hash_fd(fd: int, length: int) -> str:
     digest = hashlib.sha256()
     position = 0
     while position < length:
-        block = os.pread(fd, min(1 << 20, length - position), position)
+        block = _read_at(fd, min(1 << 20, length - position), position)
         if not block:
             break
         digest.update(block)
@@ -593,6 +639,9 @@ def _sweep_stale_parts(root: Path, scope: sync.WriteScope, *, now: float | None 
     directory = staging_root(root)
     cutoff = (time.time() if now is None else now) - PART_MAX_AGE_S
     try:
+        if os.name == "nt":
+            _windows_files.sweep(scope.anchor, scope.physical(directory), cutoff)
+            return
         entries = list(os.scandir(directory))
     except OSError:
         return
@@ -609,8 +658,11 @@ def _open_part(root: Path, scope: sync.WriteScope, sha: str) -> tuple[int, Path]
     directory = staging_root(root)
     name = f"{sha[len('sha256:') :]}.part"
     try:
+        if os.name == "nt":
+            part = scope.physical(directory) / name
+            return _windows_files.open_regular(scope.anchor, part, part=True, create=True), part
         parent = sync.open_directory(scope, scope.relative_in(directory), name)
-    except sync.SyncRefused:
+    except (OSError, sync.SyncRefused):
         raise _refuse(
             "staging_failed",
             "this device's staging folder for pulls is a link or not a folder, so nothing "
@@ -636,8 +688,15 @@ def _open_part(root: Path, scope: sync.WriteScope, sha: str) -> tuple[int, Path]
         os.close(parent)
 
 
-def _drop_part(root: Path, scope: sync.WriteScope, part: Path) -> None:
+def _drop_part(root: Path, scope: sync.WriteScope, part: Path, fd: int | None = None) -> None:
     try:
+        if fd is not None:
+            try:
+                if os.name == "nt":
+                    _windows_files.discard(fd)
+                    return
+            finally:
+                os.close(fd)
         sync.unlink_at(staging_root(root), part.name, scope)
     except (OSError, sync.SyncRefused):
         logger.debug("file pull: could not remove staged part %s", part, exc_info=True)
@@ -828,12 +887,20 @@ def _transfer(asker: _Asker, fd: int, meta: dict[str, Any], start: int) -> None:
             or offset + len(data) > total
         ):
             raise _IntegrityError(f"the chunk at offset {offset} failed its own digest")
-        os.pwrite(fd, data, offset)
+        _write_at(fd, data, offset)
         offset += len(data)
         asker.staged = offset
     os.fsync(fd)
     if os.fstat(fd).st_size != total or _hash_fd(fd, total) != meta["sha256"]:
         raise _IntegrityError("the whole file did not hash to the announced digest")
+
+
+def _landing_failed() -> MeshRefusal:
+    return _refuse(
+        "landing_failed",
+        "the pulled file verified but could not be filed in this device's attachment "
+        "store; nothing was saved",
+    )
 
 
 def pull_file(
@@ -857,7 +924,11 @@ def pull_file(
     for every refusal, its code naming the rule. ``path`` in the receipt is the
     store file the CLI copies to ``--out``.
     """
-    from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentStore
+    from local_operator.session.attachments import (
+        ATTACHMENTS_DIRNAME,
+        AttachmentRef,
+        AttachmentStore,
+    )
 
     if not session_id:
         raise _refuse("bad_request", "a file pull names the session it reads from")
@@ -889,16 +960,28 @@ def pull_file(
     asker = _Asker(server, link, label, session_id, source)
     meta = _validated_stat(asker.ask(phase="stat"), label)
     root = Path(server.root)
+    sha = meta["sha256"].removeprefix("sha256:")
+    digest = sha[:32]
+    store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
     if land == "cache":
         from local_operator.remote_files.cache import cache_root, touch
 
         # A PATH source is keyed by the owner's stat sha256 only after this phase, so
         # the viewer cannot look the cache up first; the bytes may already be here
         # (content-addressed, verified when they landed). Skip the transfer then.
-        digest = meta["sha256"][len("sha256:") :][:32]
-        cached = cache_root(root) / f"{digest}.bin"
-        if cached.is_file():
-            touch(cached)
+        store = AttachmentStore(cache_root(root))
+        cached = store.root / f"{digest}.bin"
+        if os.name == "nt":
+            try:
+                anchor = root.resolve()
+                hit = _windows_files.cache_hit(anchor, anchor / cached.relative_to(root), sha)
+            except OSError:
+                raise _landing_failed() from None
+        else:
+            hit = cached.is_file()
+            if hit:
+                touch(cached)
+        if hit:
             return {
                 "ok": True,
                 "peer": label,
@@ -934,9 +1017,19 @@ def pull_file(
                 if attempt == 1:
                     resumed = start
                 _transfer(asker, fd, meta, start)
+                if os.name == "nt":
+                    # Never close and reopen the verified part by path. A Windows
+                    # handle can rename that same object without SHARE_DELETE.
+                    ref = AttachmentRef(digest=digest, mime_type=meta["mime"], bytes=meta["bytes"])
+                    target = scope.physical(store.root) / f"{ref.digest}.bin"
+                    try:
+                        _windows_files.publish(
+                            fd, scope.anchor, target, sha, json.dumps(vars(ref)).encode()
+                        )
+                    except OSError:
+                        raise _landing_failed() from None
             except _IntegrityError as error:
-                os.close(fd)
-                _drop_part(root, scope, part)
+                _drop_part(root, scope, part, fd)
                 if attempt == 1:
                     # ONE RETRY FROM ZERO: a single damaged chunk (or a damaged
                     # resumed prefix that still matched a forged verify) should not
@@ -954,37 +1047,29 @@ def pull_file(
                     f"file on {label} is changing or the link is damaging data",
                 ) from None
             except MeshRefusal as refusal:
-                os.close(fd)
                 if refusal.code != "peer_unreachable":
                     # A refusal mid-pull (the file changed, the session stopped
                     # referencing it, the member lost view) makes the staged prefix
                     # worthless or no longer ours to hold: delete it. A LOST LINK is
                     # the one case where the part is kept, because resuming it is
                     # the whole point.
-                    _drop_part(root, scope, part)
+                    _drop_part(root, scope, part, fd)
+                else:
+                    os.close(fd)
                 raise
             except BaseException:
                 os.close(fd)
                 raise
             os.close(fd)
             break
-        if land == "cache":
-            from local_operator.remote_files.cache import cache_root
-
-            store = AttachmentStore(cache_root(root))
-        else:
-            store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
-        # The store re-hashes while adopting: its own gate is what makes a file
-        # visible under a content name, and it must not rest on a caller's check.
-        ref = store.adopt_file(part, meta["mime"], expected_sha256=meta["sha256"])
-        if ref is None:
-            _drop_part(root, scope, part)
-            raise _refuse(
-                "landing_failed",
-                "the pulled file verified but could not be filed in this device's attachment "
-                "store; nothing was saved",
-            )
-        if land == "cache":
+        if os.name != "nt":
+            # The store re-hashes while adopting: its own gate is what makes a file
+            # visible under a content name, and it must not rest on a caller's check.
+            ref = store.adopt_file(part, meta["mime"], expected_sha256=meta["sha256"])
+            if ref is None:
+                _drop_part(root, scope, part)
+                raise _landing_failed()
+        if land == "cache" and os.name != "nt":
             # An existing blob is not re-written by ``adopt_file``, so its mtime is
             # whenever it first landed: bump it, or the eviction pass that follows
             # this landing would treat the file just asked for as the oldest.
