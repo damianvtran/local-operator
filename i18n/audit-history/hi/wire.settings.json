@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.settings",
-  "history_sha256": "a24ec510cea80079656c145f4c9cf89040321dc9d5f9c5514837f964f64182bb",
+  "history_sha256": "b8a5ef88b96f153774f79357b77538dcfa9f560e59ffb8729dfa708adc3ac95d",
   "entries": [
     {
       "locale": "hi",
@@ -7954,6 +7954,41 @@
         "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
       },
       "note": "Translator-only receipt for 2-key delta in wire.settings (session_compression_after_days.help: Default 14 -> 1 as 'डिफ़ॉल्ट 1।', 76 cells; session_compression_enabled.help: 'लॉन्च पर' -> 'अपने-आप', matching corpus adverb 'अपने-आप' (16 hits), 90 cells vs old 90 cells, within ~100-cell budget). Latin digits per hi guide, nukta preserved ('डिफ़ॉल्ट'), danda '।', glossary 'ट्रांसक्रिप्ट'/'सत्र', NFC clean, no Cf/bidi controls, 917 other keys byte-identical to prior audited file. Independent i18n-auditor pass required before shipping."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.settings",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "e7f55c2278851b23dae2d7c7c2398233e3ee61a1da0df6b7d94a06d44348a2cf",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in translator subagent context; left null rather than guessed."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev independent read-only audit; conversation 66bdbaba-7635-4951-83bf-7240ee5ed866; distinct from translator fad77821-5626-4bc4-b570-4bbcdc522d78 and source author at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in auditor subagent context; left null rather than guessed.",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "audited_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
+      ],
+      "head": "6b416f5d41153faa0ffbe566d453bdc9ef5f58e0",
+      "references": {
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "82292dc8d13fcc93dc752457719264aed3cc20bb65ecfaba0f0e5a31f4cb40d5"
+      },
+      "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): डिफ़ॉल्ट 1 & natural corpus 'अपने-आप कंप्रेस होती हैं' (90c), Latin digits, nukta & danda preserved, glossary ट्रांसक्रिप्ट/सत्र, NFC clean."
     }
   ]
 }
