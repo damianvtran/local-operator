@@ -11,12 +11,13 @@ this cannot defend against rollback of the entire database.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import struct
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, replace
 from enum import Enum
 
 from cryptography.exceptions import InvalidTag
@@ -143,8 +144,97 @@ def _write(db: sqlite3.Connection, master: bytes, ledger: _Ledger, anchor: bytes
     _write_meta_blob(db, _META, nonce + sealed)
 
 
+# A claim can be irrevocable before its HTTP reply is received. Keep only the
+# retry material here, never in the Bridge DB or in a retrievable secret row.
+# A separately domain-separated seal lets the receipt format stay unchanged.
+_CLAIMS = "inbox_claims_v1"
+_CLAIM_DOMAIN = b"local-operator/secret-store/inbox-claims/v1"
+
+
+@dataclass(frozen=True, repr=False)
+class _Claim:
+    recipient: bytes
+    transfer: bytes
+    message: bytes
+    binding: bytes
+    nonce: bytes
+    key: bytes
+    admit: bytes
+
+    @property
+    def index(self) -> tuple[bytes, bytes]:
+        return self.recipient, self.transfer
+
+
+_Claims = dict[tuple[bytes, bytes], _Claim]
+
+
+def _claims(db: sqlite3.Connection, master: bytes) -> _Claims:
+    row = db.execute("SELECT v FROM meta WHERE k = ?", (_CLAIMS,)).fetchone()
+    if row is None:
+        return {}
+    try:
+        raw = row[0]
+        data = AESGCM(_hkdf(master, _CLAIM_DOMAIN)).decrypt(
+            raw[:NONCE_BYTES], raw[NONCE_BYTES:], _CLAIM_DOMAIN
+        )
+        claims: _Claims = {}
+        for fields in json.loads(data):
+            claim = _Claim(*(bytes.fromhex(f) for f in fields))
+            if claim.index in claims:
+                raise ValueError
+            claims[claim.index] = claim
+        return claims
+    except (InvalidTag, ValueError, TypeError):
+        raise SecretCorrupt("invalid_inbox_claims") from None
+
+
+def _write_claims(db: sqlite3.Connection, master: bytes, claims: _Claims) -> None:
+    data = json.dumps([[f.hex() for f in astuple(c)] for c in claims.values()]).encode()
+    nonce = os.urandom(NONCE_BYTES)
+    sealed = AESGCM(_hkdf(master, _CLAIM_DOMAIN)).encrypt(nonce, data, _CLAIM_DOMAIN)
+    _enable_inbox_schema(db)
+    _write_meta_blob(db, _CLAIMS, nonce + sealed)
+
+
+def _enqueue(store: SecretStore, candidate: _Claim) -> _Claim | ReceiptBinding:
+    """First writer pins the return key. The connector owns the durable feed ref."""
+    with store._write_transaction() as db:
+        master = store._master_key
+        ledger = _read(db, master)
+        claims = _claims(db, master)
+        # A local name conflict is already knowable before Authority's
+        # irrevocable claim. _save rechecks under the insert transaction.
+        if candidate.index not in ledger:
+            _recover(db, store, ledger, ReceiptBinding(*candidate.index, bytes(32)))
+        previous = claims.get(candidate.index)
+        if previous is not None:
+            if previous.message != candidate.message or previous.binding != candidate.binding:
+                raise SecretExists("inbox_route_conflict")
+            if entry := ledger.get(candidate.index):
+                return entry.binding
+            if not previous.key:
+                raise SecretCorrupt("missing_inbox_receipt")
+            return previous
+        if candidate.index in ledger or any(
+            c.message == candidate.message for c in claims.values()
+        ):
+            raise SecretExists("inbox_route_conflict")
+        claims[candidate.index] = candidate
+        _write_claims(db, master, claims)
+        return candidate
+
+
 def rotate_receipts(db: sqlite3.Connection, old: bytes, new: bytes) -> None:
     """Preserve the journal under rekey; never initialize over a damaged seal."""
+    try:
+        claims = _claims(db, old)
+    except SecretCorrupt:
+        # As with damaged receipts, never replace a corrupt claim queue with
+        # an empty one or prevent emergency rekey of healthy records.
+        claims = {}
+    if claims:
+        _write_claims(db, new, claims)
     try:
         ledger = _read(db, old)
     except SecretCorrupt:
@@ -220,6 +310,12 @@ def _save(
             return prior
         record = store._insert(binding._name(), value, description="", role="agent", transaction=db)
         _change(db, store, ledger, _Entry(binding, record.record_id, released))
+        claims = _claims(db, store._master_key)
+        if claim := claims.get(binding.key):
+            # The receipt is now the recovery witness. Retire the return key in
+            # the same commit, even if the caller never sees this result.
+            claims[binding.key] = replace(claim, key=b"", nonce=b"", admit=b"")
+            _write_claims(db, store._master_key, claims)
     return ReceiptState.SAVED
 
 

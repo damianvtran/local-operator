@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from local_operator.team_bridge.client import RosterReadBinding, TeamBridgeClient
 from local_operator.team_bridge.types import OwnerSnapshot
@@ -23,7 +23,6 @@ from .transfer_wire import (
     REQUESTS,
     Delivery,
     Party,
-    Route,
     TransferError,
     Verifier,
     digest,
@@ -95,6 +94,13 @@ def _response(raw: bytes, fields: str, *, authority: bool) -> dict[str, Any]:
             row[name] = crypto.b64url_decode_strict(row[name])
         scalar(field, row[name])
     return row
+
+
+class _Message(Protocol):
+    @property
+    def conversation_id(self) -> str: ...
+    @property
+    def message_id(self) -> str: ...
 
 
 class TransferClient:
@@ -179,7 +185,7 @@ class TransferClient:
         encode(request, body)
         return await self._post("bridge/" + verb, body, response, authority=False)
 
-    async def delivery(self, actor: Party, route: Route) -> Delivery:
+    async def delivery(self, actor: Party, route: _Message) -> Delivery:
         """Untrusted input. Call Verifier.verify_delivery BEFORE generating a claim."""
         return Delivery(
             **await self.bridge(
