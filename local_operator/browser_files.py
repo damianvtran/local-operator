@@ -2287,8 +2287,13 @@ def _collect_strings(value: Any, out: list[str]) -> None:
             _collect_strings(item, out)
 
 
-def _open_project_browser_refs(root: Path) -> tuple[set[str], list[str]] | None:
-    """Return ``(resolved_paths, raw_substrings)`` referenced by open projects.
+def _open_project_browser_refs(root: Path) -> tuple[set[str], list[str], set[str]] | None:
+    """Return ``(resolved_paths, raw_substrings, session_components)`` for open projects.
+
+    Protects both literal browser artifact paths mentioned anywhere in open
+    project JSON AND every download/recording directory owned by linked
+    ``sessions`` or ``coordination_sessions`` (matched via
+    ``_safe_component(sid[:8])``).
 
     Fail-closed: returns ``None`` if ``projects/`` exists and any project JSON
     file cannot be read or parsed so a transient read fault never allows an
@@ -2302,12 +2307,13 @@ def _open_project_browser_refs(root: Path) -> tuple[set[str], list[str]] | None:
             if e.name.endswith(".json") and e.is_file(follow_symlinks=False)
         ]
     except FileNotFoundError:
-        return set(), []
+        return set(), [], set()
     except OSError:
         return None
 
     resolved_refs: set[str] = set()
     substrings: list[str] = []
+    session_components: set[str] = set()
     for entry in entries:
         try:
             payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
@@ -2318,6 +2324,12 @@ def _open_project_browser_refs(root: Path) -> tuple[set[str], list[str]] | None:
         status = payload.get("status")
         if isinstance(status, str) and status.strip().lower() in _PROJECT_CLOSED_STATUSES:
             continue
+        for key in ("sessions", "coordination_sessions"):
+            linked = payload.get(key)
+            if isinstance(linked, list):
+                for sid in linked:
+                    if isinstance(sid, str) and sid:
+                        session_components.add(_safe_component(sid[:8]))
         texts: list[str] = []
         _collect_strings(payload, texts)
         for text in texts:
@@ -2328,7 +2340,42 @@ def _open_project_browser_refs(root: Path) -> tuple[set[str], list[str]] | None:
                     resolved_refs.add(str(Path(text).resolve()))
                 except OSError:
                     pass
-    return resolved_refs, substrings
+    return resolved_refs, substrings, session_components
+
+
+def _matches_open_project_session_dir(
+    path: Path,
+    root: Path,
+    session_components: set[str],
+) -> bool:
+    """True if ``path`` sits inside an open project session's browser dir prefix."""
+    if not session_components:
+        return False
+    rec_root = recordings_root(root)
+    try:
+        rel_rec = path.relative_to(rec_root)
+    except ValueError:
+        rel_rec = None
+    if rel_rec is not None and len(rel_rec.parts) >= 2:
+        if rel_rec.parts[0] in session_components:
+            return True
+
+    dl_root = downloads_root(root)
+    try:
+        rel_dl = path.relative_to(dl_root)
+    except ValueError:
+        rel_dl = None
+    if rel_dl is not None and len(rel_dl.parts) >= 2:
+        top_dir = rel_dl.parts[0]
+        for component in session_components:
+            suffix = f"-{component}"
+            if top_dir.endswith(suffix) and len(top_dir) > len(suffix):
+                return True
+            mid = f"-{component}-"
+            prefix, sep, tail = top_dir.rpartition(mid)
+            if sep and prefix and tail.isdigit():
+                return True
+    return False
 
 
 def _is_referenced_by_open_project(
@@ -2336,7 +2383,10 @@ def _is_referenced_by_open_project(
     root: Path,
     resolved_refs: set[str],
     substrings: list[str],
+    session_components: set[str] | None = None,
 ) -> bool:
+    if session_components and _matches_open_project_session_dir(path, root, session_components):
+        return True
     if not resolved_refs and not substrings:
         return False
     try:
@@ -2404,7 +2454,7 @@ def sweep_browser_artifacts(
     project_refs = _open_project_browser_refs(root)
     if project_refs is None:
         return BrowserSweepResult()
-    resolved_refs, substrings = project_refs
+    resolved_refs, substrings, session_components = project_refs
 
     age_cutoff = moment - max(0, max_age_days) * 86400.0
     recent_cutoff = moment - max(0.0, recent_grace_s)
@@ -2431,7 +2481,9 @@ def sweep_browser_artifacts(
             if st.st_mtime >= recent_cutoff:
                 skipped_recent += 1
                 continue
-            if _is_referenced_by_open_project(path, root, resolved_refs, substrings):
+            if _is_referenced_by_open_project(
+                path, root, resolved_refs, substrings, session_components
+            ):
                 skipped_project += 1
                 continue
             eligible.append((st.st_mtime_ns, st.st_mtime, st.st_size, path))

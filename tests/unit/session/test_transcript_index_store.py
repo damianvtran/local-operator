@@ -598,8 +598,10 @@ def test_snapshot_compression_roundtrip_and_legacy_snapshot_cleanup(tmp_path):
 
 
 def test_evict_transcript_index_cache_enforces_lru_and_skips_active_build_lock(tmp_path):
-    """512 MiB LRU eviction drops oldest idle sessions first and skips locked sessions."""
-    import fcntl
+    """512 MiB LRU eviction drops oldest idle sessions first, holds build/publish
+    locks while unlinking, skips locked sessions, and never unlinks lock files."""
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes.lock import _try_lock, _unlock
 
     index_dir = ti._index_dir(tmp_path)
     index_dir.mkdir(parents=True, exist_ok=True)
@@ -608,12 +610,13 @@ def test_evict_transcript_index_cache_enforces_lru_and_skips_active_build_lock(t
 
     now = 1_750_000_000.0
     specs = [
-        ("s_oldest_locked", now - 3000, True),
-        ("s_old_idle", now - 2000, False),
-        ("s_mid_idle", now - 1000, False),
-        ("s_newest", now - 10, False),
+        ("s_oldest_locked", now - 4000),
+        ("s_oldest_pub_locked", now - 3000),
+        ("s_old_idle", now - 2000),
+        ("s_mid_idle", now - 1000),
+        ("s_newest", now - 10),
     ]
-    for sid, mtime, _locked in specs:
+    for sid, mtime in specs:
         head = index_dir / f"{sid}.json"
         snap = index_dir / f"{sid}.snap.{'a' * 32}.snapshot.zst"
         head.write_bytes(b"h" * 100)
@@ -626,21 +629,35 @@ def test_evict_transcript_index_cache_enforces_lru_and_skips_active_build_lock(t
         rm_file.write_bytes(b"r" * 400)
         os.utime(rm_file, (mtime, mtime))
 
-    # Hold an active .build.lock on s_oldest_locked.
-    lock_file = index_dir / "s_oldest_locked.build.lock"
-    with lock_file.open("wb") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # Hold an active .build.lock on s_oldest_locked AND an active .publish.lock
+    # on s_oldest_pub_locked.
+    build_lock = index_dir / "s_oldest_locked.build.lock"
+    pub_lock = index_dir / "s_oldest_pub_locked.publish.lock"
+    bfd = os.open(build_lock, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+    pfd = os.open(pub_lock, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+    try:
+        assert _try_lock(bfd)
+        assert _try_lock(pfd)
         try:
-            # Each session holds 1,000 bytes (4,000 total). Budget 2,200 -> evict 2 idle oldest
-            # (s_old_idle, s_mid_idle) while preserving s_oldest_locked and s_newest!
-            removed = ti.evict_transcript_index_cache(tmp_path, max_bytes=2200)
+            # Each session holds 1,000 bytes (5,000 total). Budget 3,200 -> evict 2 idle
+            # oldest (s_old_idle, s_mid_idle) while preserving both locked sessions and s_newest!
+            removed = ti.evict_transcript_index_cache(tmp_path, max_bytes=3200)
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            _unlock(pfd)
+            _unlock(bfd)
+    finally:
+        os.close(pfd)
+        os.close(bfd)
 
     assert removed == 6
-    assert (index_dir / "s_oldest_locked.json").exists(), "locked session must be skipped"
+    assert (index_dir / "s_oldest_locked.json").exists(), "build-locked session must be skipped"
+    assert (
+        index_dir / "s_oldest_pub_locked.json"
+    ).exists(), "publish-locked session must be skipped"
     assert (index_dir / "s_newest.json").exists(), "newest session must remain under cap"
     assert not (index_dir / "s_old_idle.json").exists()
     assert not (rm_dir / "s_old_idle" / "abc.sqlite").exists()
     assert not (index_dir / "s_mid_idle.json").exists()
     assert (rm_dir / "s_old_idle").is_dir(), "eviction must leave directories in place"
+    assert (index_dir / "s_old_idle.build.lock").exists(), "lock files must never be unlinked"
+    assert (index_dir / "s_old_idle.publish.lock").exists(), "lock files must never be unlinked"

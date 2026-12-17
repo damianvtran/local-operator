@@ -7,8 +7,9 @@ breaking open file descriptors or touching active sessions:
 
 * **Launchd logs** (``logs/wake-supervisor.log``, ``logs/mobile.log``,
   ``logs/network.log``): copytruncate at 10 MiB — archive the last 2 MiB tail
-  to ``<name>.1.{zst,gz}`` atomically, then ``os.truncate(path, 0)`` so open
-  launchd ``StandardOutPath`` FDs keep appending cleanly at offset 0.
+  to ``<name>.1.{zst,gz}`` atomically, then ``os.ftruncate(fd, 0)`` on the same
+  ``O_NOFOLLOW`` descriptor so open launchd ``StandardOutPath`` FDs keep
+  appending cleanly at offset 0 without a symlink TOCTOU window.
 * **Exec logs** (``logs/exec-*.log``): sweep regular files older than 14 days
   (skipping files modified within 24 hours or belonging to a live/unknowable
   PID from ``exec-jobs.jsonl`` or the filename).
@@ -60,12 +61,18 @@ LAUNCHD_LOG_TAIL_BYTES = 2 * 1024 * 1024
 EXEC_LOG_MAX_AGE_DAYS = 14
 EXEC_LOG_RECENT_GRACE_S = 24 * 3600.0
 _EXEC_LOG_RE = re.compile(r"^exec-.+\.log$")
-_EXEC_LOG_PID_RE = re.compile(r"^exec-(?:pid-)?(\d+)(?:[-.].*)?\.log$")
+#: Match explicit PID-named exec logs (``exec-pid-<pid>[-...].log`` or bare
+#: ``exec-<1..7 digits>.log``) without colliding with ISO timestamp prefixes
+#: such as ``exec-20261213-011016-<slug>-<id>.log``.
+_EXEC_LOG_PID_RE = re.compile(r"^exec-(?:pid-(\d+)(?:[-.].*)?|(\d{1,7}))\.log$")
 
 #: Bounds for ``sessions/.cleanup-log.jsonl`` and ``sessions/.compression-log.jsonl``.
+#: The coordinating cross-process lock lives directly under ``<config_dir>/``
+#: (never inside ``sessions/``) so ``sessions/`` never accumulates lock files.
 SESSION_LOG_MAX_BYTES = 10 * 1024 * 1024
 SESSION_LOG_KEEP_LINES = 1000
-_SESSION_LOG_ROTATE_LOCK = ".log-rotate.lock"
+SESSION_LOG_LOCK_NAME = ".session-logs.lock"
+SESSION_LOG_LOCK_TIMEOUT_S = 10.0
 
 #: Retention bound for ``<config_dir>/backups/`` (newest 1 per prefix always kept).
 BACKUPS_DIRNAME = "backups"
@@ -186,29 +193,86 @@ def _atomic_write_bytes_durable(target: Path, data: bytes, *, mode: int = 0o600)
 @contextmanager
 def _try_flock(lock_path: Path) -> Iterator[bool]:
     """Acquire a non-blocking cross-process advisory lock, yielding True if held."""
-    try:
-        import fcntl as _fcntl
-    except ImportError:  # pragma: no cover - Windows only
-        yield True
-        return
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes.lock import _try_lock, _unlock
+
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
     except OSError:
         yield False
         return
     acquired = False
     try:
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            acquired = True
+            acquired = _try_lock(fd)
         except OSError:
             acquired = False
         yield acquired
     finally:
         if acquired:
             try:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
+                _unlock(fd)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@contextmanager
+def session_log_lock(
+    config_dir: str | Path,
+    *,
+    blocking: bool,
+    timeout_s: float = SESSION_LOG_LOCK_TIMEOUT_S,
+) -> Iterator[bool]:
+    """Coordinate ``sessions/.cleanup-log.jsonl`` / ``.compression-log.jsonl`` across processes.
+
+    Lives at ``<config_dir>/.session-logs.lock`` (never inside ``sessions/``).
+    Receipt appenders (``cleanup._append_cleanup_log`` and
+    ``compression._append_log``) acquire with ``blocking=True`` (bounded
+    non-blocking retry so worker threads never park inside kernel ``flock``),
+    while :func:`rotate_session_jsonl_logs` acquires with ``blocking=False`` so
+    background rotation skips cleanly whenever a durable receipt write is active.
+    """
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes.lock import _try_lock, _unlock
+
+    lock_path = Path(config_dir) / SESSION_LOG_LOCK_NAME
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+    except OSError:
+        yield False
+        return
+    acquired = False
+    try:
+        if not blocking:
+            try:
+                acquired = _try_lock(fd)
+            except OSError:
+                acquired = False
+        else:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            sleep_s = 0.01
+            while True:
+                try:
+                    if _try_lock(fd):
+                        acquired = True
+                        break
+                except OSError:
+                    acquired = False
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 1.5, 0.05)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                _unlock(fd)
             except OSError:
                 pass
         try:
@@ -227,12 +291,16 @@ def copytruncate_launchd_logs(
     """Copytruncate oversized launchd stdout logs without breaking open FDs.
 
     For each regular log in ``<config_dir>/logs/<name>`` larger than
-    ``max_bytes`` (default 10 MiB), copies the final ``tail_bytes`` (default
-    2 MiB) into a compressed ``<name>.1.{zst,gz}`` archive atomically and then
-    calls ``os.truncate(path, 0)``. Never unlinks or replaces the active log
-    file, so daemons appending through launchd ``StandardOutPath`` FDs keep
-    writing at offset 0.
+    ``max_bytes`` (default 10 MiB), opens it once with ``O_RDWR | O_NOFOLLOW``,
+    verifies ``S_ISREG`` via ``fstat``, copies the final ``tail_bytes``
+    (default 2 MiB) into a compressed ``<name>.1.{zst,gz}`` archive atomically,
+    and truncates the SAME open descriptor via ``os.ftruncate(fd, 0)``. Never
+    unlinks or replaces the active log file, so daemons appending through
+    launchd ``StandardOutPath`` FDs keep writing at offset 0 and no symlink
+    TOCTOU window exists between reading and truncating.
     """
+    from local_operator.procstate import O_BINARY
+
     logs_dir = Path(config_dir) / "logs"
     if not logs_dir.is_dir():
         return 0
@@ -247,39 +315,36 @@ def copytruncate_launchd_logs(
         if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
             continue
         try:
-            rfd = os.open(path, os.O_RDONLY | nofollow)
+            fd = os.open(path, os.O_RDWR | nofollow | O_BINARY)
         except OSError:
             continue
         try:
-            fst = os.fstat(rfd)
+            fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode) or fst.st_size <= max_bytes:
                 continue
             read_len = max(0, min(fst.st_size, tail_bytes))
             start_offset = max(0, fst.st_size - read_len)
             if start_offset:
-                os.lseek(rfd, start_offset, os.SEEK_SET)
+                os.lseek(fd, start_offset, os.SEEK_SET)
             chunks: list[bytes] = []
             remaining = read_len
             while remaining > 0:
-                piece = os.read(rfd, min(remaining, 256 * 1024))
+                piece = os.read(fd, min(remaining, 256 * 1024))
                 if not piece:
                     break
                 chunks.append(piece)
                 remaining -= len(piece)
             tail_data = b"".join(chunks)
-        except OSError:
-            continue
-        finally:
-            os.close(rfd)
 
-        archive = logs_dir / f"{name}.1{_archive_ext()}"
-        try:
+            archive = logs_dir / f"{name}.1{_archive_ext()}"
             _atomic_write_compressed(archive, tail_data, mode=0o600)
-            os.truncate(path, 0)
+            os.ftruncate(fd, 0)
             rotated += 1
         except OSError:
             logger.debug("storage_hygiene: copytruncate failed for %s", path, exc_info=True)
             continue
+        finally:
+            os.close(fd)
     return rotated
 
 
@@ -361,7 +426,8 @@ def sweep_exec_logs(
             continue
         pid_match = _EXEC_LOG_PID_RE.fullmatch(entry.name)
         if pid_match is not None:
-            pid_val = int(pid_match.group(1))
+            pid_str = pid_match.group(1) or pid_match.group(2)
+            pid_val = int(pid_str)
             if pid_val > 0 and pid_liveness(pid_val) is not False:
                 continue
         path = Path(entry.path)
@@ -386,38 +452,48 @@ def rotate_session_jsonl_logs(
     """Rotate ``sessions/.cleanup-log.jsonl`` and ``.compression-log.jsonl`` over ``max_bytes``.
 
     Archives older lines into ``<name>.1.{zst,gz}`` and atomically replaces the
-    active file with the newest ``keep_lines`` (fsync'd before replace). Uses a
-    non-blocking rotation lock and respects ``.delegated-sweep.lock`` when
-    rotating ``.cleanup-log.jsonl`` so concurrent sweeps never lose receipts.
+    active file with the newest ``keep_lines`` (fsync'd before replace). Uses
+    non-blocking locks exclusively under ``<config_dir>/`` (never inside
+    ``sessions/``): ``<config_dir>/.delegated-retention.lock``
+    (``delegated_retention.SWEEP_LOCK_NAME``) for ``.cleanup-log.jsonl`` and
+    ``<config_dir>/.session-logs.lock`` (shared with ``cleanup._append_cleanup_log``
+    and ``compression._append_log``) so concurrent sweeps and receipt writes
+    never lose durable records across ``os.replace``.
     """
     from local_operator.session.cleanup import CLEANUP_LOG_NAME
     from local_operator.session.compression import COMPRESSION_LOG_NAME
     from local_operator.session.delegated_retention import SWEEP_LOCK_NAME
 
-    sessions_dir = Path(config_dir) / "sessions"
+    root = Path(config_dir)
+    sessions_dir = root / "sessions"
     if not sessions_dir.is_dir():
         return 0
 
     rotated = 0
-    with _try_flock(sessions_dir / _SESSION_LOG_ROTATE_LOCK) as lock_ok:
-        if not lock_ok:
-            return 0
-        for log_name in (CLEANUP_LOG_NAME, COMPRESSION_LOG_NAME):
-            path = sessions_dir / log_name
-            try:
-                st = os.lstat(path)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
-                continue
+    for log_name in (CLEANUP_LOG_NAME, COMPRESSION_LOG_NAME):
+        path = sessions_dir / log_name
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+            continue
 
-            if log_name == CLEANUP_LOG_NAME:
-                with _try_flock(sessions_dir / SWEEP_LOCK_NAME) as sweep_free:
-                    if not sweep_free:
+        if log_name == CLEANUP_LOG_NAME:
+            # Lock order matches delegated_retention (SWEEP_LOCK_NAME -> SESSION_LOG_LOCK_NAME)
+            # and both attempts are non-blocking so rotation skips cleanly when busy.
+            with _try_flock(root / SWEEP_LOCK_NAME) as sweep_free:
+                if not sweep_free:
+                    continue
+                with session_log_lock(root, blocking=False) as log_free:
+                    if not log_free:
                         continue
                     if _rotate_one_jsonl(path, max_bytes=max_bytes, keep_lines=keep_lines):
                         rotated += 1
-            else:
+        else:
+            with session_log_lock(root, blocking=False) as log_free:
+                if not log_free:
+                    continue
                 if _rotate_one_jsonl(path, max_bytes=max_bytes, keep_lines=keep_lines):
                     rotated += 1
     return rotated
@@ -680,12 +756,15 @@ __all__ = [
     "LAUNCHD_LOG_NAMES",
     "LAUNCHD_LOG_TAIL_BYTES",
     "SESSION_LOG_KEEP_LINES",
+    "SESSION_LOG_LOCK_NAME",
+    "SESSION_LOG_LOCK_TIMEOUT_S",
     "SESSION_LOG_MAX_BYTES",
     "STORAGE_HYGIENE_INTERVAL_S",
     "StorageHygieneResult",
     "copytruncate_launchd_logs",
     "rotate_session_jsonl_logs",
     "run_storage_hygiene",
+    "session_log_lock",
     "sweep_backups",
     "sweep_exec_logs",
 ]

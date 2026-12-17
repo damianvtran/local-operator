@@ -23,6 +23,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets as _secrets
@@ -33,6 +34,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 try:  # PEP 784 — Python 3.14+ stdlib zstd; <3.14 falls back to gzip for writing.
     from compression import zstd as _zstd  # pyright: ignore[reportMissingImports]
@@ -348,16 +351,35 @@ def _choose_archive_path(secrets_dir: Path, cut_ts: float, cut_rowid: int, now_t
     return secrets_dir / f"audit-archive-{ym}-{cut_rowid}-{int(now_ts)}{suffix}"
 
 
+class _AuditChainCorruptError(ValueError):
+    """Raised internally when the archived prefix fails hash-chain verification."""
+
+
 def _write_archive_stream(
     connection: sqlite3.Connection,
     cut_rowid: int,
     secrets_dir: Path,
+    *,
+    expected_anchor: bytes,
+    expected_count: int,
+    expected_h_cut: bytes,
 ) -> Path:
-    """Stream rows ``rowid <= cut_rowid`` into a ``0600`` ``O_EXCL`` temp archive."""
+    """Stream and verify rows ``rowid <= cut_rowid`` into a ``0600`` ``O_EXCL`` temp archive.
+
+    Verifies every row's ``prev_hash`` and recomputed ``chain_hash`` inline from
+    ``expected_anchor`` so checkpoint rotation can never advance
+    ``meta["audit_anchor_hash"]`` over a tampered prefix and launder a broken
+    audit chain into a green one. Fails closed (unlinks temp file and raises
+    :class:`_AuditChainCorruptError`) on any chain break, type corruption, count
+    mismatch, or cutoff hash mismatch.
+    """
     suffix = _archive_suffix()
     tmp_path = secrets_dir / (f".audit-archive.{os.getpid()}.{_secrets.token_hex(6)}{suffix}.tmp")
     fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
+        expected = expected_anchor
+        position = 0
+        last_rowid: int | None = None
         with os.fdopen(fd, "wb") as raw_handle:
             if _zstd is not None:
                 compressor: Any = _zstd.ZstdFile(raw_handle, mode="wb", level=1)
@@ -375,22 +397,59 @@ def _write_archive_stream(
                         break
                     chunk = bytearray()
                     for row in batch:
+                        position += 1
+                        rowid = int(row[0])
+                        entry = _row_to_entry(row[1:])
+                        if entry.prev_hash != expected:
+                            raise _AuditChainCorruptError(
+                                f"audit chain broken at entry {position} (rowid {rowid}): "
+                                "prev_hash mismatch"
+                            )
+                        try:
+                            recomputed = chain_hash(
+                                expected,
+                                canonical_row(
+                                    entry.ts,
+                                    entry.event,
+                                    entry.secret_id,
+                                    entry.session_id,
+                                    entry.pid,
+                                    entry.exe,
+                                    entry.outcome,
+                                ),
+                            )
+                        except (TypeError, ValueError, AttributeError) as exc:
+                            raise _AuditChainCorruptError(
+                                f"audit chain broken at entry {position} (rowid {rowid}): "
+                                "corrupt row fields"
+                            ) from exc
+                        if recomputed != entry.hash:
+                            raise _AuditChainCorruptError(
+                                f"audit chain broken at entry {position} (rowid {rowid}): "
+                                "row hash mismatch"
+                            )
+                        expected = entry.hash
+                        last_rowid = rowid
                         record = {
-                            "rowid": row[0],
-                            "ts": row[1],
-                            "event": row[2],
-                            "secret_id": row[3],
-                            "session_id": row[4],
-                            "pid": row[5],
-                            "exe": row[6],
-                            "outcome": row[7],
-                            "prev_hash": bytes(row[8]).hex() if row[8] is not None else "",
-                            "hash": bytes(row[9]).hex() if row[9] is not None else "",
+                            "rowid": rowid,
+                            "ts": entry.ts,
+                            "event": entry.event,
+                            "secret_id": entry.secret_id,
+                            "session_id": entry.session_id,
+                            "pid": entry.pid,
+                            "exe": entry.exe,
+                            "outcome": entry.outcome,
+                            "prev_hash": entry.prev_hash.hex(),
+                            "hash": entry.hash.hex(),
                         }
                         chunk.extend(
                             (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
                         )
                     out.write(chunk)
+            if position != expected_count or last_rowid != cut_rowid or expected != expected_h_cut:
+                raise _AuditChainCorruptError(
+                    "audit prefix changed or failed cutoff hash check during archive export"
+                )
             raw_handle.flush()
             os.fsync(raw_handle.fileno())
     except BaseException:
@@ -491,11 +550,21 @@ def rotate_checkpoint(
     exceed the threshold. Always sweeps archives past ``archive_retention_days``.
     """
     moment = time.time() if now is None else now
-    swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
 
     # Refuse to mutate stores from a newer schema version.
     if _read_meta_int_safe(connection, "schema_version", 1) > 1:
+        swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
         return AuditRotationResult(0, None, False, swept)
+
+    # Validate any existing checkpoint anchor BEFORE sweeping or archiving.
+    # Fail closed on a corrupt anchor so tamper evidence is never masked.
+    has_anchor, anchor_blob = _read_anchor_row(connection)
+    if has_anchor and anchor_blob is None:
+        logger.warning("secrets audit rotation aborted: checkpoint anchor hash in meta is corrupt")
+        return AuditRotationResult(
+            archived_rows=0, archive_path=None, vacuumed=False, swept_archives=0
+        )
+    expected_anchor = anchor_blob if (has_anchor and anchor_blob is not None) else GENESIS
 
     cutoff_ts = moment - max(0, hot_retention_days) * 86400.0
     first_hot = connection.execute(
@@ -507,12 +576,14 @@ def rotate_checkpoint(
         max_row = connection.execute("SELECT MAX(rowid) FROM audit").fetchone()
         cut_limit = int(max_row[0]) if (max_row is not None and max_row[0] is not None) else 0
     if cut_limit <= 0:
+        swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
         return AuditRotationResult(0, None, False, swept)
 
     summary = connection.execute(
         "SELECT COUNT(*), MAX(rowid) FROM audit WHERE rowid <= ?", (cut_limit,)
     ).fetchone()
     if summary is None or not summary[0] or summary[1] is None:
+        swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
         return AuditRotationResult(0, None, False, swept)
     old_count = int(summary[0])
     actual_cut = int(summary[1])
@@ -524,45 +595,95 @@ def rotate_checkpoint(
         except OSError:
             db_size = 0
     if old_count < min_rows and db_size < min_db_bytes:
+        swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
         return AuditRotationResult(0, None, False, swept)
 
     cut_row = connection.execute(
         "SELECT hash, ts FROM audit WHERE rowid = ?", (actual_cut,)
     ).fetchone()
-    if cut_row is None or cut_row[0] is None:
-        return AuditRotationResult(0, None, False, swept)
+    if cut_row is None or cut_row[0] is None or cut_row[1] is None:
+        logger.warning("secrets audit rotation aborted: cutoff row %d is corrupt", actual_cut)
+        return AuditRotationResult(
+            archived_rows=0, archive_path=None, vacuumed=False, swept_archives=0
+        )
     h_cut = bytes(cut_row[0])
     if len(h_cut) != 32:
-        return AuditRotationResult(0, None, False, swept)
-    cut_ts = float(cut_row[1])
+        logger.warning(
+            "secrets audit rotation aborted: cutoff row %d has invalid hash length %d",
+            actual_cut,
+            len(h_cut),
+        )
+        return AuditRotationResult(
+            archived_rows=0, archive_path=None, vacuumed=False, swept_archives=0
+        )
+    try:
+        cut_ts = float(cut_row[1])
+    except (TypeError, ValueError):
+        logger.warning(
+            "secrets audit rotation aborted: cutoff row %d has invalid timestamp", actual_cut
+        )
+        return AuditRotationResult(
+            archived_rows=0, archive_path=None, vacuumed=False, swept_archives=0
+        )
 
-    # Export outside the write lock so multi-million-row compression does not
-    # stall concurrent broker requests; re-verify under BEGIN IMMEDIATE below.
-    tmp_archive = _write_archive_stream(connection, actual_cut, secrets_dir)
+    # Export and verify the entire archived prefix hash chain outside the write
+    # lock so multi-million-row compression does not stall concurrent broker
+    # requests; re-verify anchor/bounds under BEGIN IMMEDIATE below.
+    try:
+        tmp_archive = _write_archive_stream(
+            connection,
+            actual_cut,
+            secrets_dir,
+            expected_anchor=expected_anchor,
+            expected_count=old_count,
+            expected_h_cut=h_cut,
+        )
+    except _AuditChainCorruptError as exc:
+        logger.warning("secrets audit rotation aborted: %s", exc)
+        return AuditRotationResult(
+            archived_rows=0, archive_path=None, vacuumed=False, swept_archives=0
+        )
+
     archive_path = _choose_archive_path(secrets_dir, cut_ts, actual_cut, moment)
     published = False
     try:
         connection.execute("BEGIN IMMEDIATE")
         try:
+            cur_has_anchor, cur_anchor_blob = _read_anchor_row(connection)
             recheck = connection.execute(
-                "SELECT COUNT(*), MAX(rowid) FROM audit WHERE rowid <= ?", (actual_cut,)
+                "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM audit WHERE rowid <= ?",
+                (actual_cut,),
             ).fetchone()
             recheck_hash = connection.execute(
                 "SELECT hash FROM audit WHERE rowid = ?", (actual_cut,)
             ).fetchone()
+            first_prev = (
+                connection.execute(
+                    "SELECT prev_hash FROM audit WHERE rowid = ?", (int(recheck[1]),)
+                ).fetchone()
+                if (recheck is not None and recheck[1] is not None)
+                else None
+            )
             if (
-                recheck is None
+                cur_has_anchor != has_anchor
+                or cur_anchor_blob != anchor_blob
+                or recheck is None
                 or int(recheck[0]) != old_count
-                or recheck[1] is None
-                or int(recheck[1]) != actual_cut
+                or recheck[2] is None
+                or int(recheck[2]) != actual_cut
+                or first_prev is None
+                or first_prev[0] is None
+                or bytes(first_prev[0]) != expected_anchor
                 or recheck_hash is None
                 or recheck_hash[0] is None
                 or bytes(recheck_hash[0]) != h_cut
             ):
-                # Another process already rotated this prefix.
+                # Another process already rotated this prefix or anchor/bounds changed.
                 connection.execute("ROLLBACK")
                 _unlink_regular_file(tmp_archive)
-                return AuditRotationResult(0, None, False, swept)
+                return AuditRotationResult(
+                    archived_rows=0, archive_path=None, vacuumed=False, swept_archives=0
+                )
 
             prev_seq = _read_meta_int_safe(connection, AUDIT_ANCHOR_SEQ_KEY, 0)
             new_seq = prev_seq + old_count
@@ -594,6 +715,7 @@ def rotate_checkpoint(
         min_freelist_ratio=vacuum_min_freelist_ratio,
         min_free_disk_bytes=vacuum_min_free_disk_bytes,
     )
+    swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
     return AuditRotationResult(old_count, archive_path, vacuumed, swept)
 
 

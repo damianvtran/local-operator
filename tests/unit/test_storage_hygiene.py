@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
-import fcntl
 import gzip
 import json
 import os
 import stat
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from local_operator import storage_hygiene as sh
+from local_operator.procstate import O_BINARY
 from local_operator.session import cold_metadata, open_trace, prefix_cache
-from local_operator.session.cleanup import CLEANUP_LOG_NAME
-from local_operator.session.compression import COMPRESSION_LOG_NAME
+from local_operator.session.cleanup import CLEANUP_LOG_NAME, _append_cleanup_log
+from local_operator.session.compression import COMPRESSION_LOG_NAME, _append_log
 from local_operator.session.delegated_retention import SWEEP_LOCK_NAME
+from local_operator.wakes.lock import _try_lock, _unlock
+
+
+@contextmanager
+def _hold_lock(path: Path) -> Iterator[None]:
+    """Hold a cross-platform advisory lock on ``path`` for test verification."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+    try:
+        assert _try_lock(fd), f"expected lock on {path} to be free"
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _decompress_archive(path: Path) -> bytes:
@@ -60,6 +80,21 @@ def test_copytruncate_launchd_logs_preserves_open_append_fd(tmp_path: Path) -> N
     assert log_path.read_bytes() == b"AFTER_TRUNCATE_OK\n"
 
 
+def test_copytruncate_launchd_logs_skips_symlinks(tmp_path: Path) -> None:
+    """Copytruncate must refuse symlinks (O_NOFOLLOW + ftruncate on same FD)."""
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    victim = tmp_path / "outside-victim.txt"
+    victim.write_bytes(b"V" * 2048)
+    symlink_log = logs_dir / "wake-supervisor.log"
+    symlink_log.symlink_to(victim)
+
+    rotated = sh.copytruncate_launchd_logs(tmp_path, max_bytes=1000, tail_bytes=200)
+    assert rotated == 0
+    assert victim.read_bytes() == b"V" * 2048
+    assert not list(logs_dir.glob("wake-supervisor.log.1.*"))
+
+
 def test_open_trace_sweep_rotates_oversized_legacy_jsonl_and_prunes_old_backups(
     tmp_path: Path,
 ) -> None:
@@ -99,16 +134,22 @@ def test_sweep_exec_logs_respects_14d_ttl_24h_grace_and_live_pids(tmp_path: Path
     dead_pid = 999_999_999
 
     old_dead = logs_dir / "exec-dead-job.log"
+    old_iso_date = logs_dir / "exec-20261213-011016-pytest-dead.log"
+    old_iso_colliding_pid = logs_dir / f"exec-{live_pid}-12-13-dead.log"
     old_live_job = logs_dir / "exec-live-job.log"
     old_live_pid_name = logs_dir / f"exec-{live_pid}.log"
+    old_live_pid_prefixed = logs_dir / f"exec-pid-{live_pid}-worker.log"
     recent_log = logs_dir / "exec-recent.log"
     within_14d = logs_dir / "exec-week-old.log"
     non_exec = logs_dir / "local-operator.log"
 
     for p, age_s in (
         (old_dead, 20 * 86400.0),
+        (old_iso_date, 20 * 86400.0),
+        (old_iso_colliding_pid, 20 * 86400.0),
         (old_live_job, 20 * 86400.0),
         (old_live_pid_name, 20 * 86400.0),
+        (old_live_pid_prefixed, 20 * 86400.0),
         (recent_log, 3600.0),
         (within_14d, 7 * 86400.0),
         (non_exec, 60 * 86400.0),
@@ -126,10 +167,13 @@ def test_sweep_exec_logs_respects_14d_ttl_24h_grace_and_live_pids(tmp_path: Path
     )
 
     removed = sh.sweep_exec_logs(tmp_path, now=now, max_age_days=14)
-    assert removed == 1
+    assert removed == 3
     assert not old_dead.exists()
+    assert not old_iso_date.exists()
+    assert not old_iso_colliding_pid.exists()
     assert old_live_job.exists()
     assert old_live_pid_name.exists()
+    assert old_live_pid_prefixed.exists()
     assert recent_log.exists()
     assert within_14d.exists()
     assert non_exec.exists()
@@ -175,7 +219,8 @@ def test_rotate_session_jsonl_logs_archives_older_lines_and_respects_sweep_lock(
     tmp_path: Path,
 ) -> None:
     """Rotating .cleanup-log.jsonl / .compression-log.jsonl archives older lines
-    into .1.{zst,gz}, keeps newest N lines active, and skips when sweep lock is held."""
+    into .1.{zst,gz}, keeps newest N lines active, places zero .lock files inside
+    sessions/, and respects both config_dir/SWEEP_LOCK_NAME and SESSION_LOG_LOCK_NAME."""
     sessions = tmp_path / "sessions"
     sessions.mkdir(parents=True)
     cleanup_log = sessions / CLEANUP_LOG_NAME
@@ -185,22 +230,27 @@ def test_rotate_session_jsonl_logs_archives_older_lines_and_respects_sweep_lock(
     cleanup_log.write_text("".join(lines), encoding="utf-8")
     comp_log.write_text("".join(lines), encoding="utf-8")
 
-    # Hold .delegated-sweep.lock -> .cleanup-log.jsonl is skipped while
+    # 1. Hold shared SESSION_LOG_LOCK_NAME -> rotation skips BOTH logs cleanly.
+    with _hold_lock(tmp_path / sh.SESSION_LOG_LOCK_NAME):
+        rotated_busy = sh.rotate_session_jsonl_logs(tmp_path, max_bytes=500, keep_lines=10)
+    assert rotated_busy == 0
+    assert len(cleanup_log.read_text(encoding="utf-8").splitlines()) == 60
+    assert len(comp_log.read_text(encoding="utf-8").splitlines()) == 60
+    assert [p.name for p in sessions.iterdir() if p.name.endswith(".lock")] == []
+
+    # 2. Hold REAL config_dir / SWEEP_LOCK_NAME -> .cleanup-log.jsonl is skipped while
     # .compression-log.jsonl rotates normally.
-    sweep_lock = sessions / SWEEP_LOCK_NAME
-    with sweep_lock.open("wb") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            rotated = sh.rotate_session_jsonl_logs(tmp_path, max_bytes=500, keep_lines=10)
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with _hold_lock(tmp_path / SWEEP_LOCK_NAME):
+        rotated = sh.rotate_session_jsonl_logs(tmp_path, max_bytes=500, keep_lines=10)
     assert rotated == 1
     assert len(cleanup_log.read_text(encoding="utf-8").splitlines()) == 60
     assert len(comp_log.read_text(encoding="utf-8").splitlines()) == 10
+    assert [p.name for p in sessions.iterdir() if p.name.endswith(".lock")] == []
 
-    # Release lock -> .cleanup-log.jsonl now rotates cleanly!
+    # 3. Release sweep lock -> .cleanup-log.jsonl now rotates cleanly!
     rotated2 = sh.rotate_session_jsonl_logs(tmp_path, max_bytes=500, keep_lines=10)
     assert rotated2 == 1
+    assert [p.name for p in sessions.iterdir() if p.name.endswith(".lock")] == []
     active_lines = cleanup_log.read_text(encoding="utf-8").splitlines()
     assert len(active_lines) == 10
     assert json.loads(active_lines[0])["i"] == 50
@@ -212,6 +262,57 @@ def test_rotate_session_jsonl_logs_archives_older_lines_and_respects_sweep_lock(
     assert len(archived_lines) == 50
     assert json.loads(archived_lines[0])["i"] == 0
     assert json.loads(archived_lines[-1])["i"] == 49
+
+
+def test_session_log_appends_serialize_with_rotation_and_preserve_receipts(
+    tmp_path: Path,
+) -> None:
+    """_append_cleanup_log and _append_log serialize on config_dir/.session-logs.lock
+    so durable receipts wait through a rotation and are never lost across os.replace."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(parents=True)
+    cleanup_log = sessions / CLEANUP_LOG_NAME
+    comp_log = sessions / COMPRESSION_LOG_NAME
+
+    seed = "".join(json.dumps({"seed": i, "pad": "x" * 40}) + "\n" for i in range(40))
+    cleanup_log.write_text(seed, encoding="utf-8")
+    comp_log.write_text(seed, encoding="utf-8")
+
+    # Hold SESSION_LOG_LOCK_NAME in the main thread while a background thread calls
+    # _append_cleanup_log and _append_log; simulate rotation finishing before release.
+    cleanup_started = threading.Event()
+    cleanup_done = threading.Event()
+    results: list[bool] = []
+
+    def _writer() -> None:
+        cleanup_started.set()
+        results.append(_append_cleanup_log(sessions, {"receipt": "cleanup-durable"}))
+        results.append(_append_log(sessions, {"receipt": "compression-durable"}))
+        cleanup_done.set()
+
+    with _hold_lock(tmp_path / sh.SESSION_LOG_LOCK_NAME):
+        t = threading.Thread(target=_writer)
+        t.start()
+        assert cleanup_started.wait(timeout=2.0)
+        # While lock is held, writer MUST wait (not race ahead onto old inode).
+        time.sleep(0.08)
+        assert not cleanup_done.is_set()
+        # Rotate directly while holding the same lock (simulating active rotation).
+        assert sh._rotate_one_jsonl(cleanup_log, max_bytes=500, keep_lines=10)
+        assert sh._rotate_one_jsonl(comp_log, max_bytes=500, keep_lines=10)
+
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert results == [True, True]
+
+    # Both durable receipts landed in the NEW post-rotation files!
+    cleanup_rows = [
+        json.loads(line) for line in cleanup_log.read_text(encoding="utf-8").splitlines()
+    ]
+    comp_rows = [json.loads(line) for line in comp_log.read_text(encoding="utf-8").splitlines()]
+    assert cleanup_rows[-1] == {"receipt": "cleanup-durable"}
+    assert comp_rows[-1] == {"receipt": "compression-durable"}
+    assert [p.name for p in sessions.iterdir() if p.name.endswith(".lock")] == []
 
 
 def test_prefix_cache_and_cold_replay_lru_eviction(tmp_path: Path) -> None:

@@ -1948,9 +1948,10 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "directory, never an entry inside a session directory",
     ),
     "local_operator/storage_hygiene.py": (
-        3,
-        "``backups`` (top-level ``<config_dir>/backups/``) and "
-        "``storage-hygiene.lock`` / ``storage-hygiene.json`` (under ``<config_dir>/run/``) "
+        4,
+        "``backups`` (top-level ``<config_dir>/backups/``), "
+        "``storage-hygiene.lock`` / ``storage-hygiene.json`` (under ``<config_dir>/run/``), "
+        "and ``.session-logs.lock`` (directly under ``<config_dir>/``, never inside ``sessions/``) "
         "are config-root maintenance paths, never entries of a session directory",
     ),
 }

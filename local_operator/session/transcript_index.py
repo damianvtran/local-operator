@@ -2632,45 +2632,61 @@ def _sweep_missing(config_dir: str | Path) -> None:
             continue
 
 
-def _lock_file_is_busy(lock_path: Path) -> bool:
-    """Best-effort non-blocking check whether a cache lock file is held."""
-    in_proc = _PUBLISH_THREADS.get(str(lock_path))
-    if in_proc is not None:
-        if not in_proc.acquire(blocking=False):
-            return True
-        in_proc.release()
-    if not lock_path.exists():
-        return False
+@contextmanager
+def _try_evict_lock(lock_path: Path) -> Iterator[bool]:
+    """Acquire ``lock_path`` non-blocking (in-process + cross-process), yielding True if held."""
+    from local_operator.procstate import O_BINARY
+    from local_operator.wakes.lock import _try_lock, _unlock
+
+    tlock = _PUBLISH_THREADS.setdefault(str(lock_path), threading.Lock())
+    if not tlock.acquire(blocking=False):
+        yield False
+        return
+    fd: int | None = None
+    flocked = False
     try:
-        import fcntl as _fcntl
-    except ImportError:  # pragma: no cover - Windows only
-        return False
-    handle = None
-    try:
-        handle = lock_path.open("r+b")
         try:
-            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_BINARY, 0o600)
+            flocked = _try_lock(fd)
         except OSError:
-            return True
-        _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
-        return False
-    except OSError:
-        return False
+            flocked = False
+        yield flocked
     finally:
-        if handle is not None:
+        if fd is not None:
+            if flocked:
+                try:
+                    _unlock(fd)
+                except OSError:
+                    pass
             try:
-                handle.close()
+                os.close(fd)
             except OSError:
                 pass
+        tlock.release()
 
 
-def _session_index_busy(index_dir: Path, sid: str) -> bool:
-    """True when ``sid`` currently holds a build or publish lock."""
-    return (
-        _lock_file_is_busy(index_dir / f"{sid}.build.lock")
-        or _lock_file_is_busy(index_dir / f"{sid}.publish.lock")
-        or _lock_file_is_busy(index_dir / "read-models" / sid / ".build.lock")
-    )
+@contextmanager
+def _try_hold_session_evict_locks(index_dir: Path, sid: str) -> Iterator[bool]:
+    """Hold a session's build, publish, and read-model locks non-blocking during eviction.
+
+    Acquires in ``build -> publish -> read-model`` order matching :func:`refresh_index`
+    so concurrent writers never race into an active unlink pass, and immediately
+    releases any held lock when another process or thread owns the session.
+    """
+    rm_dir = index_dir / "read-models" / sid
+    with _try_evict_lock(index_dir / f"{sid}.build.lock") as build_ok:
+        if not build_ok:
+            yield False
+            return
+        with _try_evict_lock(index_dir / f"{sid}.publish.lock") as pub_ok:
+            if not pub_ok:
+                yield False
+                return
+            if rm_dir.is_dir():
+                with _try_evict_lock(rm_dir / ".build.lock") as rm_ok:
+                    yield rm_ok
+            else:
+                yield True
 
 
 @dataclass
@@ -2785,28 +2801,31 @@ def evict_transcript_index_cache(
             break
         if exclude_session_id is not None and sid == exclude_session_id:
             continue
-        if _session_index_busy(index_dir, sid):
-            continue
-        evicted_any = False
-        for target in (*bucket.head_files, *bucket.body_files):
-            try:
-                st = os.lstat(target)
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                target.unlink(missing_ok=True)
-                removed += 1
-                evicted_any = True
-            except OSError:
+        with _try_hold_session_evict_locks(index_dir, sid) as held:
+            if not held:
                 continue
-        if evicted_any:
-            grand_total -= bucket.total_bytes
-            key = str(index_path(config_dir, sid))
-            with _PARSED_LOCK:
-                if key in _PARSED:
-                    _PARSED.pop(key, None)
-                    evicted_sz = _PARSED_SIZES.pop(key, 0)
-                    global _PARSED_BYTES
-                    _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_sz)
+            evicted_any = False
+            for target in (*bucket.head_files, *bucket.body_files):
+                if target.name.endswith((".build.lock", ".publish.lock")):
+                    continue
+                try:
+                    st = os.lstat(target)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    target.unlink(missing_ok=True)
+                    removed += 1
+                    evicted_any = True
+                except OSError:
+                    continue
+            if evicted_any:
+                grand_total -= bucket.total_bytes
+                key = str(index_path(config_dir, sid))
+                with _PARSED_LOCK:
+                    if key in _PARSED:
+                        _PARSED.pop(key, None)
+                        evicted_sz = _PARSED_SIZES.pop(key, 0)
+                        global _PARSED_BYTES
+                        _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_sz)
     return removed
 
 

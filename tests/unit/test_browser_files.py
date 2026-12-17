@@ -1610,3 +1610,77 @@ def test_sweep_browser_artifacts_fails_closed_on_unreadable_project_json(tmp_pat
     res = bf.sweep_browser_artifacts(tmp_path, now=now)
     assert res.removed_files == 0
     assert old_dl.exists()
+
+
+def test_sweep_browser_artifacts_protects_open_project_linked_sessions(tmp_path: Path) -> None:
+    """Open projects protect browser downloads/recordings owned by linked sessions
+    and coordination_sessions even without literal file paths in project text."""
+    import json
+
+    now = 1_800_000_000.0
+    age_40d = 40 * 86400.0
+
+    # Open project linked via "sessions": ["projlink-9999-aaaa"] (no literal paths).
+    dl_work_1 = tmp_path / "browser" / "downloads" / "20260101-projlink" / "report.pdf"
+    dl_work_2 = tmp_path / "browser" / "downloads" / "20260101-projlink-2" / "appendix.pdf"
+    rec_work = tmp_path / "browser" / "recordings" / "projlink" / "clip.mp4"
+
+    # Open project linked via "coordination_sessions": ["coordlnk-1111-bbbb"].
+    dl_coord = tmp_path / "browser" / "downloads" / "20260101-coordlnk" / "brief.pdf"
+    rec_coord = tmp_path / "browser" / "recordings" / "coordlnk" / "walkthrough.mp4"
+
+    # Closed project ("done") and unrelated session prefix MUST be swept.
+    dl_closed = tmp_path / "browser" / "downloads" / "20260101-closed01" / "old.pdf"
+    rec_closed = tmp_path / "browser" / "recordings" / "closed01" / "old.mp4"
+    dl_similar_other = tmp_path / "browser" / "downloads" / "20260101-projlink2" / "other.pdf"
+
+    for p in (
+        dl_work_1,
+        dl_work_2,
+        rec_work,
+        dl_coord,
+        rec_coord,
+        dl_closed,
+        rec_closed,
+        dl_similar_other,
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"payload")
+        os.utime(p, (now - age_40d, now - age_40d))
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    (projects / "open-work.json").write_text(
+        json.dumps(
+            {
+                "id": "p-open",
+                "status": "active",
+                "progress": "Investigating browser reports",
+                "sessions": ["projlink-9999-aaaa"],
+                "coordination_sessions": ["coordlnk-1111-bbbb"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (projects / "closed.json").write_text(
+        json.dumps(
+            {
+                "id": "p-closed",
+                "status": "done",
+                "sessions": ["closed01-2222-cccc"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = bf.sweep_browser_artifacts(tmp_path, now=now)
+    assert res.removed_files == 3
+    assert res.skipped_project == 5
+    assert dl_work_1.exists()
+    assert dl_work_2.exists()
+    assert rec_work.exists()
+    assert dl_coord.exists()
+    assert rec_coord.exists()
+    assert not dl_closed.exists()
+    assert not rec_closed.exists()
+    assert not dl_similar_other.exists()

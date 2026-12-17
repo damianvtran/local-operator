@@ -2932,15 +2932,25 @@ def _append_cleanup_log(sessions_dir: Path, record: dict[str, Any]) -> bool:
     the process. The cost is one fsync per removed item, which is bounded by
     the same removals-per-pass bounds as the removals themselves.
     """
-    path = sessions_dir / CLEANUP_LOG_NAME
-    try:
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        logger.error("session cleanup: cannot append to %s: %s", path, exc)
-        return False
+    from local_operator.storage_hygiene import session_log_lock
+
+    sessions_path = Path(sessions_dir)
+    path = sessions_path / CLEANUP_LOG_NAME
+    # Serialize with storage_hygiene.rotate_session_jsonl_logs on
+    # <config_dir>/.session-logs.lock so a durable receipt can never land on an
+    # inode immediately replaced by log rotation.
+    with session_log_lock(sessions_path.parent, blocking=True) as locked:
+        if not locked:
+            logger.error("session cleanup: cannot acquire session-log lock for %s", path)
+            return False
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            logger.error("session cleanup: cannot append to %s: %s", path, exc)
+            return False
     return True
 
 

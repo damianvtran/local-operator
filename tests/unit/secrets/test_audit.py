@@ -427,3 +427,91 @@ def test_broker_coalesces_identical_denials_within_60s_and_never_suppresses_gran
     assert b.flush_coalesced_denials() == 1
     assert store.audit_entries()[-1].outcome == "deny (+2 coalesced)"
     assert store.verify_audit() == (True, None, "audit chain intact")
+
+
+def test_checkpoint_rotation_refuses_tampered_prefix_and_preserves_evidence(
+    store: SecretStore,
+) -> None:
+    """rotate_checkpoint must verify the archived prefix hash chain and fail closed
+    on tampering so automatic 24h rotation can never launder a broken audit log green."""
+    import os
+    from contextlib import closing
+
+    from local_operator.secrets import audit
+
+    now = 1_800_000_000.0
+    old_ts = now - 45 * 86400.0
+    hot_ts = now - 5 * 86400.0
+
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for i in range(40):
+            audit.append(
+                conn,
+                event="get",
+                ts=old_ts + i,
+                outcome="ok",
+                secret_id=f"old-{i}",
+            )
+        for i in range(10):
+            audit.append(
+                conn,
+                event="get",
+                ts=hot_ts + i,
+                outcome="ok",
+                secret_id=f"hot-{i}",
+            )
+        conn.execute("COMMIT")
+
+    # Seed an >90d archive beside store.db: tamper refusal must not sweep evidence either.
+    secrets_dir = store.path.parent
+    prior_archive = secrets_dir / "audit-archive-202501.jsonl.gz"
+    prior_archive.write_bytes(b"prior-forensic-archive")
+    os.utime(prior_archive, (now - 100 * 86400.0, now - 100 * 86400.0))
+
+    # Tamper old row 10 in place (inside the >30d prefix about to be rotated).
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute("UPDATE audit SET event = 'ATTACKER_EDITED' WHERE rowid = 10")
+        conn.commit()
+
+    res = store.rotate_audit_checkpoint(now=now, min_rows=10)
+    assert res == audit.AuditRotationResult(
+        archived_rows=0,
+        archive_path=None,
+        vacuumed=False,
+        swept_archives=0,
+    )
+
+    # SQLite audit rows, meta anchor, and existing archive must remain untouched,
+    # with zero leftover .tmp files.
+    assert len(store.audit_entries()) == 50
+    with closing(sqlite3.connect(store.path)) as conn:
+        anchor_row = conn.execute(
+            "SELECT v FROM meta WHERE k = ?", (audit.AUDIT_ANCHOR_HASH_KEY,)
+        ).fetchone()
+    assert anchor_row is None
+    assert prior_archive.exists()
+    assert not list(secrets_dir.glob(".audit-archive.*.tmp"))
+    assert [p.name for p in secrets_dir.glob("audit-archive-*.jsonl.*")] == [prior_archive.name]
+
+    # verify_audit() MUST STILL report tamper at entry 10!
+    ok, pos, msg = store.verify_audit()
+    assert not ok
+    assert pos == 10
+    assert "edited after it was written" in msg
+
+    # Also verify a corrupt checkpoint anchor in meta fails closed immediately.
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute(
+            "INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            (audit.AUDIT_ANCHOR_HASH_KEY, b"corrupt-short-anchor"),
+        )
+        conn.commit()
+    corrupt_res = store.rotate_audit_checkpoint(now=now, min_rows=10)
+    assert corrupt_res == audit.AuditRotationResult(
+        archived_rows=0,
+        archive_path=None,
+        vacuumed=False,
+        swept_archives=0,
+    )
+    assert len(store.audit_entries()) == 50
