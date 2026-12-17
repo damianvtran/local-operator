@@ -469,3 +469,166 @@ def test_bash_runs_the_prefixed_cd_in_this_shell(tmp_path: Path, prefix: str) ->
             ["bash", "-c", stays, "bash", str(dest)], cwd=start, capture_output=True, text=True
         )
         assert out.stdout.strip() == str(start.resolve())
+
+
+# --- a read-only working-directory variable -------------------------------
+#
+# Review round 1 (PR #5398): once ``PWD`` followed every ``cd``, a read-only
+# ``PWD`` was rewritten too. Bash still moves the shell but leaves the frozen
+# value (bash 5 also fails the ``cd`` with status 1; 3.2 returns 0), and each
+# ``cd`` copies that frozen ``PWD`` into ``OLDPWD``. A read-only ``OLDPWD`` is
+# never rewritten, so ``cd -`` returns to it. ``set -r`` makes bash refuse
+# every later ``cd``.
+
+_FREEZES = [
+    ("readonly", "readonly PWD=~"),
+    ("declare-r", "declare -r PWD=~"),
+    ("typeset-r", "typeset -r PWD=~"),
+    ("assign-then-readonly", "PWD=~; readonly PWD"),
+    ("readonly-state-root", 'readonly PWD="$HOME/.local-operator"'),
+]
+_FROZEN_TAILS = {
+    "readonly-state-root": ['cd /tmp; rm -rf "$PWD/secrets"', 'cd /tmp; rm -rf "$PWD"'],
+}
+_DEFAULT_TAILS = ['cd /tmp; rm -rf "$PWD/.local-operator"', 'cd /tmp; rm -rf "$PWD"']
+
+READONLY_CRITICAL_ROWS = [
+    (f"{fid}-{t}-{sep_id}", f"{setup}{sep}{tail}")
+    for fid, setup in _FREEZES
+    for t, tail in enumerate(_FROZEN_TAILS.get(fid, _DEFAULT_TAILS))
+    for sep_id, sep in (("semicolon", "; "), ("newline", "\n"))
+] + [
+    (f"{rid}-{sep_id}", sep.join(parts))
+    for rid, parts in (
+        (
+            "valueless-readonly-after-cd",
+            ["cd ~", "readonly PWD", 'cd /tmp; rm -rf "$PWD/.local-operator"'],
+        ),
+        (
+            "readonly-oldpwd-cd-dash",
+            ["cd ~", "cd /tmp", "readonly OLDPWD", "cd /", f"cd -; {_R}"],
+        ),
+    )
+    for sep_id, sep in (("semicolon", "; "), ("newline", "\n"))
+]
+
+READONLY_OTHER_ROWS = [
+    # Each ``cd`` copies the frozen PWD into OLDPWD, so ``cd -`` returns there.
+    ("frozen-pwd-cd-dash", f"readonly PWD=~; cd /tmp; cd /usr; cd -; {_R}", Risk.CRITICAL),
+    ("frozen-oldpwd-value", f"readonly OLDPWD=~; cd /tmp; cd -; {_R}", Risk.CRITICAL),
+    (
+        "command-readonly",
+        'command readonly PWD=~; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.CRITICAL,
+    ),
+    ("declare-xr", 'declare -xr PWD=~; cd /tmp; rm -rf "$PWD/.local-operator"', Risk.CRITICAL),
+    (
+        "readonly-dashdash",
+        'readonly -- PWD=~; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.CRITICAL,
+    ),
+    (
+        "readonly-two-names",
+        'readonly X=1 PWD=~; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.CRITICAL,
+    ),
+    # Bash refuses to assign, unset or read into a read-only variable.
+    (
+        "assign-after-freeze",
+        'readonly PWD=~; PWD=/tmp; rm -rf "$PWD/.local-operator"',
+        Risk.CRITICAL,
+    ),
+    (
+        "unset-after-freeze",
+        'readonly PWD=~; unset PWD; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.CRITICAL,
+    ),
+    # ``readonly`` is global even inside a function; ``local -r`` holds there.
+    (
+        "function-readonly",
+        'f(){ readonly PWD=~; }; f; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.CRITICAL,
+    ),
+    (
+        "function-local-r",
+        'f(){ local -r PWD=~; cd /tmp; rm -rf "$PWD/.local-operator"; }; f',
+        Risk.CRITICAL,
+    ),
+    # ``declare -gr`` is global in bash 5 and an error in 3.2: unknown.
+    (
+        "function-declare-gr",
+        'f(){ declare -gr PWD=~; }; f; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.HIGH,
+    ),
+    # Restricted mode: the ``cd`` is refused, the shell stays in HOME.
+    ("set-r", f"set -r; cd /tmp; {_R}", Risk.CRITICAL),
+    ("set-er", f"set -er; cd /tmp && {_R}", Risk.CRITICAL),
+    # Scoped or no freeze at all: the tracked value, as before.
+    (
+        "function-local-ends",
+        'f(){ declare -r PWD=~; }; f; cd /tmp; rm -rf "$PWD/.local-operator"',
+        Risk.LOW,
+    ),
+    ("subshell-freeze", '(readonly PWD=~); cd /tmp; rm -rf "$PWD/.local-operator"', Risk.LOW),
+    ("piped-freeze", 'readonly PWD=~ | cat; cd /tmp; rm -rf "$PWD/.local-operator"', Risk.LOW),
+    ("subshell-set-r", f"(set -r); cd /tmp; {_R}", Risk.LOW),
+    ("readonly-p", 'readonly -p; cd /tmp; rm -rf "$PWD/.local-operator"', Risk.LOW),
+    ("declare-rp", 'declare -rp PWD; cd /tmp; rm -rf "$PWD/.local-operator"', Risk.LOW),
+    ("readonly-f", 'readonly -f PWD; cd /tmp; rm -rf "$PWD/.local-operator"', Risk.LOW),
+    ("readonly-other", 'readonly X=1; cd /tmp; rm -rf "$PWD/.local-operator"', Risk.LOW),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row_id", "command"),
+    READONLY_CRITICAL_ROWS,
+    ids=[r[0] for r in READONLY_CRITICAL_ROWS],
+)
+async def test_read_only_pwd_keeps_its_frozen_value(home: Path, row_id: str, command: str) -> None:
+    await _checkpoint_agrees(_ctx(home, "work/proj"), command, Risk.CRITICAL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row_id", "command", "expected"),
+    READONLY_OTHER_ROWS,
+    ids=[r[0] for r in READONLY_OTHER_ROWS],
+)
+async def test_read_only_and_restricted_spellings(
+    home: Path, row_id: str, command: str, expected: Risk
+) -> None:
+    rel = "" if row_id.startswith(("set-", "subshell-set")) else "work/proj"
+    await _checkpoint_agrees(_ctx(home, rel), command, expected)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        # (shell script with ``$1`` = frozen dir, ``$2`` = cd target; what it prints)
+        ('readonly PWD="$1"; cd "$2"; printf "%s|%s" "$PWD" "$(pwd -P)"', "{a}|{b}"),
+        ('declare -r PWD="$1"\ncd "$2"; printf "%s|%s" "$PWD" "$(pwd -P)"', "{a}|{b}"),
+        ('PWD="$1"; readonly PWD; cd "$2"; printf "%s|%s" "$PWD" "$OLDPWD"', "{a}|{a}"),
+        ('readonly PWD="$1"; cd "$2"; cd /; cd - >/dev/null; pwd -P', "{a}"),
+        ('cd "$1"; cd "$2"; readonly OLDPWD; cd /; cd - >/dev/null; pwd -P', "{a}"),
+        ('f(){ local -r PWD="$1"; cd "$2"; }; f; printf "%s" "$PWD"', "{start}"),
+        ('(readonly PWD="$1"); cd "$2"; printf "%s" "$PWD"', "{b}"),
+        ('set -r; cd "$2"; pwd -P', "{start}"),
+    ],
+)
+def test_bash_freezes_the_working_directory_variables(
+    tmp_path: Path, script: str, expected: str
+) -> None:
+    """What the rows above model, run in real bash (``pwd``/``printf`` only)."""
+    start, a, b = (tmp_path / n for n in ("start", "a", "b"))
+    for d in (start, a, b):
+        d.mkdir()
+    start, a, b = start.resolve(), a.resolve(), b.resolve()
+    out = subprocess.run(
+        ["bash", "-c", script, "bash", str(a), str(b)],
+        cwd=start,
+        env={**os.environ, "PWD": str(start)},
+        capture_output=True,
+        text=True,
+    )
+    assert out.stdout.strip() == expected.format(a=a, b=b, start=start), out.stderr
