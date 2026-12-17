@@ -2313,8 +2313,8 @@ def _proposed_profile_receipt(tool_call_id: str, tool_name: str, proposed: Any) 
     TOKEN-LEAN AND POINTS AT AGENTS, NEVER MESH: the person reviews proposals in
     the desktop Agents section (Agents → <name>), or says yes in the
     conversation and the agent applies it with ``profile_proposal``. The text
-    tells the model exactly those two routes so it neither retries the write nor
-    sends the user to the device approvals tray.
+    offers only the routes the filing host supports. A workstream can file
+    for review, but cannot apply a proposal in the conversation.
     """
     from local_operator.profile_scope import profile_diff_summary
 
@@ -2325,9 +2325,12 @@ def _proposed_profile_receipt(tool_call_id: str, tool_name: str, proposed: Any) 
         text = (
             f"Proposed {proposed.profile_kind} {proposed.profile_name!r} change ({fields}) as "
             f"{pid}; nothing changed yet. Tell the user to review it in Agents → "
-            f"{proposed.profile_name}, or ask them and call profile_proposal op=apply id={pid} "
-            "after they agree."
+            f"{proposed.profile_name}"
         )
+        if getattr(proposed, "review_only", False):
+            text += "."
+        else:
+            text += f", or ask them and call profile_proposal op=apply id={pid} after they agree."
     else:
         # An identical idea that was already decided (or lapsed) is reported
         # as such: it is never revived, and claiming "proposed" would send the

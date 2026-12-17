@@ -165,6 +165,12 @@ async def run_session(
     try:
         apply_startup(session, args, team)
         await apply_saver_startup(session, args)
+        # Foreground and detached exec share this boundary. The recorded origin,
+        # not argv (a resume need not repeat --workstream), identifies a listed
+        # workstream. Never opt exec into owner consent or broaden its inventory.
+        enable_proposals = getattr(session, "enable_exec_profile_proposals", None)
+        if enable_proposals is not None:
+            enable_proposals()
         control = await start_exec_control(
             session,
             # THE SESSION'S OWN DIRECTORY, NOT THE PROCESS'S. This value becomes
