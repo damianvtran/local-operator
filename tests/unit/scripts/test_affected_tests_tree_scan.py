@@ -744,7 +744,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `store.path.parent.glob(store.path.name + "*")` to check for secret spills
 #: in the SQLite database and its sidecars. The `store` fixture in conftest.py
 #: puts `store.db` under `tmp_path/config/secrets`, never in product code.
-_UNSEEN_WALKS = 460
+#: 460 -> 470 after #5417 (2026-12-17):
+#: tests/unit/session/test_delegated_retention.py:4279,4342,4393,4411,4449,
+#: 4788,4824,4865,4871,4872 call `rglob("*")` or `iterdir()` on synthetic
+#: scratchpad directories (`pad`, `dirty_pad`, `pad35`, `pad_dirty`, `pad26`,
+#: `pad8`) created under `tmp_path` to backdate mtimes or assert emptiness.
+#: None of these ten walks scans product code.
+_UNSEEN_WALKS = 470
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

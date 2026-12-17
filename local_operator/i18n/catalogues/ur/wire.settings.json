@@ -613,7 +613,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "نیچے دی گئی عمر کے بعد سونپا گیا کام ہٹائیں",
   "wire.settings.session_cleanup_delegated_enabled.help": "نیچے دی گئی عمر کے بعد ذیلی ایجنٹ اور پس منظر-سیشن ٹرانسکرپٹس ہٹائیں؛ آپ کی گفتگو یا استعمال میں چیز کبھی نہیں۔",
   "wire.settings.session_cleanup_delegated_enabled.label": "سونپے گئے کام کی صفائی",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "حذف سے پہلے بے کار گھنٹے: 2 تا 720 (30 دن)۔ ڈیفالٹ 48۔",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "حذف سے پہلے بے کار گھنٹے: 2 تا 720 (30 دن)۔ ڈیفالٹ 24۔",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ اتنے گھنٹے بعد ہٹائیں",
   "wire.settings.session_cleanup_enabled.choice.false.description": "کبھی کچھ نہیں ہٹتا",
   "wire.settings.session_cleanup_enabled.choice.true.description": "لانچ پر حدود لاگو ہوں؛ تازہ ترین 10 اور فعال محفوظ",

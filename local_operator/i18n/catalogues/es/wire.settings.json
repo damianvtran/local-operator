@@ -615,7 +615,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "eliminar el trabajo delegado tras la antigüedad de abajo",
   "wire.settings.session_cleanup_delegated_enabled.help": "Elimina las transcripciones de subagentes y sesiones en segundo plano tras la antigüedad de abajo; nunca tus conversaciones ni nada en uso.",
   "wire.settings.session_cleanup_delegated_enabled.label": "Limpieza de trabajo delegado",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Horas de inactividad antes de eliminar: de 2 a 720 (30 días). Predeterminado: 48.",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Horas de inactividad antes de eliminar: de 2 a 720 (30 días). Predeterminado: 24.",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ eliminar después de (horas)",
   "wire.settings.session_cleanup_enabled.choice.false.description": "nunca se elimina nada",
   "wire.settings.session_cleanup_enabled.choice.true.description": "los límites se aplican al arrancar; se conservan los 10 más recientes + los activos",

@@ -615,7 +615,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "удалять делегированную работу по достижении указанного ниже возраста",
   "wire.settings.session_cleanup_delegated_enabled.help": "Удалять транскрипты субагентов и фоновых сессий по достижении указанного ниже возраста; но никогда — ваши беседы или что-либо используемое.",
   "wire.settings.session_cleanup_delegated_enabled.label": "Очистка делегированной работы",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Часов простоя до удаления: от 2 до 720 (30 дней). По умолчанию 48.",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Часов простоя до удаления: от 2 до 720 (30 дней). По умолчанию 24.",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ удалять через (часы)",
   "wire.settings.session_cleanup_enabled.choice.false.description": "ничего никогда не удаляется",
   "wire.settings.session_cleanup_enabled.choice.true.description": "лимиты применяются при запуске; сохраняются 10 новейших и активные",

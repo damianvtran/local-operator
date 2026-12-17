@@ -615,7 +615,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "supprimer le travail délégué après l’ancienneté ci-dessous",
   "wire.settings.session_cleanup_delegated_enabled.help": "Supprime les transcriptions des sous-agents et des sessions d’arrière-plan au-delà de l’ancienneté ci-dessous ; jamais vos conversations ni rien qui soit en cours d’utilisation.",
   "wire.settings.session_cleanup_delegated_enabled.label": "Nettoyage du travail délégué",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Heures d’inactivité avant suppression : 2 à 720 (30 jours). Défaut : 48.",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Heures d’inactivité avant suppression : 2 à 720 (30 jours). Défaut : 24.",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ supprimer après (heures)",
   "wire.settings.session_cleanup_enabled.choice.false.description": "rien n’est jamais supprimé",
   "wire.settings.session_cleanup_enabled.choice.true.description": "les limites s’exécutent au lancement ; les 10 plus récentes et les actives sont gardées",

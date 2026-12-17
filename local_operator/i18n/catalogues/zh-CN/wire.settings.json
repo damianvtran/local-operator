@@ -615,7 +615,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "按下方时长清除委托工作",
   "wire.settings.session_cleanup_delegated_enabled.help": "按下方时长清除子智能体与后台会话的记录；绝不涉及你的对话或任何使用中的内容。",
   "wire.settings.session_cleanup_delegated_enabled.label": "委托工作清理",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "空闲多少小时后清除：2至720（30天）。默认48。",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "空闲多少小时后清除：2至720（30天）。默认24。",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ 多少小时后清除",
   "wire.settings.session_cleanup_enabled.choice.false.description": "任何内容都不会被清除",
   "wire.settings.session_cleanup_enabled.choice.true.description": "启动时执行各项限制；保留最新10个与运行中的",
