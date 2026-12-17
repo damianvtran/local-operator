@@ -2391,6 +2391,21 @@ def _rejection_is_environmental(exc: ValidationError) -> bool:
     return False
 
 
+def _unknown_parameter_hint() -> str:
+    # A newer install doesn't prove it accepts this particular argument. The
+    # current process still validates against the schema it loaded at boot.
+    # No reaper means no snapshot. A cold import here would do synchronous
+    # I/O and could fail outright if the running tree has been replaced.
+    upgrade = getattr(sys.modules.get("local_operator.buildwatch"), "session_upgrade", None)
+    if upgrade is None:
+        return ""
+    running, installed = upgrade
+    return (
+        f" This session is running {running} (installed {installed}). "
+        "It can refresh after this turn finishes, or you can start a new session."
+    )
+
+
 def _validation_error(tool_call_id: str, tool_name: str, exc: ValidationError) -> ToolResult:
     """One ``invalid arguments:`` line per field — no traceback. The model can
     correct its call from the message; the stack trace could not.
@@ -2409,11 +2424,14 @@ def _validation_error(tool_call_id: str, tool_name: str, exc: ValidationError) -
     Marking them would let a corrupt ``config.yml`` inflate a published
     accuracy figure — see ``_validate_effort_tier``, the case that proved it.
     """
+    errors = exc.errors()
     lines = [
         f"- {'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
-        for err in exc.errors()
+        for err in errors
     ]
     body = "invalid arguments:\n" + "\n".join(lines)
+    if any(err["type"] == "extra_forbidden" and len(err["loc"]) == 1 for err in errors):
+        body += _unknown_parameter_hint()
     if _rejection_is_environmental(exc):
         return _error(tool_call_id, tool_name, body)
     return _invalid_arguments(tool_call_id, tool_name, body)
@@ -24805,6 +24823,7 @@ def _sessions_params_error(
         head = f"`{extras[0]}` is not a sessions parameter."
     else:
         head = "`" + "`, `".join(extras) + "` are not sessions parameters."
+    head += _unknown_parameter_hint()
     op = str(args.get("op") or "")
     if op in _SESSIONS_OP_FIELDS:
         guidance = f"{head} {_sessions_accepted_clause(op)} {_SESSIONS_HELP_POINTER}"

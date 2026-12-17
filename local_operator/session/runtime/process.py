@@ -443,6 +443,7 @@ async def _recheck_refresh(
     if not _idle_for_refresh(handle):
         return None
     newer = await read(_build_changed, boot)
+    _buildwatch.note_session_build(boot, newer, settled=True)
     if newer is _buildwatch.READ_UNKNOWN:
         return None
     return newer
@@ -827,6 +828,7 @@ async def _drain_detail_at_exit(drain: "_Drain", read: _buildwatch.OffLoopBuildR
     if drain.boot is None:
         return _drain_detail(drain.reasons, None, None)
     standing = await read(_handover_build, drain.boot)
+    _buildwatch.note_session_build(drain.boot, standing, settled=False)
     if standing is _buildwatch.READ_UNKNOWN:
         standing = None
     return _drain_detail(drain.reasons, drain.boot, standing)
@@ -1996,6 +1998,13 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     that cannot tell the two apart skips an exit it owes — see
     :func:`_clean_ordering_already_ran` and issue #1250.
     """
+    try:
+        return await _reap_until_stopped(handle, runtime, stop)
+    finally:
+        _buildwatch.session_upgrade = None
+
+
+async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     grace_s = _grace_seconds()
     boot: BuildStamp | None = getattr(runtime, "_boot_build", None)
     watch = _BuildWatch(boot)
@@ -2018,6 +2027,7 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
             return False
         next_build_check = time.monotonic() + BUILD_CHECK_S
         newer = await read_build(_build_changed, watch.boot)
+        _buildwatch.note_session_build(watch.boot, newer, settled=True)
         if newer is _buildwatch.READ_UNKNOWN:
             # The disk did not answer this tick: judge nothing (no decline
             # counted, no refresh, no new drain). A drain ALREADY latched keeps

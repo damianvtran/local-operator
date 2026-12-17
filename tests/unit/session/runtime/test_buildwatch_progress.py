@@ -62,6 +62,7 @@ from local_operator.session.runtime.types import (
     BUILD_DRAIN_PROGRESS_S,
     LEAVING_FOR_BUILD,
 )
+from local_operator.tools import builtin
 from local_operator.update import BuildStamp
 
 BOUND = BUILD_DRAIN_PROGRESS_S
@@ -1055,6 +1056,32 @@ async def test_a_stuck_exit_read_neither_blocks_the_loop_nor_names_a_pair(
     # One reader, one stuck thread: the second exit read found the first still in
     # flight and answered unknown at once instead of parking another thread.
     assert calls == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standing", [None, buildwatch.READ_UNKNOWN, BuildStamp("0.60.0"), NEW])
+async def test_hint_when_work_wins_the_exit_read_after_dwell(rig, monkeypatch, standing) -> None:
+    monkeypatch.setattr(buildwatch, "session_upgrade", (OLD.version, NEW.version))
+    rig.handle.begin_drain(rig.drain.cause, rig.drain.detail)
+    assert not await _tick(rig, T0)
+    _bump_the_roster(rig)
+    assert not await _tick(rig, T0 + DWELL)
+    assert rig.handle.releases == 1
+
+    def admit_turn(boot):
+        rig.handle._busy = True
+        return standing
+
+    monkeypatch.setattr(child_mod, "_handover_build", admit_turn)
+    rig.handle._busy = False
+    assert not await _tick(rig, T0 + DWELL + 1)
+    assert rig.handle._busy and not rig.handle.retired
+    result = await builtin.execute_glob("t", {"pattern": "x", "bogus": 1}, None, None, None)
+    # An exit read can disprove a settled upgrade, never establish a new one.
+    if standing == NEW:
+        assert f"installed {NEW.version}" in result.text
+    else:
+        assert result.text == "invalid arguments:\n- bogus: Extra inputs are not permitted"
 
 
 @pytest.mark.asyncio
