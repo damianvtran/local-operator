@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.settings",
-  "history_sha256": "5293a8dda4e12a81cf19b3dc97e4b4ca2d5849dbd91b393c8b955571ca155ba1",
+  "history_sha256": "7b75e13a8fe3e8ccbdec729958c25484d6dae6a1ddc741ae959fb22d1d89d330",
   "entries": [
     {
       "locale": "zh-CN",
@@ -7912,6 +7912,42 @@
         "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
       },
       "note": "Translator-only receipt for feat/activity-based-retention-scratchpads (commit 2e6526c63e): 1 changed key wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('空闲多少小时后清除：2至720（30天）。默认24。'). Preserves full-width punctuation, no CJK-digit spacing, Latin digits, NFC, no Cf controls, 44 cells (unchanged). All other keys byte-identical to prior passed target. Independent i18n-auditor pass required before regenerating shipped.json."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings",
+      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "561eae2d7016e0bc02c136ef3709a7a33765e75dab110cfe2582e79140567466",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; conversation 82784dc1-3794-4737-828d-e4f7c722c044; independent from translator 57b94469-5994-4702-9134-f724afdb5bbe)",
+        "model": null,
+        "date": "2026-12-17",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed."
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "references": {
+        "head_audited": "4521d6a45349f4e0bd0ab13332691b106071a2d4",
+        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
+        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
+        "prior_passed_target_sha256": "d0ff0be9db57c2f48235509ea6a6fa563329502d66af97fb23772085c12ab64d",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Independent audit passed (4521d6a453): only wire.settings.session_cleanup_delegated_max_age_hours.help changed (48->24). Verified default=24/bounds 2..720, full-width zh-CN punct, no CJK-digit space, 919/919 parity, NFC, 0 Cf, 44 cells; rest byte-identical."
     }
   ]
 }

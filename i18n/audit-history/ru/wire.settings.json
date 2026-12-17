@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.settings",
-  "history_sha256": "5a1f35617d2d000d8f96ee7a3c885ddec16451f1cf9402a92da64ce01147a923",
+  "history_sha256": "ccdbf612582e67131d000bc8ee1b55924216d84e8a0761a5b44591bf9404a4b7",
   "entries": [
     {
       "locale": "ru",
@@ -8115,6 +8115,42 @@
         "style_guide_sha256": "f20e1cafaf70578c17ce072c71725628808d228e4be5604329f8da30386f1fb5"
       },
       "note": "Translator-only receipt for feat/activity-based-retention-scratchpads (commit 2e6526c63e): 1 changed key wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('Часов простоя до удаления: от 2 до 720 (30 дней). По умолчанию 24.'). Bare numeral after 'По умолчанию' requires no plural inflection change; preserves Latin digits, NFC, no Cf controls, 66 cells (unchanged). All other keys byte-identical to prior passed target. Independent i18n-auditor pass required before regenerating shipped.json."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.settings",
+      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "c5648cafb195a3b85d3dd5d735e1dc0dbd39412b22deaf04b3289b14f34536aa",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; conversation 82784dc1-3794-4737-828d-e4f7c722c044; independent from translator 57b94469-5994-4702-9134-f724afdb5bbe)",
+        "model": null,
+        "date": "2026-12-17",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed."
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "references": {
+        "head_audited": "4521d6a45349f4e0bd0ab13332691b106071a2d4",
+        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
+        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
+        "prior_passed_target_sha256": "409461de3a56b77f60ee10d54ac92236f0d858be66aa2c04eaaab1584a48f680",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "f20e1cafaf70578c17ce072c71725628808d228e4be5604329f8da30386f1fb5"
+      },
+      "note": "Independent audit passed (4521d6a453): only wire.settings.session_cleanup_delegated_max_age_hours.help changed (48->24). Verified default=24/bounds 2..720, bare numeral after По умолчанию (no inflection shift), 919/919 parity, NFC, 0 Cf, 66 cells; rest identical."
     }
   ]
 }
