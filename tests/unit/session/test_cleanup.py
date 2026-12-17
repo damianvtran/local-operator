@@ -2032,3 +2032,418 @@ def test_a_refused_handoff_names_its_cause(tmp_path: Path) -> None:
     assert unusable.handed is False, unusable
     assert "could not be renamed" in unusable.reason, unusable
     assert target.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# PR 2: Unified must-retain guard, bug fixes & complete cache sidecar cleanup
+# ---------------------------------------------------------------------------
+
+
+def _enroll_team_bridge_cos(config_dir: Path, session_id: str) -> None:
+    """Create a real Team Bridge store with ``session_id`` as designated CoS."""
+    from local_operator.team_bridge.store import OwnerReceipt, Store
+    from local_operator.team_bridge.types import OwnerSnapshot
+
+    store = Store(config_dir)
+    owner = OwnerSnapshot(
+        credential_id=1,
+        account_id="acct-1",
+        tenant_id="tenant-1",
+        endpoint_id="ep-1",
+        canonical_base_url="https://bridge.example.test",
+        enrollment_generation=1,
+    )
+    receipt = OwnerReceipt(consent_version="v1", consent_ref="ref-1")
+    store.commit_enrollment(owner, receipt, cos_session_id=session_id)
+
+
+def _write_live_runtime_record(config_dir: Path, session_id: str, *, pid: int) -> Path:
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.types import SessionRecord
+
+    run_dir = registry.ensure_run_dir(config_dir)
+    record = SessionRecord(
+        pid=pid,
+        kind="tui",
+        session_id=session_id,
+        conversation_name="Active",
+        cwd=str(config_dir),
+        model_label="test-model",
+        control_port=0,
+        control_key="k",
+        started_at=time.time(),
+        heartbeat_at=time.time(),
+    )
+    path = run_dir / f"{pid}.json"
+    path.write_text(json.dumps(record.to_json()), encoding="utf-8")
+    return path
+
+
+def _setup_protection_signal(tmp_path: Path, target: Path, signal: str, now: float) -> list[int]:
+    """Attach one must-retain signal to ``target``; returns open flock fds to close."""
+    sid = target.name
+    fds: list[int] = []
+    if signal == "wake_60d":
+        wakes = tmp_path / "wakes"
+        wakes.mkdir(exist_ok=True)
+        (wakes / f"{sid}.json").write_text(
+            json.dumps(
+                {
+                    "session_id": sid,
+                    "schedules": [{"id": "w60", "next_due_at": int((now + 60 * DAY) * 1000)}],
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif signal == "wake_delivery":
+        deliveries = tmp_path / "wakes" / "deliveries"
+        deliveries.mkdir(parents=True, exist_ok=True)
+        (deliveries / f"{sid}.json").write_text(
+            json.dumps({"schema_version": 1, "session_id": sid, "state": "retrying"}),
+            encoding="utf-8",
+        )
+    elif signal == "wake_trigger":
+        pending = tmp_path / "wakes" / "triggers" / "pending"
+        pending.mkdir(parents=True, exist_ok=True)
+        (pending / f"{sid}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "target": sid,
+                    "updated_at_ms": int((now - 3600) * 1000),
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif signal == "wake_spooled":
+        spooled = tmp_path / "wakes" / "spooled"
+        spooled.mkdir(parents=True, exist_ok=True)
+        (spooled / f"{sid}.json").write_text(
+            json.dumps({"schema_version": 1, "session_id": sid}),
+            encoding="utf-8",
+        )
+    elif signal == "relayed_ask_origin":
+        from local_operator.asks import store as ask_store
+
+        watcher = tmp_path / "sessions" / "s000"
+        ask_store.append_event(
+            watcher,
+            {
+                "v": ask_store.EVENT_SCHEMA,
+                "kind": ask_store.EVENT_RELAYED,
+                "ask_id": "relay-1",
+                "at": int((now - 60) * 1000),
+                "relay": {"session_id": sid, "ask_id": "orig-1"},
+            },
+        )
+    elif signal == "open_project":
+        projects = tmp_path / "projects"
+        projects.mkdir(exist_ok=True)
+        (projects / "proj-1.json").write_text(
+            json.dumps({"id": "proj-1", "status": "active", "sessions": [sid]}),
+            encoding="utf-8",
+        )
+    elif signal == "aida":
+        aida = tmp_path / "aida"
+        aida.mkdir(exist_ok=True)
+        (aida / "state.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "session_id": sid,
+                    "paused_at": int(now * 1000),
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif signal == "librarian":
+        librarian = tmp_path / "librarian"
+        librarian.mkdir(exist_ok=True)
+        (librarian / "state.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "session_id": sid,
+                    "paused_at": int(now * 1000),
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif signal == "team_bridge":
+        _enroll_team_bridge_cos(tmp_path, sid)
+    elif signal == "mesh_move_queued":
+        queue = tmp_path / "network" / "queue"
+        queue.mkdir(parents=True, exist_ok=True)
+        (queue / f"move-{sid}.json").write_text(
+            json.dumps({"session_id": sid, "phase": "queued"}),
+            encoding="utf-8",
+        )
+    elif signal == "mesh_move_copying":
+        queue = tmp_path / "network" / "queue"
+        queue.mkdir(parents=True, exist_ok=True)
+        (queue / f"move-{sid}.json").write_text(
+            json.dumps({"session_id": sid, "phase": "copying"}),
+            encoding="utf-8",
+        )
+    elif signal == "transcript_lock":
+        import fcntl
+
+        lock_path = target / ".transcript.lock"
+        fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fds.append(fd)
+    elif signal == "runtime_registry":
+        _write_live_runtime_record(tmp_path, sid, pid=os.getpid())
+    else:
+        raise AssertionError(f"unknown signal {signal}")
+    return fds
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "wake_60d",
+        "wake_delivery",
+        "wake_trigger",
+        "wake_spooled",
+        "relayed_ask_origin",
+        "open_project",
+        "aida",
+        "librarian",
+        "team_bridge",
+        "mesh_move_queued",
+        "mesh_move_copying",
+        "transcript_lock",
+        "runtime_registry",
+    ],
+)
+def test_unified_must_retain_signals_protect_parent_sessions_from_deletion(
+    tmp_path: Path, signal: str
+) -> None:
+    """Every must-retain protection signal blocks parent-class deletion in run_cleanup."""
+    _aggressive_store(tmp_path, 12)  # s000..s009 are recent; s010 & s011 are unprotected candidates
+    target = tmp_path / "sessions" / "s011"
+    fds = _setup_protection_signal(tmp_path, target, signal, NOW)
+    try:
+        result = run_cleanup(tmp_path, dataclasses.replace(AGGRESSIVE, enabled=True), now=NOW)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    assert target.is_dir(), f"{signal} must keep s011 from deletion"
+    assert {c.session for c in result.removed} == {"s010"}
+    assert any(name == "s011" for name, _reason in result.protected), result.protected
+
+
+def test_expired_trigger_and_terminal_mesh_move_and_closed_project_do_not_protect(
+    tmp_path: Path,
+) -> None:
+    """Expired triggers (>72h), terminal moves, closed projects, and dismissed relays do not pin."""
+    from local_operator.asks import store as ask_store
+
+    _aggressive_store(tmp_path, 12)  # s010 & s011 outside RECENT_KEEP
+    # Expired trigger (> 72h old)
+    pending = tmp_path / "wakes" / "triggers" / "pending"
+    pending.mkdir(parents=True)
+    (pending / "s011.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "target": "s011",
+                "updated_at_ms": int((NOW - 80 * 3600) * 1000),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Terminal mesh move
+    queue = tmp_path / "network" / "queue"
+    queue.mkdir(parents=True)
+    (queue / "move-s011.json").write_text(
+        json.dumps({"session_id": "s011", "phase": "cancelled"}),
+        encoding="utf-8",
+    )
+    # Closed project
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    (projects / "done-p.json").write_text(
+        json.dumps({"id": "done-p", "status": "done", "sessions": ["s011"]}),
+        encoding="utf-8",
+    )
+    # Dismissed relayed ask
+    watcher = tmp_path / "sessions" / "s000"
+    ask_store.append_event(
+        watcher,
+        {
+            "v": ask_store.EVENT_SCHEMA,
+            "kind": ask_store.EVENT_RELAYED,
+            "ask_id": "r-done",
+            "at": int((NOW - 100) * 1000),
+            "relay": {"session_id": "s011", "ask_id": "o-done"},
+        },
+    )
+    ask_store.append_event(
+        watcher,
+        {
+            "v": ask_store.EVENT_SCHEMA,
+            "kind": ask_store.EVENT_DISMISSED,
+            "ask_id": "r-done",
+            "at": int((NOW - 50) * 1000),
+        },
+    )
+    # Stale spool lock without a .json row must not protect
+    spooled = tmp_path / "wakes" / "spooled"
+    spooled.mkdir(parents=True)
+    (spooled / ".s011.lock").write_text("", encoding="utf-8")
+
+    result = run_cleanup(tmp_path, dataclasses.replace(AGGRESSIVE, enabled=True), now=NOW)
+    assert {c.session for c in result.removed} == {"s010", "s011"}
+
+
+@pytest.mark.parametrize(
+    "corrupt_relpath",
+    [
+        "aida/state.json",
+        "librarian/state.json",
+        "team_bridge/state.sqlite3",
+        "projects/broken.json",
+        "network/queue/move-s011.json",
+        "wakes/triggers/pending/s011.json",
+    ],
+)
+def test_protection_snapshot_fails_closed_on_corrupt_store_files(
+    tmp_path: Path, corrupt_relpath: str
+) -> None:
+    """Any corrupt/unreadable protection store file aborts cleanup rather than guessing."""
+    _aggressive_store(tmp_path, 12)
+    bad = tmp_path / corrupt_relpath
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"<<< not valid store data >>>")
+
+    with pytest.raises(cleanup.GuardUnavailable):
+        cleanup.ProtectionSnapshot.build(tmp_path, NOW)
+    result = run_cleanup(tmp_path, dataclasses.replace(AGGRESSIVE, enabled=True), now=NOW)
+    assert result.removed == []
+    assert result.errors >= 1
+    assert result.skipped and "guard unavailable" in result.skipped
+    assert len(_names(tmp_path)) == 12
+
+
+def test_parent_cleanup_respects_scratchpad_git_hazard(tmp_path: Path) -> None:
+    """Shared scratchpad_git_hazard protects dirty scratchpad repos in parent-class cleanup too."""
+    import subprocess
+
+    _aggressive_store(tmp_path, 12)
+    dirty_repo = tmp_path / "sessions" / "s011" / "scratchpad" / "repo"
+    dirty_repo.mkdir(parents=True)
+    git_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    subprocess.run(["git", "-C", str(dirty_repo), "init", "-q"], check=True, env=git_env)
+    (dirty_repo / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+
+    result = run_cleanup(tmp_path, dataclasses.replace(AGGRESSIVE, enabled=True), now=NOW)
+    assert (tmp_path / "sessions" / "s011").is_dir()
+    assert {c.session for c in result.removed} == {"s010"}
+    assert ("s011", cleanup.SCRATCHPAD_GIT_HAZARD_REASON) in result.protected
+
+
+def test_remove_scratchpad_entry_preserves_parent_dir_mtime(tmp_path: Path) -> None:
+    """Emptying scratchpad/ via remove_scratchpad_entry must not stamp scratchpad/ mtime to now."""
+    (target,) = _store(tmp_path, 1)
+    pad = target / "scratchpad"
+    pad.mkdir()
+    child = pad / "stale.bin"
+    child.write_bytes(b"hello")
+    old = NOW - 5 * DAY
+    os.utime(child, (old, old))
+    os.utime(pad, (old, old))
+    before_ns = pad.stat().st_mtime_ns
+
+    assert cleanup.remove_scratchpad_entry(
+        child, config_dir=tmp_path, sessions_dir=tmp_path / "sessions"
+    )
+    assert not child.exists()
+    assert pad.stat().st_mtime_ns == before_ns
+
+
+def test_bounded_dir_scan_clamps_far_future_mtime_to_ctime(tmp_path: Path) -> None:
+    """Entries stamped >24h in the future clamp to st_ctime_ns; near-future (<=24h) stays recent."""
+    pad = tmp_path / "pad"
+    pad.mkdir()
+    far_future = pad / "notes.txt"
+    far_future.write_text("synthetic\n", encoding="utf-8")
+    real_now = time.time()
+    # Stamp +688 hours into the future (the measured QA fixture bug).
+    os.utime(far_future, (real_now + 688 * 3600, real_now + 688 * 3600))
+    # Evaluate 48 hours after file creation: st_ctime is real_now (48h before eval_now).
+    eval_now = real_now + 48 * 3600
+    fresh_since_ns = int((eval_now - 12 * 3600) * 1_000_000_000)
+
+    _bytes, entries, newest_ns, truncated = cleanup.bounded_dir_scan(
+        pad, fresh_since_ns=fresh_since_ns, strict=True, now=eval_now
+    )
+    assert entries == 1 and not truncated
+    assert newest_ns < fresh_since_ns, "far-future mtime must clamp to st_ctime_ns"
+
+    # Within +24h skew band (e.g. +60s ahead of eval_now) stays trusted as recent.
+    near_future = pad / "near.txt"
+    near_future.write_text("skew\n", encoding="utf-8")
+    os.utime(near_future, (eval_now + 60, eval_now + 60))
+    _bytes2, _entries2, newest2_ns, _trunc2 = cleanup.bounded_dir_scan(
+        pad, fresh_since_ns=fresh_since_ns, strict=True, now=eval_now
+    )
+    assert newest2_ns >= fresh_since_ns
+
+
+def test_drop_session_sidecars_cleans_all_derived_cache_trees(tmp_path: Path) -> None:
+    """Deleting a session drops all derived cache trees for that sid without touching siblings."""
+    sessions = tmp_path / "sessions"
+    mark_store(sessions)
+    sid = "sess11112222"
+    sibling = f"{sid}2"
+    target = sessions / sid
+    target.mkdir()
+    (target / "transcript.jsonl").write_text('{"type":"message"}\n', encoding="utf-8")
+
+    cache = tmp_path / "cache"
+    victim_files = [
+        cache / "transcript_index" / f"{sid}.json",
+        cache / "transcript_index" / f"{sid}.snap.0123456789abcdef0123456789abcdef.snapshot",
+        cache / "transcript_index" / f"{sid}.delta.0123456789abcdef0123456789abcdef.log",
+        cache / "transcript_index" / f"{sid}.publish.lock",
+        cache / "transcript_index" / "read-models" / sid / "latest.json",
+        cache / "transcript_index" / "read-models" / sid / "tok123.sqlite",
+        cache / "transcript_index" / "read-models" / sid / ".build.lock",
+        cache / "transcript_prefix" / f"{sid}.prefix.v1.bin",
+        cache / "cold_replay" / f"{sid}.json",
+        cache / "decompressed" / sid / "transcript.jsonl",
+        cache / "decompressed" / sid / ".meta.json",
+        cache / "code_requests" / f"{sid}.json",
+        cache / "code_requests" / ".dirty" / f"{sid}.json",
+    ]
+    sibling_files = [
+        cache / "transcript_index" / f"{sibling}.json",
+        cache / "transcript_index" / "read-models" / sibling / "latest.json",
+        cache / "transcript_prefix" / f"{sibling}.prefix.v1.bin",
+        cache / "cold_replay" / f"{sibling}.json",
+        cache / "decompressed" / sibling / "transcript.jsonl",
+        cache / "code_requests" / f"{sibling}.json",
+        cache / "code_requests" / ".dirty" / f"{sibling}.json",
+    ]
+    for path in [*victim_files, *sibling_files]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("cached\n", encoding="utf-8")
+
+    assert remove_session_dir(
+        target, config_dir=tmp_path, policy="test", reason="cache-drop", actor="test"
+    )
+    for path in victim_files:
+        assert not path.exists(), f"leaked cache sidecar {path}"
+    for path in sibling_files:
+        assert path.exists(), f"sibling session cache must stay untouched: {path}"
+    # Directories themselves are left in place (regular-file S_ISREG unlinks only, no rmdir/rmtree).
+    assert (cache / "transcript_index" / "read-models" / sid).is_dir()
+    assert (cache / "decompressed" / sid).is_dir()

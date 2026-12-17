@@ -623,7 +623,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "remove delegated work after the age below",
   "wire.settings.session_cleanup_delegated_enabled.help": "Remove subagent and background-session transcripts after the age below; never your conversations or anything in use.",
   "wire.settings.session_cleanup_delegated_enabled.label": "Delegated cleanup",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Hours idle before removal: 2 to 720 (30 days). Default 48.",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Hours idle before removal: 2 to 720 (30 days). Default 24.",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ remove after (hours)",
   "wire.settings.session_cleanup_enabled.choice.false.description": "nothing is ever removed",
   "wire.settings.session_cleanup_enabled.choice.true.description": "limits run at launch; newest 10 + live kept",

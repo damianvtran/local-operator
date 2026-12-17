@@ -1891,6 +1891,14 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # directory still exists is never touched. The spool lock is unlinked only
     # while held; a busy or unopenable lock remains in place.
     (
+        "local_operator/session/cleanup.py::_unlink_cache_file",
+        "os.unlink",
+        "Unlinks ONLY an lstat-confirmed regular file (S_ISREG, never symlink or "
+        "directory) verified to resolve strictly inside <config>/cache/, called only "
+        "from _drop_session_sidecars for per-session derived caches after the session "
+        "directory has already been removed",
+    ),
+    (
         "local_operator/session/cleanup.py::_drop_session_sidecars",
         "<path>.unlink",
         "Unlinks the removed session's own file-scan cache entry, prewarm settlement "

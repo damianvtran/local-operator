@@ -215,9 +215,10 @@ DEFAULT_DELEGATED_SCRATCHPAD_ENABLED = True
 #: the ``reference_repos`` key below names the trees it proves against.
 DEFAULT_DELEGATED_NON_GIT_COPIES_ENABLED = False
 #: Hours since the session's last activity (``retention.session_activity``)
-#: before a delegated session is reapable. 48 h outlives a weekend-length pause
-#: of a parent that is still going to ask its children for a result.
-DEFAULT_DELEGATED_MAX_AGE_HOURS = 48
+#: before a delegated session is reapable. Backed by ``analytics.db`` (n=7,057
+#: runs: p99 lifetime 5.53 h, >24 h = 0.085%, >48 h = 0.000%): 24 h gives a
+#: full day's margin for parents resuming children while bounding disk growth.
+DEFAULT_DELEGATED_MAX_AGE_HOURS = 24
 #: The accepted range, enforced at WRITE time by ``settings_io`` and re-enforced
 #: by the reader below for a hand-edited file. The floor is the safety property:
 #: nothing can configure this to reap a session that moved less than two hours
@@ -1356,41 +1357,68 @@ def _annotate_failed_removal(
         logger.debug("session cleanup: could not annotate a failed removal", exc_info=True)
 
 
+def _unlink_cache_file(cache_root: Path, target: Path) -> None:
+    """Unlink ``target`` ONLY if it is a regular file strictly inside ``cache_root``.
+
+    Shared by :func:`_drop_session_sidecars` for per-session derived cache files
+    under ``<config>/cache/``. Checks ``lstat`` (refuses symlinks and
+    directories — never ``rmdir``/``rmtree``) and containment under
+    ``cache_root`` (can never reach ``sessions/``). Fail-soft on missing files
+    or transient ``OSError``: leftover cache bytes are never a safety hazard.
+    """
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    try:
+        if not target.resolve().is_relative_to(cache_root.resolve()):
+            return
+        os.unlink(target)
+    except OSError:
+        return
+
+
+def _drop_cache_dir_files(cache_root: Path, subdir: Path) -> None:
+    """Unlink regular files directly inside ``subdir``; never removes directories."""
+    try:
+        if subdir.is_symlink() or not subdir.is_dir():
+            return
+        with os.scandir(subdir) as entries:
+            for entry in entries:
+                _unlink_cache_file(cache_root, Path(entry.path))
+    except OSError:
+        return
+
+
 def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
     """Remove the per-session sidecars that live OUTSIDE the session directory.
 
     Called once the directory is GONE, by both removers that take an established
     session out of the store: :func:`remove_session_dir` and the source half of a
-    committed mesh move (:func:`hand_off_session_dir`). Four files, each keyed by
-    session id and each recreated from scratch if a session with that id is ever
+    committed mesh move (:func:`hand_off_session_dir`). Every file is keyed by
+    session id and recreated from scratch if a session with that id is ever
     built again:
 
-    * ``<config>/cache/session_files/<id>.json`` — a cache of what the directory's
-      transcript contained; past the directory it caches a scan of nothing;
-    * ``<config>/cache/prewarm_settled/<id>.json`` — the boot prewarm's "this
-      journal needs no tail anchor" pin (``index_prewarm.SETTLED_DIRNAME``); it
-      pins an inode that no longer exists;
-    * ``<config>/wakes/spooled/<id>.json`` — an obligation to deliver a spooled
-      turn to a conversation nobody can open any more;
-    * ``<config>/wakes/spooled/.<id>.lock`` — the mutex around writing that row.
+    * ``<config>/cache/session_files/<id>.json`` — file-scan ledger cache;
+    * ``<config>/cache/prewarm_settled/<id>.json`` — prewarm settlement pin;
+    * ``<config>/cache/code_requests/<id>.json`` & ``.dirty/<id>.json``;
+    * ``<config>/cache/transcript_index/<id>.*`` — manifest, snapshots, deltas,
+      locks;
+    * files inside ``<config>/cache/transcript_index/read-models/<id>/``;
+    * ``<config>/cache/transcript_prefix/<id>.prefix.v1.bin``;
+    * ``<config>/cache/cold_replay/<id>.json``;
+    * files inside ``<config>/cache/decompressed/<id>/``;
+    * ``<config>/wakes/spooled/<id>.json`` & ``.<id>.lock``.
 
-    NONE OF THEM WAS EVER INSIDE THE DIRECTORY, which is why no removal ever took
-    them: ``session_files/ledger.py`` writes the cache outside it on purpose (a
-    sidecar inside would move the directory's mtime and reorder the
-    recency-ranked list), and ``wakes/spooled.py`` keeps the spool beside the
-    store rather than in the conversation. Measured on the reference host
-    2026-10-29: 6,767 cache entries against 3,442 session directories and 4,261
-    spool locks with ZERO spooled rows.
+    Regular files (``S_ISREG``) only — never ``rmdir``/``rmtree`` on cache
+    directories. Fail-soft on missing files or errors: this runs after the
+    session directory is gone, and a leftover sidecar is bytes, not a loss.
 
-    THE LOCK IS THE ONE FILE THAT NEEDS CARE. ``wakes/lock.py`` states the rule —
-    a lock file is never unlinked by anyone while it may be contended, because a
-    waiter holding the old inode and a new writer creating a fresh one are two
-    holders of "the" lock. So it is unlinked only while THIS call holds it, and a
-    busy or unopenable one is left where it is: the same file's own argument is
-    that a writer cannot target a session directory that is not there, so a
-    leftover lock on a dead session is inert, and one that is contended right now
-    belongs to a process still finishing a write. Never raises: this runs after the
-    bytes are gone, and a leftover sidecar is bytes, not a loss.
+    THE SPOOL LOCK IS THE ONE FILE THAT NEEDS CARE. ``wakes/lock.py`` states the
+    rule — a lock file is never unlinked while contended, so it is unlinked only
+    while THIS call holds it, and a busy or unopenable one is left in place.
     """
     try:
         from local_operator.session_files import ledger as session_files_ledger
@@ -1423,6 +1451,48 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
         pass
     except Exception:  # noqa: BLE001 — best effort, see the docstring
         logger.debug("session cleanup: could not drop code-request sidecars", exc_info=True)
+    # Per-session derived cache trees under ``<config>/cache/`` (regular files
+    # only, never rmdir/rmtree). Validate ``session_id`` as a single safe path
+    # component before touching any cache path.
+    if (
+        session_id
+        and session_id not in (".", "..")
+        and Path(session_id).name == session_id
+        and "/" not in session_id
+        and "\\" not in session_id
+    ):
+        cache_root = Path(config_dir) / "cache"
+        try:
+            if not cache_root.is_symlink() and cache_root.is_dir():
+                # 1. cache/transcript_index/<sid>.* (.json, .snapshot, .log, .publish.lock, ...)
+                ti_dir = cache_root / "transcript_index"
+                if not ti_dir.is_symlink() and ti_dir.is_dir():
+                    prefix = f"{session_id}."
+                    try:
+                        with os.scandir(ti_dir) as entries:
+                            for entry in entries:
+                                if entry.name.startswith(prefix):
+                                    _unlink_cache_file(cache_root, Path(entry.path))
+                    except OSError:
+                        pass
+                    # 2. Files inside cache/transcript_index/read-models/<sid>/
+                    _drop_cache_dir_files(cache_root, ti_dir / "read-models" / session_id)
+                # 3. cache/transcript_prefix/<sid>.prefix.v1.bin
+                _unlink_cache_file(
+                    cache_root,
+                    cache_root / "transcript_prefix" / f"{session_id}.prefix.v1.bin",
+                )
+                # 4. cache/cold_replay/<sid>.json
+                _unlink_cache_file(cache_root, cache_root / "cold_replay" / f"{session_id}.json")
+                # 5. Files inside cache/decompressed/<sid>/
+                _drop_cache_dir_files(cache_root, cache_root / "decompressed" / session_id)
+                # 6. Fallback for cache/code_requests/<sid>.json and .dirty/<sid>.json
+                _unlink_cache_file(cache_root, cache_root / "code_requests" / f"{session_id}.json")
+                _unlink_cache_file(
+                    cache_root, cache_root / "code_requests" / ".dirty" / f"{session_id}.json"
+                )
+        except Exception:  # noqa: BLE001 — best effort, see the docstring
+            logger.debug("session cleanup: could not drop derived cache sidecars", exc_info=True)
     try:
         from local_operator.wakes import spooled as spooled_store
         from local_operator.wakes.lock import (
@@ -2411,11 +2481,25 @@ def remove_scratchpad_entry(
             "session cleanup: REFUSED to remove scratchpad entry %s (%s)", target, why_not
         )
         return False
+    # Save parent directory timestamps BEFORE removal so emptying ``scratchpad/``
+    # does not stamp ``scratchpad/``'s mtime to ``now`` (which would otherwise
+    # hold an idle session as "pad edited within 12h" on the next sweep).
+    parent = target.parent
+    try:
+        parent_st = os.lstat(parent)
+        parent_ns: tuple[int, int] | None = (parent_st.st_atime_ns, parent_st.st_mtime_ns)
+    except OSError:
+        parent_ns = None
     mode = os.lstat(target).st_mode
     if stat.S_ISDIR(mode):
         _audited_rmtree(target, config_dir or sessions_dir.parent)
     else:
         os.unlink(target)
+    if parent_ns is not None:
+        try:
+            os.utime(parent, ns=parent_ns)
+        except OSError:
+            pass
     return True
 
 
@@ -3360,6 +3444,574 @@ def _transcript_write_guard(
     return None
 
 
+#: Protection reason constants shared across parent cleanup, delegated
+#: retention, and inactive scratchpad hygiene.
+OPEN_PROJECT_REASON = "linked to an open project"
+AIDA_REASON = "Aida companion session"
+LIBRARIAN_REASON = "Librarian companion session"
+TEAM_BRIDGE_REASON = "Team Bridge designated session"
+ACTIVE_MESH_MOVE_REASON = "has an active mesh move"
+LIVE_WRITER_LOCK_REASON = "transcript writer lock is held"
+LIVE_RUNTIME_REGISTRY_REASON = "active in the runtime registry"
+PENDING_WAKE_DELIVERY_REASON = "has a pending wake delivery"
+PENDING_WAKE_TRIGGER_REASON = "has a pending wake trigger"
+PENDING_SPOOLED_TURN_REASON = "has a pending spooled wake turn"
+RELAYED_ASK_ORIGIN_REASON = "origin of an open relayed ask"
+RELAYED_ASK_UNREADABLE_REASON = "relayed ask origins unreadable"
+SCRATCHPAD_GIT_HAZARD_REASON = "scratchpad git repo has uncommitted/unpushed work"
+
+_PROJECT_CLOSED = frozenset({"done", "archived"})
+_MESH_MOVE_TERMINAL_PHASES = frozenset({"resumed", "failed", "cancelled"})
+
+
+def _writer_lock_busy(directory: Path) -> bool:
+    """Whether a live writer holds ``.transcript.lock`` (fail-closed)."""
+    try:
+        return compression.lock_is_busy(directory)
+    except Exception:  # noqa: BLE001 — unprovable is "busy"
+        return True
+
+
+def _live_runtime_registry_sessions(config_dir: Path) -> frozenset[str]:
+    """Session ids with a non-stale entry in the runtime registry (fail-closed)."""
+    from local_operator.session.runtime import registry
+
+    directory = registry.run_dir(config_dir)
+    try:
+        exists = directory.exists()
+    except OSError as exc:
+        raise GuardUnavailable(f"runtime registry {directory}: {exc}") from exc
+    if not exists:
+        return frozenset()
+    try:
+        rows = registry.scan(config_dir, reap=False, strict=True)
+    except FileNotFoundError:
+        return frozenset()
+    except Exception as exc:  # noqa: BLE001 — unreadable runtime registry fails closed
+        raise GuardUnavailable(f"runtime registry: {type(exc).__name__}: {exc}") from exc
+    active: set[str] = set()
+    for record, state in rows:
+        if state == "stale":
+            continue
+        sid = getattr(record, "session_id", None)
+        if isinstance(sid, str) and sid:
+            active.add(sid)
+    return frozenset(active)
+
+
+def _pending_wake_deliveries(config_dir: Path) -> frozenset[str]:
+    """Session ids with any pending file under ``wakes/deliveries/<sid>.json``."""
+    directory = Path(config_dir) / "wakes" / "deliveries"
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise GuardUnavailable(f"wakes/deliveries: {exc}") from exc
+    protected: set[str] = set()
+    for entry in children:
+        if entry.name.startswith(".") or not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError as exc:
+            raise GuardUnavailable(f"wakes/deliveries/{entry.name}: {exc}") from exc
+        stem = entry.name[: -len(".json")]
+        if stem:
+            protected.add(stem)
+        # Also include an explicit ``session_id`` inside the payload when readable;
+        # any existing delivery file protects its stem regardless of JSON contents.
+        try:
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            sid = payload.get("session_id")
+            if isinstance(sid, str) and sid:
+                protected.add(sid)
+    return frozenset(protected)
+
+
+def _pending_wake_triggers(config_dir: Path, now: float) -> frozenset[str]:
+    """Session ids with a non-expired trigger under ``wakes/triggers/pending/<sid>.json``."""
+    from local_operator.wakes.triggers import RECORD_TTL_S, pending_dir
+
+    directory = pending_dir(config_dir)
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise GuardUnavailable(f"wakes/triggers/pending: {exc}") from exc
+    protected: set[str] = set()
+    now_ms = now * 1000.0
+    for entry in children:
+        if entry.name.startswith(".") or not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise GuardUnavailable(f"wakes/triggers/pending/{entry.name}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise GuardUnavailable(f"wakes/triggers/pending/{entry.name}: not an object")
+        updated = payload.get("updated_at_ms")
+        updated_ms = updated if isinstance(updated, int) and not isinstance(updated, bool) else 0
+        expired = updated_ms > 0 and (now_ms - updated_ms) / 1000.0 > RECORD_TTL_S
+        if expired:
+            continue
+        stem = entry.name[: -len(".json")]
+        if stem:
+            protected.add(stem)
+        target = payload.get("target")
+        if isinstance(target, str) and target:
+            protected.add(target)
+    return frozenset(protected)
+
+
+def _pending_spooled_turns(config_dir: Path) -> frozenset[str]:
+    """Session ids with a pending turn under ``wakes/spooled/<sid>.json``."""
+    directory = Path(config_dir) / "wakes" / "spooled"
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise GuardUnavailable(f"wakes/spooled: {exc}") from exc
+    protected: set[str] = set()
+    for entry in children:
+        if entry.name.startswith(".") or not entry.name.endswith(".json"):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError as exc:
+            raise GuardUnavailable(f"wakes/spooled/{entry.name}: {exc}") from exc
+        stem = entry.name[: -len(".json")]
+        if stem:
+            protected.add(stem)
+        try:
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            sid = payload.get("session_id")
+            if isinstance(sid, str) and sid:
+                protected.add(sid)
+    return frozenset(protected)
+
+
+def _relayed_ask_origins(config_dir: Path, now: float) -> tuple[frozenset[str], str | None]:
+    """``(origin_session_ids, unreadable_reason)`` for open/timed_out/late relayed asks.
+
+    Scans ``sessions/*/asks.jsonl`` once per pass and collects the origin
+    session id of every still-live ``relayed`` ask (``open``, ``timed_out``,
+    ``late``). If any ``asks.jsonl`` exists but cannot be opened or folded,
+    ``unreadable_reason`` is non-None so :func:`session_deletion_protection`
+    fails closed for every session that did not already fail its own ask guard.
+    """
+    sessions_dir = Path(config_dir) / SESSIONS_DIRNAME
+    try:
+        with os.scandir(sessions_dir) as entries:
+            children = list(entries)
+    except FileNotFoundError:
+        return frozenset(), None
+    except OSError as exc:
+        return frozenset(), f"sessions/: {exc}"
+    origins: set[str] = set()
+    ask_store: Any = None
+    now_ms = int(now * 1000)
+    for entry in children:
+        if entry.name.startswith("."):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError as exc:
+            return frozenset(origins), f"sessions/{entry.name}: {exc}"
+        asks_path = Path(entry.path) / "asks.jsonl"
+        try:
+            os.lstat(asks_path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return frozenset(origins), f"{entry.name}/asks.jsonl: {exc}"
+        try:
+            # Explicit readability probe: ``ask_store.read_events`` swallows
+            # permission errors into ``[]``.
+            with asks_path.open("rb"):
+                pass
+            if ask_store is None:
+                from local_operator.asks import store as ask_store
+            records = ask_store.fold(ask_store.read_events(Path(entry.path)), now_ms)
+        except Exception as exc:  # noqa: BLE001 — fail closed if unreadable
+            return frozenset(origins), f"{entry.name}/asks.jsonl: {exc}"
+        live_statuses = (
+            ask_store.STATUS_OPEN,
+            ask_store.STATUS_TIMED_OUT,
+            ask_store.STATUS_LATE,
+        )
+        for record in records:
+            if record.get("status") not in live_statuses:
+                continue
+            ref = record.get("relay") or record.get("origin")
+            if isinstance(ref, dict):
+                origin_sid = ref.get("session_id")
+                if isinstance(origin_sid, str) and origin_sid:
+                    origins.add(origin_sid)
+    return frozenset(origins), None
+
+
+def open_project_sessions(config_dir: Path) -> frozenset[str]:
+    """Session ids listed by any project whose status is not ``done``/``archived``.
+
+    A project file missing ``status`` counts as OPEN (cannot prove it closed).
+    Raises :class:`GuardUnavailable` if ``projects/`` or any ``*.json`` file
+    exists and cannot be read or parsed as a JSON object.
+    """
+    projects_dir = Path(config_dir) / "projects"
+    try:
+        with os.scandir(projects_dir) as entries:
+            files = [e for e in entries if e.name.endswith(".json") and e.is_file()]
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise GuardUnavailable(f"projects/: {exc.strerror or exc}") from exc
+    protected: set[str] = set()
+    for entry in files:
+        try:
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise GuardUnavailable(f"projects/{entry.name}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise GuardUnavailable(f"projects/{entry.name}: not an object")
+        status = payload.get("status")
+        if isinstance(status, str) and status.strip().lower() in _PROJECT_CLOSED:
+            continue
+        sessions = payload.get("sessions")
+        if isinstance(sessions, list):
+            protected.update(item for item in sessions if isinstance(item, str) and item)
+    return frozenset(protected)
+
+
+def _companion_session_id(path: Path, label: str) -> str | None:
+    """Read a companion state file (``aida/state.json`` or ``librarian/state.json``) fail-closed.
+
+    Unlike the runtime's tolerant helpers, a present but unreadable/corrupt
+    companion state file raises :class:`GuardUnavailable` rather than returning
+    ``None`` — protecting the companion session even when unpinned or paused.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise GuardUnavailable(f"{label}: {exc}") from exc
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise GuardUnavailable(f"{label}: invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise GuardUnavailable(f"{label}: not an object")
+    sid = payload.get("session_id")
+    if isinstance(sid, str) and sid:
+        return sid
+    if sid is None or sid == "":
+        schema = payload.get("schema_version")
+        if schema is not None and schema != 1:
+            raise GuardUnavailable(f"{label}: unknown schema_version {schema!r}")
+        return None
+    raise GuardUnavailable(f"{label}: malformed session_id")
+
+
+def _team_bridge_designated_session(config_dir: Path) -> str | None:
+    """The Team Bridge designated Chief-of-Staff session id, read-only and fail-closed.
+
+    Follows ``network/workset_probe.py:263-270`` (``Store.active_owner_readonly``
+    + ``Store.designated_session_for_readonly``), never creating or migrating
+    ``state.db``. If ``state.db`` exists and cannot be opened or queried, raises
+    :class:`GuardUnavailable`.
+    """
+    from local_operator.team_bridge.store import Store, state_db_path
+
+    db_path = state_db_path(Path(config_dir))
+    try:
+        exists = db_path.exists()
+    except OSError as exc:
+        raise GuardUnavailable(f"team_bridge/{db_path.name}: {exc}") from exc
+    if not exists:
+        return None
+    try:
+        store = Store(Path(config_dir))
+        owner = store.active_owner_readonly()
+        if owner is None:
+            return None
+        return store.designated_session_for_readonly(owner)
+    except Exception as exc:  # noqa: BLE001 — existing but unreadable store fails closed
+        raise GuardUnavailable(f"team_bridge/{db_path.name}: {type(exc).__name__}: {exc}") from exc
+
+
+def _active_mesh_moves(config_dir: Path) -> frozenset[str]:
+    """Session ids with a non-terminal move record under ``network/queue/move-<sid>.json``."""
+    directory = Path(config_dir) / "network" / "queue"
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        raise GuardUnavailable(f"network/queue: {exc}") from exc
+    protected: set[str] = set()
+    for entry in children:
+        if (
+            entry.name.startswith(".")
+            or not entry.name.startswith("move-")
+            or not entry.name.endswith(".json")
+        ):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise GuardUnavailable(f"network/queue/{entry.name}: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise GuardUnavailable(f"network/queue/{entry.name}: not an object")
+        phase = payload.get("phase")
+        if isinstance(phase, str) and phase in _MESH_MOVE_TERMINAL_PHASES:
+            continue
+        stem = entry.name[len("move-") : -len(".json")]
+        if stem:
+            protected.add(stem)
+        sid = payload.get("session_id")
+        if isinstance(sid, str) and sid:
+            protected.add(sid)
+    return frozenset(protected)
+
+
+@dataclass(frozen=True)
+class ProtectionSnapshot:
+    """Pass-scoped store-wide must-retain state, computed once per cleanup/hygiene pass.
+
+    Centralises every store-wide deletion and scratchpad-reclaim guard so
+    parent-class cleanup, delegated retention, and inactive parent scratchpad
+    hygiene enforce ONE unified set-and-forget contract. Fails closed via
+    :class:`GuardUnavailable` on unreadable store indexes (and records
+    per-index unreadable flags for holds and relayed asks so per-session
+    evaluations still surface exact reasons without ever deleting anything).
+    """
+
+    holds: dict[str, dict[str, Any]] = field(default_factory=dict)
+    holds_unreadable: str | None = None
+    pinned: frozenset[str] = frozenset()
+    picker: tuple[str, ...] = ()
+    recent: frozenset[str] = frozenset()
+    open_projects: frozenset[str] = frozenset()
+    aida_session_id: str | None = None
+    librarian_session_id: str | None = None
+    team_bridge_session_id: str | None = None
+    active_mesh_moves: frozenset[str] = frozenset()
+    live_runtime_sessions: frozenset[str] = frozenset()
+    pending_wake_deliveries: frozenset[str] = frozenset()
+    pending_wake_triggers: frozenset[str] = frozenset()
+    pending_spooled_turns: frozenset[str] = frozenset()
+    relayed_ask_origins: frozenset[str] = frozenset()
+    relayed_ask_origins_unreadable: str | None = None
+    live_resolved: Path | None = None
+
+    @classmethod
+    def build(
+        cls,
+        config_dir: Path,
+        now: float | None = None,
+        *,
+        include_recent_keep: bool = True,
+        live_dir: Path | None = None,
+        pinned: frozenset[str] | None = None,
+        open_projects: frozenset[str] | None = None,
+    ) -> ProtectionSnapshot:
+        """Build a fail-closed protection snapshot for ``config_dir`` at ``now``."""
+        root = Path(config_dir)
+        clock = time.time() if now is None else now
+        sessions_dir = root / SESSIONS_DIRNAME
+
+        holds_map: dict[str, dict[str, Any]] = {}
+        holds_unreadable: str | None = None
+        try:
+            holds_map = read_holds(sessions_dir)
+        except HoldsUnreadable as exc:
+            holds_unreadable = str(exc)
+
+        pinned_set = pinned_session_ids(root) if pinned is None else frozenset(pinned)
+        picker_rows: tuple[str, ...] = ()
+        recent_set: frozenset[str] = frozenset()
+        if include_recent_keep:
+            picker_rows = tuple(_picker_rows(root))
+            recent_set = frozenset(picker_rows[:RECENT_KEEP])
+
+        projects_set = (
+            open_project_sessions(root) if open_projects is None else frozenset(open_projects)
+        )
+        aida_sid = _companion_session_id(root / "aida" / "state.json", "aida/state.json")
+        librarian_sid = _companion_session_id(
+            root / "librarian" / "state.json", "librarian/state.json"
+        )
+        bridge_sid = _team_bridge_designated_session(root)
+        mesh_moves = _active_mesh_moves(root)
+        runtime_sessions = _live_runtime_registry_sessions(root)
+        wake_deliveries = _pending_wake_deliveries(root)
+        wake_triggers = _pending_wake_triggers(root, clock)
+        spooled_turns = _pending_spooled_turns(root)
+        relayed_origins, relayed_unreadable = _relayed_ask_origins(root, clock)
+
+        live_resolved: Path | None = None
+        if live_dir is not None:
+            try:
+                live_resolved = live_dir.resolve()
+            except OSError:
+                live_resolved = None
+
+        return cls(
+            holds=holds_map,
+            holds_unreadable=holds_unreadable,
+            pinned=pinned_set,
+            picker=picker_rows,
+            recent=recent_set,
+            open_projects=projects_set,
+            aida_session_id=aida_sid,
+            librarian_session_id=librarian_sid,
+            team_bridge_session_id=bridge_sid,
+            active_mesh_moves=mesh_moves,
+            live_runtime_sessions=runtime_sessions,
+            pending_wake_deliveries=wake_deliveries,
+            pending_wake_triggers=wake_triggers,
+            pending_spooled_turns=spooled_turns,
+            relayed_ask_origins=relayed_origins,
+            relayed_ask_origins_unreadable=relayed_unreadable,
+            live_resolved=live_resolved,
+        )
+
+
+def _scratchpad_git_hazard(directory: Path) -> str | None:
+    """Lazy wrapper around ``delegated_retention.scratchpad_git_hazard``."""
+    from local_operator.session.delegated_retention import scratchpad_git_hazard
+
+    return scratchpad_git_hazard(directory)
+
+
+def session_deletion_protection(
+    directory: Path,
+    config_dir: Path,
+    now: float | None = None,
+    *,
+    snapshot: ProtectionSnapshot | None = None,
+    include_recent: bool = False,
+    include_projects: bool = True,
+    parents: set[str] | frozenset[str] = frozenset(),
+    check_git_hazard: bool = False,
+    live_resolved: Path | None = None,
+    live_owner_gone: bool = False,
+    settling_asks: bool = False,
+) -> str | None:
+    """Unified must-retain predicate for deletion AND scratchpad reclaim.
+
+    Returns a short human-readable protection reason when ``directory`` MUST
+    NOT be deleted or have its scratchpad wiped, or ``None`` when no
+    must-retain signal holds. Fails closed on every error.
+    """
+    clock = time.time() if now is None else now
+    sid = directory.name
+    try:
+        snap = (
+            snapshot
+            if snapshot is not None
+            else ProtectionSnapshot.build(config_dir, clock, include_recent_keep=include_recent)
+        )
+    except GuardUnavailable as exc:
+        logger.warning(
+            "session cleanup: protection snapshot unavailable for %s (%s); keeping it",
+            sid,
+            exc,
+        )
+        return f"guard unavailable: {exc}"
+    try:
+        effective_live = live_resolved if live_resolved is not None else snap.live_resolved
+        if effective_live is not None:
+            try:
+                if directory.resolve() == effective_live:
+                    return "the current session"
+            except OSError:
+                return "cannot resolve path"
+        if snap.holds_unreadable is not None:
+            logger.error(
+                "session cleanup: holds unreadable for %s (%s); keeping it",
+                sid,
+                snap.holds_unreadable,
+            )
+            return "operator holds unreadable"
+        if sid in snap.holds:
+            return "held by the operator"
+        if sid in snap.pinned:
+            return PINNED_REASON
+        if snap.aida_session_id == sid:
+            return AIDA_REASON
+        if snap.librarian_session_id == sid:
+            return LIBRARIAN_REASON
+        if snap.team_bridge_session_id == sid:
+            return TEAM_BRIDGE_REASON
+        if sid in parents:
+            return "parent session still active"
+        if include_projects and sid in snap.open_projects:
+            return OPEN_PROJECT_REASON
+        if include_recent and sid in snap.recent:
+            return f"one of the {RECENT_KEEP} most recent"
+        if sid in snap.active_mesh_moves:
+            return ACTIVE_MESH_MOVE_REASON
+        if not live_owner_gone:
+            if _claimed(directory, clock):
+                return "claimed by a live process"
+            if _lease_runtime_alive(directory):
+                return "leased by a live process"
+            if _writer_lock_busy(directory):
+                return LIVE_WRITER_LOCK_REASON
+            if sid in snap.live_runtime_sessions:
+                return LIVE_RUNTIME_REGISTRY_REASON
+        if _has_armed_wake(config_dir, sid) and not (
+            settling_asks and _only_ask_deadline_wakes(config_dir, sid)
+        ):
+            return "has an armed wake"
+        if sid in snap.pending_wake_deliveries:
+            return PENDING_WAKE_DELIVERY_REASON
+        if sid in snap.pending_wake_triggers:
+            return PENDING_WAKE_TRIGGER_REASON
+        if sid in snap.pending_spooled_turns:
+            return PENDING_SPOOLED_TURN_REASON
+        if _has_armed_monitor(config_dir, sid):
+            return "has an armed monitor"
+        if _has_spooled_mail(directory):
+            return "has unread spooled mail"
+        if not settling_asks:
+            if _has_open_asks(directory):
+                return _OPEN_ASK_GUARD
+            if sid in snap.relayed_ask_origins:
+                return RELAYED_ASK_ORIGIN_REASON
+            if snap.relayed_ask_origins_unreadable is not None:
+                return RELAYED_ASK_UNREADABLE_REASON
+        if check_git_hazard:
+            hazard = _scratchpad_git_hazard(directory)
+            if hazard is not None:
+                return SCRATCHPAD_GIT_HAZARD_REASON
+    except Exception as exc:  # noqa: BLE001 — a guard that cannot answer keeps
+        logger.warning("session cleanup: guard failed for %s (%r); keeping it", sid, exc)
+        return f"guard failed: {type(exc).__name__}"
+    return None
+
+
 def _guard(
     directory: Path,
     config_dir: Path,
@@ -3406,6 +4058,8 @@ def _guard(
     if reason is not None:
         return reason
     try:
+        if not live_owner_gone and _writer_lock_busy(directory):
+            return LIVE_WRITER_LOCK_REASON
         if _has_spooled_mail(directory):
             return "has unread spooled mail"
         if not settling_asks and _has_open_asks(directory):
@@ -3605,6 +4259,25 @@ class DirScanIncomplete(Exception):
         super().__init__(f"{path}: {reason}")
 
 
+#: How far AHEAD of the pass clock an entry's ``st_mtime`` may sit and still be
+#: trusted as a genuine edit time (matching ``delegated_retention.MAX_BIRTH_SKEW_S``).
+#: Beyond +24 h is an implausible synthetic future timestamp (e.g. a QA test
+#: fixture stamping ``now + 688h``), which would otherwise hold a dead session as
+#: "pad edited within 12h" indefinitely; falling back to ``st_ctime_ns`` (which
+#: ``os.utime`` cannot forge into the future) keeps real recent writes protected
+#: while unblocking stale future-stamped fixtures.
+MAX_FUTURE_MTIME_SKEW_S = 86_400.0
+
+
+def effective_mtime_ns(info: os.stat_result, now: float | None = None) -> int:
+    """``st_mtime_ns`` for recency evaluation, clamping far-future mtimes to ``st_ctime_ns``."""
+    clock = time.time() if now is None else now
+    future_limit_ns = int((clock + MAX_FUTURE_MTIME_SKEW_S) * 1_000_000_000)
+    if info.st_mtime_ns > future_limit_ns:
+        return info.st_ctime_ns
+    return info.st_mtime_ns
+
+
 def bounded_dir_scan(
     directory: Path,
     max_entries: int = CONTENTS_MAX_ENTRIES,
@@ -3612,6 +4285,7 @@ def bounded_dir_scan(
     recency_max_entries: int | None = None,
     fresh_since_ns: int | None = None,
     strict: bool = False,
+    now: float | None = None,
 ) -> tuple[int, int, int, bool]:
     """``(bytes, entries, newest_mtime_ns, truncated)`` under ``directory``.
 
@@ -3675,8 +4349,9 @@ def bounded_dir_scan(
                                 entry.path, f"cannot be inspected ({exc.strerror or exc})"
                             ) from exc
                         continue
-                    newest = max(newest, info.st_mtime_ns)
-                    if fresh_since_ns is not None and info.st_mtime_ns >= fresh_since_ns:
+                    effective = effective_mtime_ns(info, now=now)
+                    newest = max(newest, effective)
+                    if fresh_since_ns is not None and effective >= fresh_since_ns:
                         # Recent activity found: the caller keeps the whole item,
                         # so its byte figure is never shown and the walk can stop.
                         return total, min(seen, max_entries), newest, False
@@ -4035,24 +4710,18 @@ def run_cleanup(
     # any other — they are never "empty" — but they are not on the picker,
     # so they are not what this guard protects.
     try:
-        picker = _picker_rows(config_dir)
+        snapshot = ProtectionSnapshot.build(
+            config_dir,
+            moment,
+            include_recent_keep=True,
+            live_dir=live_dir,
+        )
     except GuardUnavailable as exc:
         logger.warning("session cleanup: REFUSING to run, %s", exc)
         result.skipped = f"guard unavailable: {exc}"
         result.errors += 1
         return result
-    recent = set(picker[:RECENT_KEEP])
-    visible = set(picker)
-    try:
-        # Pins only ever ADD protection and apply with --force too: a pinned
-        # conversation is never listed removable. An unreadable pin file refuses
-        # the run, like an unavailable picker, rather than reading as "none".
-        pinned = pinned_session_ids(config_dir)
-    except GuardUnavailable as exc:
-        logger.warning("session cleanup: REFUSING to run, %s", exc)
-        result.skipped = f"guard unavailable: {exc}"
-        result.errors += 1
-        return result
+    visible = set(snapshot.picker)
     chosen: dict[str, Candidate] = {}
 
     # A directory several limits would take is reported once, under the first
@@ -4070,13 +4739,16 @@ def run_cleanup(
         name = entry.path.name
         if name in chosen:
             return True
-        if name in pinned:
-            protect(name, PINNED_REASON)
-            return False
-        if name in recent:
-            protect(name, f"one of the {RECENT_KEEP} most recent")
-            return False
-        guard = _guard(entry.path, config_dir, moment)
+        guard = session_deletion_protection(
+            entry.path,
+            config_dir,
+            moment,
+            snapshot=snapshot,
+            include_recent=True,
+            include_projects=True,
+            check_git_hazard=True,
+            live_resolved=live_resolved,
+        )
         if guard is not None:
             protect(name, guard)
             return False
@@ -4185,9 +4857,11 @@ def apply_cleanup(
     result.chosen = list(plan.chosen)
     result.skipped = plan.skipped
     try:
-        # Re-read at APPLY time: a pin placed between the preview and the
-        # confirmation is exactly the operator changing their mind about a row.
-        pinned = pinned_session_ids(config_dir)
+        # Re-read store-wide protections at APPLY time: a pin, hold, project
+        # link, wake delivery, or active move placed between preview and
+        # confirmation must still protect the row (RECENT_KEEP stays fixed to
+        # the preview per R2-2).
+        snapshot = ProtectionSnapshot.build(config_dir, moment, include_recent_keep=False)
     except GuardUnavailable as exc:
         logger.warning("session cleanup: REFUSING to apply, %s", exc)
         result.skipped = f"guard unavailable: {exc}"
@@ -4197,10 +4871,15 @@ def apply_cleanup(
         target = sessions_dir / candidate.session
         if not target.is_dir():
             continue
-        if candidate.session in pinned:
-            result.protected.append((candidate.session, f"{PINNED_REASON} (since the preview)"))
-            continue
-        guard = _guard(target, config_dir, moment)
+        guard = session_deletion_protection(
+            target,
+            config_dir,
+            moment,
+            snapshot=snapshot,
+            include_recent=False,
+            include_projects=True,
+            check_git_hazard=True,
+        )
         if guard is not None:
             result.protected.append((candidate.session, f"{guard} (since the preview)"))
             continue

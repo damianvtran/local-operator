@@ -1230,22 +1230,23 @@ def _hours(value: Any) -> int:
 @pytest.mark.parametrize(
     "raw,expected",
     [
+        (24, 24),
         (48, 48),
         (2, 2),
         (720, 720),
         (1, 2),
-        (0, 48),
-        (-5, 48),
+        (0, 24),
+        (-5, 24),
         (721, 720),
         (10**9, 720),
         ("96", 96),
-        ("abc", 48),
-        (True, 48),
-        (False, 48),
-        (None, 48),
+        ("abc", 24),
+        (True, 24),
+        (False, 24),
+        (None, 24),
         (2.0, 2),
-        (2.5, 48),
-        ([], 48),
+        (2.5, 24),
+        ([], 24),
     ],
 )
 def test_the_reader_clamps_and_never_returns_less_than_two_hours(
@@ -1257,7 +1258,7 @@ def test_the_reader_clamps_and_never_returns_less_than_two_hours(
 
 def test_the_default_policy_is_delegated_on_parent_off() -> None:
     policy = policy_from_config(_Cfg({}))
-    assert policy.delegated_enabled is True and policy.delegated_max_age_hours == 48
+    assert policy.delegated_enabled is True and policy.delegated_max_age_hours == 24
     assert policy.enabled is False and not policy.has_any_limit
 
 
@@ -4180,3 +4181,559 @@ def test_a_dry_run_reports_the_recent_keep_and_no_reclaim_rows(root: Path) -> No
     result = _pass(root, idle=False, now=moment, dry_run=True)
     assert result.content == []
     assert ("recent-dry", dr.CONTENT_PAD_RECENT_REASON) in result.content_kept
+
+
+# ---------------------------------------------------------------------------
+# PR 2: Leaked-subagent bug fixes, 24h/6h retention & 14d/30d parent hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_empty_scratchpad_with_fresh_mtime_does_not_hold_stale_subagent(root: Path) -> None:
+    """Bug 1 regression: an empty scratchpad/ whose mtime is NOW must never hold a dead subagent."""
+    directory = _mk(root, "emptypad", age_h=160)
+    pad = directory / "scratchpad"
+    pad.mkdir()
+    # Stamp scratchpad/ mtime to NOW (simulating entry removal self-touch).
+    _age(pad, NOW)
+
+    keep_reason, unreadable = dr._record_pad_floor(directory, now=NOW)
+    assert keep_reason is None and not unreadable
+
+    result = _pass(root, idle=False, now=NOW)
+    assert [c.session for c in result.removed] == ["emptypad"]
+    assert not directory.exists()
+
+
+def test_future_mtime_scratchpad_entry_does_not_pin_dead_subagent_forever(root: Path) -> None:
+    """Bug 2 regression: synthetic >24h future st_mtime clamps to st_ctime_ns."""
+    real_now = time.time()
+    eval_now = real_now + 60 * HOUR  # 60h after file creation -> st_ctime is 60h old
+    directory = root / "sessions" / "futurebug"
+    directory.mkdir(parents=True)
+    (directory / "origin.json").write_text(json.dumps({"origin": "subagent"}))
+    transcript = directory / "transcript.jsonl"
+    transcript.write_text('{"type":"message"}\n')
+    _age(transcript, eval_now - 160 * HOUR)
+    pad = directory / "scratchpad"
+    pad.mkdir()
+    note = pad / "notes.txt"
+    note.write_text("synthetic qa fixture\n")
+    # Stamp +688h ahead of eval_now (the measured e96d765c0b5a fixture bug).
+    _age(note, eval_now + 688 * HOUR)
+    _age(pad, eval_now - 160 * HOUR)
+
+    keep_reason, unreadable = dr._record_pad_floor(directory, now=eval_now)
+    assert keep_reason is None and not unreadable
+
+    result = _pass(root, idle=False, now=eval_now)
+    assert [c.session for c in result.removed] == ["futurebug"]
+    assert not directory.exists()
+
+
+def test_default_24h_policy_reaps_30h_subagent_and_keeps_12h_record(root: Path) -> None:
+    """Default delegated retention threshold is 24h (down from 48h)."""
+    _mk(root, "sub30h", age_h=30)
+    _mk(root, "sub12h", age_h=12)
+
+    result = _pass(root, policy=lambda: CleanupPolicy())
+    assert result.hours == 24
+    assert [c.session for c in result.removed] == ["sub30h"]
+    assert not (root / "sessions" / "sub30h").exists()
+    assert (root / "sessions" / "sub12h").is_dir()
+
+
+def test_settled_unpaused_subagent_reclaims_scratchpad_at_6h_keeping_transcript(
+    root: Path,
+) -> None:
+    """6h idle settled unpaused non-git subagent reclaims scratchpad while keeping transcript."""
+    # Settled parent (child record has numeric settled_at and paused=False).
+    parent = _mk(root, "parent", origin=None, age_h=8)
+    sub = _mk(root, "settled8h", age_h=8)
+    (parent / dr.ROSTER_NAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "records": [
+                    {
+                        "session_dir": str(sub),
+                        "settled_at": NOW - 8 * HOUR,
+                        "paused": False,
+                    }
+                ],
+            }
+        )
+    )
+    pad = sub / "scratchpad"
+    pad.mkdir()
+    artifact = pad / "dump.txt"
+    artifact.write_text("intermediate output\n")
+    subdir = pad / "work"
+    subdir.mkdir()
+    (subdir / "data.bin").write_bytes(b"abc" * 100)
+    for p in (artifact, subdir / "data.bin", subdir, pad):
+        _age(p, NOW - 8 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    assert result.removed == [], "record must stay until 24h for hub peek/resume"
+    assert sub.is_dir() and (sub / dr.TRANSCRIPT_FILENAME).is_file()
+    assert pad.is_dir() and list(pad.iterdir()) == [], "scratchpad entries must be reclaimed"
+    assert len(result.content) == 1
+    row = result.content[0]
+    assert row.session == "settled8h"
+    assert row.policy == dr.DELEGATED_SCRATCHPAD_POLICY
+    assert row.classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
+    assert row.manifest and Path(row.manifest).is_file()
+    log_rows = [
+        json.loads(line)
+        for line in (root / "sessions" / CLEANUP_LOG_NAME).read_text().splitlines()
+        if line.strip()
+    ]
+    assert any(r["session"] == "settled8h" and r["phase"] == "planned" for r in log_rows)
+    assert any(r["session"] == "settled8h" and r["phase"] == "completed" for r in log_rows)
+
+
+def test_6h_settled_subagent_scratchpad_reclaim_respects_all_guards(root: Path) -> None:
+    """Paused, in-flight, <6h, fresh-pad, git-hazard, and project-linked subagents keep pads."""
+    parent = _mk(root, "parent", origin=None, age_h=2)
+
+    paused_sub = _mk(root, "paused8h", age_h=8)
+    inflight_sub = _mk(root, "inflight8h", age_h=8)
+    young_sub = _mk(root, "young4h", age_h=4)
+    fresh_pad_sub = _mk(root, "freshpad8h", age_h=8)
+    dirty_sub = _mk(root, "dirty8h", age_h=8)
+    proj_sub = _mk(root, "proj8h", age_h=8)
+
+    (parent / dr.ROSTER_NAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "records": [
+                    {
+                        "session_dir": str(paused_sub),
+                        "settled_at": NOW - 8 * HOUR,
+                        "paused": True,
+                    },
+                    {
+                        "session_dir": str(inflight_sub),
+                        "settled_at": None,
+                        "paused": False,
+                    },
+                ],
+            }
+        )
+    )
+    _project(root, "openp", "active", ["proj8h"])
+
+    for sub in (paused_sub, inflight_sub, young_sub, fresh_pad_sub, proj_sub):
+        pad = sub / "scratchpad"
+        pad.mkdir()
+        f = pad / "keep.txt"
+        f.write_text("keep\n")
+        stamp = NOW - 3 * HOUR if sub is fresh_pad_sub else NOW - 8 * HOUR
+        _age(f, stamp)
+        _age(pad, stamp)
+
+    dirty_pad = dirty_sub / "scratchpad"
+    dirty_pad.mkdir()
+    repo = dirty_pad / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "wip.txt").write_text("unsaved\n")
+    for p in sorted(dirty_pad.rglob("*"), reverse=True):
+        _age(p, NOW - 8 * HOUR)
+    _age(dirty_pad, NOW - 8 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    assert result.content == []
+    for sub in (paused_sub, inflight_sub, young_sub, fresh_pad_sub, proj_sub):
+        assert (sub / "scratchpad" / "keep.txt").is_file(), f"{sub.name} pad must stay"
+    assert (dirty_sub / "scratchpad" / "repo" / "wip.txt").is_file()
+
+
+def _seed_recent_parents(root: Path, count: int = 10) -> None:
+    """Create ``count`` recent user sessions so older parents fall outside RECENT_KEEP."""
+    for idx in range(count):
+        _mk(root, f"recent{idx:02d}", origin=None, age_h=1 + idx * 0.1)
+
+
+def test_inactive_parent_14d_hygiene_and_30d_non_git_reclaim(root: Path) -> None:
+    """Unprotected parents run safe arms at >=14d and non-git reclaim at >=30d; transcripts stay."""
+    _seed_recent_parents(root, 10)
+
+    # 20d idle parent (14d <= age < 30d): build/ & stale log go, evidence/ & notes.md stay!
+    p20 = _mk(root, "parent20d", origin=None, age_h=20 * 24)
+    pad20 = p20 / "scratchpad"
+    (pad20 / "build").mkdir(parents=True)
+    (pad20 / "build" / "out.o").write_bytes(b"x" * 1024)
+    (pad20 / "evidence-cache").mkdir()
+    (pad20 / "evidence-cache" / "bench.json").write_text("{}\n")
+    _stale_file(pad20 / "old.log", age_h=20 * 24)
+    (pad20 / "notes.md").write_text("keep until 30d\n")
+
+    # 35d idle workstream (>= 30d, clean): both build/ and non-git notes.md go, transcript stays!
+    p35 = _mk(root, "parent35d", origin="agent-workstream", age_h=35 * 24)
+    pad35 = p35 / "scratchpad"
+    pad35.mkdir()
+    (pad35 / "notes.md").write_text("reclaim at 30d\n")
+    (pad35 / "artifacts").mkdir()
+    (pad35 / "artifacts" / "frame.png").write_bytes(b"png")
+
+    # 35d idle parent with dirty git repo: non-git notes.md stays (git hazard blocks 30d wipe)!
+    p35_dirty = _mk(root, "parent35d-dirty", origin=None, age_h=35 * 24)
+    pad35_dirty = p35_dirty / "scratchpad"
+    pad35_dirty.mkdir()
+    (pad35_dirty / "notes.md").write_text("keep because dirty repo\n")
+    dirty_repo = pad35_dirty / "repo"
+    dirty_repo.mkdir()
+    _git(dirty_repo, "init", "-q", "-b", "main")
+    (dirty_repo / "dirty.txt").write_text("wip\n")
+
+    # Age all pads past 12h grace.
+    for pad in (pad20, pad35, pad35_dirty):
+        for p in sorted(pad.rglob("*"), reverse=True):
+            _age(p, NOW - 20 * 24 * HOUR)
+        _age(pad, NOW - 20 * 24 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+
+    # User conversations are NEVER deleted by delegated retention.
+    assert p20.is_dir() and (p20 / dr.TRANSCRIPT_FILENAME).is_file()
+    assert p35.is_dir() and (p35 / dr.TRANSCRIPT_FILENAME).is_file()
+    assert p35_dirty.is_dir() and (p35_dirty / dr.TRANSCRIPT_FILENAME).is_file()
+
+    # 20d parent: build & stale log gone, evidence & plain notes kept.
+    assert not (pad20 / "build").exists()
+    assert not (pad20 / "old.log").exists()
+    assert (pad20 / "evidence-cache" / "bench.json").is_file()
+    assert (pad20 / "notes.md").is_file()
+
+    # 35d workstream: non-git entries reclaimed, transcript & pad root kept.
+    assert list(pad35.iterdir()) == []
+    # 35d dirty parent: git hazard vetoes 30d non-git reclaim.
+    assert (pad35_dirty / "notes.md").is_file()
+    assert (pad35_dirty / "repo" / "dirty.txt").is_file()
+
+    by_session = {row.session: row for row in result.content}
+    assert by_session["parent20d"].policy == dr.INACTIVE_PARENT_SCRATCHPAD_POLICY
+    assert by_session["parent35d"].policy == dr.INACTIVE_PARENT_SCRATCHPAD_POLICY
+    assert dr.CONTENT_CLASS_INACTIVE_SCRATCHPAD in by_session["parent35d"].classes
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "wake_60d",
+        "wake_delivery",
+        "wake_trigger",
+        "wake_spooled",
+        "relayed_ask_origin",
+        "open_project",
+        "aida",
+        "librarian",
+        "team_bridge",
+        "mesh_move",
+        "transcript_lock",
+        "runtime_registry",
+    ],
+)
+def test_60d_protected_parent_scratchpad_is_never_touched(root: Path, signal: str) -> None:
+    """Set-and-forget: ANY must-retain signal vetoes 14d/30d parent scratchpad hygiene."""
+    import fcntl
+
+    _seed_recent_parents(root, 10)
+    parent = _mk(root, "waker60d", origin=None, age_h=60 * 24)
+    pad = parent / "scratchpad"
+    (pad / "build").mkdir(parents=True)
+    (pad / "build" / "out.o").write_bytes(b"x" * 1024)
+    (pad / "notes.md").write_text("critical state for 60d wake\n")
+    for p in sorted(pad.rglob("*"), reverse=True):
+        _age(p, NOW - 60 * 24 * HOUR)
+    _age(pad, NOW - 60 * 24 * HOUR)
+
+    fds: list[int] = []
+    sid = "waker60d"
+    if signal == "wake_60d":
+        (root / "wakes").mkdir(exist_ok=True)
+        (root / "wakes" / f"{sid}.json").write_text(
+            json.dumps(
+                {
+                    "session_id": sid,
+                    "schedules": [
+                        {"id": "cadence", "next_due_at": int((NOW + 60 * 24 * HOUR) * 1000)}
+                    ],
+                }
+            )
+        )
+    elif signal == "wake_delivery":
+        (root / "wakes" / "deliveries").mkdir(parents=True, exist_ok=True)
+        (root / "wakes" / "deliveries" / f"{sid}.json").write_text(
+            json.dumps({"schema_version": 1, "session_id": sid})
+        )
+    elif signal == "wake_trigger":
+        (root / "wakes" / "triggers" / "pending").mkdir(parents=True, exist_ok=True)
+        (root / "wakes" / "triggers" / "pending" / f"{sid}.json").write_text(
+            json.dumps(
+                {"schema_version": 1, "target": sid, "updated_at_ms": int((NOW - 3600) * 1000)}
+            )
+        )
+    elif signal == "wake_spooled":
+        (root / "wakes" / "spooled").mkdir(parents=True, exist_ok=True)
+        (root / "wakes" / "spooled" / f"{sid}.json").write_text(
+            json.dumps({"schema_version": 1, "session_id": sid})
+        )
+    elif signal == "relayed_ask_origin":
+        from local_operator.asks import store as ask_store
+
+        ask_store.append_event(
+            root / "sessions" / "recent00",
+            {
+                "v": ask_store.EVENT_SCHEMA,
+                "kind": ask_store.EVENT_RELAYED,
+                "ask_id": "rel-60d",
+                "at": int((NOW - 60) * 1000),
+                "relay": {"session_id": sid, "ask_id": "orig-60d"},
+            },
+        )
+    elif signal == "open_project":
+        _project(root, "p60", "active", [sid])
+    elif signal == "aida":
+        (root / "aida").mkdir(exist_ok=True)
+        (root / "aida" / "state.json").write_text(
+            json.dumps({"schema_version": 1, "session_id": sid, "paused_at": int(NOW * 1000)})
+        )
+    elif signal == "librarian":
+        (root / "librarian").mkdir(exist_ok=True)
+        (root / "librarian" / "state.json").write_text(
+            json.dumps({"schema_version": 1, "session_id": sid, "paused_at": int(NOW * 1000)})
+        )
+    elif signal == "team_bridge":
+        from local_operator.team_bridge.store import OwnerReceipt, Store
+        from local_operator.team_bridge.types import OwnerSnapshot
+
+        Store(root).commit_enrollment(
+            OwnerSnapshot(
+                credential_id=1,
+                account_id="acct-1",
+                tenant_id="tenant-1",
+                endpoint_id="ep-1",
+                canonical_base_url="https://bridge.example.test",
+                enrollment_generation=1,
+            ),
+            OwnerReceipt(consent_version="v1", consent_ref="ref-1"),
+            cos_session_id=sid,
+        )
+    elif signal == "mesh_move":
+        (root / "network" / "queue").mkdir(parents=True, exist_ok=True)
+        (root / "network" / "queue" / f"move-{sid}.json").write_text(
+            json.dumps({"session_id": sid, "phase": "paused"})
+        )
+    elif signal == "transcript_lock":
+        fd = os.open(os.fspath(parent / ".transcript.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fds.append(fd)
+    elif signal == "runtime_registry":
+        from local_operator.session.runtime import registry
+        from local_operator.session.runtime.types import SessionRecord
+
+        run_dir = registry.ensure_run_dir(root)
+        rec = SessionRecord(
+            pid=os.getpid(),
+            kind="tui",
+            session_id=sid,
+            conversation_name="Active",
+            cwd=str(root),
+            model_label="m",
+            control_port=0,
+            control_key="k",
+            started_at=time.time(),
+            heartbeat_at=time.time(),
+        )
+        (run_dir / f"{os.getpid()}.json").write_text(json.dumps(rec.to_json()))
+
+    try:
+        result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+    assert result.content == [], f"{signal} must veto 14d/30d parent scratchpad hygiene"
+    assert (pad / "build" / "out.o").is_file()
+    assert (pad / "notes.md").is_file()
+    assert parent.is_dir()
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "wake_60d",
+        "wake_delivery",
+        "wake_trigger",
+        "wake_spooled",
+        "relayed_ask_origin",
+        "open_project",
+        "aida",
+        "librarian",
+        "team_bridge",
+        "mesh_move",
+        "transcript_lock",
+        "runtime_registry",
+    ],
+)
+def test_every_must_retain_signal_blocks_delegated_deletion_and_6h_scratchpad_wipe(
+    root: Path, signal: str
+) -> None:
+    """Every must-retain signal blocks BOTH 24h delegated reap AND 6h settled scratchpad wipe."""
+    import fcntl
+
+    old_sub = _mk(root, "sub40h", age_h=40)
+    mid_sub = _mk(root, "sub10h", age_h=10)
+    for sub in (old_sub, mid_sub):
+        pad = sub / "scratchpad"
+        pad.mkdir()
+        f = pad / "state.txt"
+        f.write_text("keep\n")
+        _age(f, NOW - 10 * HOUR)
+        _age(pad, NOW - 10 * HOUR)
+
+    fds: list[int] = []
+    # Apply the signal to BOTH old_sub (at risk of 24h deletion) and mid_sub (at risk of 6h wipe).
+    # For single-slot signals (aida/librarian/team_bridge), test old_sub first then mid_sub.
+    single_slot = signal in {"aida", "librarian", "team_bridge"}
+    targets = [old_sub] if single_slot else [old_sub, mid_sub]
+
+    def arm(target_dir: Path) -> None:
+        sid = target_dir.name
+        if signal == "wake_60d":
+            (root / "wakes").mkdir(exist_ok=True)
+            (root / "wakes" / f"{sid}.json").write_text(
+                json.dumps(
+                    {
+                        "session_id": sid,
+                        "schedules": [
+                            {"id": "w60", "next_due_at": int((NOW + 60 * 24 * HOUR) * 1000)}
+                        ],
+                    }
+                )
+            )
+        elif signal == "wake_delivery":
+            (root / "wakes" / "deliveries").mkdir(parents=True, exist_ok=True)
+            (root / "wakes" / "deliveries" / f"{sid}.json").write_text(
+                json.dumps({"schema_version": 1, "session_id": sid})
+            )
+        elif signal == "wake_trigger":
+            (root / "wakes" / "triggers" / "pending").mkdir(parents=True, exist_ok=True)
+            (root / "wakes" / "triggers" / "pending" / f"{sid}.json").write_text(
+                json.dumps(
+                    {"schema_version": 1, "target": sid, "updated_at_ms": int((NOW - 3600) * 1000)}
+                )
+            )
+        elif signal == "wake_spooled":
+            (root / "wakes" / "spooled").mkdir(parents=True, exist_ok=True)
+            (root / "wakes" / "spooled" / f"{sid}.json").write_text(
+                json.dumps({"schema_version": 1, "session_id": sid})
+            )
+        elif signal == "relayed_ask_origin":
+            from local_operator.asks import store as ask_store
+
+            watcher = _mk(root, f"watcher-{sid}", origin=None, age_h=1)
+            ask_store.append_event(
+                watcher,
+                {
+                    "v": ask_store.EVENT_SCHEMA,
+                    "kind": ask_store.EVENT_RELAYED,
+                    "ask_id": f"rel-{sid}",
+                    "at": int((NOW - 60) * 1000),
+                    "relay": {"session_id": sid, "ask_id": f"orig-{sid}"},
+                },
+            )
+        elif signal == "open_project":
+            _project(root, f"p-{sid}", "active", [sid])
+        elif signal == "aida":
+            (root / "aida").mkdir(exist_ok=True)
+            (root / "aida" / "state.json").write_text(
+                json.dumps({"schema_version": 1, "session_id": sid, "paused_at": int(NOW * 1000)})
+            )
+        elif signal == "librarian":
+            (root / "librarian").mkdir(exist_ok=True)
+            (root / "librarian" / "state.json").write_text(
+                json.dumps({"schema_version": 1, "session_id": sid, "paused_at": int(NOW * 1000)})
+            )
+        elif signal == "team_bridge":
+            from local_operator.team_bridge.store import OwnerReceipt, Store
+            from local_operator.team_bridge.types import OwnerSnapshot
+
+            Store(root).commit_enrollment(
+                OwnerSnapshot(
+                    credential_id=1,
+                    account_id="acct-1",
+                    tenant_id="tenant-1",
+                    endpoint_id="ep-1",
+                    canonical_base_url="https://bridge.example.test",
+                    enrollment_generation=1,
+                ),
+                OwnerReceipt(consent_version="v1", consent_ref="ref-1"),
+                cos_session_id=sid,
+            )
+        elif signal == "mesh_move":
+            (root / "network" / "queue").mkdir(parents=True, exist_ok=True)
+            (root / "network" / "queue" / f"move-{sid}.json").write_text(
+                json.dumps({"session_id": sid, "phase": "finishing"})
+            )
+        elif signal == "transcript_lock":
+            fd = os.open(os.fspath(target_dir / ".transcript.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fds.append(fd)
+        elif signal == "runtime_registry":
+            from local_operator.session.runtime import registry
+            from local_operator.session.runtime.types import SessionRecord
+
+            run_dir = registry.ensure_run_dir(root)
+            rec = SessionRecord(
+                pid=os.getpid(),
+                kind="tui",
+                session_id=sid,
+                conversation_name="Active",
+                cwd=str(root),
+                model_label="m",
+                control_port=0,
+                control_key="k",
+                started_at=time.time(),
+                heartbeat_at=time.time(),
+            )
+            (run_dir / f"{sid}.json").write_text(json.dumps(rec.to_json()))
+
+    for t in targets:
+        arm(t)
+    try:
+        result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    finally:
+        for fd in fds:
+            os.close(fd)
+        fds.clear()
+
+    assert old_sub.is_dir(), f"{signal} must block 24h deletion of sub40h"
+    assert (old_sub / "scratchpad" / "state.txt").is_file()
+    if not single_slot:
+        assert (mid_sub / "scratchpad" / "state.txt").is_file(), f"{signal} must block 6h wipe"
+        assert [row for row in result.content if row.session in {"sub40h", "sub10h"}] == []
+    else:
+        # Also verify the single-slot signal protects mid_sub from 6h scratchpad wipe.
+        mid2 = _mk(root, "sub10h_single", age_h=10)
+        pad2 = mid2 / "scratchpad"
+        pad2.mkdir()
+        f2 = pad2 / "state.txt"
+        f2.write_text("keep\n")
+        _age(f2, NOW - 10 * HOUR)
+        _age(pad2, NOW - 10 * HOUR)
+        if signal == "team_bridge":
+            from local_operator.team_bridge.store import Store
+
+            store = Store(root)
+            owner = store.active_owner_readonly()
+            assert owner is not None
+            store.update_designated_session(owner, mid2.name)
+        else:
+            arm(mid2)
+        result2 = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy(), only=())
+        assert (pad2 / "state.txt").is_file(), f"{signal} must block 6h wipe of single-slot target"
+        assert [row for row in result2.content if row.session == mid2.name] == []
