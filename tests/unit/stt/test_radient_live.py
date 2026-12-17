@@ -71,6 +71,58 @@ def _of(events: list[Any], kind: type) -> list[Any]:
     return [event for event in events if isinstance(event, kind)]
 
 
+#: The loggers the log test lowers to DEBUG BY NAME: the module's own, and the
+#: wire clients that carry the bearer on the mint. ``radient_live.wire`` is
+#: deliberately absent: its INFO pin is the product's control and stays as the
+#: module set it.
+_LOG_SCOPES = (rl.logger.name, "httpx", "httpcore")
+
+
+def _capture_debug_whatever_ran_before(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Turn DEBUG capture on for this flow regardless of the worker's history.
+
+    WHY THIS EXISTS. ``caplog.set_level(DEBUG)`` with no logger lowers only the
+    ROOT, and a logger that carries a level of its own ignores the root's.
+    ``logger.quiet_wire_clients`` gives ``httpx``/``httpcore`` exactly that, in
+    process, and a test that reached it earlier on the same xdist worker left
+    the pin behind (``session/runtime/test_process_reaper.py``, through
+    ``process.main``; fixed at that source in the same change).
+
+    THE MEASURED FAILURE (Main Full Suite run 49936786414, shard
+    ``test (3.13, 1)``, both attempts): ``assert caplog.records`` saw ``[]``.
+    Every record this flow produces comes from those two clients (measured: 28
+    httpcore DEBUG, 2 httpx INFO); this module logs nothing on the path. So the
+    pin emptied the capture, and only that guard kept the secret assertions from
+    passing over an empty log. uvicorn 0.54 adds one ERROR from the fake hub's
+    refused upgrade and 0.58 (CI's) does not, which is why the same order still
+    passed on the older install.
+
+    So each scope is set BY NAME (``caplog`` restores every level), which also
+    outranks a level left on ``local_operator`` or ``local_operator.stt``. The
+    loop covers the two states a level cannot: a logger left ``disabled`` (what
+    ``dictConfig`` does to existing loggers by default), and one left
+    non-propagating where the capture handler is not attached (pytest < 9
+    attaches it to the root only). ``logging.disable`` needs nothing here:
+    ``caplog.set_level`` lifts it.
+    """
+    caplog.set_level(logging.DEBUG)
+    for scope in _LOG_SCOPES:
+        caplog.set_level(logging.DEBUG, logger=scope)
+    for name, lg in list(logging.root.manager.loggerDict.items()):
+        # The scopes, their children (``httpcore.http11`` is the emitter) and
+        # their ancestors (propagation runs through ``local_operator``).
+        if not isinstance(lg, logging.Logger) or not any(
+            name == scope or name.startswith(f"{scope}.") or scope.startswith(f"{name}.")
+            for scope in _LOG_SCOPES
+        ):
+            continue
+        monkeypatch.setattr(lg, "disabled", False)
+        if not lg.propagate and caplog.handler not in lg.handlers:
+            monkeypatch.setattr(lg, "propagate", True)
+
+
 @pytest.mark.asyncio
 async def test_happy_path_streams_frames_and_surfaces_only_verified_text() -> None:
     got_audio = asyncio.Event()
@@ -427,8 +479,10 @@ def test_request_id_namespace_is_pinned() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_secret_reaches_any_log_line(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.DEBUG)
+async def test_no_secret_reaches_any_log_line(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _capture_debug_whatever_ran_before(caplog, monkeypatch)
 
     async def script(conn: FakeConn) -> None:
         await conn.ready()
@@ -452,6 +506,15 @@ async def test_no_secret_reaches_any_log_line(caplog: pytest.LogCaptureFixture) 
     for secret in [FAKE_BEARER, *tickets, "vlt_SYNTHETIC_TICKET", "private words"]:
         assert secret not in logged
     assert all(secret not in repr(event) for event in events for secret in tickets)
+    # CONTROLS, so "no secret was logged" cannot hold over a capture that missed
+    # the loggers it is about. The wire clients that carried the bearer were
+    # captured, the transport at DEBUG...
+    captured = {(record.name.split(".")[0], record.levelno) for record in caplog.records}
+    assert ("httpcore", logging.DEBUG) in captured, captured
+    assert "httpx" in {name for name, _ in captured}, captured
+    # ...and so is this module's own logger, which this path never writes to.
+    rl.logger.debug("capture control")
+    assert rl.logger.name in {record.name for record in caplog.records}
 
 
 @pytest.mark.parametrize("root", ["versioned", "bare"])
