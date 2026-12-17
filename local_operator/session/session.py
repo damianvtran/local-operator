@@ -444,7 +444,7 @@ if TYPE_CHECKING:
     # Type-only: the consent intent is a harness value, held without being
     # constructed here.
     from local_operator.harness.finisher import FinisherLimits, FinisherResult
-    from local_operator.harness.types import DurableWriteIntent
+    from local_operator.harness.types import DurableWriteIntent, ProposedProfileWrite
     from local_operator.harness.verifier import VerifierLimits, VerifierVerdict
     from local_operator.harness.verifier_evidence import VerifierEvidence
     from local_operator.mcp.manager import McpManager
@@ -5611,7 +5611,7 @@ class Session:
         #: Install the session-owned account-profile consent
         #: (:meth:`_authorize_account_profile_write`) when no explicit seam was
         #: passed. Off by default so an SDK/embedding host keeps today's
-        #: ``no_seam`` refusal byte for byte; the CLI headless path and the
+        #: ``no_seam`` refusal byte for byte; the CLI headless REPL and the
         #: runtime that serves the TUI/desktop/phone turn it on.
         owner_prompt_consent: bool = False,
         # The attached runtime opts in separately from headless profile consent.
@@ -7071,6 +7071,9 @@ class Session:
         self._request_approval = request_approval
         self._authorize_durable_write = authorize_durable_write
         self._owner_prompt_consent = bool(owner_prompt_consent)
+        self._exec_profile_proposals = False
+        self._owner_turn_from_local_ui = False
+        self._workstream_profile_run: str | None = None
         self._local_plugin_setup_host = local_plugin_setup_host
         self._spawn_untrusted = bool(spawn_untrusted)
         if authorize_durable_write is None and owner_prompt_consent:
@@ -14876,7 +14879,7 @@ class Session:
         machine_input: bool = False,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
-        input_surface: str = "tui",
+        input_surface: str | None = None,
         inline_ui: bool | None = None,
     ) -> None:
         """Run one user turn to completion (awaitable) or raise.
@@ -15182,8 +15185,8 @@ class Session:
             # A harness-minted row is not human input, so it carries no stamp and
             # the run inherits the conversation's last driver.
             if not harness_injected:
-                _stamp_input_surface(user, input_surface)
-                if inline_ui is True or (inline_ui is None and input_surface == "tui"):
+                _stamp_input_surface(user, input_surface or "tui")
+                if inline_ui is True or (inline_ui is None and input_surface in (None, "tui")):
                     user._inline_ui_viewer_capable = True
             if harness_injected:
                 user._loop_iteration = _loop_iteration
@@ -15203,7 +15206,9 @@ class Session:
                     **(user.provider_payload or {}),
                     RENDERED_INJECTION_KEY: True,
                 }
-            self._admit_owner_turn_input(user)
+            self._admit_owner_turn_input(
+                user, input_surface=input_surface if mesh_origin is None else None
+            )
             initial: list[AgentMessage] = [catchup, user] if catchup is not None else [user]
             # PARKED WAKES FOLD HERE, beside the catch-up fold above: a wake that
             # fired during the operator's conversation was held rather than
@@ -15315,7 +15320,7 @@ class Session:
         delivery: BusyDelivery | str | None = None,
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
-        input_surface: str = "tui",
+        input_surface: str | None = None,
         inline_ui: bool | None = None,
     ) -> None:
         """Inject an identified steering message into the running turn.
@@ -15407,8 +15412,8 @@ class Session:
         # ADR 0009: a steer is human input, so it flips the run it lands in (a
         # phone steer into a desk-started run makes that run mobile-origin).
         if not harness_injected:
-            _stamp_input_surface(message, input_surface)
-            if inline_ui is True or (inline_ui is None and input_surface == "tui"):
+            _stamp_input_surface(message, input_surface or "tui")
+            if inline_ui is True or (inline_ui is None and input_surface in (None, "tui")):
                 message._inline_ui_viewer_capable = True
         if harness_injected:
             # The stamp goes on the row THIS call mints, at the one place the
@@ -15422,7 +15427,9 @@ class Session:
                 RENDERED_INJECTION_KEY: True,
             }
         self._steering_queue.put_nowait(message)
-        self._admit_owner_turn_input(message)
+        self._admit_owner_turn_input(
+            message, input_surface=input_surface if mesh_origin is None else None
+        )
         if producer_command_id is not None:
             self._steering_producers[id(message)] = producer_command_id
         self._record_steer_delivery(message, delivery)
@@ -22489,6 +22496,101 @@ class Session:
         resolver = self._fallback_tool_resolver
         return resolver(name) if resolver is not None else None
 
+    def enable_exec_profile_proposals(self) -> None:
+        """Only the exec host opts in, and only for a recorded workstream."""
+        from local_operator.resume import ORIGIN_AGENT_WORKSTREAM, session_origin
+
+        if (
+            self._authorize_durable_write is None
+            and not self._parent_session_id
+            and self._job_id is None
+            and not self._side_conversation
+            and self._confinement_root is None
+            and self._shell_write_root is None
+            and session_origin(self._transcript.directory) == ORIGIN_AGENT_WORKSTREAM
+        ):
+            self._exec_profile_proposals = True
+
+    def _propose_workstream_write(
+        self, intent: "DurableWriteIntent"
+    ) -> "ProposedProfileWrite | None":
+        # A steer can arrive AFTER the turn's context was built. Require its
+        # consumption in this very run, not a viewer, a persisted driver, an
+        # ask answer, or the workstream's machine-authored opening brief.
+        if (
+            self._turn_task is None
+            or self._workstream_profile_run is None
+            or self._workstream_profile_run != self._attention_run_token
+            or _APPROVAL_RUN.get() != (self, self._workstream_profile_run)
+            or intent.operator_only
+            or intent.kind not in {"agent", "team", "skill"}
+            or intent.operation not in {"create", "update", "revert"}
+            or intent.proposal is None
+        ):
+            return None
+        return self._file_profile_proposal(intent, consent=False, review_only=True)
+
+    def _file_profile_proposal(
+        self, intent: "DurableWriteIntent", *, consent: bool, review_only: bool = False
+    ) -> "ProposedProfileWrite | None":
+        assert intent.proposal is not None
+        from local_operator import profile_proposals
+        from local_operator.harness.types import ProposedProfileWrite
+
+        # A skill proposal has no registry of its own: it lives in the same
+        # config root the agent/team ones do, the root ``profile_proposal``
+        # and ``decide_profile_proposal`` read (``agent or team`` registry).
+        registry = (
+            self.agent_registry
+            if intent.kind == "agent"
+            else (
+                self.team_registry
+                if intent.kind == "team"
+                else self.agent_registry or self.team_registry
+            )
+        )
+        if registry is None:
+            return None
+        lineage = self._profile_lineage_record()
+        if review_only:
+            # No later host may mistake an exec draft for an autonomous plan.
+            lineage["clean"] = False
+        record = profile_proposals.file(
+            Path(registry.config_dir),
+            session_id=self._session_id,
+            tool_call_id=intent.tool_call_id,
+            trust="untrusted" if not lineage["clean"] else "owner" if consent else "agent",
+            trigger=self._run_last_trigger or "internal",
+            lineage=lineage,
+            **intent.proposal,
+        )
+        if record["state"] == profile_proposals.STATE_PENDING:
+            # The receipt tells the model to show this proposal to the user,
+            # so it is what a LATER owner "yes" may refer to (see
+            # ``_note_run_input``, which binds each owner text to the
+            # proposal displayed before it arrived).
+            self._last_displayed_profile_proposal = record["id"]
+        return ProposedProfileWrite(
+            state=str(record["state"]),
+            review_only=review_only,
+            proposal_id=record["id"],
+            profile_kind=record["kind"],
+            profile_name=record["name"],
+            changes=intent.changes,
+            diff=tuple(intent.summary.splitlines()),
+            summary=tuple(
+                profile_proposals.summary_line(item)
+                for item in profile_proposals.summarize_changes(
+                    profile_proposals.changes(
+                        record.get("before"),
+                        record["after"],
+                        record.get("fields") or [],
+                        record["kind"],
+                    )
+                )
+            ),
+        )
+
     async def _authorize_account_profile_write(self, intent: "DurableWriteIntent") -> Any:
         """Use host-held input witnesses; otherwise file a bounded proposal.
 
@@ -22560,59 +22662,7 @@ class Session:
             ):
                 return f"owner-prompt:{self._session_id or 'session'}@{run_ms}"
         if intent.proposal is not None and not operator_only:
-            from local_operator import profile_proposals
-            from local_operator.harness.types import ProposedProfileWrite
-
-            # A skill proposal has no registry of its own: it lives in the same
-            # config root the agent/team ones do, the root ``profile_proposal``
-            # and ``decide_profile_proposal`` read (``agent or team`` registry).
-            registry = (
-                self.agent_registry
-                if intent.kind == "agent"
-                else (
-                    self.team_registry
-                    if intent.kind == "team"
-                    else self.agent_registry or self.team_registry
-                )
-            )
-            if registry is None:
-                return None
-            record = profile_proposals.file(
-                Path(registry.config_dir),
-                session_id=self._session_id,
-                tool_call_id=intent.tool_call_id,
-                trust=(
-                    "untrusted" if self.profile_lineage()[1] else "owner" if consent else "agent"
-                ),
-                trigger=self._run_last_trigger or "internal",
-                lineage=self._profile_lineage_record(),
-                **intent.proposal,
-            )
-            if record["state"] == profile_proposals.STATE_PENDING:
-                # The receipt tells the model to show this proposal to the user,
-                # so it is what a LATER owner "yes" may refer to (see
-                # ``_note_run_input``, which binds each owner text to the
-                # proposal displayed before it arrived).
-                self._last_displayed_profile_proposal = record["id"]
-            return ProposedProfileWrite(
-                state=str(record["state"]),
-                proposal_id=record["id"],
-                profile_kind=record["kind"],
-                profile_name=record["name"],
-                changes=intent.changes,
-                diff=tuple(intent.summary.splitlines()),
-                summary=tuple(
-                    profile_proposals.summary_line(item)
-                    for item in profile_proposals.summarize_changes(
-                        profile_proposals.changes(
-                            record.get("before"),
-                            record["after"],
-                            record.get("fields") or [],
-                            record["kind"],
-                        )
-                    )
-                ),
-            )
+            return self._file_profile_proposal(intent, consent=consent)
         gate = self._request_approval
         if gate is None:
             from local_operator.harness.approval import ApprovalUnavailableError
@@ -22961,7 +23011,9 @@ class Session:
                 return False
         return True
 
-    def _admit_owner_turn_input(self, message: Message) -> None:
+    def _admit_owner_turn_input(
+        self, message: Message, *, input_surface: str | None = None
+    ) -> None:
         """Track typed prompt/steer acceptance without licensing a pending row."""
         if _profile_input_class(message) == "owner":
             # Prompt and steer admission run synchronously on the session loop.
@@ -22969,6 +23021,9 @@ class Session:
             # neither retains discarded input nor rolls back its watermark.
             self._owner_turn_admission += 1
             self._owner_turn_admitted_input = weakref.ref(message)
+            # Only an explicit, connection-derived local surface counts here.
+            # Headless argv also defaults to "tui" for notification routing.
+            self._owner_turn_from_local_ui = input_surface in ("tui", "desktop")
 
     def _has_external_read_taint(self) -> bool:
         """Whether this run has read content from an external Crossing channel."""
@@ -23175,6 +23230,10 @@ class Session:
         from local_operator.profile_scope import owner_text_assents
 
         if action not in {"apply", "reject", "show"}:
+            return "refused"
+        # This host can file for review, not decide — even a trusted pre-file
+        # from the same session must not reach either autonomous-apply rung.
+        if self._exec_profile_proposals and action != "show":
             return "refused"
         if self._parent_session_id and action == "reject":
             return "refused"
@@ -25770,6 +25829,12 @@ class Session:
                     self._run_owner_entry_ids.append(str(getattr(message, "id", "") or ""))
                     pending = self._owner_turn_admitted_input
                     if pending is not None and message is pending():
+                        if (
+                            self._exec_profile_proposals
+                            and self._owner_turn_from_local_ui
+                            and delegated is None
+                        ):
+                            self._workstream_profile_run = self._attention_run_token
                         self._run_owner_turn_admission = self._owner_turn_admission
                         self._owner_turn_admitted_input = None
                     else:
@@ -28945,6 +29010,7 @@ class Session:
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []
         self._run_owner_turn_admission = None
+        self._workstream_profile_run = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
         self._run_external_read_taint = False
@@ -32674,6 +32740,9 @@ class Session:
             # the session because this context is rebuilt every turn; ``None``
             # is a refusal, never a permission (see the constructor field).
             authorize_durable_write=self._authorize_durable_write,
+            propose_profile_write=(
+                self._propose_workstream_write if self._exec_profile_proposals else None
+            ),
             decide_profile_proposal=self.decide_profile_proposal,
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.

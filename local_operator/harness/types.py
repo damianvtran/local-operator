@@ -2488,6 +2488,8 @@ class ProposedProfileWrite:
     #: re-filing of an already-decided or expired proposal reports that state
     #: so the receipt never claims a pending proposal that does not exist.
     state: str = "pending"
+    #: This host can file drafts, but cannot accept conversational assent.
+    review_only: bool = False
 
 
 #: Kept for one release so out-of-tree imports of the old name keep resolving;
@@ -2905,6 +2907,11 @@ class ToolContext(BaseModel):
         Callable[[DurableWriteIntent], Awaitable[str | ProposedProfileWrite | QueuedHubPull | None]]
         | None
     ) = Field(default=None, exclude=True, repr=False)
+    #: A listed exec workstream may file a draft, never issue a write grant.
+    #: Keep it separate from the owner seam that clean children may inherit.
+    propose_profile_write: Callable[[DurableWriteIntent], ProposedProfileWrite | None] | None = (
+        Field(default=None, exclude=True, repr=False)
+    )
     #: Host-held consent decision, never a model-supplied permission flag.
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True, repr=False
