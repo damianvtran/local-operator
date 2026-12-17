@@ -8743,6 +8743,70 @@ def test_guard_tool_advisory_history_prose_formatting_and_sanitization() -> None
     assert "+5 more audit entries returned" in capped_txt
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        [],
+        {},
+        {"opportunities": 3},
+        {"conflicts": 2},
+        {"opportunities": 1, "conflicts": 2},
+        {"opportunities": 0, "conflicts": 1},
+        {"opportunities": 3, "conflicts": 0, "conflict_wait_ms": 1000},
+        {"opportunities": 3, "conflicts": 1, "conflict_wait_ms": -1},
+        *({"opportunities": 3, "conflicts": n} for n in (False, -1, "0", 0.5, None)),
+        *({"opportunities": n, "conflicts": 0} for n in (True, -1, "3", 3.5, 2**53)),
+    ],
+)
+def test_approval_invalid_pair_never_attests_to_zero(row: Any) -> None:
+    approval = {
+        "coverage": "partial",
+        "leading_kind": "merge",
+        "merge": row,
+        "deploy": {"opportunities": 3, "conflicts": 0},
+        "continue_in_scope": {"opportunities": 0, "conflicts": 0},
+    }
+    header, kinds = guard_tool._format_work_safety_approval(approval)
+    assert "coverage=partial" in header and "0 observed" not in header
+    assert "leading_kind" not in header
+    assert "merge=unknown" in kinds and "wait" not in kinds
+    assert "deploy=0 observed · partial coverage (opportunities=3)" in kinds
+    assert "/0 conflicts" not in kinds
+
+
+def test_approval_missing_and_measured_counts_through_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_server: _GuardQ1Q4Server
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore())
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    guard_server.get_responses["/v1/guard/me/insights"] = (
+        200,
+        {"result": {"work_safety_approval": {"coverage": "partial"}}},
+    )
+    personal = _text(_run_tool({"action": "my_insights"}))
+    assert "coverage=partial" in personal and "0 observed" not in personal
+    assert "merge=unknown" in personal
+
+    measured = {
+        "merge": {"opportunities": 3, "conflicts": 0},
+        "deploy": {"opportunities": 0, "conflicts": 0},
+        "continue_in_scope": {"opportunities": 0, "conflicts": 0},
+    }
+    member = {"work_safety_approval": {"coverage": "partial", **measured}}
+    org = {"coverage": "complete", **measured, "deploy": {"conflicts": 2}}
+    guard_server.get_responses["/v1/guard/insights/diagnostics"] = (
+        200,
+        {"result": {"work_safety_approval": org, "members": [member]}},
+    )
+    text = _text(_run_tool({"action": "diagnostics"}))
+    assert "merge=0/3 conflicts; deploy=unknown" in text and "2/0" not in text
+    assert "Work safety approval pauses: 0 observed · partial coverage" in text
+    assert text.count("Policy conflicts") == 1
+    assert "wrong answer or a correction" in text and "mandatory safety gates" in text
+
+
 def test_work_safety_approval_and_approval_advisory_formatting() -> None:
     # 1. Complete coverage on my_insights with human durations (never raw ms) + new dimensions
     me_payload = {
@@ -8809,6 +8873,8 @@ def test_work_safety_approval_and_approval_advisory_formatting() -> None:
     assert "Work safety approval pauses: coverage=complete" in me_txt
     assert "merge=4/12 conflicts (3 min 20 s wait)" in me_txt
     assert "continue_in_scope=1/10 conflicts (12 s wait)" in me_txt
+    assert "deploy=0/5 conflicts" in me_txt and "5/27" not in me_txt
+    assert "wrong answer or a correction" in me_txt and "unchanged requirement" in me_txt
     assert "200000ms" not in me_txt and "12000ms" not in me_txt
     assert "pr_merge_approval=6" in me_txt
     assert "[excessive_human_approval_asks]" in me_txt
