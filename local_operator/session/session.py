@@ -23050,7 +23050,29 @@ class Session:
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            _, operator_opened = session_lineage(self._session_id)
+            if owner_turn.transfer_command(required_text):
+                # No second card for an exact transfer command. The default
+                # notification surface (including headless argv) is NOT evidence
+                # of a local person, nor is an old row in another run.
+                if (
+                    not self._owner_turn_from_local_ui
+                    or not self._run_control_input
+                    or not self._has_local_foreground_approval_input()
+                    or self._job_id is not None
+                    or self._confinement_root is not None
+                    or self._shell_write_root is not None
+                ):
+                    return owner_turn.OwnerTurnWitness(
+                        False, reason=owner_turn.REASON_NOT_OWNER_HOST
+                    )
+                _, operator_opened = session_lineage(
+                    self._session_id,
+                    self._ancestor_session_ids(),
+                    state_root=self._config_dir,
+                    strict=True,
+                )
+            else:
+                _, operator_opened = session_lineage(self._session_id)
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False

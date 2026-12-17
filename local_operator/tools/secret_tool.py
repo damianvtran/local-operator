@@ -216,7 +216,9 @@ def _secret_call_approval_tier(args: dict[str, Any]) -> Literal["read", "write",
     There is no mutation in a self-gated verb before its own confirmation. A
     generic write-tier card would double-prompt, and auto mode can bypass it.
     """
-    if str(args.get("op") or "") in ("delete", "vault_share"):
+    # Transfer is separately bound to a fresh exact owner instruction. A
+    # generic approval (or auto mode) neither grants nor replaces that proof.
+    if str(args.get("op") or "") in ("delete", "vault_share", "transfer"):
         return "read"
     return "write"
 
@@ -235,7 +237,6 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
     check that is not there: on a read-only config dir the tool still appears
     and every verb errors per-call at the store layer.
     """
-    del context  # gating is on the machine's store, not on session state
     try:
         from local_operator.secrets import keys  # noqa: F401
         from local_operator.secrets.access import open_store  # noqa: F401
@@ -246,11 +247,29 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
         return None
     # One gate read per build; zero network.
     vault_open = _vault_gate_open()
+    parameters = _vault_schema(SecretParams.model_json_schema(), vault_open)
+    description = _DESCRIPTION + (_VAULT_CLAUSE if vault_open else "")
+    # A transfer-only enrollment does not activate ordinary Vault operations.
+    if getattr(getattr(context, "bridge_runtime", None), "transfer_device", None) is not None:
+        from local_operator.vault_agent.transfer import available
+
+        if available(context):
+            properties = parameters["properties"]
+            properties["op"]["enum"].append("transfer")
+            properties["recipient"] = {
+                "type": "string",
+                "description": "transfer: exact teammate name",
+            }
+            description += (
+                " transfer: only for the local owner’s exact ‘send MY_KEY to Ben’s agent’ request."
+                " Pass name and recipient only (no value). Sends an independent copy via DM;"
+                " not a revocable share. Never retry an unknown outcome via another route."
+            )
     return AgentTool(
         name="secret",
         label="Secret",
-        description=_DESCRIPTION + (_VAULT_CLAUSE if vault_open else ""),
-        parameters=_vault_schema(SecretParams.model_json_schema(), vault_open),
+        description=description,
+        parameters=parameters,
         # Store/update mutate durable data. Delete and vault_share prepare
         # their own exact approvals instead of taking the generic write gate.
         approval_tier="write",
@@ -298,6 +317,42 @@ async def execute_secret(
     from local_operator.tools.builtin import _error, _text
 
     del on_update
+    if args.get("op") == "transfer":
+        # This is a separate closed schema. Even validation errors must not
+        # reflect unknown values, upstream bodies or diagnostics into the loop.
+        code = "transfer_unavailable"
+        try:
+            from local_operator.vault_agent.transfer import send
+            from local_operator.vault_agent.transfer_wire import TransferError
+
+            if context is not None:
+                try:
+                    locator = await send(context, args, signal)
+                except TransferError as exc:
+                    if exc.args and exc.args[0] in (
+                        "transfer_refused",
+                        "owner_request_required",
+                        "recipient_unavailable",
+                        "transfer_already_attempted",
+                        "invalid_transfer",
+                    ):
+                        code = exc.args[0]
+                else:
+                    return _text(
+                        tool_call_id,
+                        "secret",
+                        "Transfer published; local save not confirmed.",
+                        details={"op": "transfer", "state": "published", "id": locator},
+                    )
+        except Exception:
+            # The result may be unknown, not a license to repeat an upload.
+            pass
+        return _error(
+            tool_call_id,
+            "secret",
+            f"{code}. Transfer not confirmed. Do not resend or fall back.",
+            details={"op": "transfer", "code": code},
+        )
     if args.get("op") == "vault_resolve":
         from local_operator.vault_agent.resolve import (
             PAYMENT_CARD_RESOLVE_REFUSED,

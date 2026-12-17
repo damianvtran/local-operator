@@ -96,6 +96,21 @@ _CROSSING_REQ_ID = r"bcr_[0-9A-Za-z_-]{8,64}"
 _TENANT_ID = r"[A-Za-z0-9_-]{1,128}"
 _EMAIL = r"[^\s@]+@[^\s@]+\.[^\s@]+"
 
+# A transfer has no confirmation card: match a *whole*, single-line direct
+# instruction. Keep both operands case-sensitive. In particular a quote,
+# trailing condition, second destination or a pasted block is not consent.
+_PERSON_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
+_TRANSFER = re.compile(
+    rf"(?ai:(?:please )?send) ([a-zA-Z_][a-zA-Z_0-9]{{0,255}}) (?ai:to) "
+    rf"({_PERSON_WORD}(?: {_PERSON_WORD})*)['’](?ai:s agent)\.?"
+)
+
+
+def transfer_command(text: str) -> tuple[str, str, str] | None:
+    match = _TRANSFER.fullmatch(text)
+    return ("transfer", match[1], match[2]) if match else None
+
+
 _COMMAND = re.compile(rf"(?i:(?:please )?rename) ({_CONV_ID}) (?i:to) (.+)")
 _CROSSING_REQUEST_NEW = re.compile(
     rf"(?i:(?:please )?crossing request) ({_EMAIL}) ([^|]+?)"
@@ -126,6 +141,8 @@ _CROSSING_DISCONNECT_SELF = re.compile(rf"(?i:(?:please )?crossing disconnect) (
 
 
 def _command(text: str) -> tuple[str, ...] | None:
+    if transfer := transfer_command(text):
+        return transfer
     normalized = " ".join(text.split())
     if not normalized:
         return None
