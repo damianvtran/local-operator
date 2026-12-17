@@ -22,14 +22,23 @@ SAFETY INVARIANTS:
 - Never tears down ``degraded`` or ``paused`` tunnels.
 - Never spawns a second SAML transaction when ``WaitingForIdentity`` is already
   in flight.
-- A ``WaitingForIdentity`` this coordinator did not start is cancelled before
-  its breaker in one case only: the attempt is older than the host's last wake
+- A ``WaitingForIdentity`` this ``ensure()`` call did not request is cancelled
+  before its breaker only when it is provably unattended at the auth timeout
+  (see ``_unattended_signin``): the attempt is older than the host's last wake
   (``kern.waketime``), so a system sleep suspended it and its browser hand-off
-  may never have run. At the auth timeout it is cancelled once (same guarded
+  may never have run, or there has been no keyboard or mouse input since
+  ``_UNATTENDED_SIGNIN_INPUT_LEAD_S`` before it began, so nobody started it and
+  nobody is completing it. It is cancelled once (same guarded
   ``cancel_waiting_for_identity`` path) and the normal reconnect runs once; a
-  second timeout trips the breaker and alerts. Missing or unreadable wake
-  evidence keeps the breaker at the first timeout (see
-  ``_signin_predates_last_wake``).
+  second timeout trips the breaker and alerts. Missing or unreadable evidence
+  keeps the breaker at the first timeout.
+- A held native-stall breaker that meets a client-started ``WaitingForIdentity``
+  keeps its alert held and its one automatic recovery while that sign-in is
+  inside the auth timeout (measured from when it began). After it, a provably
+  unattended sign-in is cancelled once and the normal reconnect runs; that is
+  the incident's one automatic recovery (no stall cycle or second cancel
+  follows). Otherwise the breaker becomes an identity breaker and the held
+  alert is released, as before (see ``_resolve_held_signin``).
 - Active-user focus deferral (``HIDIdleTime < defer_while_active_s``) prevents
   stealing browser focus while the operator is actively typing, unless forced.
   It is bounded per continuous episode (see ``_FOCUS_DEFER_CAP_S``) so constant
@@ -59,6 +68,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import math
 import re
 import sys
 import time
@@ -124,6 +134,33 @@ _CANCELLED_ASLEEP_IDENTITY_DETAIL = (
     "Cancelled WaitingForIdentity left over from before the last system wake; "
     "retrying automatically"
 )
+# Report detail for the one cancel of a sign-in that nobody was at the Mac for.
+# Incident 2026-12-17 (lop 0.127.4, AWS VPN Client 6.3.3): the tunnel timed out
+# at 07:34:17, the client sat in Reconnecting, and the native-stall breaker
+# tripped at 07:36:42 with its alert held and one automatic cycle pending. At
+# 07:39:55, 14s before the poll that would have cycled it, the client started a
+# fresh sign-in by itself (WaitingForIdentity) whose browser hand-off never
+# completed. That poll turned the breaker into an identity breaker and released
+# a high-priority "reconnect manually" alert, discarding the cycle. Nobody was
+# there: keyboard/mouse idle was 23,595s and the Mac had not slept since the
+# day before, so the wake rule did not apply. A connect requested by keep-alive
+# minutes later signed in with no interaction in 4.2s.
+_CANCELLED_UNATTENDED_IDENTITY_DETAIL = (
+    "Cancelled WaitingForIdentity that nobody was attending; retrying automatically"
+)
+# How long before a sign-in began the keyboard and mouse must already have been
+# quiet for it to count as unattended (and quiet ever since). "No input since it
+# began" alone is not enough: a person who clicks Connect and then approves a
+# push on their phone gives the Mac no further input, and their click precedes
+# the attempt's timestamp by however long the client takes to reach the sign-in
+# step. AWS VPN Client daemon logs 2026-12-09..17 (30 WaitingForIdentity
+# episodes): all 18 requested connects completed their sign-in within 8.3s
+# (median 3.9s), and a connect that has to walk remote entries first adds 10s
+# per "Server poll timeout, trying next remote entry" (the cadence in this
+# incident's timeline). 60s covers a click followed by five such timeouts. A
+# larger lead costs nothing in the case this rule exists for: the hung sign-in
+# had 23,595s of idle.
+_UNATTENDED_SIGNIN_INPUT_LEAD_S = 60.0
 _DISCONNECTED = frozenset({"NotConnected", "Disconnected"})
 _READ_ERRORS = frozenset({"Error", "Unavailable"})
 _IDENTITY_FAILURES = _DISCONNECTED | {"WaitingForIdentity"}
@@ -394,7 +431,7 @@ class VpnCoordinator:
         self.idle_fn = idle_fn
         self.lock_screen_fn = lock_screen_fn
         # When the host last woke from sleep, or None when unknown (off macOS,
-        # probe failure). Only _signin_predates_last_wake reads it.
+        # probe failure). Only _unattended_evidence reads it.
         self.last_wake_fn = last_wake_fn
         self.resolvers_fn = resolvers_fn
         self.scoped_resolvers_fn = scoped_resolvers_fn
@@ -490,9 +527,11 @@ class VpnCoordinator:
         """Return True when a held native-stall alert can no longer be avoided.
 
         Due once automation cannot fix the incident by itself: the profile is
-        paused, the breaker became an identity breaker (SSO is waiting for a
-        person), or, after the one cycle ran, there is definite evidence it
-        failed: the vendor is back in ``Connecting``/``Reconnecting``.
+        paused, the breaker became an identity breaker (a sign-in that may be
+        waiting for a person; ``_resolve_held_signin`` decides that for a
+        still-recoverable incident), or, after the one cycle ran, there is
+        definite evidence it failed: the vendor is back in
+        ``Connecting``/``Reconnecting``.
         ``Connected`` clears the breaker first, and a confirmed disconnect
         means the reconnect is only waiting (focus, busy sibling). Unreadable
         statuses hold until ``_NATIVE_STALL_UNREADABLE_LIMIT_S``. Before the
@@ -716,7 +755,13 @@ class VpnCoordinator:
                     or "native_stall_cycled_episode" in pstate
                 )
             )
-            or (status == "WaitingForIdentity" and self._native_only_breaker(pstate))
+            # A held incident's sign-in is decided by ensure(), never by a
+            # status/doctor read (see _resolve_held_signin).
+            or (
+                status == "WaitingForIdentity"
+                and self._native_only_breaker(pstate)
+                and not self._native_cycle_pending(pstate)
+            )
         )
 
     def _reconcile_observation(
@@ -728,9 +773,15 @@ class VpnCoordinator:
         *,
         track_recovery: bool,
         clear_orphan_on_disconnect: bool = True,
-        clear_cycle_marker_on_connected: bool = True,
+        clear_retry_markers_on_connected: bool = True,
+        signin_needs_person: bool = False,
     ) -> tuple[bool, bool]:
-        """Under state.lock, reconcile profile state; return (changed, native_expired)."""
+        """Under state.lock, reconcile profile state; return (changed, native_expired).
+
+        ``signin_needs_person`` is passed only by ``_resolve_held_signin`` once
+        it has decided that a sign-in seen on a held native-stall breaker is
+        not automation's to retry.
+        """
         if status == "Connected" and pstate.get("breaker_open"):
             self._clear_breaker(pstate)
             self.store.record_event(data, "breaker_cleared", req.name, "Observed Connected state")
@@ -749,8 +800,11 @@ class VpnCoordinator:
                     "identity_breaker_since",
                     "native_stall_cycled_episode",
                 ):
-                    if key == "native_stall_cycled_episode" and not clear_cycle_marker_on_connected:
-                        # _await_identity clears it with connect_succeeded, so
+                    if (
+                        key in ("native_stall_cycled_episode", "stale_identity_retry_used")
+                        and not clear_retry_markers_on_connected
+                    ):
+                        # _await_identity clears both with connect_succeeded, so
                         # this read keeps the admitted revision (see below).
                         continue
                     if key in pstate:
@@ -769,11 +823,22 @@ class VpnCoordinator:
             ):
                 pstate.pop("transient_connect_failures", None)
                 changed = True
-            if status == "WaitingForIdentity" and self._native_only_breaker(pstate):
+            if (
+                status == "WaitingForIdentity"
+                and self._native_only_breaker(pstate)
+                # A held incident that still has its one automatic recovery
+                # keeps it while AWS VPN Client's own sign-in is undecided.
+                # Seeing WaitingForIdentity is not evidence of a person: on
+                # 2026-12-17 this conversion released a "reconnect manually"
+                # alert 14s into a sign-in nobody was there for, and a plain
+                # reconnect then signed in unaided. Only ensure() decides, with
+                # the attempt's age and input evidence (_resolve_held_signin).
+                and (signin_needs_person or not self._native_cycle_pending(pstate))
+            ):
                 # Don't reopen browser SSO after an observed identity attempt.
                 # Retire retry eligibility, not the incident or its evidence, and
-                # anchor the stale-identity grace window to when WaitingForIdentity
-                # was first observed (not the earlier native stall tripped_at).
+                # anchor the stale-identity grace window to when the sign-in was
+                # judged to need a person (not the earlier native stall tripped_at).
                 pstate["breaker_cause"] = _BreakerCause.IDENTITY
                 pstate["identity_breaker_since"] = self.now_fn().isoformat()
                 changed = True
@@ -811,8 +876,9 @@ class VpnCoordinator:
         identity_cutoff: _IdentityCutoff | None = None,
         connect_rejection: _ConnectRejection | None = None,
         clear_orphan_on_disconnect: bool = True,
-        clear_cycle_marker_on_connected: bool = True,
+        clear_retry_markers_on_connected: bool = True,
         hold_native_alert: bool = False,
+        signin_needs_person: bool = False,
     ) -> tuple[ProbeReport, tuple[Any, ...]]:
         """Apply fresh vendor observations and return the revision they resolved against.
 
@@ -820,6 +886,9 @@ class VpnCoordinator:
         read still shows ``Connecting``/``Reconnecting``: right after the
         automatic disconnect the vendor may still be tearing the attempt down.
         A pause or an SSO prompt seen meanwhile still releases it.
+        ``signin_needs_person`` lets this read turn a held, still-recoverable
+        native-stall breaker into an identity breaker if it shows
+        ``WaitingForIdentity`` (see ``_reconcile_observation``).
         """
         adapter = self.adapters.get(req.provider)
         if adapter is None:
@@ -880,7 +949,8 @@ class VpnCoordinator:
                     status,
                     track_recovery=track_recovery,
                     clear_orphan_on_disconnect=clear_orphan_on_disconnect,
-                    clear_cycle_marker_on_connected=clear_cycle_marker_on_connected,
+                    clear_retry_markers_on_connected=clear_retry_markers_on_connected,
+                    signin_needs_person=signin_needs_person,
                 )
                 native_confirmed = native_expired and cutoff == sampled
                 pending = pstate.get("identity_pending_reason")
@@ -1411,6 +1481,17 @@ class VpnCoordinator:
                 if cycled is not None:
                     rep, observed = cycled
 
+            # AWS VPN Client started a sign-in by itself on a held native-stall
+            # incident. Wait out its auth timeout, then either cancel it once
+            # (provably unattended; the next poll reconnects) or hand the
+            # incident to a person exactly as before.
+            if rep.breaker_open and not rep.paused and rep.vendor_status == "WaitingForIdentity":
+                resolved = self._resolve_held_signin(req, observed, auth_timeout_s)
+                if resolved is not None:
+                    rep, observed, cancelled = resolved
+                    if cancelled:
+                        return rep
+
             disconnected = rep.vendor_status in _DISCONNECTED and (
                 rep.verdict == "disconnected" or (force and rep.verdict == "needs_person")
             )
@@ -1434,8 +1515,8 @@ class VpnCoordinator:
                 )[0]
 
             # If a SAML transaction is already in flight, wait on it — NEVER spawn a second one.
-            # This call did not start it (adopted), so it may be one a system
-            # sleep suspended (see _signin_predates_last_wake).
+            # This call did not request it (adopted), so it may be one nobody
+            # is attending (see _unattended_signin).
             if rep.verdict == "waiting_for_identity":
                 return self._await_identity(req, auth_timeout_s, observed, adopted=True)
 
@@ -1702,7 +1783,7 @@ class VpnCoordinator:
                         if guard_status in _PHASE_EXITS:
                             # The vendor left recovery by itself (Connected
                             # clears; a disconnect takes the native-only
-                            # release; SSO flips the cause and alerts).
+                            # release; _resolve_held_signin decides SSO).
                             self._native_stall_unsure_since.pop(req.name, None)
                             self.store.record_event(
                                 data,
@@ -1743,7 +1824,8 @@ class VpnCoordinator:
                 else:
                     # Connected/NotConnected/Disconnected/WaitingForIdentity: the
                     # vendor left recovery by itself; the fresh read below takes
-                    # the normal path without using the cycle.
+                    # the normal path without using the cycle (a sign-in keeps
+                    # the incident held for _resolve_held_signin).
                     self._native_stall_unsure_since.pop(req.name, None)
                 if declined is not None:
                     pstate["native_stall_cycled_episode"] = episode
@@ -1781,6 +1863,150 @@ class VpnCoordinator:
             return rep, current
         # Still Connecting/Reconnecting after the disconnect: release the alert.
         return self._observe(req, track_recovery=True)
+
+    def _resolve_held_signin(
+        self, req: ProfileRequirement, observed: tuple[Any, ...], auth_timeout_s: float
+    ) -> tuple[ProbeReport, tuple[Any, ...], bool] | None:
+        """Decide a client-started sign-in that met a held native-stall breaker.
+
+        Runs only while ``ensure()`` holds the host transaction lock, for a
+        breaker whose alert is still held and whose one automatic recovery is
+        unused (``_native_cycle_pending``). Seeing ``WaitingForIdentity`` there
+        used to mean "a person must finish SSO" at once; the 2026-12-17
+        incident showed it does not (see
+        ``_CANCELLED_UNATTENDED_IDENTITY_DETAIL``). Now:
+
+        - While the sign-in is younger than the auth timeout, measured from the
+          vendor's own attempt time, nothing changes: return ``None`` and keep
+          the alert held. Client-started sign-ins that work finish within 10s.
+        - After it, a provably unattended sign-in (``_unattended_signin``) is
+          cancelled once through the adapter's guarded cancel. This is the
+          incident's one automatic recovery, so both budgets are claimed before
+          the cancel is sent: ``native_stall_cycled_episode`` (no stall cycle
+          and no held alert may follow) and ``stale_identity_retry_used`` (no
+          second cancel). On a confirmed disconnect the breaker is released
+          and the report says so; the next poll runs the normal reconnect with
+          its focus gate, lock-screen rule and sibling-busy check, and frees
+          the single sign-in slot for a sibling in this poll. If that
+          reconnect fails, its breaker alerts when it trips.
+        - Otherwise (not provably unattended, an unusable or future attempt
+          time, an observe-only profile, a spent retry, no adapter support):
+          the breaker becomes an identity breaker and the held alert is
+          released once, exactly as before; the 180s stale cancel then applies.
+
+        Returns ``(report, revision, cancelled)``; ``cancelled`` is True only
+        when the sign-in was cancelled and the profile is confirmed
+        disconnected, so ``ensure`` returns that report as is.
+        """
+        adapter = self.adapters.get(req.provider)
+        if adapter is None:
+            return None
+        pstate = self._profile_state(self.store.load(), req.name)
+        if self._observation_identity(pstate) != observed or not self._native_cycle_pending(pstate):
+            return None
+        episode = str(pstate["breaker_episode"])
+
+        # One fresh read: the sign-in must still be live, and only the vendor's
+        # own attempt time can say how long it has had.
+        obs = adapter.observe(req.profile_name)
+        if not isinstance(obs, dict) or str(obs.get("status", "")) != "WaitingForIdentity":
+            # It ended or the read failed: nothing to decide on this poll. An
+            # unreadable status is not evidence that a person is needed.
+            return (*self._observe(req, track_recovery=True), False)
+        began = self._attempt_began(obs)
+        now = self.now_fn()
+        if began is not None and now.tzinfo is not None and began <= now:
+            if (now - began).total_seconds() < max(0.0, auth_timeout_s):
+                return None
+            evidence = self._unattended_evidence(began)
+        else:
+            # The attempt time is missing, naive or in the future: nothing to
+            # measure the timeout from and no evidence possible, so fail
+            # closed now, as before this rule existed.
+            evidence = None
+
+        cancel_fn = getattr(adapter, "cancel_waiting_for_identity", None)
+        if (
+            evidence is None
+            or not callable(cancel_fn)
+            # Observe-only profiles get no automatic reconnect, so cancelling
+            # for one would only drop the sign-in (settings can change
+            # mid-incident; --force does not change this).
+            or not req.allow_auto_reconnect
+            or pstate.get("stale_identity_retry_used")
+        ):
+            return (*self._observe(req, track_recovery=True, signin_needs_person=True), False)
+
+        cancelled_what, cancelled_detail = evidence
+        released = False
+        with self.store.state_lock():
+            data = self.store.load()
+            pstate = self._profile_state(data, req.name)
+            # A pause, reset or another observation may have committed during
+            # the evidence reads; then this incident is not ours to act on.
+            if (
+                self._observation_identity(pstate) == observed
+                and self._native_cycle_pending(pstate)
+                and pstate.get("breaker_episode") == episode
+                and not pstate.get("stale_identity_retry_used")
+            ):
+                # Claim the incident's one recovery BEFORE the cancel, so a
+                # crash or restart mid-cancel can never earn a second one. The
+                # cancel runs under state.lock (like the stall cycle), so a
+                # pause cannot commit between this check and the disconnect.
+                pstate["native_stall_cycled_episode"] = episode
+                pstate["stale_identity_retry_used"] = True
+                self._save_observed_state(data, req.name, pstate)
+                raw = cancel_fn(req.profile_name)
+                res: dict[str, Any] = raw if isinstance(raw, dict) else {}
+                if res.get("error_code") == "not_waiting_for_identity":
+                    # The adapter's own guard read refused: the sign-in ended
+                    # by itself and no disconnect was sent, so this was not
+                    # the incident's recovery. Hand the claim back; the fresh
+                    # read below takes the normal path.
+                    pstate.pop("native_stall_cycled_episode", None)
+                    pstate.pop("stale_identity_retry_used", None)
+                else:
+                    cancel_ok = bool(res.get("ok"))
+                    self.store.record_event(
+                        data,
+                        "stale_identity_cancelled",
+                        req.name,
+                        (
+                            f"Cancelled {cancelled_what}"
+                            if cancel_ok
+                            else f"Failed to cancel {cancelled_what}"
+                        ),
+                    )
+                    # Release the breaker only on a confirmed disconnect, like
+                    # every other native-only release. Anything else leaves it
+                    # open with its recovery spent, and the read below alerts
+                    # if the sign-in is somehow still there.
+                    if (
+                        cancel_ok
+                        and str(adapter.observe(req.profile_name).get("status", "Unknown"))
+                        in _DISCONNECTED
+                    ):
+                        self._clear_breaker(pstate, keep_cycle_marker=True)
+                        # _clear_breaker resets the cancel-and-retry budget
+                        # (a cleared breaker normally ends the incident); this
+                        # incident has just used it.
+                        pstate["stale_identity_retry_used"] = True
+                        self.store.record_event(
+                            data,
+                            "breaker_cleared",
+                            req.name,
+                            "Unattended sign-in cancelled with a confirmed disconnect; "
+                            "retrying once",
+                        )
+                        released = True
+                self._save_observed_state(data, req.name, pstate)
+
+        rep, current = self._observe(req, track_recovery=True)
+        if released and rep.verdict == "disconnected" and rep.vendor_status in _DISCONNECTED:
+            rep.detail = cancelled_detail
+            return rep, current, True
+        return rep, current, False
 
     def _maybe_cancel_stale_identity(
         self, req: ProfileRequirement, observed: tuple[Any, ...]
@@ -1890,50 +2116,100 @@ class VpnCoordinator:
             and not pstate.get("stale_identity_retry_used")
         )
 
-    def _signin_predates_last_wake(
-        self, adapter: VpnProviderAdapter, req: ProfileRequirement
-    ) -> tuple[dt.datetime, dt.datetime] | None:
-        """Return ``(began, woke)`` if a live sign-in provably began before the last wake.
+    @staticmethod
+    def _attempt_began(obs: dict[str, Any]) -> dt.datetime | None:
+        """Return when the observed connection attempt began, or ``None`` if unusable.
 
-        A sign-in older than the host's last wake was suspended by a system
-        sleep: its browser hand-off may never have run, so the auth timeout
-        says nothing about whether a person is needed (2026-12-16: a plain
-        retry of such an attempt signed in with no interaction in 4.1s). A
-        sign-in that began after the last wake has been awake the whole time,
-        and a person may be completing MFA in it, so it must keep the breaker
-        at the cutoff and the 180s stale rule untouched.
-
-        The wake stamp alone is the signal, on purpose. It needs no sleep
-        stamp: a sign-in that already existed at the wake was necessarily
-        suspended across the sleep before it, wherever in the sleep transition
-        it started. The lock screen cannot stand in for it: it is sampled only
-        at the cutoff, and in the incident it was already unlocked by then.
-
-        Anything short of positive evidence returns ``None`` and keeps the
-        pre-existing behavior: status no longer ``WaitingForIdentity``, no
-        attempt timestamp or one without a UTC offset (a naive local time read
-        as UTC would make a fresh sign-in look hours old), no wake time (off
-        macOS, probe failure), or a wake time after ``now`` (clock rollback).
-        Costs one extra ``observe`` only at an elapsed cutoff of a sign-in this
-        coordinator did not start; that read also re-verifies the live status.
+        AWS VPN Client reports the attempt's ``updated_at``; during a pending
+        sign-in it stays at the attempt's start (2026-12-17: still 07:39:55 two
+        minutes into the attempt). A missing or unparseable value, or one
+        without a UTC offset, is unusable: a naive local time read as UTC
+        would make a fresh sign-in look hours old.
         """
-        obs = adapter.observe(req.profile_name)
-        if not isinstance(obs, dict) or str(obs.get("status", "")) != "WaitingForIdentity":
-            return None
         raw_began = obs.get("updated_at")
         began = parse_iso_timestamp(raw_began if isinstance(raw_began, str) else None)
         if began is None or began.tzinfo is None:
             return None
+        return began
+
+    def _unattended_signin(
+        self, adapter: VpnProviderAdapter, req: ProfileRequirement
+    ) -> tuple[str, str] | None:
+        """Return ``(event description, report detail)`` if a live sign-in is provably unattended.
+
+        Costs one extra ``observe`` only at an elapsed cutoff of a sign-in this
+        ``ensure()`` call did not request; that read also re-verifies the live
+        status. See ``_unattended_evidence`` for the two kinds of evidence.
+        """
+        obs = adapter.observe(req.profile_name)
+        if not isinstance(obs, dict) or str(obs.get("status", "")) != "WaitingForIdentity":
+            return None
+        began = self._attempt_began(obs)
+        return None if began is None else self._unattended_evidence(began)
+
+    def _unattended_evidence(self, began: dt.datetime) -> tuple[str, str] | None:
+        """Return ``(event description, report detail)`` for a sign-in nobody is attending.
+
+        ``began`` is the attempt time of a sign-in just read as
+        ``WaitingForIdentity``. An auth timeout alone says nothing about
+        whether a person is needed; either of these does prove nobody is
+        completing the sign-in, so one cancel and one normal reconnect are
+        safe (both incidents' retries signed in unaided, in 4.1s and 4.2s):
+
+        (a) It began before the host's last wake. A system sleep suspended it
+            and its browser hand-off may never have run (2026-12-16). The wake
+            stamp alone is the signal, on purpose. It needs no sleep stamp: a
+            sign-in that already existed at the wake was necessarily suspended
+            across the sleep before it, wherever in the sleep transition it
+            started. The lock screen cannot stand in for it: it is sampled
+            only at the cutoff, and in that incident it was already unlocked
+            by then.
+        (b) There has been no keyboard or mouse input from
+            ``_UNATTENDED_SIGNIN_INPUT_LEAD_S`` before it began until now
+            (2026-12-17: AWS VPN Client started the sign-in itself after 6.5h
+            without input, on a Mac that had not slept). The lead, not just
+            "no input since it began", rules out a person who clicked Connect
+            and is approving on a phone.
+
+        A sign-in with neither has been awake the whole time with someone
+        possibly at the Mac, so it keeps the breaker at the cutoff and the
+        180s stale rule untouched. Anything short of positive evidence returns
+        ``None``: no wake time (off macOS, probe failure) or one after ``now``
+        (clock rollback); an idle time that is unknown, negative or not
+        finite; an attempt time after ``now``; a clock without a UTC offset.
+        """
         woke = self.last_wake_fn()
+        # Idle is read before the clock, so the last-input instant computed
+        # from them can only err later (towards "someone was here").
+        idle_s = self.idle_fn()
         now = self.now_fn()
+        if now.tzinfo is None:
+            return None
+        if isinstance(woke, dt.datetime) and woke.tzinfo is not None and began < woke <= now:
+            return (
+                "WaitingForIdentity that began before the last system wake "
+                f"(began={began.isoformat()} woke={woke.isoformat()})",
+                _CANCELLED_ASLEEP_IDENTITY_DETAIL,
+            )
         if (
-            not isinstance(woke, dt.datetime)
-            or woke.tzinfo is None
-            or now.tzinfo is None
-            or not began < woke <= now
+            isinstance(idle_s, bool)
+            or not isinstance(idle_s, (int, float))
+            or not math.isfinite(idle_s)
+            or idle_s < 0
+            or began > now
         ):
             return None
-        return began, woke
+        try:
+            last_input = now - dt.timedelta(seconds=float(idle_s))
+        except OverflowError:
+            return None
+        if last_input > began - dt.timedelta(seconds=_UNATTENDED_SIGNIN_INPUT_LEAD_S):
+            return None
+        return (
+            "WaitingForIdentity with no keyboard or mouse input since before it began "
+            f"(began={began.isoformat()} last_input={last_input.isoformat(timespec='seconds')})",
+            _CANCELLED_UNATTENDED_IDENTITY_DETAIL,
+        )
 
     def _await_identity(
         self,
@@ -1946,9 +2222,10 @@ class VpnCoordinator:
         """Wait out one sign-in; at the deadline trip the breaker or cancel-and-retry once.
 
         ``adopted`` marks a ``WaitingForIdentity`` this ``ensure()`` found in
-        flight rather than requested. Only an adopted sign-in can be older than
-        the last system wake without this coordinator knowing why, so only it
-        consults ``_signin_predates_last_wake``.
+        flight rather than requested. Only an adopted sign-in can be one that
+        nobody is attending without this coordinator knowing why (a requested
+        one just had its browser hand-off opened for a person), so only it
+        consults ``_unattended_signin``.
         """
         deadline = self.monotonic_fn() + max(0.0, timeout_s)
         last_status = "WaitingForIdentity"
@@ -1956,14 +2233,16 @@ class VpnCoordinator:
             # Preserve connect_failed_before_identity on a pre-deadline drop to
             # NotConnected here so observation_revision stays equal to observed
             # and the identity_cutoff branch below trips the breaker cleanly.
-            # Likewise keep the one-cycle marker on Connected so the revision
-            # still matches and the success below records connect_succeeded
-            # (and clears the marker with it).
+            # Likewise keep the incident's spent-recovery markers on Connected
+            # so the revision still matches and the success below records
+            # connect_succeeded (and clears them with it). Without that, the
+            # reconnect after an unattended sign-in cancel, which carries both
+            # markers, would leave the one-cycle marker set while Connected.
             rep, current = self._observe(
                 req,
                 track_recovery=True,
                 clear_orphan_on_disconnect=False,
-                clear_cycle_marker_on_connected=False,
+                clear_retry_markers_on_connected=False,
             )
             # Only the admitted handoff may use this deadline. A newer control
             # revision or tracked native phase has superseded it.
@@ -1987,9 +2266,11 @@ class VpnCoordinator:
                     pstate_now = self._profile_state(self.store.load(), req.name)
                     # (what was cancelled, report detail) when this timeout may
                     # be answered with one cancel and one retry instead of the
-                    # breaker. Both causes share stale_identity_retry_used, so
+                    # breaker. All causes share stale_identity_retry_used, so
                     # an incident gets at most one such retry in total, across
-                    # restarts, until Connected, reset-breaker, resume or --force.
+                    # restarts, until Connected, reset-breaker, resume, --force
+                    # or one of the two automatic breaker clears (native-only
+                    # release, post-unlock retry) ends it.
                     retry: tuple[str, str] | None = None
                     if (
                         adapter is not None
@@ -2004,19 +2285,14 @@ class VpnCoordinator:
                         elif adopted and req.allow_auto_reconnect:
                             # Observe-only profiles get no automatic reconnect,
                             # so cancelling for one would only drop the sign-in.
-                            slept = self._signin_predates_last_wake(adapter, req)
+                            unattended = self._unattended_signin(adapter, req)
                             # That read queried the vendor, so a pause, reset
                             # or breaker may have committed meanwhile: re-read
                             # control state before the cancel can act on it.
-                            if slept is not None and self._identity_retry_open(
+                            if unattended is not None and self._identity_retry_open(
                                 self._profile_state(self.store.load(), req.name), observed
                             ):
-                                retry = (
-                                    "WaitingForIdentity that began before the last system "
-                                    f"wake (began={slept[0].isoformat()} "
-                                    f"woke={slept[1].isoformat()})",
-                                    _CANCELLED_ASLEEP_IDENTITY_DETAIL,
-                                )
+                                retry = unattended
                     if retry is not None and callable(cancel_fn):
                         cancelled_what, cancelled_detail = retry
                         cancel_res = cancel_fn(req.profile_name)
@@ -2085,10 +2361,12 @@ class VpnCoordinator:
 
     def _record_connect_succeeded(self, req: ProfileRequirement, verdict: str) -> None:
         def _mutate(data: dict[str, Any]) -> None:
-            # Connected ends the incident: a later stall may be cycled again.
+            # Connected ends the incident: a later stall may be cycled again,
+            # and a later unattended sign-in may be cancelled and retried again.
             pstate = data["profiles"].get(req.name)
             if isinstance(pstate, dict):
                 pstate.pop("native_stall_cycled_episode", None)
+                pstate.pop("stale_identity_retry_used", None)
             self.store.record_event(data, "connect_succeeded", req.name, f"verdict={verdict}")
 
         self.store.update(_mutate)

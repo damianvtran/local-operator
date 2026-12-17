@@ -7251,6 +7251,11 @@ class _SleptSigninRig:
     time; the others start ``NotConnected``. ``signin_s`` is how long a
     requested connect takes to reach ``Connected`` (``None``: it never does,
     as when the IdP really needs a person).
+
+    Keyboard/mouse idle is ``idle`` seconds at every read (default 5s: past
+    the focus threshold, but someone was just at the Mac, so the wake tests
+    exercise wake evidence alone), unless ``last_input`` fixes the instant of
+    the last input and idle grows with the clock.
     """
 
     provider_name = "aws-vpn-client"
@@ -7265,9 +7270,13 @@ class _SleptSigninRig:
         signin_s: float | None = 4.0,
         cancel_result: dict[str, Any] | None = None,
         supervised: bool = True,
+        idle: float | None = 5.0,
+        last_input: dt.datetime | None = None,
     ) -> None:
         self.tmp_path = tmp_path
         self.profiles = profiles
+        self.idle = idle
+        self.last_input = last_input
         self.now = _SLEPT_FIRST_POLL
         self.mono = 1000.0
         self.status = {name: "NotConnected" for name in profiles}
@@ -7292,7 +7301,7 @@ class _SleptSigninRig:
             store=StateStore(self.tmp_path),
             adapters={"aws-vpn-client": self},  # type: ignore[dict-item]
             notify_fn=lambda _t, _b, key: self.alerts.append(key) or True,
-            idle_fn=lambda: 120.0,
+            idle_fn=self._idle,
             lock_screen_fn=lambda: False,
             now_fn=lambda: self.now,
             sleep_fn=self.advance,
@@ -7300,6 +7309,11 @@ class _SleptSigninRig:
             supervised=self.supervised,
             **kwargs,
         )
+
+    def _idle(self) -> float | None:
+        if self.last_input is not None:
+            return (self.now - self.last_input).total_seconds()
+        return self.idle
 
     def restart(self) -> None:
         """A supervisor restart: a new coordinator over the same state directory."""
@@ -7564,7 +7578,7 @@ def test_slept_signin_retry_is_once_per_incident_across_supervisor_restart(
     rig.advance(60.0)
     rig.woke = rig.now - dt.timedelta(seconds=10)
     req = ProfileRequirement(name="Pergamon", profile_name="Pergamon")
-    assert rig.coord._signin_predates_last_wake(rig, req) is not None  # type: ignore[arg-type]
+    assert rig.coord._unattended_signin(rig, req) is not None  # type: ignore[arg-type]
 
     rep = rig.ensure()
     assert rep.verdict == "needs_person"
@@ -7639,7 +7653,7 @@ def test_signin_the_supervisor_started_keeps_breaker_at_cutoff_even_after_a_wake
     assert rig.alerts == [_SLEPT_ALERT]
     # The wake evidence itself would have qualified; the "not started here" gate held.
     req = ProfileRequirement(name="Pergamon", profile_name="Pergamon")
-    assert rig.coord._signin_predates_last_wake(rig, req) is not None  # type: ignore[arg-type]
+    assert rig.coord._unattended_signin(rig, req) is not None  # type: ignore[arg-type]
 
 
 def test_slept_signin_failed_cancel_trips_breaker_and_never_reconnects_over_it(
@@ -7766,3 +7780,868 @@ def test_read_sysctl_timeval_checks_status_and_size_and_never_raises(
 
     monkeypatch.setattr(vpn_probes.ctypes, "CDLL", no_libc)
     assert _REAL_READ_SYSCTL_TIMEVAL(b"kern.waketime") is None
+
+
+# ---------------------------------------------------------------------------
+# Sign-in nobody is attending (incident 2026-12-17): one cancel and one normal
+# reconnect before a person is asked for
+# ---------------------------------------------------------------------------
+
+# The incident's own instants in UTC (EST + 5h), from the incident record:
+# the supervisor's first poll of the dropped tunnel, the native-stall trip that
+# held its alert, AWS VPN Client's own sign-in (the adapter reported exactly
+# this attempt time), the first poll after the 180s cycle grace (the attempt
+# was 14s old) and the next two polls on the supervisor's ~35s cadence. HID
+# idle read 23,595s at 07:41:59 EST, and the Mac had not slept since the day
+# before (kern.waketime 2026-12-16 16:39:03 EST, the same stamp as above).
+_HELD_FIRST_POLL = dt.datetime(2026, 12, 17, 12, 34, 23, tzinfo=dt.UTC)
+_HELD_TRIP = dt.datetime(2026, 12, 17, 12, 36, 42, tzinfo=dt.UTC)
+_HELD_SIGNIN_BEGAN = "2026-12-17T07:39:55-05:00"
+_HELD_BEGAN = dt.datetime(2026, 12, 17, 12, 39, 55, tzinfo=dt.UTC)
+_HELD_FIRST_SIGHT = dt.datetime(2026, 12, 17, 12, 40, 9, tzinfo=dt.UTC)
+_HELD_DECISION = dt.datetime(2026, 12, 17, 12, 40, 44, tzinfo=dt.UTC)
+_HELD_RETRY = dt.datetime(2026, 12, 17, 12, 41, 19, tzinfo=dt.UTC)
+_HELD_LAST_INPUT = dt.datetime(2026, 12, 17, 12, 41, 59, tzinfo=dt.UTC) - dt.timedelta(
+    seconds=23595
+)
+_UNATTENDED_DETAIL = (
+    "Cancelled WaitingForIdentity that nobody was attending; retrying automatically"
+)
+_HELD_CANCEL_EVENT = (
+    "WaitingForIdentity with no keyboard or mouse input since before it began "
+    "(began=2026-12-17T07:39:55-05:00 last_input=2026-12-17T06:08:44+00:00)"
+)
+_MANUAL_REASON = "AWS VPN Client recovery stalled; reconnect manually in AWS VPN Client"
+
+
+class _HeldSigninRig(_SleptSigninRig):
+    """The 2026-12-17 incident: a held native-stall breaker meets a client-started sign-in.
+
+    Starts at the supervisor's first poll with the first profile in
+    ``Reconnecting``. ``cancel_guard_reads`` are one-shot statuses the
+    adapter's own pre-cancel read returns instead of the live status (the
+    sign-in moved on); like the real adapter it then refuses the cancel.
+    ``connect_lands_in`` overrides where a requested connect ends up.
+    """
+
+    def __init__(self, tmp_path: Path, **kwargs: Any) -> None:
+        kwargs.setdefault("last_input", _HELD_LAST_INPUT)
+        kwargs.setdefault("signin_s", 4.2)
+        super().__init__(tmp_path, began=None, **kwargs)
+        self.now = _HELD_FIRST_POLL
+        self.status[self.profiles[0]] = "Reconnecting"
+        self.stall_cycle_calls: list[str] = []
+        self.refused_cancels: list[str] = []
+        self.cancel_guard_reads: list[str] = []
+        self.connect_lands_in: str | None = None
+
+    # -- the fake vendor ---------------------------------------------------
+
+    def disconnect_stalled_native_recovery(self, profile_name: str) -> dict[str, Any]:
+        # Its presence lets the supervisor hold the stall alert at the trip.
+        self.stall_cycle_calls.append(profile_name)
+        live = self.status[profile_name]
+        if live not in ("Connecting", "Reconnecting"):
+            return {"ok": False, "error_code": "not_native_recovery", "status": live}
+        self.status[profile_name] = "NotConnected"
+        return {"ok": True}
+
+    def cancel_waiting_for_identity(self, profile_name: str) -> dict[str, Any]:
+        live = (
+            self.cancel_guard_reads.pop(0) if self.cancel_guard_reads else self.status[profile_name]
+        )
+        if live != "WaitingForIdentity":
+            self.status[profile_name] = live
+            self.refused_cancels.append(live)
+            return {"ok": False, "error_code": "not_waiting_for_identity", "status": live}
+        return super().cancel_waiting_for_identity(profile_name)
+
+    def request_connect(self, profile_name: str) -> dict[str, Any]:
+        res = super().request_connect(profile_name)
+        if res.get("ok") and self.connect_lands_in is not None:
+            self.status[profile_name] = self.connect_lands_in
+            self._done_at.pop(profile_name, None)
+        return res
+
+    # -- helpers -----------------------------------------------------------
+
+    def poll_at(self, when: dt.datetime, **overrides: Any) -> vpn_coordinator.ProbeReport:
+        delta = (when - self.now).total_seconds()
+        assert delta >= 0, "polls only move forward"
+        self.advance(delta)
+        return self.ensure(**overrides)
+
+    def trip(self) -> None:
+        """Poll on the supervisor's cadence until the stall trips with its alert held."""
+        for second in (0, 35, 69, 104):
+            rep = self.poll_at(_HELD_FIRST_POLL + dt.timedelta(seconds=second))
+            assert rep.verdict == "recovering", second
+        rep = self.poll_at(_HELD_TRIP)
+        assert (rep.verdict, rep.detail) == ("needs_person", _PENDING_REASON)
+        # The 180s cycle grace is due from 12:39:42; these polls only wait.
+        for second in (34, 69, 104, 138, 173):
+            rep = self.poll_at(_HELD_TRIP + dt.timedelta(seconds=second))
+            assert rep.detail == _PENDING_REASON, second
+        assert self.alerts == [] and self.stall_cycle_calls == []
+        assert self.pstate()["native_stall_alert_pending"] == self.pstate()["breaker_episode"]
+
+    def client_starts_signin(self, began: str | None = _HELD_SIGNIN_BEGAN) -> None:
+        """AWS VPN Client gives up reconnecting and starts a fresh sign-in by itself."""
+        self.advance((_HELD_BEGAN - self.now).total_seconds())
+        self.status[self.profiles[0]] = "WaitingForIdentity"
+        self.updated_at[self.profiles[0]] = began
+
+    def kinds(self) -> list[str]:
+        return [event["kind"] for event in self.coord.store.load()["events"]]
+
+
+def _held_incident(tmp_path: Path, **kwargs: Any) -> _HeldSigninRig:
+    """The incident up to the instant the client's own sign-in appears."""
+    began = kwargs.pop("began", _HELD_SIGNIN_BEGAN)
+    rig = _HeldSigninRig(tmp_path, **kwargs)
+    rig.trip()
+    rig.client_starts_signin(began)
+    return rig
+
+
+def _assert_held_signin_handed_to_a_person(rig: _HeldSigninRig, rep: Any) -> None:
+    """The pre-existing outcome: identity breaker, the held alert released once, no cancel."""
+    assert rep.verdict == "needs_person" and rep.vendor_status == "WaitingForIdentity"
+    assert rep.detail == _MANUAL_REASON
+    assert rig.pstate()["breaker_cause"] == "identity"
+    assert "native_stall_alert_pending" not in rig.pstate()
+    assert rig.alerts == [_SLEPT_ALERT]
+    assert rig.cancel_calls == [] and rig.refused_cancels == []
+    assert rig.connect_calls == [] and rig.stall_cycle_calls == []
+    assert rig.events("stale_identity_cancelled") == []
+    assert rig.events("breaker_alerted") == [_MANUAL_REASON]
+
+
+def test_unattended_signin_incident_replay_cancels_once_and_reconnects_without_alert(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path)
+
+    # 07:40:09 EST, the poll that alerted in the incident. The sign-in is 14s
+    # old: still inside its auth timeout, so nothing is decided and nobody is
+    # told to reconnect manually.
+    first = rig.poll_at(_HELD_FIRST_SIGHT)
+    assert rig.alerts == []
+    assert (first.verdict, first.vendor_status) == ("needs_person", "WaitingForIdentity")
+    assert first.detail == _PENDING_REASON and "manually" not in first.detail
+    assert vpn_service._log_state_key(first) == (
+        "needs_person",
+        "WaitingForIdentity",
+        "native_stall_cycle_pending",
+    )
+    held = rig.pstate()
+    assert held["breaker_cause"] == "native_timeout"
+    assert held["native_stall_alert_pending"] == held["breaker_episode"]
+    assert rig.cancel_calls == [] and rig.stall_cycle_calls == []
+    # `lop vpn status` while the decision is pending: truthful and read-only.
+    before = rig.coord.store.load()
+    status = rig.coord.probe(ProfileRequirement(name="Pergamon", profile_name="Pergamon"))
+    assert (status.verdict, status.detail) == ("needs_person", _PENDING_REASON)
+    assert rig.coord.store.load() == before
+
+    # Next poll: 49s old, past the 35s auth timeout, and no input since long
+    # before it began. One cancel; the breaker is released without an alert.
+    second = rig.poll_at(_HELD_DECISION)
+    assert (second.verdict, second.vendor_status) == ("disconnected", "NotConnected")
+    assert second.breaker_open is False
+    assert second.detail == _UNATTENDED_DETAIL
+    assert second.detail == vpn_coordinator._CANCELLED_UNATTENDED_IDENTITY_DETAIL
+    assert vpn_service._log_state_key(second) == (
+        "disconnected",
+        "NotConnected",
+        "cancelled_unattended_identity",
+    )
+    assert rig.cancel_calls == ["Pergamon"] and rig.connect_calls == []
+    assert rig.alerts == []
+    assert rig.events("stale_identity_cancelled") == [f"Cancelled {_HELD_CANCEL_EVENT}"]
+    spent = rig.pstate()
+    assert spent["stale_identity_retry_used"] is True
+    assert spent["native_stall_cycled_episode"] == held["breaker_episode"]
+    assert "native_stall_alert_pending" not in spent
+
+    # Next poll: keep-alive's own connect signs in with no person (4.2s).
+    third = rig.poll_at(_HELD_RETRY)
+    assert third.verdict == "connected_unverified" and third.vendor_status == "Connected"
+    assert rig.connect_calls == ["Pergamon"]
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.stall_cycle_calls == [] and rig.slot_violations == []
+    assert rig.alerts == []
+    assert rig.kinds() == [
+        "breaker_tripped",
+        "stale_identity_cancelled",
+        "breaker_cleared",
+        "connect_requested",
+        "connect_succeeded",
+    ]
+    # Connected ends the incident: nothing of it is left for the next one.
+    cleared = rig.pstate()
+    assert cleared["breaker_open"] is False
+    for key in (
+        "breaker_episode",
+        "breaker_cause",
+        "native_stall_alert_pending",
+        "native_stall_cycled_episode",
+        "stale_identity_retry_used",
+        "identity_breaker_since",
+    ):
+        assert key not in cleared, key
+
+
+def test_held_signin_with_recent_input_is_handed_to_a_person_and_keeps_the_180s_rule(
+    tmp_path: Path,
+) -> None:
+    # Input 5s ago at every read: someone is at the Mac and may be signing in.
+    rig = _held_incident(tmp_path, last_input=None, idle=5.0)
+    first = rig.poll_at(_HELD_FIRST_SIGHT)
+    assert first.detail == _PENDING_REASON and rig.alerts == []
+
+    _assert_held_signin_handed_to_a_person(rig, rig.poll_at(_HELD_DECISION))
+    assert rig.pstate()["identity_breaker_since"] == _HELD_DECISION.isoformat()
+
+    # The existing 180s stale-identity rule is untouched: nothing before it,
+    # then one cancel that frees the sign-in slot and leaves the breaker open.
+    for second in (35, 69, 104, 138, 179):
+        rep = rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=second))
+        assert rep.verdict == "needs_person" and rig.cancel_calls == [], second
+    rep = rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=180))
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rep.verdict == "needs_person" and rig.pstate()["breaker_open"] is True
+    assert rig.connect_calls == [] and rig.stall_cycle_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+@pytest.mark.parametrize(
+    ("quiet_before_s", "unattended"),
+    [
+        pytest.param(20.0, False, id="clicked-connect-then-approving-on-a-phone"),
+        pytest.param(59.0, False, id="one-second-short-of-the-lead"),
+        pytest.param(60.0, True, id="exactly-the-lead"),
+        pytest.param(3600.0, True, id="an-hour"),
+    ],
+)
+def test_held_signin_is_unattended_only_if_input_stopped_60s_before_it_began(
+    tmp_path: Path, quiet_before_s: float, unattended: bool
+) -> None:
+    rig = _held_incident(tmp_path)
+    # The last input came this long before the sign-in began; none since.
+    rig.last_input = _HELD_BEGAN - dt.timedelta(seconds=quiet_before_s)
+    assert rig.poll_at(_HELD_FIRST_SIGHT).detail == _PENDING_REASON
+    assert rig.alerts == [] and rig.cancel_calls == []
+    rep = rig.poll_at(_HELD_DECISION)
+    if unattended:
+        assert rep.detail == _UNATTENDED_DETAIL
+        assert rig.cancel_calls == ["Pergamon"] and rig.alerts == []
+    else:
+        _assert_held_signin_handed_to_a_person(rig, rep)
+
+
+@pytest.mark.parametrize(
+    "idle",
+    [
+        pytest.param(None, id="idle-unreadable"),
+        pytest.param(float("nan"), id="idle-nan"),
+        pytest.param(float("inf"), id="idle-infinite"),
+        pytest.param(-1.0, id="idle-negative"),
+        pytest.param(True, id="idle-bool"),
+        pytest.param("23595", id="idle-not-a-number"),
+    ],
+)
+def test_held_signin_unusable_idle_reading_fails_closed(tmp_path: Path, idle: Any) -> None:
+    rig = _held_incident(tmp_path, last_input=None, idle=idle)
+    assert rig.poll_at(_HELD_FIRST_SIGHT).detail == _PENDING_REASON
+    assert rig.alerts == []
+    _assert_held_signin_handed_to_a_person(rig, rig.poll_at(_HELD_DECISION))
+
+
+@pytest.mark.parametrize(
+    "began",
+    [
+        pytest.param(None, id="attempt-has-no-updated-at"),
+        pytest.param("not-a-timestamp", id="attempt-time-unparseable"),
+        pytest.param("2026-12-17T07:39:55", id="attempt-time-has-no-utc-offset"),
+        pytest.param(
+            (_HELD_FIRST_SIGHT + dt.timedelta(hours=1)).isoformat(),
+            id="attempt-time-in-the-future",
+        ),
+    ],
+)
+def test_held_signin_unusable_attempt_time_fails_closed_at_first_sight(
+    tmp_path: Path, began: str | None
+) -> None:
+    # Nothing to measure the auth timeout from, and no evidence possible: the
+    # nobody-at-the-Mac incident is handed to a person at once, as before.
+    rig = _held_incident(tmp_path, began=began)
+    _assert_held_signin_handed_to_a_person(rig, rig.poll_at(_HELD_FIRST_SIGHT))
+
+
+def test_held_signin_that_completes_inside_its_auth_timeout_never_alerts(tmp_path: Path) -> None:
+    # Half of the client-started sign-ins complete by themselves (within 10s).
+    # A poll that lands inside one used to alert; with someone at the Mac too.
+    rig = _held_incident(tmp_path, last_input=None, idle=5.0)
+    assert rig.poll_at(_HELD_FIRST_SIGHT).detail == _PENDING_REASON
+    rig.status["Pergamon"] = "Connected"
+    rep = rig.poll_at(_HELD_DECISION)
+    assert rep.verdict == "connected_unverified" and rep.breaker_open is False
+    assert rig.alerts == [] and rig.cancel_calls == [] and rig.connect_calls == []
+    assert rig.kinds() == ["breaker_tripped", "breaker_cleared"]
+
+
+def test_held_signin_older_than_the_last_wake_is_cancelled_on_the_wake_evidence(
+    tmp_path: Path,
+) -> None:
+    # Someone touched the Mac a moment ago (no idle evidence), but it slept
+    # and woke after the sign-in began: the existing wake rule, on this path.
+    rig = _held_incident(tmp_path, last_input=None, idle=5.0)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    rig.woke = _HELD_BEGAN + dt.timedelta(seconds=20)
+    rep = rig.poll_at(_HELD_DECISION)
+    assert rep.detail == vpn_coordinator._CANCELLED_ASLEEP_IDENTITY_DETAIL
+    assert rig.cancel_calls == ["Pergamon"] and rig.alerts == []
+    assert rig.events("stale_identity_cancelled") == [
+        "Cancelled WaitingForIdentity that began before the last system wake "
+        "(began=2026-12-17T07:39:55-05:00 woke=2026-12-17T12:40:15+00:00)"
+    ]
+
+
+def test_unattended_signin_retry_that_times_out_alerts_once_and_is_never_repeated(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path, signin_s=None)  # the IdP really needs a person
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    assert rig.poll_at(_HELD_DECISION).detail == _UNATTENDED_DETAIL
+    assert rig.alerts == []
+
+    # Keep-alive's own sign-in waits its 35s and times out: breaker, one alert.
+    rep = rig.poll_at(_HELD_RETRY)
+    assert rep.verdict == "needs_person" and rep.breaker_open is True
+    assert rig.pstate()["breaker_cause"] == "identity"
+    assert rig.connect_calls == ["Pergamon"] and rig.cancel_calls == ["Pergamon"]
+    assert rig.alerts == [_SLEPT_ALERT]
+    assert len(rig.events("breaker_tripped")) == 2
+
+    # Still nobody at the Mac, so the evidence holds again; the spent budget
+    # does not. No second cancel-and-retry, no stall cycle, no second alert.
+    for second in (70, 105, 139, 174, 209):
+        rep = rig.poll_at(_HELD_RETRY + dt.timedelta(seconds=second))
+        assert rep.verdict == "needs_person" and rig.cancel_calls == ["Pergamon"], second
+    # The existing 180s rule then frees the sign-in slot; the breaker stays.
+    rep = rig.poll_at(_HELD_RETRY + dt.timedelta(seconds=35 + 180))
+    assert rig.cancel_calls == ["Pergamon", "Pergamon"]
+    assert rep.verdict == "needs_person" and rig.pstate()["breaker_open"] is True
+    assert rig.connect_calls == ["Pergamon"] and rig.stall_cycle_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+def test_unattended_signin_retry_that_stalls_alerts_at_the_trip_and_is_never_cycled(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path)
+    rig.connect_lands_in = "Connecting"  # the reconnect wedges in native recovery
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    assert rig.poll_at(_HELD_DECISION).detail == _UNATTENDED_DETAIL
+    assert rig.poll_at(_HELD_RETRY).verdict == "recovering"
+    assert rig.connect_calls == ["Pergamon"] and rig.alerts == []
+
+    # The stall trips again 120s later. The incident's one automatic recovery
+    # is spent, so this alert is not held ...
+    rep = rig.poll_at(_HELD_RETRY + dt.timedelta(seconds=121))
+    assert (rep.verdict, rep.detail) == ("needs_person", _MANUAL_REASON)
+    assert rig.alerts == [_SLEPT_ALERT]
+    assert "native_stall_alert_pending" not in rig.pstate()
+    # ... and the connection is never cycled, however long it stays stuck.
+    for second in (301, 331, 601, 901):
+        assert rig.poll_at(_HELD_RETRY + dt.timedelta(seconds=second)).verdict == "needs_person"
+    assert rig.stall_cycle_calls == [] and rig.cancel_calls == ["Pergamon"]
+    assert rig.connect_calls == ["Pergamon"] and rig.alerts == [_SLEPT_ALERT]
+
+
+def test_unattended_signin_recovery_is_once_per_incident_across_supervisor_restart(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path, signin_s=None)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    assert rig.poll_at(_HELD_DECISION).detail == _UNATTENDED_DETAIL
+
+    # The supervisor restarts, and before its reconnect the client starts yet
+    # another sign-in by itself. Still nobody there: every condition for the
+    # cancel holds once more, except the persisted markers.
+    rig.restart()
+    rig.status["Pergamon"] = "WaitingForIdentity"
+    rig.updated_at["Pergamon"] = (rig.now + dt.timedelta(seconds=5)).isoformat()
+    rig.advance(30.0)
+    req = ProfileRequirement(name="Pergamon", profile_name="Pergamon")
+    assert rig.coord._unattended_signin(rig, req) is not None  # type: ignore[arg-type]
+
+    rep = rig.ensure()
+    assert rep.verdict == "needs_person" and rep.breaker_open is True
+    assert rig.cancel_calls == ["Pergamon"]  # no second cancel
+    assert rig.connect_calls == [] and rig.stall_cycle_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+
+    # reset-breaker ends the incident, as for every other retry marker.
+    rig.coord.reset_breaker("Pergamon")
+    assert "stale_identity_retry_used" not in rig.pstate()
+    assert "native_stall_cycled_episode" not in rig.pstate()
+
+
+def test_held_signin_after_the_incident_already_used_its_cancel_and_retry_is_not_cancelled(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path)
+
+    def _spent(data: dict[str, Any]) -> None:
+        # As left by an earlier cancel-and-retry of this incident (orphan or
+        # wake rule) whose reconnect then stalled into this breaker.
+        data["profiles"]["Pergamon"]["stale_identity_retry_used"] = True
+
+    rig.coord.store.update(_spent)
+    assert rig.poll_at(_HELD_FIRST_SIGHT).detail == _PENDING_REASON
+    _assert_held_signin_handed_to_a_person(rig, rig.poll_at(_HELD_DECISION))
+
+
+def test_held_unattended_signin_failed_cancel_alerts_once_and_spends_the_recovery(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(
+        tmp_path,
+        cancel_result={
+            "ok": False,
+            "error_code": "cli_failed",
+            "error": vpn_providers.INTERNAL_ERROR_MESSAGES["cli_failed"],
+        },
+    )
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    rep = rig.poll_at(_HELD_DECISION)
+    # The sign-in is still in flight, so nothing can be retried: a person is needed.
+    assert rep.verdict == "needs_person" and rep.vendor_status == "WaitingForIdentity"
+    assert rep.detail == vpn_coordinator._NATIVE_STALL_CYCLE_FAILED_REASON
+    assert rig.cancel_calls == ["Pergamon"] and rig.connect_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+    assert rig.events("stale_identity_cancelled") == [f"Failed to cancel {_HELD_CANCEL_EVENT}"]
+    pstate = rig.pstate()
+    assert pstate["breaker_cause"] == "identity"
+    assert pstate["stale_identity_retry_used"] is True
+    assert pstate["native_stall_cycled_episode"] == pstate["breaker_episode"]
+    for second in (35, 69, 104):
+        rep = rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=second))
+        assert rep.verdict == "needs_person"
+    assert rig.cancel_calls == ["Pergamon"] and rig.stall_cycle_calls == []
+    assert rig.connect_calls == [] and rig.alerts == [_SLEPT_ALERT]
+
+
+@pytest.mark.parametrize("moved_to", ["Connected", "Connecting", "Reconnecting"])
+@pytest.mark.parametrize("seen_by", ["coordinator-re-read", "adapter-guard"])
+def test_held_unattended_signin_cancel_rereads_live_status_and_never_touches_other_states(
+    tmp_path: Path, moved_to: str, seen_by: str
+) -> None:
+    rig = _held_incident(tmp_path)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    held_episode = rig.pstate()["breaker_episode"]
+    if seen_by == "adapter-guard":
+        # The sign-in ends between the coordinator's read and the adapter's own.
+        rig.cancel_guard_reads = [moved_to]
+    else:
+        # It ends between the poll's first read and the decision's fresh read.
+        reads = [0]
+        plain_observe = rig.observe
+
+        def observe_then_signin_ends(profile_name: str) -> dict[str, Any]:
+            reads[0] += 1
+            if reads[0] == 4:  # poll, cycle re-check, its follow-up, the decision
+                rig.status[profile_name] = moved_to
+            return plain_observe(profile_name)
+
+        rig.observe = observe_then_signin_ends  # type: ignore[method-assign]
+    rep = rig.poll_at(_HELD_DECISION)
+
+    # No disconnect was sent for a tunnel that is connected or connecting, and
+    # nothing of the incident's one recovery was spent on the attempt.
+    assert rig.cancel_calls == []
+    assert rig.refused_cancels == ([moved_to] if seen_by == "adapter-guard" else [])
+    assert rig.status["Pergamon"] == moved_to
+    assert rig.alerts == [] and rig.connect_calls == []
+    assert rig.events("stale_identity_cancelled") == []
+    pstate = rig.pstate()
+    assert "stale_identity_retry_used" not in pstate
+    assert "native_stall_cycled_episode" not in pstate
+    if moved_to == "Connected":
+        assert rep.verdict == "connected_unverified" and rep.breaker_open is False
+    else:
+        # Back in native recovery on the still-held incident: the stall cycle
+        # remains available, exactly as if the sign-in had never appeared.
+        assert (rep.verdict, rep.detail) == ("needs_person", _PENDING_REASON)
+        assert pstate["native_stall_alert_pending"] == held_episode
+        rig.observe = _SleptSigninRig.observe.__get__(rig)  # type: ignore[method-assign]
+        rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=35))
+        assert rig.stall_cycle_calls == ["Pergamon"] and rig.alerts == []
+
+
+def test_held_signin_unreadable_status_at_the_decision_is_not_a_reason_to_alert(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    reads = [0]
+    plain_observe = rig.observe
+
+    def observe_with_one_failed_read(profile_name: str) -> dict[str, Any]:
+        reads[0] += 1
+        if reads[0] == 4:  # the decision's fresh read
+            return {"status": "Error", "error": "CLI timed out"}
+        return plain_observe(profile_name)
+
+    rig.observe = observe_with_one_failed_read  # type: ignore[method-assign]
+    rep = rig.poll_at(_HELD_DECISION)
+    assert (rep.verdict, rep.detail) == ("needs_person", _PENDING_REASON)
+    assert rig.alerts == [] and rig.cancel_calls == []
+    assert rig.pstate()["breaker_cause"] == "native_timeout"
+    # The next poll reads it again and makes the decision.
+    rep = rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=35))
+    assert rep.detail == _UNATTENDED_DETAIL
+    assert rig.cancel_calls == ["Pergamon"] and rig.alerts == []
+
+
+def test_held_unattended_signin_is_never_cancelled_while_paused(tmp_path: Path) -> None:
+    rig = _held_incident(tmp_path)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    rig.coord.set_paused("Pergamon", True)
+    for second in (0, 35, 69, 300):
+        rep = rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=second))
+        assert rep.verdict == "paused", second
+    assert rig.cancel_calls == [] and rig.connect_calls == [] and rig.stall_cycle_calls == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    # A pause hands the held incident to the person, once (unchanged).
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+def test_held_unattended_signin_cancel_yields_to_a_pause_committed_during_the_evidence_read(
+    tmp_path: Path,
+) -> None:
+    rig = _held_incident(tmp_path)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+
+    def woke_while_operator_pauses() -> dt.datetime:
+        # The evidence probes run after the decision's vendor read: a pause
+        # that commits here must stop the cancel.
+        rig.coord.set_paused("Pergamon", True)
+        return _SLEPT_WOKE
+
+    rig.coord.last_wake_fn = woke_while_operator_pauses
+    rep = rig.poll_at(_HELD_DECISION)
+    assert rep.verdict == "paused"
+    assert rig.cancel_calls == [] and rig.refused_cancels == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    assert "stale_identity_retry_used" not in rig.pstate()
+    assert "native_stall_cycled_episode" not in rig.pstate()
+
+
+@pytest.mark.parametrize("supervised", [True, False])
+@pytest.mark.parametrize("force", [False, True])
+def test_held_unattended_signin_is_never_cancelled_for_an_observe_only_profile(
+    tmp_path: Path, supervised: bool, force: bool
+) -> None:
+    # The profile was switched to observe-only mid-incident. The supervisor
+    # declines its recovery at the cycle check; a one-shot `lop vpn ensure`
+    # declines it at the sign-in decision. Either way: no cancel, one alert.
+    rig = _held_incident(tmp_path)
+    rig.poll_at(_HELD_FIRST_SIGHT)
+    if not supervised:
+        rig.supervised = False
+        rig.restart()
+    rep = rig.poll_at(_HELD_DECISION, allow_auto_reconnect=False, force=force)
+    assert rep.verdict == "needs_person" and rep.breaker_open is True
+    assert rep.detail == _MANUAL_REASON
+    assert rig.cancel_calls == [] and rig.connect_calls == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    assert rig.alerts == [_SLEPT_ALERT]
+    rig.poll_at(_HELD_DECISION + dt.timedelta(seconds=35), allow_auto_reconnect=False, force=force)
+    assert rig.cancel_calls == [] and rig.alerts == [_SLEPT_ALERT]
+
+
+def test_one_shot_ensure_gets_the_same_unattended_signin_rule_on_a_held_incident(
+    tmp_path: Path,
+) -> None:
+    # `lop vpn ensure` while the supervisor holds the incident: the decision
+    # needs no in-memory timer (the attempt time is the vendor's), so whichever
+    # ensure runs at the timeout makes it, and the persisted markers keep it once.
+    rig = _held_incident(tmp_path)
+    rig.supervised = False
+    rig.restart()
+    assert rig.poll_at(_HELD_FIRST_SIGHT).detail == _PENDING_REASON
+    assert rig.poll_at(_HELD_DECISION).detail == _UNATTENDED_DETAIL
+    assert rig.cancel_calls == ["Pergamon"] and rig.alerts == []
+    assert rig.poll_at(_HELD_RETRY).verdict == "connected_unverified"
+    assert rig.connect_calls == ["Pergamon"] and rig.alerts == []
+
+
+def test_held_unattended_signin_cancel_admits_sibling_in_the_same_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg = ConfigManager(tmp_path)
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], "Pergamon, Minerva Agents")
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.enabled"], True)
+    monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
+    rig = _held_incident(tmp_path, profiles=("Pergamon", "Minerva Agents"), signin_s=8.0)
+
+    def poll(when: dt.datetime) -> None:
+        rig.advance((when - rig.now).total_seconds())
+        assert (
+            vpn_service.run_service(
+                tmp_path, iterations=1, coordinator=rig.coord, sleep_fn=lambda _: None
+            )
+            == 0
+        )
+
+    # The sibling dropped too. While Pergamon's sign-in holds the single
+    # sign-in slot, its connect can only wait.
+    caplog.set_level(logging.INFO, logger=vpn_service.__name__)
+    poll(_HELD_FIRST_SIGHT)
+    assert rig.connect_calls == [] and rig.cancel_calls == []
+    assert rig.status == {"Pergamon": "WaitingForIdentity", "Minerva Agents": "NotConnected"}
+
+    # The decision poll cancels Pergamon's unattended sign-in, and the sibling
+    # signs in (8s) in that same poll instead of waiting for the 180s rule.
+    poll(_HELD_DECISION)
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.connect_calls == ["Minerva Agents"]
+    assert rig.status == {"Pergamon": "NotConnected", "Minerva Agents": "Connected"}
+
+    # Next poll: Pergamon's one reconnect runs alone; the slot was never shared.
+    poll(_HELD_RETRY)
+    assert rig.connect_calls == ["Minerva Agents", "Pergamon"]
+    assert rig.status == {"Pergamon": "Connected", "Minerva Agents": "Connected"}
+    assert rig.cancel_calls == ["Pergamon"] and rig.slot_violations == []
+    assert rig.alerts == []
+
+    # The service log told the truth throughout: never "reconnect manually".
+    pergamon = [
+        record.getMessage() for record in caplog.records if "] Pergamon (" in record.getMessage()
+    ]
+    assert pergamon == [
+        f"vpn [needs_person] Pergamon (WaitingForIdentity): {_PENDING_REASON}",
+        f"vpn [disconnected] Pergamon (NotConnected): {_UNATTENDED_DETAIL}",
+        f"vpn [connected_unverified] Pergamon (Connected): {_CONNECTED_DETAIL}",
+    ]
+
+
+# -- the same evidence for a sign-in found in flight with no breaker open ------
+
+
+def _idle_only_rig(tmp_path: Path, **kwargs: Any) -> _SleptSigninRig:
+    """A sign-in found in flight that began AFTER the last wake, on a Mac untouched for an hour."""
+    began = _SLEPT_WOKE + dt.timedelta(seconds=10)
+    kwargs.setdefault("last_input", began - dt.timedelta(hours=1))
+    return _SleptSigninRig(tmp_path, began=began.isoformat(), **kwargs)
+
+
+_IDLE_ONLY_CANCEL_EVENT = (
+    "WaitingForIdentity with no keyboard or mouse input since before it began "
+    "(began=2026-12-16T21:39:13.591175+00:00 last_input=2026-12-16T20:39:13+00:00)"
+)
+
+
+@pytest.mark.parametrize("woke", [_SLEPT_WOKE, None], ids=["awake-since-it-began", "no-wake-time"])
+def test_unattended_adopted_signin_cancels_once_and_reconnects_without_alert(
+    tmp_path: Path, woke: Any
+) -> None:
+    # No breaker is open and the wake rule does not apply (the sign-in began
+    # after the last wake, or the wake time is unknown): idle evidence alone.
+    rig = _idle_only_rig(tmp_path, woke=woke)
+    first = rig.ensure()
+    assert (first.verdict, first.vendor_status) == ("disconnected", "NotConnected")
+    assert first.breaker_open is False
+    assert first.detail == _UNATTENDED_DETAIL
+    assert rig.mono == 1035.0  # the whole auth timeout was given first
+    assert rig.cancel_calls == ["Pergamon"] and rig.connect_calls == []
+    assert rig.alerts == []
+    assert rig.pstate()["stale_identity_retry_used"] is True
+    assert rig.events("breaker_tripped") == []
+    assert rig.events("stale_identity_cancelled") == [f"Cancelled {_IDLE_ONLY_CANCEL_EVENT}"]
+
+    rig.advance(30.0)
+    second = rig.ensure()
+    assert second.verdict == "connected_unverified"
+    assert rig.connect_calls == ["Pergamon"] and rig.cancel_calls == ["Pergamon"]
+    assert rig.slot_violations == [] and rig.alerts == []
+    assert rig.events("connect_succeeded") == ["verdict=connected_unverified"]
+    assert "stale_identity_retry_used" not in rig.pstate()
+
+
+def test_unattended_adopted_signin_retry_that_times_out_trips_breaker_with_one_alert(
+    tmp_path: Path,
+) -> None:
+    rig = _idle_only_rig(tmp_path, signin_s=None)
+    assert rig.ensure().detail == _UNATTENDED_DETAIL
+    rig.advance(30.0)
+    rep = rig.ensure()
+    assert rep.verdict == "needs_person" and rep.breaker_open is True
+    assert rig.connect_calls == ["Pergamon"] and rig.cancel_calls == ["Pergamon"]
+    assert rig.alerts == [_SLEPT_ALERT]
+    rig.advance(30.0)
+    assert rig.ensure().verdict == "needs_person"
+    assert rig.cancel_calls == ["Pergamon"] and rig.alerts == [_SLEPT_ALERT]
+
+
+@pytest.mark.parametrize(
+    "rig_kwargs",
+    [
+        pytest.param({"last_input": None, "idle": 5.0}, id="input-5s-ago"),
+        pytest.param(
+            {"last_input": _SLEPT_WOKE + dt.timedelta(seconds=10 - 20)},
+            id="clicked-connect-then-approving-on-a-phone",
+        ),
+        pytest.param({"last_input": None, "idle": None}, id="idle-unreadable"),
+        pytest.param({"last_input": None, "idle": float("nan")}, id="idle-nan"),
+        pytest.param({"last_input": None, "idle": -3600.0}, id="idle-negative"),
+    ],
+)
+def test_adopted_signin_that_is_not_provably_unattended_keeps_breaker_at_cutoff(
+    tmp_path: Path, rig_kwargs: dict[str, Any]
+) -> None:
+    _assert_identity_breaker_at_first_cutoff(_idle_only_rig(tmp_path, **rig_kwargs))
+
+
+@pytest.mark.parametrize(
+    "began",
+    [
+        pytest.param(None, id="attempt-has-no-updated-at"),
+        pytest.param("not-a-timestamp", id="attempt-time-unparseable"),
+        pytest.param("2026-12-16T16:39:13", id="attempt-time-has-no-utc-offset"),
+        pytest.param(
+            (_SLEPT_FIRST_POLL + dt.timedelta(hours=1)).isoformat(),
+            id="attempt-time-in-the-future",
+        ),
+    ],
+)
+def test_adopted_signin_without_a_usable_attempt_time_keeps_breaker_at_cutoff(
+    tmp_path: Path, began: str | None
+) -> None:
+    rig = _SleptSigninRig(
+        tmp_path, began=began, woke=None, last_input=_SLEPT_WOKE - dt.timedelta(hours=1)
+    )
+    _assert_identity_breaker_at_first_cutoff(rig)
+
+
+@pytest.mark.parametrize("unattended", [True, False])
+def test_signin_first_seen_by_the_locked_connect_check_gets_the_same_rule(
+    tmp_path: Path, unattended: bool
+) -> None:
+    # The second adopted site: the poll's read shows NotConnected, and AWS VPN
+    # Client starts its own sign-in before the locked pre-connect re-check.
+    rig = _SleptSigninRig(
+        tmp_path,
+        woke=None,
+        last_input=_SLEPT_FIRST_POLL - dt.timedelta(hours=1) if unattended else None,
+    )
+    rig.status["Pergamon"] = "NotConnected"
+    rig.updated_at.clear()
+    reads = [0]
+    plain_observe = rig.observe
+
+    def observe_then_client_signs_in(profile_name: str) -> dict[str, Any]:
+        reads[0] += 1
+        if reads[0] == 2:
+            rig.status[profile_name] = "WaitingForIdentity"
+            rig.updated_at[profile_name] = rig.now.isoformat()
+        return plain_observe(profile_name)
+
+    rig.observe = observe_then_client_signs_in  # type: ignore[method-assign]
+    rep = rig.ensure()
+    assert reads[0] >= 2
+    assert rig.connect_calls == []  # this call requested nothing
+    assert rig.events("connect_requested") == []
+    assert rig.mono == 1035.0
+    if not unattended:
+        assert rep.verdict == "needs_person" and rep.breaker_open is True
+        assert rig.cancel_calls == [] and rig.alerts == [_SLEPT_ALERT]
+        return
+    assert (rep.verdict, rep.detail) == ("disconnected", _UNATTENDED_DETAIL)
+    assert rig.cancel_calls == ["Pergamon"] and rig.alerts == []
+    assert rig.events("stale_identity_cancelled") == [
+        "Cancelled WaitingForIdentity with no keyboard or mouse input since before it began "
+        "(began=2026-12-16T21:39:20+00:00 last_input=2026-12-16T20:39:20+00:00)"
+    ]
+    rig.advance(30.0)
+    assert rig.ensure().verdict == "connected_unverified"
+    assert rig.connect_calls == ["Pergamon"] and rig.cancel_calls == ["Pergamon"]
+    assert rig.alerts == [] and rig.slot_violations == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_unattended_adopted_signin_is_never_cancelled_for_an_observe_only_profile(
+    tmp_path: Path, force: bool
+) -> None:
+    rig = _idle_only_rig(tmp_path)
+    rep = rig.ensure(allow_auto_reconnect=False, force=force)
+    assert rep.breaker_open is True
+    assert rig.cancel_calls == [] and rig.connect_calls == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+def test_unattended_adopted_signin_is_never_cancelled_while_paused(tmp_path: Path) -> None:
+    rig = _idle_only_rig(tmp_path)
+    rig.coord.set_paused("Pergamon", True)
+    assert rig.ensure().verdict == "paused"
+    assert rig.mono == 1000.0  # no auth wait either
+    assert rig.cancel_calls == [] and rig.alerts == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+
+
+def test_signin_this_ensure_requested_is_never_cancelled_as_unattended(tmp_path: Path) -> None:
+    # Keep-alive's own request, on a Mac untouched for an hour: the rule is only
+    # for a sign-in this ensure() call did not request.
+    rig = _SleptSigninRig(
+        tmp_path, signin_s=None, woke=None, last_input=_SLEPT_FIRST_POLL - dt.timedelta(hours=1)
+    )
+    rig.status["Pergamon"] = "NotConnected"
+    rig.updated_at.clear()
+    rep = rig.ensure()
+    assert rig.connect_calls == ["Pergamon"]
+    assert rep.verdict == "needs_person" and rep.breaker_open is True
+    assert rig.cancel_calls == [] and rig.alerts == [_SLEPT_ALERT]
+
+
+@pytest.mark.parametrize("moved_to", ["Connected", "Connecting", "Reconnecting"])
+def test_unattended_adopted_signin_evidence_read_rechecks_the_live_status(
+    tmp_path: Path, moved_to: str
+) -> None:
+    # The sign-in ends between the cutoff's read and the evidence read, which
+    # still carries the old attempt time: no evidence, so no cancel is tried.
+    rig = _idle_only_rig(tmp_path)
+    plain_observe = rig.observe
+    at_cutoff = [0]
+
+    def observe_then_signin_ends(profile_name: str) -> dict[str, Any]:
+        if rig.mono >= 1035.0:
+            at_cutoff[0] += 1
+            if at_cutoff[0] == 2:  # 1: the cutoff's own read, 2: the evidence read
+                rig.status[profile_name] = moved_to
+        return plain_observe(profile_name)
+
+    rig.observe = observe_then_signin_ends  # type: ignore[method-assign]
+    rig.ensure()
+    assert at_cutoff[0] >= 2
+    assert rig.cancel_calls == []
+    assert rig.status["Pergamon"] == moved_to
+    assert rig.events("stale_identity_cancelled") == []
+    assert "stale_identity_retry_used" not in rig.pstate()
+
+
+def test_unattended_evidence_reads_idle_before_the_clock(tmp_path: Path) -> None:
+    # Input that lands between the two reads must count: the last-input instant
+    # computed from an older idle reading and a newer clock can only err later.
+    rig = _idle_only_rig(tmp_path)
+    order: list[str] = []
+    coord = rig.coord
+    idle_fn, now_fn = coord.idle_fn, coord.now_fn
+    coord.idle_fn = lambda: order.append("idle") or idle_fn()  # type: ignore[func-returns-value]
+    coord.now_fn = lambda: order.append("now") or now_fn()  # type: ignore[func-returns-value]
+    began = dt.datetime.fromisoformat(str(rig.updated_at["Pergamon"]))
+    assert coord._unattended_evidence(began) is not None
+    assert order == ["idle", "now"]

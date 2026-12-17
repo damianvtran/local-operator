@@ -73,6 +73,9 @@ def _log_state_key(rep: ProbeReport) -> tuple[str, str, str | None]:
             # the shared retry_scheduled key a cancel right after a transient
             # connect retry would never reach the log.
             detail_key = "cancelled_asleep_identity"
+        elif detail.startswith("Cancelled WaitingForIdentity that nobody"):
+            # Its own key for the same reason (the unattended sign-in cancel).
+            detail_key = "cancelled_unattended_identity"
         elif "; retrying automatically" in detail:
             detail_key = "retry_scheduled"
     return (rep.verdict, rep.vendor_status, detail_key)
