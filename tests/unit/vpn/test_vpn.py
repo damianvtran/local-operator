@@ -50,6 +50,7 @@ from local_operator.vpn.settings import (
 from local_operator.vpn.state import StateStore, sanitize_detail
 
 _REAL_DEFAULT_TXN_LOCK_PATH = vpn_state.default_transaction_lock_path
+_REAL_READ_SYSCTL_TIMEVAL = vpn_probes._read_sysctl_timeval
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +61,17 @@ def _isolate_vpn_transaction_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "default_transaction_lock_path",
         lambda: tmp_path / "isolated-vpn-txn.lock",
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_host_wake_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the default wake probe off this host's real ``kern.waketime``.
+
+    A coordinator built without ``last_wake_fn`` would otherwise compare fake
+    attempt timestamps with whenever the machine running the suite last woke,
+    so the same test could take a different branch on a Mac than on CI.
+    """
+    monkeypatch.setattr(vpn_probes, "_read_sysctl_timeval", lambda _name: None)
 
 
 class FakeAdapter:
@@ -7210,3 +7222,547 @@ def test_focus_episode_resets_when_admission_recheck_is_not_disconnected(
         assert rep.detail.startswith(_FOCUS_DETAIL)
         assert rig.episode() == 330.0
         assert rig.connect_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Sign-in suspended by a system sleep (incident 2026-12-16): one cancel and one
+# normal reconnect before the identity breaker
+# ---------------------------------------------------------------------------
+
+# The incident's own instants in UTC (EST + 5h): AWS VPN Client's reconnect
+# reached WaitingForIdentity inside a maintenance wake, the Mac slept again,
+# woke for real (kern.waketime), and the supervisor's first poll followed.
+_SLEPT_BEGAN = dt.datetime(2026, 12, 16, 21, 37, 30, 500000, tzinfo=dt.UTC)
+_SLEPT_WOKE = dt.datetime(2026, 12, 16, 21, 39, 3, 591175, tzinfo=dt.UTC)
+_SLEPT_FIRST_POLL = dt.datetime(2026, 12, 16, 21, 39, 20, tzinfo=dt.UTC)
+_SLEPT_ALERT = "vpn:needs-person:pergamon"
+_SLEPT_CANCEL_EVENT = (
+    "WaitingForIdentity that began before the last system wake "
+    "(began=2026-12-16T21:37:30.500000+00:00 woke=2026-12-16T21:39:03.591175+00:00)"
+)
+_NO_WAKE_FN: Any = object()
+_IN_PROGRESS = ("Connecting", "Reconnecting", "WaitingForIdentity")
+
+
+class _SleptSigninRig:
+    """Fake AWS VPN Client with its single sign-in slot, and a coordinator on a fake clock.
+
+    The first profile starts in ``WaitingForIdentity`` with the given attempt
+    time; the others start ``NotConnected``. ``signin_s`` is how long a
+    requested connect takes to reach ``Connected`` (``None``: it never does,
+    as when the IdP really needs a person).
+    """
+
+    provider_name = "aws-vpn-client"
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        profiles: tuple[str, ...] = ("Pergamon",),
+        began: str | None = _SLEPT_BEGAN.isoformat(),
+        woke: Any = _SLEPT_WOKE,
+        signin_s: float | None = 4.0,
+        cancel_result: dict[str, Any] | None = None,
+        supervised: bool = True,
+    ) -> None:
+        self.tmp_path = tmp_path
+        self.profiles = profiles
+        self.now = _SLEPT_FIRST_POLL
+        self.mono = 1000.0
+        self.status = {name: "NotConnected" for name in profiles}
+        self.status[profiles[0]] = "WaitingForIdentity"
+        self.updated_at: dict[str, str | None] = {profiles[0]: began}
+        self.woke = woke
+        self.signin_s = signin_s
+        self.cancel_result = cancel_result
+        self.supervised = supervised
+        self._done_at: dict[str, dt.datetime] = {}
+        self.connect_calls: list[str] = []
+        self.cancel_calls: list[str] = []
+        self.slot_violations: list[str] = []
+        self.alerts: list[str] = []
+        self.coord = self._build()
+
+    def _build(self) -> VpnCoordinator:
+        kwargs: dict[str, Any] = {}
+        if self.woke is not _NO_WAKE_FN:
+            kwargs["last_wake_fn"] = lambda: self.woke
+        return VpnCoordinator(
+            store=StateStore(self.tmp_path),
+            adapters={"aws-vpn-client": self},  # type: ignore[dict-item]
+            notify_fn=lambda _t, _b, key: self.alerts.append(key) or True,
+            idle_fn=lambda: 120.0,
+            lock_screen_fn=lambda: False,
+            now_fn=lambda: self.now,
+            sleep_fn=self.advance,
+            monotonic_fn=lambda: self.mono,
+            supervised=self.supervised,
+            **kwargs,
+        )
+
+    def restart(self) -> None:
+        """A supervisor restart: a new coordinator over the same state directory."""
+        self.coord = self._build()
+
+    def advance(self, seconds: float) -> None:
+        self.mono += seconds
+        self.now += dt.timedelta(seconds=seconds)
+
+    # -- the fake vendor ---------------------------------------------------
+
+    def observe(self, profile_name: str) -> dict[str, Any]:
+        done_at = self._done_at.get(profile_name)
+        if done_at is not None and self.now >= done_at:
+            self._done_at.pop(profile_name)
+            self.status[profile_name] = "Connected"
+            self.updated_at[profile_name] = done_at.isoformat()
+        obs: dict[str, Any] = {"status": self.status.get(profile_name, "NotConnected")}
+        if self.updated_at.get(profile_name) is not None:
+            obs["updated_at"] = self.updated_at[profile_name]
+        return obs
+
+    def request_connect(self, profile_name: str) -> dict[str, Any]:
+        self.connect_calls.append(profile_name)
+        if any(status in _IN_PROGRESS for status in self.status.values()):
+            # One SAML callback slot: a second transaction must never be asked for.
+            self.slot_violations.append(profile_name)
+            return {
+                "ok": False,
+                "error_code": "ConnectionInProgress",
+                "error": vpn_providers.INTERNAL_ERROR_MESSAGES["ConnectionInProgress"],
+            }
+        self.status[profile_name] = "WaitingForIdentity"
+        self.updated_at[profile_name] = self.now.isoformat()
+        if self.signin_s is not None:
+            self._done_at[profile_name] = self.now + dt.timedelta(seconds=self.signin_s)
+        return {"ok": True, "status": "WaitingForIdentity"}
+
+    def cancel_waiting_for_identity(self, profile_name: str) -> dict[str, Any]:
+        self.cancel_calls.append(profile_name)
+        if self.cancel_result is not None:
+            return dict(self.cancel_result)
+        # The real adapter's guard: only ever disconnect WaitingForIdentity.
+        assert self.status[profile_name] == "WaitingForIdentity"
+        self.status[profile_name] = "NotConnected"
+        self._done_at.pop(profile_name, None)
+        return {"ok": True}
+
+    def discover_profiles(self) -> list[dict[str, Any]]:
+        return []
+
+    # -- helpers -----------------------------------------------------------
+
+    def ensure(self, name: str = "Pergamon", **overrides: Any) -> vpn_coordinator.ProbeReport:
+        req_overrides = {
+            key: overrides.pop(key) for key in ("allow_auto_reconnect",) if key in overrides
+        }
+        kwargs: dict[str, Any] = {
+            "auth_timeout_s": 35.0,
+            "native_settle_s": 0.0,
+            "defer_while_active_s": 3.0,
+            "peer_profiles": tuple(other for other in self.profiles if other != name),
+        }
+        kwargs.update(overrides)
+        return self.coord.ensure(
+            ProfileRequirement(name=name, profile_name=name, **req_overrides), **kwargs
+        )
+
+    def pstate(self, name: str = "Pergamon") -> dict[str, Any]:
+        return dict(self.coord.store.load()["profiles"].get(name, {}))
+
+    def events(self, kind: str) -> list[str]:
+        return [ev["detail"] for ev in self.coord.store.load()["events"] if ev["kind"] == kind]
+
+
+def _assert_identity_breaker_at_first_cutoff(rig: _SleptSigninRig) -> None:
+    """The pre-existing behavior: wait the auth timeout, trip, alert once, cancel nothing."""
+    rep = rig.ensure()
+    assert rep.verdict == "needs_person"
+    assert rep.vendor_status == "WaitingForIdentity"
+    assert rep.breaker_open is True
+    assert rep.breaker_reason == (
+        "Auth did not complete within 35s (last=WaitingForIdentity, screen_locked=False); "
+        "likely IdP login/MFA or lock-screen prompt required"
+    )
+    assert rig.mono == 1035.0
+    assert rig.cancel_calls == []
+    assert rig.connect_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+    pstate = rig.pstate()
+    assert pstate["breaker_cause"] == "identity"
+    assert "stale_identity_retry_used" not in pstate
+    assert rig.events("stale_identity_cancelled") == []
+    assert len(rig.events("breaker_tripped")) == 1
+
+
+@pytest.mark.parametrize("supervised", [True, False])
+def test_slept_signin_incident_replay_cancels_once_and_reconnects_without_alert(
+    tmp_path: Path, supervised: bool
+) -> None:
+    # A one-shot `lop vpn ensure` (supervised=False) gets the same rule as the
+    # supervisor, like the orphaned-sign-in retry: the marker is persisted, so
+    # whichever ensure runs next makes the reconnect.
+    rig = _SleptSigninRig(tmp_path, supervised=supervised)
+
+    # First poll after the wake: the whole auth timeout passes, then the dead
+    # attempt is cancelled once. No breaker, no alert, no second sign-in.
+    first = rig.ensure()
+    assert first.verdict == "disconnected"
+    assert first.vendor_status == "NotConnected"
+    assert first.breaker_open is False
+    assert first.detail == vpn_coordinator._CANCELLED_ASLEEP_IDENTITY_DETAIL
+    assert vpn_service._log_state_key(first) == (
+        "disconnected",
+        "NotConnected",
+        "cancelled_asleep_identity",
+    )
+    assert rig.mono == 1035.0
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.connect_calls == []
+    assert rig.alerts == []
+    pstate = rig.pstate()
+    assert pstate["stale_identity_retry_used"] is True
+    assert not pstate.get("breaker_open")
+    assert rig.events("breaker_tripped") == []
+    assert rig.events("stale_identity_cancelled") == [f"Cancelled {_SLEPT_CANCEL_EVENT}"]
+
+    # Next poll: the normal reconnect runs once and signs in with no person.
+    rig.advance(30.0)
+    second = rig.ensure()
+    assert second.verdict == "connected_unverified"
+    assert second.vendor_status == "Connected"
+    assert rig.connect_calls == ["Pergamon"]
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.slot_violations == []
+    assert rig.alerts == []
+    assert rig.events("breaker_tripped") == []
+    assert len(rig.events("connect_requested")) == 1
+    # Connected ends the incident: a later one may use the retry again.
+    assert "stale_identity_retry_used" not in rig.pstate()
+
+
+def test_slept_signin_retry_that_also_times_out_trips_breaker_with_one_alert(
+    tmp_path: Path,
+) -> None:
+    rig = _SleptSigninRig(tmp_path, signin_s=None)  # the IdP really needs a person
+
+    assert rig.ensure().breaker_open is False
+    assert rig.alerts == []
+
+    rig.advance(30.0)
+    second = rig.ensure()
+    assert second.verdict == "needs_person"
+    assert second.breaker_open is True
+    assert rig.pstate()["breaker_cause"] == "identity"
+    assert rig.connect_calls == ["Pergamon"]
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.alerts == [_SLEPT_ALERT]
+
+    # Later polls neither alert again, nor cancel the live prompt, nor reconnect.
+    rig.advance(30.0)
+    third = rig.ensure()
+    assert third.verdict == "needs_person"
+    assert rig.connect_calls == ["Pergamon"]
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.alerts == [_SLEPT_ALERT]
+    assert rig.slot_violations == []
+
+
+def test_awake_born_signin_keeps_breaker_at_cutoff_and_the_180s_cancel_rule(
+    tmp_path: Path,
+) -> None:
+    # Began 10s AFTER the last wake: awake the whole time, so a person may be
+    # completing MFA in it. Breaker at the cutoff, exactly as before.
+    began = _SLEPT_WOKE + dt.timedelta(seconds=10)
+    rig = _SleptSigninRig(tmp_path, began=began.isoformat())
+    _assert_identity_breaker_at_first_cutoff(rig)
+
+    # And no cancel before the existing 180s stale-identity rule.
+    rig.advance(179.0)
+    assert rig.ensure().verdict == "needs_person"
+    assert rig.cancel_calls == []
+    rig.advance(1.0)
+    rep = rig.ensure()
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rep.verdict == "needs_person"
+    assert rig.pstate()["breaker_open"] is True
+    assert rig.connect_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+@pytest.mark.parametrize(
+    ("began", "woke"),
+    [
+        pytest.param(_SLEPT_BEGAN.isoformat(), None, id="wake-probe-unreadable"),
+        pytest.param(None, _SLEPT_WOKE, id="attempt-has-no-updated-at"),
+        pytest.param("not-a-timestamp", _SLEPT_WOKE, id="attempt-time-unparseable"),
+        pytest.param(
+            _SLEPT_BEGAN.replace(tzinfo=None).isoformat(),
+            _SLEPT_WOKE,
+            id="attempt-time-has-no-utc-offset",
+        ),
+        pytest.param(
+            _SLEPT_BEGAN.isoformat(), _SLEPT_WOKE.replace(tzinfo=None), id="wake-time-naive"
+        ),
+        pytest.param(
+            _SLEPT_BEGAN.isoformat(),
+            _SLEPT_FIRST_POLL + dt.timedelta(hours=1),
+            id="wake-time-in-the-future",
+        ),
+        pytest.param(_SLEPT_WOKE.isoformat(), _SLEPT_WOKE, id="attempt-began-at-the-wake-instant"),
+        pytest.param(
+            _SLEPT_BEGAN.isoformat(), "2026-12-16T21:39:03Z", id="wake-time-not-a-datetime"
+        ),
+    ],
+)
+def test_slept_signin_unreadable_wake_evidence_fails_closed(
+    tmp_path: Path, began: str | None, woke: Any
+) -> None:
+    _assert_identity_breaker_at_first_cutoff(_SleptSigninRig(tmp_path, began=began, woke=woke))
+
+
+def test_slept_signin_default_wake_probe_is_wired_and_fails_closed_off_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Off macOS the default probe reads nothing: unchanged behavior.
+    monkeypatch.setattr(vpn_probes.sys, "platform", "linux")
+    monkeypatch.setattr(
+        vpn_probes,
+        "_read_sysctl_timeval",
+        lambda _name: pytest.fail("no sysctl read off macOS"),
+    )
+    linux = _SleptSigninRig(tmp_path / "linux", woke=_NO_WAKE_FN)
+    assert linux.coord.last_wake_fn is vpn_probes.get_last_wake_time
+    _assert_identity_breaker_at_first_cutoff(linux)
+
+    # On macOS the same default reads kern.waketime (this incident's stamp).
+    monkeypatch.setattr(vpn_probes.sys, "platform", "darwin")
+    monkeypatch.setattr(vpn_probes, "_read_sysctl_timeval", lambda _name: (1797457143, 591175))
+    mac = _SleptSigninRig(tmp_path / "mac", woke=_NO_WAKE_FN)
+    assert mac.ensure().detail == vpn_coordinator._CANCELLED_ASLEEP_IDENTITY_DETAIL
+    assert mac.cancel_calls == ["Pergamon"]
+    assert mac.alerts == []
+    assert mac.events("stale_identity_cancelled") == [f"Cancelled {_SLEPT_CANCEL_EVENT}"]
+
+
+def test_slept_signin_retry_is_once_per_incident_across_supervisor_restart(
+    tmp_path: Path,
+) -> None:
+    rig = _SleptSigninRig(tmp_path, signin_s=None)
+    assert rig.ensure().detail == vpn_coordinator._CANCELLED_ASLEEP_IDENTITY_DETAIL
+    assert rig.cancel_calls == ["Pergamon"]
+
+    # The supervisor restarts between the cancel and the retry. Meanwhile the
+    # client starts another sign-in by itself and the Mac sleeps and wakes
+    # again, so every condition for the retry holds once more, except the
+    # persisted marker.
+    rig.restart()
+    assert rig.pstate()["stale_identity_retry_used"] is True
+    rig.status["Pergamon"] = "WaitingForIdentity"
+    rig.updated_at["Pergamon"] = (rig.now + dt.timedelta(seconds=5)).isoformat()
+    rig.advance(60.0)
+    rig.woke = rig.now - dt.timedelta(seconds=10)
+    req = ProfileRequirement(name="Pergamon", profile_name="Pergamon")
+    assert rig.coord._signin_predates_last_wake(rig, req) is not None  # type: ignore[arg-type]
+
+    rep = rig.ensure()
+    assert rep.verdict == "needs_person"
+    assert rep.breaker_open is True
+    assert rig.cancel_calls == ["Pergamon"]  # no second cancel
+    assert rig.connect_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+
+    # reset-breaker ends the incident, like the other retry markers: a new
+    # incident of the same kind may use its own one retry.
+    rig.coord.reset_breaker("Pergamon")
+    assert "stale_identity_retry_used" not in rig.pstate()
+    assert rig.ensure().detail == vpn_coordinator._CANCELLED_ASLEEP_IDENTITY_DETAIL
+    assert rig.cancel_calls == ["Pergamon", "Pergamon"]
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+def test_slept_signin_cancel_admits_sibling_in_the_same_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = ConfigManager(tmp_path)
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.profiles"], "Pergamon, Minerva Agents")
+    settings_io.write_setting(cfg, settings_io.BY_KEY["vpn.enabled"], True)
+    monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
+    rig = _SleptSigninRig(tmp_path, profiles=("Pergamon", "Minerva Agents"), signin_s=8.0)
+
+    def poll() -> None:
+        assert (
+            vpn_service.run_service(
+                tmp_path, iterations=1, coordinator=rig.coord, sleep_fn=lambda _: None
+            )
+            == 0
+        )
+
+    # Poll 1: Pergamon's dead attempt is cancelled at its 35s auth timeout, so
+    # the single sign-in slot is free and Minerva Agents signs in (8s) in the
+    # same poll, instead of waiting for the 180s stale-identity rule.
+    poll()
+    assert rig.connect_calls == ["Minerva Agents"]
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.status == {"Pergamon": "NotConnected", "Minerva Agents": "Connected"}
+    assert rig.now - _SLEPT_FIRST_POLL == dt.timedelta(seconds=35 + 8)
+    assert rig.alerts == []
+
+    # Poll 2: Pergamon's one retry runs alone; the slot was never shared.
+    rig.advance(30.0)
+    poll()
+    assert rig.connect_calls == ["Minerva Agents", "Pergamon"]
+    assert rig.status == {"Pergamon": "Connected", "Minerva Agents": "Connected"}
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.slot_violations == []
+    assert rig.alerts == []
+    assert rig.events("breaker_tripped") == []
+
+
+def test_signin_the_supervisor_started_keeps_breaker_at_cutoff_even_after_a_wake(
+    tmp_path: Path,
+) -> None:
+    # The rule is only for a sign-in the coordinator found in flight. One it
+    # requested itself keeps the breaker at the cutoff even when the Mac slept
+    # and woke during the wait.
+    rig = _SleptSigninRig(tmp_path, signin_s=None)
+    rig.status["Pergamon"] = "NotConnected"
+    rig.updated_at.clear()
+    rig.coord.last_wake_fn = lambda: rig.now  # "woke a moment ago" at every read
+
+    rep = rig.ensure()
+    assert rig.connect_calls == ["Pergamon"]
+    assert rep.verdict == "needs_person"
+    assert rep.breaker_open is True
+    assert rig.cancel_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+    # The wake evidence itself would have qualified; the "not started here" gate held.
+    req = ProfileRequirement(name="Pergamon", profile_name="Pergamon")
+    assert rig.coord._signin_predates_last_wake(rig, req) is not None  # type: ignore[arg-type]
+
+
+def test_slept_signin_failed_cancel_trips_breaker_and_never_reconnects_over_it(
+    tmp_path: Path,
+) -> None:
+    rig = _SleptSigninRig(
+        tmp_path,
+        cancel_result={
+            "ok": False,
+            "error_code": "cli_failed",
+            "error": vpn_providers.INTERNAL_ERROR_MESSAGES["cli_failed"],
+        },
+    )
+    rep = rig.ensure()
+    # The sign-in is still in flight, so nothing can be retried: a person is needed.
+    assert rep.verdict == "needs_person"
+    assert rep.vendor_status == "WaitingForIdentity"
+    assert rep.breaker_open is True
+    assert rig.cancel_calls == ["Pergamon"]
+    assert rig.connect_calls == []
+    assert rig.alerts == [_SLEPT_ALERT]
+    assert rig.pstate()["stale_identity_retry_used"] is True
+    assert rig.events("stale_identity_cancelled") == [f"Failed to cancel {_SLEPT_CANCEL_EVENT}"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_slept_signin_is_never_cancelled_for_an_observe_only_profile(
+    tmp_path: Path, force: bool
+) -> None:
+    rig = _SleptSigninRig(tmp_path)
+    rep = rig.ensure(allow_auto_reconnect=False, force=force)
+    assert rep.breaker_open is True
+    assert rig.cancel_calls == []
+    assert rig.connect_calls == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    assert rig.alerts == [_SLEPT_ALERT]
+
+
+def test_slept_signin_is_never_cancelled_for_a_paused_profile(tmp_path: Path) -> None:
+    rig = _SleptSigninRig(tmp_path)
+    rig.coord.set_paused("Pergamon", True)
+    rep = rig.ensure()
+    assert rep.verdict == "paused"
+    assert rig.mono == 1000.0  # no auth wait either
+    assert rig.cancel_calls == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    assert rig.alerts == []
+
+
+def test_slept_signin_cancel_yields_to_a_pause_committed_during_the_evidence_read(
+    tmp_path: Path,
+) -> None:
+    rig = _SleptSigninRig(tmp_path)
+
+    def woke_while_operator_pauses() -> dt.datetime:
+        # The wake probe runs right after the evidence read's vendor query: a
+        # pause that commits here must stop the cancel.
+        rig.coord.set_paused("Pergamon", True)
+        return _SLEPT_WOKE
+
+    rig.coord.last_wake_fn = woke_while_operator_pauses
+    rep = rig.ensure()
+    assert rep.verdict == "paused"
+    assert rig.cancel_calls == []
+    assert rig.status["Pergamon"] == "WaitingForIdentity"
+    assert rig.alerts == []
+    assert not rig.pstate().get("breaker_open")
+    assert "stale_identity_retry_used" not in rig.pstate()
+
+
+def test_get_last_wake_time_reads_kern_waketime_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(vpn_probes.sys, "platform", "darwin")
+    names: list[bytes] = []
+
+    def fake_read(name: bytes) -> tuple[int, int]:
+        names.append(name)
+        return (1797457143, 591175)
+
+    monkeypatch.setattr(vpn_probes, "_read_sysctl_timeval", fake_read)
+    assert vpn_probes.get_last_wake_time() == _SLEPT_WOKE
+    assert names == [b"kern.waketime"]
+
+    for bad in (None, (0, 0), (-5, 0), (1797457143, -1), (1797457143, 1_000_000), (2**62, 0)):
+        monkeypatch.setattr(vpn_probes, "_read_sysctl_timeval", lambda _name, bad=bad: bad)
+        assert vpn_probes.get_last_wake_time() is None, bad
+
+    monkeypatch.setattr(vpn_probes.sys, "platform", "linux")
+    monkeypatch.setattr(
+        vpn_probes,
+        "_read_sysctl_timeval",
+        lambda _name: pytest.fail("no sysctl read off macOS"),
+    )
+    assert vpn_probes.get_last_wake_time() is None
+
+
+def test_read_sysctl_timeval_checks_status_and_size_and_never_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcome: dict[str, Any] = {"rc": 0, "size": 16}
+    seen: list[bytes] = []
+
+    def fake_sysctlbyname(name: bytes, oldp: Any, oldlenp: Any, _newp: Any, _newlen: int) -> int:
+        seen.append(name)
+        oldp._obj.tv_sec = 1797457143
+        oldp._obj.tv_usec = 591175
+        oldlenp._obj.value = outcome["size"]
+        return int(outcome["rc"])
+
+    class _FakeLibc:
+        sysctlbyname = staticmethod(fake_sysctlbyname)
+
+    monkeypatch.setattr(vpn_probes.ctypes, "CDLL", lambda _name: _FakeLibc())
+    assert _REAL_READ_SYSCTL_TIMEVAL(b"kern.waketime") == (1797457143, 591175)
+    assert seen == [b"kern.waketime"]
+    outcome["rc"] = -1  # e.g. ENOENT: no such sysctl on this kernel
+    assert _REAL_READ_SYSCTL_TIMEVAL(b"kern.waketime") is None
+    outcome.update(rc=0, size=8)  # a different struct layout than the verified one
+    assert _REAL_READ_SYSCTL_TIMEVAL(b"kern.waketime") is None
+
+    def no_libc(_name: Any) -> Any:
+        raise OSError("dlopen failed")
+
+    monkeypatch.setattr(vpn_probes.ctypes, "CDLL", no_libc)
+    assert _REAL_READ_SYSCTL_TIMEVAL(b"kern.waketime") is None

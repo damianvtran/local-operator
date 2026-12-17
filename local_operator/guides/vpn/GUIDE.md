@@ -135,16 +135,42 @@ opt-in right in chat:
   To prevent a wedged `WaitingForIdentity` daemon state from starving sibling
   profiles, the coordinator uses a strictly guarded cancellation path (which
   always re-verifies live status is still `WaitingForIdentity` before calling
-  `disconnect`) in only two bounded cases: (1) an orphaned `WaitingForIdentity`
+  `disconnect`) in only three bounded cases: (1) an orphaned `WaitingForIdentity`
   left behind after a failed/timed-out CLI `connect` past the auth timeout
   (cancels once and allows one focus-guarded retry before tripping the
-  breaker), and (2) an open identity breaker stuck in `WaitingForIdentity` for
+  breaker), (2) a sign-in that a system sleep interrupted (next item), and
+  (3) an open identity breaker stuck in `WaitingForIdentity` for
   at least 180 seconds with no fresher manual login attempt (`updated_at`),
   cancelling once per episode to unblock sibling profiles while keeping the
   breaker open. The supervisor **never** disconnects a `Connected` tunnel,
   only disconnects a `Connecting` or `Reconnecting` one in the single bounded
   stalled-recovery cycle above, never interrupts a fresh manual login, and
   never spawns a second SAML transaction.
+- **Sign-in interrupted by sleep:** AWS VPN Client can start its own sign-in
+  during a short background wake, and the Mac can go back to sleep before the
+  browser step runs. After the next wake that sign-in still shows
+  `WaitingForIdentity`, but it will never finish, and it blocks every other
+  profile's sign-in while it sits there. `lop vpn` treats a sign-in this way
+  only when all of these hold: `lop vpn` did not start it, AWS VPN Client says
+  it began before the Mac last woke (macOS `kern.waketime`), and it is still
+  waiting after the normal auth wait (35 seconds). It then cancels that
+  sign-in once without alerting, and the next poll reconnects through the
+  normal focus-guarded, one-profile-at-a-time path; other profiles can sign in
+  straight away. With a warm IdP session this reconnect needs no interaction.
+  If it also times out, the breaker opens and you get one alert, as for any
+  auth timeout. There is one such retry per incident, shared with case (1)
+  and remembered across supervisor restarts, until the profile is `Connected`
+  again or you run `lop vpn reset-breaker`, `lop vpn resume` or
+  `ensure --force`. Nothing changes for a sign-in that began after the last
+  wake (someone may be completing MFA in it): it opens the breaker at the
+  auth timeout and is only cancelled by the 180-second rule. Nothing changes
+  either when the evidence is missing: off macOS, when the wake time cannot
+  be read, or when AWS VPN Client reports no start time for the attempt.
+  Paused and observe-only profiles are never cancelled this way. A one-shot
+  `lop vpn ensure` applies the same rule: it cancels once and reports
+  `Cancelled WaitingForIdentity left over from before the last system wake;
+  retrying automatically`; the reconnect itself is made by the next
+  supervisor poll or the next `lop vpn ensure`.
 - **Recovering manually:** Reconnect the profile once in AWS VPN Client; sign in
   or complete MFA only if prompted. The supervisor still checks the vendor at
   each poll and clears the breaker when it observes `Connected`. It does not
