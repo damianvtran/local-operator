@@ -1996,6 +1996,13 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     that cannot tell the two apart skips an exit it owes — see
     :func:`_clean_ordering_already_ran` and issue #1250.
     """
+    try:
+        return await _reap_until_stopped(handle, runtime, stop)
+    finally:
+        _buildwatch.session_upgrade = None
+
+
+async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Event) -> bool:
     grace_s = _grace_seconds()
     boot: BuildStamp | None = getattr(runtime, "_boot_build", None)
     watch = _BuildWatch(boot)
@@ -2018,6 +2025,16 @@ async def _reaper(handle: object, runtime: object, stop: asyncio.Event) -> bool:
             return False
         next_build_check = time.monotonic() + BUILD_CHECK_S
         newer = await read_build(_build_changed, watch.boot)
+        # The drain can latch, but a tool hint cannot: a rollback, unreadable
+        # pointer or same-version rebuild no longer proves a newer version.
+        _buildwatch.session_upgrade = (
+            (boot.version, newer.version)
+            if boot is not None
+            and newer is not _buildwatch.READ_UNKNOWN
+            and newer is not None
+            and _buildwatch.is_older(boot, newer)
+            else None
+        )
         if newer is _buildwatch.READ_UNKNOWN:
             # The disk did not answer this tick: judge nothing (no decline
             # counted, no refresh, no new drain). A drain ALREADY latched keeps

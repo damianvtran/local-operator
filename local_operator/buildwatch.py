@@ -212,6 +212,11 @@ class _Unknown(enum.Enum):
 #: no retirement, no restart.
 READ_UNKNOWN: Final = _Unknown.TOKEN
 
+#: The session reaper's latest confirmed (running, installed) upgrade. One
+#: session per process; keep the snapshot here, not in runtime.process (run
+#: as __main__), so synchronous tool validation can read it without disk I/O.
+session_upgrade: tuple[str, str] | None = None
+
 
 class OffLoopBuildRead:
     """Run one synchronous build read OFF the event loop, bounded, at most one
