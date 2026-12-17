@@ -121,7 +121,6 @@ _READ_BUILTINS = frozenset({"read", "mapfile", "readarray"})
 
 #: Shell interpreters whose ``-c`` argument is recursively scanned.
 _SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
-_SHELL_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 
 #: Fail-open text transform commands that leak raw or mutated fragments on non-match.
 _FAIL_OPEN_TRANSFORMS = frozenset(
@@ -961,47 +960,57 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
     return False
 
 
+#: Shell long options that consume the following word (``bash --rcfile FILE``).
+_SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
+
+
+def _shell_c_script_index(args: Sequence[str]) -> int | None:
+    """Index of the ``-c`` script operand in a shell's argv, or ``None``.
+
+    Mirrors how ``bash``/``sh``/``zsh``/``dash`` read their invocation: ``-c`` is
+    only a FLAG, and the script is the first non-option operand after ALL options
+    (round-2 review on PR #5394, comment 7793053089). So ``sh -c -- 'x'``,
+    ``sh -c - 'x'``, ``bash -c -x 'x'``, ``bash -ec 'x'`` and ``bash -O extglob -c
+    'x'`` all run ``x``; treating the word right after ``-c`` as the script made
+    ``--`` the "script" and skipped analysis entirely. ``-o``/``+o``/``-O``/``+O``
+    consume one value per letter in a cluster; ``--``/``-`` end option parsing.
+    """
+    idx = 0
+    n = len(args)
+    saw_c = False
+    while idx < n:
+        arg = args[idx].strip()
+        if arg in ("--", "-"):
+            idx += 1
+            break
+        if arg.startswith("--"):
+            idx += 2 if arg in _SHELL_LONG_VALUE_OPTS else 1
+            continue
+        if len(arg) > 1 and arg[0] in "-+":
+            flags = arg[1:]
+            if arg[0] == "-" and "c" in flags:
+                saw_c = True
+            idx += 1 + sum(1 for ch in flags if ch in "oO")
+            continue
+        break
+    if not saw_c or idx >= n:
+        return None
+    return idx
+
+
 def _extract_shell_c_invocation(
     arg_words: Sequence[_Word],
 ) -> tuple[_Word, list[_Word]] | None:
     """Extract ``(script_word, positional_words)`` from ``sh``/``bash -c`` args."""
-    idx = 0
-    n = len(arg_words)
-    while idx < n:
-        arg = _word_text(arg_words[idx]).strip()
-        if arg == "--":
-            break
-        if arg in ("-o", "+o") or (
-            len(arg) > 2 and arg[0] in "-+" and not arg.startswith("--") and arg.endswith("o")
-        ):
-            idx += 2
-            continue
-        if _SHELL_C_FLAG_RE.fullmatch(arg) and idx + 1 < n:
-            return arg_words[idx + 1], list(arg_words[idx + 2 :])
-        if not arg.startswith(("-", "+")) or arg in ("-", "+"):
-            break
-        idx += 1
-    return None
+    script_idx = _shell_c_script_index([_word_text(w) for w in arg_words])
+    if script_idx is None:
+        return None
+    return arg_words[script_idx], list(arg_words[script_idx + 1 :])
 
 
 def _extract_shell_c_script(args: Sequence[str]) -> str | None:
-    idx = 0
-    n = len(args)
-    while idx < n:
-        arg = args[idx]
-        if arg == "--":
-            break
-        if arg in ("-o", "+o") or (
-            len(arg) > 2 and arg[0] in "-+" and not arg.startswith("--") and arg.endswith("o")
-        ):
-            idx += 2
-            continue
-        if _SHELL_C_FLAG_RE.fullmatch(arg) and idx + 1 < n:
-            return args[idx + 1]
-        if not arg.startswith(("-", "+")) or arg in ("-", "+"):
-            break
-        idx += 1
-    return None
+    script_idx = _shell_c_script_index(args)
+    return None if script_idx is None else args[script_idx]
 
 
 def _extract_inline_interpreter_code(command: str, args: Sequence[str]) -> tuple[str | None, bool]:
@@ -1105,6 +1114,27 @@ def _extract_inline_interpreter_code(command: str, args: Sequence[str]) -> tuple
     return None, False
 
 
+#: Interpreters whose inline program (``-c``/``-e``/``-E``/``-p``) is analysed.
+_INLINE_CODE_INTERPRETERS = frozenset({"python", "python3", "node", "nodejs", "ruby", "perl"})
+
+
+def _inline_code_region_end(command: str, args: Sequence[str]) -> int | None:
+    """Index of the last word contributing inline code, or ``None`` when there is none.
+
+    Reuses ``_extract_inline_interpreter_code`` as the grammar: the region ends at
+    the shortest prefix that already yields the full program (``ruby``/``perl``
+    may join several ``-e`` words), so options and code words are covered while
+    later argv operands stay data.
+    """
+    full = _extract_inline_interpreter_code(command, args)
+    if full[0] is None:
+        return None
+    for end in range(len(args)):
+        if _extract_inline_interpreter_code(command, args[: end + 1]) == full:
+            return end
+    return len(args) - 1
+
+
 def _inline_code_prints(command: str, code: str, always_prints: bool) -> bool:
     if always_prints:
         return True
@@ -1144,6 +1174,115 @@ def _is_grep_credential_filter(args: Sequence[str]) -> bool:
     return any(_CREDENTIAL_GREP_RE.search(part) for part in parts)
 
 
+#: GNU ``env`` long options; GNU ``getopt_long`` accepts any unambiguous prefix
+#: (``--un HOME`` is ``--unset HOME``, ``--s 'cmd'`` is ``--split-string``).
+_ENV_LONG_OPTS = (
+    "ignore-environment",
+    "null",
+    "unset",
+    "chdir",
+    "split-string",
+    "block-signal",
+    "default-signal",
+    "ignore-signal",
+    "list-signal-handling",
+    "debug",
+    "help",
+    "version",
+)
+#: Long options whose value may be the NEXT word (mandatory argument).
+_ENV_LONG_VALUE_OPTS = frozenset({"unset", "chdir", "split-string"})
+#: Short options taking a value, attached (``-uHOME``) or as the next word: GNU
+#: ``-u``/``-C``/``-S`` and BSD ``-u``/``-C``/``-P``/``-S`` (`env` usage on macOS).
+_ENV_SHORT_VALUE_FLAGS = frozenset("uCPS")
+
+
+@dataclass(frozen=True)
+class _EnvArgv:
+    """How ``env`` itself reads its argv (indices are into the args after ``env``)."""
+
+    #: ``NAME=value`` operands ``env`` exports (and prints when no utility follows).
+    assign_indices: tuple[int, ...] = ()
+    #: The wrapped utility, or ``None`` for a bare ``env`` that dumps its environment.
+    utility_index: int | None = None
+    #: Index of the word carrying ``-S``/``--split-string`` (``None`` when absent).
+    split_index: int | None = None
+    #: Payload attached to that word (``-S'cmd'``, ``--split-string=cmd``).
+    split_inline: str | None = None
+    #: Index of a separate payload word (``-S 'cmd'``).
+    split_word_index: int | None = None
+
+
+def _parse_env_argv(args: Sequence[str]) -> _EnvArgv:
+    """Parse ``env`` options, ``NAME=value`` operands and the utility like ``env`` does.
+
+    Round-2 review on PR #5394 (comment 7793053089): a hand-rolled walk took
+    ``--`` as the end of the whole wrapper (``env -i -- VAR={}`` became a bare
+    shell assignment) and ``-iu HOME`` as a flag followed by the utility ``HOME``,
+    so both hid an ``env`` that prints ``VAR=<secret>``. ``env`` uses ``getopt``
+    in stop-at-first-operand mode: options (clusters, attached or separate
+    values, ``-``/``-i``, ``--``) come first, then every operand containing ``=``
+    is an assignment, and the first one without ``=`` is the utility.
+    """
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx].strip()
+        if arg == "--":
+            idx += 1
+            break
+        if arg == "-":
+            # POSIX spelling of `env -i` (round 4, PR #5394).
+            idx += 1
+            continue
+        if arg.startswith("--"):
+            name, eq, value = arg[2:].partition("=")
+            matches = [opt for opt in _ENV_LONG_OPTS if opt.startswith(name)] if name else []
+            full = name if name in _ENV_LONG_OPTS else (matches[0] if len(matches) == 1 else "")
+            if full == "split-string":
+                if eq:
+                    return _EnvArgv(split_index=idx, split_inline=value)
+                return _EnvArgv(split_index=idx, split_word_index=idx + 1 if idx + 1 < n else None)
+            idx += 2 if full in _ENV_LONG_VALUE_OPTS and not eq else 1
+            continue
+        if len(arg) > 1 and arg[0] == "-":
+            flags = arg[1:]
+            consumed = 0
+            for fidx, ch in enumerate(flags):
+                if ch == "S":
+                    rest = flags[fidx + 1 :]
+                    if rest:
+                        return _EnvArgv(split_index=idx, split_inline=rest)
+                    return _EnvArgv(
+                        split_index=idx, split_word_index=idx + 1 if idx + 1 < n else None
+                    )
+                if ch in _ENV_SHORT_VALUE_FLAGS:
+                    consumed = 1 if fidx + 1 == len(flags) else 0
+                    break
+            idx += 1 + consumed
+            continue
+        break
+    assigns: list[int] = []
+    while idx < n and "=" in args[idx]:
+        assigns.append(idx)
+        idx += 1
+    return _EnvArgv(assign_indices=tuple(assigns), utility_index=idx if idx < n else None)
+
+
+def _assignment_name(text: str, *, env_style: bool = False) -> str | None:
+    """Variable name bound by ``text`` (``NAME=value``), or ``None``.
+
+    ``env_style`` accepts any ``NAME=`` spelling, as ``env`` exports (and a bare
+    ``env`` prints) ``A.B=value`` too, where a shell assignment needs an identifier.
+    """
+    match = _ASSIGNMENT_RE.match(text)
+    if match is not None:
+        return match.group(1)
+    if env_style and "=" in text:
+        return text.split("=", 1)[0]
+    return None
+
+
 def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
     """Strip prefix keywords, inline assignments, and precommand wrappers.
 
@@ -1164,33 +1303,23 @@ def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
         base = text.rsplit("/", 1)[-1].lower()
         if base not in _WRAPPERS:
             break
+        if base == "env":
+            env_argv = _parse_env_argv([_word_text(w) for w in words[idx + 1 :]])
+            if env_argv.split_index is not None or env_argv.utility_index is None:
+                # `env -S ...` (analysed by `_analyze_env_split`) or a bare `env`
+                # dump (no utility follows): `env` itself is the command.
+                break
+            assignments.extend(words[idx + 1 + pos] for pos in env_argv.assign_indices)
+            idx += 1 + env_argv.utility_index
+            continue
         arg_flags, positional_count = _WRAPPERS[base]
-        # Bare `env` (with no command word following flags/assignments) IS a command, not a wrapper.
         probe = idx + 1
-        extra_assigns: list[_Word] = []
         pos_seen = 0
-        env_split = False
         while probe < n:
             tok = _word_text(words[probe]).strip()
             if tok == "--":
                 probe += 1
                 break
-            if base == "env" and (
-                tok in ("-S", "--split-string")
-                or tok.startswith("--split-string=")
-                or (tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:])
-            ):
-                env_split = True
-                break
-            if base == "env" and _ASSIGNMENT_RE.match(tok):
-                extra_assigns.append(words[probe])
-                probe += 1
-                continue
-            if base == "env" and tok == "-":
-                # POSIX spelling of `env -i`; not the wrapped utility (round 4,
-                # PR #5394: `env - VAR={} sh -c ...` hid both the operand and child).
-                probe += 1
-                continue
             if tok.startswith("-") and len(tok) > 1:
                 if tok in arg_flags and probe + 1 < n:
                     probe += 2
@@ -1202,10 +1331,9 @@ def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
                 probe += 1
                 continue
             break
-        if env_split or probe >= n:
-            # No wrapped command follows (e.g. bare `env` or `env -i`): keep as the command.
+        if probe >= n:
+            # No wrapped command follows: keep the wrapper as the command.
             break
-        assignments.extend(extra_assigns)
         idx = probe
     return assignments, words[idx:]
 
@@ -1901,12 +2029,17 @@ class _Analyzer:
                 return self.tainted_paths[norm]
         return None
 
-    def _bind_assignment(self, word: _Word, *, depth: int, target_map: dict[str, _Taint]) -> None:
-        text = _word_text(word)
-        match = _ASSIGNMENT_RE.match(text)
-        if match is None:
+    def _bind_assignment(
+        self,
+        word: _Word,
+        *,
+        depth: int,
+        target_map: dict[str, _Taint],
+        env_style: bool = False,
+    ) -> None:
+        var_name = _assignment_name(_word_text(word), env_style=env_style)
+        if var_name is None:
             return
-        var_name = match.group(1)
         taint, sliced = self._eval_word_taint(word, depth=depth)
         if self.hit is not None:
             return
@@ -1939,7 +2072,7 @@ class _Analyzer:
         the placeholder too, so it taints ``NAME`` as well. The value is data, not
         code, so tainting (rather than refusing) is exact here.
         """
-        self._bind_assignment(word, depth=depth, target_map=target_map)
+        self._bind_assignment(word, depth=depth, target_map=target_map, env_style=True)
         if self.hit is not None:
             return
         if (
@@ -1953,13 +2086,49 @@ class _Analyzer:
             )
         ):
             return
-        match = _ASSIGNMENT_RE.match(_word_text(word))
-        if match is None:
+        var_name = _assignment_name(_word_text(word), env_style=True)
+        if var_name is None:
             return
-        var_name = match.group(1)
         merged = _merge_taint(target_map.get(var_name), xargs_arg_taint)
         if merged is not None:
             target_map[var_name] = merged
+
+    def _refuse_dynamic_interpreter_argv(
+        self,
+        command: str,
+        arg_words: Sequence[_Word],
+        arg_texts: Sequence[str],
+        *,
+        xargs_arg_taint: _Taint | None,
+    ) -> bool:
+        """Fail closed on a shell/interpreter under secret ``xargs`` input whose code is unknown.
+
+        Round-2 review on PR #5394 (comment 7793053089): the W4-1 rule only looked
+        at a literal ``-c`` script under ``-I``. ``xargs sh "$@"``, ``sh "${A[@]}"``,
+        ``IFS=, ... sh $X``, ``sh -c "$S"`` and ``python3 -c "$S"`` / ``perl -e
+        "$S"`` / ``node -e "$S"`` / ``ruby -e "$S"`` take their options and code
+        from the outer shell, so the guard cannot see ``-c`` or the program text
+        while ``xargs`` appends (or substitutes) the secret as its argv. Everything
+        up to and including the script/code word must be literal; operands after
+        a literal script are data and keep the existing taint handling. With no
+        literal script found, any outer-expanded word refuses.
+        """
+        if xargs_arg_taint is None or xargs_arg_taint.kind == "bare-env":
+            return False
+        region_end: int | None
+        if command in _SHELL_INTERPRETERS:
+            region_end = _shell_c_script_index(arg_texts)
+        elif command in _INLINE_CODE_INTERPRETERS or _VERSIONED_PYTHON_RE.fullmatch(command):
+            region_end = _inline_code_region_end(command, arg_texts)
+        else:
+            return False
+        region = arg_words if region_end is None else arg_words[: region_end + 1]
+        if not any(_word_has_outer_expansion(word) for word in region):
+            return False
+        self._record_hit(
+            xargs_arg_taint.source_label, f"{command} script/argv via outer-shell expansion"
+        )
+        return True
 
     def _refuse_outer_expanded_xargs_script(
         self,
@@ -2086,18 +2255,20 @@ class _Analyzer:
         # Bare `env NAME=value` (no wrapped command) prints its own bindings, so a
         # tainted assignment operand makes the dump secret-bearing (round 3, PR
         # #5386, W3-2: `xargs -I{} env VAR={} | rev`). `env -S` binds its own.
-        if command == "env" and not self._has_env_split_string(arg_texts):
-            for env_word, env_text in zip(arg_words, arg_texts):
-                if _ASSIGNMENT_RE.match(env_text):
-                    self._bind_transient_assignment(
-                        env_word,
-                        depth=depth,
-                        target_map=transient_vars,
-                        xargs_arg_taint=xargs_arg_taint,
-                        xargs_replace_str=xargs_replace_str,
-                    )
-                    if self.hit is not None:
-                        return None
+        if command == "env":
+            bare_env = _parse_env_argv(arg_texts)
+            # Operands are found the way `env` finds them (after `--`, clusters
+            # such as `-iu HOME`, and with any `NAME=` spelling `env` accepts).
+            for pos in bare_env.assign_indices if bare_env.split_index is None else ():
+                self._bind_transient_assignment(
+                    arg_words[pos],
+                    depth=depth,
+                    target_map=transient_vars,
+                    xargs_arg_taint=xargs_arg_taint,
+                    xargs_replace_str=xargs_replace_str,
+                )
+                if self.hit is not None:
+                    return None
 
         # Inherited group/loop stdin flows to commands that read stdin, never to
         # `echo`/`printf` which only emit their operands.
@@ -2243,10 +2414,16 @@ class _Analyzer:
                 in_container_exec=in_container_exec,
                 transient_vars=transient_vars,
                 depth=depth,
+                env_word=cmd_word,
                 xargs_arg_taint=xargs_arg_taint,
                 xargs_replace_str=xargs_replace_str,
                 from_xargs=from_xargs,
             )
+
+        if self._refuse_dynamic_interpreter_argv(
+            command, arg_words, arg_texts, xargs_arg_taint=xargs_arg_taint
+        ):
+            return None
 
         if command == "eval":
             eval_words = arg_words[1:] if arg_texts and arg_texts[0] == "--" else arg_words
@@ -2317,12 +2494,6 @@ class _Analyzer:
             inv = _extract_shell_c_invocation(arg_words)
             if inv is not None:
                 script_word, positional_words = inv
-                if self._refuse_outer_expanded_xargs_script(
-                    [script_word],
-                    xargs_arg_taint=xargs_arg_taint,
-                    xargs_replace_str=xargs_replace_str,
-                ):
-                    return None
                 synth_vars = {}
                 inner_script = self._materialize_script_word(
                     script_word,
@@ -2386,6 +2557,22 @@ class _Analyzer:
                 if all_pos_taint is not None:
                     pos_taints["@"] = all_pos_taint
                     pos_taints["*"] = all_pos_taint
+
+                # A script the lexer cannot read (an unbalanced quote after ANSI-C
+                # decoding, say) used to be skipped silently, yet bash runs every
+                # line before the faulty one. With secret material flowing into the
+                # script (stdin, `xargs`, tainted vars or operands), fail closed.
+                try:
+                    tokenize_shell(inner_script)
+                except LexFault:
+                    script_taint = _merge_taint(stdin_taint, xargs_arg_taint)
+                    for vt in (*transient_vars.values(), *synth_vars.values()):
+                        script_taint = _merge_taint(script_taint, vt)
+                    for vt in pos_taints.values():
+                        script_taint = _merge_taint(script_taint, vt)
+                    if script_taint is not None and script_taint.kind != "bare-env":
+                        self._record_hit(script_taint.source_label, f"unparseable {command} -c")
+                        return None
 
                 saved = dict(self.tainted_vars)
                 # Clear outer positional params so only this subshell's operands bind.
@@ -2686,18 +2873,7 @@ class _Analyzer:
 
     @staticmethod
     def _has_env_split_string(arg_texts: Sequence[str]) -> bool:
-        for arg in arg_texts:
-            if arg == "--":
-                return False
-            if (
-                arg in ("-S", "--split-string")
-                or arg.startswith("--split-string=")
-                or (arg.startswith("-") and not arg.startswith("--") and "S" in arg[1:])
-            ):
-                return True
-            if not arg.startswith("-") and not _ASSIGNMENT_RE.match(arg):
-                return False
-        return False
+        return _parse_env_argv(arg_texts).split_index is not None
 
     def _analyze_xargs(
         self,
@@ -2899,55 +3075,29 @@ class _Analyzer:
         in_container_exec: bool,
         transient_vars: dict[str, _Taint],
         depth: int,
+        env_word: _Word,
         xargs_arg_taint: _Taint | None = None,
         xargs_replace_str: str | None = None,
         from_xargs: bool = False,
     ) -> _Taint | None:
         if depth > _MAX_DEPTH or self.hit is not None:
             return None
-        env_arg_flags = _WRAPPERS["env"][0]
+        env_argv = _parse_env_argv(arg_texts)
+        if env_argv.split_index is None:
+            return None
         payload_word: _Word | None = None
-        payload_inline: str | None = None
-        trailing_words: list[_Word] = []
-        extra_assigns: list[_Word] = []
-        idx = 0
-        n = len(arg_words)
-        while idx < n:
-            tok = arg_texts[idx]
-            if tok == "--":
-                trailing_words = list(arg_words[idx + 1 :])
-                break
-            if tok in ("-S", "--split-string"):
-                if idx + 1 < n:
-                    payload_word = arg_words[idx + 1]
-                    trailing_words = list(arg_words[idx + 2 :])
-                break
-            if tok.startswith("--split-string="):
-                payload_inline = tok.split("=", 1)[1]
-                trailing_words = list(arg_words[idx + 1 :])
-                break
-            if tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:]:
-                s_pos = tok.find("S", 1)
-                rest = tok[s_pos + 1 :]
-                if rest:
-                    payload_inline = rest
-                    trailing_words = list(arg_words[idx + 1 :])
-                elif idx + 1 < n:
-                    payload_word = arg_words[idx + 1]
-                    trailing_words = list(arg_words[idx + 2 :])
-                break
-            if tok in env_arg_flags and idx + 1 < n:
-                idx += 2
-                continue
-            if _ASSIGNMENT_RE.match(tok):
-                extra_assigns.append(arg_words[idx])
-                idx += 1
-                continue
-            idx += 1
+        payload_inline = env_argv.split_inline
+        if payload_inline is not None:
+            payload_src: _Word | None = arg_words[env_argv.split_index]
+            trailing_words = list(arg_words[env_argv.split_index + 1 :])
+        elif env_argv.split_word_index is not None:
+            payload_word = payload_src = arg_words[env_argv.split_word_index]
+            trailing_words = list(arg_words[env_argv.split_word_index + 1 :])
+        else:
+            return None
 
         # The `-S` payload is re-parsed as a command line (code), so it gets the
         # same W4-1 refusal as an `sh -c` script under a secret `xargs -I`.
-        payload_src = arg_words[idx] if payload_inline is not None else payload_word
         if payload_src is not None and self._refuse_outer_expanded_xargs_script(
             [payload_src], xargs_arg_taint=xargs_arg_taint, xargs_replace_str=xargs_replace_str
         ):
@@ -2972,13 +3122,14 @@ class _Analyzer:
                 self._record_hit(stdin_taint.source_label, "env -S")
             return None
 
-        stage_tokens: list[_Word | _Op | _Body] = [
-            *extra_assigns,
-            *[t for t in split_tokens if isinstance(t, _Word)],
-            *trailing_words,
-        ]
-        if not stage_tokens:
+        # `env` splices the split words into its argv in place of `-S` and keeps
+        # parsing options from there, so re-run the stage as `env <split...>
+        # <rest...>`: `env -S '-i VAR={}'` is a bare dump, `env -S 'sh -c ...'`
+        # wraps `sh`. (Options before `-S` only change the environment.)
+        split_words = [t for t in split_tokens if isinstance(t, _Word)]
+        if not split_words and not trailing_words:
             return None
+        stage_tokens: list[_Word | _Op | _Body] = [env_word, *split_words, *trailing_words]
 
         saved = dict(self.tainted_vars)
         self.tainted_vars.update(transient_vars)
