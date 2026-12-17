@@ -153,6 +153,47 @@ original — still works and is still the right tool when you have a plaintext
 copy to compare with. The fingerprint is for when you do not: it answers the
 same question with no value-bearing pipeline to get wrong.
 
+### Inspecting a secret's structure (`lop secret inspect`)
+
+When you need to check a credential's *shape* — DSN scheme, host/port, database
+name, JSON top-level keys, `.env` variable names, or PEM block types — without
+ever printing raw credential bytes, use `lop secret inspect` instead of ad-hoc
+`sed`, `awk`, `cut`, or shell parameter slicing:
+
+```bash
+# Inspect an external secret piped on stdin (runs offline, no store needed)
+kubectl get secret app-creds -o jsonpath='{.data.MONGO_DSN}' | base64 -d | lop secret inspect
+aws secretsmanager get-secret-value --secret-id prod/db --query SecretString --output text | lop secret inspect --json
+
+# Inspect a stored secret directly (audited as `inspect`, never bumps `last_used_at`)
+lop secret inspect DB_DSN
+lop secret inspect DB_DSN --json --fingerprint
+```
+
+`lop secret inspect` is **fail-closed** and value-free across all five formats
+(`pem`, `json`, `dsn`, `env`, `opaque`, auto-detected in that order or pinned
+with `--format`):
+
+- **`dsn`**: prints scheme, userinfo booleans (`has_username` / `has_password`,
+  never username text), validated host(s)/port, `path_segments` count (plus
+  `database` only for allowlisted database schemes with a single non-token
+  segment — never webhook URL paths), and allowlisted query key names. Fails
+  closed with `parse_warning: unencoded-delimiter-in-userinfo` if an unencoded
+  `/`, `?`, or `#` appears inside userinfo before `@host`.
+- **`json`**: prints object keys and field types up to depth 2 (or array item
+  count and element types), masking non-identifier or token-like keys as
+  `<opaque-key>` and emitting zero scalar values.
+- **`pem`**: prints block count, allowlisted `BEGIN`/`END` block types, and
+  whether encrypted headers are present — zero base64 body lines.
+- **`env`**: prints sorted variable names, comment count, and blank-line count
+  (zero values). In `auto` mode, requires multiple uppercase `KEY=...` lines or
+  an explicit `export KEY=...` line so a single-line password containing `=`
+  degrades to `opaque`.
+- **`opaque`**: emits base metadata only (`kind`, `length_bytes`, `line_count`,
+  `has_trailing_newline`, `is_utf8`). Any parse error degrades cleanly to
+  `opaque`, and `--fingerprint` is reserved for stored secrets (keyed HMAC) and
+  refused on stdin.
+
 ## Removing a named credential
 
 Use `secret(op="delete", name="NAME")` when the user asks you to remove a
@@ -400,6 +441,21 @@ history, not as a signal about this session.
   warning is steering, not a command to halt or ask permission. Masking is a
   backstop, not a guarantee for unknown or short values or every transformed
   spelling; avoid exposing raw values and prefer the safer consumer forms.
+- **Never use fail-open text transforms to "redact" or inspect secrets.** Never
+  pipe secret material through `sed`, `awk`, `cut`, `tr`, `rev`, `head`,
+  `tail`, `grep`, `xxd`, inline `python -c`/`node -e`, or shell parameter
+  slicing (`${raw:0:8}`, `${raw#*@}`) to extract a host, prefix, or scheme.
+  When a pattern does not match, text transforms fail OPEN and emit raw or
+  mutated credential fragments into the transcript where output redaction
+  cannot recognize them. Use `lop secret inspect` (stdin or stored name) or
+  key-only `jq 'keys'` / `env | cut -d= -f1` instead; pre-execution guardrails
+  block secret-to-transform pipelines outright.
+- **Never decode external secrets into shell variables that are echoed,
+  printed, or transformed.** Keep decoded credentials (`kubectl get secret … |
+  base64 -d`, `aws secretsmanager get-secret-value`, `gcloud secrets versions
+  access`, `vault kv get`, `op read`) flowing straight into the consuming tool
+  (`psql`, `mongosh`, `curl`, `lop secret set`) or into `lop secret inspect` —
+  never `raw="$(…)"; echo "$raw"` or `printf '%s' "$raw" | sed …`.
 - **Never move a secret between stores** without being asked. Reading one out of
   the long-term store to put it somewhere more convenient defeats the store.
 

@@ -48,6 +48,7 @@ from typing import Any
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
 from local_operator.secrets.errors import KINDS
+from local_operator.secrets.inspect import INSPECT_FORMATS
 
 #: Default variable name exported by ``lop secret file``. Named for the
 #: overwhelmingly common case — a Google service-account JSON, of which the
@@ -151,6 +152,18 @@ def add_parser(subparsers: Any, *, help_locale: str | None = None) -> None:
         ),
     )
 
+    inspect_parser = actions.add_parser(
+        "inspect", help="Inspect a secret's structure without printing its value"
+    )
+    inspect_parser.add_argument("name", nargs="?", default=None)
+    inspect_parser.add_argument("--format", choices=INSPECT_FORMATS, default="auto")
+    inspect_parser.add_argument("--json", action="store_true")
+    inspect_parser.add_argument(
+        "--fingerprint",
+        action="store_true",
+        help="Include keyed HMAC-SHA256 fingerprint (stored secrets only)",
+    )
+
     for name in ("rm", "delete"):
         remove_parser = actions.add_parser(name, help="Remove a secret permanently")
         # Optional because `--id` is the alternative way to name the target. A
@@ -244,7 +257,16 @@ def main(args: argparse.Namespace) -> int:
     is imported during argument registration on every ``lop`` invocation, and
     the handlers pull in the crypto stack and sqlite3 — a cost that belongs to
     the run that actually uses a secret, not to ``lop --version``.
+
+    Stdin ``lop secret inspect`` short-circuits here as well: inspecting piped
+    bytes needs neither the crypto stack nor SQLite, so it works offline and
+    with zero store startup overhead.
     """
+    if getattr(args, "secret_command", None) == "inspect" and not getattr(args, "name", None):
+        from local_operator.secrets.inspect import inspect_stdin_cli
+
+        return inspect_stdin_cli(args)
+
     from local_operator.secrets.handlers import dispatch
 
     return dispatch(args)
