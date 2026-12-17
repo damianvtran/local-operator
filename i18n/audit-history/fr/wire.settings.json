@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.settings",
-  "history_sha256": "d66ac55ab67e0dc6dd6cbf8cf0142bfaedbb5d9dba065c8f82436e6d2e2a19d8",
+  "history_sha256": "8621c93abb7180f95b2efee13acd60041820613418fadfd3dad7ddc60f7a93a9",
   "entries": [
     {
       "locale": "fr",
@@ -7864,6 +7864,37 @@
       },
       "status": "passed",
       "note": "Only the numeral in wire.settings.session_compression_after_days.help changed from 30 to 14. Current source and target differ from the prior passed namespace by exactly that numeric delta; unchanged audited context, key/ICU parity, idle-days bounds and enabled gating were verified independently."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.settings",
+      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "482894c84cdfd4208b4b1f7110d22e12248f4f4697a91804404037e0d64f5084",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "contribution_key_count": 1,
+      "references": {
+        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
+        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
+        "prior_passed_target_sha256": "a6e79cb7a522d87a1b5473e715679dd2803125d5a6a514aad0ed9527ef40850b",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7"
+      },
+      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads (commit 2e6526c63e): 1 changed key wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('Heures d’inactivité avant suppression : 2 à 720 (30 jours). Défaut : 24.'). Preserves U+2019 apostrophe, U+202F narrow no-break spaces before colons, Latin digits, NFC, no Cf controls, 72 cells (unchanged). All other keys byte-identical to prior passed target. Independent i18n-auditor pass required before regenerating shipped.json."
     }
   ]
 }

@@ -615,7 +615,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "नीचे दी उम्र के बाद सौंपा गया काम हटाएँ",
   "wire.settings.session_cleanup_delegated_enabled.help": "नीचे दी उम्र के बाद उप-एजेंट और बैकग्राउंड सत्रों की ट्रांसक्रिप्ट हटाएँ; आपकी बातचीत या उपयोग में मौजूद कुछ भी कभी नहीं।",
   "wire.settings.session_cleanup_delegated_enabled.label": "सौंपे काम की सफ़ाई",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "हटाने से पहले कितने घंटे आइडल: 2 से 720 (30 दिन)। डिफ़ॉल्ट 48।",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "हटाने से पहले कितने घंटे आइडल: 2 से 720 (30 दिन)। डिफ़ॉल्ट 24।",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ इतने घंटों बाद हटाएँ",
   "wire.settings.session_cleanup_enabled.choice.false.description": "कुछ भी कभी नहीं हटता",
   "wire.settings.session_cleanup_enabled.choice.true.description": "लॉन्च पर सीमाएँ चलती हैं; नवीनतम 10 + जीवित रखे जाते हैं",

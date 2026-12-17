@@ -615,7 +615,7 @@
   "wire.settings.session_cleanup_delegated_enabled.choice.true.description": "xóa công việc được giao sau thời hạn bên dưới",
   "wire.settings.session_cleanup_delegated_enabled.help": "Xóa bản ghi của tác nhân con và phiên chạy nền sau thời hạn bên dưới; không bao giờ xóa cuộc trò chuyện của bạn hay bất cứ thứ gì đang dùng.",
   "wire.settings.session_cleanup_delegated_enabled.label": "Dọn dẹp việc được giao",
-  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Số giờ rảnh trước khi xóa: 2 đến 720 (30 ngày). Mặc định 48.",
+  "wire.settings.session_cleanup_delegated_max_age_hours.help": "Số giờ rảnh trước khi xóa: 2 đến 720 (30 ngày). Mặc định 24.",
   "wire.settings.session_cleanup_delegated_max_age_hours.label": "↳ xóa sau (giờ)",
   "wire.settings.session_cleanup_enabled.choice.false.description": "không bao giờ xóa gì",
   "wire.settings.session_cleanup_enabled.choice.true.description": "các giới hạn chạy lúc khởi động; giữ 10 bản mới nhất + đang sống",
