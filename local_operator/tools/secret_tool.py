@@ -83,7 +83,7 @@ class SecretParams(BaseModel):
         ),
     )
     item_id: str | None = Field(
-        default=None, description="vault_resolve: the vit_ id the user gave (or a console link)."
+        default=None, description="vault_resolve: vit_ id from user, vault_items or Console link."
     )
     source_secret: str | None = Field(
         default=None,
@@ -139,14 +139,12 @@ _VAULT_PROPERTIES = (
 #: TEAMMATE shared, so the local store stays visibly the default for the agent's
 #: own credentials (operator constraint: recommended only for sharing).
 _VAULT_CLAUSE = (
-    " vault_resolve: only for a credential a teammate shared in Radient Vault, or one "
-    "the user keeps there for other machines; the value becomes session credential "
-    "$RADIENT_VAULT_<NAME> (and $RADIENT_VAULT_<NAME>_USERNAME when present) for bash and "
-    'eval secrets["RADIENT_VAULT_<NAME>"] (map a well-known name in bash, e.g. '
-    'GH_TOKEN="$RADIENT_VAULT_GH_TOKEN"), never shown. '
-    "vault_share: blindly upload an existing session or local credential (source_secret, "
-    "NEVER raw value) into a Vault your delegation may write to, returning only "
-    "{vault_id, item_id, expires_at} to pass via bridge vault_items. "
+    " vault_resolve: only for an authorized use of a credential a teammate shared in "
+    "Radient Vault or the user keeps there for other machines. Session only: bash "
+    '$RADIENT_VAULT_<NAME> or eval secrets["RADIENT_VAULT_<NAME>"] (also _USERNAME '
+    "when present), never shown. vault_share: on explicit request, blind-share an existing "
+    "credential by source_secret (NEVER value) to an approved vault. Attach only the "
+    "returned IDs via bridge vault_items; no access grant. See guide://radient-vault. "
     "Everything else: store/retrieve."
 )
 
@@ -1031,7 +1029,8 @@ async def _op_vault_share(
     body_lines = [
         f"Shared credential into Radient Vault {shared.vault_id} as item {shared.item_id}.",
         expiry_line,
-        "No secret bytes were exposed. To reference this item in a Team Bridge message, pass:",
+        "No Bridge message sent or access granted. Only if authorized, use internal dm or "
+        "channel_post with this reference, never the value:",
         f'  vault_items=[{{"vault_id": "{shared.vault_id}", "item_id": "{shared.item_id}"}}]',
     ]
     return _text(
