@@ -118,7 +118,7 @@ _OP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
 _CROSSING_SCHEMA_PROPERTIES: dict[str, dict[str, Any]] = {
     "request_id": {
         "type": "string",
-        "description": "Crossing request id (bcr_...).",
+        "description": "External channel request id (bcr_...).",
     },
     "target_email": {
         "type": "string",
@@ -127,7 +127,7 @@ _CROSSING_SCHEMA_PROPERTIES: dict[str, dict[str, Any]] = {
     "mode": {
         "type": "string",
         "enum": list(CROSSING_REQUEST_MODES),
-        "description": "Crossing request mode.",
+        "description": "External channel request mode.",
     },
     "note": {
         "type": "string",
@@ -192,9 +192,9 @@ def crossing_human_only_refusal(op: str) -> dict[str, Any]:
         )
     return _error(
         # i18n: ignore model-facing tool refusal
-        "Crossing outbound and inbound approvals can only be decided by your owner in "
+        "External channel outbound and inbound approvals can only be decided by your owner in "
         "Team Bridge -> Approvals or the Radient Console — this tool cannot approve, "
-        "reject, release, or discard Crossing approvals.",
+        "reject, release, or discard external channel approvals.",
         code="not_permitted",
     )
 
@@ -363,7 +363,7 @@ def _make_owner_pre_http_guard(
             or runtime.config_dir != config_dir
         ):
             raise _CrossingDispatchRefused(
-                "the bound Crossing route changed",  # i18n: ignore
+                "the bound external channel route changed",  # i18n: ignore
                 "owner_changed",
                 "owner_changed",
             )

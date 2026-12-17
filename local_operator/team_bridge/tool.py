@@ -6805,7 +6805,8 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
             not crossing_owner or not _crossing_owner_context(context, runtime)
         ):
             outcome = _error(
-                "Crossing operations are available only on owner-facing main "  # i18n: ignore
+                # i18n: ignore model-facing tool refusal
+                "External channel operations are available only on owner-facing main "
                 "sessions, never child subagents",
                 code="not_owner_session",
             )
