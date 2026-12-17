@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from pydantic import create_model
 
+from local_operator import buildwatch
 from local_operator import update as update_mod
 from local_operator.session.runtime import process as child_mod
 from local_operator.session.runtime.process import (
@@ -284,6 +285,27 @@ async def test_busy_session_explains_unknown_arguments_only_on_a_newer_build(
     finally:
         stop.set()
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "busy, observed", [(False, OLD), (False, BuildStamp("0.50.1")), (True, OLD)]
+)
+async def test_hint_after_the_soft_refresh_stagger(disk, monkeypatch, busy, observed) -> None:
+    # The poll saw NEW. A busy probe skips the read entirely; an idle one
+    # sees the rollback or a further settled upgrade before the next poll.
+    monkeypatch.setattr(buildwatch, "session_upgrade", (OLD.version, NEW.version))
+    monkeypatch.setattr(child_mod.random, "uniform", lambda *_: 0.0)
+    monkeypatch.setattr(child_mod, "_another_move_in_flight", lambda: 123)
+    disk["build"] = observed
+    handle = FakeHandle(busy=busy)
+    assert not await child_mod._refresh_for(NEW, handle, FakeRegistrant(), asyncio.Event())
+    result = await builtin.execute_glob("t", {"pattern": "x", "bogus": 1}, None, None, None)
+    expected = NEW if busy else observed
+    if expected == OLD:
+        assert result.text == "invalid arguments:\n- bogus: Extra inputs are not permitted"
+    else:
+        assert f"installed {expected.version}" in result.text
 
 
 @pytest.mark.asyncio

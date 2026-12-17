@@ -2394,9 +2394,9 @@ def _rejection_is_environmental(exc: ValidationError) -> bool:
 def _unknown_parameter_hint() -> str:
     # A newer install doesn't prove it accepts this particular argument. The
     # current process still validates against the schema it loaded at boot.
-    from local_operator import buildwatch
-
-    upgrade = buildwatch.session_upgrade
+    # No reaper means no snapshot. A cold import here would do synchronous
+    # I/O and could fail outright if the running tree has been replaced.
+    upgrade = getattr(sys.modules.get("local_operator.buildwatch"), "session_upgrade", None)
     if upgrade is None:
         return ""
     running, installed = upgrade

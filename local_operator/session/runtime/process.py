@@ -443,6 +443,7 @@ async def _recheck_refresh(
     if not _idle_for_refresh(handle):
         return None
     newer = await read(_build_changed, boot)
+    _buildwatch.note_session_build(boot, newer, settled=True)
     if newer is _buildwatch.READ_UNKNOWN:
         return None
     return newer
@@ -827,6 +828,7 @@ async def _drain_detail_at_exit(drain: "_Drain", read: _buildwatch.OffLoopBuildR
     if drain.boot is None:
         return _drain_detail(drain.reasons, None, None)
     standing = await read(_handover_build, drain.boot)
+    _buildwatch.note_session_build(drain.boot, standing, settled=False)
     if standing is _buildwatch.READ_UNKNOWN:
         standing = None
     return _drain_detail(drain.reasons, drain.boot, standing)
@@ -2025,16 +2027,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
             return False
         next_build_check = time.monotonic() + BUILD_CHECK_S
         newer = await read_build(_build_changed, watch.boot)
-        # The drain can latch, but a tool hint cannot: a rollback, unreadable
-        # pointer or same-version rebuild no longer proves a newer version.
-        _buildwatch.session_upgrade = (
-            (boot.version, newer.version)
-            if boot is not None
-            and newer is not _buildwatch.READ_UNKNOWN
-            and newer is not None
-            and _buildwatch.is_older(boot, newer)
-            else None
-        )
+        _buildwatch.note_session_build(watch.boot, newer, settled=True)
         if newer is _buildwatch.READ_UNKNOWN:
             # The disk did not answer this tick: judge nothing (no decline
             # counted, no refresh, no new drain). A drain ALREADY latched keeps

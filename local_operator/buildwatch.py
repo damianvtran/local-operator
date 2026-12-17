@@ -218,6 +218,25 @@ READ_UNKNOWN: Final = _Unknown.TOKEN
 session_upgrade: tuple[str, str] | None = None
 
 
+def note_session_build(
+    boot: BuildStamp | None, observed: BuildStamp | Literal[_Unknown.TOKEN] | None, *, settled: bool
+) -> None:
+    """Record a completed reaper read, not a skipped probe or the drain's latch.
+
+    Work can win the race to retire after either recheck. The exit read skips
+    the settle window, so it can invalidate the hint but never establish one.
+    """
+    global session_upgrade
+    if boot is None or observed is READ_UNKNOWN or observed is None:
+        session_upgrade = None
+        return
+    pair = (boot.version, observed.version)
+    if settled:
+        session_upgrade = pair if is_older(boot, observed) else None
+    elif pair != session_upgrade:
+        session_upgrade = None
+
+
 class OffLoopBuildRead:
     """Run one synchronous build read OFF the event loop, bounded, at most one
     in flight, warning once per failing streak.
