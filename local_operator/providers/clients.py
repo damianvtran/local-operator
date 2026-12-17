@@ -2444,6 +2444,45 @@ def _reasoning_effort(request: ChatRequest) -> str | None:
     return level
 
 
+def _together_map_effort(effort: str) -> str:
+    """Map a caller effort spelling to one Together AI accepts.
+
+    Ported from Radient agent-server ``togetherMapEffort`` (measured
+    2026-10-16, poc A3): Together direct answers HTTP 400 to ``minimal`` and
+    ``medium`` while accepting ``low`` | ``high`` | ``xhigh`` | ``max``
+    (``none`` is translated separately into ``reasoning: {"enabled": False}``).
+    Unknown spellings pass through unchanged (fail-open).
+    """
+    if effort == "minimal":
+        return "low"
+    if effort == "medium":
+        return "high"
+    if effort == "auto":
+        return "max"
+    return effort
+
+
+def _together_effort(request: ChatRequest) -> str | None:
+    """The effort level to translate onto the Together AI wire, or ``None``.
+
+    Accepts rungs directly on ``request.model.reasoning_efforts`` as well as
+    caller spellings (``minimal`` / ``medium`` / ``auto``) whose Together-mapped
+    rung lies on that ladder, so a caller or failover carrying ``minimal`` or
+    ``medium`` onto Together translates monotonically (``low`` / ``high``)
+    instead of silently dropping reasoning effort or 400ing. Non-reasoning
+    models (empty ``reasoning_efforts``) still return ``None``.
+    """
+    level = request.model.reasoning_effort
+    ladder = request.model.reasoning_efforts
+    if not level or not ladder:
+        return None
+    if level in ladder:
+        return level
+    if _together_map_effort(level) in ladder:
+        return level
+    return None
+
+
 def _fast_mode_support(request: ChatRequest) -> "FastModeSupport | None":
     """How to ask for fast service on this request, or ``None`` to send nothing.
 
@@ -4810,6 +4849,9 @@ class OpenAICompatClient:
         endpoint = f"{self._base_url}/chat/completions"
         actual_endpoint = wire_endpoint or endpoint
         direct_deepseek = request.model.provider == "deepseek"
+        is_together = request.model.provider == "together"
+        effort = _together_effort(request) if is_together else _reasoning_effort(request)
+        together_reasoning_disabled = is_together and effort == "none"
         # ONE budget for the whole request: the provider ceilings are per
         # request/combined, so documents must be summed across messages AND
         # the body's other bytes reserved first (agent review round 1 M1 /
@@ -4857,7 +4899,10 @@ class OpenAICompatClient:
         # `_openrouter_provider_preferences` (review round 1, m1); the copy
         # also keeps the `order` list we may append below from being a live
         # alias of the caller's configuration.
-        user_prefs = self._openrouter_provider_preferences or {}
+        # Together AI does not honour OpenRouter's `provider` routing preferences
+        # (Radient together.go: forwarding them names OpenRouter hosts to a
+        # single-host vendor).
+        user_prefs = {} if is_together else (self._openrouter_provider_preferences or {})
         provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
         user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
         user_has_fallbacks = "allow_fallbacks" in user_prefs
@@ -4988,7 +5033,14 @@ class OpenAICompatClient:
             )
             if _is_empty_assistant(message) and not native_reasoning:
                 continue
-            if request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
+            if together_reasoning_disabled:
+                # Ported from Radient togetherStripReasoningContent (security
+                # S-5): when thinking is explicitly disabled ("none"), drop
+                # replayed reasoning_content and skip the thinking-mode echo
+                # placeholder so disabled reasoning is not shipped back.
+                entry.pop("reasoning_content", None)
+                entry.pop("reasoning", None)
+            elif request.model.requires_reasoning_echo and _echo_reasoning_content(entry):
                 echo_turns += 1
             messages.append(entry)
             if getattr(message, "_ephemeral", False):
@@ -5089,7 +5141,6 @@ class OpenAICompatClient:
         if max_tokens and max_tokens > 0:
             body["max_tokens"] = max_tokens
         body.update(_sampling_params(request))
-        effort = _reasoning_effort(request)
         if effort is not None:
             # Chat-completions spells it flat and top-level; the Responses body
             # below nests the same value under `reasoning`. Aggregators fronting
@@ -5099,7 +5150,17 @@ class OpenAICompatClient:
             # the extent of what was measured — an Anthropic model reached
             # through an aggregator, and the top rungs (`xhigh`/`max`), were not
             # exercised, so treat those as expected-to-work rather than proven.
-            if direct_deepseek:
+            if is_together:
+                # Ported from Radient togetherTranslateReasoning (poc A3/A4):
+                # Together disables thinking with `reasoning: {"enabled": false}`
+                # (omitting `reasoning_effort`), and accepts flat
+                # `reasoning_effort` in low|high|xhigh|max while 400ing on
+                # minimal/medium (mapped monotonically via _together_map_effort).
+                if effort == "none":
+                    body["reasoning"] = {"enabled": False}
+                else:
+                    body["reasoning_effort"] = _together_map_effort(effort)
+            elif direct_deepseek:
                 # Native Chat uses a separate toggle; 'none' is NOT a valid
                 # reasoning_effort. Never leak this dialect onto OpenRouter.
                 body["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
@@ -5123,6 +5184,7 @@ class OpenAICompatClient:
             )
             and request.prompt_cache_key
             and not direct_deepseek
+            and not is_together
         ):
             # Radient is exempt from the listing-price gate. ``supports_prompt_cache``
             # is derived from a listed cache-READ price, and Radient lists none for
@@ -5160,7 +5222,7 @@ class OpenAICompatClient:
                 # DeepSeek, Ollama, or custom OpenAI-compatible gateways
                 # (including ``provider="openrouter"`` with a custom ``base_url``).
                 body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
-        if provider_obj:
+        if provider_obj and not is_together:
             body["provider"] = provider_obj
         if self._base_url == "https://api.openai.com/v1" and body.get("prompt_cache_key"):
             # Legacy public chat caching has no universal guaranteed retention;
@@ -5177,6 +5239,9 @@ class OpenAICompatClient:
         - Models with ``supports_prompt_cache=False``.
         - Direct DeepSeek: caches persisted prefixes automatically; moving
           ephemeral markers rewrites old prefixes.
+        - Together AI: caches persisted prefixes automatically; Together does not
+          honour Anthropic/OpenRouter ``cache_control`` markers (Radient
+          ``together.go`` strips ``cache_control``).
         - Direct public OpenAI Chat Completions: caches implicitly;
           ``cache_control`` is not a Chat API field.
         - Known Gemini models across ALL OpenAI-compatible wires (OpenRouter,
@@ -5196,7 +5261,7 @@ class OpenAICompatClient:
         """
         if not request.model.supports_prompt_cache:
             return False
-        if request.model.provider == "deepseek":
+        if request.model.provider in ("deepseek", "together"):
             return False
         if is_gemini_model(request.model.model_id):
             return False
