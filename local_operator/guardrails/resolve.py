@@ -2720,6 +2720,36 @@ _FIND_SELECTING = frozenset(
 )
 
 
+#: Builtins that change THIS shell's working directory.
+_CWD_BUILTINS = frozenset({"cd", "pushd", "popd"})
+
+
+def _cwd_builtin_words(words: list[Expanded]) -> list[Expanded] | None:
+    """The words from the cwd builtin on, when ``words`` reach it through
+    ``builtin``/``command`` prefixes; ``None`` otherwise.
+
+    Bash runs ``builtin cd``, ``command cd``, ``command -p cd`` and any chain
+    of them (``builtin command cd``) as the ``cd`` builtin itself, in this
+    shell. Matched on the exact word, not its basename: ``/usr/bin/command``
+    is a separate program whose ``cd`` moves only its own process.
+    ``command -v``/``-V`` describe the name without running it, and any other
+    option makes bash refuse the call, so neither moves the shell (``None``).
+    """
+    rest = words
+    while rest and not rest[0].opaque and rest[0].text in ("builtin", "command"):
+        prefix, rest = rest[0].text, rest[1:]
+        while rest and not rest[0].opaque and rest[0].text.startswith("-"):
+            option = rest[0].text
+            rest = rest[1:]
+            if option == "--":
+                break
+            if prefix == "builtin" or option == "-" or set(option[1:]) - {"p"}:
+                return None
+    if rest is words or not rest or rest[0].opaque or rest[0].text not in _CWD_BUILTINS:
+        return None
+    return rest
+
+
 def _peel_wrappers(words: list[Expanded]) -> tuple[list[Expanded], bool]:
     """Drop leading wrappers; ``(remaining words, fed_from_stdin)``.
 
@@ -3179,7 +3209,25 @@ def _tilde_value(value: str, home: str) -> str:
     """Bash expands a leading ``~`` in an assignment value (``W=~/x``) too."""
     if value == "~" or value.startswith("~/"):
         return home + value[1:]
+    head, sep, tail = value.partition("/")
+    if head in ("~+", "~-"):
+        # ``~+``/``~-`` are ``$PWD``/``$OLDPWD`` at assignment time. Kept
+        # literal, a later ``"$W"`` read as a path RELATIVE to wherever the
+        # walk then stood, not the directory bash stored. Unknown, exactly as
+        # ``_tilde`` reads the same prefixes in a word.
+        return OPAQUE_MARK + sep + tail
     return value
+
+
+def _tilde_dest(raw: str, home: str, empty: Sequence[str] = ()) -> Expanded:
+    """A ``dd of=``/``sed w`` destination with ``_tilde_value`` applied.
+
+    Opaque (never contained) only when that expansion made it unknown
+    (``~+``/``~-``); anything else keeps the plain word it always was.
+    """
+    text = _tilde_value(raw, home)
+    unknown = text.startswith(OPAQUE_MARK) and not raw.startswith(OPAQUE_MARK)
+    return Expanded(text=text, empty=list(empty), opaque=unknown, opaque_contained=not unknown)
 
 
 #: The delete family, as words, for the "a shell runs text we cannot see" checks.
@@ -5450,6 +5498,15 @@ class _Walker:
             )
             for name, value in env.items()
         }
+        # ``$PWD`` is the shell's working directory, never the inherited value:
+        # bash replaces an inherited ``PWD`` that does not name its real cwd at
+        # startup, and every ``cd`` rewrites it. The snapshot's value is the
+        # harness process's own start directory, so expanding it ranked a
+        # ``$PWD``-built delete (and planned a ``$PWD``-built creation) at a
+        # directory the command was not in (found 2026-12-16 triaging session
+        # 376935bf01d2's creation-ledger miss). Pinned here to the call's cwd,
+        # then kept in step by ``_sync_pwd``; unknown when the cwd is.
+        private_env["PWD"] = cwd if cwd is not None else OPAQUE_MARK
         self.state = _State(env=private_env, cwd=cwd, home=home)
         self.state.credential_paths = {
             value: name
@@ -6802,6 +6859,16 @@ class _Walker:
                     # LOW where main said HIGH — this PR only tightens.
                     self._assign(self._stored_assignment(w, temp=False).text)
             return
+        cwd_words = _cwd_builtin_words(words) if new_model else None
+        if cwd_words is not None:
+            # ``builtin cd`` / ``command [-p] cd`` (and chains of the two) run
+            # the cwd builtin in THIS shell. They used to read as an unknown
+            # program, so a later relative target was ranked against the old
+            # directory (found with the ``$PWD`` drift, 2026-12-16). A new
+            # reading: its ``legacy_reads`` twin keeps the old one, so the
+            # union only adds targets.
+            _engage_new_reading()
+            words, name = cwd_words, cwd_words[0].text
         if name in ("cd", "pushd"):
             if time_hides_cd:
                 return
@@ -6809,6 +6876,8 @@ class _Walker:
                 # ``CDPATH=… cd rel`` resolves ``rel`` against CDPATH, which
                 # this resolver does not model (review R6-MINOR-2).
                 st.env["CDPATH"] = OPAQUE_MARK
+            if name == "pushd" and new_model and self._pushd_stack_only(words[1:]):
+                return
             self._cd(words[1:])
             return
         if name == "set":
@@ -6817,8 +6886,7 @@ class _Walker:
             self._set_options(words[1:])
             return
         if name == "popd":
-            st.cwd = None
-            st.env.pop("OLDPWD", None)
+            self._forget_cwd()
             return
         if name == "for" and len(words) >= 2:
             self._for(words[1:])
@@ -7136,11 +7204,14 @@ class _Walker:
                 if w.text.startswith("of="):
                     # S8: bash expands ``~`` after ``=`` in an argument.
                     value = _tilde_value(w.text[3:], st.home)
+                    # ``of=~+/…``: ``_tilde_value`` made it unknown, so it is
+                    # opaque and never contained, like any unresolved word.
+                    unknown = not w.opaque and OPAQUE_MARK in value
                     w2 = Expanded(
                         text=value,
                         empty=w.empty,
-                        opaque=w.opaque,
-                        opaque_contained=w.opaque_contained,
+                        opaque=w.opaque or unknown,
+                        opaque_contained=w.opaque_contained and not unknown,
                     )
                     self._add(w2, "overwrite", name)
             return
@@ -7726,6 +7797,15 @@ class _Walker:
             self._walk_stdin_bodies(heredocs, herestrings, depth)
             if not (heredocs or herestrings):
                 self._piped_script(segment, stdin_piped, pipeline or segment, feed, depth)
+        # The sourced text runs in THIS shell and may change directory: a
+        # file this check cannot read, and the bodies above are walked in a
+        # child scope, so their ``cd`` never reaches the walk. The cwd is
+        # unknown afterwards (a later relative target ranks HIGH), rather
+        # than the directory the walk stood in before. A new reading, so the
+        # ``legacy_reads`` twin still ranks the old directory too.
+        if _new_readings():
+            _engage_new_reading()
+            self._forget_cwd()
 
     def _interpreter(self, name: str, args: list[Expanded]) -> None:
         """Q3 (v1 hardening): an interpreter one-liner whose code calls a delete."""
@@ -7847,6 +7927,7 @@ class _Walker:
             st.oldpwd_fan = ()
             st.private_cwd = private_target
             st.env.pop("OLDPWD", None)
+            self._sync_pwd()
             return
         st.private_cwd = False
         previous_oldpwd = (
@@ -7919,6 +8000,68 @@ class _Walker:
             if len(refs) == 1:
                 var = refs.pop()
                 st.cwd_loop = _LoopCwd(var, self.for_lists[var], word, previous)
+        self._sync_pwd()
+
+    def _forget_cwd(self) -> None:
+        """The shell may now be anywhere (``popd``, a rotated ``pushd``, a
+        ``source``): later relative words rank as unresolved, ``$PWD`` and
+        ``cd -`` with them."""
+        self.state.cwd = None
+        self.state.env.pop("OLDPWD", None)
+        self._sync_pwd()
+
+    def _pushd_stack_only(self, args: list[Expanded]) -> bool:
+        """Handle the ``pushd`` forms that are not a ``cd``; True when done.
+
+        ``pushd -n DIR`` only edits the directory stack: the shell stays put,
+        so the cwd is unchanged (it used to move to DIR, ranking a later
+        relative delete at the wrong directory). ``pushd`` alone and
+        ``pushd +N``/``-N`` rotate a stack this walk does not model, so the
+        cwd becomes unknown. Anything else is a ``cd`` to its operand.
+
+        Each True is a new reading (both forms used to read as ``cd``): the
+        ``legacy_reads`` twin keeps the old one, so the union only adds.
+        """
+        operands: list[Expanded] = []
+        options = True
+        for w in args:
+            if options and w.text == "--":
+                options = False
+            elif options and w.text == "-n":
+                _engage_new_reading()
+                return True
+            elif not (w.vanished and not w.opaque):
+                # An unquoted empty expansion is no argument at all. Options
+                # lead, as bash parses them.
+                options = False
+                operands.append(w)
+        if not operands or (
+            not operands[0].opaque and re.fullmatch(r"[+-][0-9]+", operands[0].text)
+        ):
+            _engage_new_reading()
+            self._forget_cwd()
+            return True
+        return False
+
+    def _sync_pwd(self) -> None:
+        """Set ``$PWD`` to the cwd this walk now models, as ``cd`` does in bash.
+
+        Called after every cwd transition (``cd``/``pushd``, ``popd``). The
+        value is unknown (opaque, so a word built from it ranks at least
+        HIGH) whenever the cwd is: unresolved, or iteration-dependent in a
+        ``for`` body (``cwd_fan``/``cwd_later_unknown``), where a single
+        value would name only the first iteration and hide the others. A
+        privacy-hidden cwd keeps the credential mark, never the value.
+        Child shells need nothing extra: ``PWD`` lives in ``st.env``, which
+        ``_save``/``_restore`` already scope with the cwd itself.
+        """
+        st = self.state
+        if st.private_cwd:
+            st.env["PWD"] = CREDENTIAL_MARK
+        elif st.cwd is None or st.cwd_fan or st.cwd_later_unknown:
+            st.env["PWD"] = OPAQUE_MARK
+        else:
+            st.env["PWD"] = st.cwd
 
     def _cwd_fan_for(
         self, w: Expanded | None, physical: bool, path: str | None, previous: str | None
@@ -11240,8 +11383,7 @@ def _write_surface(
         # destination (review R5-MINOR-1); a script that is not a provably
         # read-only one is never fully modelled, so the backstop sees it.
         dests = [
-            Expanded(text=_tilde_value(m, home))
-            for m in _SED_W_PATH_RE.findall(" ".join(w.text for w in args))
+            _tilde_dest(m, home) for m in _SED_W_PATH_RE.findall(" ".join(w.text for w in args))
         ]
         if scripts is None:
             # ``-f FILE``: the script is a file this check cannot read.
@@ -11279,11 +11421,7 @@ def _write_surface(
     if name in ("truncate", "gtruncate"):
         return _plain_operands(args, _TRUNCATE_FLAGS), _flags_known(args, _TRUNCATE_FLAGS)
     if name == "dd":
-        dests = [
-            Expanded(text=_tilde_value(w.text[3:], home), empty=w.empty)
-            for w in args
-            if w.text.startswith("of=")
-        ]
+        dests = [_tilde_dest(w.text[3:], home, w.empty) for w in args if w.text.startswith("of=")]
         known = all("=" in w.text and w.text.split("=", 1)[0] in _DD_KEYS for w in args)
         return dests, known
     if name == "unzip":
