@@ -442,6 +442,35 @@ def _word_text(word: _Word) -> str:
     return "".join(piece.text for piece in word.pieces if piece.kind != "subst")
 
 
+def _word_has_outer_expansion(word: _Word) -> bool:
+    """True when the OUTER shell may rewrite ``word`` before its command sees it.
+
+    Round 4, PR #5394 (W4-1): ``xargs -I{}`` substitutes the placeholder in the
+    argv it receives, i.e. AFTER the outer shell expanded ``$X``, ``$(...)``,
+    backticks, ``~``, globs and brace lists. ``X='{}'; ... | xargs -I{} sh -c "echo
+    $X | rev"`` therefore smuggles the placeholder past a scan of the source text.
+    The test over-approximates on purpose: an escaped ``\\$`` inside double quotes
+    is not distinguishable in the lexer's pieces and also counts, so callers only
+    consult it when ``xargs`` stdin is actually secret.
+    """
+    unquoted: list[str] = []
+    for piece in word.pieces:
+        if piece.kind == "subst":
+            return True
+        if piece.kind != "expand":
+            continue
+        if "$" in piece.text or "`" in piece.text:
+            return True
+        if not piece.quoted:
+            unquoted.append(piece.text)
+    bare = "".join(unquoted)
+    # Tilde / pathname expansion, or a brace list (`{a,b}` / `{a..b}`) that can
+    # assemble the placeholder from quoted fragments (`{'{',}}`).
+    if any(ch in bare for ch in "~*?["):
+        return True
+    return "{" in bare and ("," in bare or ".." in bare)
+
+
 def _format_refusal(source_label: str, sink_label: str) -> str:
     from local_operator.guardrails.check import BLOCK_MARKER, REFUSAL_SCOPE
 
@@ -1155,6 +1184,11 @@ def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
                 break
             if base == "env" and _ASSIGNMENT_RE.match(tok):
                 extra_assigns.append(words[probe])
+                probe += 1
+                continue
+            if base == "env" and tok == "-":
+                # POSIX spelling of `env -i`; not the wrapped utility (round 4,
+                # PR #5394: `env - VAR={} sh -c ...` hid both the operand and child).
                 probe += 1
                 continue
             if tok.startswith("-") and len(tok) > 1:
@@ -1900,7 +1934,10 @@ class _Analyzer:
         The placeholder taints ``NAME`` when it appears in the quote-removed word
         (so ``VAR={""}`` / ``VAR={'}'``, which ``xargs`` receives as ``VAR={}``,
         count) or in any command-substitution text, whose output ``xargs`` would
-        also rewrite.
+        also rewrite. Round 4, PR #5394 (W4-1): any other outer expansion in the
+        word (``VAR=$X`` with ``X='{}'``, ``VAR="$(printf '{%s}')"``) may produce
+        the placeholder too, so it taints ``NAME`` as well. The value is data, not
+        code, so tainting (rather than refusing) is exact here.
         """
         self._bind_assignment(word, depth=depth, target_map=target_map)
         if self.hit is not None:
@@ -1912,6 +1949,7 @@ class _Analyzer:
             or (
                 xargs_replace_str not in _word_text(word)
                 and not any(xargs_replace_str in piece.text for piece in word.pieces)
+                and not _word_has_outer_expansion(word)
             )
         ):
             return
@@ -1922,6 +1960,32 @@ class _Analyzer:
         merged = _merge_taint(target_map.get(var_name), xargs_arg_taint)
         if merged is not None:
             target_map[var_name] = merged
+
+    def _refuse_outer_expanded_xargs_script(
+        self,
+        script_words: Sequence[_Word],
+        *,
+        xargs_arg_taint: _Taint | None,
+        xargs_replace_str: str | None,
+    ) -> bool:
+        """Fail closed on an ``xargs -I`` script whose text the outer shell still rewrites.
+
+        Round 4, PR #5394 (W4-1): ``sh -c``/``bash -c``/``eval``/``env -S`` script
+        words are CODE. An outer ``$X``/``$(...)``/backtick (or glob/brace list)
+        can inject both the placeholder and arbitrary commands around it
+        (``X='{}; echo {} | rev'; ... | xargs -I{} sh -c "mongosh $X"``), so
+        tainting the reference would still pass the injected pipeline. With secret
+        ``xargs`` stdin and an active placeholder the script is refused outright;
+        benign ``xargs`` use (untainted stdin, or no ``-I``) is untouched.
+        """
+        if not xargs_replace_str or xargs_arg_taint is None or xargs_arg_taint.kind == "bare-env":
+            return False
+        if not any(_word_has_outer_expansion(word) for word in script_words):
+            return False
+        self._record_hit(
+            xargs_arg_taint.source_label, "xargs placeholder via outer-shell expansion"
+        )
+        return True
 
     def _analyze_stage(
         self,
@@ -2186,6 +2250,10 @@ class _Analyzer:
 
         if command == "eval":
             eval_words = arg_words[1:] if arg_texts and arg_texts[0] == "--" else arg_words
+            if self._refuse_outer_expanded_xargs_script(
+                eval_words, xargs_arg_taint=xargs_arg_taint, xargs_replace_str=xargs_replace_str
+            ):
+                return None
             if eval_words:
                 synth_vars: dict[str, _Taint] = {}
                 script_pieces: list[str] = []
@@ -2249,6 +2317,12 @@ class _Analyzer:
             inv = _extract_shell_c_invocation(arg_words)
             if inv is not None:
                 script_word, positional_words = inv
+                if self._refuse_outer_expanded_xargs_script(
+                    [script_word],
+                    xargs_arg_taint=xargs_arg_taint,
+                    xargs_replace_str=xargs_replace_str,
+                ):
+                    return None
                 synth_vars = {}
                 inner_script = self._materialize_script_word(
                     script_word,
@@ -2284,7 +2358,10 @@ class _Analyzer:
                         if replaced:
                             synth_vars[xkey] = xargs_arg_taint
                         for pos_idx, pw in enumerate(positional_words):
-                            if xargs_replace_str in _word_text(pw):
+                            # Positional operands are data (`$1`), so an outer
+                            # expansion that may yield the placeholder taints
+                            # them instead of refusing (round 4, W4-1).
+                            if xargs_replace_str in _word_text(pw) or _word_has_outer_expansion(pw):
                                 merged_pos = _merge_taint(
                                     pos_taints.get(str(pos_idx)), xargs_arg_taint
                                 )
@@ -2762,6 +2839,19 @@ class _Analyzer:
                     break
             idx += 2 if consume_next and idx + 1 < n else 1
 
+        # Round 4, PR #5394 (W4-1): the parse above reads source text, but `xargs`
+        # parses the argv the OUTER shell produced. `P='{}'; ... | xargs -I "$P" sh
+        # -c 'echo {} | rev'` hides the placeholder, and a quoted `"$OPT"` holding
+        # `-I{}` is taken for the utility name while `xargs` treats it as an option.
+        # With secret input, refuse when any option word, option value, or the
+        # utility word itself is still rewritten by the outer shell.
+        if input_taint is not None and input_taint.kind != "bare-env":
+            if any(_word_has_outer_expansion(word) for word in arg_words[: idx + 1]):
+                self._record_hit(
+                    input_taint.source_label, "xargs options via outer-shell expansion"
+                )
+                return None
+
         target_words: list[_Word | _Op | _Body] = list(arg_words[idx:])
         if not target_words:
             # Bare `xargs` defaults to `echo`, emitting tainted stdin to stdout.
@@ -2854,6 +2944,14 @@ class _Analyzer:
                 idx += 1
                 continue
             idx += 1
+
+        # The `-S` payload is re-parsed as a command line (code), so it gets the
+        # same W4-1 refusal as an `sh -c` script under a secret `xargs -I`.
+        payload_src = arg_words[idx] if payload_inline is not None else payload_word
+        if payload_src is not None and self._refuse_outer_expanded_xargs_script(
+            [payload_src], xargs_arg_taint=xargs_arg_taint, xargs_replace_str=xargs_replace_str
+        ):
+            return None
 
         synth_vars: dict[str, _Taint] = {}
         if payload_word is not None:
@@ -3036,9 +3134,22 @@ class _Analyzer:
             if in_secret_run or in_container_exec:
                 return _Taint(kind="env-dump", source_label="env")
             # Its own tainted `NAME=value` operands (bound by `_analyze_stage`) are
-            # printed verbatim in the dump (round 3, PR #5386, W3-2).
-            if any(vt.kind != "bare-env" for vt in (transient_vars or {}).values()):
-                return _Taint(kind="env-dump", source_label="env")
+            # printed verbatim as `NAME=<value>` (round 3, PR #5386, W3-2). That is
+            # the operand's own secret, not an ordinary environment dump, so it
+            # keeps its taint and the `printenv NAME` decoder flag (round 4, PR
+            # #5394, W4-2): `... | base64 -d | xargs -I{} env -i VAR={}` prints
+            # the decoded value exactly like `printenv VAR` would.
+            operand_taint: _Taint | None = None
+            for vt in (transient_vars or {}).values():
+                if vt.kind != "bare-env":
+                    operand_taint = _merge_taint(operand_taint, vt)
+            if operand_taint is not None:
+                return replace(
+                    operand_taint,
+                    is_single_decoder=(
+                        operand_taint.kind != "lop-value" or bool(operand_taint.transformed_by)
+                    ),
+                )
             return _Taint(kind="bare-env", source_label="env")
 
         if command == "set":

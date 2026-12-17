@@ -42,9 +42,10 @@ from local_operator.guardrails.secret_transform import (
     _PREFILTER_RE,
     SECRET_TRANSFORM_RULE,
     _substitute_xargs_placeholder,
+    _word_has_outer_expansion,
     check_secret_transform_leak,
 )
-from local_operator.harness.secret_sinks import scan_command
+from local_operator.harness.secret_sinks import _Word, scan_command, tokenize_shell
 
 
 def _ctx(tmp_path: Path) -> CallContext:
@@ -1114,3 +1115,137 @@ def test_w3_1_non_exhaustive_placeholder_substitution_fails_closed(
         secret_transform_module, "_substitute_xargs_placeholder", _drops_occurrences
     )
     assert check_secret_transform_leak(command) is not None
+
+
+# --- 9. Round-4 review regressions (W4-1, W4-2, PR #5394) ----------------------
+#
+# Wave 1 on PR #5394 (comment 7791834121). Every shape below was real-run once
+# with a synthetic `MONGO_DSN` value or a `kubectl create secret --dry-run=client`
+# object (empty KUBECONFIG) to confirm the leak before the fix.
+
+# W4-1: `xargs` substitutes into the argv the OUTER shell produced, so a
+# placeholder (or an `-I` option) built by `$X`, `$(...)`, backticks, `~`, globs
+# or brace lists is invisible to a scan of the source text.
+_W4_1_OUTER_PLACEHOLDER = [
+    "X='{}'; printenv MONGO_DSN | xargs -I{} sh -c \"echo $X | rev\"",
+    "printenv MONGO_DSN | xargs -I{} sh -c \"echo $(printf '{}') | rev\"",
+    "P='{}'; printenv MONGO_DSN | xargs -I \"$P\" sh -c 'echo {} | rev'",
+    "X='{}'; printenv MONGO_DSN | xargs -I{} env VAR=$X sh -c 'echo \"$VAR\" | rev'",
+    ("printenv MONGO_DSN | xargs -I{} env VAR=\"$(printf '{%s}')\" " "sh -c 'echo \"$VAR\" | rev'"),
+    # Script words are code: an outer expansion can inject a whole pipeline.
+    "X='{}; echo {} | rev'; printenv MONGO_DSN | xargs -I{} sh -c \"mongosh $X\"",
+    "X='{}'; printenv MONGO_DSN | xargs -I{} eval \"echo $X | rev\"",
+    "X='{}'; printenv MONGO_DSN | xargs -I{} env -S \"sh -c 'echo $X | rev'\"",
+    "printenv MONGO_DSN | xargs -I{} sh -c `printf 'echo {} | rev'`",
+    # The `-I` value or a whole option word produced by the outer shell.
+    "P='{}'; printenv MONGO_DSN | xargs -I$P sh -c 'echo {} | rev'",
+    "P='{}'; printenv MONGO_DSN | xargs --replace=$P sh -c 'echo {} | rev'",
+    "OPT='-I{}'; printenv MONGO_DSN | xargs \"$OPT\" sh -c 'echo {} | rev'",
+    # Data operands (`$1`, assignment values) built by the outer shell.
+    "X='{}'; printenv MONGO_DSN | xargs -I{} sh -c 'echo \"$1\" | rev' _ $X",
+    "printenv MONGO_DSN | xargs -I{} env VAR={'{',}} sh -c 'echo \"$VAR\" | rev'",
+    "HOME='{}'; printenv MONGO_DSN | xargs -I{} env VAR=~ sh -c 'echo \"$VAR\" | rev'",
+]
+
+_W4_DECODED = "kubectl get secret db -o jsonpath='{.data.DSN}' | base64 -d"
+
+# W4-2: bare `env NAME=<secret>` prints the operand's own value (`NAME=<value>`),
+# exactly like `printenv NAME`; plus `env -` (POSIX `env -i`).
+_W4_2_BARE_ENV_OPERAND = [
+    f"{_W4_DECODED} | xargs -I{{}} env -i VAR={{}}",
+    f"{_W4_DECODED} | xargs -I{{}} env VAR={{}}",
+    f"{_W4_DECODED} | xargs -I{{}} env -u HOME VAR={{}}",
+    f"{_W4_DECODED} | xargs -I{{}} env -i VAR={{}} env",
+    (
+        "aws secretsmanager get-secret-value --secret-id prod/db "
+        "--query SecretString --output text | xargs -I{} env -i VAR={}"
+    ),
+    f'env -i VAR="$({_W4_DECODED})"',
+    f"{_W4_DECODED} | xargs -I{{}} env - VAR={{}}",
+    "printenv MONGO_DSN | xargs -I{} env - VAR={} sh -c 'echo \"$VAR\" | rev'",
+    "printenv MONGO_DSN | xargs -I{} env - VAR={} | rev",
+]
+
+
+@pytest.mark.parametrize("command", [*_W4_1_OUTER_PLACEHOLDER, *_W4_2_BARE_ENV_OPERAND])
+def test_w4_bypass_vectors_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # W4-2 benign `env` forms
+        "env",
+        "env | grep PATH",
+        "env -i PATH=/usr/bin make",
+        "env FOO=bar cmd",
+        "env - PATH=/usr/bin make",
+        "env FOO=bar",
+        # W4-1: outer expansions with UNTAINTED xargs stdin stay untouched
+        "X='{}'; ls | xargs -I{} sh -c \"echo $X | rev\"",
+        "P='{}'; ls | xargs -I \"$P\" sh -c 'echo {} | rev'",
+        "ls | xargs \"$OPT\" sh -c 'echo {} | rev'",
+        'ls | xargs -I{} sh -c "mv {} $DEST"',
+        "ls | xargs -I{} env VAR=$HOME sh -c 'echo \"$VAR\" | rev'",
+        "find . -name '*.log' | xargs -I{} sh -c \"gzip {}\"",
+        "printenv PATH | xargs -I \"$P\" sh -c 'echo {} | rev'",
+        # W4-1: secret stdin into a consumer with plain placeholders / data vars
+        'printenv MONGO_DSN | xargs -I{} sh -c "mongosh {}"',
+        "printenv MONGO_DSN | xargs -I{} sh -c 'mongosh {}'",
+        "printenv MONGO_DSN | xargs -I{} env VAR=$HOME sh -c 'mongosh \"$VAR\"'",
+    ],
+)
+def test_w4_safe_counterexamples_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        _W4_1_OUTER_PLACEHOLDER[0],
+        _W4_2_BARE_ENV_OPERAND[0],
+        _W4_2_BARE_ENV_OPERAND[6],
+    ],
+)
+async def test_w4_check_and_preview_are_byte_identical(tmp_path: Path, command: str) -> None:
+    ctx = _ctx(tmp_path)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+    args = {"command": command}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "refuse"
+    assert report.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+    assert outcome is not None and outcome.blocked is True
+    assert outcome.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_text == outcome.text
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [
+        ("{}", False),
+        ("'{}'", False),
+        ("-I{}", False),
+        ('"mongosh {}"', False),
+        ("'echo $X'", False),
+        ("VAR={}", False),
+        ("$X", True),
+        ('"$P"', True),
+        ('"${X}"', True),
+        ('"$(printf x)"', True),
+        ("`printf x`", True),
+        ("VAR=~", True),
+        ("*.log", True),
+        ("{a,b}", True),
+        ("{'{',}}", True),
+    ],
+)
+def test_w4_1_outer_expansion_detector(word: str, expected: bool) -> None:
+    tokens = [t for t in tokenize_shell(f"cmd {word}") if isinstance(t, _Word)]
+    assert len(tokens) == 2
+    assert _word_has_outer_expansion(tokens[1]) is expected
