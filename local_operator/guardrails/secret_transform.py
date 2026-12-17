@@ -364,21 +364,38 @@ _XARGS_SHORT_ARG_CHARS = frozenset("IJLnPsEdaRS")
 #: outside these safe fields — including root ``.`` dumps, ``@``/``$``, variables,
 #: pipes, ``index``, ``with``, ``data``/``stringData``, and ``*-file`` templates —
 #: fails closed as secret-bearing.
+#:
+#: ``.metadata`` is NOT safe as a whole (round 3, PR #5386, W3-3): Secrets created
+#: with ``kubectl apply`` or ``--save-config`` carry the entire object, base64
+#: ``data`` included, in ``metadata.annotations["kubectl.kubernetes.io/
+#: last-applied-configuration"]``, and ``managedFields`` can echo field values too.
+#: Only these scalar identity fields plus ``labels`` (a map of short, non-secret
+#: selectors; optionally one key) are admitted; bare ``.metadata``,
+#: ``annotations*``, ``managedFields*`` and any other subtree fail closed.
+_KUBECTL_SAFE_METADATA_SCALARS = "name|namespace|uid|creationTimestamp|resourceVersion|generation"
 _KUBECTL_SAFE_JSONPATH_FIELD_RE = re.compile(
     r"^(?:\.items\[(?:\*|\d+)\])?"
     r"(?:"
-    r"\.metadata(?:\.[A-Za-z0-9_\\/-]+|\[(?:'[^'{}@$]*'|\"[^\"{}@$]*\")\])*"
+    rf"\.metadata\.(?:{_KUBECTL_SAFE_METADATA_SCALARS})"
+    # One label key: a plain segment (escaped dots allowed, as in
+    # ``app\.kubernetes\.io/name``) or a single quoted bracket key.
+    r"|\.metadata\.labels(?:\.(?:[A-Za-z0-9_/-]|\\\.)+"
+    r"|\[(?:'[^'{}@$\]\\]*'|\"[^\"{}@$\]\\]*\")\])?"
     r"|\.(?:type|kind|apiVersion|immutable)"
     r")$"
 )
 _KUBECTL_SAFE_JSONPATH_LITERAL_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')$')
 _KUBECTL_SAFE_JSONPATH_RANGE_RE = re.compile(r"^range\s+\.items(?:\[\*\])?$")
-_KUBECTL_SAFE_GOTEMPLATE_FIELD_RE = re.compile(
-    r"^\.(?:metadata(?:\.[A-Za-z_][A-Za-z0-9_-]*)*|type|kind|apiVersion|immutable)$"
+#: Go-template twin of the JSONPath field allowlist (same W3-3 rationale). Label
+#: keys containing dots/slashes need ``index``, which stays rejected.
+_KUBECTL_SAFE_GOTEMPLATE_FIELD = (
+    rf"\.(?:metadata\.(?:{_KUBECTL_SAFE_METADATA_SCALARS})"
+    r"|metadata\.labels(?:\.[A-Za-z_][A-Za-z0-9_]*)?"
+    r"|type|kind|apiVersion|immutable)"
 )
+_KUBECTL_SAFE_GOTEMPLATE_FIELD_RE = re.compile(rf"^{_KUBECTL_SAFE_GOTEMPLATE_FIELD}$")
 _KUBECTL_SAFE_GOTEMPLATE_PRINTF_RE = re.compile(
-    r'^printf\s+"(?:[^"\\]|\\.)*"'
-    r"(?:\s+\.(?:metadata(?:\.[A-Za-z_][A-Za-z0-9_-]*)*|type|kind|apiVersion|immutable))+$"
+    r'^printf\s+"(?:[^"\\]|\\.)*"' rf"(?:\s+{_KUBECTL_SAFE_GOTEMPLATE_FIELD})+$"
 )
 _KUBECTL_SAFE_GOTEMPLATE_LITERAL_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|`[^`]*`)$')
 _KUBECTL_SAFE_GOTEMPLATE_RANGE_RE = re.compile(r"^range\s+\.items$")
@@ -724,30 +741,48 @@ def _is_in_place_sed(command: str, args: Sequence[str]) -> bool:
     return sed_in_place_is_safe(args)
 
 
-def _substitute_xargs_placeholder(script: str, placeholder: str, var_key: str) -> tuple[str, bool]:
+def _substitute_xargs_placeholder(
+    script: str, placeholder: str, var_key: str
+) -> tuple[str, bool, bool]:
     """Replace literal ``xargs`` ``-I``/``-J``/``--replace`` placeholders with a synthetic var.
 
     Tracks POSIX single- and double-quote state so placeholders inside single quotes
     (e.g. ``sh -c "echo '{}'"``) expand during inner shell analysis instead of hiding
     inside literal pieces.
+
+    Returns ``(script, replaced, exhaustive)``. ``exhaustive`` is ``False`` when
+    fewer occurrences were rewritten than ``xargs`` itself would substitute; callers
+    must then fail closed, because an unrewritten occurrence is raw secret text the
+    inner-shell analysis cannot see.
     """
     if not placeholder or placeholder not in script:
-        return script, False
+        return script, False, True
     out: list[str] = []
     in_sq = False
     in_dq = False
     idx = 0
     n = len(script)
     plen = len(placeholder)
-    replaced = False
+    substituted = 0
     while idx < n:
         if script.startswith(placeholder, idx):
             out.append(f"'\"${{{var_key}}}\"'" if in_sq else f"${{{var_key}}}")
-            replaced = True
+            substituted += 1
             idx += plen
             continue
         ch = script[idx]
         if not in_sq and ch == "\\" and idx + 1 < n:
+            # Round 3, PR #5386 (W3-1): `xargs` rewrites the placeholder textually
+            # BEFORE the inner shell parses the script, so `\{}` becomes
+            # `\<value>`: the backslash only quotes the value's first byte and the
+            # whole value still prints. Consuming `\{` as one escape pair used to
+            # hide the placeholder. Match it right after the backslash and drop the
+            # escape so the synthetic var stays a live (tainted) reference.
+            if script.startswith(placeholder, idx + 1):
+                out.append(f"${{{var_key}}}")
+                substituted += 1
+                idx += 1 + plen
+                continue
             out.append(script[idx : idx + 2])
             idx += 2
             continue
@@ -757,7 +792,11 @@ def _substitute_xargs_placeholder(script: str, placeholder: str, var_key: str) -
             in_dq = not in_dq
         out.append(ch)
         idx += 1
-    return "".join(out), replaced
+    # `xargs` replaces every non-overlapping occurrence scanning left to right
+    # (`str.count` semantics). The scan above checks every offset, so the counts
+    # agree by construction; the comparison keeps any future quoting/escape branch
+    # that skips an offset from silently reopening W3-1.
+    return "".join(out), substituted > 0, substituted == script.count(placeholder)
 
 
 def _extract_jsonpath_blocks(expr: str) -> list[str] | None:
@@ -810,8 +849,9 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
     """Strict positive allowlist for metadata/type-only ``kubectl get secret -o ...`` outputs.
 
     Returns ``True`` ONLY when every expression in the template provably reads
-    exclusively ``.metadata*``, ``.type``, ``.kind``, ``.apiVersion``, or
-    ``.immutable`` (optionally over ``.items``). Any file-backed format,
+    exclusively allowlisted scalar ``.metadata`` fields or ``.metadata.labels``,
+    ``.type``, ``.kind``, ``.apiVersion``, or ``.immutable`` (optionally over
+    ``.items``). Any file-backed format,
     unbalanced delimiter, root dump (``.``, ``@``, ``$``), variable binding,
     pipeline, dynamic indexing, or unknown construct fails closed (``False``).
     """
@@ -1843,6 +1883,46 @@ class _Analyzer:
         else:
             target_map.pop(var_name, None)
 
+    def _bind_transient_assignment(
+        self,
+        word: _Word,
+        *,
+        depth: int,
+        target_map: dict[str, _Taint],
+        xargs_arg_taint: _Taint | None,
+        xargs_replace_str: str | None,
+    ) -> None:
+        """Bind a per-command ``NAME=value`` (leading or ``env`` operand) into ``target_map``.
+
+        Round 3, PR #5386 (W3-2): under ``xargs -I{}`` the placeholder is rewritten
+        inside assignment operands too, so ``xargs -I{} env VAR={} sh -c 'echo "$VAR"'``
+        hands the secret to ``$VAR`` even though ``{}`` is literal to the outer shell.
+        The placeholder taints ``NAME`` when it appears in the quote-removed word
+        (so ``VAR={""}`` / ``VAR={'}'``, which ``xargs`` receives as ``VAR={}``,
+        count) or in any command-substitution text, whose output ``xargs`` would
+        also rewrite.
+        """
+        self._bind_assignment(word, depth=depth, target_map=target_map)
+        if self.hit is not None:
+            return
+        if (
+            not xargs_replace_str
+            or xargs_arg_taint is None
+            or xargs_arg_taint.kind == "bare-env"
+            or (
+                xargs_replace_str not in _word_text(word)
+                and not any(xargs_replace_str in piece.text for piece in word.pieces)
+            )
+        ):
+            return
+        match = _ASSIGNMENT_RE.match(_word_text(word))
+        if match is None:
+            return
+        var_name = match.group(1)
+        merged = _merge_taint(target_map.get(var_name), xargs_arg_taint)
+        if merged is not None:
+            target_map[var_name] = merged
+
     def _analyze_stage(
         self,
         stage: list[_Word | _Op | _Body],
@@ -1923,7 +2003,13 @@ class _Analyzer:
         # Transient env bindings attached to this stage (`FOO=$(source) cmd`).
         transient_vars: dict[str, _Taint] = {}
         for assign_word in inline_assigns:
-            self._bind_assignment(assign_word, depth=depth, target_map=transient_vars)
+            self._bind_transient_assignment(
+                assign_word,
+                depth=depth,
+                target_map=transient_vars,
+                xargs_arg_taint=xargs_arg_taint,
+                xargs_replace_str=xargs_replace_str,
+            )
             if self.hit is not None:
                 return None
 
@@ -1932,6 +2018,22 @@ class _Analyzer:
         cmd_raw = _word_text(cmd_word).strip()
         command = cmd_raw.rsplit("/", 1)[-1].lower()
         arg_texts = [_word_text(w) for w in arg_words]
+
+        # Bare `env NAME=value` (no wrapped command) prints its own bindings, so a
+        # tainted assignment operand makes the dump secret-bearing (round 3, PR
+        # #5386, W3-2: `xargs -I{} env VAR={} | rev`). `env -S` binds its own.
+        if command == "env" and not self._has_env_split_string(arg_texts):
+            for env_word, env_text in zip(arg_words, arg_texts):
+                if _ASSIGNMENT_RE.match(env_text):
+                    self._bind_transient_assignment(
+                        env_word,
+                        depth=depth,
+                        target_map=transient_vars,
+                        xargs_arg_taint=xargs_arg_taint,
+                        xargs_replace_str=xargs_replace_str,
+                    )
+                    if self.hit is not None:
+                        return None
 
         # Inherited group/loop stdin flows to commands that read stdin, never to
         # `echo`/`printf` which only emit their operands.
@@ -2099,9 +2201,12 @@ class _Analyzer:
                 if xargs_arg_taint is not None and xargs_arg_taint.kind != "bare-env":
                     xkey = f"__lop_xargs_{len(synth_vars)}"
                     if xargs_replace_str:
-                        eval_script, replaced = _substitute_xargs_placeholder(
+                        eval_script, replaced, exhaustive = _substitute_xargs_placeholder(
                             eval_script, xargs_replace_str, xkey
                         )
+                        if not exhaustive:
+                            self._record_hit(xargs_arg_taint.source_label, "xargs placeholder")
+                            return None
                         if replaced:
                             synth_vars[xkey] = xargs_arg_taint
                     else:
@@ -2170,9 +2275,12 @@ class _Analyzer:
                         # `xargs -I`/`-J`/`--replace` substitutes placeholder literals
                         # directly into the `-c` script and/or explicit positional args.
                         xkey = f"__lop_xargs_{len(synth_vars)}"
-                        inner_script, replaced = _substitute_xargs_placeholder(
+                        inner_script, replaced, exhaustive = _substitute_xargs_placeholder(
                             inner_script, xargs_replace_str, xkey
                         )
+                        if not exhaustive:
+                            self._record_hit(xargs_arg_taint.source_label, "xargs placeholder")
+                            return None
                         if replaced:
                             synth_vars[xkey] = xargs_arg_taint
                         for pos_idx, pw in enumerate(positional_words):
@@ -2926,6 +3034,10 @@ class _Analyzer:
         if command == "env":
             # Bare `env` (strip_wrappers already kept it only when no child command follows).
             if in_secret_run or in_container_exec:
+                return _Taint(kind="env-dump", source_label="env")
+            # Its own tainted `NAME=value` operands (bound by `_analyze_stage`) are
+            # printed verbatim in the dump (round 3, PR #5386, W3-2).
+            if any(vt.kind != "bare-env" for vt in (transient_vars or {}).values()):
                 return _Taint(kind="env-dump", source_label="env")
             return _Taint(kind="bare-env", source_label="env")
 

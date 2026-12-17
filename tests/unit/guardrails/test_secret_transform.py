@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from local_operator.guardrails import secret_transform as secret_transform_module
 from local_operator.guardrails.check import (
     BLOCK_MARKER,
     DANGEROUS_DELETE_RULE,
@@ -40,6 +41,7 @@ from local_operator.guardrails.preview import (
 from local_operator.guardrails.secret_transform import (
     _PREFILTER_RE,
     SECRET_TRANSFORM_RULE,
+    _substitute_xargs_placeholder,
     check_secret_transform_leak,
 )
 from local_operator.harness.secret_sinks import scan_command
@@ -909,3 +911,206 @@ def test_w2_3_bsd_sed_i_ambiguity_also_refused_by_secret_sinks() -> None:
 )
 def test_w2_2_to_w2_4_safe_counterexamples_allowed(command: str) -> None:
     assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
+
+
+# --- 8. Round-3 security review regressions (W3-1 .. W3-3, PR #5386) ---------
+#
+# Round-3 review (PR #5386, comment 7789332112) found three nearby bypasses that
+# were deferred to a follow-up. Every value below is synthetic; each shape was
+# real-run once with a synthetic env value / `kubectl create --dry-run=client
+# --save-config` object to confirm the leak before the fix.
+
+# W3-1: `xargs` rewrites `\{}` to `\<value>` before the inner shell parses it,
+# so the backslash only quotes the first byte and the value still prints.
+_W3_1_BACKSLASH_PLACEHOLDER = [
+    "printenv MONGO_DSN | xargs -I{} sh -c 'echo \\{}'",
+    (
+        "kubectl get secret db -o jsonpath='{.data.DSN}' | base64 -d "
+        "| xargs -I{} sh -c 'echo \\{} | rev'"
+    ),
+    "printenv MONGO_DSN | xargs -I{} eval 'echo \\{}'",
+    "printenv MONGO_DSN | xargs -I{} sh -c 'echo \"\\{}\"'",
+    "printenv MONGO_DSN | xargs -I VAL bash -c 'printf \"%s\\n\" \\VAL'",
+    # An escaped backslash before the placeholder still leaves it live.
+    "printenv MONGO_DSN | xargs -I{} sh -c 'echo \\\\{} | rev'",
+    "printenv MONGO_DSN | xargs --replace sh -c 'echo \\{} | rev'",
+]
+
+# W3-2: a placeholder inside a per-command assignment (`env VAR={}` or a leading
+# `VAR={}`) binds the secret to that variable.
+_W3_2_ENV_ASSIGNMENT = [
+    "printenv MONGO_DSN | xargs -I{} env VAR={} sh -c 'echo \"$VAR\"'",
+    "printenv MONGO_DSN | xargs -I{} env VAR={} sh -c 'echo \"$VAR\" | rev'",
+    "printenv MONGO_DSN | xargs -I{} env VAR={} printenv VAR",
+    "printenv MONGO_DSN | xargs -I{} env -u HOME VAR={} sh -c 'echo \"$VAR\"'",
+    "printenv MONGO_DSN | xargs -I{} VAR={} sh -c 'echo \"$VAR\"'",
+    "printenv MONGO_DSN | xargs -I{} env VAR=prefix-{} sh -c 'echo \"$VAR\" | rev'",
+    "printenv MONGO_DSN | xargs -I{} env -S \"VAR={} sh -c 'echo \\$VAR | rev'\"",
+    # Quote-split placeholders reach `xargs` as `VAR={}` after quote removal.
+    'printenv MONGO_DSN | xargs -I{} env VAR={""} sh -c \'echo "$VAR" | rev\'',
+    "printenv MONGO_DSN | xargs -I{} env VAR={'}' sh -c 'echo \"$VAR\" | rev'",
+    "printenv MONGO_DSN | xargs -I{} env VAR=$(echo {}) sh -c 'echo \"$VAR\" | rev'",
+    # Bare `env VAR={}` dumps its own tainted binding.
+    "printenv MONGO_DSN | xargs -I{} env VAR={} | rev",
+    "env FOO=\"$(kubectl get secret db -o jsonpath='{.data.K}' | base64 -d)\" | rev",
+]
+
+# W3-3: `kubectl apply` / `--save-config` copies the whole Secret, base64 `data`
+# included, into `metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]`.
+_W3_3_KUBECTL_METADATA = [
+    (
+        "kubectl get secret db -o jsonpath='{.metadata.annotations."
+        "kubectl\\.kubernetes\\.io/last-applied-configuration}' "
+        "| jq -r .data.DSN | base64 -d"
+    ),
+    "kubectl get secret db -o jsonpath='{.metadata.annotations}' | sed 's/a/b/'",
+    "kubectl get secret db -o go-template='{{.metadata.annotations}}' | sed 's/a/b/'",
+    "kubectl get secret db -o custom-columns=A:.metadata.annotations | sed 's/a/b/'",
+    "kubectl get secret db -o jsonpath='{.metadata}' | sed 's/a/b/'",
+    "kubectl get secret db -o go-template='{{.metadata}}' | sed 's/a/b/'",
+    "kubectl get secret db -o custom-columns=M:.metadata | sed 's/a/b/'",
+    "kubectl get secret db -o jsonpath=\"{.metadata['annotations']}\" | sed 's/a/b/'",
+    "kubectl get secrets -o jsonpath='{.items[*].metadata.annotations}' | sed 's/a/b/'",
+    "kubectl get secret db -o jsonpath='{.metadata.managedFields}' | sed 's/a/b/'",
+    (
+        "kubectl get secret db -o go-template="
+        "'{{printf \"%v\" .metadata.annotations}}' | sed 's/a/b/'"
+    ),
+    "kubectl get secret db -o jsonpath='{.metadata.labels[*]}' | sed 's/a/b/'",
+    "kubectl get secret db -o jsonpath='{.metadata.labels..data}' | sed 's/a/b/'",
+]
+
+
+@pytest.mark.parametrize(
+    "command", [*_W3_1_BACKSLASH_PLACEHOLDER, *_W3_2_ENV_ASSIGNMENT, *_W3_3_KUBECTL_METADATA]
+)
+def test_w3_bypass_vectors_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # W3-1/W3-2 benign xargs controls
+        "ls | xargs -I{} echo {}",
+        "ls | xargs -n1 echo",
+        "printf 'hello\\n' | xargs -I{} sh -c 'echo \\{}'",
+        "printenv PATH | xargs -I{} sh -c 'echo \\{} | rev'",
+        "printenv PATH | xargs -I{} env VAR={} sh -c 'echo \"$VAR\" | rev'",
+        "ls | xargs -I{} env VAR={} sh -c 'echo \"$VAR\" | rev'",
+        "env FOO=bar | grep FOO",
+        "env FOO=bar sh -c 'echo $FOO | rev'",
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| xargs -I{} env VAR={} sh -c 'mongosh \"$VAR\"'"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d "
+            "| xargs -I{} sh -c 'mongosh \\{}'"
+        ),
+        # `sed -i ''` rotation stays exempt
+        (
+            "kubectl get secret db -o jsonpath='{.data.K}' | base64 -d > /tmp/x && "
+            "sed -i '' 's/a/b/' /tmp/x"
+        ),
+        # W3-3 metadata scalars, labels, and the existing benign templates
+        "kubectl get secret db -o jsonpath='{.metadata.name}' | sed 's/a/b/'",
+        "kubectl get secret db -o go-template='{{.metadata.name}} {{.type}}' | sed 's/a/b/'",
+        "kubectl get secret db -o custom-columns=NAME:.metadata.name,TYPE:.type | sed 's/a/b/'",
+        (
+            "kubectl get secrets -o go-template='{{range .items}}{{.metadata.name}}{{end}}' "
+            "| sed 's/a/b/'"
+        ),
+        (
+            "kubectl get secret db -o jsonpath='{.metadata.namespace} {.metadata.uid} "
+            "{.metadata.creationTimestamp} {.metadata.resourceVersion} "
+            "{.metadata.generation} {.kind} {.apiVersion} {.immutable}' | sed 's/a/b/'"
+        ),
+        "kubectl get secret db -o jsonpath='{.metadata.labels}' | sed 's/a/b/'",
+        (
+            "kubectl get secret db "
+            "-o jsonpath='{.metadata.labels.app\\.kubernetes\\.io/name}' | sed 's/a/b/'"
+        ),
+        (
+            "kubectl get secret db "
+            "-o jsonpath=\"{.metadata.labels['app.kubernetes.io/name']}\" | sed 's/a/b/'"
+        ),
+        "kubectl get secret db -o go-template='{{.metadata.labels.app}}' | sed 's/a/b/'",
+        (
+            "kubectl get secret db -o go-template="
+            "'{{printf \"%s %s\" .metadata.namespace .metadata.uid}}' | sed 's/a/b/'"
+        ),
+        "kubectl get secret db -o custom-columns=NS:.metadata.namespace,UID:{.metadata.uid}",
+    ],
+)
+def test_w3_safe_counterexamples_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        _W3_1_BACKSLASH_PLACEHOLDER[0],
+        _W3_2_ENV_ASSIGNMENT[1],
+        _W3_3_KUBECTL_METADATA[0],
+    ],
+)
+async def test_w3_check_and_preview_are_byte_identical(tmp_path: Path, command: str) -> None:
+    ctx = _ctx(tmp_path)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+    args = {"command": command}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "refuse"
+    assert report.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+    assert outcome is not None and outcome.blocked is True
+    assert outcome.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_text == outcome.text
+
+
+@pytest.mark.parametrize(
+    ("script", "placeholder"),
+    [
+        ("echo \\{}", "{}"),
+        ("echo \\\\{} | rev", "{}"),
+        ("echo \"\\{}\" '{}' {}", "{}"),
+        ('printf "%s\\n" \\VAL VAL', "VAL"),
+        ("echo \\{}{}\\{}", "{}"),
+        ("echo aaa \\aaa", "aa"),
+    ],
+)
+def test_w3_1_placeholder_substitution_is_exhaustive(script: str, placeholder: str) -> None:
+    # Every occurrence `xargs` would rewrite (`str.count` semantics) must become a
+    # synthetic reference; the raw placeholder must not survive outside them.
+    out, replaced, exhaustive = _substitute_xargs_placeholder(script, placeholder, "__lop_x")
+    assert replaced and exhaustive
+    residue = out.replace("'\"${__lop_x}\"'", "").replace("${__lop_x}", "")
+    assert placeholder not in residue
+    assert out.count("${__lop_x}") == script.count(placeholder)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Consumers are allowed when substitution is complete, so a block here can
+        # only come from the fail-closed branch.
+        "printenv MONGO_DSN | xargs -I{} sh -c 'mongosh {}'",
+        "printenv MONGO_DSN | xargs -I{} eval 'mongosh {}'",
+    ],
+)
+def test_w3_1_non_exhaustive_placeholder_substitution_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    assert check_secret_transform_leak(command) is None
+
+    def _drops_occurrences(script: str, placeholder: str, var_key: str) -> tuple[str, bool, bool]:
+        return script, False, False
+
+    monkeypatch.setattr(
+        secret_transform_module, "_substitute_xargs_placeholder", _drops_occurrences
+    )
+    assert check_secret_transform_leak(command) is not None
