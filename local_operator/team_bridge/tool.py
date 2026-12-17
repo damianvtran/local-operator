@@ -227,13 +227,13 @@ from .client import (
     BridgeSignInRequired,
     RosterReadBinding,
     TeamBridgeClient,
-    crossing_advertised,
 )
 from .crossing_ops import (
     CROSSING_HUMAN_ONLY_OPS,
     CROSSING_MUTATING_OPS,
     CROSSING_OPS,
     CROSSING_READ_OPS,
+    crossing_enabled_for_runtime,
     crossing_human_only_refusal,
     execute_crossing_op,
     extend_bridge_crossing_schema,
@@ -6764,19 +6764,6 @@ def _crossing_owner_context(context: object, runtime: BridgeRuntime) -> bool:
     return callable(getattr(context, "owner_turn_witness", None))
 
 
-def _crossing_enabled_for_runtime(runtime: BridgeRuntime) -> bool:
-    """Whether Team Bridge Crossing is enabled for ``runtime``'s hub origin."""
-    explicit = getattr(runtime, "crossing_enabled", None)
-    if isinstance(explicit, bool):
-        return explicit
-    base_url = str(
-        getattr(getattr(runtime, "client", None), "base_url", "")
-        or getattr(getattr(runtime, "owner", None), "canonical_base_url", "")
-        or ""
-    )
-    return bool(crossing_advertised(base_url))
-
-
 def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
     """Register ordinary Bridge with a runtime; only ToolContext can add the roster."""
     runtime = getattr(context, "bridge_runtime", None)
@@ -6784,7 +6771,7 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         return None
     roster_audience = _roster_tool_context(context, runtime)
     crossing_owner = _crossing_owner_context(context, runtime)
-    crossing_enabled = _crossing_enabled_for_runtime(runtime)
+    crossing_enabled = crossing_enabled_for_runtime(runtime)
 
     async def _execute(
         tool_call_id: str,

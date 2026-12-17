@@ -11,8 +11,8 @@ sessions when ``crossing_enabled`` is true — adding ZERO bytes/tokens to child
 subagent arms and non-Crossing sessions.
 
 AUTHORITY & SECURITY INVARIANTS.
-* Read op (``crossing_list``) marks its outcome with ``external_read_taint: True``
-  and sets ``runtime.run_external_read_tainted = True`` because cross-tenant
+* Reads and credential policy receipts carry ``external_read_taint: True``
+  and set ``runtime.run_external_read_tainted = True`` because cross-tenant
   requests and channels carry untrusted external organization names, notes, and
   topics.
 * Every mutating op (:data:`CROSSING_MUTATING_OPS`) acts AS THE HUMAN OWNER,
@@ -40,10 +40,13 @@ from local_operator.harness.bridge_egress import EXTERNAL_READ_TAINT_KEY
 from local_operator.harness.message_types import BRIDGE_UNTRUSTED_CLAUSE
 
 from . import secret_guard
+from .client import crossing_advertised
 from .inline_data import bound_inline_data_payload
 from .types import (
     CONVERSATION_ID_PATTERN,
     CROSSING_CHANNEL_STATUSES,
+    CROSSING_CREDENTIAL_DIRECTIONS,
+    CROSSING_CREDENTIAL_MODES,
     CROSSING_REQUEST_DIRECTIONS,
     CROSSING_REQUEST_ID_PATTERN,
     CROSSING_REQUEST_MODES,
@@ -53,7 +56,11 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
-CROSSING_READ_OPS: tuple[str, ...] = ("crossing_list",)
+_POLICY_GET = "crossing_get_credential_policy"
+_POLICY_UPDATE = "crossing_update_credential_policy"
+_POLICY_TARGET_KEYS = frozenset({"op", "channel_id", "partner_tenant_id", "name", "org_name"})
+
+CROSSING_READ_OPS: tuple[str, ...] = ("crossing_list", _POLICY_GET)
 CROSSING_MUTATING_OPS: tuple[str, ...] = (
     "crossing_request",
     "crossing_accept",
@@ -61,6 +68,7 @@ CROSSING_MUTATING_OPS: tuple[str, ...] = (
     "crossing_withdraw",
     "crossing_rename",
     "crossing_disconnect",
+    _POLICY_UPDATE,
 )
 CROSSING_OPS: tuple[str, ...] = (*CROSSING_READ_OPS, *CROSSING_MUTATING_OPS)
 
@@ -98,6 +106,9 @@ _REQUEST_ID_RE = re.compile(CROSSING_REQUEST_ID_PATTERN)
 _TENANT_ID_RE = re.compile(CROSSING_TENANT_ID_PATTERN)
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _CROSSING_LIST_SCOPES = frozenset({"all", "requests", "channels"})
+# ListChannels has no pagination cursor. agent-server's bridgeConversationQueryLimit
+# silently resets requests above 100 to 50, despite the service accepting 200.
+_CROSSING_LIST_LIMIT = 100
 
 #: Allowed argument keys per Crossing op (closed set; unknown keys refuse).
 _OP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
@@ -110,6 +121,8 @@ _OP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "crossing_withdraw": frozenset({"op", "request_id"}),
     "crossing_rename": frozenset({"op", "channel_id", "name"}),
     "crossing_disconnect": frozenset({"op", "channel_id", "name", "org_name", "tenant_id"}),
+    _POLICY_GET: _POLICY_TARGET_KEYS,
+    _POLICY_UPDATE: _POLICY_TARGET_KEYS | {"direction", "mode"},
 }
 
 #: Compact Crossing fields injected ONLY on owner-facing main sessions when
@@ -122,36 +135,50 @@ _CROSSING_SCHEMA_PROPERTIES: dict[str, dict[str, Any]] = {
     },
     "target_email": {
         "type": "string",
-        "description": "External recipient email (crossing_request).",
+        "description": "External invitee.",
     },
     "mode": {
         "type": "string",
-        "enum": list(CROSSING_REQUEST_MODES),
-        "description": "External channel request mode.",
+        "enum": [*CROSSING_REQUEST_MODES, *CROSSING_CREDENTIAL_MODES],
     },
     "note": {
         "type": "string",
-        "description": "Optional note (crossing_request).",
+        "description": "Invite note.",
     },
     "direction": {
         "type": "string",
-        "enum": list(CROSSING_REQUEST_DIRECTIONS),
-        "description": "Filter crossing_list requests.",
+        "enum": [*CROSSING_REQUEST_DIRECTIONS, *CROSSING_CREDENTIAL_DIRECTIONS],
     },
     "scope": {
         "type": "string",
         "enum": ["all", "requests", "channels"],
-        "description": "crossing_list scope.",
     },
     "tenant_id": {
         "type": "string",
-        "description": "Target org id (crossing_accept/decline/disconnect).",
+        "description": "Accept/decline/disconnect org.",
     },
     "org_name": {
         "type": "string",
-        "description": "External org name (Host crossing_disconnect).",
+        "description": "Partner org name.",
+    },
+    "partner_tenant_id": {
+        "type": "string",
+        "description": "See guide://credential-sharing.",
     },
 }
+
+
+def crossing_enabled_for_runtime(runtime: Any) -> bool:
+    """Use the same hub capability for discovery and privileged policy dispatch."""
+    explicit = getattr(runtime, "crossing_enabled", None)
+    if isinstance(explicit, bool):
+        return explicit
+    base_url = str(
+        getattr(getattr(runtime, "client", None), "base_url", "")
+        or getattr(getattr(runtime, "owner", None), "canonical_base_url", "")
+        or ""
+    )
+    return bool(crossing_advertised(base_url))
 
 
 def extend_bridge_crossing_schema(
@@ -348,6 +375,7 @@ def _make_owner_pre_http_guard(
     owner_turn: Any,
     required_text: str,
     witness: Any,
+    op: str,
 ) -> Any:
     from local_operator.harness import owner_turn as owner_turn_mod
 
@@ -367,9 +395,16 @@ def _make_owner_pre_http_guard(
                 "owner_changed",
                 "owner_changed",
             )
-        refusal = owner_fence_refusal(runtime) or admission_refusal(runtime, is_read=False)
+        policy_read = op == _POLICY_GET
+        refusal = owner_fence_refusal(runtime) or admission_refusal(runtime, is_read=policy_read)
         if refusal is not None:
             raise _CrossingDispatchRefused(refusal["error"], refusal["code"], refusal["code"])
+        if op in (_POLICY_GET, _POLICY_UPDATE) and not crossing_enabled_for_runtime(runtime):
+            raise _CrossingDispatchRefused(
+                "External channels are not enabled", "feature_off", "feature_off"  # i18n: ignore
+            )
+        if policy_read:
+            return
         current = _read_witness(owner_turn, required_text)
         if current != witness:
             reason = current.reason if not current.ok else owner_turn_mod.REASON_SUPERSEDED
@@ -411,7 +446,7 @@ async def execute_crossing_op(
     if op == "crossing_list":
         return await _crossing_list(runtime, args)
 
-    return await _crossing_mutate(runtime, op, args, owner_turn, admission_refusal, admit_soon)
+    return await _crossing_action(runtime, op, args, owner_turn, admission_refusal, admit_soon)
 
 
 async def _crossing_list(runtime: Any, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -468,7 +503,11 @@ async def _crossing_list(runtime: Any, args: Mapping[str, Any]) -> dict[str, Any
                     code="invalid_request",
                 )
     raw_limit = args.get("limit", 50)
-    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 100:
+    if (
+        isinstance(raw_limit, bool)
+        or not isinstance(raw_limit, int)
+        or not 1 <= raw_limit <= _CROSSING_LIST_LIMIT
+    ):
         return _error(
             "crossing_list limit must be an integer between 1 and 100",  # i18n: ignore
             code="invalid_request",
@@ -521,7 +560,141 @@ async def _crossing_list(runtime: Any, args: Mapping[str, Any]) -> dict[str, Any
     }
 
 
-async def _crossing_mutate(
+def _named_policy_target(page: Any, tenant_id: str, name: str, org: str) -> tuple[str, str] | None:
+    """Resolve only from the current, owner-pinned hub view, never chat or cached labels."""
+    if not isinstance(page, Mapping) or set(page) != {"channels"}:
+        return None
+    channels = page["channels"]
+    # A full page cannot prove uniqueness; require stable IDs rather than guess.
+    if not isinstance(channels, list) or len(channels) >= _CROSSING_LIST_LIMIT:
+        return None
+
+    def unique(rows: Any, field: str, label: str) -> Mapping[str, Any] | None:
+        if not isinstance(rows, list):
+            return None
+        matched = None
+        folded = unicodedata.normalize("NFKC", label).casefold()
+        for row in rows:
+            if not isinstance(row, Mapping):
+                return None
+            value = row.get(field)
+            if not isinstance(value, str) or not value.strip():
+                return None  # missing label could conceal a duplicate
+            # Equivalent spellings can veto a match, never authorize one.
+            if unicodedata.normalize("NFKC", " ".join(value.split())).casefold() == folded:
+                if matched is not None or value != label:
+                    return None
+                matched = row
+        return matched
+
+    channel = unique(channels, "local_name", name)
+    if channel is None or channel.get("tenant_id") != tenant_id or channel.get("status") != "open":
+        return None
+    partner = unique(channel.get("connected_tenants"), "tenant_name", org)
+    if partner is None or partner.get("is_self") is not False or partner.get("status") != "active":
+        return None
+    cid, pid = channel.get("id"), partner.get("tenant_id")
+    if (
+        not isinstance(cid, str)
+        or not _CONVERSATION_ID_RE.fullmatch(cid)
+        or not isinstance(pid, str)
+        or not _TENANT_ID_RE.fullmatch(pid)
+        or pid == tenant_id
+    ):
+        return None
+    return cid, pid
+
+
+async def _credential_policy(
+    runtime: Any,
+    op: str,
+    target: dict[str, Any],
+    client: Any,
+    tenant_id: str,
+    expected_account_id: str | None,
+    pre_http_guard: Any,
+) -> dict[str, Any]:
+    # The internal identity lookup is never presented to the model. Like
+    # disconnect, bind only the exact IDs and recheck authority before PATCH.
+    # Both policy receipts include a counterparty's effective decision: taint
+    # even malformed replies and failures before returning control to the agent.
+    auth = dict(
+        tenant_id=tenant_id, expected_account_id=expected_account_id, pre_http_guard=pre_http_guard
+    )
+    try:
+        if "name" in target:
+            page = await client.list_crossing_channels(
+                status="open", limit=_CROSSING_LIST_LIMIT, **auth
+            )
+            ids = _named_policy_target(page, tenant_id, target["name"], target["org_name"])
+            if ids is None:
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    "Cannot verify one active channel and partner. Check crossing_list and use "
+                    "their exact IDs in a fresh turn. No policy was changed.",
+                    code="target_mismatch",
+                    external_read_taint=True,
+                )
+            channel_id, partner = ids
+        else:
+            channel_id, partner = target["channel_id"], target["partner_tenant_id"]
+        if op == _POLICY_GET:
+            result = await client.get_crossing_credential_policy(
+                channel_id, partner_tenant_id=partner, **auth
+            )
+        else:
+            result = await client.update_crossing_credential_policy(
+                channel_id,
+                partner_tenant_id=partner,
+                direction=target["direction"],
+                mode=target["mode"],
+                **auth,
+            )
+    except _CrossingDispatchRefused as failure:
+        return _error(
+            str(failure), code=failure.code, reason=failure.reason, external_read_taint=True
+        )
+    except Exception as failure:
+        refusal = _hub_refusal("credential policy", failure, f"{op}_failed")
+        refusal[EXTERNAL_READ_TAINT_KEY] = True
+        return refusal
+    finally:
+        _mark_runtime_external_read(runtime)
+
+    # Do not report a grant from a generic 2xx, a different target, a stale
+    # local choice, or a mode more permissive than this organization allows.
+    policy = {"conversation_id": channel_id, "tenant_id": tenant_id, "partner_tenant_id": partner}
+    invalid = _error(
+        # i18n: ignore model-facing tool refusal
+        "Unverified credential policy response. Recheck the exact target before proceeding.",
+        code="bridge_invalid_response",
+        external_read_taint=True,
+    )
+    if not isinstance(result, Mapping) or any(result.get(k) != v for k, v in policy.items()):
+        return invalid
+    modes = CROSSING_CREDENTIAL_MODES
+    for direction in CROSSING_CREDENTIAL_DIRECTIONS:
+        key = f"{direction}_mode"
+        local, effective = result.get(key), result.get(f"effective_{key}")
+        if (
+            local not in modes
+            or effective not in modes
+            or modes.index(effective) > modes.index(local)
+        ):
+            return invalid
+        if direction == target.get("direction") and local != target["mode"]:
+            return invalid
+        policy[key], policy[f"effective_{key}"] = local, effective
+    _remember_external_channels(runtime, [policy])
+    return {
+        "ok": True,
+        "state": "ok" if op == _POLICY_GET else "updated",
+        EXTERNAL_READ_TAINT_KEY: True,
+        "content": f"{BRIDGE_UNTRUSTED_CLAUSE}\n\n" + json.dumps({"credential_policy": policy}),
+    }
+
+
+async def _crossing_action(
     runtime: Any,
     op: str,
     args: Mapping[str, Any],
@@ -535,7 +708,56 @@ async def _crossing_mutate(
     command_hint = ""
     validated: dict[str, Any] = {}
 
-    if op == "crossing_request":
+    if op in (_POLICY_GET, _POLICY_UPDATE):
+        if not crossing_enabled_for_runtime(runtime):
+            return _error("External channels are not enabled", code="feature_off")  # i18n: ignore
+        # The caller cannot select another local org, even for a multi-org account.
+        # Never let a model-provided ID silently qualify a non-unique human name.
+        if "name" in args or "org_name" in args:
+            for field in ("name", "org_name"):
+                label, err = _validate_bound_text(args.get(field), field=field)
+                if err is not None:
+                    return err
+                if not label or "#" in label or "channel_id" in args or "partner_tenant_id" in args:
+                    return _error(
+                        # i18n: ignore model-facing tool refusal
+                        "Use name (without #) and org_name, or channel_id and partner_tenant_id."
+                    )
+                if sec := secret_guard.refuse_secret_in(op, label):
+                    return sec
+                validated[field] = label
+            target = f"{validated['org_name']} in #{validated['name']}"
+        else:
+            channel_id = _clean_str(args.get("channel_id"))
+            partner = _clean_str(args.get("partner_tenant_id"))
+            if (
+                not _CONVERSATION_ID_RE.fullmatch(channel_id)
+                or not _TENANT_ID_RE.fullmatch(partner)
+                or partner == runtime.tenant_id
+            ):
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    "Credential policy needs channel_id and a different partner_tenant_id."
+                )
+            if sec := secret_guard.refuse_secret_in(op, partner):
+                return sec
+            validated.update(channel_id=channel_id, partner_tenant_id=partner)
+            target = f"tenant {partner} in {channel_id}"
+        if op == _POLICY_UPDATE:
+            direction, mode = args.get("direction"), args.get("mode")
+            if (
+                direction not in CROSSING_CREDENTIAL_DIRECTIONS
+                or mode not in CROSSING_CREDENTIAL_MODES
+            ):
+                return _error(
+                    # i18n: ignore model-facing tool refusal
+                    "Specify inbound or outbound and one credential mode: off, use or export."
+                )
+            validated.update(direction=direction, mode=mode)
+            required_text = f"set {direction} credential sharing with {target} to {mode}"
+            command_hint = f"'{required_text}'"
+
+    elif op == "crossing_request":
         mode = _clean_str(args.get("mode")) or "new_channel"
         if mode not in CROSSING_REQUEST_MODES:
             return _error(
@@ -806,26 +1028,29 @@ async def _crossing_mutate(
     # 2. Verify exact target-bound operator-turn witness (blocks subagents,
     # agent-opened sessions, peer/bridge triggers, AND external-read tainted runs).
     matched_required_text = required_text
-    witness = _read_witness(owner_turn, required_text)
-    if not witness.ok and fallback_required_text:
-        alt_witness = _read_witness(owner_turn, fallback_required_text)
-        if alt_witness.ok:
-            witness = alt_witness
-            matched_required_text = fallback_required_text
-    if not witness.ok:
-        return _error(
-            # i18n: ignore model-facing tool refusal
-            f"{op} acts as your owner and runs only when your operator typed this exact "
-            "command in this session's current turn (with no untrusted or external-channel "
-            f"reads in the same run): {command_hint} (optional leading 'please'). "
-            "Ask the operator to confirm in a fresh turn. Nothing was sent "
-            f"(reason: {witness.reason})",
-            code=OWNER_CONFIRMATION_REQUIRED,
-            reason=witness.reason,
-        )
+    policy_read = op == _POLICY_GET
+    witness = None
+    if not policy_read:
+        witness = _read_witness(owner_turn, required_text)
+        if not witness.ok and fallback_required_text:
+            alt_witness = _read_witness(owner_turn, fallback_required_text)
+            if alt_witness.ok:
+                witness = alt_witness
+                matched_required_text = fallback_required_text
+        if not witness.ok:
+            return _error(
+                # i18n: ignore model-facing tool refusal
+                f"{op} acts as your owner and runs only when your operator typed this exact "
+                "command in this session's current turn (with no untrusted or external-channel "
+                f"reads in the same run): {command_hint} (optional leading 'please'). "
+                "Ask the operator to confirm in a fresh turn. Nothing was sent "
+                f"(reason: {witness.reason})",
+                code=OWNER_CONFIRMATION_REQUIRED,
+                reason=witness.reason,
+            )
 
     # 3. Admission check.
-    refusal = admission_refusal(runtime, is_read=False)
+    refusal = admission_refusal(runtime, is_read=policy_read)
     if refusal is not None:
         admit_soon(runtime)
         return _error(refusal["error"], code=refusal["code"])
@@ -842,9 +1067,15 @@ async def _crossing_mutate(
         owner_turn=owner_turn,
         required_text=matched_required_text,
         witness=witness,
+        op=op,
     )
 
     try:
+        if op in (_POLICY_GET, _POLICY_UPDATE):
+            return await _credential_policy(
+                runtime, op, validated, client, tenant_id, expected_account_id, pre_http_guard
+            )
+
         if op == "crossing_request":
             result = await client.create_crossing_request(
                 mode=validated["mode"],
@@ -1090,6 +1321,7 @@ __all__ = [
     "CROSSING_MUTATING_OPS",
     "CROSSING_OPS",
     "CROSSING_READ_OPS",
+    "crossing_enabled_for_runtime",
     "crossing_human_only_refusal",
     "execute_crossing_op",
     "extend_bridge_crossing_schema",

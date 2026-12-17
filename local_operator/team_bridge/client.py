@@ -126,6 +126,8 @@ from local_operator.team_bridge.settings import (
 from local_operator.team_bridge.types import (
     ATTACHMENT_ID_PATTERN,
     CONVERSATION_ID_PATTERN,
+    CROSSING_CREDENTIAL_DIRECTIONS,
+    CROSSING_CREDENTIAL_MODES,
     CROSSING_INBOUND_APPROVAL_ID_PATTERN,
     CROSSING_INBOUND_POLICIES,
     CROSSING_OUTBOUND_APPROVAL_ID_PATTERN,
@@ -2992,6 +2994,16 @@ def _require_crossing_conversation_id(conversation_id: str) -> str:
     ):
         raise ValueError("invalid conversation_id")
     return conversation_id
+
+
+def _credential_policy_pair(tenant_id: str, partner_tenant_id: str) -> dict[str, str]:
+    # Never fall back to an implicit organization or a channel-wide policy.
+    for org in (tenant_id, partner_tenant_id):
+        if not isinstance(org, str) or not _CROSSING_TENANT_ID_RE.fullmatch(org):
+            raise ValueError("invalid credential policy tenant id")
+    if tenant_id == partner_tenant_id:
+        raise ValueError("credential policy requires a different partner tenant")
+    return {"tenant_id": tenant_id, "partner_tenant_id": partner_tenant_id}
 
 
 def _require_crossing_request_id(request_id: str) -> str:
@@ -8397,6 +8409,54 @@ class TeamBridgeClient:
         return await self._send(
             "PATCH",
             f"/messaging/crossing/channels/{cid}",
+            body=body,
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def get_crossing_credential_policy(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        partner_tenant_id: str,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Read this organization's opt-ins and the bilateral effective modes."""
+        cid = _require_crossing_conversation_id(conversation_id)
+        return await self._send(
+            "GET",
+            f"/messaging/crossing/channels/{cid}/credential-policy",
+            params=_credential_policy_pair(tenant_id, partner_tenant_id),
+            access=access,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
+        )
+
+    async def update_crossing_credential_policy(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        partner_tenant_id: str,
+        direction: str,
+        mode: str,
+        expected_account_id: str | None = None,
+        access: OAuthAccess | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Set just one credential direction; message governance is a separate resource."""
+        cid = _require_crossing_conversation_id(conversation_id)
+        body = _credential_policy_pair(tenant_id, partner_tenant_id)
+        if direction not in CROSSING_CREDENTIAL_DIRECTIONS or mode not in CROSSING_CREDENTIAL_MODES:
+            raise ValueError("invalid credential policy direction or mode")
+        body.update(direction=direction, mode=mode)
+        return await self._send(
+            "PATCH",
+            f"/messaging/crossing/channels/{cid}/credential-policy",
             body=body,
             access=access,
             expected_account_id=expected_account_id,

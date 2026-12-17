@@ -53,6 +53,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "computer",
         "configuration",
         "console",
+        "credential-sharing",
         "credentials",
         "delivery",
         "design",
@@ -1403,6 +1404,7 @@ def test_org_hub_guide_is_gated_on_the_radient_team_predicate(tmp_path) -> None:
         # Radient Guard (RFC v0.9 L2b): Team membership AND an org-raised Guard
         # prompt on this computer; the same gate builds the `guard` tool.
         "guard": "radient-guard",
+        "credential-sharing": "radient-team",
         "org-hub": "radient-team",
         "radient-vault": "radient-vault",
         # The bridge guide advertises a Radient-organization feature, so it
@@ -1418,6 +1420,23 @@ def test_org_hub_guide_is_gated_on_the_radient_team_predicate(tmp_path) -> None:
         assert name not in {g.name for g in guides_available(guides, None)}
     typo = [guides[0].model_copy(update={"requires": "radient-teem"})]
     assert guides_available(typo, tmp_path) == []
+
+
+def test_credential_sharing_routes_without_loading_instructions(monkeypatch, tmp_path) -> None:
+    from local_operator.guides.discovery import guides_available
+    from local_operator.hub_org import eligibility
+
+    monkeypatch.setattr(eligibility, "is_eligible", lambda _root: True)
+    guides = {g.name: g for g in guides_available(discover_guides(), tmp_path)}
+    guide = guides["credential-sharing"]
+    listing = render_block([guide])
+    assert "Vault credentials" in listing and "Team Bridge" in listing
+    assert "crossing_update_credential_policy" not in listing
+    body = make_guide_resolver(guides)("guide://credential-sharing")
+    assert body is not None and "bridge_crossing_get_credential_policy" in body
+    assert "bridge_crossing_update_credential_policy" in body
+    assert "Privately DM one verified admin/owner" in body
+    assert "Ordinary external `vault_items` are refused" in body
 
 
 def test_team_bridge_guide_is_gated_on_team_membership_and_routes_by_coordination(
