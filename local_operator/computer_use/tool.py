@@ -777,7 +777,10 @@ class _OpContext:
 
 
 def _cursor_intent(
-    actions: Sequence[ComputerAction] = (), cached_obs: Mapping[str, Any] | None = None
+    oc: _OpContext,
+    target: Target,
+    actions: Sequence[ComputerAction] = (),
+    cached_obs: Mapping[str, Any] | None = None,
 ) -> str | None:
     # The dispatcher scopes and redacts the public `i` per call, including
     # nested eval and worker calls. Never fall back to a goal, guard intent or
@@ -794,7 +797,12 @@ def _cursor_intent(
         # The transcript sanitizer prints bidi/format characters as escapes;
         # prefer the host's generic label to showing those on the desktop.
         return None
-    private = [cached_obs.get("window_title")] if cached_obs else []
+    titles = oc.controller.get_cached_window_titles(app_id=target.app_id)
+    # Keep the explicitly bound observation protected even if it left the
+    # bounded cache while the action was awaiting its guardrail check.
+    if cached_obs and isinstance(title := cached_obs.get("window_title"), str):
+        titles.add(title)
+    private: list[str | None] = list(titles)
     for action in actions:
         if action.kind == "type" or action.kind == "paste_text":
             private.append(action.text)
@@ -865,7 +873,7 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
             return _policy_denied_result(decision, session_id=oc.session_id)
     result = await oc.client.apps(
         operation=operation,
-        cursor_intent=_cursor_intent() if operation in ("launch", "focus") else None,
+        cursor_intent=_cursor_intent(oc, target) if target is not None else None,
         target=target,
         session_id=oc.session_id,
         turn_id=oc.turn_id,
@@ -938,11 +946,11 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     )
     if not decision.allowed:
         return _policy_denied_result(decision, session_id=oc.session_id)
+    base_id = params.base_observation_id
+    base_obs = oc.controller.get_cached_observation(base_id) if base_id else None
     observation: Observation = await oc.client.observe(
         target=target,
-        cursor_intent=_cursor_intent(
-            cached_obs=oc.controller.get_cached_observation(params.base_observation_id or "")
-        ),
+        cursor_intent=_cursor_intent(oc, target, cached_obs=base_obs),
         mode=obs_mode,  # type: ignore[arg-type]
         session_id=oc.session_id,
         base_observation_id=params.base_observation_id,
@@ -1036,9 +1044,11 @@ async def _resolve_post_diff(
     post_obs = inline_obs
     if post_obs is None:
         try:
+            # A parallel read may have learned a title during the action. Recheck
+            # the same call's narration, never reviving a vetoed action label.
             post_obs = await oc.client.observe(
                 target=rpc_target,
-                cursor_intent=cursor_intent,
+                cursor_intent=_cursor_intent(oc, rpc_target) if cursor_intent else None,
                 mode="ax_diff",
                 session_id=oc.session_id,
                 base_observation_id=base_observation_id,
@@ -1198,7 +1208,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
 
         observation: Observation = await oc.client.observe(
             target=target,
-            cursor_intent=_cursor_intent(),
+            cursor_intent=_cursor_intent(oc, target),
             mode="window_screenshot",
             session_id=oc.session_id,
             scale=params.scale,
@@ -1496,7 +1506,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     if guard_refusal is not None:
         return _error_result(ErrorCode.POLICY_DENIED.value, guard_refusal)
 
-    cursor_intent = _cursor_intent([parsed_action], cached_obs)
+    cursor_intent = _cursor_intent(oc, rpc_target, [parsed_action], cached_obs)
     receipt = await oc.client.act(
         action=parsed_action,
         cursor_intent=cursor_intent,
@@ -1655,7 +1665,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             )
 
     assert rpc_target is not None
-    cursor_intent = _cursor_intent(parsed_actions, cached_obs)
+    cursor_intent = _cursor_intent(oc, rpc_target, parsed_actions, cached_obs)
     result = await oc.client.batch(
         actions=parsed_actions,
         cursor_intent=cursor_intent,

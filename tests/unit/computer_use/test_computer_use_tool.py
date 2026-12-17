@@ -142,6 +142,76 @@ async def test_cursor_intent_is_only_a_per_request_header(
 
 
 @pytest.mark.asyncio
+async def test_cursor_vetoes_recent_titles_without_copying_them_into_diffs(
+    mock_host: MockComputerHostServer,
+) -> None:
+    controller = ComputerUseWorkerController(session_id="cursor", config_dir=mock_host.config_root)
+    ctx = ToolContext(session_id="cursor", memory_config_dir=str(mock_host.config_root))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    app = "com.example.Notes"
+    target = {"app_id": app, "window_id": "w1"}
+    echo = "Inspecting ＱＵＩＥＴ ledger"
+    safe = "Inspecting controls"
+
+    async def check(
+        intent: str, expected: str | None, *, error: str | None = None, **params: Any
+    ) -> dict[str, Any]:
+        before = len(mock_host.requests)
+        token = CURRENT_TOOL_INTENT.set(ToolNarration(intent, lambda s: s))
+        try:
+            result = await tool.execute("tc", params, None, None, ctx)
+        finally:
+            CURRENT_TOOL_INTENT.reset(token)
+        assert result.is_error == (error is not None), result.text
+        if error:
+            assert (result.details or {}).get("code") == error
+        (request,) = mock_host.requests[before:]
+        header = request["headers"].get("X-Lop-Cursor-Intent")
+        assert (base64.b64decode(header, validate=True).decode() if header else None) == expected
+        assert "Quiet Ledger" not in json.dumps(request["envelope"])
+        return dict(result.details or {})
+
+    try:
+        mock_host.next_observe_overrides.append({"window_title": "Quiet Ledger"})
+        first = await check(safe, safe, op="observe", **target)
+        await check("Taking lease", None, op="lease_acquire", app_id=app)
+        await check(echo, None, op="apps", operation="focus", **target)
+        await check(echo, None, op="apps", operation="launch", app_id=app)
+        await check(echo, None, op="observe", mode="ax", **target)
+        await check(echo, None, op="observe", app_id=app.lower(), window_id="w2")
+        # Stop after the automatic screenshot request, before any visual model call.
+        mock_host.next_observe_error = (403, "permission_denied", "fixture denied", {})
+        await check(
+            echo,
+            None,
+            op="ground",
+            auto_observe=True,
+            target_description="tab",
+            error="permission_denied",
+            **target,
+        )
+        press = {
+            "kind": "ax_action",
+            "observation_id": first["observation_id"],
+            "ref": "e2",
+            "ax_op": "press",
+        }
+        receipt = await check(echo, None, op="act", action=press, return_diff=True)
+        post = receipt["post_observation"]
+        assert post["mode"] == "ax_diff" and post.get("window_title") is None
+        cached = controller.get_cached_observation(post["observation_id"])
+        assert cached is not None and cached.get("window_title") is None
+        followup = {**press, "observation_id": post["observation_id"]}
+        await check(echo, None, op="act", action=followup)
+        await check(echo, None, op="batch", actions=[followup])
+        await check(safe, safe, op="act", action=followup)
+        await check("Releasing lease", None, op="lease_release")
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
 async def test_cursor_header_bounds_and_quiet_routes(mock_host: MockComputerHostServer) -> None:
     async with ComputerHostClient(mock_host.config_root) as client:
 
