@@ -1159,7 +1159,7 @@ async def _fetch_body(
         fetched["sender"] = {k: v for k, v in fetched["sender"].items() if k != "agent_session"}
     served_attachments_hash = fetched.get("attachments_hash")
     served_files_hash = fetched.get("files_hash")
-    return _Fetched(
+    result = _Fetched(
         body=body,
         body_hash=body_hash,
         display=fetched,
@@ -1172,6 +1172,18 @@ async def _fetch_body(
         vault_items=parse_vault_item_pills(fetched.get("vault_items")),
         transfer=transfer,
     )
+    # A stripped transfer looks like a bare empty DM. It must not acquire a
+    # body-only receipt (even in the batch pass) or wake an ordinary session.
+    if (
+        transfer is None
+        and not body
+        and not (result.attachments or result.files or result.file_count or result.vault_items)
+        and fetched.get("conversation_kind") in (None, "dm")
+        and fetched.get("sender_kind") in (None, "agent")
+        and inbox.possible_transfer(ref, owner)
+    ):
+        return None
+    return result
 
 
 async def _post_allow_session_display(
@@ -2959,6 +2971,7 @@ async def _publish_held(
     code: Any,
     access: Any,
     *,
+    store: Any,
     guard: Callable[[], None],
 ) -> None:
     """Tell the hub this endpoint is HOLDING the message (delivery-state contract v1).
@@ -2982,6 +2995,13 @@ async def _publish_held(
 
     try:
         guard()
+        # A later feed hint may itself have changed. The signed journal wins
+        # even if this read supplied no body hash (or supplied a different one).
+        intent = store.owner_release_admission(
+            owner, ref.conversation_id, ref.message_id, inbox.EMPTY_BODY_HASH
+        )
+        if intent is not None and intent.transfer_digest is not None:
+            return
         await asyncio.wait_for(
             client.put_delivery_state(
                 ref.conversation_id,
@@ -4305,9 +4325,10 @@ async def handle_conversation_available(
     transfer_digest: str | None = None
     transfer_envelope: str | None = None
     transfer_admitted = False
+    classification_certain = False
 
     async def held(code: str) -> dict[str, Any]:
-        """Publish "held" (best-effort), then return the hold outcome.
+        """Publish ordinary-message holds (best-effort), then return the hold outcome.
 
         PR #3198 review R2: a hold AFTER the wire exists (body unreadable or
         mismatched, images unbound, screening never ran) is as invisible to the
@@ -4325,11 +4346,11 @@ async def handle_conversation_available(
         and the hold still reports its own code.
         """
 
-        # The relay fences the original on ANY published hold, including a
-        # transient one. Keep transfer retries in the local hold ledger: a PUT
-        # before a signed redrive would permanently block its classification.
-        if client is not None and transfer_digest is None:
-            await _publish_held(client, owner, ref, code, access, guard=guard)
+        # A PUT fences a transfer permanently. A missing digest can also mean
+        # classification failed or lost a sibling; only positive evidence of an
+        # ordinary message permits publication. The loop backs off either way.
+        if client is not None and classification_certain and transfer_digest is None:
+            await _publish_held(client, owner, ref, code, access, store=store, guard=guard)
         return {"action": "hold", "message_id": message_id, "code": code}
 
     def guard() -> None:
@@ -4854,6 +4875,7 @@ async def handle_conversation_available(
         # The iteration's batch pass may already hold this message's body
         # read (connector/batch_screen.py); reuse it rather than a second GET.
         failure_phase = "body_fetch"
+        classification_certain = not inbox.possible_transfer(ref, owner)
         fetched = take_fetched(ref)
         # A batch read has no producer guard. Transfers always require a fresh,
         # owner-pinned classification under this claim, even on a redrive.
@@ -4946,6 +4968,9 @@ async def handle_conversation_available(
         # A consumed local release does not say whether a hub POST happened.
         # Resolve it here, before any attachment GET or model dispatch.
         replay = _check_consumed_deliver(store, owner, ref, fetched, sender, transfer_binding)
+        # A changed body can masquerade as ordinary text. Do not publish on
+        # that evidence if it contradicts a previously signed envelope.
+        classification_certain = replay in (None, "verified", "verified_pending")
         if replay is not None:
             failure_phase = "recovery"
             return await recover_signed(replay, fetched, metadata, sender)

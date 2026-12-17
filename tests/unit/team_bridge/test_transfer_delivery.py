@@ -64,6 +64,8 @@ class Hub:
         self.requests = []
         self.errors = []
         self.admit_status = 200
+        self.body_status = 200
+        self.held = False
         self.lost_response = False
         self.recorded = False
         self.ambiguous = False
@@ -79,12 +81,15 @@ class Hub:
         if method == "PUT":
             assert data["tenant_id"] == TEAM and data["endpoint_id"] == "bep_recv"
             assert data["state"] == "held"
+            self.held = True
             return 200, {}
         assert params["endpoint_id"] == ["bep_recv"]
         if method == "GET":
             assert params["tenant_id"] == [TEAM]
             if url.path == prefix + f"/{MESSAGE}/body":
-                return 200, self.classification
+                if self.held:
+                    return 403, {}
+                return self.body_status, self.classification
             assert url.path == prefix
             assert params["limit"] == ["1"] and params["before_seq"] == ["2"]
             row = dict(self.history)
@@ -167,7 +172,10 @@ class Inbox:
 def lane(hub, rig, monkeypatch):
     config, store, owner = rig
     access = OAuthAccess("synthetic-loopback", owner.credential_id, account_id=owner.account_id)
-    auth = FakeStore(rows=[FakeRow(owner.credential_id, {"account_id": owner.account_id})])
+    row = FakeRow(
+        owner.credential_id, {"account_id": owner.account_id, "access": access.access_token}
+    )
+    auth = FakeStore(rows=[row])
     wire = TeamBridgeClient(
         config, base_url=owner.canonical_base_url, credential_id=owner.credential_id, store=auth
     )
@@ -238,6 +246,69 @@ def test_loopback_admission_replay_and_private_surface(lane, hub, rig, caplog):
         asyncio.run(wire.conversation_body(CONV, MESSAGE, **params))
     for value in (PILL["id"], PILL["receipt_digest"]):
         assert value not in caplog.text + repr(delivery) + repr(page)
+
+
+def test_admitted_transfer_stays_private_on_all_page_reads(lane, hub, rig, monkeypatch):
+    from local_operator.harness.types import ToolContext
+    from local_operator.team_bridge.tool import BridgeRuntime, build_bridge_tool
+
+    run, box, _, wire, _, _ = lane
+    config, _, owner = rig
+    assert run()["action"] == "delivered" and len(box.queued) == 1
+    row = {**hub.history, **hub.after_allow}
+    thread = {"root": row, "replies": [{**row, "id": "bcmsg_abcdef02"}]}
+    timeline = {"messages": [row]}
+
+    def read(method, target, data):
+        path = urlsplit(target).path
+        assert method == "GET"
+        if path.endswith("/status"):
+            return 200, {}
+        if path.endswith("/replies"):
+            return 200, thread
+        assert path.endswith("/messages")
+        return 200, timeline
+
+    monkeypatch.setattr(hub, "respond", read)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")  # Loopback OAuth resolution.
+    runtime = BridgeRuntime(
+        client=wire,
+        config_dir=config,
+        tenant_id=TEAM,
+        owner=owner,
+        session_id="s1",
+        admission="admitted",
+    )
+
+    async def read_page(op, **extra):
+        tool = build_bridge_tool(ToolContext(bridge_runtime=runtime))
+        assert tool is not None
+        args = {"op": op, "channel_id": CONV, **extra}
+        return await tool.execute("call", args, None, None, ToolContext())
+
+    for op, extra in (("channel_history", {}), ("channel_thread", {"thread_root_id": MESSAGE})):
+        result = asyncio.run(read_page(op, **extra))
+        assert result.details and result.details.get("ok"), result.details
+        for copy in (json.dumps(result.details), result.text):
+            assert MESSAGE in copy
+            if op == "channel_thread":
+                assert "bcmsg_abcdef02" in copy
+            assert PILL["id"] not in copy and PILL["receipt_digest"] not in copy
+
+    params = {"tenant_id": TEAM, "expected_account_id": owner.account_id}
+    for root in (None, MESSAGE):
+        page = asyncio.run(
+            wire.cos_read_messages(
+                CONV, actor_endpoint_id=owner.endpoint_id, thread_root_id=root, **params
+            )
+        )
+        audit = asyncio.run(
+            wire.owner_audit_replies(CONV, root, **params)
+            if root
+            else wire.owner_audit_messages(CONV, **params)
+        )
+        for result_page in (page, audit):
+            assert MESSAGE in repr(result_page) and "transfer" not in repr(result_page)
 
 
 def test_ordinary_vault_items_keep_the_card_lane(lane, hub, monkeypatch):
@@ -366,9 +437,41 @@ def test_revoke_during_confirmation(lane, hub, rig):
     assert run()["code"] == "bridge_off" and not box.queued
 
 
+def test_uncertain_first_read_does_not_fence_transfer(lane, hub):
+    run, box, runner, *_ = lane
+    for status in (404, 503):
+        hub.body_status = status
+        assert run()["action"] == "hold" and not hub.held
+    hub.body_status = 200
+    hub.ambiguous = True
+    assert run()["action"] == "hold" and not hub.held
+    hub.ambiguous = False
+    assert not runner.calls and not hub.admits and not box.queued
+    assert run()["action"] == "delivered" and len(box.queued) == 1
+
+
+def test_empty_transfer_capable_read_is_not_an_ordinary_message(lane, hub):
+    run, box, runner, *_ = lane
+    hub.classification.pop("transfer")
+    assert run()["code"] == "body_unavailable" and not hub.held
+    assert not runner.calls and not hub.admits and not box.queued
+    hub.classification["transfer"] = dict(PILL)
+    assert run()["action"] == "delivered" and len(box.queued) == 1
+
+
+def test_confirmed_ordinary_hold_still_publishes(lane, hub):
+    run, box, runner, *_ = lane
+    hub.classification.pop("transfer")
+    text = "Please review the notes."
+    hub.classification.update(body=text, body_hash=hashlib.sha256(text.encode()).hexdigest())
+    runner.reply = releases.NEW_WORK
+    assert run()["action"] == "hold" and hub.held
+    assert runner.calls == 1 and not hub.admits and not box.queued
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_signed_redrive_cannot_rebind_or_downgrade(lane, hub, rig, lost):
-    run, box, runner, *_ = lane
+    run, box, runner, _, _, ref = lane
     config, store, owner = rig
     runner.reply = releases.NEW_WORK
     assert run()["action"] == "hold"
@@ -384,11 +487,22 @@ def test_signed_redrive_cannot_rebind_or_downgrade(lane, hub, rig, lost):
     hub.classification["transfer"]["receipt_digest"] = "3" * 64
     assert run()["action"] == "hold" and len(hub.admits) == 1
     hub.classification.pop("transfer")
-    assert run()["action"] == "hold" and len(hub.admits) == 1
-    hub.classification["transfer"] = dict(PILL)
+    assert run()["action"] == "hold" and not hub.held
+    hub.classification.update(body="changed", body_hash=hashlib.sha256(b"changed").hexdigest())
+    assert run()["action"] == "hold" and not hub.held
+    hub.body_status = 503
+    assert run()["action"] == "hold" and not hub.held
+    # Neither a reprojected feed hint nor a missing classification can
+    # contradict the transfer already bound to this exact signed delivery.
+    assert run(feed=replace(ref, sender_kind="human"))["action"] == "hold" and not hub.held
+    hub.body_status = 200
+    assert len(hub.admits) == 1 and not box.queued and runner.calls == 1
+    assert store.owner_release_admission(owner, CONV, MESSAGE, EMPTY) == staged
+    hub.classification.update(body="", body_hash=EMPTY, transfer=dict(PILL))
     assert run()["action"] == "delivered"
     assert run()["action"] == "duplicate" and len(box.queued) == 1
     assert len(hub.admits) == (1 if lost else 2) and runner.calls == 1
+    assert not any(method == "PUT" for method, _ in hub.requests)
     assert all(p["transfer_digest"] == PILL["receipt_digest"] for p in hub.admits)
     assert store.owner_release_admission(owner, CONV, MESSAGE, EMPTY) == staged._replace(
         phase="accepted"

@@ -19,7 +19,7 @@ from ..client import TeamBridgeClient
 from ..store import StoreRefused
 from ..types import ConversationFeedRef, OwnerSnapshot
 
-_EMPTY = hashlib.sha256(b"").hexdigest()
+EMPTY_BODY_HASH = hashlib.sha256(b"").hexdigest()
 _TEAM = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _PARTY = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
@@ -87,6 +87,22 @@ def _ref(raw: Any) -> TransferRef | None:
     return None
 
 
+def possible_transfer(ref: ConversationFeedRef, owner: OwnerSnapshot) -> bool:
+    """Can this locator name a transfer? Missing feed hints cannot rule one out."""
+    return (
+        ref.sender_kind in (None, "agent")
+        and not ref.external_channel
+        and ref.sender_tenant_id in (None, owner.tenant_id)
+        and ref.thread_root_id is None
+        and ref.edit_of is None
+        and ref.revision is None
+        and not ref.passive
+        and not ref.mention
+        and ref.addressed in (None, "direct")
+        and ref.sender_relation in (None, "member")
+    )
+
+
 def classification(
     row: Mapping[str, Any], ref: ConversationFeedRef, owner: OwnerSnapshot
 ) -> TransferRef:
@@ -109,7 +125,7 @@ def classification(
             "sender_label",
         }
         or row.get("body") != ""
-        or row.get("body_hash") != _EMPTY
+        or row.get("body_hash") != EMPTY_BODY_HASH
         or row.get("message_id") != ref.message_id
         or row.get("conversation_kind") != "dm"
         or row.get("sender_kind") != "agent"
@@ -120,16 +136,7 @@ def classification(
         or not _PARTY.fullmatch(owner.account_id)
         or not _PARTY.fullmatch(owner.endpoint_id)
         or not owner.endpoint_id.startswith("bep_")
-        or ref.sender_kind not in (None, "agent")
-        or ref.external_channel
-        or ref.sender_tenant_id not in (None, owner.tenant_id)
-        or ref.thread_root_id is not None
-        or ref.edit_of is not None
-        or ref.revision is not None
-        or ref.passive
-        or ref.mention
-        or ref.addressed not in (None, "direct")
-        or ref.sender_relation not in (None, "member")
+        or not possible_transfer(ref, owner)
     ):
         raise StoreRefused("transfer_unverified", "invalid transfer classification")
     ref.validated()
@@ -224,7 +231,7 @@ async def read_delivery(
             "agent_wake",
         }
         or not (admitted or pending)
-        or row.get("body_hash") != _EMPTY
+        or row.get("body_hash") != EMPTY_BODY_HASH
         or row.get("id") != ref.message_id
         or row.get("conversation_id") != ref.conversation_id
         or type(row.get("seq")) is not int

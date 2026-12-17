@@ -2695,6 +2695,24 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _presentation_page(page: dict[str, Any]) -> dict[str, Any]:
+    """Remove connector-only metadata before desktop, transcript or model copies.
+
+    A transfer can itself be the root of an otherwise ordinary thread. Apply the
+    same rule to all rows, including shared and owner-audit projections.
+    """
+    root = page.get("root")
+    if isinstance(root, dict):
+        root.pop("transfer", None)
+    for field in ("messages", "replies"):
+        rows = page.get(field)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    row.pop("transfer", None)
+    return page
+
+
 def _envelope_result(response: httpx.Response, *, strict: bool = False) -> dict[str, Any]:
     """The ``result`` object from the house ``{msg, result}`` envelope.
 
@@ -6034,13 +6052,7 @@ class TeamBridgeClient:
             expected_account_id=_transfer_account,
             strict_response=_transfer_account is not None,
         )
-        # This method also serves desktop and agent history verbatim. Never let a
-        # new server's additive sibling escape through an older presentation path.
-        if _transfer_account is None and isinstance(page.get("messages"), list):
-            for row in page["messages"]:
-                if isinstance(row, dict):
-                    row.pop("transfer", None)
-        return page
+        return page if _transfer_account is not None else _presentation_page(page)
 
     async def conversation_send(
         self,
@@ -6182,7 +6194,7 @@ class TeamBridgeClient:
         )
         if endpoint_id:
             params["endpoint_id"] = endpoint_id
-        return await self._send(
+        page = await self._send(
             "GET",
             f"/messaging/conversations/{conversation_id}/messages/{message_id}/replies",
             params=params or None,
@@ -6190,6 +6202,7 @@ class TeamBridgeClient:
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
         )
+        return _presentation_page(page)
 
     # -- chief-of-staff read grant ---------------------------------------------
     #
@@ -6306,9 +6319,10 @@ class TeamBridgeClient:
         path = f"/messaging/conversations/{conversation_id}/cos-read/messages"
         if thread_root_id:
             path = f"{path}/{thread_root_id}/replies"
-        return await self._send(
+        page = await self._send(
             "GET", path, params=params, access=access, expected_account_id=expected_account_id
         )
+        return _presentation_page(page)
 
     # -- owner audit (HUMAN-ONLY) --------------------------------------------
     #
@@ -6398,12 +6412,13 @@ class TeamBridgeClient:
         if after_seq is not None:
             params["after_seq"] = int(after_seq)
         with _owner_audit_scope():
-            return await self._send(
+            page = await self._send(
                 "GET",
                 f"{_OWNER_AUDIT_HUB_PATH}/{conversation_id}/messages",
                 params=params or None,
                 expected_account_id=expected_account_id,
             )
+        return _presentation_page(page)
 
     async def owner_audit_replies(
         self,
@@ -6437,12 +6452,13 @@ class TeamBridgeClient:
             )
         )
         with _owner_audit_scope():
-            return await self._send(
+            page = await self._send(
                 "GET",
                 f"{_OWNER_AUDIT_HUB_PATH}/{conversation_id}/messages/{message_id}/replies",
                 params=params or None,
                 expected_account_id=expected_account_id,
             )
+        return _presentation_page(page)
 
     async def owner_audit_attachment(
         self,
