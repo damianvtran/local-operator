@@ -168,7 +168,15 @@ def test_together_discovery_parses_array_chat_filter_and_per_million_pricing() -
             "type": "chat",
             "display_name": "DeepSeek V4.1 Flash 1214",
             "context_length": 1_048_576,
-            "pricing": {"hourly": 0, "input": 0.24, "output": 0.96, "base": 0, "finetune": 0},
+            "pricing": {
+                "hourly": 0,
+                "input": 0.24,
+                "output": 0.96,
+                "cached_input": "N/A",
+                "cache_read": 0.0048,
+                "base": 0,
+                "finetune": 0,
+            },
         },
         {
             "id": "togethercomputer/m2-bert-80M-32k-retrieval",
@@ -180,6 +188,11 @@ def test_together_discovery_parses_array_chat_filter_and_per_million_pricing() -
             "id": "black-forest-labs/FLUX.1-schnell",
             "type": "image",
             "pricing": {"input": 0.0, "output": 0.0},
+        },
+        {
+            "id": "vendor/malformed-type-model",
+            "type": 42,
+            "pricing": {"input": 0.1, "output": 0.2},
         },
     ]
 
@@ -203,9 +216,11 @@ def test_together_discovery_parses_array_chat_filter_and_per_million_pricing() -
     assert rows is not None
     assert [row.id for row in rows] == [TOGETHER_FLASH_1214]
     assert rows[0].context_window == 1_048_576
-    # Together quotes per-1M pricing directly (must not be multiplied by 1_000_000).
+    # Together quotes per-1M pricing directly (must not be multiplied by 1_000_000),
+    # and a non-numeric cached_input safely falls back to cache_read.
     assert rows[0].input_price == pytest.approx(0.24)
     assert rows[0].output_price == pytest.approx(0.96)
+    assert rows[0].cache_read_price == pytest.approx(0.0048)
 
 
 # ---------------------------------------------------------------------------

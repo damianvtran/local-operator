@@ -1147,9 +1147,11 @@ def _row_from_openai_entry(
         output_price = _positive_float(pricing.get("output")) or _per_million(
             pricing.get("completion")
         )
-        cache_read_price = _positive_float(
-            pricing.get("cached_input") or pricing.get("cache_read")
-        ) or _per_million(pricing.get("input_cache_read"))
+        cache_read_price = (
+            _positive_float(pricing.get("cached_input"))
+            or _positive_float(pricing.get("cache_read"))
+            or _per_million(pricing.get("input_cache_read"))
+        )
     else:
         input_price = _per_million(pricing.get("prompt"))
         output_price = _per_million(pricing.get("completion"))
@@ -1464,12 +1466,13 @@ def _fetch_openai_compat(ctx: _FetchContext) -> list[DiscoveredModel] | None:
     if ctx.provider_id == "together":
         # Together's /v1/models mixes chat, embedding, image, rerank, audio,
         # moderation, and raw completion ("language") models in one array. Keep
-        # explicit "chat" entries (and entries that omit "type" for stub safety).
+        # explicit "chat" entries (and entries that omit or leave "type" blank
+        # for stub safety), while rejecting non-string type fields.
         entries = [
             entry
             for entry in entries
-            if not _first_str(entry.get("type"))
-            or _first_str(entry.get("type")).casefold() == "chat"
+            if (raw_type := entry.get("type")) is None
+            or (isinstance(raw_type, str) and raw_type.strip().casefold() in ("", "chat"))
         ]
     # The provider is threaded in because the ROUTER-id fallback in
     # ``_is_meta_route`` is only valid for an aggregator: this same parser

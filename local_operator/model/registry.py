@@ -2307,7 +2307,7 @@ together_models: Dict[str, ModelInfo] = {
     ),
     "deepseek-ai/DeepSeek-V4.1-Flash": ModelInfo(
         id="deepseek-ai/DeepSeek-V4.1-Flash",
-        name="DeepSeek V4.1 Flash",
+        name="DeepSeek V4.1 Flash (Together)",
         max_tokens=384_000,
         context_window=1_048_576,
         supports_images=True,
