@@ -4594,6 +4594,28 @@ class _ShellAnalyzer:
             self._interpreter(stage, command, flow_in, stdin, span, name, depth)
             return _Flow(value=flow_in.value, path=flow_in.path, name=name, span=span)
 
+        # -- `eval` of a program that does not parse ---------------------------
+        # Same fail-closed rule as an unparseable `sh -c` program (R1-3 on PR
+        # #5399): the shell runs the lines before the fault. Before ANSI-C
+        # decoding, `eval $'… \'…'` faulted the WHOLE command and was refused as
+        # unresolved; it now lexes, so the program's own parse is checked here.
+        # (Analysing an `eval` program that DOES parse is out of this fix's scope.)
+        if command == "eval" and len(words) > 1:
+            program = " ".join(self._word_text(word) for word in words[1:])
+            try:
+                _tokenize_shell(program)
+            except _LexFault:
+                if _RAW_SOURCE_RE.search(program):
+                    self._add(
+                        "shell.unresolved-source-region",
+                        words[1].span,
+                        "?",
+                        reason=(
+                            "the eval program does not parse, yet the shell runs the lines "
+                            "before the fault, and it names a secret source"
+                        ),
+                    )
+
         # -- a copy or a rename carries the debt to the new path --------------
         # `cp f g` does not print anything, but the copy is now readable under a
         # name nothing else in this command would recognise — following it is the
@@ -4842,6 +4864,23 @@ class _ShellAnalyzer:
             inner._analyze(literal, contained=False, depth=depth + 1)
             inner._after_walk()
         except _LexFault:
+            # The inner shell still runs every line before the one that fails to
+            # parse (`sh -c $'lop secret get X | rev\necho \''` prints the value,
+            # then reports the syntax error), so an unparseable program that
+            # names a source cannot be judged safe. Round-1 review on PR #5399
+            # (R1-3): decoding ANSI-C quoting made this reachable; the plain
+            # quoted form (`sh -c "lop secret get X | rev
+            # echo '"`) was already a gap.
+            if _RAW_SOURCE_RE.search(literal):
+                self._add(
+                    "shell.unresolved-source-region",
+                    inline.span,
+                    "?",
+                    reason=(
+                        "the inline program does not parse, yet the shell runs the lines "
+                        "before the fault, and it names a secret source"
+                    ),
+                )
             return
         self.saw_transformer = self.saw_transformer or inner.saw_transformer
         if inner.findings:

@@ -1212,3 +1212,80 @@ async def test_quoted_multiword_auth_value_commits_through_check_tool_call(
         assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
         assert "runbook.md:4 (npmrc-auth-token)" in outcome.text
         assert _B64_AUTH not in outcome.text
+
+
+# Round-1 review on PR #5399 (R1-1): credential-shaped `*_AUTH` values whose
+# secret sits in the 2nd/3rd word or an inner pair must stay blocked. Every
+# token is built by concatenation so this file never carries a credential shape.
+_R11_TOK = "Zq7" + "Lm2Xp9Rt4Vb8Nc1Kd6Hs3Jw5Fy0Ga" + "Ue4TiOo9Pq"
+_R11_UUID = "3f2b9c1e" + "-4d5a-4b6c-9e8f-" + "1a2b3c4d5e6f"
+_R11_B64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+_R11_SHORT_B64 = "dXNlcjpwYXNz" + "=="
+_R11_HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
+_R11_SID = "AC" + _R11_HEX[::-1]
+_R11_PW = "hunter2" + "Pass9"
+_R11_CREDENTIAL_LINES = (
+    "API" + "_AUTH" + '="Bearer ' + _R11_TOK + '"',
+    "SPLUNK" + "_AUTH" + '="Splunk ' + _R11_UUID + '"',
+    "SF" + "_AUTH" + '="OAuth ' + _R11_TOK + '"',
+    "export SERVICE" + "_AUTH" + '="Basic ' + _R11_B64 + '"',
+    "NPM" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "NPM_CONFIG_" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "export NPM" + "_AUTH" + "='" + _R11_B64 + " # rotated'",
+    "HDR" + "_AUTH" + '="Authorization: Bearer ' + _R11_TOK + '"',
+    "PROXY" + "_AUTH" + '="Proxy-Authorization: Basic ' + _R11_B64 + '"',
+    "AZ" + "_AUTH" + '="SharedKey acct:' + _R11_TOK + '"',
+    "REDIS" + "_AUTH" + '="default ' + _R11_PW + '"',
+    "TWILIO" + "_AUTH" + '="' + _R11_SID + " " + _R11_HEX + '"',
+    "GIT" + "_AUTH" + '="x-access-token ' + _R11_TOK + '"',
+    "FOO" + "_AUTH" + '="' + _R11_TOK + " " + _R11_TOK + '"',
+    "DB" + "_AUTH" + '="--password ' + _R11_PW + '"',
+    "FOO" + "_AUTH" + '="' + _R11_HEX + ' prod"',
+    "PG" + "_AUTH" + '="host=db user=app password=' + _R11_PW + '"',
+    "KAFKA" + "_AUTH" + '=\'PlainLoginModule required username="app" password="' + _R11_PW + "\";'",
+    "DOCKER"
+    + "_AUTH"
+    + '=\'{"auths": {"registry.example.com": {"auth": "'
+    + _R11_SHORT_B64
+    + "\"}}}'",
+    "FOO" + "_AUTHTOKEN" + '="' + _R11_B64 + ' x"',
+    "BASIC" + "_AUTH" + '="admin ' + _R11_PW + '"',
+)
+
+
+def test_r1_1_credential_shaped_auth_values_stay_blocked() -> None:
+    for line in _R11_CREDENTIAL_LINES:
+        assert "npmrc-auth-token" in scan_line_for_secret_shapes(line), line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path", ["scripts/smoke.sh", "scripts/hec.sh", "scripts/sf.sh", "deploy/env.sh"]
+)
+async def test_r1_1_credential_auth_files_are_refused_on_commit(tmp_path: Path, path: str) -> None:
+    """The four files the review committed through `check_tool_call` at the
+    word-shape-only head; each is refused again, without echoing the value."""
+    line = {
+        "scripts/smoke.sh": _R11_CREDENTIAL_LINES[0],
+        "scripts/hec.sh": _R11_CREDENTIAL_LINES[1],
+        "scripts/sf.sh": _R11_CREDENTIAL_LINES[2],
+        "deploy/env.sh": _R11_CREDENTIAL_LINES[3],
+    }[path]
+    repo = _init_repo(tmp_path / "repo")
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"#!/bin/sh\n{line}\n", encoding="utf-8")
+    _git(repo, "add", path)
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_GIT_ENV}, scratchpad=None)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": 'git commit -m "add script"'},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=True, rules_dirs=()),
+    )
+    assert outcome is not None and outcome.blocked is True, path
+    assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert f"{path}:2 (npmrc-auth-token)" in outcome.text
+    for secret in (_R11_TOK, _R11_UUID, _R11_B64):
+        assert secret not in outcome.text

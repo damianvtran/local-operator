@@ -961,19 +961,29 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
 
 
 #: Shell long options that consume the following word (``bash --rcfile FILE``).
-_SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file"})
+#: zsh ``--emulate sh`` takes a value too (round-1 review on PR #5399, M2).
+_SHELL_LONG_VALUE_OPTS = frozenset({"--rcfile", "--init-file", "--emulate"})
 
 
 def _shell_c_script_index(args: Sequence[str]) -> int | None:
-    """Index of the ``-c`` script operand in a shell's argv, or ``None``.
+    """Index of the ``-c`` script operand in a shell's argv, or ``None``."""
+    operand_idx, saw_c = _shell_operand_index(args)
+    return operand_idx if saw_c else None
+
+
+def _shell_operand_index(args: Sequence[str]) -> tuple[int | None, bool]:
+    """``(first operand index or None, saw -c)`` for a shell's argv.
+
+    The first operand is the ``-c`` script, or the script path without ``-c``.
 
     Mirrors how ``bash``/``sh``/``zsh``/``dash`` read their invocation: ``-c`` is
     only a FLAG, and the script is the first non-option operand after ALL options
     (round-2 review on PR #5394, comment 7793053089). So ``sh -c -- 'x'``,
     ``sh -c - 'x'``, ``bash -c -x 'x'``, ``bash -ec 'x'`` and ``bash -O extglob -c
     'x'`` all run ``x``; treating the word right after ``-c`` as the script made
-    ``--`` the "script" and skipped analysis entirely. ``-o``/``+o``/``-O``/``+O``
-    consume one value per letter in a cluster; ``--``/``-`` end option parsing.
+    ``--`` the "script" and skipped analysis entirely. An ``o``/``O`` takes the
+    rest of its word as the value, or the next word when it ends the cluster;
+    ``--``/``-`` end option parsing.
     """
     idx = 0
     n = len(args)
@@ -988,14 +998,25 @@ def _shell_c_script_index(args: Sequence[str]) -> int | None:
             continue
         if len(arg) > 1 and arg[0] in "-+":
             flags = arg[1:]
-            if arg[0] == "-" and "c" in flags:
-                saw_c = True
-            idx += 1 + sum(1 for ch in flags if ch in "oO")
+            consumed = 0
+            for fidx, ch in enumerate(flags):
+                if ch in "oO":
+                    # zsh/ksh read `-oerrexit` as `-o errexit`: the rest of the
+                    # word is the value (so a `c` inside it is no flag), and only
+                    # a trailing `o`/`O` takes the next word (round-1 review on
+                    # PR #5399, R1-2: counting every `o` made `-oerrexit` swallow
+                    # `-c`, and the script was never analysed). bash rejects the
+                    # attached form outright, so reading it this way only matters
+                    # for shells that then run the script.
+                    if fidx + 1 == len(flags):
+                        consumed += 1
+                    break
+                if ch == "c" and arg[0] == "-":
+                    saw_c = True
+            idx += 1 + consumed
             continue
         break
-    if not saw_c or idx >= n:
-        return None
-    return idx
+    return (idx if idx < n else None), saw_c
 
 
 def _extract_shell_c_invocation(
@@ -1118,6 +1139,91 @@ def _extract_inline_interpreter_code(command: str, args: Sequence[str]) -> tuple
 _INLINE_CODE_INTERPRETERS = frozenset({"python", "python3", "node", "nodejs", "ruby", "perl"})
 
 
+#: Interpreter options whose value is the NEXT word when not attached. Unknown
+#: options are read as flags, which can only end the checked region LATER (a
+#: value mistaken for the script path is checked like the script path).
+_NODE_VALUE_OPTS = frozenset(
+    {
+        "-e",
+        "--eval",
+        "-p",
+        "--print",
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "--input-type",
+        "--title",
+        "--env-file",
+        "--inspect-port",
+    }
+)
+#: Per-letter grammar of short-option clusters: ``value`` letters take the rest
+#: of the word or (when last) the next word; ``attached`` letters take only the
+#: rest of the word; ``terminal`` letters (python ``-c``/``-m``) end option
+#: parsing at their value.
+_CLUSTER_GRAMMAR: dict[str, tuple[str, str, str]] = {
+    "python": ("WX", "", "cm"),
+    "ruby": ("eIrCE", "xFiK0TW", ""),
+    "perl": ("eE", "iIlMmxC0dDF", ""),
+    "node": ("eprC", "", ""),
+}
+
+
+def _interpreter_region_end(command: str, args: Sequence[str]) -> int | None:
+    """Last argv index the interpreter itself reads as options, code or the script.
+
+    Round-1 review on PR #5399 (R1-4): ``xargs python3 migrate.py --env "$ENV"``
+    was refused because the whole argv was checked when no ``-c``/``-e`` was
+    present. Options stop at the first non-option operand (the script path, or
+    python's ``-c`` code / ``-m`` module), and everything after it is the
+    program's own argv: data, like the operands after an ``sh -c`` script. The
+    region still covers the script word itself, so ``python3 "$SCRIPT"`` and
+    ``sh "$@"`` stay refused. Returns ``None`` when every word is an option.
+    """
+    if command in _SHELL_INTERPRETERS:
+        return _shell_operand_index(args)[0]
+    family = (
+        "python"
+        if command in ("python", "python3") or _VERSIONED_PYTHON_RE.fullmatch(command)
+        else "node" if command in ("node", "nodejs") else command
+    )
+    value_letters, attached_letters, terminal_letters = _CLUSTER_GRAMMAR.get(family, ("", "", ""))
+    idx = 0
+    n = len(args)
+    while idx < n:
+        arg = args[idx].strip()
+        if arg == "--":
+            return idx + 1 if idx + 1 < n else None
+        if arg == "-" or not arg.startswith("-"):
+            return idx
+        if arg.startswith("--"):
+            takes_value = family == "node" and arg in _NODE_VALUE_OPTS
+            if family == "python" and arg == "--check-hash-based-pycs":
+                takes_value = True
+            idx += 2 if takes_value else 1
+            continue
+        if family == "node" and arg in _NODE_VALUE_OPTS:
+            idx += 2
+            continue
+        flags = arg[1:]
+        step = 1
+        for fidx, ch in enumerate(flags):
+            last = fidx + 1 == len(flags)
+            if ch in terminal_letters:
+                return idx if not last else (idx + 1 if idx + 1 < n else idx)
+            if ch in value_letters:
+                step = 2 if last else 1
+                break
+            if ch in attached_letters:
+                break
+        idx += step
+    return None
+
+
 def _inline_code_region_end(command: str, args: Sequence[str]) -> int | None:
     """Index of the last word contributing inline code, or ``None`` when there is none.
 
@@ -1177,6 +1283,7 @@ def _is_grep_credential_filter(args: Sequence[str]) -> bool:
 #: GNU ``env`` long options; GNU ``getopt_long`` accepts any unambiguous prefix
 #: (``--un HOME`` is ``--unset HOME``, ``--s 'cmd'`` is ``--split-string``).
 _ENV_LONG_OPTS = (
+    "argv0",
     "ignore-environment",
     "null",
     "unset",
@@ -1191,10 +1298,12 @@ _ENV_LONG_OPTS = (
     "version",
 )
 #: Long options whose value may be the NEXT word (mandatory argument).
-_ENV_LONG_VALUE_OPTS = frozenset({"unset", "chdir", "split-string"})
+_ENV_LONG_VALUE_OPTS = frozenset({"argv0", "unset", "chdir", "split-string"})
 #: Short options taking a value, attached (``-uHOME``) or as the next word: GNU
-#: ``-u``/``-C``/``-S`` and BSD ``-u``/``-C``/``-P``/``-S`` (`env` usage on macOS).
-_ENV_SHORT_VALUE_FLAGS = frozenset("uCPS")
+#: ``-a``/``-u``/``-C``/``-S`` and BSD ``-u``/``-C``/``-P``/``-S`` (`env` usage on
+#: macOS). GNU ``-a``/``--argv0`` (coreutils 9.x) was missing, so ``env -a x
+#: VAR={}`` took ``x`` as the utility (round-1 review on PR #5399, M1).
+_ENV_SHORT_VALUE_FLAGS = frozenset("auCPS")
 
 
 @dataclass(frozen=True)
@@ -2115,13 +2224,19 @@ class _Analyzer:
         """
         if xargs_arg_taint is None or xargs_arg_taint.kind == "bare-env":
             return False
-        region_end: int | None
-        if command in _SHELL_INTERPRETERS:
-            region_end = _shell_c_script_index(arg_texts)
-        elif command in _INLINE_CODE_INTERPRETERS or _VERSIONED_PYTHON_RE.fullmatch(command):
-            region_end = _inline_code_region_end(command, arg_texts)
-        else:
+        if not (
+            command in _SHELL_INTERPRETERS
+            or command in _INLINE_CODE_INTERPRETERS
+            or _VERSIONED_PYTHON_RE.fullmatch(command)
+        ):
             return False
+        region_end = _interpreter_region_end(command, arg_texts)
+        if command not in _SHELL_INTERPRETERS and region_end is not None:
+            # With `-e`/`-p` code before it, node/ruby/perl read the first operand
+            # as the program's argv, not as a script: stop just before it.
+            code_end = _inline_code_region_end(command, arg_texts)
+            if code_end is not None and code_end < region_end:
+                region_end -= 1
         region = arg_words if region_end is None else arg_words[: region_end + 1]
         if not any(_word_has_outer_expansion(word) for word in region):
             return False
