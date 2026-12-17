@@ -804,6 +804,30 @@ class _OpContext:
         )
         return self.params.cursor_scope or inherited
 
+    def clear_bound_lease(self) -> None:
+        # An in-flight read can outlive a release and reacquisition. Only retire
+        # its original binding, never the replacement or the worker assignment.
+        if self.worker_record is not None:
+            if self.worker_record.lease is self.lease:
+                self.worker_record.lease = None
+        elif self.controller.direct_lease is self.lease:
+            self.controller.direct_lease = None
+
+    def handle_lease_error(self, code: str) -> None:
+        if code == ErrorCode.LEASE_EXPIRED.value:
+            # Only an RPC carrying the bound ID can establish its expiry.
+            if self.params.op in ("apps", "observe", "ground", "act", "batch", "lease_release"):
+                self.clear_bound_lease()
+        elif code == ErrorCode.USER_INTERRUPTED.value:
+            # Physical input is a stop signal, not permission to reacquire.
+            if self.worker_record is not None:
+                self.worker_record.state = "interrupted"
+                self.worker_record.last_error = code
+                self.worker_record.lease = None
+            else:
+                self.controller.direct_lease = None
+                self.controller.direct_interrupted = True
+
     def bind_lease(self) -> ToolResult | None:
         """Resolve omitted fields without allowing an action to redefine its authority."""
         params, worker, lease = self.params, self.worker_record, self.lease
@@ -1182,8 +1206,8 @@ async def _resolve_post_diff(
     rpc_target: Target,
     base_observation_id: str,
     cursor_intent: str | None,
-) -> tuple[str | None, dict[str, Any] | None]:
-    """Resolve and cache a compact post-action AX diff when ``return_diff=True``."""
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """Resolve the optional AX diff separately from the confirmed mutation."""
     post_obs = inline_obs
     if post_obs is None:
         try:
@@ -1202,24 +1226,55 @@ async def _resolve_post_diff(
                 lease_id=oc.effective_lease_id,
                 cursor_scope=oc.cursor_scope,
             )
-        except Exception as exc:  # noqa: BLE001 - diff is optional, human interruption isn't
-            if isinstance(exc, ComputerHostError) and exc.code == ErrorCode.USER_INTERRUPTED.value:
-                raise
+        except Exception as exc:  # noqa: BLE001 - diff is optional, lease signals aren't
+            if isinstance(exc, ComputerHostError) and exc.code in (
+                ErrorCode.USER_INTERRUPTED.value,
+                ErrorCode.LEASE_EXPIRED.value,
+            ):
+                oc.handle_lease_error(exc.code)
+                return None, None, exc.code
             logger.debug("post-action ax_diff observe skipped/failed", exc_info=True)
-            return None, None
+            return None, None, None
 
     if (
         _check_returned_observation_policy(oc, post_obs, requested_app_id=rpc_target.app_id)
         is not None
     ):
-        return None, None
+        return None, None, None
 
     _cache_merged_observation(oc.controller, post_obs, fallback_base_id=base_observation_id)
     post_clean = _strip_frame_b64(post_obs.model_dump(mode="json"))
     lines = [f"Post-action observation {post_obs.observation_id} (mode={post_obs.mode})"]
     if post_obs.tree is not None:
         lines.append(format_ax_tree(post_obs.tree, max_lines=oc.params.line_budget or 120))
-    return "\n".join(lines), post_clean
+    return "\n".join(lines), post_clean, None
+
+
+def _mutation_result(
+    oc: _OpContext,
+    text_parts: list[str],
+    receipt: dict[str, Any],
+    post_error: str | None,
+    *,
+    is_error: bool = False,
+) -> ToolResult:
+    # Log the read failure *after* the mutation step. A top-level failure here
+    # would hide the receipt and invite a duplicate action on resume.
+    if post_error is not None:
+        message = f"Post-action observation failed ({post_error})."
+        if post_error == ErrorCode.USER_INTERRUPTED.value:
+            message += " Stop until fresh instruction."
+        text_parts.append(message)
+        receipt["post_observation_error"] = {"code": post_error}
+        oc.record_event(
+            "host_error",
+            target_app=oc.params.app_id,
+            summary=message,
+            data={"code": post_error, "operation": "post_observation"},
+        )
+    return _ok_result(
+        content=[TextContent(text="\n".join(text_parts))], details=receipt, is_error=is_error
+    )
 
 
 #: Hard upper bound on cached screenshot artifact bytes read from disk (32 MiB).
@@ -1705,8 +1760,9 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         f"in {receipt.elapsed_ms:.1f}ms{detail_suffix}"
     ]
 
+    post_error = None
     if params.return_diff and receipt.ok:
-        diff_text, post_clean = await _resolve_post_diff(
+        diff_text, post_clean, post_error = await _resolve_post_diff(
             oc,
             inline_obs=receipt.post_observation,
             cursor_intent=cursor_intent,
@@ -1732,11 +1788,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             "receipt": receipt_dump,
         },
     )
-    return _ok_result(
-        content=[TextContent(text="\n".join(text_parts))],
-        details=receipt_dump,
-        is_error=not receipt.ok,
-    )
+    return _mutation_result(oc, text_parts, receipt_dump, post_error, is_error=not receipt.ok)
 
 
 async def _op_batch(oc: _OpContext) -> ToolResult:
@@ -1865,6 +1917,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
     completed = int(result.get("completed", len(parsed_actions)))
     text_parts = [f"Batch completed {completed}/{len(parsed_actions)} action(s)."]
 
+    post_error = None
     if params.return_diff and result.get("failed_index") is None and batch_obs_id:
         raw_post = result.get("post_observation")
         inline_post: Observation | None = None
@@ -1873,7 +1926,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
                 inline_post = Observation.model_validate(raw_post)
             except ValidationError:
                 inline_post = None
-        diff_text, post_clean = await _resolve_post_diff(
+        diff_text, post_clean, post_error = await _resolve_post_diff(
             oc,
             inline_obs=inline_post,
             cursor_intent=cursor_intent,
@@ -1896,10 +1949,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             "remaining": result.get("remaining", 0),
         },
     )
-    return _ok_result(
-        content=[TextContent(text="\n".join(text_parts))],
-        details=result,
-    )
+    return _mutation_result(oc, text_parts, result, post_error)
 
 
 async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
@@ -1958,10 +2008,7 @@ async def _op_lease_release(oc: _OpContext) -> ToolResult:
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
     )
-    if oc.worker_record is not None:
-        oc.worker_record.lease = None
-    else:
-        oc.controller.direct_lease = None
+    oc.clear_bound_lease()
     oc.record_event(
         "lease_released",
         summary=f"Released lease {oc.effective_lease_id or 'active'}",
@@ -2293,10 +2340,15 @@ def build_computer_tool(
             if worker_record and params.op in ("lease_acquire", "lease_release"):
                 # Pause/cancel must see a lease even while its preflight was in flight.
                 async with worker_record._lease_lock:
-                    if worker_record.lease is not lease or worker_record.state not in (
-                        "starting",
-                        "running",
-                    ):
+                    # Missing permissions must not strand exclusive control. The
+                    # owner may give it back, never take a new lease while waiting.
+                    active = worker_record.state in ("starting", "running")
+                    yielding = (
+                        worker_record.state == "waiting_approval"
+                        and params.op == "lease_release"
+                        and lease is not None
+                    )
+                    if worker_record.lease is not lease or not (active or yielding):
                         return _error_result(ErrorCode.POLICY_DENIED.value, "Worker lease changed.")
                     return await handler(oc)
             return await handler(oc)
@@ -2307,14 +2359,7 @@ def build_computer_tool(
                 summary=f"{exc.code}: {exc.message}",
                 data={"code": exc.code, "details": exc.details},
             )
-            if exc.code == ErrorCode.USER_INTERRUPTED.value:
-                if worker_record is not None:
-                    worker_record.state = "interrupted"
-                    worker_record.lease = None
-                else:
-                    # No stale ID or presentation should outlive a human revocation.
-                    controller.direct_lease = None
-                    controller.direct_interrupted = True
+            oc.handle_lease_error(exc.code)
             handoff: dict[str, Any] | None = None
             worker_app_id = (
                 worker_record.target.app_id

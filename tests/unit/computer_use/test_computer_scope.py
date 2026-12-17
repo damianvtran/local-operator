@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from local_operator.computer_use.backend import ComputerHostError
 from local_operator.computer_use.tool import build_computer_tool
 from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
@@ -30,9 +31,21 @@ class _Host(MockComputerHostServer):
     platform = "darwin"
     background_ax = True
     bad_echo: dict[str, Any] | None = None
+    expired_id: str | None = None
+
+    def expire(self) -> None:
+        assert self.active_lease
+        self.expired_id = self.active_lease["lease_id"]
+        self.active_lease = None
 
     def _dispatch(self, path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        # The companion validates even a release against the retired ID.
+        if self.expired_id and env.get("lease_id") == self.expired_id:
+            return self._err(409, env["request_id"], "lease_expired", "expired")
         code, payload = super()._dispatch(path, env)
+        if path == "/observe" and code == 409:
+            if payload["error"]["code"] in ("lease_expired", "user_interrupted"):
+                self.active_lease = None
         if path == "/status":
             payload["result"]["platform"] = self.platform
             if self.background_ax:
@@ -215,6 +228,26 @@ async def test_background_requires_capability_and_verified_echo_no_downgrade(rig
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["input", "background"])
+@pytest.mark.parametrize("op", ["observe", "lease_release"])
+async def test_expiry_requires_deliberate_reacquisition(rig, mode, op):
+    host, controller, tool = rig
+    await _call(tool, "lease_acquire", **WINDOW, lease_mode=mode, cursor_scope="desktop")
+    host.next_observe_error = (409, "desktop_busy", "not expired", {})
+    await _call(tool, "observe", **WINDOW, error="desktop_busy")
+    assert controller.direct_lease_id == host.active_lease["lease_id"]
+    host.expire()
+    before = len(host.requests)
+    await _call(tool, op, **WINDOW, error="lease_expired")
+    assert len(host.requests) == before + 1 and controller.direct_lease is None
+    await _call(tool, "observe", **WINDOW)
+    assert host.scopes[-1] == ("/observe", None)
+    await _call(tool, "lease_acquire", **WINDOW, lease_mode=mode)
+    assert host.active_lease["mode"] == mode
+    assert host.active_lease["lease_id"] == controller.direct_lease_id != host.expired_id
+
+
+@pytest.mark.asyncio
 async def test_interrupted_direct_lease_does_not_resume_or_reuse_desktop_scope(rig):
     host, controller, tool = rig
     await _call(tool, "lease_acquire", **WINDOW, cursor_scope="desktop")
@@ -231,23 +264,126 @@ async def test_interrupted_direct_lease_does_not_resume_or_reuse_desktop_scope(r
     assert host.scopes[-1] == ("/lease", None)
 
 
-@pytest.mark.asyncio
-async def test_single_window_worker_cannot_escape_on_release_pause_or_interrupt(rig):
-    host, controller, tool = rig
-    ready = asyncio.Event()
-    child_tools: list[AgentTool] = []
+async def _start_worker(controller, **params):
+    ready = asyncio.get_running_loop().create_future()
 
     async def run(record: ComputerUseWorkerRecord, child: AgentTool) -> None:
-        child_tools.append(child)
-        ready.set()
+        ready.set_result((record, child))
         await asyncio.Event().wait()
 
     controller._runner_factory = run
     parent = build_computer_tool(None, allowed_app_ids=[APP, OTHER], controller_override=controller)
     assert parent is not None
-    start = await _call(parent, "worker_start", goal="Inspect fixture", app_id=APP)
-    await ready.wait()
-    child = child_tools[0]
+    start = await _call(parent, "worker_start", goal="Inspect fixture", app_id=APP, **params)
+    record, child = await ready
+    return start, record, child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_mode", [False, True])
+async def test_late_expiry_does_not_clear_replacement_lease(rig, monkeypatch, worker_mode):
+    host, controller, tool = rig
+    worker = None
+    if worker_mode:
+        _, worker, tool = await _start_worker(controller)
+    await _call(tool, "lease_acquire", **WINDOW)
+    host.expire()
+    observe = controller.client.observe
+
+    async def delayed_response(**kwargs):
+        try:
+            return await observe(**kwargs)
+        except ComputerHostError:
+            # A second call learns the same expiry and explicitly reacquires
+            # before the first call's reply reaches the tool.
+            await _call(tool, "lease_release", error="lease_expired")
+            await _call(tool, "lease_acquire", **WINDOW)
+            raise
+
+    monkeypatch.setattr(controller.client, "observe", delayed_response)
+    await _call(tool, "observe", **WINDOW, error="lease_expired")
+    current = worker.lease_id if worker else controller.direct_lease_id
+    assert current == host.active_lease["lease_id"] != host.expired_id
+
+
+@pytest.mark.asyncio
+async def test_expired_worker_retains_its_assignment(rig):
+    host, controller, _ = rig
+    _, worker, child = await _start_worker(controller)
+    await _call(child, "lease_acquire", **WINDOW)
+    host.expire()
+    await _call(child, "observe", **WINDOW, error="lease_expired")
+    assert worker.lease is None and worker.state == "running"
+    before = len(host.requests)
+    await _call(child, "lease_release", error="lease_required")
+    await _call(child, "lease_acquire", **WINDOW, lease_mode="input", error="policy_denied")
+    await _call(child, "lease_acquire", app_id=APP, window_id="w2", error="policy_denied")
+    assert len(host.requests) == before
+    await _call(child, "lease_acquire", **WINDOW)
+    assert host.active_lease["mode"] == "background" and host.active_lease["target"] == WINDOW
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["act", "batch"])
+@pytest.mark.parametrize("code", ["user_interrupted", "lease_expired"])
+async def test_follow_up_read_cannot_erase_worker_receipt(rig, op, code):
+    host, controller, _ = rig
+    _, worker, child = await _start_worker(controller)
+    await _call(child, "lease_acquire", **WINDOW)
+    await _call(child, "observe", **WINDOW)
+    host.next_observe_error = (409, code, "read stopped", {})
+    args = {"action": PRESS} if op == "act" else {"actions": [PRESS] * 3}
+    before = len(host.requests)
+    result = await child.execute(
+        "tc", {"op": op, **args, "return_diff": True}, None, None, ToolContext(session_id="s1")
+    )
+    assert not result.is_error, result.text
+    assert code in result.text and "Post-action observation" in result.text
+    assert result.details["post_observation"] is None
+    assert result.details["post_observation_error"]["code"] == code
+    events = controller.status(worker.worker_id)["trajectory"]["events"]
+    mutations = [e for e in events if e["event_type"] == op]
+    assert len(mutations) == 1 and worker.step_count == 2
+    assert [e["event_type"] for e in events[-2:]] == [op, "host_error"]
+    assert events[-1]["data"] == {"code": code, "operation": "post_observation"}
+    if op == "act":
+        assert result.details["ok"] and "succeeded" in result.text
+        assert mutations[0]["data"]["receipt"]["ok"]
+    else:
+        assert result.details["completed"] == len(result.details["receipts"]) == 3
+        assert mutations[0]["data"]["completed"] == 3 and "3/3" in result.text
+    assert worker.lease is None
+    assert host.scopes[before:] == [(f"/{op}", None), ("/observe", None)]
+    if code == "user_interrupted":
+        assert worker.state == "interrupted"
+        await _call(child, "lease_acquire", **WINDOW, error=code)
+        await _call(child, op, **args, error=code)
+        assert len(host.requests) == before + 2
+    else:
+        await _call(child, "lease_acquire", **WINDOW)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["input", "background"])
+async def test_waiting_worker_can_only_release_its_own_lease(rig, mode):
+    host, controller, _ = rig
+    _, worker, child = await _start_worker(controller, lease_mode=mode)
+    held = await _call(child, "lease_acquire", **WINDOW)
+    worker.state = "waiting_approval"
+    before = len(host.requests)
+    await _call(child, "lease_release", lease_id="foreign", error="policy_denied")
+    await _call(child, "lease_release")
+    assert worker.lease is None and host.active_lease is None
+    assert worker.state == "waiting_approval"
+    await _call(child, "lease_acquire", **WINDOW, error="policy_denied")
+    await _call(child, "lease_release", error="lease_required")
+    assert host.released_leases == [held["lease_id"]] and len(host.requests) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_single_window_worker_cannot_escape_on_release_pause_or_interrupt(rig):
+    host, controller, tool = rig
+    start, _, child = await _start_worker(controller)
     assert start["app_ids"] == [APP.lower()] and start["required_mode"] == "background"
     await _call(child, "lease_acquire", **WINDOW, lease_mode="input", error="policy_denied")
     await _call(child, "lease_acquire", **WINDOW, mode="stream", error="policy_denied")
