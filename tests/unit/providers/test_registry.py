@@ -548,6 +548,7 @@ def test_every_registry_brand_is_pinned() -> None:
         "xai": "xAI",
         "xai-oauth": "xAI",
         "deepseek": "DeepSeek",
+        "together": "Together AI",
         "zai": "Z.AI",
         "zai-oauth": "Z.AI",
         "google": "Google",

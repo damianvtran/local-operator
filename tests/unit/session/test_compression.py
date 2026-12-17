@@ -335,16 +335,59 @@ def _lock(config: Path, sid: str, directory: Path) -> None:
     assert compression.acquire_writer(directory)
 
 
+def _live_lease(config: Path, sid: str, directory: Path) -> None:
+    from local_operator import session_lease
+
+    lease = session_lease.acquire_session_lease(directory, pid=os.getpid())
+    assert lease is not None
+    # Remove the legacy .session.pid mirror so this case exercises the
+    # .execution-lease guard specifically (otherwise _claimed matches first).
+    mirror = directory / retention.LIVE_MARKER_NAME
+    if mirror.exists():
+        mirror.unlink()
+
+
+def _live_runtime(config: Path, sid: str, directory: Path) -> None:
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.types import SessionRecord
+
+    run_dir = registry.run_dir(config)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    record = SessionRecord(
+        pid=os.getpid(),
+        kind="tui",
+        session_id=sid,
+        conversation_name="live",
+        cwd=str(directory),
+        model_label="test/m",
+        control_port=0,
+        control_key="k" * 32,
+    )
+    (run_dir / f"{os.getpid()}.json").write_text(json.dumps(record.to_json()), encoding="utf-8")
+
+
+def _active_mesh_move(config: Path, sid: str, directory: Path) -> None:
+    from local_operator.network import move_queue
+
+    path = move_queue.record_path(config, sid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"session_id": sid, "phase": "copying"}), encoding="utf-8")
+
+
+def _restore_cooldown(config: Path, sid: str, directory: Path) -> None:
+    (directory / compression.COOLDOWN_SIDECAR_NAME).write_text(
+        json.dumps({"restored_at": time.time() - 60.0}), encoding="utf-8"
+    )
+
+
 CASES = {
     "live_dir": (_active_parent, "the current session"),
     "live_claim": (_claim, "claimed by a live process"),
-    "armed_wake": (_arm_wake, "has an armed wake"),
-    "armed_monitor": (_arm_monitor, "has an armed monitor"),
-    "operator_hold": (_hold, "held by the operator"),
-    "open_project": (_open_project, "linked to an open project"),
-    "active_parent": (_active_parent, "parent session still active"),
-    "scratchpad_git": (_scratchpad_hazard, "uncommitted/unpushed work"),
+    "live_lease": (_live_lease, "leased by a live process"),
+    "live_runtime": (_live_runtime, "active runtime registered"),
+    "active_mesh_move": (_active_mesh_move, "active mesh move"),
     "lock_busy": (_lock, "session in use"),
+    "restore_cooldown": (_restore_cooldown, "recently restored"),
 }
 
 
@@ -376,6 +419,45 @@ def test_every_guard_skips_with_its_own_reason(
     assert any(expected in reason for reason in reasons), (case, reasons)
     assert (directory / compression.PLAIN_FILENAME).read_bytes() == original
     assert compression.archive_path(directory) is None
+
+
+NON_BLOCKING_SIGNALS = {
+    "armed_wake": _arm_wake,
+    "armed_monitor": _arm_monitor,
+    "operator_hold": _hold,
+    "open_project": _open_project,
+    "active_parent": _active_parent,
+    "scratchpad_git": _scratchpad_hazard,
+}
+
+
+@pytest.mark.parametrize("case", sorted(NON_BLOCKING_SIGNALS), ids=sorted(NON_BLOCKING_SIGNALS))
+def test_non_writer_retention_signals_do_not_block_compression(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wakes, monitors, open projects, active parent rosters, scratchpad git
+    hazards, and operator holds protect DELETION, not reversible compression."""
+    setup = NON_BLOCKING_SIGNALS[case]
+    config = _store(tmp_path, name=case)
+    directory = _session(config, "elig0001")
+    original = (directory / compression.PLAIN_FILENAME).read_bytes()
+    setup(config, "elig0001", directory)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+
+    result = compression.run_compression(config, _policy())
+
+    assert [row.session for row in result.compressed] == ["elig0001"], (case, result.skipped_rows)
+    assert compression.archive_path(directory) is not None
+    assert not (directory / compression.PLAIN_FILENAME).exists()
+    # Scratchpad work is never touched by transcript compression.
+    if case == "scratchpad_git":
+        assert (directory / "scratchpad" / "repo" / "uncommitted.txt").read_text() == (
+            "work in progress"
+        )
+    assert compression.restore_for_write(directory) is True
+    assert (directory / compression.PLAIN_FILENAME).read_bytes() == original
 
 
 def test_mail_and_open_asks_do_not_stop_a_reversible_pass(
@@ -434,14 +516,10 @@ def test_the_pass_fails_closed_when_a_store_wide_guard_cannot_be_read(
     directory = _session(config, "unknow01")
     original = (directory / compression.PLAIN_FILENAME).read_bytes()
 
-    def unreadable(_config_dir: Path, _now: float, **_kwargs: object) -> set[str]:
-        from local_operator.session.delegated_retention import _Unknowable
+    def unreadable(*_args: object, **_kwargs: object) -> object:
+        raise PermissionError("run/mobile: permission denied")
 
-        raise _Unknowable("projects/: permission denied")
-
-    monkeypatch.setattr(
-        "local_operator.session.delegated_retention.active_parent_sessions", unreadable
-    )
+    monkeypatch.setattr("local_operator.session.runtime.registry.scan", unreadable)
 
     result = compression.run_compression(config, _policy())
 
@@ -461,7 +539,7 @@ def test_dry_run_lists_candidates_and_skip_reasons_and_changes_nothing(tmp_path:
     config = _store(tmp_path)
     eligible = _session(config, "eligible")
     guarded = _session(config, "guarded2")
-    _arm_wake(config, "guarded2", guarded)
+    _claim(config, "guarded2", guarded)
     (eligible / compression.PLAIN_FILENAME).read_bytes()
 
     before = {
@@ -482,7 +560,7 @@ def test_dry_run_lists_candidates_and_skip_reasons_and_changes_nothing(tmp_path:
     assert result.dry_run
     assert [row.session for row in result.candidates] == ["eligible"]
     assert result.compressed == []
-    assert any("armed wake" in reason for reason in result.skipped_by_reason)
+    assert any("claimed by a live process" in reason for reason in result.skipped_by_reason)
     after = {
         path.name: (
             path.stat().st_size,
@@ -644,6 +722,12 @@ def _load_compression_isolated(
     import types
 
     if not stdlib:
+        # Mirror the backports stand-in below: on Python 3.14 ``compression`` is
+        # already imported with a ``zstd`` attribute, so ``from compression
+        # import zstd`` reads that attribute before consulting sys.modules.
+        empty_comp = types.ModuleType("compression")
+        empty_comp.__path__ = []  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "compression", empty_comp)
         monkeypatch.setitem(sys.modules, "compression.zstd", None)
     if backport is None:
         # Blocking ``backports.zstd`` alone is not enough: where the real
@@ -1121,7 +1205,7 @@ def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Pa
     ``ArchiveCacheUnavailable`` is reserved for the host.
     """
     config = _store(tmp_path)
-    directory = _session(config, "corrupt1")
+    directory = _session(config, "corrupt1", body=_transcript(turns=20))
     assert compression.compress_session(directory).status == "compressed"
     archive = compression.archive_path(directory)
     assert archive is not None
@@ -1216,8 +1300,8 @@ def test_a_session_outside_a_sessions_directory_uses_the_temp_cache_root(
 
 def test_policy_defaults_and_nested_reads() -> None:
     assert compression.DEFAULT_ENABLED is True
-    assert compression.DEFAULT_AFTER_DAYS == 14
-    assert compression.policy_from_config(_StubConfig()) == _policy(after_days=14)
+    assert compression.DEFAULT_AFTER_DAYS == 1
+    assert compression.policy_from_config(_StubConfig()) == _policy(after_days=1)
 
     manager = compression.policy_from_config(
         _StubConfig(
@@ -1260,7 +1344,7 @@ def test_the_registry_defaults_match_the_consumers() -> None:
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
-        pytest.param({}, {"past14days", "past30days"}, id="unset"),
+        pytest.param({}, {"past1day", "past30days"}, id="unset"),
         pytest.param({"after_days": 30}, {"past30days"}, id="explicit-30"),
         pytest.param({"enabled": False}, set(), id="disabled"),
     ],
@@ -1279,14 +1363,14 @@ def test_startup_compression_respects_the_inactivity_threshold(
     # Use the transcript clock and a fixed pass time: exactly at the cutoff
     # stays plain, but one second beyond it is eligible.
     now = 1_800_000_000.0
-    ages = {"at14days": 14, "past14days": 14 + 1 / DAY, "past30days": 30 + 1 / DAY}
+    ages = {"at1day": 1, "past1day": 1 + 1 / DAY, "past30days": 30 + 1 / DAY}
     sessions = {
         sid: _session(config, sid, body=_transcript(word=sid), age_days=age, now=now)
         for sid, age in ages.items()
     }
     # A recent scratchpad write is not recorded transcript activity, and it is
     # not part of the payload that gets archived.
-    pad = sessions["past14days"] / "scratchpad" / "notes.txt"
+    pad = sessions["past1day"] / "scratchpad" / "notes.txt"
     pad.parent.mkdir()
     pad.write_bytes(b"Keep this work\n")
     os.utime(pad, (now, now))
@@ -1348,7 +1432,7 @@ def test_the_pass_never_raises_into_the_maintenance_sequence(
 def test_the_log_and_summary_record_only_real_work(tmp_path: Path) -> None:
     config = _store(tmp_path)
     sessions = config / "sessions"
-    recent = _session(config, "recent02", age_days=1)
+    recent = _session(config, "recent02", age_days=0.5)
 
     quiet = compression.compress_from_config(_StubConfig(), config)
     assert quiet.compressed == []
@@ -1704,40 +1788,38 @@ def test_a_flipped_byte_in_a_zstd_archive_is_detected(tmp_path: Path) -> None:
     assert compression.archive_path(directory) is not None
 
 
-def test_a_widened_delegated_window_protects_the_child(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_post_restore_cooldown_blocks_immediate_recompression_and_expires_after_24h(
+    tmp_path: Path,
 ) -> None:
-    """R3: the keep rule must use the CONFIGURED window, not the module constant."""
-    config = _store(tmp_path, name="delegated")
-    child = _session(config, "child001")
-    parent = config / "sessions" / "parent01"
-    parent.mkdir(parents=True)
-    (parent / compression.PLAIN_FILENAME).write_bytes(_journal(turns=2))
-    (parent / "subagent-roster.v1.json").write_text(
-        json.dumps({"records": [{"session_dir": str(child)}]}), encoding="utf-8"
-    )
-    # The parent last moved 100 hours ago: outside the 48 h default, inside a
-    # configured 200 h window.
-    stamp = time.time() - 100 * 3600.0
-    for name in (compression.PLAIN_FILENAME, "subagent-roster.v1.json"):
-        os.utime(parent / name, (stamp, stamp))
-    os.utime(parent, (stamp, stamp))
+    """Restoring a compressed session stamps a 24h cooldown sidecar so a zero-turn
+    wake does not bounce compress->wake->compress within 24h, without moving the
+    activity clock."""
+    config = _store(tmp_path, name="cooldown")
+    now = 1_800_000_000.0
+    directory = _session(config, "wake0001", age_days=10, now=now)
+    _arm_wake(config, "wake0001", directory)
+    activity_before = retention.session_activity(directory)
 
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
-    default = compression.run_compression(config, _policy())
-    assert [row.session for row in default.compressed] == ["child001"]
+    first = compression.run_compression(config, _policy(after_days=1), now=now)
+    assert [row.session for row in first.compressed] == ["wake0001"]
+    assert compression.has_transcript(directory)
 
-    # Restore the child and ask again with the configured window.
-    assert compression.restore_for_write(child) is True
-    os.utime(
-        child / compression.PLAIN_FILENAME,
-        (time.time() - 40 * 86400.0, time.time() - 40 * 86400.0),
+    # Waking / restoring for write restores plain file & stamps cooldown, keeping activity clock.
+    assert compression.restore_for_write(directory, now=now + 60.0) is True
+    assert (directory / compression.COOLDOWN_SIDECAR_NAME).is_file()
+    assert retention.session_activity(directory) == activity_before
+
+    # Within 24h (even with zero new turns), sweep skips with "recently restored".
+    within = compression.run_compression(config, _policy(after_days=1), now=now + 3600.0)
+    assert within.compressed == []
+    assert any("recently restored" in row.reason for row in within.skipped_rows)
+
+    # After 24h cooldown expires, the session compresses cleanly again and drops stale cooldown.
+    after = compression.run_compression(
+        config, _policy(after_days=1), now=now + 60.0 + compression.POST_RESTORE_COOLDOWN_S + 1.0
     )
-    widened = compression.run_compression(config, _policy(), delegated_window_hours=200.0)
-    assert [row.session for row in widened.compressed] == []
-    assert any("parent session still active" in row.reason for row in widened.skipped_rows)
+    assert [row.session for row in after.compressed] == ["wake0001"]
+    assert not (directory / compression.COOLDOWN_SIDECAR_NAME).exists()
 
 
 def test_a_fork_of_a_compressed_parent(tmp_path: Path) -> None:
@@ -1805,24 +1887,906 @@ def test_the_cache_gate_budgets_the_decompressed_write(tmp_path: Path) -> None:
     from ``ArchiveCorrupt``).
     """
     config = _store(tmp_path)
-    directory = _session(config, "cachemem")
-    assert compression.compress_session(directory).status == "compressed"
+    body = _transcript(turns=20)
+    directory = _session(config, "cachemem", body=body)
+    outcome = compression.compress_session(directory)
+    assert outcome.status == "compressed"
     archive = compression.archive_path(directory)
     assert archive is not None
     archive_size = archive.stat().st_size
 
     real_free = compression._free_bytes
     try:
-        # Just over the OLD budget (archive + reserve) but under the real one.
-        tight = archive_size + compression.CACHE_FREE_RESERVE_BYTES + 1024
+        # Just over the OLD budget (archive + reserve) but under the real one
+        # (5x archive + reserve), independent of codec compression ratio.
+        tight = archive_size + compression.CACHE_FREE_RESERVE_BYTES + max(1, archive_size // 2)
         compression._free_bytes = lambda path: tight  # type: ignore[assignment]
         with pytest.raises(compression.ArchiveCacheUnavailable):
-            compression._materialise(directory, archive, "gzip")
+            compression._materialise(directory, archive, outcome.codec)
 
         roomy = archive_size * compression.CACHE_EXPANSION_ESTIMATE + 1024
         compression._free_bytes = lambda path: roomy + compression.CACHE_FREE_RESERVE_BYTES
-        cached = compression._materialise(directory, archive, "gzip")
+        cached = compression._materialise(directory, archive, outcome.codec)
         assert cached is not None and cached.exists()
-        assert cached.read_bytes() == _transcript()
+        assert cached.read_bytes() == body
     finally:
         compression._free_bytes = real_free  # type: ignore[assignment]
+
+
+# ---------------------------------------------------------------------------
+# PR 1: Seekable multi-frame Zstd, zero-materialization reads, folding, caches & sweeps
+# ---------------------------------------------------------------------------
+
+
+def _multi_frame_jsonl(num_rows: int = 120, payload_size: int = 18_000) -> bytes:
+    """Multi-frame JSONL transcript (> 2 MiB across >= 4 512 KiB frames) including
+    a single line larger than 512 KiB to exercise line-aligned framing."""
+    rows: list[str] = []
+    for idx in range(num_rows):
+        role = "user" if idx % 2 == 0 else "assistant"
+        body = (
+            f"giant-row-{idx}-" + ("G" * (600 * 1024))
+            if idx == num_rows // 2
+            else f"turn-{idx:04d}-" + (chr(65 + (idx % 26)) * payload_size)
+        )
+        rows.append(
+            json.dumps(
+                {
+                    "id": f"mf{idx:04d}",
+                    "ts": 1_700_000_000.0 + idx,
+                    "type": "message",
+                    "payload": {
+                        "role": role,
+                        "content": [{"type": "text", "text": body}],
+                    },
+                },
+                separators=(",", ":"),
+            )
+        )
+    # Add a compaction near the tail so read_replay_suffix stops cleanly in tail frames.
+    rows.append(
+        json.dumps(
+            {
+                "id": "mfcomp01",
+                "ts": 1_700_001_000.0,
+                "type": "compaction",
+                "payload": {
+                    "summary": "tail summary",
+                    "first_kept_entry_id": f"mf{num_rows - 4:04d}",
+                    "tokens_before": 50_000,
+                },
+            },
+            separators=(",", ":"),
+        )
+    )
+    rows.append(
+        json.dumps(
+            {
+                "id": "mftail01",
+                "ts": 1_700_001_001.0,
+                "type": "message",
+                "payload": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "final tail message"}],
+                },
+            },
+            separators=(",", ":"),
+        )
+    )
+    return ("\n".join(rows) + "\n").encode("utf-8")
+
+
+def test_seekable_zstd_round_trip_zero_materialization_and_lru(tmp_path: Path) -> None:
+    """Seekable multi-frame zstd round-trips across SeekableTranscriptFile,
+    ZstdFile, read_tail_window, read_replay_suffix, read_transcript_page, and
+    condensed_reader with ZERO writes to cache/decompressed/ and bounded 4-frame LRU."""
+    zstd_mod = compression.zstd_decoder()
+    if zstd_mod is None:
+        pytest.skip("no zstd decoder available in this Python environment")
+
+    from local_operator.session import condensed_reader, transcript
+
+    config = _store(tmp_path, name="seekable")
+    plain_dir = _session(config, "plain001", body=_multi_frame_jsonl())
+    arch_dir = config / "sessions" / "archzst1"
+    arch_dir.mkdir(parents=True)
+    body = (plain_dir / compression.PLAIN_FILENAME).read_bytes()
+    archive = arch_dir / "transcript.jsonl.zst"
+
+    digest, total, wrote_table = compression._write_seekable_zstd(
+        iter([body]), archive, zstd_mod=zstd_mod
+    )
+    assert wrote_table is True
+    assert total == len(body)
+    assert digest == hashlib.sha256(body).hexdigest()
+
+    # Standard concatenated zstd tools decode the full stream natively (skippable ignored).
+    with zstd_mod.ZstdFile(archive, "rb") as zf:
+        assert zf.read() == body
+    assert zstd_mod.decompress(archive.read_bytes()) == body
+    compression._verify_seekable_archive(archive, len(body))
+
+    # SeekableTranscriptFile: >= 5 frames, bounded 4-frame LRU, full seek/tell/readline parity.
+    with compression.SeekableTranscriptFile(archive) as sf:
+        assert sf.num_frames >= 5
+        assert sf.logical_size == len(body)
+        assert sf.readable() and sf.seekable() and not sf.writable()
+        # Walk every frame to prove LRU evicts cleanly and never exceeds 4 entries.
+        for offset in range(0, len(body), compression.SEEKABLE_FRAME_TARGET_BYTES // 2):
+            sf.seek(offset, os.SEEK_SET)
+            assert sf.tell() == offset
+            chunk = sf.read(128)
+            assert chunk == body[offset : offset + 128]
+            assert len(sf._cache) <= 4
+        # SEEK_END & SEEK_CUR & readline checks.
+        sf.seek(-100, os.SEEK_END)
+        assert sf.tell() == len(body) - 100
+        assert sf.read(50) == body[-100:-50]
+        sf.seek(10, os.SEEK_CUR)
+        assert sf.read(40) == body[-40:]
+        sf.seek(0)
+        first_line = sf.readline()
+        assert first_line == body.splitlines(keepends=True)[0]
+        # Negative seek raises ValueError.
+        with pytest.raises(ValueError):
+            sf.seek(-1, os.SEEK_SET)
+
+    # Zero materialization into cache/decompressed/ across all 4 fast readers!
+    cache_dir = config / "cache" / "decompressed"
+    assert not cache_dir.exists()
+
+    tail, trunc = compression.read_tail_window(arch_dir, 4096)
+    assert trunc is True and tail == body[-4096:]
+
+    plain_suffix = transcript.read_replay_suffix(plain_dir)
+    arch_suffix = transcript.read_replay_suffix(arch_dir)
+    assert arch_suffix.entries == plain_suffix.entries
+    assert arch_suffix.through_present is plain_suffix.through_present
+
+    plain_tail_page = transcript.read_transcript_page(plain_dir, limit=5)
+    arch_tail_page = transcript.read_transcript_page(arch_dir, limit=5)
+    assert arch_tail_page.entries == plain_tail_page.entries
+    assert arch_tail_page.has_more is plain_tail_page.has_more
+    assert arch_tail_page.source_is_plain is False
+    assert arch_tail_page.archive_generation is not None
+
+    plain_before = transcript.read_transcript_page(plain_dir, before_id="mf0080", limit=4)
+    arch_before = transcript.read_transcript_page(arch_dir, before_id="mf0080", limit=4)
+    assert arch_before.entries == plain_before.entries
+
+    plain_around = transcript.read_transcript_page(plain_dir, around_id="mf0060", limit=5)
+    arch_around = transcript.read_transcript_page(arch_dir, around_id="mf0060", limit=5)
+    assert arch_around.entries == plain_around.entries
+    assert arch_around.has_more is plain_around.has_more
+    assert arch_around.has_newer is plain_around.has_newer
+
+    plain_cond = condensed_reader.read_condensed_tail_streaming(plain_dir, limit_turns=4)
+    arch_cond = condensed_reader.read_condensed_tail_streaming(arch_dir, limit_turns=4)
+    assert [e["id"] for e in arch_cond.entries] == [e["id"] for e in plain_cond.entries]
+    assert arch_cond.source_is_plain is False
+    assert arch_cond.archive_generation is not None
+
+    # Confirm ZERO writes to cache/decompressed/ happened during any of those reads!
+    assert not cache_dir.exists()
+
+
+def test_seekable_zstd_empty_and_corrupt_footer_fallback_and_corrupt_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty input writes a valid seekable stream; corrupt seek-table payload falls
+    back cleanly to streaming/cache; corrupt data frame raises ArchiveCorrupt."""
+    zstd_mod = compression.zstd_decoder()
+    if zstd_mod is None:
+        pytest.skip("no zstd decoder available in this Python environment")
+
+    # 1. Empty input (0 bytes) produces valid seekable archive.
+    empty_zst = tmp_path / "empty.zst"
+    digest, total, wrote = compression._write_seekable_zstd(iter([]), empty_zst, zstd_mod=zstd_mod)
+    assert wrote is True and total == 0 and digest == hashlib.sha256(b"").hexdigest()
+    compression._verify_seekable_archive(empty_zst, 0)
+    with compression.SeekableTranscriptFile(empty_zst) as sf:
+        assert sf.logical_size == 0
+        assert sf.read() == b""
+        assert sf.readline() == b""
+
+    # 2. Corrupt seek table entry payload (while skippable header remains valid so
+    #    libzstd still skips the skippable frame): SeekableTranscriptFile refuses it
+    #    and read_tail_window + open_seekable_transcript fall back cleanly!
+    config = _store(tmp_path, name="corrupt_footer")
+    directory = config / "sessions" / "cf000001"
+    directory.mkdir(parents=True)
+    body = _transcript(turns=20)
+    archive = directory / "transcript.jsonl.zst"
+    compression._write_seekable_zstd(
+        iter([body]), archive, zstd_mod=zstd_mod, target_frame_bytes=2048
+    )
+    raw = bytearray(archive.read_bytes())
+    # Corrupt the first frame's decompressed_size inside the seek table payload
+    # (17 bytes from EOF for a multi-frame table: footer is last 9 bytes, entries before it).
+    raw[-17] ^= 0xFF
+    # Also corrupt comp_size so comp_pos != table_start, guaranteeing _parse_seek_table -> None.
+    raw[-21] ^= 0xFF
+    archive.write_bytes(bytes(raw))
+
+    assert compression.SeekableTranscriptFile.try_open(archive) is None
+    with pytest.raises(compression.ArchiveCorrupt):
+        compression.SeekableTranscriptFile(archive)
+    # read_tail_window falls back to streaming ZstdFile (libzstd skips the skippable frame).
+    tail, trunc = compression.read_tail_window(directory, 200)
+    assert trunc is True and tail == body[-200:]
+    # open_seekable_transcript falls back to transcript_for_read cleanly.
+    opened = compression.open_seekable_transcript(directory)
+    assert opened is not None
+    handle, size, is_plain = opened
+    with handle:
+        assert is_plain is False and size == len(body)
+        assert handle.read() == body
+
+    # 3. Corrupt compressed data frame raises ArchiveCorrupt (checksum_flag=1).
+    bad_dir = config / "sessions" / "cf000002"
+    bad_dir.mkdir(parents=True)
+    bad_archive = bad_dir / "transcript.jsonl.zst"
+    compression._write_seekable_zstd(
+        iter([body]), bad_archive, zstd_mod=zstd_mod, target_frame_bytes=2048
+    )
+    bad_raw = bytearray(bad_archive.read_bytes())
+    bad_raw[12] ^= 0xFF  # flip byte inside frame 0 payload
+    bad_archive.write_bytes(bytes(bad_raw))
+    with compression.SeekableTranscriptFile(bad_archive) as sf:
+        with pytest.raises(compression.ArchiveCorrupt):
+            sf.read(64)
+
+    # 4. Simulate Python 3.12 reading a seekable .zst via backports.zstd (_zstd = None).
+    bp_dir = config / "sessions" / "bp312001"
+    bp_dir.mkdir(parents=True)
+    bp_archive = bp_dir / "transcript.jsonl.zst"
+    compression._write_seekable_zstd(
+        iter([body]), bp_archive, zstd_mod=zstd_mod, target_frame_bytes=2048
+    )
+    monkeypatch.setattr(compression, "_zstd", None)
+    monkeypatch.setattr(compression, "_zstd_decoder", zstd_mod)
+    assert compression.available_codec() == "gzip"
+    bp_opened = compression.open_seekable_transcript(bp_dir)
+    assert bp_opened is not None
+    bp_handle, bp_size, bp_plain = bp_opened
+    with bp_handle:
+        assert isinstance(bp_handle, compression.SeekableTranscriptFile)
+        assert bp_plain is False and bp_size == len(body)
+        assert bp_handle.read() == body
+
+
+@pytest.mark.asyncio
+async def test_pre_compression_folding_parity_and_held_lossless(tmp_path: Path) -> None:
+    """Pre-compression folding shrinks superseded compactions (>2), pre-cut
+    native_replay, oversized non-allowlisted tool details, collapsible customs,
+    and pending prunes while preserving full parity across build_llm_history,
+    _skeleton, condensed_projection, and fork_snapshot — and held sessions stay
+    100% lossless byte-for-byte."""
+    from local_operator.harness.types import Message, TextContent, ToolCall
+    from local_operator.session import condensed_reader, transcript
+
+    config = _store(tmp_path, name="fold_parity")
+    sessions = config / "sessions"
+
+    async def _build_bloated(sid: str) -> Path:
+        directory = sessions / sid
+        t = transcript.Transcript(directory)
+        try:
+            u0 = Message.user("turn 0")
+            await t.append_message(u0)
+            a0 = Message(
+                role="assistant",
+                content=[TextContent(text="reply 0")],
+                tool_calls=[ToolCall(id="tc0", name="bash", arguments={"cmd": "echo hi"})],
+                provider_payload={"native_replay": {"cipher": "N" * 16_000}},
+            )
+            await t.append_message(a0)
+            tool0 = Message(
+                role="tool",
+                content=[TextContent(text="tool out 0")],
+                tool_call_id="tc0",
+                tool_name="bash",
+                provider_payload={
+                    "context_shrunk_here": True,
+                    "details": {
+                        "search_cost": 0.03,
+                        "cost_usd": 0.05,
+                        "receipt_id": "rcpt-0",
+                        "artifacts": [{"digest": "a" * 32, "meta": "M" * 6000}],
+                        "ask_gate": {"hidden": False},
+                        "__fault": "ok",
+                        "conversation_id": "conv-1",
+                        "ask_id": "ask-1",
+                        "job_id": "job-1",
+                        "video_job_id": "vj-1",
+                        "op": "exec",
+                        "path": "/tmp/a",
+                        "exit_code": 0,
+                        "timed_out": False,
+                        "small_ok": "kept",
+                        "huge_diff": "D" * 10_000,
+                        "huge_stdout": "O" * 10_000,
+                    },
+                },
+            )
+            await t.append_message(tool0)
+            # Superseded collapsible customs + preserved non-collapsible customs.
+            for idx in range(3):
+                await t.append_custom("system_prefix", {"blocks": [f"sys-{idx}"]})
+                await t.append_custom("active_model_route", {"route": f"r-{idx}"})
+                await t.append_custom(
+                    "mesh_credential_binding.v1", {"provider": f"p-{idx}", "acct": idx}
+                )
+                await t.append_custom("hub_communication", {"seq": idx})
+                await t.append_custom("file_provenance_v1", {"proof": idx})
+            u1 = Message.user("turn 1")
+            await t.append_message(u1)
+            await t.append_compaction(
+                "summary-0",
+                u1.id,
+                1000,
+                preserved_user_turns=[{"id": u0.id, "text": "turn 0"}],
+                preserve_data={
+                    "snapcompact": {"png": "P" * 12_000},
+                    "attachments": [{"id": "att0"}],
+                },
+            )
+            u2 = Message.user("turn 2")
+            await t.append_message(u2)
+            await t.append_compaction(
+                "summary-1",
+                u2.id,
+                2000,
+                preserved_user_turns=[{"id": u1.id, "text": "turn 1"}],
+                preserve_data={"snapcompact": {"png": "Q" * 8000}},
+            )
+            u3 = Message.user("turn 3")
+            await t.append_message(u3)
+            a_post = Message(
+                role="assistant",
+                content=[TextContent(text="reply 3")],
+                tool_calls=[ToolCall(id="tc-post", name="bash", arguments={"cmd": "echo ok"})],
+                provider_payload={"native_replay": {"cipher": "KEEP_POST"}},
+            )
+            await t.append_message(a_post)
+            t_post = Message(
+                role="tool",
+                content=[TextContent(text="tool post")],
+                tool_call_id="tc-post",
+                tool_name="bash",
+                provider_payload={"details": {"huge_stdout": "K" * 6000}},
+            )
+            await t.append_message(t_post)
+            await t.append_compaction(
+                "summary-2",
+                u3.id,
+                3000,
+                preserved_user_turns=[{"id": u2.id, "text": "turn 2"}],
+                preserve_data={"snapcompact": {"png": "R" * 8000}},
+            )
+            return directory
+        finally:
+            t.close()
+
+    unheld_dir = await _build_bloated("foldunheld")
+    held_dir = await _build_bloated("foldheld01")
+    assert cleanup.set_hold(sessions, "foldheld01", reason="evidence", by="tests")
+
+    # Capture pre-compression baselines on unheld_dir.
+    raw_before_unheld = (unheld_dir / compression.PLAIN_FILENAME).read_bytes()
+    raw_before_held = (held_dir / compression.PLAIN_FILENAME).read_bytes()
+    before_t = transcript.Transcript(unheld_dir, read_only=True)
+    llm_before = before_t.build_llm_history()
+    skeletons_before = [transcript._skeleton(e) for e in before_t.entries()]
+    fork_before_id, _, _ = await before_t.fork_snapshot()
+    fork_before_t = transcript.Transcript(sessions / fork_before_id, read_only=True)
+    fork_before_history = fork_before_t.build_llm_history()
+    fork_before_t.close()
+    before_t.close()
+    cond_before = condensed_reader.read_condensed_page(unheld_dir, limit_turns=10)
+
+    # Compress both sessions.
+    out_unheld = compression.compress_session(unheld_dir)
+    out_held = compression.compress_session(held_dir)
+    assert out_unheld.compressed and out_held.compressed
+
+    # Verify held session is 100% lossless byte-for-byte.
+    assert compression.restore_for_write(held_dir) is True
+    assert (held_dir / compression.PLAIN_FILENAME).read_bytes() == raw_before_held
+
+    # Verify unheld session folded substantially while preserving full parity!
+    assert compression.restore_for_write(unheld_dir) is True
+    raw_after_unheld = (unheld_dir / compression.PLAIN_FILENAME).read_bytes()
+    assert len(raw_after_unheld) < len(raw_before_unheld) - 40_000
+
+    after_t = transcript.Transcript(unheld_dir, read_only=True)
+    try:
+        assert after_t.build_llm_history() == llm_before
+        skeletons_after = [transcript._skeleton(e) for e in after_t.entries()]
+        assert [s.payload for s in skeletons_after if s is not None] == [
+            s.payload for s in skeletons_before if s is not None
+        ]
+        fork_after_id, _, _ = await after_t.fork_snapshot()
+        fork_after_t = transcript.Transcript(sessions / fork_after_id, read_only=True)
+        try:
+            assert fork_after_t.build_llm_history() == fork_before_history
+        finally:
+            fork_after_t.close()
+        # Non-collapsible customs preserved in full; collapsible customs collapsed to latest.
+        assert (
+            sum(
+                1
+                for e in after_t.entries()
+                if e.type == "custom" and e.payload.get("custom_type") == "system_prefix"
+            )
+            == 1
+        )
+        assert (
+            sum(
+                1
+                for e in after_t.entries()
+                if e.type == "custom" and e.payload.get("custom_type") == "active_model_route"
+            )
+            == 1
+        )
+        assert (
+            sum(
+                1
+                for e in after_t.entries()
+                if e.type == "custom"
+                and e.payload.get("custom_type") == "mesh_credential_binding.v1"
+            )
+            == 3
+        )
+        assert (
+            sum(
+                1
+                for e in after_t.entries()
+                if e.type == "custom" and e.payload.get("custom_type") == "hub_communication"
+            )
+            == 3
+        )
+        assert (
+            sum(
+                1
+                for e in after_t.entries()
+                if e.type == "custom" and e.payload.get("custom_type") == "file_provenance_v1"
+            )
+            == 3
+        )
+        # Post-cut native_replay and tool details stay untouched.
+        post_asst = [
+            e
+            for e in after_t.entries()
+            if e.type == "message"
+            and e.payload.get("role") == "assistant"
+            and e.payload.get("provider_payload", {}).get("native_replay")
+        ]
+        assert len(post_asst) == 1
+        assert post_asst[0].payload["provider_payload"]["native_replay"] == {"cipher": "KEEP_POST"}
+    finally:
+        after_t.close()
+    cond_after = condensed_reader.read_condensed_page(unheld_dir, limit_turns=10)
+    assert [e["id"] for e in cond_after.entries] == [e["id"] for e in cond_before.entries]
+
+
+def test_after_archive_drops_plain_caches_and_folded_provenance_proofs(tmp_path: Path) -> None:
+    """_after_archive drops invalidated plain-inode derived caches for both folded
+    and lossless archives, and unlinks ONLY <32hex>.json provenance proof files
+    when folding rewrote the journal (preserving meta.json & initialized sentinel)."""
+    config = _store(tmp_path, name="after_cache")
+    sessions = config / "sessions"
+
+    def _seed_caches(sid: str, directory: Path) -> dict[str, Path]:
+        cache = config / "cache"
+        paths = {
+            "prefix": cache / "transcript_prefix" / f"{sid}.prefix.v1.bin",
+            "idx_json": cache / "transcript_index" / f"{sid}.json",
+            "idx_snap": cache / "transcript_index" / f"{sid}.snapshot",
+            "rm_latest": cache / "transcript_index" / "read-models" / sid / "latest.json",
+            "rm_db": cache / "transcript_index" / "read-models" / sid / "read_model.sqlite3",
+            "rm_build_lock": cache / "transcript_index" / "read-models" / sid / ".build.lock",
+            "cold_meta": cache / "cold_replay" / f"{sid}.json",
+            "cold_abs": cache / "cold_replay" / f"{sid}.absence.json",
+            "anchor": directory / compression.TAIL_ANCHOR_NAME,
+            "prov_proof": directory / ".file-provenance" / ("a" * 32 + ".json"),
+            "prov_proof2": directory / ".file-provenance" / ("0123456789abcdef" * 2 + ".json"),
+            "prov_meta": directory / ".file-provenance" / "meta.json",
+            "prov_init": directory / ".file-provenance.initialized.json",
+        }
+        for p in paths.values():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("{}", encoding="utf-8")
+        return paths
+
+    # 1. Folded session (has 2 collapsible system_prefix rows so folding rewrites it).
+    fold_body = (
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "sp1",
+                        "ts": 1.0,
+                        "type": "custom",
+                        "payload": {"custom_type": "system_prefix", "details": {"blocks": ["old"]}},
+                    },
+                    separators=(",", ":"),
+                ),
+                json.dumps(
+                    {
+                        "id": "sp2",
+                        "ts": 2.0,
+                        "type": "custom",
+                        "payload": {"custom_type": "system_prefix", "details": {"blocks": ["new"]}},
+                    },
+                    separators=(",", ":"),
+                ),
+            ]
+        )
+        + "\n"
+    ).encode("utf-8")
+    folded_dir = _session(config, "cachefold", body=fold_body)
+    folded_paths = _seed_caches("cachefold", folded_dir)
+
+    assert compression.compress_session(folded_dir).compressed is True
+    for key in (
+        "prefix",
+        "idx_json",
+        "idx_snap",
+        "rm_latest",
+        "rm_db",
+        "cold_meta",
+        "cold_abs",
+        "anchor",
+        "prov_proof",
+        "prov_proof2",
+    ):
+        assert not folded_paths[key].exists(), key
+    assert folded_paths["rm_build_lock"].is_file()
+    assert folded_paths["prov_meta"].is_file()
+    assert folded_paths["prov_init"].is_file()
+
+    # 2. Held session (lossless): derived caches dropped, provenance proofs & .build.lock PRESERVED!
+    held_dir = _session(config, "cacheheld", body=fold_body)
+    assert cleanup.set_hold(sessions, "cacheheld", reason="evidence", by="tests")
+    held_paths = _seed_caches("cacheheld", held_dir)
+
+    assert compression.compress_session(held_dir).compressed is True
+    for key in (
+        "prefix",
+        "idx_json",
+        "idx_snap",
+        "rm_latest",
+        "rm_db",
+        "cold_meta",
+        "cold_abs",
+        "anchor",
+    ):
+        assert not held_paths[key].exists(), key
+    assert held_paths["rm_build_lock"].is_file()
+    assert held_paths["prov_proof"].is_file()
+    assert held_paths["prov_proof2"].is_file()
+    assert held_paths["prov_meta"].is_file()
+    assert held_paths["prov_init"].is_file()
+
+
+def test_compact_subagent_record_and_bloated_roster_maintenance(tmp_path: Path) -> None:
+    """_compact_subagent_record drops effective_prompt & caps prior_launch_prompts;
+    compact_bloated_rosters shrinks >64 KiB rosters preserving st_mtime, skips
+    live/locked sessions, and is idempotent."""
+    from local_operator.session.roster_sidecar import (
+        SUBAGENT_ROSTER_SIDECAR,
+        SUBAGENT_ROSTER_VERSION,
+        SUBAGENT_SUMMARY_CHARS,
+    )
+    from local_operator.session.session import _compact_subagent_record
+
+    compacted = _compact_subagent_record(
+        {
+            "id": "sub1",
+            "prompt": "P" * 1000,
+            "effective_prompt": "GIANT PREAMBLE " * 5000,
+            "error_text": "E" * 1000,
+            "result_text": "R" * 1000,
+            "prior_launch_prompts": {"run-1": "A" * 2000, "run-2": "B" * 2000},
+            "session_dir": "/tmp/sub1",
+        }
+    )
+    assert "effective_prompt" not in compacted
+    assert len(compacted["prompt"]) == SUBAGENT_SUMMARY_CHARS
+    assert len(compacted["error_text"]) == SUBAGENT_SUMMARY_CHARS
+    assert len(compacted["result_text"]) == SUBAGENT_SUMMARY_CHARS
+    assert all(len(v) == SUBAGENT_SUMMARY_CHARS for v in compacted["prior_launch_prompts"].values())
+    assert compacted["session_dir"] == "/tmp/sub1"
+
+    config = _store(tmp_path, name="rosters")
+    bloated_dir = _session(config, "bloat001")
+    live_dir = _session(config, "bloat002")
+    small_dir = _session(config, "small001")
+    _claim(config, "bloat002", live_dir)
+
+    big_payload = {
+        "version": SUBAGENT_ROSTER_VERSION,
+        "generation": 5,
+        "jobs": [],
+        "records": [
+            {
+                "id": f"child-{i}",
+                "prompt": "short",
+                "effective_prompt": "PREAMBLE " * 4000,
+                "prior_launch_prompts": {"1": "X" * 2000},
+            }
+            for i in range(4)
+        ],
+    }
+    small_payload = {
+        "version": SUBAGENT_ROSTER_VERSION,
+        "generation": 1,
+        "jobs": [],
+        "records": [{"id": "c0", "effective_prompt": "tiny"}],
+    }
+    for d, payload in (
+        (bloated_dir, big_payload),
+        (live_dir, big_payload),
+        (small_dir, small_payload),
+    ):
+        rp = d / SUBAGENT_ROSTER_SIDECAR
+        rp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.utime(rp, (1_700_000_000.0, 1_700_000_000.0))
+
+    bloat_roster = bloated_dir / SUBAGENT_ROSTER_SIDECAR
+    live_roster = live_dir / SUBAGENT_ROSTER_SIDECAR
+    small_roster = small_dir / SUBAGENT_ROSTER_SIDECAR
+    size_before = bloat_roster.stat().st_size
+    mtime_before = bloat_roster.stat().st_mtime_ns
+    assert size_before > compression.ROSTER_COMPACT_MIN_BYTES
+
+    count, reclaimed = compression.compact_bloated_rosters(config)
+    assert count == 1
+    assert reclaimed > 100_000
+    assert bloat_roster.stat().st_size == size_before - reclaimed
+    assert bloat_roster.stat().st_mtime_ns == mtime_before
+    reloaded = json.loads(bloat_roster.read_text(encoding="utf-8"))
+    assert all("effective_prompt" not in rec for rec in reloaded["records"])
+    assert all(
+        len(rec["prior_launch_prompts"]["1"]) == SUBAGENT_SUMMARY_CHARS
+        for rec in reloaded["records"]
+    )
+    # Live-claimed and <=64 KiB rosters were untouched.
+    assert live_roster.stat().st_size == size_before
+    assert "effective_prompt" in small_roster.read_text(encoding="utf-8")
+
+    # Idempotent: second pass does zero work.
+    assert compression.compact_bloated_rosters(config) == (0, 0)
+
+
+def test_run_compression_sweeps_drain_steady_and_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_compression_sweeps resumes at 5s when budget_exhausted=True, settles to
+    3600s once drained, and honours the freshness stamp."""
+    config = _store(tmp_path, name="sweeps")
+    _session(config, "sw000001", age_days=5)
+    _session(config, "sw000002", age_days=5)
+
+    waits: list[float] = []
+    calls = {"n": 0}
+    real_run = compression.run_compression
+
+    def scripted_run(*args: object, **kwargs: object) -> compression.CompressionResult:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return compression.CompressionResult(scanned=2, budget_exhausted=True)
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(compression, "run_compression", scripted_run)
+
+    stopped = {"flag": False}
+
+    def fake_wait(delay: float) -> bool:
+        waits.append(delay)
+        if delay >= compression.STEADY_SWEEP_S:
+            stopped["flag"] = True
+            return True
+        return False
+
+    reason = compression.run_compression_sweeps(
+        config,
+        lambda: _policy(after_days=1),
+        live_dir=None,
+        should_stop=lambda: stopped["flag"],
+        wait=fake_wait,
+    )
+    assert reason == "stopped"
+    assert waits == [compression.DRAIN_RESUME_S, compression.STEADY_SWEEP_S]
+    assert (config / compression.SWEEP_LOCK_NAME).exists()
+    assert (config / "sessions" / compression.SWEEP_STATE_NAME).is_file()
+    assert compression.archive_path(config / "sessions" / "sw000001") is not None
+    assert compression.archive_path(config / "sessions" / "sw000002") is not None
+
+    # Freshness stamp skips immediate re-scan on another caller.
+    calls["n"] = 0
+    reason2 = compression.run_compression_sweeps(
+        config,
+        lambda: _policy(after_days=1),
+        live_dir=None,
+        should_stop=lambda: False,
+        wait=lambda _d: True,
+    )
+    assert reason2 == "stopped"
+    assert calls["n"] == 0
+
+
+def test_seekable_zstd_rejects_stripped_checksum_and_trailing_garbage(tmp_path: Path) -> None:
+    """M1 regression: SeekableTranscriptFile._load_frame rejects both a checksum-stripped
+    frame (eof=False with matching expected_len) and trailing garbage bytes (unused_data)."""
+    import struct
+
+    zstd_mod = compression.zstd_decoder()
+    if zstd_mod is None:
+        pytest.skip("no zstd decoder available in this Python environment")
+
+    payload = b'{"id":"m1","type":"message","payload":{"role":"user","content":"hi"}}\n' * 40
+    compressor = zstd_mod.ZstdCompressor(
+        options={
+            zstd_mod.CompressionParameter.compression_level: compression.ZSTD_LEVEL,
+            zstd_mod.CompressionParameter.checksum_flag: 1,
+        }
+    )
+    valid_frame = compressor.compress(payload) + compressor.flush()
+
+    def _pack_seekable(frame_bytes: bytes, decomp_size: int) -> bytes:
+        table = struct.pack("<II", len(frame_bytes), decomp_size)
+        footer = struct.pack(
+            "<IBI", 1, compression._SEEKABLE_DESCRIPTOR, compression._SEEKABLE_FOOTER_MAGIC
+        )
+        skippable_payload = table + footer
+        skippable = (
+            struct.pack("<II", compression._SEEKABLE_SKIPPABLE_MAGIC, len(skippable_payload))
+            + skippable_payload
+        )
+        return frame_bytes + skippable
+
+    # Control: valid single-frame seekable archive decodes cleanly.
+    ok_archive = tmp_path / "valid.zst"
+    ok_archive.write_bytes(_pack_seekable(valid_frame, len(payload)))
+    with compression.SeekableTranscriptFile(ok_archive) as sf:
+        assert sf.read() == payload
+
+    # 1. Stripped 4-byte XXH64 checksum: decodes full expected_len bytes, eof=False.
+    stripped = valid_frame[:-4]
+    stripped_archive = tmp_path / "stripped_checksum.zst"
+    stripped_archive.write_bytes(_pack_seekable(stripped, len(payload)))
+    with compression.SeekableTranscriptFile(stripped_archive) as sf:
+        with pytest.raises(compression.ArchiveCorrupt):
+            sf.read()
+
+    # 2. Trailing garbage inside comp_len: decodes full expected_len bytes, unused_data != b"".
+    trailing = valid_frame + b"JUNK"
+    trailing_archive = tmp_path / "trailing_garbage.zst"
+    trailing_archive.write_bytes(_pack_seekable(trailing, len(payload)))
+    with compression.SeekableTranscriptFile(trailing_archive) as sf:
+        with pytest.raises(compression.ArchiveCorrupt):
+            sf.read()
+
+
+def test_startup_compress_from_config_locks_and_stamps_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2 regression: startup compress_from_config acquires .compression-sweep.lock,
+    stamps .compression-sweep-state.json so an immediate run_compression_sweeps skips
+    re-scanning, and skips cleanly when the sweep lock is held by another caller."""
+    config = _store(tmp_path, name="startup_sweep_coord")
+    sessions = config / "sessions"
+    _session(config, "st000001", age_days=5)
+
+    assert compression._compression_sweep_is_fresh(sessions) is False
+    result = compression.compress_from_config(_StubConfig(), config)
+    assert result.skipped is None
+    assert [row.session for row in result.compressed] == ["st000001"]
+    assert (config / compression.SWEEP_LOCK_NAME).exists()
+    assert compression._compression_sweep_is_fresh(sessions) is True
+
+    # Immediately starting the periodic sweep thread sees the fresh stamp and does
+    # zero duplicate run_compression / compact_bloated_rosters work.
+    sweep_calls: list[str] = []
+    waits: list[float] = []
+    monkeypatch.setattr(
+        compression,
+        "run_compression",
+        lambda *a, **k: (sweep_calls.append("run"), compression.CompressionResult())[1],
+    )
+    monkeypatch.setattr(
+        compression,
+        "compact_bloated_rosters",
+        lambda *a, **k: (sweep_calls.append("rosters"), (0, 0))[1],
+    )
+    reason = compression.run_compression_sweeps(
+        config,
+        lambda: _policy(after_days=1),
+        live_dir=None,
+        should_stop=lambda: False,
+        wait=lambda d: (waits.append(d), True)[1],
+    )
+    assert reason == "stopped"
+    assert sweep_calls == []
+    assert waits == [compression.STEADY_SWEEP_S]
+
+    # When another process/sweep holds .compression-sweep.lock, startup skips cleanly.
+    config2 = _store(tmp_path, name="startup_sweep_busy")
+    eligible = _session(config2, "st000002", age_days=5)
+    monkeypatch.undo()
+    held_fd = compression._acquire_sweep_lock(config2)
+    assert held_fd is not None
+    try:
+        busy = compression.compress_from_config(_StubConfig(), config2)
+        assert busy.skipped == "sweep lock busy"
+        assert busy.compressed == []
+        assert (eligible / compression.PLAIN_FILENAME).is_file()
+        assert compression._compression_sweep_is_fresh(config2 / "sessions") is False
+    finally:
+        compression._release_sweep_lock(held_fd)
+
+    # Once released, startup compression succeeds and stamps freshness.
+    after = compression.compress_from_config(_StubConfig(), config2)
+    assert after.skipped is None
+    assert [row.session for row in after.compressed] == ["st000002"]
+    assert compression._compression_sweep_is_fresh(config2 / "sessions") is True
+
+
+def test_compact_bloated_rosters_fails_closed_on_live_dir_resolve_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m3 regression: an OSError resolving live_dir fails closed instead of dropping
+    live_dir protection."""
+    from local_operator.session.roster_sidecar import (
+        SUBAGENT_ROSTER_SIDECAR,
+        SUBAGENT_ROSTER_VERSION,
+    )
+
+    config = _store(tmp_path, name="roster_resolve_err")
+    live_dir = _session(config, "live0001")
+    payload = {
+        "version": SUBAGENT_ROSTER_VERSION,
+        "generation": 1,
+        "jobs": [],
+        "records": [{"id": f"c{i}", "effective_prompt": "P" * 20_000} for i in range(5)],
+    }
+    roster_path = live_dir / SUBAGENT_ROSTER_SIDECAR
+    roster_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    size_before = roster_path.stat().st_size
+    assert size_before > compression.ROSTER_COMPACT_MIN_BYTES
+
+    real_resolve = Path.resolve
+
+    def boom_resolve(self: Path, strict: bool = False) -> Path:
+        if self == live_dir:
+            raise OSError("simulated ELOOP")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", boom_resolve)
+    assert compression.compact_bloated_rosters(config, live_dir=live_dir) == (0, 0)
+    assert roster_path.stat().st_size == size_before
+
+
+def test_open_seekable_transcript_propagates_non_enoent_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m4 regression: open_seekable_transcript only falls through to an archive when
+    plain transcript.jsonl raises FileNotFoundError, never on PermissionError."""
+    config = _store(tmp_path, name="open_perm_err")
+    directory = _session(config, "perm0001")
+    plain = directory / compression.PLAIN_FILENAME
+    # Also place a gzip archive beside it to prove we don't fall through to it.
+    (directory / "transcript.jsonl.gz").write_bytes(gzip.compress(b'{"id":"a"}\n'))
+
+    real_open = Path.open
+
+    def deny_plain(self: Path, *args: object, **kwargs: object) -> object:
+        if self == plain:
+            raise PermissionError("simulated EACCES")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", deny_plain)
+    with pytest.raises(PermissionError, match="simulated EACCES"):
+        compression.open_seekable_transcript(directory)

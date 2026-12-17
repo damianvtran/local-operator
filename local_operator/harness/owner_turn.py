@@ -96,6 +96,21 @@ _CROSSING_REQ_ID = r"bcr_[0-9A-Za-z_-]{8,64}"
 _TENANT_ID = r"[A-Za-z0-9_-]{1,128}"
 _EMAIL = r"[^\s@]+@[^\s@]+\.[^\s@]+"
 
+# A transfer has no confirmation card: match a *whole*, single-line direct
+# instruction. Keep both operands case-sensitive. In particular a quote,
+# trailing condition, second destination or a pasted block is not consent.
+_PERSON_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
+_TRANSFER = re.compile(
+    rf"(?ai:(?:please )?send) ([a-zA-Z_][a-zA-Z_0-9]{{0,255}}) (?ai:to) "
+    rf"({_PERSON_WORD}(?: {_PERSON_WORD})*)['’](?ai:s agent)\.?"
+)
+
+
+def transfer_command(text: str) -> tuple[str, str, str] | None:
+    match = _TRANSFER.fullmatch(text)
+    return ("transfer", match[1], match[2]) if match else None
+
+
 _COMMAND = re.compile(rf"(?i:(?:please )?rename) ({_CONV_ID}) (?i:to) (.+)")
 _CROSSING_REQUEST_NEW = re.compile(
     rf"(?i:(?:please )?crossing request) ({_EMAIL}) ([^|]+?)"
@@ -123,9 +138,18 @@ _CROSSING_DISCONNECT_ORG = re.compile(
     rf"(?i:(?:please )?crossing disconnect org) (.+) (?i:from) ({_CONV_ID})"
 )
 _CROSSING_DISCONNECT_SELF = re.compile(rf"(?i:(?:please )?crossing disconnect) ({_CONV_ID}) (.+)")
+# Separate syntaxes: a display name can itself look like a tenant ID. The '#'
+# uniquely delimits the two names; neither can swallow the other one's target.
+_CREDENTIAL_POLICY = re.compile(
+    r"(?ai:(?:please )?set (inbound|outbound) credential sharing with )"
+    rf"(?:(?ai:tenant) ({_TENANT_ID}) (?ai:in) ({_CONV_ID})|([^#]+) (?ai:in) #([^#]+))"
+    r" (?ai:to (off|use|export))\.?"
+)
 
 
 def _command(text: str) -> tuple[str, ...] | None:
+    if transfer := transfer_command(text):
+        return transfer
     normalized = " ".join(text.split())
     if not normalized:
         return None
@@ -160,6 +184,16 @@ def _command(text: str) -> tuple[str, ...] | None:
         return ("crossing_disconnect_org", match[2], match[1].strip(), "")
     if (match := _CROSSING_DISCONNECT_SELF.fullmatch(normalized)) is not None:
         return ("crossing_disconnect_self", match[1], match[2])
+    if (match := _CREDENTIAL_POLICY.fullmatch(normalized)) is not None:
+        return (
+            "crossing_update_credential_policy",
+            match[1].lower(),
+            match[2] or "",
+            match[3] or "",
+            match[4] or "",
+            match[5] or "",
+            match[6].lower(),
+        )
     return None
 
 

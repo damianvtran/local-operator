@@ -13,7 +13,7 @@ without exposing its raw value, and what the store does and does not protect aga
 
 | Where | Lifetime | You can read the value | Reach it with |
 |---|---|---|---|
-| **Session credential** — `/credential`, `ask secret=true`, `vault_resolve` | this session | no, never | `$NAME` in `bash`, `secrets["NAME"]` in `eval` |
+| **Session credential** — `/credential`, `ask secret=true`, or an authorized remote read | this session | no, never | `$NAME` in `bash`, `secrets["NAME"]` in `eval` |
 | **Long-term store** — `lop secret`, the `secret` tool | forever, encrypted | only through the paths below | `$(lop secret get NAME)`, `secrets["NAME"]` |
 | Provider API keys | forever, plaintext | not yours to touch | the harness reads them itself |
 
@@ -325,24 +325,24 @@ to be byte-exact.
 
 ## Sharing a credential with teammates
 
-The long-term store (`secret` tool, `lop secret`, `/credential --persist`) is
-**this machine only** and the default for every credential you keep. It cannot
-share a value with a teammate; only a device the user pairs themselves can
-receive a copy (`guide://network`).
+The long-term store (`secret` tool, `lop secret`, `/credential --persist`) is **this machine only**
+and stays the default. It cannot share a value with a teammate by itself. Pairing your own devices
+(`guide://network`) is different. Radient Vault sharing requires a Radient Team plan (including
+active 30-day free trials). **Vaults** is visible in the Radient console sidebar even without access:
+`https://console.radienthq.com/dashboard/vaults`. Don't infer eligibility or pitch it when unknown.
 
-Radient Vault shares a value with teammates. **Vaults** is visible in the Radient
-console sidebar for every signed-in user, and shared vaults are available on a
-Radient Team plan (including active 30-day free trials). You cannot check the
-plan yourself, so recommend Vault only after the user confirms their organization
-is on a Team plan (or active free trial). Otherwise, or when you do not know, do
-not pitch it: say plainly that this store cannot share with teammates, and ask
-how their team shares secrets. Manage Vault at
-`https://console.radienthq.com/dashboard/vaults`. Vault reads and blind shares
-of existing credentials are only possible when your tools offer them (with user
-approval — never via a raw value); never claim or attempt either otherwise.
+On an explicit operator request, check the current tools. Vault reads and blind shares of existing
+credentials are only possible when your tools offer them. Follow the listed `radient-vault` guide
+if available. Share by name with required approvals, never via a raw value. Send only the structured
+reference via Team Bridge; it neither grants access nor proves receipt or use.
 
-Never share a secret by pasting it into a chat message, a Team Bridge message, a
-PR or a shared or committed file: that is a leak, not a share.
+For readiness, inspect only `lop vault status --json | jq '{state,available,connected,can_share,generation}'`.
+Report the state, not the full output. If signed out, ineligible, unavailable or locally stopped,
+stop and name that condition. If available but tools are absent, check a fresh session on the
+current runtime. Unknown command? Check `lop --version` for an unsupported build. Never call
+hidden operations. A missing grant is different: `connected` doesn't prove write access and native
+`can_share` is not authoritative. Report the blocker; never bypass it or ask for re-entry.
+Never paste the value into a chat, Team Bridge message, PR or shared or committed file.
 
 ## Published copies and secret names
 

@@ -833,6 +833,14 @@ PROVIDER_REGISTRY: list[ProviderDefinition] = [
         base_url="https://api.deepseek.com/v1",
     ),
     ProviderDefinition(
+        id="together",
+        search_aliases=("togetherai", "together-ai"),
+        name="Together AI",
+        env_keys="TOGETHER_API_KEY",
+        login=create_api_key_login("Together AI", "https://api.together.ai/settings/api-keys"),
+        base_url="https://api.together.xyz/v1",
+    ),
+    ProviderDefinition(
         id="zai",
         # Z.AI sells GLM under two names and users type both. "zhipu"/"bigmodel"
         # are the CN-facing brand for the same models, so a user who came here

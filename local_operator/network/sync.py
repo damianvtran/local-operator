@@ -629,6 +629,15 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # about a transcript to save exactly nothing. Leaving it behind costs one
     # bounded tail read, once: the process that paid it records the answer.
     "preview.json": "a listing cache derived from the archive's tail; the destination rebuilds it",
+    # The 24-hour post-restore compression cooldown stamp
+    # (``session/compression.COOLDOWN_SIDECAR_NAME``): device-local hysteresis
+    # written by ``restore_for_write`` so a zero-turn wake on THIS device does
+    # not bounce compress -> wake -> compress within 24h. Carries no
+    # conversation state and is left behind so a recently restored session can
+    # still move cleanly.
+    ".compression-cooldown": (
+        "a per-device 24h post-restore compression cooldown stamp, meaningful only locally"
+    ),
     # THE HUB PUBLICATION RECEIPTS (``hub_sync/service.py``: ``PUSH_PREVIEW_DIR``,
     # and its sibling the first-publication store, ``publication-previews``, which
     # is a default argument there and so was never seen by the constant guard).

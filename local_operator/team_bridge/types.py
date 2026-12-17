@@ -101,6 +101,8 @@ __all__ = [
     "CROSSING_TENANT_ID_PATTERN",
     "CROSSING_OUTBOUND_POLICIES",
     "CROSSING_INBOUND_POLICIES",
+    "CROSSING_CREDENTIAL_DIRECTIONS",
+    "CROSSING_CREDENTIAL_MODES",
     "CROSSING_REQUEST_MODES",
     "CROSSING_REQUEST_DIRECTIONS",
     "CROSSING_REQUEST_STATUSES",
@@ -176,9 +178,8 @@ class VaultItemPill:
 
     def agent_hint(self) -> str:
         return (
-            f"Vault item: vault_id={self.vault_id} item_id={self.item_id} "
-            f'(use secret(op="vault_resolve", vault_id="{self.vault_id}", '
-            f'item_id="{self.item_id}"))'
+            "Vault reference only. If independently authorized and the tool offers it: "
+            f'secret(op="vault_resolve", vault_id="{self.vault_id}", item_id="{self.item_id}")'
         )
 
 
@@ -310,6 +311,9 @@ _CROSSING_TENANT_ID_RE = re.compile(CROSSING_TENANT_ID_PATTERN)
 
 CROSSING_OUTBOUND_POLICIES = ("approval_required", "auto_send")
 CROSSING_INBOUND_POLICIES = ("auto_engage", "approval_required")
+# Ordered by permission: each effective direction is capped by the weaker opt-in.
+CROSSING_CREDENTIAL_MODES = ("off", "use", "export")
+CROSSING_CREDENTIAL_DIRECTIONS = ("inbound", "outbound")
 CROSSING_REQUEST_MODES = ("new_channel", "existing_channel")
 CROSSING_REQUEST_DIRECTIONS = ("incoming", "outgoing", "all")
 CROSSING_REQUEST_STATUSES = (

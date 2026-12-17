@@ -142,6 +142,14 @@ SupportedHostingProviders = [
         requiredCredentials=["DEEPSEEK_API_KEY"],
         recommended=True,
     ),
+    ProviderDetail(
+        id="together",
+        name="Together AI",
+        description="Together AI's hosted open-weight models including DeepSeek V4.1 Flash",
+        url="https://www.together.ai/",
+        requiredCredentials=["TOGETHER_API_KEY"],
+        recommended=False,
+    ),
     # The official pay-as-you-go Meta Model API. Its subscription sibling
     # ``meta-muse`` is deliberately NOT listed here: it has no env key at all.
     ProviderDetail(
@@ -524,6 +532,13 @@ def _dispatch_model_info(hosting: str, model: str) -> ModelInfo:
     elif hosting == "deepseek":
         if model in deepseek_models:
             return deepseek_models[model]
+    elif hosting == "together":
+        if model in together_models:
+            return together_models[model]
+        lowered_model = model.casefold()
+        for candidate_id, candidate_info in together_models.items():
+            if candidate_id.casefold() == lowered_model:
+                return candidate_info
     elif hosting == "google-ai-ultra":
         return google_ai_ultra_models.get(model, unknown_model_info)
     elif hosting in ("google", "google-vertex"):
@@ -2234,6 +2249,81 @@ for _deepseek_alias, _deepseek_label in (
         update={"id": _deepseek_alias, "name": _deepseek_label, "recommended": False}
     )
 
+# Together AI hosted DeepSeek V4.1 Flash checkpoints. Exact rates verified live
+# from https://api.together.xyz/v1/models on 2026-12-17. Together caches prompt
+# prefixes automatically on KV cache (no cache_writes surcharge — uncached input
+# rate applies, same convention as deepseek_models and meta_model_api_models).
+together_models: Dict[str, ModelInfo] = {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": ModelInfo(
+        id="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        name="DeepSeek V4.1 Flash 1214",
+        max_tokens=384_000,
+        context_window=1_048_576,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        reasoning_default_effort="high",
+        supports_prompt_cache=True,
+        input_price=0.24,
+        output_price=0.96,
+        cache_writes_price=0.24,
+        cache_reads_price=0.0048,
+        description="DeepSeek V4.1 Flash (1214 checkpoint) hosted on Together AI",
+        recommended=True,
+    ),
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214-spot": ModelInfo(
+        id="deepseek-ai/DeepSeek-V4.1-Flash-1214-spot",
+        name="DeepSeek V4.1 Flash 1214 (Spot)",
+        max_tokens=384_000,
+        context_window=1_048_576,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        reasoning_default_effort="high",
+        supports_prompt_cache=True,
+        input_price=0.06,
+        output_price=0.24,
+        cache_writes_price=0.06,
+        cache_reads_price=0.0012,
+        description="DeepSeek V4.1 Flash (1214 spot checkpoint) hosted on Together AI",
+        recommended=False,
+    ),
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": ModelInfo(
+        id="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        name="DeepSeek V4.1 Flash 1017",
+        max_tokens=384_000,
+        context_window=1_048_576,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        reasoning_default_effort="high",
+        supports_prompt_cache=True,
+        input_price=0.30,
+        output_price=1.20,
+        cache_writes_price=0.30,
+        cache_reads_price=0.006,
+        description="DeepSeek V4.1 Flash (1017 checkpoint) hosted on Together AI",
+        recommended=False,
+    ),
+    "deepseek-ai/DeepSeek-V4.1-Flash": ModelInfo(
+        id="deepseek-ai/DeepSeek-V4.1-Flash",
+        name="DeepSeek V4.1 Flash (Together)",
+        max_tokens=384_000,
+        context_window=1_048_576,
+        supports_images=True,
+        supports_tools=True,
+        reasoning=True,
+        reasoning_default_effort="high",
+        supports_prompt_cache=True,
+        input_price=0.30,
+        output_price=1.20,
+        cache_writes_price=0.30,
+        cache_reads_price=0.006,
+        description="DeepSeek V4.1 Flash hosted on Together AI",
+        recommended=False,
+    ),
+}
+
 qwen_models: Dict[str, ModelInfo] = {
     # Alibaba qwen4-max docs, International scope. Don't copy these USD rates
     # into Token Plan: its separate row is a subscription billed in credits.
@@ -3919,6 +4009,7 @@ _STATIC_MODEL_MAPS: Dict[str, Dict[str, "ModelInfo"]] = {
         for model_id, info in google_models.items()
     },
     "deepseek": deepseek_models,
+    "together": together_models,
     "alibaba": qwen_models,
     # Token Plan models are keyed under the canonical storage id only, so a walk
     # of this map cannot count them twice. DISCOVERY reaches them under the

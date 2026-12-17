@@ -453,6 +453,7 @@ def build_cli_parser() -> LocalizedArgumentParser:
             "google-vertex",
             "mistral",
             "openrouter",
+            "together",
             "xai",
             "zai",
             "test",

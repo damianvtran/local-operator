@@ -48,6 +48,38 @@ SUBAGENT_ROSTER_SIDECAR = "subagent-roster.v1.json"
 #: Schema version the writer stamps and the reader requires.
 SUBAGENT_ROSTER_VERSION = 1
 
+#: Maximum characters retained per free-text summary field inside persisted
+#: ``subagent-roster.v1.json`` rows. Kept here (stdlib-only leaf) so both the
+#: live writer in ``session.session`` and the maintenance compactor in
+#: ``session.compression`` share one exact bound without pulling the tool stack.
+SUBAGENT_SUMMARY_CHARS = 500
+
+
+def compact_subagent_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Bound list-surface text while preserving the exact resume directory.
+
+    Drops ``effective_prompt`` (full role/team/specialist preamble — no UI or
+    runtime surface reads persisted ``effective_prompt``; ``comms.py`` defaults
+    an absent key to ``""``) and caps every value in ``prior_launch_prompts``
+    alongside ``prompt`` / ``error_text`` / ``result_text`` at
+    :data:`SUBAGENT_SUMMARY_CHARS`.
+    """
+    compact = dict(record)
+    compact.pop("effective_prompt", None)
+    for key in ("prompt", "error_text", "result_text"):
+        value = compact.get(key)
+        if value is not None:
+            compact[key] = str(value)[:SUBAGENT_SUMMARY_CHARS]
+    prior_prompts = compact.get("prior_launch_prompts")
+    if isinstance(prior_prompts, dict):
+        compact["prior_launch_prompts"] = {
+            str(k): str(v)[:SUBAGENT_SUMMARY_CHARS] for k, v in prior_prompts.items()
+        }
+    elif isinstance(prior_prompts, list):
+        compact["prior_launch_prompts"] = [str(v)[:SUBAGENT_SUMMARY_CHARS] for v in prior_prompts]
+    return compact
+
+
 #: Maximum parsed roster sidecars held in memory per process.
 _ROSTER_CACHE_MAX = 64
 #: Approximate in-memory byte budget for parsed roster sidecars (decoded JSON

@@ -20,7 +20,7 @@ We inspected OpenAI's local `ChatGPT.app` and its bundled `Skydive.app` companio
 **What this RFC specifies for Local Operator:**
 Build **one unified cross-platform native Computer-Use Host (`Local Operator Computer`, bundle ID `com.local-operator.computer`)** across **macOS (Swift `Local Operator Computer.app`)**, **Windows (Rust Win32/UIA/WGC/WASAPI)**, and **Linux Mint / Cinnamon (Rust X11 `x11rb`/AT-SPI2 `zbus` + Wayland XDG Desktop Portal `ashpd`)**, packaged in CI via `after-pack.mjs` and narrow `build.mac.sign` entitlements, that eliminates ChatGPT/Skydive's two-track split:
 - **First-class agent tool (`computer`) + fast steerable background worker (`ComputerUseWorker`):** Every running `lop` session (Desktop UI, TUI, `lop exec`, subagents, and E2E test suites) drives native apps, OS dialogs, and real browsers over the locked **`proto: 1` HTTP/1.1 loopback (`127.0.0.1:0`) RPC** discovered via `~/.local-operator/run/computer-use/host.json` (`0700`/`0600` atomic write), reusing `HeartbeatState`, `ui_browser` discovery patterns, `evaluation/protocol.py` exact `FrameGeometry` mapping, Guardrails per-action batch verification, and a `run_subagent`-backed steerable `ComputerUseWorker` with live trajectory peering (`from_step`/`to_step`/`tail`/`after_seq`) and mid-flight steering (`instruct`/`pause`/`resume`/`cancel`).
-- **Strict least-privilege, zero idle recording & strict `agent_tool` silence:** A 3-tier observation ladder (Tier 0: AX-only with **zero Screen Recording**; Tier 1: single-frame window-scoped screenshot with **no persistent stream**; Tier 2: explicit TTL-bounded stream lease, default 60s / max 300s, auto-torn-down on turn end/cancel/idle/interrupt), zero mic capture when listening is off, blanket app access once OS permissions are granted + optional user app block list (`computer-use-policy.json` v2) + hard non-overridable deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, Passwords, password managers, TCC/consent sheets, UAC/Secure Desktop, polkit/pinentry, `AXSecureTextField` / `IsSecureEventInputEnabled()`, and the companion's own controls), instant human-input yield (`user_interrupted`), **zero visible windows and zero focus changes for `invocation_source == "agent_tool"`**, and preservation of **V7 ("voice never modifies policy or grants permissions")**.
+- **Strict least-privilege, zero idle recording & quiet `agent_tool` setup:** A 3-tier observation ladder (Tier 0: AX-only with **zero Screen Recording**; Tier 1: single-frame window-scoped screenshot with **no persistent stream**; Tier 2: explicit TTL-bounded stream lease, default 60s / max 300s, auto-torn-down on turn end/cancel/idle/interrupt), zero mic capture when listening is off, blanket app access once OS permissions are granted + optional user app block list (`computer-use-policy.json` v2) + hard non-overridable deny-list (SecurityAgent, LocalAuthentication, Keychain, System Settings, Passwords, password managers, TCC/consent sheets, UAC/Secure Desktop, polkit/pinentry, `AXSecureTextField` / `IsSecureEventInputEnabled()`, and the companion's own controls), instant human-input yield (`user_interrupted`), **no focus theft or unsolicited panels; a click-through agent cursor shows activity on supported Macs**, and preservation of **V7 ("voice never modifies policy or grants permissions")**.
 - **Native click-and-drag macOS permission wizard (`LopPermissions`):** `304×244` floating accessory panel docked 24 pt right of System Settings with draggable staged `Local Operator Computer.app` tile (`NSDraggingSource` file URL), directional guide arrow, 250 ms read-only preflight polling, single-binary `--after-tcc-restart` survival (main Desktop UI stays open), and full `lop permissions status` (read-only) + `lop permissions wizard` integration.
 - **Direct-only floating Mini Voice Copilot (`352×40` Liquid Glass pill + `#0D0E11` response card):** Top-center `352×40` radius-20 Liquid Glass pill with standalone waving-person motif (`src/renderer/src/assets/brand-mark.png`, no outer circle), configurable 2-key shortcut (`⌥Space` offered on macOS, `Ctrl+Space` on Windows/Linux, never colliding with Mini View's `⌘⌥⇧Space`), private control-key channel (`X-Local-Operator-Computer-Control-Key` + `invocation_source: "direct_ui"`), and a direct-only `#0D0E11` (90% fill, `#FFFFFF` opaque text) answer card 8 pt below the pill — bound directly to any running `lop` session via existing STT/TTS cascades and `Spoken:` summaries.
 
@@ -148,7 +148,7 @@ In `ChatGPT.app`:
 - Shipping a multi-gigabyte local STT/TTS/VLM model inside `Local Operator.app` (initial rollout uses the existing STT/TTS cascades + tiny on-device VAD).
 - Bypassing OS privacy/security boundaries (macOS TCC, Secure Input, FileVault, Gatekeeper, Windows UAC/Secure Desktop, Linux polkit/Wayland portals) — all access is strictly user-granted, revocable, and transparent.
 - Replacing the `browser` tool for ordinary web tasks (CDP stays faster, focus-safe, and background-capable).
-- Showing unsolicited desktop windows, cursor overlays, or focus steals for background `agent_tool` calls (supersedes earlier draft overlay ideas: `agent_tool` is strictly silent on the desktop).
+- Opening companion panels, speaking, moving the user's pointer or stealing focus to signal activity. The agent cursor is visual feedback only; never synthesize clicks to make an action visible.
 
 ---
 
@@ -191,9 +191,9 @@ In `ChatGPT.app`:
 │                                                     └─────────────────────┘  │
 │  ┌─────────────────────┐  ┌──────────────────────┐  ┌─────────────────────┐  │
 │  │ LopPermissions      │  │ Strict Source Gate   │  │ Direct Voice Pill   │  │
-│  │ - 304×244 accessory │  │ - agent_tool: ZERO   │  │ - 352×40 top-center │  │
-│  │   panel (24pt right)│  │   windows, ZERO focus│  │   Liquid Glass pill │  │
-│  │ - Draggable .app    │  │   changes, ZERO audio│  │ - brand-mark.png    │  │
+│  │ - 304×244 accessory │  │ - agent_tool: cursor │  │ - 352×40 top-center │  │
+│  │   panel (24pt right)│  │   only; no focus or  │  │   Liquid Glass pill │  │
+│  │ - Draggable .app    │  │   audio feedback     │  │ - brand-mark.png    │  │
 │  │   NSDraggingSource  │  │ - direct_ui + control│  │   (standalone mark) │  │
 │  │ - 250ms preflight   │  │   key: pill + answer │  │ - #0D0E11 90% card  │  │
 │  │ - --after-tcc-      │  │   card only          │  │ - ⌥Space / Ctrl+Spc │  │
@@ -315,6 +315,7 @@ Grounded in `Local-Operator-Computer-native-UX.md` §3:
   - Success: `{"proto":1,"instance_id":"<uuid>","request_id":"<uuid>","ok":true,"result":{...}}`
   - Error: `{"proto":1,"instance_id":"<uuid>","request_id":"<uuid>","ok":false,"error":{"code":"<code>","message":"<msg>","retryable":true|false,"details":{...}}}`
   - `GET /health`: bare JSON `{"proto":1,"ok":true,"host":"computer","instance_id":"<uuid>","ready":true}`.
+- **Optional cursor label:** Only `/apps` launch/focus, `/observe`, `/act` and `/batch` may carry `X-Lop-Cursor-Intent` (standard base64 of UTF-8; ≤80 Unicode scalars / 320 bytes, no controls or bidi overrides). The source is the redacted public `i` for this call, never the action payload, worker goal, window title or reasoning. It is inert display text, not authorization. Older hosts ignore it; missing or invalid labels use native action descriptions without changing the strict JSON envelope.
 - **No-Replay Safety:** `ComputerHostClient` rediscovers ONLY on definite pre-delivery failures (`HostPreDeliveryFailure`) and NEVER replays mutating actions (`/act`, `/batch`, `/lease`, `/apps` focus/launch) after a request may have been delivered. Agent tool calls unconditionally stamp `invocation_source="agent_tool"`. `status` is strictly read-only and never auto-launches the companion.
 
 #### Exact `FrameGeometry` & Action Contract (Unified with `evaluation/protocol.py`)
@@ -353,7 +354,7 @@ Grounded in `Local-Operator-Computer-native-UX.md` §§1–2:
 2. **Direct-Only `#0D0E11` Response Card (`invocation_source == "direct_ui"` ONLY):**
    - Non-key, non-main panel centered **8 pt below** the pill, same width `W`, radius 12, `#0D0E11` at 90% fill (opaque `#0D0E11` fallback if contrast check fails), 1-px inner `rgba(255,255,255,0.12)` border, opaque `#FFFFFF` text (1–3 lines: 44/64/84 high; 12 pt step status line while running).
    - Auto-dismisses 8 s after final text or speech playback completes (suspended on hover/focus); errors persist with a recovery action.
-   - **Hard Silence Invariant for `agent_tool`:** Calls arriving with `invocation_source == "agent_tool"` create **ZERO windows, ZERO focus changes, ZERO cursor overlays, ZERO speech**, even on permission errors or interruption.
+   - **Agent feedback:** On supported Macs, actions and observations show a click-through cursor without taking focus. No companion panels or speech. Status, setup, permission errors and interruption stay quiet.
 3. **Voice Pipeline (Reuses Existing Cascades + V7/V13 Invariants):**
    - CoreAudio / WASAPI / PipeWire capture with hardware AEC + on-device VAD + barge-in TTS cancel (mic completely closed when Listening is OFF).
    - Routes utterances through Local Operator's `/v1/desktop/voice/utterance`, `stt/cascade.py`, `tts/cascade.py`, `/v1/desktop/voice/speech`, and `Spoken:` summary loop into the bound `lop` session (supporting mid-turn steering).
@@ -374,7 +375,7 @@ Designed for parallel `lopdev` specialist subagents (backend coder, macOS Swift 
 - **Workstream C (Windows & Linux Mint Rust Companion + Electron Packaging — ~4–6 hours):** Rust `local-operator-computer` crate (Windows Win32/UIA/WGC/WASAPI + Linux Mint/Cinnamon X11 `x11rb`/AT-SPI2 `zbus` + Wayland `ashpd` portals + `--lo-computer-probe`), `after-pack.mjs` multi-platform bundling, narrow `build.mac.sign` entitlements, and Desktop UI Settings → Computer (shortcut recorder/tester, app block list, live worker peering).
 
 ### Phase 2 — Real-Path Cross-Repo Integration, Visual & Security QA (~3–4 hours)
-- Wave 1 concurrent independent `reviewer` (code diff + real-path QA) and `designer` (native frames on 1×/2×, light/dark, Reduce Transparency/Motion, `agent_tool` zero-window negative control, drag-to-Settings dock & fallback).
+- Wave 1 concurrent independent `reviewer` (code diff + real-path QA) and `designer` (native frames on 1×/2×, light/dark, Reduce Transparency/Motion, `agent_tool` quiet setup/error negative controls, drag-to-Settings dock & fallback).
 - Single batched remediation commit + Wave 2 focused delta verification.
 
 ### Phase 3 — Release & Optional Realtime Voice Fast Path (~2–4 hours follow-on)
@@ -385,6 +386,6 @@ Designed for parallel `lopdev` specialist subagents (backend coder, macOS Swift 
 ## Part 4: Locked Operator Decisions
 
 1. **Bundle identity & cross-platform distribution:** Dedicated `Local Operator Computer.app` (`com.local-operator.computer`, macOS 14.0+ Swift) + Rust `local-operator-computer` (Windows & Linux Mint/Cinnamon), bundled via `after-pack.mjs` with narrow `build.mac.sign` entitlements and staged to `~/.local/share/lop/computer/` with `cdhash` verification.
-2. **Transport & source isolation:** Loopback HTTP/1.1 (`127.0.0.1:0`) with `X-Local-Operator-Computer-Key` + `X-Local-Operator-Computer-Instance`; private `X-Local-Operator-Computer-Control-Key` + `invocation_source: "direct_ui"` required for HUD/voice/restart/wizard-open; `agent_tool` is strictly zero-window and zero-focus-change.
+2. **Transport & source isolation:** Loopback HTTP/1.1 (`127.0.0.1:0`) with `X-Local-Operator-Computer-Key` + `X-Local-Operator-Computer-Instance`; private `X-Local-Operator-Computer-Control-Key` + `invocation_source: "direct_ui"` required for HUD/voice/restart/wizard-open; `agent_tool` feedback is limited to a nonactivating, click-through cursor for actions and observations.
 3. **Policy & guardrails:** Blanket app access once OS permissions are granted, optional user block list (`computer-use-policy.json` v2, fail-closed on corruption/symlinks), non-overridable OS security/password deny-list, Guardrails per-action verification on every action in `batch`, `computer` in `_EXECUTING_TOOLS` credential scan, and V7 voice-never-modifies-policy.
 4. **Speed & steerability:** AX-first diffs + safe batching + event-driven `wait_until` + `run_subagent`-backed `ComputerUseWorker` with live trajectory peering and generation-checked mid-flight steering.

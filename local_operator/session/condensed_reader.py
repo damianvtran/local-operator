@@ -2850,8 +2850,8 @@ def read_condensed_tail_streaming(
     ``condensed_state="streaming"`` with ``needs_index_refresh=True``.
     """
     proof: list[compression.ArchiveReadProof] = []
-    path = _resolved_transcript_path(directory, archive_proof=proof)
-    if path is None:
+    opened = compression.open_seekable_transcript(directory, archive_proof=proof)
+    if opened is None:
         return CondensedPageResult(
             entries=[],
             collapsed_segments=[],
@@ -2865,23 +2865,22 @@ def read_condensed_tail_streaming(
             source_absent=True,
         )
 
-    started = time.monotonic()
-    # Reserve part of a tight wall budget for post-walk run partitioning and
-    # wire-budget bounding so total latency stays within ``max_seconds``.
-    budget_s = max(0.01, max_seconds)
-    deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
-    limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
-    wire_budget = (
-        max(1, int(max_wire_bytes))
-        if max_wire_bytes is not None
-        else CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
-    )
-    source_sig: tuple[int, int, float] | None = None
-    source_is_plain = path == compression.plain_path(Path(directory))
-
-    with path.open("rb") as handle:
+    handle, logical_size, source_is_plain = opened
+    with handle:
+        started = time.monotonic()
+        # Reserve part of a tight wall budget for post-walk run partitioning and
+        # wire-budget bounding so total latency stays within ``max_seconds``.
+        budget_s = max(0.01, max_seconds)
+        deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
+        limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
+        wire_budget = (
+            max(1, int(max_wire_bytes))
+            if max_wire_bytes is not None
+            else CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+        )
+        source_sig: tuple[int, int, float] | None = None
         st = os.fstat(handle.fileno())
-        end_of_file = st.st_size
+        end_of_file = logical_size
         source_sig = (st.st_ino, st.st_size, st.st_mtime)
 
         scan_end = end_of_file

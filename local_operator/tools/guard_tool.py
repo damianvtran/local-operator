@@ -1407,6 +1407,10 @@ def _fmt_breakdown_pairs(raw: Any, *, max_items: int = 8) -> str:
     return ", ".join(rendered)
 
 
+_APPROVAL_GUIDANCE = (
+    "Policy conflicts don't prove a wrong answer or a correction. Compare the result with "
+    "the unchanged requirement and keep mandatory safety gates in place."
+)
 _APPROVAL_KINDS: tuple[str, ...] = ("merge", "deploy", "continue_in_scope")
 _APPROVAL_ASK_BREAKDOWN_KEYS: tuple[str, ...] = (
     "pr_merge_approval",
@@ -1457,8 +1461,6 @@ def _format_work_safety_approval(approval: Any, *, indent: str = "") -> list[str
     if eligible is not None:
         meta_bits.append(f"eligible_members={eligible}")
     leading_raw = _safe_text(approval.get("leading_kind") or "", cap=32).lower()
-    if leading_raw in _APPROVAL_KINDS:
-        meta_bits.append(f"leading_kind={leading_raw}")
 
     if coverage == "unknown":
         suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
@@ -1467,40 +1469,44 @@ def _format_work_safety_approval(approval: Any, *, indent: str = "") -> list[str
             f"(not measured — not measured does not mean zero){suffix}"
         ]
 
-    total_conflicts = 0
+    # The wire requires both counters for every kind. A missing pair cannot
+    # attest to zero, including in the partial-coverage header (RFC §9).
+    all_zero = True
     kind_parts: list[str] = []
     for kind in _APPROVAL_KINDS:
-        k_row = approval.get(kind)
-        if not isinstance(k_row, Mapping):
+        row = approval.get(kind)
+        if not isinstance(row, Mapping):
+            row = {}
+        opps = _session_count(row.get("opportunities"))
+        confs = _session_count(row.get("conflicts"))
+        wait_ms = _session_count(row.get("conflict_wait_ms"))
+        if (
+            opps is None
+            or confs is None
+            or confs > opps
+            or ("conflict_wait_ms" in row and wait_ms is None)
+            or (confs == 0 and wait_ms)
+        ):
+            kind_parts.append(f"{kind}=unknown")
+            all_zero = False
             continue
-        opps = _session_count(k_row.get("opportunities"))
-        confs = _session_count(k_row.get("conflicts"))
-        if opps is None and confs is None:
-            continue
-        opp_val = opps or 0
-        conf_val = confs or 0
-        total_conflicts += conf_val
-        wait_num = _finite_number(k_row.get("conflict_wait_ms"))
-        wait_ms = max(0.0, wait_num) if wait_num is not None else 0.0
-        if coverage == "partial" and conf_val == 0:
-            if opp_val > 0:
-                kind_parts.append(f"{kind}=0 observed · partial coverage (opportunities={opp_val})")
-            else:
-                kind_parts.append(f"{kind}=0 observed · partial coverage")
-        elif opp_val > 0 or conf_val > 0:
-            if wait_ms > 0:
-                kind_parts.append(
-                    f"{kind}={conf_val}/{opp_val} conflicts "
-                    f"({_fmt_human_duration_ms(wait_ms)} wait)"
-                )
-            else:
-                kind_parts.append(f"{kind}={conf_val}/{opp_val} conflicts")
+        if not opps:
+            continue  # No eligible opportunities, hence no ratio.
+        if confs:
+            all_zero = False
+            if kind == leading_raw:
+                meta_bits.append(f"leading_kind={kind}")
+        if coverage == "partial" and confs == 0:
+            kind_parts.append(f"{kind}=0 observed · partial coverage (opportunities={opps})")
+        else:
+            wait = f" ({_fmt_human_duration_ms(wait_ms)} wait)" if wait_ms else ""
+            kind_parts.append(f"{kind}={confs}/{opps} conflicts{wait}")
 
-    if coverage == "partial" and total_conflicts == 0:
-        # RFC §9 partial-zero rule: never render green or "all clear" language.
+    header_status = f"coverage={coverage}"
+    if coverage == "partial" and all_zero:
         header_status = "0 observed · partial coverage"
-    else:
-        header_status = f"coverage={coverage}"
+        if not kind_parts:
+            header_status += " (no eligible opportunities observed)"
 
     header_parts = [header_status, *meta_bits]
     lines = [f"{indent}Work safety approval pauses: " + ", ".join(header_parts)]
@@ -2516,7 +2522,8 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     cache_line = _format_cache_breaks_line(data, summary if isinstance(summary, Mapping) else None)
     if cache_line:
         lines.append(cache_line)
-    lines.extend(_format_work_safety_approval(data.get("work_safety_approval")))
+    if approval_lines := _format_work_safety_approval(data.get("work_safety_approval")):
+        lines.append("\n".join([_APPROVAL_GUIDANCE, *approval_lines]))
 
     lead, lines = lines, []
     breakdowns: list[_InsightRows] = []
@@ -2877,7 +2884,6 @@ def _format_diagnostic_member_breakdowns(m: Mapping[str, Any]) -> tuple[list[str
     m_stale_skills = _format_quoted_name_list(m.get("stale_skill_names"))
     if m_stale_skills:
         lines.append(f"  Stale skills: {m_stale_skills}")
-    lines.extend(_format_work_safety_approval(m.get("work_safety_approval"), indent="  "))
     return key_rows, lines
 
 
@@ -2911,7 +2917,6 @@ def _format_diagnostics(
             summary_line = "Summary: " + ", ".join(parts)
             lines.append(summary_line)
     approval_lines = _format_work_safety_approval(data.get("work_safety_approval"))
-    lines.extend(approval_lines)
 
     raw_members = data.get("members")
     returned = len(raw_members) if isinstance(raw_members, list) else 0
@@ -2921,6 +2926,13 @@ def _format_diagnostics(
         if isinstance(raw_members, list)
         else []
     )
+    member_approvals = [
+        _format_work_safety_approval(m.get("work_safety_approval"), indent="  ") for m in members
+    ]
+    has_approvals = bool(approval_lines) or any(member_approvals)
+    if has_approvals:
+        lines.append(_APPROVAL_GUIDANCE)
+        lines.extend(approval_lines)
     assessed = summary.get("members_assessed") if isinstance(summary, Mapping) else None
     assessed_label = _diagnostic_count(assessed)
     total = _diagnostic_count(data.get("total_members"))
@@ -2950,9 +2962,15 @@ def _format_diagnostics(
     breakdowns = [_format_diagnostic_member_breakdowns(m) for m in members]
     member_advisories = [_format_advisory_sections(m, indent="  ") for m in members]
     full_members = (
-        [f"- {name}: {_format_diagnostic_member_stats(m)}", *key_rows, *other_rows, *section]
-        for m, name, (key_rows, other_rows), section in zip(
-            members, names, breakdowns, member_advisories, strict=True
+        [
+            f"- {name}: {_format_diagnostic_member_stats(m)}",
+            *key_rows,
+            *other_rows,
+            *approval,
+            *section,
+        ]
+        for m, name, (key_rows, other_rows), approval, section in zip(
+            members, names, breakdowns, member_approvals, member_advisories, strict=True
         )
     )
     full = "\n".join(
@@ -3083,8 +3101,15 @@ def _format_diagnostics(
         for row in breakdowns[i][1]:
             take_detail(heading, row)
     take_detail(lead, summary_line)
-    for approval_row in approval_lines:
-        take_detail(lead, approval_row)
+    # Keep critical findings and read hints ahead of approvals. A ratio must
+    # never outlive its interpretation or its own coverage header on a busy page.
+    if has_approvals:
+        if take(lead, _APPROVAL_GUIDANCE):
+            take_detail(lead, "\n".join(approval_lines))
+            for i, heading in displayed_members:
+                take_detail(heading, "\n".join(member_approvals[i]))
+        else:
+            detail_omitted = True
     for (rows, _), block in zip(remaining, actions, strict=True):
         for row in block:
             take(rows, row)
@@ -3753,6 +3778,12 @@ def _execute(
         if not states:
             return _text(tool_call_id, TOOL_NAME, "No Guard org has asked this member to share.")
         lines = [_status_line(state) for state in states]
+        prompts = (surface.STATE_WAITING, surface.STATE_SHARING_PENDING, surface.STATE_WILL_ASK)
+        if any(s.state in prompts for s in states):
+            lines.append(
+                "Only the user can choose: Terminal /guard or Desktop Settings → Radient account "
+                "→ Radient Guard (not Mesh Approvals). Never activate sharing for them."
+            )
         return _text(
             tool_call_id,
             TOOL_NAME,
@@ -3981,14 +4012,11 @@ def _status_line(state: Any) -> str:
     text = {
         surface.STATE_SHARING: "sharing Guard stats from this computer",
         surface.STATE_SHARING_PENDING: (
-            "sharing; the org asked for more and the user has not chosen yet (/guard)"
+            "sharing; the org asked for more and the user has not chosen yet"
         ),
-        surface.STATE_WAITING: "waiting for the user's choice in /guard; nothing shared yet",
+        surface.STATE_WAITING: "waiting for the user's choice; nothing shared yet",
         surface.STATE_NOT_SHARING: "the user chose not to share",
-        surface.STATE_WILL_ASK: (
-            "not sharing; the user asked to be asked again, and the org's next prompt "
-            "will appear in /guard"
-        ),
+        surface.STATE_WILL_ASK: "not sharing; the user asked to be prompted again by the org",
         surface.STATE_PAUSED: f"paused ({_PAUSED_PLAIN.get(state.reason, 'no reason given')})",
     }.get(state.state, "unknown")
     return f"{_org_label(state.org)} (tenant {_tenant_label(state.tenant)}): {text}"
