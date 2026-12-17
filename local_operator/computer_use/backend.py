@@ -23,6 +23,7 @@ transport guarantees:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ from typing import Any
 import httpx
 
 from local_operator.computer_use import state as state_store
+from local_operator.computer_use.policy import normalize_app_id
 from local_operator.computer_use.protocol import (
     HEADER_CONTROL_KEY,
     HEADER_INSTANCE_ID,
@@ -46,10 +48,12 @@ from local_operator.computer_use.protocol import (
     PROTO_VERSION,
     ComputerAction,
     CursorMode,
+    CursorScope,
     CursorStateParams,
     ErrorCode,
     HealthResponse,
     HostStatusResult,
+    LeaseInfo,
     LeaseMode,
     Observation,
     ObserveMode,
@@ -315,6 +319,32 @@ def _is_mutating(endpoint: str, params: Mapping[str, Any]) -> bool:
     if endpoint == "/apps" and params.get("operation") in ("focus", "launch"):
         return True
     return False
+
+
+def _shows_cursor(endpoint: str, params: Mapping[str, Any]) -> bool:
+    return endpoint in ("/act", "/batch", "/observe") or (
+        endpoint == "/apps" and params.get("operation") in ("launch", "focus")
+    )
+
+
+def _cursor_intent_header(
+    endpoint: str, params: Mapping[str, Any], intent: str | None
+) -> str | None:
+    # Proto 1 rejects extra JSON fields. Older companions ignore this optional
+    # display-only header. Never attach it to health, setup, leases or polling.
+    if not _shows_cursor(endpoint, params):
+        return None
+    # Reject rather than truncate: a fragment can misstate the action. Python
+    # counts Unicode code points; isprintable excludes surrogates, controls and
+    # bidi overrides, so 80 scalars encode to at most 320 UTF-8 bytes.
+    if (
+        not isinstance(intent, str)
+        or len(intent) > 80
+        or not intent.isprintable()
+        or not intent.strip()
+    ):
+        return None
+    return base64.b64encode(intent.encode("utf-8")).decode("ascii")
 
 
 class ComputerHostClient:
@@ -630,6 +660,9 @@ class ComputerHostClient:
         lease_id: str | None = None,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
         auto_start: bool = False,
+        cursor_intent: str | None = None,
+        cursor_scope: CursorScope = "app",
+        pinned_instance: str | None = None,
     ) -> dict[str, Any]:
         """Execute one authenticated ``POST`` RPC call as ``invocation_source="agent_tool"``.
 
@@ -645,12 +678,19 @@ class ComputerHostClient:
             raise ValueError("session_id must be non-empty")
 
         mutating = _is_mutating(endpoint, params)
+        cursor_header = _cursor_intent_header(endpoint, params, cursor_intent)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(1.0, float(timeout_s))
         rediscovered = False
 
         while True:
             current = await self._discover_live_state(auto_start=auto_start, deadline=deadline)
+            if pinned_instance is not None and current.instance_id != pinned_instance:
+                # A replacement host has not passed the background capability check.
+                raise ComputerHostError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                    "Computer host changed during preflight.",
+                )
             if not self._is_health_cached(current):
                 try:
                     await self.probe_health(current, deadline=deadline)
@@ -695,10 +735,24 @@ class ComputerHostClient:
 
             try:
                 client = await self._get_pooled_client(current)
+                # Per request, never on the pooled client shared by workers.
+                headers = self._post_headers(current)
+                if cursor_header is not None:
+                    headers["X-Lop-Cursor-Intent"] = cursor_header
+                # Presentation only. Even a desktop lease request never carries a label.
+                if cursor_scope == "desktop" and (
+                    _shows_cursor(endpoint, params)
+                    or (
+                        endpoint == "/lease"
+                        and params.get("operation") == "acquire"
+                        and params.get("mode") in ("input", "stream")
+                    )
+                ):
+                    headers["X-Lop-Cursor-Scope"] = "desktop"
                 resp = await client.post(
                     endpoint,
                     content=body,
-                    headers=self._post_headers(current),
+                    headers=headers,
                     timeout=httpx.Timeout(remaining),
                 )
             except httpx.ConnectError as exc:
@@ -829,6 +883,8 @@ class ComputerHostClient:
         *,
         operation: str,
         session_id: str,
+        cursor_intent: str | None = None,
+        cursor_scope: CursorScope = "app",
         target: Target | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
@@ -842,6 +898,8 @@ class ComputerHostClient:
         return await self.call(
             "/apps",
             params,
+            cursor_intent=cursor_intent,
+            cursor_scope=cursor_scope,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -856,6 +914,8 @@ class ComputerHostClient:
         target: Target,
         mode: ObserveMode,
         session_id: str,
+        cursor_intent: str | None = None,
+        cursor_scope: CursorScope = "app",
         base_observation_id: str | None = None,
         max_depth: int | None = None,
         line_budget: int | None = None,
@@ -881,6 +941,8 @@ class ComputerHostClient:
         raw = await self.call(
             "/observe",
             params,
+            cursor_intent=cursor_intent,
+            cursor_scope=cursor_scope,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -898,6 +960,8 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        cursor_intent: str | None = None,
+        cursor_scope: CursorScope = "app",
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -915,6 +979,8 @@ class ComputerHostClient:
         raw = await self.call(
             "/act",
             params,
+            cursor_intent=cursor_intent,
+            cursor_scope=cursor_scope,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -932,6 +998,8 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        cursor_intent: str | None = None,
+        cursor_scope: CursorScope = "app",
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -949,6 +1017,8 @@ class ComputerHostClient:
         return await self.call(
             "/batch",
             params,
+            cursor_intent=cursor_intent,
+            cursor_scope=cursor_scope,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -962,6 +1032,7 @@ class ComputerHostClient:
         *,
         mode: LeaseMode,
         target: Target,
+        cursor_scope: CursorScope = "app",
         session_id: str,
         ttl_s: int | None = None,
         turn_id: str | None = None,
@@ -969,6 +1040,8 @@ class ComputerHostClient:
         auto_start: bool = False,
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
+        if mode not in ("input", "stream", "background"):
+            raise ValueError("Invalid lease mode.")
         params: dict[str, Any] = {
             "operation": "acquire",
             "mode": mode,
@@ -976,15 +1049,85 @@ class ComputerHostClient:
         }
         if ttl_s is not None:
             params["ttl_s"] = ttl_s
-        return await self.call(
+        instance = None
+        if mode == "background":
+            if not (target.window_id or "").strip():
+                raise ValueError("Background control needs an explicit window_id; list apps first.")
+            # Never let an older helper interpret an unfamiliar mode as input. Check
+            # the live host (not cached discovery capabilities) and pin both requests.
+            host = self._read_state()
+            if host is None:
+                raise ComputerHostUnreachable("Local Operator Computer is not running.")
+            instance = host.instance_id
+            status = await self.call(
+                "/status",
+                {},
+                session_id=session_id,
+                turn_id=turn_id,
+                worker_id=worker_id,
+                timeout_s=timeout_s,
+                pinned_instance=instance,
+            )
+            capabilities = status.get("capabilities")
+            if (
+                status.get("platform") not in ("darwin", "win32")
+                or not isinstance(capabilities, list)
+                or "background_ax" not in capabilities
+            ):
+                raise ComputerHostError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                    "This host does not support background_ax; do not retry as input.",
+                )
+        result = await self.call(
             "/lease",
             params,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
-            auto_start=auto_start,
+            cursor_scope=cursor_scope,
+            auto_start=auto_start and mode != "background",
             timeout_s=timeout_s,
+            pinned_instance=instance,
         )
+        if mode == "background":
+            try:
+                lease = LeaseInfo.model_validate(result.get("lease"))
+            except ValueError:
+                lease = None
+            if (
+                lease is None
+                or lease.mode != mode
+                or lease.target is None
+                or normalize_app_id(lease.target.app_id) != normalize_app_id(target.app_id)
+                or lease.target.window_id != target.window_id
+                or lease.lease_id != result.get("lease_id")
+                or not lease.lease_id.strip()
+                or lease.session_id != session_id
+                or lease.worker_id != worker_id
+                or lease.interrupted
+            ):
+                # Never adopt a downgraded or unbound lease. Only release by
+                # explicit id, never the implicit current holder of the desktop.
+                lease_id = result.get("lease_id")
+                if isinstance(lease_id, str) and lease_id.strip():
+                    try:
+                        await self.call(
+                            "/lease",
+                            {"operation": "release"},
+                            lease_id=lease_id,
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            worker_id=worker_id,
+                            pinned_instance=instance,
+                            timeout_s=timeout_s,
+                        )
+                    except (ComputerHostError, ComputerHostUnreachable):
+                        logger.debug("Failed to release unverified computer lease", exc_info=True)
+                raise ComputerHostError(
+                    ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                    "Host did not confirm the requested background lease and target.",
+                )
+        return result
 
     async def lease_renew(
         self,

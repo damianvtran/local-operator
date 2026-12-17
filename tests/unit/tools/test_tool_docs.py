@@ -641,7 +641,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED 2026-12-16 (blanket access + user block list): 1434 -> 1474
     # (+40 tokens documenting blanket access, Settings -> Computer / lop computer
     # blocklist, and password managers in deferred tool://computer notes).
-    "computer": 1474,
+    # RE-MEASURED 2026-12-17 (Mac cursor): 1474 -> 1484 (+10 tokens for the
+    # public `i` label and privacy guidance in the tool://computer description).
+    # RE-MEASURED 2026-12-17 via this ledger: 1484 -> 1580 (+96 deferred tokens
+    # for background leases, cursor scope and worker/browser guidance).
+    "computer": 1580,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

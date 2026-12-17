@@ -1593,7 +1593,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="apps",
                 blurb="List windows (operation='list') or focus/launch a target app.",
-                fields=("operation", "app_id", "window_id"),
+                fields=("operation", "app_id", "window_id", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(
                 op="observe",
@@ -1610,6 +1610,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "line_budget",
                     "scale",
                     "app_ids",
+                    "cursor_scope",
                 ),
             ),
             ToolDocOp(
@@ -1628,6 +1629,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "vet_action",
                     "scale",
                     "app_ids",
+                    "cursor_scope",
                 ),
             ),
             ToolDocOp(
@@ -1636,7 +1638,15 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "Run one validated action bound to observation_id "
                     "(semantic ax_action preferred over pointer coords)."
                 ),
-                fields=("app_id", "window_id", "action", "settle", "lease_id", "app_ids"),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "action",
+                    "settle",
+                    "lease_id",
+                    "app_ids",
+                    "cursor_scope",
+                ),
             ),
             ToolDocOp(
                 op="batch",
@@ -1644,15 +1654,23 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "Run an ordered sequence of pre-verified actions on one "
                     "target app; stops at first failure."
                 ),
-                fields=("app_id", "window_id", "actions", "settle", "lease_id", "app_ids"),
+                fields=(
+                    "app_id",
+                    "window_id",
+                    "actions",
+                    "settle",
+                    "lease_id",
+                    "app_ids",
+                    "cursor_scope",
+                ),
             ),
             ToolDocOp(
                 op="lease_acquire",
                 blurb=(
-                    "Acquire single-writer desktop lease (mode='input' "
-                    "or opt-in TTL-bounded 'stream')."
+                    "One app per lease. Background needs an explicit window_id from apps list; "
+                    "input permits foreground control; stream is opt-in."
                 ),
-                fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids"),
+                fields=("app_id", "window_id", "lease_mode", "ttl_s", "app_ids", "cursor_scope"),
             ),
             ToolDocOp(
                 op="lease_release",
@@ -1670,10 +1688,18 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="worker_start",
                 blurb=(
-                    "Launch a steerable background ComputerUseWorker "
-                    "subagent for a multi-step desktop task."
+                    "Start a steerable worker. Single-app workers default to background; "
+                    "specify lease_mode='input' if foreground control is required."
                 ),
-                fields=("goal", "app_id", "window_id", "app_ids", "max_steps"),
+                fields=(
+                    "goal",
+                    "app_id",
+                    "window_id",
+                    "app_ids",
+                    "max_steps",
+                    "lease_mode",
+                    "cursor_scope",
+                ),
             ),
             ToolDocOp(
                 op="worker_status",
@@ -1692,10 +1718,12 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
         ),
         notes=(
-            "Prefer `browser` for web DOM work and `bash`/`console` for terminal work; "
-            "use `computer` for native desktop apps, OS dialogs, and unpaired real "
-            "browsers. Every call uses `invocation_source='agent_tool'` (strictly zero "
-            "windows and zero focus changes on errors). Once Local Operator Computer has "
+            "Never use computer to bypass browser authorization or site denials. "
+            "Background requires background_ax (Mac/Windows): AX press/set_value and waits "
+            "only; no helper activation or input fallback. The app may open UI. "
+            "For a cross-app goal set cursor_scope='desktop' from the first step and "
+            "on each new lease. Scope is inherited, presentation only; background always "
+            "stays app-only. Release before switching apps. Once Local Operator Computer has "
             "OS permissions, all non-restricted apps are allowed without per-app "
             "approvals unless listed on the user's Computer block list (`Settings -> "
             "Computer` or `lop computer blocklist`), and the hard non-overridable "
