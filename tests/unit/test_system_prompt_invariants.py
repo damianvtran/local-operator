@@ -285,6 +285,15 @@ def test_inline_session_mention_syntax_pinned_in_sessions_arm(queued: str) -> No
     assert "session://<id>" not in without_sessions
 
 
+def test_inline_bridge_citations_follow_bridge_not_sessions() -> None:
+    for sessions in (False, True):
+        flags = {**_FULL, "has_sessions": sessions}
+        bridged = _flat({**flags, "has_bridge": True})
+        assert "[Name](bridge://bcv_…)" in bridged
+        assert "/bcmsg_…" in bridged
+        assert "bridge://" not in _flat({**flags, "has_bridge": False})
+
+
 def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queued: str) -> None:
     """Gen 16: optional 6+-item ``todo`` activation and workspace-gated
     multi-step self-check stay pinned while

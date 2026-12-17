@@ -159,6 +159,27 @@ def test_malformed_session_links_strip_osc8_and_degrade_to_plain_text(bad_href: 
     assert "session:" not in ansi
 
 
+@pytest.mark.parametrize("highlight", [True, False], ids=["assistant", "external"])
+def test_bridge_links_are_inert_labels_even_when_malformed(highlight: bool) -> None:
+    source = (
+        "[#ops](bridge://bcv_12345678) [*Alert*](bridge://bcv_12345678/bcmsg_a) "
+        "[Reply](bridge://bcv_12345678/bcmsg_a/bcmsg_b) [Bad](BRIDGE://../bad) "
+        "[Bare](bridge:invalid)"
+    )
+    rows = flatten(_markdown(source), 80)
+    style_session_mentions(rows, action=lambda _: pytest.fail("not a session"), highlight=highlight)
+
+    assert rows.plain.rstrip() == "#ops Alert Reply Bad Bare"
+    assert not extract_links(source)
+    assert "\x1b]8;" not in _render_ansi(rows)
+    for span in rows.spans:
+        assert isinstance(span.style, Style)
+        assert span.style.link is None
+        assert "@click" not in span.style.meta
+        assert not span.style.underline
+    assert any(s.style.italic for s in _spans_covering(rows, "Alert") if isinstance(s.style, Style))
+
+
 def test_external_http_links_remain_untouched() -> None:
     rows = flatten(
         _markdown("See [Build fix](session://a1b2c3) and [Docs](https://example.com)."), 80
@@ -335,7 +356,8 @@ async def test_assistant_block_pilot_click_opens_valid_mention_and_never_leaks_l
     async with app.run_test(size=(80, 12)) as pilot:
         block = app.query_one(AssistantBlock)
         block.commit_text(
-            "See [Build fix](session://a1b2c3d4e5f6) and [Bad](session://../bad) now."
+            "See [Build fix](session://a1b2c3d4e5f6), [Bad](session://../bad) "
+            "and [Ops](bridge://bcv_12345678) now."
         )
         await pilot.pause()
 
@@ -343,13 +365,17 @@ async def test_assistant_block_pilot_click_opens_valid_mention_and_never_leaks_l
         assert isinstance(rendered, Text)
         x_valid = rendered.plain.index("Build fix") + 2
         x_bad = rendered.plain.index("Bad") + 1
+        x_bridge = rendered.plain.index("Ops") + 1
 
         assert block.link_at(x_valid, 0) is None
         assert block.link_at(x_bad, 0) is None
+        assert block.link_at(x_bridge, 0) is None
 
         await pilot.click(AssistantBlock, offset=(x_valid, 0))
         await pilot.pause()
         await pilot.click(AssistantBlock, offset=(x_bad, 0))
+        await pilot.pause()
+        await pilot.click(AssistantBlock, offset=(x_bridge, 0))
         await pilot.pause()
 
         assert app.opened == ["a1b2c3d4e5f6"]
