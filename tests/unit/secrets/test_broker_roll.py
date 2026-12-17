@@ -323,6 +323,44 @@ def test_roll_swaps_the_broker_and_the_session_is_notified_again(
         registration.close()
 
 
+def test_inbox_redaction_is_unavailable_until_the_successor_takes_over(
+    config_root: Path, keyfile_store: bytes, reaper: Reaper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from local_operator.secrets import access
+    from local_operator.secrets.roll import roll_broker
+    from local_operator.variables import VariableStore
+
+    old_pid = _start_old_broker(config_root, reaper)
+    variables = VariableStore(env={})
+    registration = session_module.register_variable_store_session(
+        SimpleNamespace(variables=variables), session_id="fixture", base=config_root
+    )
+    assert registration is not None
+    try:
+        assert access._inbox_store(config_root, registration)[1] is variables
+        reconnect = registration._reregister
+        disconnected = []
+
+        def observe_disconnect() -> bool:
+            # The thread and old PID alone must not authenticate a dead socket.
+            disconnected.append(registration._inbox_sink(config_root, old_pid) is None)
+            return reconnect()
+
+        monkeypatch.setattr(registration, "_reregister", observe_disconnect)
+        result = roll_broker(config_root, force=True)
+        reaper.add(result.new_pid)
+        assert result.status == "rolled" and result.new_pid is not None
+        successor = result.new_pid
+        assert _await(lambda: registration._inbox_sink(config_root, successor) is variables)
+        assert disconnected == [True]
+        assert registration._inbox_sink(config_root, old_pid) is None
+        assert access._inbox_store(config_root, registration)[1] is variables
+    finally:
+        registration.close()
+
+
 def test_a_descendant_during_reregistration_is_held_then_notified(
     config_root: Path, keyfile_store: bytes, reaper: Reaper, monkeypatch: pytest.MonkeyPatch
 ) -> None:

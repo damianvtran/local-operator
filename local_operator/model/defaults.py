@@ -87,6 +87,9 @@ SUGGESTED_MODELS: dict[str, SuggestedModel] = {
     "openai": SuggestedModel("gpt-6.2-sol", "GPT-6.2 Sol"),
     # DeepSeek serves V4.1 Flash on the stable direct API id, not a dated id.
     "deepseek": SuggestedModel("deepseek-flash", "DeepSeek V4.1 Flash"),
+    # Together AI hosts DeepSeek V4.1 Flash under HuggingFace-style org/model ids;
+    # verified live on https://api.together.xyz/v1/models (2026-12-17).
+    "together": SuggestedModel("deepseek-ai/DeepSeek-V4.1-Flash-1214", "DeepSeek V4.1 Flash 1214"),
     # docs.z.ai/guides/llm/glm-5.4: Coding Plan only at launch. Both lop Z.AI
     # logins go to /api/coding/paas/v4, including the pasted-key login.
     "zai": SuggestedModel("glm-5.4", "GLM-5.4"),

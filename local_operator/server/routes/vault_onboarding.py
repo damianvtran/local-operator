@@ -274,7 +274,7 @@ def _read(
 
 def _read_local_record(path: Path, schema: int) -> dict[str, Any] | None:
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
     # Do not follow a replacement link or block on a FIFO swapped in after lstat.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -282,9 +282,48 @@ def _read_local_record(path: Path, schema: int) -> dict[str, Any] | None:
         if not os.path.samestat(info, os.fstat(handle.fileno())):
             return None
         data = json.load(handle)
+        if not _unchanged(info, os.fstat(handle.fileno())):
+            return None
     if isinstance(data, dict) and type(data.get("schema")) is int and data["schema"] == schema:
         return data
     return None
+
+
+def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+    return (
+        os.path.samestat(before, after)
+        and before.st_ctime_ns == after.st_ctime_ns
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_size == after.st_size
+        and before.st_nlink == after.st_nlink
+    )
+
+
+def _read_cache_with_idle_lock(cache: Path, schema: int, lock: Path) -> dict[str, Any] | None:
+    # A CAS read leaves this inode behind. Never use _grant_lock here: it
+    # creates missing files and waits for writers on a read-only status route.
+    before = lock.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(lock, flags)
+    try:
+        if not _unchanged(before, os.fstat(fd)):
+            return None
+        if os.name == "nt":  # pragma: no cover - Windows xplat lock
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBRLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        data = _read_local_record(cache, schema)
+        if not _unchanged(before, os.fstat(fd)) or not _unchanged(before, lock.lstat()):
+            return None
+        return data
+    finally:
+        os.close(fd)  # also releases the nonblocking lock
 
 
 def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavailable"]:
@@ -311,38 +350,22 @@ def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavai
             if marker is None or marker.get("stopped") is not True:
                 return "unavailable"
             state = "paused"
-        elif names == {vault.ELIGIBILITY_NAME}:
+        elif names in ({vault.ELIGIBILITY_NAME}, {vault.ELIGIBILITY_NAME, vault._GRANT_LOCK_NAME}):
             # The old background refresh writes a closed cache even on a clean
             # Team device. Recognize only a cache without any device binding.
-            cache = _read_local_record(directory / vault.ELIGIBILITY_NAME, vault.SCHEMA)
-            if (
-                cache is None
-                or cache.get("eligible") is not False
-                or cache.get("delegations_available") is not False
-                or not isinstance(cache.get("base_url"), str)
-                or type(cache.get("checked_at")) not in (int, float)
-                or cache.keys()
-                - {
-                    "schema",
-                    "base_url",
-                    "checked_at",
-                    "eligible",
-                    "delegations_available",
-                    "tenant_id",
-                    "closed_by",
-                }
-            ):
+            path = directory / vault.ELIGIBILITY_NAME
+            cache = (
+                _read_cache_with_idle_lock(path, vault.SCHEMA, directory / vault._GRANT_LOCK_NAME)
+                if vault._GRANT_LOCK_NAME in names
+                else _read_local_record(path, vault.SCHEMA)
+            )
+            if not vault.is_unbound_closed_cache(cache):
                 return "unavailable"
         elif names:
             # Any other entry, including a broken link, could be an enrollment,
             # trust pin, grant or incomplete setup. No content can prove a person.
             return "unavailable"
-        after = directory.lstat()
-        if (
-            not os.path.samestat(before, after)
-            or before.st_ctime_ns != after.st_ctime_ns
-            or before.st_mtime_ns != after.st_mtime_ns
-        ):
+        if not _unchanged(before, directory.lstat()):
             return "unavailable"
         return state
     except (OSError, ValueError, RecursionError):

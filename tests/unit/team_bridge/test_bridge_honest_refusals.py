@@ -486,16 +486,19 @@ async def test_a_scanner_fault_refuses_and_never_fails_open(
     assert client.touched == [] and list(tmp_path.iterdir()) == []
 
 
-def test_the_vault_sentence_never_states_the_handoff_as_working() -> None:
-    """Review S-4: the Vault path is named as intended, and as not available yet."""
+def test_vault_guidance_is_conditional_without_probing_access() -> None:
+    """A local scan knows neither the runtime's tool surface nor the operator's intent."""
 
     from local_operator.team_bridge.secret_guard import refuse_secret_in
 
     refused = refuse_secret_in("dm", f"key {AWS_KEY_ID}")
     assert refused is not None
-    assert "not available to agents yet" in refused["error"]
-    assert "The way to share one is" not in refused["error"]
-    assert refused["error"].count("Vault") == VAULT_HANDOFF_SENTENCE.count("Vault")
+    message = refused["error"]
+    assert "not available to agents yet" not in message
+    assert "operator requested" in message and "tools offer it" in message
+    assert "existing credential by name" in message and "only its structured reference" in message
+    assert "lop vault status --json" in message and "guide://credentials" in message
+    assert "Never paste" in message and AWS_KEY_ID not in message
 
 
 # --- B2 client follow-ups (deferred from #3430: S-5, N-3, Q-O2) --------------

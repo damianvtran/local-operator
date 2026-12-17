@@ -1712,6 +1712,7 @@ class SignedAdmissionIntent(NamedTuple):
     template_sha256: str | None = None
     file_count: int | None = None
     file_reason: str | None = None
+    transfer_digest: str | None = None
 
 
 def valid_signed_admission_intent(intent: SignedAdmissionIntent) -> bool:
@@ -1719,11 +1720,18 @@ def valid_signed_admission_intent(intent: SignedAdmissionIntent) -> bool:
     from .agent_file_reads import FILE_WITHHELD_CODES, FILES_MAX
     from .client import screening_file_grant_template_hashes
 
-    phase, files_hash, template, count, reason = intent
+    phase, files_hash, template, count, reason, transfer_digest = intent
     if phase == "new":
         return intent == SignedAdmissionIntent("new")
     if phase not in ("staged", "fallback", "accepted", "refused"):
         return False
+    if transfer_digest is not None:
+        return (
+            phase != "fallback"
+            and isinstance(transfer_digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", transfer_digest) is not None
+            and intent == SignedAdmissionIntent(phase, transfer_digest=transfer_digest)
+        )
     if files_hash is not None:
         return (
             phase != "fallback"
@@ -12472,7 +12480,8 @@ class Store:
         "body_hash TEXT NOT NULL, envelope_digest TEXT NOT NULL, "
         "phase TEXT NOT NULL DEFAULT 'new' CHECK (phase IN "
         "('new','staged','fallback','accepted','refused')), files_hash TEXT, template_sha256 TEXT, "
-        "file_count INTEGER, file_reason TEXT, PRIMARY KEY (owner_key, message_id, generation))"
+        "file_count INTEGER, file_reason TEXT, transfer_digest TEXT, "
+        "PRIMARY KEY (owner_key, message_id, generation))"
     )
 
     _WORK_SCOPE_DDL = (
@@ -14001,9 +14010,20 @@ class Store:
             exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='owner_release_admissions' AND type='table'"
             ).fetchone()
+            # This optional journal predates transfers. Keep legacy reads read-only;
+            # the first writer adds the nullable column under the same write lock.
+            has_transfer = exists is not None and any(
+                col[1] == "transfer_digest"
+                for col in conn.execute("PRAGMA table_info(owner_release_admissions)")
+            )
+            if exists is not None and after is not None and not has_transfer:
+                conn.execute("ALTER TABLE owner_release_admissions ADD COLUMN transfer_digest TEXT")
+                has_transfer = True
+            transfer = "a.transfer_digest" if has_transfer else "NULL"
             row = (
                 conn.execute(
-                    "SELECT a.phase, a.files_hash, a.template_sha256, a.file_count, a.file_reason "
+                    "SELECT a.phase, a.files_hash, a.template_sha256, a.file_count, a.file_reason, "
+                    f"{transfer} "
                     "FROM owner_release_admissions a "
                     "JOIN screening_receipts r USING (owner_key, message_id) "
                     "LEFT JOIN screening_policy p ON p.owner_key=a.owner_key "
@@ -14012,7 +14032,8 @@ class Store:
                     "AND a.envelope_digest=r.envelope_digest "
                     "AND a.generation=r.creator_generation AND a.body_hash=r.body_sha256 "
                     "AND r.verdict='allow' AND r.template_sha256=? "
-                    "AND (a.files_hash IS NULL OR r.policy_epoch=p.epoch)",
+                    f"AND ((a.files_hash IS NULL AND {transfer} IS NULL) "
+                    "OR r.policy_epoch=p.epoch)",
                     (
                         *key,
                         owner.credential_id,
@@ -14029,11 +14050,16 @@ class Store:
                 actual = None  # malformed is unknown, never a never-dispatched marker
             if after is None:
                 return actual
-            if actual is None or actual != before or not valid_signed_admission_intent(after):
+            if (
+                actual is None
+                or actual != before
+                or not valid_signed_admission_intent(after)
+                or (actual.phase != "new" and actual.transfer_digest != after.transfer_digest)
+            ):
                 raise StoreRefused("admission_unverified", "signed admission intent changed")
             conn.execute(
                 "UPDATE owner_release_admissions SET phase=?, files_hash=?, template_sha256=?, "
-                "file_count=?, file_reason=? "
+                "file_count=?, file_reason=?, transfer_digest=? "
                 "WHERE owner_key=? AND message_id=? AND generation=?",
                 (*after, *key),
             )

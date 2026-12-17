@@ -32,6 +32,7 @@ from typing import Callable, Literal, Mapping
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import ITEM_ID_RE, VaultClient
 from local_operator.vault_agent.resolve import (
+    GATE_CLOSED,
     INVALID_ID,
     KEY_UNREADABLE,
     LOCAL_STOPPED,
@@ -402,11 +403,7 @@ def prepare_share(
 
     gate = eligibility.gate(config_dir)
     if gate is None:
-        raise VaultAgentRefusal(
-            "not_available",
-            "Radient Vault agent access is not available on this machine (it needs a "
-            "signed-in Radient Team plan and enrolled Vault device). Use the local secret store.",
-        )
+        raise VaultAgentRefusal("not_available", GATE_CLOSED)
     if not gate.is_gen2 and eligibility.is_floor_pinned_gen2(config_dir):
         raise VaultAgentRefusal(
             "floor_unavailable",

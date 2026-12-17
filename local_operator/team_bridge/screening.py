@@ -954,6 +954,21 @@ def validate_envelope(
             return None, "envelope_malformed"
         files = raw_files
 
+    # The connector commits to the authenticated route and transfer reference,
+    # not just the (always empty) body. The commitment belongs to the receipt
+    # and signed-release input, never to the rendered prompt or model result.
+    transfer_binding = item.get("transfer_binding")
+    if "transfer_binding" in item and (
+        not isinstance(transfer_binding, str)
+        or not _SHA256_HEX.fullmatch(transfer_binding)
+        or body_bytes
+        or files is not None
+        or attachments is not None
+        or is_external
+        or sender_kind != "agent"
+    ):
+        return None, "envelope_unbound"
+
     # Routing (bridge-screen-v5): closed values only; anything else reads as
     # "not stated", so the message falls back to the policy template.
     addressed = (
@@ -1079,6 +1094,7 @@ def validate_envelope(
             # itself is not hashed here — ``files_hash`` already covers every byte of
             # every file through the hub's own commitment.
             **({"files_hash": files.files_hash} if files is not None else {}),
+            **({"transfer_binding": transfer_binding} if transfer_binding is not None else {}),
             # HUB-STATED routing only (bridge-screen-v5). The digest keys the
             # content-addressed verdict and answer caches, and v5's verdict
             # depends on who was asked: a byte-identical "can you build X?" may

@@ -1612,6 +1612,7 @@ class ValidationDescriptor:
 
 VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
     "deepseek": ValidationDescriptor("https://api.deepseek.com/v1/models"),
+    "together": ValidationDescriptor("https://api.together.xyz/v1/models"),
     "openai": ValidationDescriptor("https://api.openai.com/v1/models"),
     "openrouter": ValidationDescriptor(
         "https://openrouter.ai/api/v1/models",
@@ -1648,22 +1649,27 @@ VALIDATION_ENDPOINTS: dict[str, ValidationDescriptor] = {
 }
 
 
-def _check_model_exists_payload(hosting: str, model: str, response_data: dict[str, Any]) -> bool:
+def _check_model_exists_payload(
+    hosting: str, model: str, response_data: dict[str, Any] | list[Any]
+) -> bool:
     """Check if a model exists in the provider's response data.
 
     Payload shapes differ per provider (Google nests under ``models`` with
-    ``models/`` prefixes; Ollama uses ``name``; the rest use ``data`` with
-    ``id`` or ``name``). Anthropic ``-latest`` aliases match by prefix.
+    ``models/`` prefixes; Ollama uses ``name``; Together returns a top-level
+    JSON array; the rest use ``data`` with ``id`` or ``name``). Anthropic
+    ``-latest`` aliases match by prefix.
     """
-    if hosting == "google":
+    if isinstance(response_data, list):
+        models = [m for m in response_data if isinstance(m, Mapping)]
+    elif hosting == "google":
         models = response_data.get("models", [])
         return any(m.get("name", "").replace("models/", "") == model for m in models)
-
-    if hosting == "ollama":
+    elif hosting == "ollama":
         models = response_data.get("models", [])
         return any(m.get("name", "") == model for m in models)
+    else:
+        models = response_data.get("data", [])
 
-    models = response_data.get("data", [])
     if not models:
         return False
 

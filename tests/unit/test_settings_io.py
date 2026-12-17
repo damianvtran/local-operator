@@ -3939,7 +3939,7 @@ def test_delegated_max_age_refuses_a_bool_and_a_float() -> None:
 def test_delegated_rows_carry_the_contract_a_bounded_control_needs() -> None:
     """minimum/maximum/unit are the whole contract the desktop control renders."""
     hours = settings_io.BY_KEY["session.cleanup.delegated.max_age_hours"]
-    assert (hours.minimum, hours.maximum, hours.unit, hours.default) == (2, 720, "hours", 48)
+    assert (hours.minimum, hours.maximum, hours.unit, hours.default) == (2, 720, "hours", 24)
     assert hours.gated_by == "session.cleanup.delegated.enabled"
     switch = settings_io.BY_KEY["session.cleanup.delegated.enabled"]
     assert switch.default is True and switch.kind is Kind.BOOL

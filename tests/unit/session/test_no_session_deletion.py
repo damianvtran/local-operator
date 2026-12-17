@@ -1891,6 +1891,14 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # directory still exists is never touched. The spool lock is unlinked only
     # while held; a busy or unopenable lock remains in place.
     (
+        "local_operator/session/cleanup.py::_unlink_cache_file",
+        "os.unlink",
+        "Unlinks ONLY an lstat-confirmed regular file (S_ISREG, never symlink or "
+        "directory) verified to resolve strictly inside <config>/cache/, called only "
+        "from _drop_session_sidecars for per-session derived caches after the session "
+        "directory has already been removed",
+    ),
+    (
         "local_operator/session/cleanup.py::_drop_session_sidecars",
         "<path>.unlink",
         "Unlinks the removed session's own file-scan cache entry, prewarm settlement "
@@ -1920,7 +1928,8 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/session/compression.py::_publish",
         "os.replace",
-        "os.replace(tmp FILE, destination FILE): transcript archive, cache meta or "
+        "os.replace(tmp FILE, destination FILE): transcript archive, cache meta, "
+        "compacted subagent-roster.v1.json, .compression-cooldown, sweep state, or "
         "sessions/last-compression.json; a session directory is never a destination.",
     ),
     (
@@ -1934,9 +1943,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/session/compression.py::_unlink_file",
         "os.unlink",
-        "Single os.unlink, lstat-guarded to regular files only: the pass's own .tmp, "
-        "the original transcript only after a verified archive exists, that archive on "
-        "rollback, and an archive after a verified restore. Never a session directory.",
+        "Single os.unlink, lstat-guarded to regular files (S_ISREG) only: the pass's "
+        "own .tmp, the original transcript only after a verified archive exists, that "
+        "archive on rollback, an archive after a verified restore, invalidated plain-inode "
+        "derived caches (transcript_prefix, transcript_index, read-models, cold_replay, "
+        "tail-anchor, .compression-cooldown), and offset-invalidated <32hex>.json proof "
+        "files inside .file-provenance/ on folded archives (preserving meta.json and "
+        ".file-provenance.initialized.json). Never a session directory.",
     ),
     (
         "local_operator/session/cleanup.py::_write_record",

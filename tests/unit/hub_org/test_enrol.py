@@ -376,6 +376,122 @@ def test_background_boundary_runs_on_a_thread(cfg: Path, monkeypatch) -> None:
     assert seen == ["daemon-start"]
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "proxy_rotated",
+        "wrong_account",
+        "destination",
+        "queued_switch",
+        "switch",
+        "refused",
+        "outage",
+        "not_member",
+    ],
+)
+def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) -> None:
+    from contextlib import nullcontext
+
+    from local_operator.providers.auth_store import AuthStore
+
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    store = AuthStore(db_path=cfg / "auth.db")
+    seen = []
+
+    class Client:
+        def list_memberships(self):
+            seen.append("GET")
+            if case == "switch":
+                store.observe_desktop_login("radient", "synthetic-b", "b")
+            if case in {"outage", "refused"}:
+
+                class Unavailable(Exception):
+                    status_code = 503 if case == "outage" else 403
+
+                raise Unavailable()
+            if case == "not_member":
+                return []
+            return [
+                dict(tenant_id="t-1", role="member", status="active", plan={"status": "active"})
+            ]
+
+    monkeypatch.setattr(el, "person_client", lambda *_: (Client(), "a"))
+    monkeypatch.setattr(enrol, "refresh_team_tools", lambda *_, **kw: seen.append("tools"))
+    monkeypatch.setattr(enrol, "sync_new_teams", lambda *_: seen.append("sync"))
+    try:
+        for account in ("a", "b"):
+            store.upsert_credential(
+                "radient",
+                {
+                    "type": "oauth",
+                    "account_id": account,
+                    "access": f"synthetic-{account}",
+                    "expires": int(time.time() * 1000) + 3_600_000,
+                },
+            )
+        store.observe_desktop_login("radient", "synthetic-a", "a")
+        before = el.record_path(cfg).read_bytes()
+        with el.refresh_lock(cfg) if case == "queued_switch" else nullcontext():
+            thread = enrol.on_desktop_team_change(
+                cfg,
+                store,
+                base=BASE + "/other" if case == "destination" else BASE,
+                tenants={ORG.tenant_id},
+                boundary="team-trial",
+                account_id="b" if case == "wrong_account" else "a",
+                bearer="synthetic-b" if case == "proxy_rotated" else "synthetic-a",
+            )
+            if case == "queued_switch":
+                assert thread is not None
+                store.observe_desktop_login("radient", "synthetic-b", "b")
+        if thread is not None:
+            thread.join(5)
+            assert not thread.is_alive()
+        if case in {"proxy_rotated", "wrong_account", "destination", "queued_switch"}:
+            assert seen == []
+        else:
+            assert seen == ["GET"]
+        if case in {"refused", "outage", "not_member"}:
+            # The old person's Team cannot survive a failed switch to A.
+            assert not el.eligible_orgs(cfg)
+            assert _record(cfg)["account_id"] == "a"
+        else:
+            assert el.record_path(cfg).read_bytes() == before
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("change", ["row", "account", "approval", "verdict", "resolver"])
+def test_team_status_admission_is_pinned_across_resolution_and_return(cfg, monkeypatch, change):
+    from types import SimpleNamespace
+
+    row = SimpleNamespace(id=7, created_at=123, data={"account_id": "acct"})
+    store = SimpleNamespace(
+        db_path=cfg / "auth.db", current_local_oauth_credential=lambda *a, **kw: row
+    )
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    read = el.TeamRead.capture(el.DesktopLogin.capture(store, BASE))
+    assert read is not None and read.current() and read.client() is not None
+    if change == "row":
+        row.created_at += 1  # same visible account, replacement OAuth row
+    elif change == "account":
+        row.data["account_id"] = "other"
+    elif change == "approval":
+        monkeypatch.delenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE")
+    elif change == "verdict":
+        el.update_record(cfg, lambda d: d.update(checked_at=read.checked_at + 1))
+    else:
+
+        def moved(*_):
+            row.id += 1
+            return object(), "acct"
+
+        monkeypatch.setattr(el, "person_client", moved)
+    with pytest.raises(PermissionError):
+        read.client()
+    assert not read.current()
+
+
 def test_radient_sign_in_fires_the_boundary_once_and_logout_clears(
     tmp_path: Path, monkeypatch
 ) -> None:

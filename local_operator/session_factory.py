@@ -5997,6 +5997,19 @@ def _store_maintenance_thread_main(
         # The launch pass is over: release anything awaiting it BEFORE the
         # sweeps below, which run for the life of the process.
         done_event.set()
+        compression_worker: threading.Thread | None = None
+        if not stop_event.is_set():
+            compression_worker = threading.Thread(
+                target=_run_compression_sweeps,
+                args=(config_manager, config_dir, live_dir, stop_event),
+                name="store-compression-sweeps",
+                daemon=True,
+            )
+            try:
+                compression_worker.start()
+            except RuntimeError:
+                compression_worker = None
+                logger.debug("compression sweep worker could not start", exc_info=True)
         _run_storage_hygiene(config_dir, stop_event)
         _run_delegated_sweeps(config_manager, config_dir, live_dir, stop_event)
         # If delegated sweeps returned because the delegated switch is off (not
@@ -6006,6 +6019,8 @@ def _store_maintenance_thread_main(
             if stop_event.wait(3600.0):
                 break
             _run_storage_hygiene(config_dir, stop_event)
+        if compression_worker is not None and stop_event.is_set():
+            compression_worker.join(timeout=1.0)
     finally:
         done_event.set()
 
@@ -6020,6 +6035,39 @@ def _run_storage_hygiene(config_dir: Path, stop_event: threading.Event) -> None:
         run_storage_hygiene(config_dir)
     except Exception:  # noqa: BLE001 — housekeeping never fails a session
         logger.debug("auxiliary storage hygiene failed", exc_info=True)
+
+
+def _run_compression_sweeps(
+    config_manager: ConfigManager,
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> None:
+    """Periodic hourly transcript-compression and roster-compaction sweeps.
+
+    Runs alongside :func:`_run_delegated_sweeps` sharing ``stop_event``, with its
+    own cross-process flock (``.compression-sweep.lock``) and freshness stamp
+    (1 h steady-state, 5 s drain resume while ``budget_exhausted=True``, 30 s
+    budget per pass). Never raises into session startup or runtime loops.
+    """
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.session.compression import (
+            live_policy_provider,
+            run_compression_sweeps,
+        )
+
+        run_compression_sweeps(
+            config_dir,
+            live_policy_provider(config_manager, config_dir),
+            live_dir=live_dir,
+            actor="periodic",
+            should_stop=stop_event.is_set,
+            wait=stop_event.wait,
+        )
+    except Exception:  # noqa: BLE001 — housekeeping never fails a session start
+        logger.debug("transcript compression sweeps failed", exc_info=True)
 
 
 def _run_delegated_sweeps(

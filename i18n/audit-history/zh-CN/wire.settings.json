@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.settings",
-  "history_sha256": "747ef25d6e8acbcf93888dcde4dd69844491e61486dfd7b4c64629f7c49a08d9",
+  "history_sha256": "d8dec1a15507536d1816fbf4839ff70996bdd1ffdcaf56b369c91eb940fdf515",
   "entries": [
     {
       "locale": "zh-CN",
@@ -7881,6 +7881,139 @@
       },
       "status": "passed",
       "note": "Only the numeral in wire.settings.session_compression_after_days.help changed from 30 to 14. Current source and target differ from the prior passed namespace by exactly that numeric delta; unchanged audited context, key/ICU parity, idle-days bounds and enabled gating were verified independently."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "9b8b5259d7e2cafd51255f16f6fa1d15e5f3777753ff20ee3ee5f37dfd6c0006",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
+      ],
+      "contribution_key_count": 2,
+      "references": {
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Translator-only receipt for 2-key delta in wire.settings (session_compression_after_days.help: Default 14 -> 1 as '默认1。', 52 cells; session_compression_enabled.help: '启动时压缩较早的记录。' -> '自动压缩较早的记录。', 72 cells vs old 74 cells, within ~100-cell budget). Full-width punctuation, no CJK-Latin space, glossary '记录'/'会话', NFC clean, no Cf/bidi controls, 917 other keys byte-identical to prior audited file. Independent i18n-auditor pass required before shipping."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "9b8b5259d7e2cafd51255f16f6fa1d15e5f3777753ff20ee3ee5f37dfd6c0006",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in translator subagent context; left null rather than guessed."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev independent read-only audit; conversation 66bdbaba-7635-4951-83bf-7240ee5ed866; distinct from translator fad77821-5626-4bc4-b570-4bbcdc522d78 and source author at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in auditor subagent context; left null rather than guessed.",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "audited_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
+      ],
+      "head": "6b416f5d41153faa0ffbe566d453bdc9ef5f58e0",
+      "references": {
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): 默认1 & concise '自动压缩较早的记录' (72c), full-width punctuation, no CJK-Latin space, glossary 记录/会话, NFC clean."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings",
+      "source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "bb72c8c36f0167365c192177fe944f8769e6b7f3962c8c66945a421ec4190ebd",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77 or merge 56e18c633e7d)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "contribution_key_count": 1,
+      "references": {
+        "base": "56e18c633e7dcde8b94d7ed6736bdbe307c8477e",
+        "prior_passed_source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+        "prior_passed_target_sha256": "9b8b5259d7e2cafd51255f16f6fa1d15e5f3777753ff20ee3ee5f37dfd6c0006",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads after merging origin/main (PR #5416) at 56e18c633e: 1 changed key vs origin/main wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('空闲多少小时后清除：2至720（30天）。默认24。'). Preserves full-width punctuation, no CJK-digit spacing, Latin digits, NFC, no Cf controls, 44 cells (unchanged). All other keys (including PR #5416's 2 keys) byte-identical to origin/main's passed target. Independent i18n-auditor pass required before regenerating shipped.json."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings",
+      "source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "bb72c8c36f0167365c192177fe944f8769e6b7f3962c8c66945a421ec4190ebd",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77 or merge 56e18c633e7d)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; conversation 82784dc1-3794-4737-828d-e4f7c722c044; independent from translator 57b94469-5994-4702-9134-f724afdb5bbe)",
+        "model": null,
+        "date": "2026-12-17",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed."
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "references": {
+        "head_audited": "319d25662dc857d654183350c5aad2a40aa446e4",
+        "base": "56e18c633e7dcde8b94d7ed6736bdbe307c8477e",
+        "origin_main": "3dd01648a44a78b482b0254e22caea91756836bd",
+        "prior_passed_source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+        "prior_passed_target_sha256": "9b8b5259d7e2cafd51255f16f6fa1d15e5f3777753ff20ee3ee5f37dfd6c0006",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "6d9b370681d5d7fa19659240c4286a0617b303c44965b5804f4a763a2df17b52"
+      },
+      "note": "Post-merge independent audit passed (319d25662d vs origin/main 3dd01648a4): only wire.settings.session_cleanup_delegated_max_age_hours.help differs (48->24, byte-identical to audited 4521d6a453); other 918 keys byte-identical to origin/main, 919/919 parity."
     }
   ]
 }

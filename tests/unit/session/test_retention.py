@@ -349,6 +349,9 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         # The owner runtime's team-attachment observation: bookkeeping ABOUT a
         # restore, written with the directory mtime restored.
         resume.TEAM_STATE_SIDECAR_NAME,
+        # The post-restore compression cooldown sidecar: bookkeeping preventing
+        # compress->wake->compress thrashing within 24h without moving activity.
+        compression.COOLDOWN_SIDECAR_NAME,
     }
     assert retention._SIDECAR_NAMES == frozenset(expected)
 

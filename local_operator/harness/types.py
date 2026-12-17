@@ -4571,6 +4571,9 @@ class LoopConfig(BaseModel):
     get_inline_ui_hint: Callable[["ModelSpec"], str | None] | None = Field(
         default=None, exclude=True
     )
+    # The conversation's inline-UI replay floor (a message id at or after which
+    # native signed thinking may replay). Read per call beside the hint.
+    get_native_replay_floor: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
     # Required in practice: stream one assistant response. Providers implement
     # this; the loop only knows the signature.
@@ -5414,6 +5417,12 @@ class ChatRequest(BaseModel):
     # it only after encoding the durable prefix. As a declared field it is
     # still covered by the armed one-turn retry/copy integrity check.
     inline_ui_hint: str | None = Field(default=None, exclude=True, repr=False)
+    # Durable message-id anchor for the inline-UI head-row latch. When set, the
+    # Anthropic renderer refuses NATIVE replay (signed thinking) for every
+    # message BEFORE this id: those blocks were signed without the latched head
+    # row, so replaying them under it is HTTP 400. ``None`` (every request built
+    # before the latch needed a floor) keeps today's behaviour exactly.
+    native_replay_floor: str | None = Field(default=None, exclude=True, repr=False)
     # The generation bound for THIS call. Left ``None`` it is filled from
     # :func:`turn_output_budget` by the validator at the end of this class, so a
     # request built anywhere in the harness is bounded without the caller having

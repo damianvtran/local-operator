@@ -1802,7 +1802,7 @@ ACTIVE_ROUTE_CUSTOM_TYPE = "active_model_route"
 SUBAGENT_ROSTER_CUSTOM_TYPE = _roster_sidecar.SUBAGENT_ROSTER_CUSTOM_TYPE
 SUBAGENT_ROSTER_SIDECAR = _roster_sidecar.SUBAGENT_ROSTER_SIDECAR
 _SUBAGENT_ROSTER_VERSION = _roster_sidecar.SUBAGENT_ROSTER_VERSION
-_SUBAGENT_SUMMARY_CHARS = 500
+_SUBAGENT_SUMMARY_CHARS = _roster_sidecar.SUBAGENT_SUMMARY_CHARS
 #: The Librarian's duty-session tools when her packaged seed cannot be read
 #: (#3028, review round 2 m2): the seed 1.1.0 list, every entry read-tier.
 #: Kept equal to the seed by ``test_librarian_tool_surface``.
@@ -5145,12 +5145,7 @@ def _subagent_job_row(job: AsyncJob) -> dict[str, Any]:
 
 def _compact_subagent_record(record: dict[str, Any]) -> dict[str, Any]:
     """Bound list-surface text while preserving the exact resume directory."""
-    compact = dict(record)
-    for key in ("prompt", "error_text", "result_text"):
-        value = compact.get(key)
-        if value is not None:
-            compact[key] = str(value)[:_SUBAGENT_SUMMARY_CHARS]
-    return compact
+    return _roster_sidecar.compact_subagent_record(record)
 
 
 # Bounded retry for the roster sidecar's ``os.replace`` on non-POSIX hosts.
@@ -6878,6 +6873,18 @@ class Session:
         self._inline_ui_head_latch_compaction_id: str | None = (
             latched_compaction if isinstance(latched_compaction, str) else None
         )
+        # Native signed thinking at or after this message id may replay; before
+        # it the blocks were signed without the latched head row (HTTP 400), so
+        # the Anthropic renderer drops them to the visible-only render. Absent
+        # on rows written before the floor existed: no floor, today's behaviour.
+        latched_floor = saved_latch.get("replay_floor")
+        self._inline_ui_replay_floor: str | None = (
+            latched_floor if isinstance(latched_floor, str) else None
+        )
+        # Message id of the human input that opened the CURRENT run, set in
+        # ``_run_turn`` and consumed by the first latch settle of that run: only
+        # a run that begins on a human turn is a clean boundary for the floor.
+        self._inline_ui_boundary_id: str | None = None
         # Whether the block provider accepts the live ``model_label`` argument.
         # Computed once here rather than per call: the factory and subagent
         # providers do, a bare zero-arg callable (some hosts, most tests) does
@@ -8447,9 +8454,24 @@ class Session:
         self._computer_worker: Any = None
         self._computer_host_advertisable = self._computer_tool_advertisable()
         self._merge_capability_tools()
+        self._reconcile_bridge_tool()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
         synced = self._filter_declared(self._tools)
+        # The factory's warm context has no owner-turn witness. Unlike an
+        # inventory merge, this can only extend an existing local secret tool;
+        # it must never mount one in a restricted session that omitted it.
+        if (
+            self._owner_prompt_consent
+            and self._has_ui
+            and not self._origin_parent_session_id
+            and getattr(self.bridge_runtime, "transfer_device", None) is not None
+        ):
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            for index, tool in enumerate(synced):
+                if tool.name == "secret":
+                    synced[index] = with_transfer_schema(tool, self._build_tool_context())
         if synced != self._tools:
             self._tools = synced
             self._context.tools = self._tools
@@ -10760,10 +10782,21 @@ class Session:
         preceded this block when it was created is missing") plus a miss of the
         whole message-level cache. So the head row belongs to the conversation:
 
-        - Unlatched, the first call whose live hint is present latches it, but
-          only while the history holds no signed thinking (those blocks were
-          signed WITHOUT the row; adding it would shift their prefix). No live
-          hint means no head row and no latch.
+        - Unlatched, the first call whose live hint is present latches it.
+          While history holds NO signed thinking (those blocks were signed
+          WITHOUT the row), that is any call. Once history DOES hold signed
+          thinking (a long conversation whose earlier turns ran without the
+          hint, e.g. wakes), the latch may only start at a CLEAN BOUNDARY: the
+          run began at a human user message (``_inline_ui_boundary_id``, set by
+          ``_run_turn`` and consumed here by this run's first model call), so
+          no tool loop is in flight and no steer or wake inside one can move
+          the head. The row then records a ``replay_floor``: that boundary
+          message's id. The Anthropic renderer refuses NATIVE replay (signed
+          thinking) for every message BEFORE the floor, rendering them visible-
+          only, so no block signed without the row is ever replayed under it;
+          every block signed from here on was signed WITH the row, and the
+          "head row never changes" invariant holds. Cost: one cache miss.
+          No live hint means no head row and no latch.
         - Latched, every later Anthropic thinking request for this
           conversation sends the same bytes: later runs, wakes, steers, other
           surfaces, resumes and asides. A surface that cannot render widgets
@@ -10771,7 +10804,9 @@ class Session:
           without the capability (``inline_ui_text.project_inline_ui``).
         - Re-decided only at a compaction boundary, where history is rewritten
           anyway, and only once no signed thinking survives it (turns kept
-          verbatim may still carry blocks signed under the old row).
+          verbatim may still carry blocks signed under the old row). A re-decide
+          with no signed thinking surviving clears the floor: nothing signed
+          precedes the new head.
 
         Other wires and non-thinking requests keep following the live hint
         (tail placement, nothing signed), so this is a no-op for them.
@@ -10783,14 +10818,37 @@ class Session:
             inline_ui_hint_binds_head,
         )
 
+        # One shot per run: only this run's FIRST model call may start a latch
+        # from a human boundary; a later call (after a tool loop, or after a
+        # model switch mid-run) must not. Consumed before any early return.
+        boundary_id = self._inline_ui_boundary_id
+        self._inline_ui_boundary_id = None
         if not inline_ui_hint_binds_head(model):
             return
         live = self._live_inline_ui_hint()
         marker = self._transcript.latest_entry("compaction")
         compaction_id = marker.id if marker is not None else None
+        replay_floor: str | None = None
         if self._inline_ui_head_latch is None:
-            if live is None or carries_signed_thinking(self._context.messages):
+            if live is None:
                 return
+            if carries_signed_thinking(self._context.messages):
+                if boundary_id is None:
+                    return
+                # A tool loop in flight (an assistant tool-call turn as the
+                # newest assistant) is not a clean boundary: Anthropic requires
+                # that turn's signed thinking, which this floor would drop.
+                last_assistant = next(
+                    (
+                        message
+                        for message in reversed(self._context.messages)
+                        if getattr(message, "role", None) == "assistant"
+                    ),
+                    None,
+                )
+                if last_assistant is not None and getattr(last_assistant, "tool_calls", None):
+                    return
+                replay_floor = boundary_id
             decided = live
         elif compaction_id != self._inline_ui_head_latch_compaction_id:
             if carries_signed_thinking(self._context.messages):
@@ -10798,18 +10856,21 @@ class Session:
             decided = live
         else:
             return
-        if (decided, compaction_id) == (
+        if (decided, compaction_id, replay_floor) == (
             self._inline_ui_head_latch,
             self._inline_ui_head_latch_compaction_id,
+            self._inline_ui_replay_floor,
         ):
             return
         # Durable before the request that first carries it, like the prefix
         # epoch: a crash after dispatch must not resume without the row.
-        await self._transcript.append_custom(
-            INLINE_UI_HEAD_LATCH_CUSTOM_TYPE, {"text": decided, "compaction_id": compaction_id}
-        )
+        details: dict[str, object] = {"text": decided, "compaction_id": compaction_id}
+        if replay_floor is not None:
+            details["replay_floor"] = replay_floor
+        await self._transcript.append_custom(INLINE_UI_HEAD_LATCH_CUSTOM_TYPE, details)
         self._inline_ui_head_latch = decided
         self._inline_ui_head_latch_compaction_id = compaction_id
+        self._inline_ui_replay_floor = replay_floor
 
     def _inline_ui_head_hint(self, model: ModelSpec, live: str | None) -> str | None:
         """The hint a request for ``model`` carries: the latch where it binds."""
@@ -21080,6 +21141,9 @@ class Session:
         latch decides.
         """
         if self._published_tools is None:
+            # Boot admission may have learned the hub capability AFTER the
+            # factory built the session. Never change a published turn's prefix.
+            self._reconcile_bridge_tool()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -23050,7 +23114,29 @@ class Session:
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            _, operator_opened = session_lineage(self._session_id)
+            if owner_turn.transfer_command(required_text):
+                # No second card for an exact transfer command. The default
+                # notification surface (including headless argv) is NOT evidence
+                # of a local person, nor is an old row in another run.
+                if (
+                    not self._owner_turn_from_local_ui
+                    or not self._run_control_input
+                    or not self._has_local_foreground_approval_input()
+                    or self._job_id is not None
+                    or self._confinement_root is not None
+                    or self._shell_write_root is not None
+                ):
+                    return owner_turn.OwnerTurnWitness(
+                        False, reason=owner_turn.REASON_NOT_OWNER_HOST
+                    )
+                _, operator_opened = session_lineage(
+                    self._session_id,
+                    self._ancestor_session_ids(),
+                    state_root=self._config_dir,
+                    strict=True,
+                )
+            else:
+                _, operator_opened = session_lineage(self._session_id)
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False
@@ -26507,6 +26593,40 @@ class Session:
             return None
         return self._notify_inbox
 
+    def _reconcile_bridge_tool(self) -> None:
+        """Bind only an already-held Bridge to the owner host, then follow status.
+
+        The factory's warm context has no owner-turn witness. Both the schema
+        and executor capture that audience, so update them together through the
+        same declaration and op filters. A runtime is not itself a tool grant.
+        """
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or not self._owner_prompt_consent
+            or self._parent_session_ref is not None
+            or self._parent_session_id
+            or self._job_id is not None
+            or self._side_conversation
+            or getattr(runtime, "session_id", None) != self._session_id
+        ):
+            return
+        from local_operator.team_bridge.tool import bridge_needs_owner_binding
+
+        held = next((tool for tool in self._tools if tool.name == "bridge"), None)
+        if held is None or not bridge_needs_owner_binding(held, runtime):
+            return
+        # A resumed child may no longer have a live parent. Use the same
+        # durable provenance as the witness, including for policy reads.
+        from local_operator.guardrails.provenance import session_lineage
+
+        try:
+            _, owner = session_lineage(self._session_id, state_root=self._config_dir, strict=True)
+        except (OSError, ValueError):
+            return
+        if owner:
+            self._merge_capability_tools(("bridge",))
+
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.
 
@@ -29032,6 +29152,10 @@ class Session:
         # labels this one (a wake after a phone prompt inherits it instead).
         self._run_input_surface = None
         self._run_inline_ui_viewer_capable = False
+        # A clean boundary for the inline-UI latch floor: the id of the human
+        # user message that OPENS this run (None for a wake/cadence/steer-only
+        # run). Consumed by this run's first latch settle; never inherited.
+        self._inline_ui_boundary_id = None
         self._turn_items = []
         self._prepared_writes = {}
         self._turn_text_budget = TURN_TEXT_BUDGET
@@ -30095,6 +30219,18 @@ class Session:
         """
         if opener is not None:
             self._turn_opener = _turn_opener(opener)
+        # The run opens on a human user message (a typed prompt) only when it is
+        # the LAST opening input: a wake folded ahead of it still leaves it the
+        # human's turn, a wake/steer-only run has none. A clean boundary for the
+        # inline-UI latch floor (``_settle_inline_ui_head_latch``).
+        self._inline_ui_boundary_id = (
+            initial[-1].id
+            if initial
+            and isinstance(initial[-1], Message)
+            and initial[-1].role == "user"
+            and _input_surface_of(initial[-1]) is not None
+            else None
+        )
         if self._quiet_accepted_generation is not None:
             # Fail before touching initial/queued input or issuing inference.
             # A real new turn must use pipeline admission, which resets the
@@ -30840,6 +30976,7 @@ class Session:
                 get_inline_ui_hint=lambda model: self._inline_ui_head_hint(
                     model, self._live_inline_ui_hint()
                 ),
+                get_native_replay_floor=lambda: self._inline_ui_replay_floor,
                 get_steering_messages=self._drain_steering,
                 has_steering_messages=lambda: not self._steering_queue.empty(),
                 drain_steering_on_open=drain_steering_on_open,
@@ -43254,6 +43391,7 @@ class Session:
             purpose=keepalive.KEEPALIVE_PURPOSE,
             system_blocks=list(blocks),
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -47701,6 +47839,7 @@ class Session:
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -47822,6 +47961,7 @@ class Session:
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
@@ -48076,6 +48216,7 @@ class Session:
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
             inline_ui_hint=self._inline_ui_head_hint(self._model, None),
+            native_replay_floor=self._inline_ui_replay_floor,
             system_blocks_frozen=self._system_blocks_are_frozen(),
             system_stable_head_blocks=self._system_stable_head_blocks(),
             messages=messages,
