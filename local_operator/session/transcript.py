@@ -7735,6 +7735,12 @@ def _fold_pre_cut_message_entry(entry: TranscriptEntry) -> tuple[TranscriptEntry
             new_payload.pop("provider_payload", None)
         return replace(entry, payload=new_payload), True
     if role == "tool":
+        # Preserve Team Bridge tool results verbatim: ``bridge_egress.bridge_result_is_inbound``
+        # derives inbound taint directly from ``details`` keys (such as ``members``,
+        # ``content``, and ``text``), so stripping any >4 KiB key can flip taint in
+        # either direction.
+        if payload.get("tool_name") == "bridge":
+            return entry, False
         details = provider_payload.get("details")
         if not isinstance(details, dict):
             return entry, False
@@ -7884,7 +7890,7 @@ def fold_transcript_file_lines(
         return False, None
     first_line_of: dict[str, int] = {}
     msg_lines_by_id: dict[str, list[int]] = {}
-    compaction_rows: list[tuple[int, str | None, bool]] = []
+    compaction_rows: list[tuple[int, str | None, bool, bool]] = []
     prune_lines: set[int] = set()
     prunes: dict[str, str | dict[str, Any]] = {}
     newest_prune = -1
@@ -7905,9 +7911,10 @@ def fold_transcript_file_lines(
             first_line_of.setdefault(entry.id, line_idx)
             if entry.type == ENTRY_COMPACTION:
                 fk = entry.payload.get("first_kept_entry_id")
+                fk_is_none = fk is None
                 fk_str = fk if isinstance(fk, str) else None
                 _, has_bloat = _fold_compaction_entry(entry)
-                compaction_rows.append((line_idx, fk_str, has_bloat))
+                compaction_rows.append((line_idx, fk_str, fk_is_none, has_bloat))
             elif entry.type == ENTRY_PRUNE:
                 prune_lines.add(line_idx)
                 newest_prune = line_idx
@@ -7926,20 +7933,24 @@ def fold_transcript_file_lines(
                 if has_msg_bloat:
                     pre_cut_bloat_lines.add(line_idx)
 
-    # Compute compaction cut line identically to ``context_cut_index``.
+    # Compute compaction cut line identically to ``context_cut_index``:
+    # ``first_kept_entry_id is None`` cuts after the compaction row, whereas a
+    # malformed non-string value fails closed to 0 (matching full-history replay).
     if not compaction_rows:
         cut_idx = 0
     else:
-        newest_comp_line, newest_fk, _ = compaction_rows[-1]
-        if newest_fk is None:
+        newest_comp_line, newest_fk, newest_fk_is_none, _ = compaction_rows[-1]
+        if newest_fk_is_none:
             cut_idx = newest_comp_line + 1
-        else:
+        elif newest_fk is not None:
             cut_idx = first_line_of.get(newest_fk, 0)
+        else:
+            cut_idx = 0
 
-    protected_anchor_ids = {fk for _, fk, _ in compaction_rows if fk is not None}
+    protected_anchor_ids = {fk for _, fk, _, _ in compaction_rows if fk is not None}
     if len(compaction_rows) > _FOLD_KEEP_COMPACTIONS:
         superseded_compactions = {
-            idx for idx, _, has_bloat in compaction_rows[:-_FOLD_KEEP_COMPACTIONS] if has_bloat
+            idx for idx, _, _, has_bloat in compaction_rows[:-_FOLD_KEEP_COMPACTIONS] if has_bloat
         }
     else:
         superseded_compactions = set()

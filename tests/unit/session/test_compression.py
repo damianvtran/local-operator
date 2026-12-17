@@ -2384,6 +2384,8 @@ def test_after_archive_drops_plain_caches_and_folded_provenance_proofs(tmp_path:
             "idx_json": cache / "transcript_index" / f"{sid}.json",
             "idx_snap": cache / "transcript_index" / f"{sid}.snapshot",
             "rm_latest": cache / "transcript_index" / "read-models" / sid / "latest.json",
+            "rm_db": cache / "transcript_index" / "read-models" / sid / "read_model.sqlite3",
+            "rm_build_lock": cache / "transcript_index" / "read-models" / sid / ".build.lock",
             "cold_meta": cache / "cold_replay" / f"{sid}.json",
             "cold_abs": cache / "cold_replay" / f"{sid}.absence.json",
             "anchor": directory / compression.TAIL_ANCHOR_NAME,
@@ -2432,6 +2434,7 @@ def test_after_archive_drops_plain_caches_and_folded_provenance_proofs(tmp_path:
         "idx_json",
         "idx_snap",
         "rm_latest",
+        "rm_db",
         "cold_meta",
         "cold_abs",
         "anchor",
@@ -2439,17 +2442,28 @@ def test_after_archive_drops_plain_caches_and_folded_provenance_proofs(tmp_path:
         "prov_proof2",
     ):
         assert not folded_paths[key].exists(), key
+    assert folded_paths["rm_build_lock"].is_file()
     assert folded_paths["prov_meta"].is_file()
     assert folded_paths["prov_init"].is_file()
 
-    # 2. Held session (lossless): derived caches dropped, provenance proofs PRESERVED!
+    # 2. Held session (lossless): derived caches dropped, provenance proofs & .build.lock PRESERVED!
     held_dir = _session(config, "cacheheld", body=fold_body)
     assert cleanup.set_hold(sessions, "cacheheld", reason="evidence", by="tests")
     held_paths = _seed_caches("cacheheld", held_dir)
 
     assert compression.compress_session(held_dir).compressed is True
-    for key in ("prefix", "idx_json", "idx_snap", "rm_latest", "cold_meta", "cold_abs", "anchor"):
+    for key in (
+        "prefix",
+        "idx_json",
+        "idx_snap",
+        "rm_latest",
+        "rm_db",
+        "cold_meta",
+        "cold_abs",
+        "anchor",
+    ):
         assert not held_paths[key].exists(), key
+    assert held_paths["rm_build_lock"].is_file()
     assert held_paths["prov_proof"].is_file()
     assert held_paths["prov_proof2"].is_file()
     assert held_paths["prov_meta"].is_file()
@@ -2601,3 +2615,178 @@ def test_run_compression_sweeps_drain_steady_and_freshness(
     )
     assert reason2 == "stopped"
     assert calls["n"] == 0
+
+
+def test_seekable_zstd_rejects_stripped_checksum_and_trailing_garbage(tmp_path: Path) -> None:
+    """M1 regression: SeekableTranscriptFile._load_frame rejects both a checksum-stripped
+    frame (eof=False with matching expected_len) and trailing garbage bytes (unused_data)."""
+    import struct
+
+    zstd_mod = compression.zstd_decoder()
+    if zstd_mod is None:
+        pytest.skip("no zstd decoder available in this Python environment")
+
+    payload = b'{"id":"m1","type":"message","payload":{"role":"user","content":"hi"}}\n' * 40
+    compressor = zstd_mod.ZstdCompressor(
+        options={
+            zstd_mod.CompressionParameter.compression_level: compression.ZSTD_LEVEL,
+            zstd_mod.CompressionParameter.checksum_flag: 1,
+        }
+    )
+    valid_frame = compressor.compress(payload) + compressor.flush()
+
+    def _pack_seekable(frame_bytes: bytes, decomp_size: int) -> bytes:
+        table = struct.pack("<II", len(frame_bytes), decomp_size)
+        footer = struct.pack(
+            "<IBI", 1, compression._SEEKABLE_DESCRIPTOR, compression._SEEKABLE_FOOTER_MAGIC
+        )
+        skippable_payload = table + footer
+        skippable = (
+            struct.pack("<II", compression._SEEKABLE_SKIPPABLE_MAGIC, len(skippable_payload))
+            + skippable_payload
+        )
+        return frame_bytes + skippable
+
+    # Control: valid single-frame seekable archive decodes cleanly.
+    ok_archive = tmp_path / "valid.zst"
+    ok_archive.write_bytes(_pack_seekable(valid_frame, len(payload)))
+    with compression.SeekableTranscriptFile(ok_archive) as sf:
+        assert sf.read() == payload
+
+    # 1. Stripped 4-byte XXH64 checksum: decodes full expected_len bytes, eof=False.
+    stripped = valid_frame[:-4]
+    stripped_archive = tmp_path / "stripped_checksum.zst"
+    stripped_archive.write_bytes(_pack_seekable(stripped, len(payload)))
+    with compression.SeekableTranscriptFile(stripped_archive) as sf:
+        with pytest.raises(compression.ArchiveCorrupt):
+            sf.read()
+
+    # 2. Trailing garbage inside comp_len: decodes full expected_len bytes, unused_data != b"".
+    trailing = valid_frame + b"JUNK"
+    trailing_archive = tmp_path / "trailing_garbage.zst"
+    trailing_archive.write_bytes(_pack_seekable(trailing, len(payload)))
+    with compression.SeekableTranscriptFile(trailing_archive) as sf:
+        with pytest.raises(compression.ArchiveCorrupt):
+            sf.read()
+
+
+def test_startup_compress_from_config_locks_and_stamps_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2 regression: startup compress_from_config acquires .compression-sweep.lock,
+    stamps .compression-sweep-state.json so an immediate run_compression_sweeps skips
+    re-scanning, and skips cleanly when the sweep lock is held by another caller."""
+    config = _store(tmp_path, name="startup_sweep_coord")
+    sessions = config / "sessions"
+    _session(config, "st000001", age_days=5)
+
+    assert compression._compression_sweep_is_fresh(sessions) is False
+    result = compression.compress_from_config(_StubConfig(), config)
+    assert result.skipped is None
+    assert [row.session for row in result.compressed] == ["st000001"]
+    assert (config / compression.SWEEP_LOCK_NAME).exists()
+    assert compression._compression_sweep_is_fresh(sessions) is True
+
+    # Immediately starting the periodic sweep thread sees the fresh stamp and does
+    # zero duplicate run_compression / compact_bloated_rosters work.
+    sweep_calls: list[str] = []
+    waits: list[float] = []
+    monkeypatch.setattr(
+        compression,
+        "run_compression",
+        lambda *a, **k: (sweep_calls.append("run"), compression.CompressionResult())[1],
+    )
+    monkeypatch.setattr(
+        compression,
+        "compact_bloated_rosters",
+        lambda *a, **k: (sweep_calls.append("rosters"), (0, 0))[1],
+    )
+    reason = compression.run_compression_sweeps(
+        config,
+        lambda: _policy(after_days=1),
+        live_dir=None,
+        should_stop=lambda: False,
+        wait=lambda d: (waits.append(d), True)[1],
+    )
+    assert reason == "stopped"
+    assert sweep_calls == []
+    assert waits == [compression.STEADY_SWEEP_S]
+
+    # When another process/sweep holds .compression-sweep.lock, startup skips cleanly.
+    config2 = _store(tmp_path, name="startup_sweep_busy")
+    eligible = _session(config2, "st000002", age_days=5)
+    monkeypatch.undo()
+    held_fd = compression._acquire_sweep_lock(config2)
+    assert held_fd is not None
+    try:
+        busy = compression.compress_from_config(_StubConfig(), config2)
+        assert busy.skipped == "sweep lock busy"
+        assert busy.compressed == []
+        assert (eligible / compression.PLAIN_FILENAME).is_file()
+        assert compression._compression_sweep_is_fresh(config2 / "sessions") is False
+    finally:
+        compression._release_sweep_lock(held_fd)
+
+    # Once released, startup compression succeeds and stamps freshness.
+    after = compression.compress_from_config(_StubConfig(), config2)
+    assert after.skipped is None
+    assert [row.session for row in after.compressed] == ["st000002"]
+    assert compression._compression_sweep_is_fresh(config2 / "sessions") is True
+
+
+def test_compact_bloated_rosters_fails_closed_on_live_dir_resolve_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m3 regression: an OSError resolving live_dir fails closed instead of dropping
+    live_dir protection."""
+    from local_operator.session.roster_sidecar import (
+        SUBAGENT_ROSTER_SIDECAR,
+        SUBAGENT_ROSTER_VERSION,
+    )
+
+    config = _store(tmp_path, name="roster_resolve_err")
+    live_dir = _session(config, "live0001")
+    payload = {
+        "version": SUBAGENT_ROSTER_VERSION,
+        "generation": 1,
+        "jobs": [],
+        "records": [{"id": f"c{i}", "effective_prompt": "P" * 20_000} for i in range(5)],
+    }
+    roster_path = live_dir / SUBAGENT_ROSTER_SIDECAR
+    roster_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    size_before = roster_path.stat().st_size
+    assert size_before > compression.ROSTER_COMPACT_MIN_BYTES
+
+    real_resolve = Path.resolve
+
+    def boom_resolve(self: Path, strict: bool = False) -> Path:
+        if self == live_dir:
+            raise OSError("simulated ELOOP")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", boom_resolve)
+    assert compression.compact_bloated_rosters(config, live_dir=live_dir) == (0, 0)
+    assert roster_path.stat().st_size == size_before
+
+
+def test_open_seekable_transcript_propagates_non_enoent_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m4 regression: open_seekable_transcript only falls through to an archive when
+    plain transcript.jsonl raises FileNotFoundError, never on PermissionError."""
+    config = _store(tmp_path, name="open_perm_err")
+    directory = _session(config, "perm0001")
+    plain = directory / compression.PLAIN_FILENAME
+    # Also place a gzip archive beside it to prove we don't fall through to it.
+    (directory / "transcript.jsonl.gz").write_bytes(gzip.compress(b'{"id":"a"}\n'))
+
+    real_open = Path.open
+
+    def deny_plain(self: Path, *args: object, **kwargs: object) -> object:
+        if self == plain:
+            raise PermissionError("simulated EACCES")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", deny_plain)
+    with pytest.raises(PermissionError, match="simulated EACCES"):
+        compression.open_seekable_transcript(directory)

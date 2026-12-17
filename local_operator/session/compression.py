@@ -937,11 +937,20 @@ class SeekableTranscriptFile:
         if len(raw) != comp_len:
             raise ArchiveCorrupt(f"{self._path.name}: frame {frame_idx} truncated")
         try:
-            decoded = _zstd_decoder.ZstdDecompressor().decompress(raw)
+            decompressor = _zstd_decoder.ZstdDecompressor()
+            decoded = decompressor.decompress(raw)
         except Exception as exc:  # noqa: BLE001 - decoder-specific error types
             raise ArchiveCorrupt(
                 f"{self._path.name}: frame {frame_idx} decode failed: {exc}"
             ) from exc
+        # Reject truncated frames (e.g. a stripped 4-byte XXH64 checksum where
+        # all payload bytes decoded but the frame trailer never completed) and
+        # trailing garbage bytes inside ``comp_len``.
+        if not decompressor.eof or decompressor.unused_data:
+            raise ArchiveCorrupt(
+                f"{self._path.name}: frame {frame_idx} incomplete or trailing data "
+                f"(eof={decompressor.eof}, unused={len(decompressor.unused_data)})"
+            )
         if len(decoded) != expected_len:
             raise ArchiveCorrupt(
                 f"{self._path.name}: frame {frame_idx} size mismatch "
@@ -1075,8 +1084,6 @@ def open_seekable_transcript(
     try:
         handle = plain.open("rb")
     except FileNotFoundError:
-        handle = None
-    except OSError:
         handle = None
     if handle is not None:
         try:
@@ -2560,11 +2567,15 @@ def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
         pass
 
     # 3. Read-model files inside cache/transcript_index/read-models/<sid>/
+    #    Keep ``.build.lock`` intact so concurrent read-model builders never hit
+    #    an unlink-under-flock inode race (``index_read_model._try_build_flock``).
     rm_dir = index_dir / "read-models" / sid
     try:
         if rm_dir.is_dir() and not rm_dir.is_symlink():
             with os.scandir(rm_dir) as scan:
                 for entry in scan:
+                    if entry.name == ".build.lock":
+                        continue
                     if entry.is_file(follow_symlinks=False):
                         _unlink_file(Path(entry.path))
     except OSError:
@@ -3435,12 +3446,14 @@ def compact_bloated_rosters(
 
     compacted = 0
     reclaimed = 0
-    resolved_live = None
+    resolved_live: Path | None = None
     if live_dir is not None:
         try:
             resolved_live = Path(live_dir).resolve()
         except OSError:
-            resolved_live = None
+            # Fail closed matching ``_keep_reason``: never drop ``live_dir``
+            # protection if the live session path cannot be resolved.
+            return 0, 0
 
     for entry in entries:
         if entry.name.startswith("."):
@@ -3566,10 +3579,25 @@ def compress_from_config(
     passes to run and a leaving runtime to respect, so one pass's defect must
     not abort the boot-time work.
     """
+    config_dir = Path(config_dir)
+    sessions_dir = config_dir / "sessions"
+    lock_fd: int | None = None
     try:
         policy = policy_from_config(config_manager)
         if not policy.enabled and not dry_run:
             return CompressionResult(skipped="disabled")
+        if not dry_run:
+            # Arbitrate startup compression against concurrent periodic sweeps
+            # across processes using the same non-blocking flock, then stamp
+            # freshness on clean completion so ``store-compression-sweeps`` does
+            # not immediately repeat the full store walk and roster scan.
+            try:
+                lock_fd = _acquire_sweep_lock(config_dir)
+            except OSError:
+                logger.debug("transcript compression: sweep lock unavailable", exc_info=True)
+                return CompressionResult(skipped="sweep lock unavailable")
+            if lock_fd is None:
+                return CompressionResult(skipped="sweep lock busy")
         result = run_compression(
             config_dir,
             policy,
@@ -3580,25 +3608,33 @@ def compress_from_config(
             budget_s=budget_s,
             should_stop=should_stop,
         )
+        if result.compressed:
+            logger.warning(
+                "transcript compression: compressed %d of %d sessions (%d -> %d bytes; see %s)",
+                len(result.compressed),
+                result.scanned,
+                result.bytes_before,
+                result.bytes_after,
+                sessions_dir / COMPRESSION_LOG_NAME,
+            )
+            write_last_compression(sessions_dir, result, actor=actor)
+        if not dry_run and result.skipped is None and not result.stopped:
+            if not (should_stop is not None and should_stop()):
+                try:
+                    compact_bloated_rosters(
+                        config_dir, live_dir=live_dir, should_stop=should_stop, now=now
+                    )
+                except Exception:  # noqa: BLE001 - roster compaction is advisory
+                    logger.debug("transcript compression: roster compaction failed", exc_info=True)
+            if not (should_stop is not None and should_stop()):
+                _stamp_compression_sweep(sessions_dir, budget_exhausted=result.budget_exhausted)
+        return result
     except Exception as exc:  # noqa: BLE001 — see the docstring
         logger.warning("transcript compression: pass failed: %s", exc, exc_info=True)
         return CompressionResult(errors=1, skipped=f"pass failed: {type(exc).__name__}")
-    if result.compressed:
-        logger.warning(
-            "transcript compression: compressed %d of %d sessions (%d -> %d bytes; see %s)",
-            len(result.compressed),
-            result.scanned,
-            result.bytes_before,
-            result.bytes_after,
-            Path(config_dir) / "sessions" / COMPRESSION_LOG_NAME,
-        )
-        write_last_compression(Path(config_dir) / "sessions", result, actor=actor)
-    if not dry_run and not (should_stop is not None and should_stop()):
-        try:
-            compact_bloated_rosters(config_dir, live_dir=live_dir, should_stop=should_stop, now=now)
-        except Exception:  # noqa: BLE001 - roster compaction is advisory
-            logger.debug("transcript compression: roster compaction failed", exc_info=True)
-    return result
+    finally:
+        if lock_fd is not None:
+            _release_sweep_lock(lock_fd)
 
 
 # ---------------------------------------------------------------------------
@@ -3608,7 +3644,11 @@ def compress_from_config(
 
 def _acquire_sweep_lock(config_dir: Path) -> int | None:
     path = Path(config_dir) / SWEEP_LOCK_NAME
-    fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(
+        os.fspath(path),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
+        0o600,
+    )
     try:
         if _flock(fd):
             return fd
@@ -3738,7 +3778,7 @@ def run_compression_sweeps(
                                 "transcript compression: periodic roster compaction failed",
                                 exc_info=True,
                             )
-                    if result.skipped is None and not result.stopped:
+                    if result.skipped is None and not result.stopped and not should_stop():
                         _stamp_compression_sweep(
                             sessions_dir, budget_exhausted=result.budget_exhausted
                         )

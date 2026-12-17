@@ -160,6 +160,10 @@ def _entry_owners() -> dict[str, str]:
         # exist there). Listed here so the round-trip test builds it and proves it
         # does NOT arrive.
         MOVE_MARKER_NAME: "session.cwd_move",
+        # The post-restore compression cooldown stamp (``session.compression``):
+        # device-local hysteresis excluded from the copy set (``sync.EXCLUDED_ENTRIES``);
+        # listed here so the round-trip test proves it does NOT arrive.
+        compression.COOLDOWN_SIDECAR_NAME: "session.compression",
         # The copy machinery's own two: a replica's cursor (never inside a session)
         # and the move's boot marker, which lives in a staging directory and is
         # deleted by the promote (a crash can leave one inside a promoted session,
@@ -817,20 +821,21 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     # ---- the transcript compression pass's STORE-LEVEL names ----
     "local_operator/session/compression.py": (
-        2,
-        "``COMPRESSION_LOG_NAME`` ('.compression-log.jsonl') and "
-        "``LAST_COMPRESSION_NAME`` ('last-compression.json') are the pass's ledger and "
-        "its last-run record, both written at the ``sessions/`` ROOT, not inside a "
-        "session directory, so neither is a copy-set entry. The module's other two "
-        "path-shaped names ARE session entries and are classified in "
-        "``sync.EXCLUDED_ENTRIES``: ``LOCK_NAME`` (the per-device writer lock) and "
-        "``PREVIEW_SIDECAR_NAME`` ('preview.json', the listing cache derived from "
-        "the archive's tail, which the destination rebuilds). Its THIRD path-shaped "
-        "name is computed rather than literal — ``ARCHIVE_FILENAMES`` — so it is "
-        "declared in ``_COMPUTED_PATH_CONSTANTS`` instead, and it is a COPY-SET "
-        "entry: the archive forms ARE the transcript and ``sync.COPY_SET_NAMES`` "
-        "carries both, which is what lets a compressed session be moved at all "
-        "(review round 3, M-1)",
+        4,
+        "``COMPRESSION_LOG_NAME`` ('.compression-log.jsonl'), ``LAST_COMPRESSION_NAME`` "
+        "('last-compression.json'), and ``SWEEP_STATE_NAME`` ('.compression-sweep-state.json') "
+        "live at the ``sessions/`` ROOT, and ``SWEEP_LOCK_NAME`` ('.compression-sweep.lock') "
+        "lives at the config root beside the delegated sweep lock — none of the four is ever "
+        "written inside a session directory, so none is a copy-set entry. The module's "
+        "per-session path-shaped sidecars ARE session entries and are classified in "
+        "``sync.EXCLUDED_ENTRIES``: ``LOCK_NAME`` (the per-device writer lock), "
+        "``PREVIEW_SIDECAR_NAME`` ('preview.json', the listing cache derived from the "
+        "archive's tail, which the destination rebuilds), and ``COOLDOWN_SIDECAR_NAME`` "
+        "('.compression-cooldown', the per-device 24h post-restore cooldown stamp). Its "
+        "computed archive names — ``ARCHIVE_FILENAMES`` — are declared in "
+        "``_COMPUTED_PATH_CONSTANTS`` instead, and are COPY-SET entries: the archive forms "
+        "ARE the transcript and ``sync.COPY_SET_NAMES`` carries both, which is what lets a "
+        "compressed session be moved at all (review round 3, M-1)",
     ),
     "local_operator/team_bridge/connector/lock.py": (
         1,
