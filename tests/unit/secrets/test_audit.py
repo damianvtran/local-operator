@@ -515,3 +515,58 @@ def test_checkpoint_rotation_refuses_tampered_prefix_and_preserves_evidence(
         swept_archives=0,
     )
     assert len(store.audit_entries()) == 50
+
+
+def test_rotation_allows_current_schema_version_and_refuses_future_schema(
+    store: SecretStore,
+) -> None:
+    """Stores promoted to current ``SCHEMA_VERSION`` (v2 inbox) rotate; newer versions refuse."""
+    from contextlib import closing
+
+    from local_operator.secrets import audit
+    from local_operator.secrets.store import SCHEMA_VERSION
+
+    assert SCHEMA_VERSION >= 2
+    now = 1_800_000_000.0
+    old_ts = now - 45 * 86400.0
+    hot_ts = now - 2 * 86400.0
+
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for i in range(30):
+            audit.append(conn, event="get", ts=old_ts + i, outcome="ok", secret_id=f"old-{i}")
+        for i in range(20):
+            audit.append(conn, event="get", ts=hot_ts + i, outcome="ok", secret_id=f"hot-{i}")
+        conn.execute("COMMIT")
+
+    # Future schema (SCHEMA_VERSION + 1) MUST refuse mutation at audit.rotate_checkpoint directly.
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as conn:
+        conn.execute(
+            "INSERT INTO meta(k, v) VALUES('schema_version', ?)"
+            " ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            (str(SCHEMA_VERSION + 1).encode("ascii"),),
+        )
+        refused = audit.rotate_checkpoint(
+            conn,
+            store.path.parent,
+            db_path=store.path,
+            now=now,
+            min_rows=10,
+        )
+    assert refused.archived_rows == 0
+    assert refused.archive_path is None
+
+    # Current SCHEMA_VERSION (v2 inbox promotion) MUST rotate cleanly and preserve chain validity.
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute(
+            "UPDATE meta SET v = ? WHERE k = 'schema_version'",
+            (str(SCHEMA_VERSION).encode("ascii"),),
+        )
+        conn.commit()
+    assert len(store.audit_entries()) == 50
+    rotated = store.rotate_audit_checkpoint(now=now, min_rows=10)
+    assert rotated.archived_rows == 30
+    assert rotated.archive_path is not None and rotated.archive_path.is_file()
+    assert len(store.audit_entries()) == 20
+    ok, bad_pos, _msg = store.verify_audit()
+    assert ok and bad_pos is None

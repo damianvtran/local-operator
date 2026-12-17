@@ -551,8 +551,12 @@ def rotate_checkpoint(
     """
     moment = time.time() if now is None else now
 
-    # Refuse to mutate stores from a newer schema version.
-    if _read_meta_int_safe(connection, "schema_version", 1) > 1:
+    # Refuse to mutate stores from a schema version newer than this binary knows.
+    # Lazy import avoids an import cycle (`store` imports `audit`) while staying
+    # in sync with schema promotions such as v2's transfer inbox.
+    from local_operator.secrets.store import SCHEMA_VERSION
+
+    if _read_meta_int_safe(connection, "schema_version", 1) > SCHEMA_VERSION:
         swept = sweep_audit_archives(secrets_dir, now=moment, max_age_days=archive_retention_days)
         return AuditRotationResult(0, None, False, swept)
 
