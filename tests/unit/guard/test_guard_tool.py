@@ -574,15 +574,19 @@ def test_draft_refuses_an_unknown_kind_before_any_file(root: Path) -> None:
 
 
 def test_status_states_never_call_a_pending_widening_paused(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, no_network: list[str]
 ) -> None:
     _team(monkeypatch)
     _raise_guard(root)
     [state] = surface.org_states(root)
     assert state.state == surface.STATE_WAITING
     result = _run({"action": "status"})
-    assert "waiting for the user's choice" in _text(result)
-    assert "paused" not in _text(result)
+    text = _text(result)
+    assert "waiting for the user's choice" in text and "paused" not in text
+    assert "Terminal /guard" in text
+    assert "Desktop Settings → Radient account → Radient Guard" in text
+    assert "not Mesh Approvals" in text and "Never activate sharing" in text
+    assert surface.org_states(root) == [state] and no_network == []
 
 
 def test_non_team_card_takes_trial_length_from_the_server() -> None:

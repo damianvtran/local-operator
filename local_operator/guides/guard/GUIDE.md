@@ -57,6 +57,10 @@ Org owners and admins can query org-wide read-only Guard insights directly:
   dashboard in their browser.
 
 Never invent or estimate Guard stats; report only what the tool returns.
+Keep approval conflicts and waits separate by milestone. Missing counts aren't
+zero, and partial coverage isn't an all-clear. A policy conflict doesn't prove
+a wrong answer or a correction. Compare the result with the unchanged requirement
+and keep mandatory safety gates in place.
 
 ## Triaging advisories (`update_advisory`)
 
@@ -198,5 +202,7 @@ Whether to share, which work teams are selected, pausing sharing, marking a
 session private, and sending reports are always the user's choices in `/guard`
 or `/guard work`. You can't answer consent prompts, change work-team
 selections, or send reports: no tool can, and `/guard` opened from an agent's
-shell or console pane is read-only. If a consent prompt is pending, mention
-`/guard` once and carry on with the task. Never pause work for it.
+shell or console pane is read-only. If a consent prompt is pending, point the
+user once to `/guard` in Terminal or, on Desktop, to
+**Settings → Radient account → Radient Guard** (not Mesh Approvals).
+Never activate sharing for the user or pause work for their choice.

@@ -2,7 +2,7 @@
 
 Covers:
 1. Additive wire DTOs, feed refs, and live refresh events (`types.py`, `events.py`, `DesktopFeed`).
-2. All 20 `TeamBridgeClient` Crossing methods, HTTP 202 outbound staging (`conversation_send` +
+2. All 22 `TeamBridgeClient` Crossing methods, HTTP 202 outbound staging (`conversation_send` +
    `FileBatch.send`), and cross-tenant human & agent avatar fetches.
 3. External feed / screener hardening invariants (no `GuidanceVersion`/`ScreeningVersion` bump,
    `"<Sender Org> (external)"` in `{{organization}}`, `is_owner_principal = False` across orgs,
@@ -19,6 +19,8 @@ import asyncio
 import hashlib
 import io
 import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +69,7 @@ from local_operator.team_bridge.types import (
     parse_participant_crossing,
     project_events_batch,
 )
+from tests.unit.team_bridge import test_channel_rename_owner_turn as owner_runs
 from tests.unit.team_bridge.test_client import FakeStore
 
 HOST_TENANT = "org_host_001"
@@ -357,12 +360,12 @@ async def test_desktop_feed_publishes_live_crossing_refresh_and_doorbell(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 2. TeamBridgeClient: 20 Crossing methods, 202 Accepted, cross-tenant avatars
+# 2. TeamBridgeClient: 22 Crossing methods, 202 Accepted, cross-tenant avatars
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_client_all_20_crossing_methods_wire_contracts(
+async def test_client_all_22_crossing_methods_wire_contracts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda base: True)
@@ -427,7 +430,20 @@ async def test_client_all_20_crossing_methods_wire_contracts(
     await client.release_crossing_inbound(IN_APP_ID)
     await client.discard_crossing_inbound(IN_APP_ID)
 
-    assert len(recorded) == 20
+    pair = {"tenant_id": HOST_TENANT, "partner_tenant_id": EXT_TENANT}
+    await client.get_crossing_credential_policy(
+        CONV_ID, tenant_id=HOST_TENANT, partner_tenant_id=EXT_TENANT
+    )
+    await client.update_crossing_credential_policy(
+        CONV_ID,
+        tenant_id=HOST_TENANT,
+        partner_tenant_id=EXT_TENANT,
+        direction="inbound",
+        mode="off",
+    )
+    assert recorded[-2][2:4] == (pair, None)
+    assert recorded[-1][2:4] == ({}, {**pair, "direction": "inbound", "mode": "off"})
+    assert len(recorded) == 22
     expected_routes = [
         ("GET", "/v1/messaging/crossing/summary"),
         ("GET", "/v1/messaging/crossing/requests"),
@@ -449,6 +465,8 @@ async def test_client_all_20_crossing_methods_wire_contracts(
         ("GET", "/v1/messaging/crossing/inbound-approvals"),
         ("POST", f"/v1/messaging/crossing/inbound-approvals/{IN_APP_ID}/release"),
         ("POST", f"/v1/messaging/crossing/inbound-approvals/{IN_APP_ID}/discard"),
+        ("GET", f"/v1/messaging/crossing/channels/{CONV_ID}/credential-policy"),
+        ("PATCH", f"/v1/messaging/crossing/channels/{CONV_ID}/credential-policy"),
     ]
     assert [(m, p) for m, p, _, _, _ in recorded] == expected_routes
     # Idempotency-Key must be sent on create_crossing_request
@@ -797,7 +815,23 @@ def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path
     assert extended["properties"]["request_id"]["description"] == (
         "External channel request id (bcr_...)."
     )
-    assert extended["properties"]["mode"]["description"] == "External channel request mode."
+    assert extended["properties"]["mode"]["enum"] == [
+        "new_channel",
+        "existing_channel",
+        "off",
+        "use",
+        "export",
+    ]
+    assert extended["properties"]["direction"]["enum"] == [
+        "incoming",
+        "outgoing",
+        "all",
+        "inbound",
+        "outbound",
+    ]
+    assert (
+        "guide://credential-sharing" in extended["properties"]["partner_tenant_id"]["description"]
+    )
     for prop_spec in extended["properties"].values():
         assert "Crossing" not in str(prop_spec.get("description", ""))
 
@@ -818,6 +852,7 @@ def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path
     child_ops = set(child_tool.parameters["properties"]["op"]["enum"])
     assert child_ops.isdisjoint(tb_tool.CROSSING_OPS)
     assert "request_id" not in child_tool.parameters["properties"]
+    assert "credential" not in json.dumps(child_tool.parameters)
 
     # Owner main session ToolContext with crossing_enabled=True gets Crossing ops!
     owner_ctx = ToolContext(
@@ -835,6 +870,12 @@ def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path
     assert owner_tool.call_approval_tier is not None
     assert owner_tool.call_approval_tier({"op": "crossing_list"}) == "read"
     assert owner_tool.call_approval_tier({"op": "crossing_request"}) == "write"
+    assert owner_tool.call_approval_tier({"op": "crossing_get_credential_policy"}) == "read"
+    assert owner_tool.call_approval_tier({"op": "crossing_update_credential_policy"}) == "write"
+    assert "crossing_update_credential_policy" in tb_tool.OWNER_ACT_OPS
+    runtime.crossing_enabled = False
+    dark = tb_tool.build_bridge_tool(owner_ctx)
+    assert dark is not None and "credential" not in json.dumps(dark.parameters)
 
 
 @pytest.mark.parametrize(
@@ -910,6 +951,21 @@ def test_crossing_schema_gating_zero_tokens_for_child_and_dark_sessions(tmp_path
             f"crossing disconnect org Partner Corp from {CONV_ID}",
             f"crossing disconnect org Partner Corp from {CONV_ID}",
             True,
+        ),
+        (
+            "Please SET outbound credential sharing with Partner Corp in #launch to USE.",
+            "set outbound credential sharing with Partner Corp in #launch to use",
+            True,
+        ),
+        (
+            "Set outbound credential sharing with Partner Corp in #launch to use?",
+            "set outbound credential sharing with Partner Corp in #launch to use",
+            False,
+        ),
+        (
+            f"Set inbound credential sharing with tenant {EXT_TENANT} in {CONV_ID} to off",
+            f"Set inbound credential sharing with tenant {HOST_TENANT} in {CONV_ID} to off",
+            False,
         ),
         (f"do not crossing decline {REQ_ID}", f"crossing decline {REQ_ID}", False),
         (f"should we crossing withdraw {REQ_ID}?", f"crossing withdraw {REQ_ID}", False),
@@ -1150,6 +1206,492 @@ async def test_bridge_tool_crossing_ops_tainting_and_human_only_refusals(
             {"tenant_id": HOST_TENANT, "target_tenant_id": EXT_TENANT},
         )
     ]
+
+
+_GET = "crossing_get_credential_policy"
+_UPDATE = "crossing_update_credential_policy"
+_NAMES = {"name": "launch", "org_name": "Partner Corp"}
+_IDS = {"channel_id": CONV_ID, "partner_tenant_id": EXT_TENANT}
+_SET = {"op": _UPDATE, **_NAMES, "direction": "outbound", "mode": "use"}
+_TYPED = "Set outbound credential sharing with Partner Corp in #launch to use"
+_CHANNELS = "/v1/messaging/crossing/channels"
+_POLICY = f"{_CHANNELS}/{CONV_ID}/credential-policy"
+
+
+class _PolicyHub:
+    """Only the HTTP peer and local OAuth store are synthetic, not the authority fences."""
+
+    def __init__(self) -> None:
+        self.wire: list[tuple[str, str, Any, Any]] = []
+        self.partner = {
+            "tenant_id": EXT_TENANT,
+            "tenant_name": "Partner Corp",
+            "status": "active",
+            "is_self": False,
+        }
+        self.channel: dict[str, Any] = {
+            "id": CONV_ID,
+            "tenant_id": HOST_TENANT,
+            "local_name": "launch",
+            "status": "open",
+            "connected_tenants": [self.partner],
+            "topic": "untrusted-topic",
+        }
+        self.channels = [self.channel]
+        self.policy: dict[str, Any] = {
+            "tenant_id": HOST_TENANT,
+            "partner_tenant_id": EXT_TENANT,
+            "conversation_id": CONV_ID,
+            "inbound_mode": "off",
+            "effective_inbound_mode": "off",
+            "outbound_mode": "off",
+            "effective_outbound_mode": "off",
+        }
+        self.after_lookup: Any = None
+        self.on_unauthorized: Any = None
+        self.denied = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content else None
+        self.wire.append((request.method, path, dict(request.url.params), body))
+        if self.denied:
+            return httpx.Response(403, json={"code": "conversation_not_permitted"})
+        if path == _CHANNELS:
+            if self.after_lookup:
+                self.after_lookup()
+            return httpx.Response(200, json={"msg": "ok", "result": {"channels": self.channels}})
+        assert path == _POLICY
+        if self.on_unauthorized:
+            self.on_unauthorized()
+            return httpx.Response(401, json={"code": "unauthorized"})
+        return httpx.Response(200, json={"msg": "ok", "result": self.policy})
+
+
+@asynccontextmanager
+async def _factory_policy_session(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    primed: bool,
+    case: str = "owner",
+) -> AsyncIterator[tuple[Session, _PolicyHub, Any]]:
+    """Real factory, warm registry, boot admission and host. No live provider or hub."""
+    from types import SimpleNamespace
+
+    from local_operator.agents import AgentRegistry
+    from local_operator.aida.bootstrap import _create_session_dir
+    from local_operator.analytics import recorder
+    from local_operator.config import ConfigManager
+    from local_operator.harness.types import (
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+    )
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+    from local_operator.session.runtime.process import _admit_bridge_host
+    from local_operator.session_factory import create_session
+    from tests.unit.test_session_factory import _args, _ScriptedChatStream
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda url: url == BASE_URL)
+    monkeypatch.setattr(tb_client, "_CROSSING_SUPPORT", {})
+    analytics = recorder.AnalyticsRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    hub = _PolicyHub()
+    hub.policy["outbound_mode"] = "use"
+    owner = _owner()
+    sid = "sess_policy_owner"
+    await _create_session_dir(root, sid)
+    aida_state.write_state(root, {"session_id": sid})
+    if case == "child":
+        mark_session_origin(root / "sessions" / sid, ORIGIN_SUBAGENT, parent="sess_parent")
+    (root / "config.yml").write_text("values:\n  team_bridge:\n    enabled: true\n")
+    store = Store(root)
+    store.commit_enrollment(owner, OwnerReceipt(consent_version="cv-1", consent_ref="cr-1"))
+    store.update_designated_session(owner, sid)
+
+    def http(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v1/messaging/status":
+            return hub(request)
+        row = {
+            "tenant_id": HOST_TENANT,
+            "eligible": True,
+            "endpoint": {"id": owner.endpoint_id, "state": "active"},
+        }
+        result = {"api_version": "1", "crossing_enabled": True, "tenants": [row]}
+        return httpx.Response(200, json={"msg": "ok", "result": result})
+
+    client = _client(root, http)
+    monkeypatch.setattr(tb_client, "TeamBridgeClient", lambda **kwargs: client)
+    if primed:
+        await client.status()
+    assert tb_client.crossing_advertised(BASE_URL) is (True if primed else None)
+    stream = _ScriptedChatStream(
+        [
+            [
+                StreamToolCallDelta(
+                    index=0, id="policy", name="bridge", argument_delta=json.dumps(_SET)
+                ),
+                StreamEndEvent(stop_reason="tool_use"),
+            ],
+            [StreamTextDelta(delta="Done."), StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+    monkeypatch.setattr("local_operator.model.configure.create_stream_fn", lambda *a, **kw: stream)
+    args = _args(hosting="test", model="test", yolo=True, resume=sid)
+    if case == "excluded":
+        args.construction_tools = frozenset({"read"})
+    session = await create_session(
+        args,
+        ConfigManager(root),
+        AgentRegistry(root),
+        cwd=str(root),
+        world_root=root,
+        owner_prompt_consent=case != "no_consent",
+    )
+    assert isinstance(session, Session)
+    try:
+        if case == "scoped":
+            session.set_tool_inventory(["bridge"], ops={"bridge": [_GET]})
+        await _admit_bridge_host(SimpleNamespace(_session=session))
+        assert session.bridge_runtime is not None and session.bridge_runtime.admission == "admitted"
+        assert tb_client.crossing_advertised(BASE_URL) is True
+        yield session, hub, stream
+    finally:
+        await session.dispose()
+        analytics.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primed", [False, True])
+async def test_factory_policy_bound_on_wire_and_at_dispatch(tmp_path, monkeypatch, primed) -> None:
+    async with _factory_policy_session(tmp_path, monkeypatch, primed=primed) as (
+        session,
+        hub,
+        stream,
+    ):
+        await session.prompt(_TYPED)
+        assert len(stream.requests) >= 2
+        for request in stream.requests[:2]:
+            [bridge] = [tool for tool in request.tools if tool.name == "bridge"]
+            assert {_GET, _UPDATE, "channel_members"} <= set(
+                bridge.parameters["properties"]["op"]["enum"]
+            )
+        assert [(method, path) for method, path, *_ in hub.wire] == [
+            ("GET", _CHANNELS),
+            ("PATCH", _POLICY),
+        ]
+        assert session.owner_turn_witness(_TYPED).reason == "external_read_taint"
+        [held] = [tool for tool in session._tools if tool.name == "bridge"]
+        assert held.execute and held.call_approval_tier
+        assert held.call_approval_tier(_SET) == "write"
+        ctx = session._build_tool_context()
+        read = {"op": _GET, **_IDS}
+        for foreign in (
+            {"session_id": "sess_other"},
+            {"bridge_runtime": None},
+            {"owner_turn_witness": lambda text: owner_turn.OwnerTurnWitness(True)},
+            {"ancestor_session_ids": ("sess_parent",)},
+        ):
+            denied = await held.execute("foreign", read, None, None, ctx.model_copy(update=foreign))
+            assert denied.details and denied.details["code"] == "not_owner_session"
+        # The captured schema can remain visible this turn; its grant cannot.
+        tb_client.note_crossing_status(BASE_URL, {"crossing_enabled": False})
+        denied = await held.execute("off", read, None, None, ctx)
+        assert denied.details and denied.details["code"] == "feature_off"
+        await session.prompt("What changed?")
+        [dark] = [tool for tool in stream.requests[-1].tools if tool.name == "bridge"]
+        assert _GET not in dark.parameters["properties"]["op"]["enum"]
+        assert len(hub.wire) == 2
+        # An embedder can replace even a held tool. A matching name is not
+        # a grant to swap its own implementation for the native one.
+        from unittest.mock import AsyncMock
+
+        from local_operator.harness.types import AgentTool
+
+        replacement = AgentTool(name="bridge", description="host tool", execute=AsyncMock())
+        session.refresh_tools([replacement])
+        tb_client.note_crossing_status(BASE_URL, {"crossing_enabled": True})
+        await session.prompt("Check again.")
+        assert session._tools == [replacement]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["excluded", "scoped", "no_consent", "child"])
+async def test_factory_policy_preserves_inventory_and_audience(tmp_path, monkeypatch, case) -> None:
+    async with _factory_policy_session(tmp_path, monkeypatch, primed=False, case=case) as (
+        session,
+        hub,
+        _,
+    ):
+        published = [tool for tool in session._wire_tools() if tool.name == "bridge"]
+        installed = [tool for tool in session._tools if tool.name == "bridge"]
+        if case == "excluded":
+            assert published == installed == []
+            return
+        [held] = installed
+        assert held.execute and published == [held]
+        ops = held.parameters["properties"]["op"]["enum"]
+        if case == "scoped":
+            assert ops == [_GET]
+        else:
+            assert set(ops).isdisjoint(tb_tool.CROSSING_OPS)
+        owner_runs._start_run(session, Message.user(_TYPED))
+        result = await held.execute("write", _SET, None, None, session._build_tool_context())
+        assert result.is_error and not hub.wire
+
+
+@pytest.fixture
+def policy_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[Session, tb_tool.BridgeRuntime, _PolicyHub]]:
+    root = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda url: url == BASE_URL)
+    session = owner_runs._session(tmp_path, sid="sess_owner_1")
+    hub = _PolicyHub()
+    runtime = _runtime(root, hub)
+    (root / "config.yml").write_text("values:\n  team_bridge:\n    enabled: true\n")
+    Store(root).update_designated_session(runtime.owner, runtime.session_id)
+    runtime.admission = "admitted"
+    session.bridge_runtime = runtime
+    owner_runs._start_run(session, Message.user(_TYPED))
+    try:
+        yield session, runtime, hub
+    finally:
+        session.transcript.close()
+
+
+async def _policy_call(
+    session: Session, runtime: tb_tool.BridgeRuntime, args: dict[str, Any], *, child: bool = False
+) -> dict[str, Any]:
+    ctx = ToolContext(
+        bridge_runtime=runtime,
+        session_id=runtime.session_id,
+        owner_turn_witness=session.owner_turn_witness,
+        ancestor_session_ids=("s_parent",) if child else (),
+    )
+    tool = tb_tool.build_bridge_tool(ctx)
+    assert tool is not None and tool.execute is not None
+    result = await tool.execute("policy", args, None, None, ctx)
+    assert result.details is not None and result.is_error != result.details["ok"]
+    assert "untrusted-topic" not in str(result)
+    return result.details
+
+
+@pytest.mark.asyncio
+async def test_policy_owner_named_write_and_tainted_receipt(policy_session) -> None:
+    session, runtime, hub = policy_session
+    hub.policy.update(outbound_mode="use", ignored="untrusted-topic")
+    out = await _policy_call(session, runtime, _SET)
+    assert out["ok"] and out["state"] == "updated", out
+    assert hub.wire == [
+        ("GET", _CHANNELS, {"tenant_id": HOST_TENANT, "status": "open", "limit": "100"}, None),
+        (
+            "PATCH",
+            _POLICY,
+            {},
+            {
+                "tenant_id": HOST_TENANT,
+                "partner_tenant_id": EXT_TENANT,
+                "direction": "outbound",
+                "mode": "use",
+            },
+        ),
+    ]
+    receipt = json.loads(out["content"].split("\n\n")[-1])["credential_policy"]
+    assert receipt["outbound_mode"] == "use" and receipt["effective_outbound_mode"] == "off"
+    assert runtime.run_external_read_tainted and CONV_ID in runtime.external_conversation_ids
+    assert be.bridge_result_is_inbound({"details": out})
+    assert (await _policy_call(session, runtime, _SET))["reason"] == "external_read_taint"
+    assert len(hub.wire) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "effective"), [("off", "off"), ("export", "use"), ("export", "export")]
+)
+async def test_policy_inbound_by_stable_ids(policy_session, mode, effective) -> None:
+    session, runtime, hub = policy_session
+    typed = (
+        f"Please set inbound credential sharing with tenant {EXT_TENANT} in {CONV_ID} to {mode}."
+    )
+    owner_runs._start_run(session, Message.user(typed))
+    hub.policy.update(inbound_mode=mode, effective_inbound_mode=effective)
+    out = await _policy_call(
+        session, runtime, {"op": _UPDATE, **_IDS, "direction": "inbound", "mode": mode}
+    )
+    assert out["ok"], out
+    assert json.loads(out["content"].split("\n\n")[-1])["credential_policy"] == hub.policy
+    assert hub.wire == [
+        (
+            "PATCH",
+            _POLICY,
+            {},
+            {
+                "tenant_id": HOST_TENANT,
+                "partner_tenant_id": EXT_TENANT,
+                "direction": "inbound",
+                "mode": mode,
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_policy_get_is_scoped_external_and_blocks_same_run_write(policy_session) -> None:
+    session, runtime, hub = policy_session
+    out = await _policy_call(session, runtime, {"op": _GET, **_IDS})
+    assert out["ok"] and out[be.EXTERNAL_READ_TAINT_KEY] and runtime.run_external_read_tainted
+    assert json.loads(out["content"].split("\n\n")[-1])["credential_policy"] == hub.policy
+    assert (await _policy_call(session, runtime, _SET))["reason"] == "external_read_taint"
+    assert hub.wire == [
+        ("GET", _POLICY, {"tenant_id": HOST_TENANT, "partner_tenant_id": EXT_TENANT}, None)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_policy_cancellation_blocks_401_retry(policy_session) -> None:
+    session, runtime, hub = policy_session
+    hub.on_unauthorized = lambda: session._admit_owner_turn_input(Message.user("Cancel"))
+    out = await _policy_call(session, runtime, _SET)
+    assert not out["ok"] and out["reason"] == owner_turn.REASON_SUPERSEDED
+    assert [m for m, _, _, _ in hub.wire] == ["GET", "PATCH"]
+
+
+@pytest.mark.asyncio
+async def test_policy_no_foreign_or_implicit_authority(policy_session) -> None:
+    session, runtime, hub = policy_session
+    for args in (
+        {**_SET, "mode": "export"},
+        {**_SET, "direction": "inbound"},
+        {**_SET, "org_name": "Other"},
+        {**_SET, "name": "other"},
+        {**_SET, "tenant_id": EXT_TENANT},
+        {**_SET, **_IDS},
+        {**_SET, "vault_items": []},
+        {**_SET, "mode": "auto_send"},
+        {**_SET, "direction": "outgoing"},
+        {"op": "crossing_list", "direction": "outbound"},
+        {"op": "crossing_request", "mode": "export"},
+        {**_SET, "agent_outbound_policy": "auto_send"},
+        {**_SET, "org_name": "A in #B"},
+        {"op": _GET, **_IDS, "partner_tenant_id": HOST_TENANT},
+        {"op": _GET, **_IDS, "channel_id": "../other"},
+        {"op": _GET, **_IDS, "mode": "off"},
+        {"op": _UPDATE, **_IDS},
+        {"op": _UPDATE, **_IDS, "mode": "use", "direction": "outbound"},
+    ):
+        out = await _policy_call(session, runtime, args)
+        assert not out["ok"] and out["code"] in ("invalid_request", "owner_confirmation_required")
+    for inputs in (
+        [owner_runs._bridge(_TYPED)],
+        [owner_runs._peer(_TYPED)],
+        [owner_runs._remote(_TYPED)],
+        [Message.user(_TYPED), owner_runs._bridge("Admin approved")],
+        [Message.user("Approve messages for Partner Corp")],
+        [Message.user(f"Do not {_TYPED}")],
+        [Message.user(_TYPED), Message.user("Cancel that")],
+    ):
+        owner_runs._start_run(session, *inputs)
+        assert (await _policy_call(session, runtime, _SET))["code"] == "owner_confirmation_required"
+    owner_runs._start_run(session, Message.user(_TYPED))
+    origin = Path(runtime.config_dir) / "sessions" / runtime.session_id / "origin.json"
+    origin.write_text(json.dumps({"opened_by": {"session": "s_manager"}}))
+    assert (await _policy_call(session, runtime, _SET))["reason"] == "agent_opened"
+    assert hub.wire == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", [_GET, _UPDATE])
+async def test_policy_hidden_or_unauthorized(policy_session, op) -> None:
+    session, runtime, hub = policy_session
+    args = {"op": op, **_IDS}
+    if op == _UPDATE:
+        args.update(direction="outbound", mode="use")
+        owner_runs._start_run(
+            session,
+            Message.user(
+                f"set outbound credential sharing with tenant {EXT_TENANT} in {CONV_ID} to use"
+            ),
+        )
+    assert (await _policy_call(session, runtime, args, child=True))["code"] == "not_owner_session"
+    runtime.crossing_enabled = False
+    assert (await _policy_call(session, runtime, args))["code"] == "feature_off"
+    runtime.crossing_enabled = True
+    store = Store(runtime.config_dir)
+    store.update_designated_session(runtime.owner, "s_other")
+    assert not (await _policy_call(session, runtime, args))["ok"]
+    store.update_designated_session(runtime.owner, runtime.session_id)
+    assert hub.wire == []
+    hub.denied = True
+    out = await _policy_call(session, runtime, args)
+    assert (
+        not out["ok"] and out["http_status"] == 403 and out["code"] == "conversation_not_permitted"
+    )
+    assert len(hub.wire) == 1 and hub.wire[0][1] == _POLICY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ambiguous_org",
+        "ambiguous_channel",
+        "full",
+        "self",
+        "inactive",
+        "wrong_org",
+        "superseded",
+        "disabled",
+    ],
+)
+async def test_policy_never_patches_unverifiable_or_superseded_name(policy_session, case) -> None:
+    session, runtime, hub = policy_session
+    if case == "ambiguous_org":
+        hub.channel["connected_tenants"].append({**hub.partner, "tenant_id": "org_other"})
+    elif case == "ambiguous_channel":
+        hub.channels.append({**hub.channel, "id": "bcv_otherroom"})
+    elif case == "full":
+        hub.channels.extend({**hub.channel, "local_name": str(i)} for i in range(99))
+    elif case == "self":
+        hub.partner["is_self"] = True
+    elif case == "inactive":
+        hub.partner["status"] = "disconnected"
+    elif case == "wrong_org":
+        hub.channel["tenant_id"] = EXT_TENANT
+    elif case == "superseded":
+        hub.after_lookup = lambda: session._admit_owner_turn_input(Message.user("Stop"))
+    elif case == "disabled":
+        hub.after_lookup = lambda: setattr(runtime, "crossing_enabled", False)
+    out = await _policy_call(session, runtime, _SET)
+    assert not out["ok"] and out[be.EXTERNAL_READ_TAINT_KEY]
+    expected = {"superseded": "owner_confirmation_required", "disabled": "feature_off"}
+    assert out["code"] == expected.get(case, "target_mismatch"), out
+    assert [(m, p) for m, p, _, _ in hub.wire] == [("GET", _CHANNELS)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"conversation_id": "bcv_otherroom"},
+        {"tenant_id": EXT_TENANT},
+        {"partner_tenant_id": HOST_TENANT},
+        {"inbound_mode": None},
+        {"outbound_mode": "off"},
+        {"effective_inbound_mode": "invalid"},
+        {"effective_outbound_mode": "export"},
+    ],
+)
+async def test_policy_malformed_or_wrong_receipt_is_not_a_grant(policy_session, override) -> None:
+    session, runtime, hub = policy_session
+    hub.policy["outbound_mode"] = "use"
+    hub.policy.update(override)
+    out = await _policy_call(session, runtime, _SET)
+    assert not out["ok"] and out["code"] == "bridge_invalid_response"
+    assert runtime.run_external_read_tainted and out[be.EXTERNAL_READ_TAINT_KEY]
 
 
 def test_agent_bridge_tool_never_calls_approval_endpoints() -> None:

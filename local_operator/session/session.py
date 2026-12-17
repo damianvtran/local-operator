@@ -8442,9 +8442,24 @@ class Session:
         self._computer_worker: Any = None
         self._computer_host_advertisable = self._computer_tool_advertisable()
         self._merge_capability_tools()
+        self._reconcile_bridge_tool()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
         synced = self._filter_declared(self._tools)
+        # The factory's warm context has no owner-turn witness. Unlike an
+        # inventory merge, this can only extend an existing local secret tool;
+        # it must never mount one in a restricted session that omitted it.
+        if (
+            self._owner_prompt_consent
+            and self._has_ui
+            and not self._origin_parent_session_id
+            and getattr(self.bridge_runtime, "transfer_device", None) is not None
+        ):
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            for index, tool in enumerate(synced):
+                if tool.name == "secret":
+                    synced[index] = with_transfer_schema(tool, self._build_tool_context())
         if synced != self._tools:
             self._tools = synced
             self._context.tools = self._tools
@@ -21075,6 +21090,9 @@ class Session:
         latch decides.
         """
         if self._published_tools is None:
+            # Boot admission may have learned the hub capability AFTER the
+            # factory built the session. Never change a published turn's prefix.
+            self._reconcile_bridge_tool()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -23045,7 +23063,29 @@ class Session:
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            _, operator_opened = session_lineage(self._session_id)
+            if owner_turn.transfer_command(required_text):
+                # No second card for an exact transfer command. The default
+                # notification surface (including headless argv) is NOT evidence
+                # of a local person, nor is an old row in another run.
+                if (
+                    not self._owner_turn_from_local_ui
+                    or not self._run_control_input
+                    or not self._has_local_foreground_approval_input()
+                    or self._job_id is not None
+                    or self._confinement_root is not None
+                    or self._shell_write_root is not None
+                ):
+                    return owner_turn.OwnerTurnWitness(
+                        False, reason=owner_turn.REASON_NOT_OWNER_HOST
+                    )
+                _, operator_opened = session_lineage(
+                    self._session_id,
+                    self._ancestor_session_ids(),
+                    state_root=self._config_dir,
+                    strict=True,
+                )
+            else:
+                _, operator_opened = session_lineage(self._session_id)
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False
@@ -26501,6 +26541,40 @@ class Session:
         if not self._session_is_listed():
             return None
         return self._notify_inbox
+
+    def _reconcile_bridge_tool(self) -> None:
+        """Bind only an already-held Bridge to the owner host, then follow status.
+
+        The factory's warm context has no owner-turn witness. Both the schema
+        and executor capture that audience, so update them together through the
+        same declaration and op filters. A runtime is not itself a tool grant.
+        """
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or not self._owner_prompt_consent
+            or self._parent_session_ref is not None
+            or self._parent_session_id
+            or self._job_id is not None
+            or self._side_conversation
+            or getattr(runtime, "session_id", None) != self._session_id
+        ):
+            return
+        from local_operator.team_bridge.tool import bridge_needs_owner_binding
+
+        held = next((tool for tool in self._tools if tool.name == "bridge"), None)
+        if held is None or not bridge_needs_owner_binding(held, runtime):
+            return
+        # A resumed child may no longer have a live parent. Use the same
+        # durable provenance as the witness, including for policy reads.
+        from local_operator.guardrails.provenance import session_lineage
+
+        try:
+            _, owner = session_lineage(self._session_id, state_root=self._config_dir, strict=True)
+        except (OSError, ValueError):
+            return
+        if owner:
+            self._merge_capability_tools(("bridge",))
 
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.

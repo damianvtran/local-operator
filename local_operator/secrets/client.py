@@ -45,7 +45,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import weakref
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -1076,6 +1078,21 @@ def register_session(
     return registered[0] if registered is not None else None
 
 
+# A broker keeps just one registration per PID. Track the actual socket (not
+# a session ID, which can be absent or reused) at the common handshake, so
+# even a channel-only caller immediately supersedes the previous redactor.
+# Never keep a channel alive here: dropping it must still deregister the PID.
+_registration_lock = threading.RLock()
+_registered_channels = weakref.WeakValueDictionary[Path, socket.socket]()
+
+
+def _current_registration(base: Path | None, channel: socket.socket) -> bool:
+    from local_operator.secrets.keys import store_path
+
+    with _registration_lock:
+        return _registered_channels.get(store_path(base).resolve()) is channel
+
+
 def register_session_channel(
     base: Path | None = None,
     *,
@@ -1106,8 +1123,23 @@ def register_session_channel(
     ``lop secret broker stop`` still means stop — a session whose broker was
     stopped on purpose must not resurrect one.
     """
+    from local_operator.secrets.keys import store_path
+
     if ensure and not ensure_broker(base):
         return None
+    # Serialize the handshake, not just the assignment: concurrent responses
+    # need not otherwise arrive in the broker's replacement order.
+    path = store_path(base).resolve()
+    with _registration_lock:
+        registered = _register_channel(base, session_id, caps)
+        if registered is not None:
+            _registered_channels[path] = registered[0]
+        return registered
+
+
+def _register_channel(
+    base: Path | None, session_id: str | None, caps: tuple[str, ...]
+) -> tuple[socket.socket, int | None] | None:
     try:
         from local_operator.secrets.keys import registration_ticket
 
