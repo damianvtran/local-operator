@@ -346,6 +346,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from local_operator.session import cleanup as cleanup_module
+from local_operator.session import compression
 from local_operator.session.cleanup import (
     CLEANUP_LOG_NAME,
     DEFAULT_DELEGATED_MAX_AGE_HOURS,
@@ -2103,7 +2104,15 @@ def _plan_pad_content(
     return plan
 
 
-def _plan_tree(path: str, root: str, plan: _PadPlan, *, now: float) -> bool:
+def _plan_tree(
+    path: str,
+    root: str,
+    plan: _PadPlan,
+    *,
+    now: float,
+    grace_s: float = CONTENT_PAD_GRACE_S,
+    recent_reason: str = CONTENT_PAD_RECENT_REASON,
+) -> bool:
     """Rule (c) for one git tree at ``path``: plan it, or record why it stays.
 
     Returns whether the pad was kept for recent activity (the caller must stop
@@ -2116,9 +2125,10 @@ def _plan_tree(path: str, root: str, plan: _PadPlan, *, now: float) -> bool:
     if not decision.reclaim:
         plan.kept.append(f"{relative}: {decision.keep}")
         return False
-    measured, counted, newest, truncated = _scan_for_floor(Path(path), now=now)
+    measured, counted, newest, truncated = _scan_for_floor(Path(path), now=now, grace_s=grace_s)
     plan.newest_mtime_ns = max(plan.newest_mtime_ns, newest)
-    if plan.keep_for_recent_edit(now):
+    if _pad_recent(now, plan.newest_mtime_ns, grace_s=grace_s):
+        plan.keep_whole(recent_reason)
         return True
     if truncated:
         # Same fail-closed rule as the shape arm: an unproven-idle worktree this
@@ -3393,7 +3403,7 @@ def _content_guard(
 
 
 def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | None:
-    """Plan full scratchpad entry reclaim for a 6 h+ idle, settled, unprotected subagent.
+    """Plan scratchpad entry reclaim for a 6 h+ idle, settled, unprotected subagent.
 
     Preserves the session's ``transcript.jsonl``, metadata, and empty
     ``scratchpad/`` root so ``hub peek``/``resume`` keep working until the 24 h
@@ -3401,6 +3411,14 @@ def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | N
     if any entry inside ``scratchpad/`` was edited within 6 h (with future-mtime
     clamping), if the strict scan hits the entry cap or an unreadable entry, or
     if :func:`scratchpad_git_hazard` reports unsaved git work.
+
+    Git repositories and linked worktrees anywhere inside the pad are NEVER
+    ``rmtree``d raw: every ``.git`` tree routes through :func:`_plan_tree` (so
+    merged-clean linked worktrees use ``git worktree remove``, clones write a
+    verified rescue bundle when needed, and unmerged/non-reclaimable trees stay
+    intact without leaving prunable worktree state in a main repo), and non-git
+    directories are only removed whole once :func:`_dir_contains_git_or_special`
+    proves they contain no nested ``.git`` tree, rescue bundle, or symlink.
     """
     root = os.path.join(os.fspath(session_dir), PAD_DIRNAME)
     if not os.path.isdir(root) or os.path.islink(root):
@@ -3414,11 +3432,10 @@ def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | N
         return plan
     try:
         with os.scandir(root) as entries:
-            children = sorted(entries, key=lambda entry: entry.name)
+            if not any(True for _ in entries):
+                return plan
     except OSError as exc:
         raise _PadAbort(f"scratchpad directory {root} cannot be read") from exc
-    if not children:
-        return plan
     grace_s = SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
     try:
         root_mtime = effective_mtime_ns(Path(root).stat(follow_symlinks=False), now=now)
@@ -3430,6 +3447,7 @@ def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | N
     if entries_seen == 0 and not truncated:
         return plan
     newest = max(root_mtime, walked_mtime)
+    plan.newest_mtime_ns = newest
     if _pad_recent(now, newest, grace_s=grace_s):
         plan.keep_whole(SETTLED_SUBAGENT_PAD_RECENT_REASON)
         return plan
@@ -3442,37 +3460,86 @@ def _plan_settled_subagent_pad(session_dir: Path, *, now: float) -> _PadPlan | N
     if hazard is not None:
         plan.keep_whole("scratchpad git repo has uncommitted/unpushed work")
         return plan
-    for entry in children:
+    planned_paths: set[str] = set()
+    repos = 0
+    stack: list[tuple[str, int]] = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
         try:
-            if entry.is_symlink() or entry.name == ".git":
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                measured, counted = _bounded_dir_stats(Path(entry.path))
-                plan.removals.append(
-                    _PlannedRemoval(
-                        Path(entry.path), CONTENT_CLASS_SETTLED_SCRATCHPAD, measured, counted
-                    )
-                )
-            elif entry.is_file(follow_symlinks=False):
-                info = entry.stat(follow_symlinks=False)
-                plan.removals.append(
-                    _PlannedRemoval(
-                        Path(entry.path), CONTENT_CLASS_SETTLED_SCRATCHPAD, info.st_size, 1
-                    )
-                )
+            with os.scandir(current) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
         except OSError as exc:
-            raise _PadAbort(f"scratchpad entry {entry.path} cannot be inspected") from exc
+            raise _PadAbort(f"scratchpad directory {current} cannot be read") from exc
+        for entry in children:
+            if entry.path in planned_paths or entry.name == ".git":
+                continue
+            if entry.name.startswith(RESCUE_BUNDLE_PREFIX) and entry.name.endswith(
+                RESCUE_BUNDLE_SUFFIX
+            ):
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if os.path.lexists(os.path.join(entry.path, ".git")):
+                        repos += 1
+                        if repos > CONTENT_MAX_REPOS:
+                            raise _PadAbort(
+                                "scratchpad holds more than "
+                                f"{CONTENT_MAX_REPOS} git repositories to inspect"
+                            )
+                        if _plan_tree(
+                            entry.path,
+                            root,
+                            plan,
+                            now=now,
+                            grace_s=grace_s,
+                            recent_reason=SETTLED_SUBAGENT_PAD_RECENT_REASON,
+                        ):
+                            return plan
+                        planned_paths.add(entry.path)
+                        continue
+                    if not _dir_contains_git_or_special(
+                        Path(entry.path), planned_paths, depth=depth
+                    ):
+                        measured, counted = _bounded_dir_stats(Path(entry.path))
+                        plan.removals.append(
+                            _PlannedRemoval(
+                                Path(entry.path),
+                                CONTENT_CLASS_SETTLED_SCRATCHPAD,
+                                measured,
+                                counted,
+                            )
+                        )
+                        planned_paths.add(entry.path)
+                    elif depth < CONTENT_MAX_DEPTH:
+                        stack.append((entry.path, depth + 1))
+                elif entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    plan.removals.append(
+                        _PlannedRemoval(
+                            Path(entry.path), CONTENT_CLASS_SETTLED_SCRATCHPAD, info.st_size, 1
+                        )
+                    )
+                    planned_paths.add(entry.path)
+            except OSError as exc:
+                raise _PadAbort(f"scratchpad entry {entry.path} cannot be inspected") from exc
     return plan
 
 
 def _dir_contains_git_or_special(
-    directory: Path, planned_paths: set[str], *, depth: int = 0
+    directory: Path,
+    planned_paths: set[str],
+    *,
+    depth: int = 0,
+    preserve_evidence: bool = False,
 ) -> bool:
-    """Whether ``directory`` contains a ``.git`` repo, planned path, rescue bundle, or symlink.
+    """Whether ``directory`` contains a ``.git`` repo, planned path, rescue bundle, symlink,
+    or (when ``preserve_evidence=True``) an ``evidence*`` path.
 
     Fail-closed: returns ``True`` when the depth cap is exceeded or a child
-    cannot be read, so the 30 d parent non-git reclaim descends carefully rather
-    than deleting an uninspected subtree whole.
+    cannot be read, so scratchpad non-git reclaim descends carefully rather than
+    deleting an uninspected subtree whole.
     """
     if depth >= CONTENT_MAX_DEPTH:
         return True
@@ -3484,6 +3551,8 @@ def _dir_contains_git_or_special(
     for entry in children:
         if entry.name == ".git" or entry.path in planned_paths:
             return True
+        if preserve_evidence and entry.name.lower().startswith("evidence"):
+            return True
         if entry.name.startswith(RESCUE_BUNDLE_PREFIX) and entry.name.endswith(
             RESCUE_BUNDLE_SUFFIX
         ):
@@ -3494,7 +3563,12 @@ def _dir_contains_git_or_special(
             if entry.is_dir(follow_symlinks=False):
                 if os.path.lexists(os.path.join(entry.path, ".git")):
                     return True
-                if _dir_contains_git_or_special(Path(entry.path), planned_paths, depth=depth + 1):
+                if _dir_contains_git_or_special(
+                    Path(entry.path),
+                    planned_paths,
+                    depth=depth + 1,
+                    preserve_evidence=preserve_evidence,
+                ):
                     return True
         except OSError:
             return True
@@ -3511,8 +3585,9 @@ def _plan_inactive_parent_pad(
       > 10 MiB), gated on the 12 h whole-pad recency floor.
     * >= 30 d idle (``allow_non_git_reclaim=True``): when ``scratchpad_git_hazard``
       is ``None`` and the entire pad is strictly proved >= 12 h idle, also
-      reclaims remaining non-git scratchpad entries (preserving any git tree and
-      any rescue bundle), keeping the session transcript & metadata intact.
+      reclaims remaining non-git scratchpad entries while preserving any git
+      tree, rescue bundle, symlink, and ``evidence*`` path, keeping the session
+      transcript & metadata intact.
     """
     root = os.path.join(os.fspath(session_dir), PAD_DIRNAME)
     if not os.path.isdir(root) or os.path.islink(root):
@@ -3568,6 +3643,11 @@ def _plan_inactive_parent_pad(
                 continue
             if entry.name == ".git":
                 continue
+            if entry.name.lower().startswith("evidence"):
+                # Preserve ``evidence*`` paths consistently with the shape arm's
+                # exemption so 30 d reclaim neither deletes evidence artifacts
+                # nor contradicts ``plan.kept`` telemetry.
+                continue
             if entry.name.startswith(RESCUE_BUNDLE_PREFIX) and entry.name.endswith(
                 RESCUE_BUNDLE_SUFFIX
             ):
@@ -3580,7 +3660,10 @@ def _plan_inactive_parent_pad(
                         # A git repo not taken by the merged-clean arm stays intact.
                         continue
                     if not _dir_contains_git_or_special(
-                        Path(entry.path), planned_paths, depth=depth
+                        Path(entry.path),
+                        planned_paths,
+                        depth=depth,
+                        preserve_evidence=True,
                     ):
                         measured, counted = _bounded_dir_stats(Path(entry.path))
                         plan.removals.append(
@@ -3963,13 +4046,15 @@ def _reclaim_pad_content(
     snapshot: ProtectionSnapshot | None = None,
     parents: set[str] | frozenset[str] = frozenset(),
     projects: set[str] | frozenset[str] = frozenset(),
+    allow_settled_past_cutoff: bool = False,
 ) -> _ContentOutcome:
     """Evaluate — and in a real pass execute — the content reclaim for ONE delegated pad."""
     outcome = _ContentOutcome()
     # A delegated session inside the full-reap window (6h <= idle < max_age_hours)
-    # may qualify for settled-subagent scratchpad reclaim ONLY when it has zero
-    # must-retain signals (settled & unpaused, not in open project, no own active
-    # children). Check eligibility before deciding whether the 6h path applies.
+    # — or past ``cutoff`` when the caller skipped record reaping (e.g.
+    # ``--scratchpads-only`` / ``only=()``) — qualifies for settled-subagent
+    # scratchpad reclaim ONLY when it has zero must-retain signals (settled &
+    # unpaused, not in open project, no own active children).
     name = cand.path.name
     settled_eligible = (
         name not in parents and name not in projects and not _own_roster_active(cand.path)
@@ -3988,9 +4073,18 @@ def _reclaim_pad_content(
         outcome.kept.append(guard.reason)
         return outcome
     in_settled_window = guard.activity is not None and guard.activity >= cutoff
+    settled_age_met = (
+        guard.activity is not None
+        and (now - guard.activity) >= SETTLED_SUBAGENT_SCRATCHPAD_MAX_AGE_HOURS * 3600.0
+    )
+    use_settled_plan = in_settled_window or (
+        allow_settled_past_cutoff and settled_eligible and settled_age_met
+    )
+    used_settled_plan = False
     try:
-        if in_settled_window:
+        if use_settled_plan and (in_settled_window or scratchpad_git_hazard(cand.path) is None):
             plan = _plan_settled_subagent_pad(cand.path, now=now)
+            used_settled_plan = True
         else:
             plan = _plan_pad_content(cand.path, now=now, copy_arm=copy_arm)
     except NonGitCopyScanError as exc:
@@ -3999,7 +4093,7 @@ def _reclaim_pad_content(
         raise _PadAbort(f"scratchpad cannot be inspected ({exc.__class__.__name__})") from exc
     if plan is None:
         return outcome
-    if not in_settled_window:
+    if not used_settled_plan:
         plan.keep_for_recent_edit(now)
     return _execute_pad_plan(
         cand,
@@ -4267,8 +4361,21 @@ def open_project_sessions(config_dir: Path) -> set[str]:
     Raises :class:`_Unknowable` for a project file that exists and cannot be read.
     """
     projects = config_dir / "projects"
+    entries: list[os.DirEntry[str]] = []
     try:
-        entries = [e for e in os.scandir(projects) if e.name.endswith(".json") and e.is_file()]
+        with os.scandir(projects) as scan_entries:
+            for entry in scan_entries:
+                # Match ``projects.py``: skip dot-prefixed temp/lock files and
+                # never follow symlinks outside the projects registry.
+                if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        entries.append(entry)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise _Unknowable(f"projects/{entry.name}: {exc}") from exc
     except FileNotFoundError:
         return set()
     except OSError as exc:
@@ -4348,12 +4455,7 @@ def _maybe_collect_inactive_parent(
         return
     pad = os.path.join(os.fspath(path), PAD_DIRNAME)
     if os.path.isdir(pad) and not os.path.islink(pad):
-        has_transcript = False
-        try:
-            has_transcript = os.stat(os.path.join(os.fspath(path), TRANSCRIPT_FILENAME)).st_size > 0
-        except OSError:
-            pass
-        scan.inactive_parents.append(_Cand(path, activity, has_transcript))
+        scan.inactive_parents.append(_Cand(path, activity, compression.has_transcript(path)))
 
 
 def _scan(
@@ -4864,9 +4966,10 @@ def run_delegated_pass(
         return result
 
     todo = scan.candidates
+    wanted_records: set[str] | None = None
     if only is not None:
-        wanted = set(only)
-        todo = [cand for cand in todo if cand.path.name in wanted]
+        wanted_records = set(only)
+        todo = [cand for cand in todo if cand.path.name in wanted_records]
     position = 0
     freed = 0
     recorded = 0
@@ -5179,6 +5282,9 @@ def run_delegated_pass(
                         snapshot=snapshot,
                         parents=parents,
                         projects=projects,
+                        allow_settled_past_cutoff=(
+                            wanted_records is not None and name not in wanted_records
+                        ),
                     )
             except _PadAbort as abort:
                 result.errors += 1

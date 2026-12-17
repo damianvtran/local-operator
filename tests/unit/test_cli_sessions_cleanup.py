@@ -210,7 +210,7 @@ def test_dry_run_prints_one_section_per_class_with_the_parent_class_off(
         "== Delegated work (subagents and background sessions) =="
     )
     assert "parent class: off" in out
-    assert "policy: on, remove delegated sessions idle over 48h" in out
+    assert "policy: on, remove delegated sessions idle over 24h" in out
     assert "would remove kid-old-0001" in out and "kept         kid-new-0001" in out
     assert (store / "sessions" / "kid-old-0001").exists(), "a dry run removes nothing"
 
@@ -267,7 +267,7 @@ def test_json_keeps_its_old_keys_and_gains_per_class_objects(store: Path, capsys
     assert {c["session"] for c in payload["removed"]} == {"e00", "e01", "e02", "kid-old-0001"}
     assert payload["parent"]["removed"] and payload["delegated"]["enabled"] is True
     assert [c["session"] for c in payload["delegated"]["removed"]] == ["kid-old-0001"]
-    assert payload["delegated"]["max_age_hours"] == 48
+    assert payload["delegated"]["max_age_hours"] == 24
     # F3: ONE population, every directory once — the old sum added the parent
     # class to the delegated pass's whole-store count (18 + 19 = 37 here; 15 +
     # 18 = 33 in the review's probe). Asserts the VALUE, not just the key.
@@ -853,7 +853,7 @@ def test_the_copy_report_lists_the_class_and_removes_nothing(store: Path, capsys
     assert "== Non-git copies (read-only) ==" in out
     assert "1 candidate(s) (top-level directories)" in out
     assert "would reclaim now: 1 session(s) (1 candidate(s))" in out
-    assert "waiting for the 48h window: 0 session(s) (0 candidate(s))" in out
+    assert "waiting for the 24h window: 0 session(s) (0 candidate(s))" in out
     assert "kept: 0 candidate(s)" in out
     assert "proof: a file is recoverable" in out
     assert "operator holds: none configured (add session ids to" in out
@@ -1017,7 +1017,7 @@ def test_the_copy_report_exits_3_when_a_candidate_could_not_be_scanned(
 
 
 def test_the_copy_report_honours_the_delegated_window_override(store: Path, capsys: Any) -> None:
-    """A 10 h pad is inside 48 h and past 2 h: the override IS the preview."""
+    """A 10 h pad is inside 24 h and past 2 h: the override IS the preview."""
     reference, _copy = _copy_session(store, age_hours=10)
 
     # The pads above are IDLE: the content layer's recency floor would
@@ -1035,7 +1035,7 @@ def test_the_copy_report_honours_the_delegated_window_override(store: Path, caps
         == 0
     )
     payload = json.loads(capsys.readouterr().out)["non_git_copies"]
-    assert payload["window_hours"] == 48
+    assert payload["window_hours"] == 24
     assert payload["would_reclaim_now"] == 0
     assert payload["proof_ok_within_window"] == 1
 
@@ -1098,7 +1098,7 @@ def test_a_terminal_sees_the_policy_lines_before_any_pass_runs(
     assert seen.startswith("== Your conversations (parent sessions) ==")
     assert "policy: enabled=on" in seen
     assert "== Delegated work (subagents and background sessions) ==" in seen
-    assert "policy: on, remove delegated sessions idle over 48h" in seen
+    assert "policy: on, remove delegated sessions idle over 24h" in seen
 
 
 def test_streamed_rows_appear_once_and_the_summary_still_closes_the_section(
@@ -1278,7 +1278,7 @@ def test_kept_rows_share_the_removal_rows_name_column(
     _tty(monkeypatch, capsys, True)
     assert sessions_cleanup_command(_args(dry_run=True)) == 0
     out = capsys.readouterr().out
-    assert "  kept         kid-new-0001  (inside the 48h window" in out  # 12-wide name + 2 spaces
+    assert "  kept         kid-new-0001  (inside the 24h window" in out  # 12-wide name + 2 spaces
     _tty(monkeypatch, capsys, False)
     assert sessions_cleanup_command(_args(dry_run=True)) == 0
     assert "  kept         kid-new-0001  (inside the" in capsys.readouterr().out

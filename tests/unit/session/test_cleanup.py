@@ -2447,3 +2447,179 @@ def test_drop_session_sidecars_cleans_all_derived_cache_trees(tmp_path: Path) ->
     # Directories themselves are left in place (regular-file S_ISREG unlinks only, no rmdir/rmtree).
     assert (cache / "transcript_index" / "read-models" / sid).is_dir()
     assert (cache / "decompressed" / sid).is_dir()
+
+
+def test_corrupt_asks_jsonl_fails_closed_for_target_and_watcher_sessions(tmp_path: Path) -> None:
+    """B1: Corrupt JSON, non-dict JSON, invalid UTF-8, or symlink asks.jsonl fails closed."""
+    sessions = tmp_path / "sessions"
+    mark_store(sessions)
+    now = time.time()
+
+    target = sessions / "target-sess"
+    watcher = sessions / "watcher-sess"
+    bystander = sessions / "bystander-sess"
+    for d in (target, watcher, bystander):
+        d.mkdir()
+        (d / "transcript.jsonl").write_text('{"type":"message"}\n', encoding="utf-8")
+
+    # 1. Empty / whitespace-only regular asks.jsonl is valid and has no open asks.
+    (target / "asks.jsonl").write_text("  \n\n", encoding="utf-8")
+    assert cleanup._has_open_asks(target) is False
+    origins, unreadable = cleanup._relayed_ask_origins(tmp_path, now)
+    assert origins == frozenset()
+    assert unreadable is None
+
+    # 2. Readable (0644) corrupt JSON on the target session itself fails closed.
+    (target / "asks.jsonl").write_text('{"ask_id": "a1", broken\n', encoding="utf-8")
+    (target / "asks.jsonl").chmod(0o644)
+    assert cleanup._has_open_asks(target) is True
+    snap = cleanup.ProtectionSnapshot.build(tmp_path, now, include_recent_keep=False)
+    assert (
+        cleanup.session_deletion_protection(
+            target, tmp_path, now, snapshot=snap, include_recent=False
+        )
+        == cleanup._OPEN_ASK_GUARD
+    )
+    # Watcher scan also fails closed, protecting every other session in the store.
+    assert snap.relayed_ask_origins_unreadable is not None
+    assert (
+        cleanup.session_deletion_protection(
+            bystander, tmp_path, now, snapshot=snap, include_recent=False
+        )
+        == cleanup.RELAYED_ASK_UNREADABLE_REASON
+    )
+
+    # 3. Non-dict JSON and invalid UTF-8 bytes on a watcher session fail closed too.
+    (target / "asks.jsonl").unlink()
+    (watcher / "asks.jsonl").write_text("[1, 2, 3]\n", encoding="utf-8")
+    (watcher / "asks.jsonl").chmod(0o644)
+    assert cleanup._has_open_asks(watcher) is True
+    _origins_nd, unreadable_nd = cleanup._relayed_ask_origins(tmp_path, now)
+    assert unreadable_nd is not None
+
+    (watcher / "asks.jsonl").write_bytes(b"\xff\xfe\n")
+    (watcher / "asks.jsonl").chmod(0o644)
+    assert cleanup._has_open_asks(watcher) is True
+    _origins_utf8, unreadable_utf8 = cleanup._relayed_ask_origins(tmp_path, now)
+    assert unreadable_utf8 is not None
+
+    # 4. Symlink asks.jsonl fails closed without following the target (even if target is empty).
+    (watcher / "asks.jsonl").unlink()
+    outside = tmp_path / "empty-outside.jsonl"
+    outside.write_text("", encoding="utf-8")
+    (watcher / "asks.jsonl").symlink_to(outside)
+    assert cleanup._has_open_asks(watcher) is True
+    snap_sym = cleanup.ProtectionSnapshot.build(tmp_path, now, include_recent_keep=False)
+    assert snap_sym.relayed_ask_origins_unreadable is not None
+    assert (
+        cleanup.session_deletion_protection(
+            bystander, tmp_path, now, snapshot=snap_sym, include_recent=False
+        )
+        == cleanup.RELAYED_ASK_UNREADABLE_REASON
+    )
+
+
+def test_drop_session_sidecars_skips_contended_transcript_and_read_model_locks(
+    tmp_path: Path,
+) -> None:
+    """M2: Contended transcript_index/read-models flocks leave locks and companions intact."""
+    import fcntl
+
+    sessions = tmp_path / "sessions"
+    mark_store(sessions)
+    cache = tmp_path / "cache"
+
+    # Case 1: Contended publish.lock and read-models/.build.lock.
+    sid_busy = "sessbusy1111"
+    target_busy = sessions / sid_busy
+    target_busy.mkdir()
+    (target_busy / "transcript.jsonl").write_text('{"type":"message"}\n', encoding="utf-8")
+
+    ti_json = cache / "transcript_index" / f"{sid_busy}.json"
+    ti_pub_lock = cache / "transcript_index" / f"{sid_busy}.publish.lock"
+    ti_bld_lock = cache / "transcript_index" / f"{sid_busy}.build.lock"
+    rm_dir = cache / "transcript_index" / "read-models" / sid_busy
+    rm_lock = rm_dir / ".build.lock"
+    rm_latest = rm_dir / "latest.json"
+    rm_sqlite = rm_dir / "tok123.sqlite"
+    for path in (ti_json, ti_pub_lock, ti_bld_lock, rm_lock, rm_latest, rm_sqlite):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("data\n", encoding="utf-8")
+
+    fd_pub = os.open(os.fspath(ti_pub_lock), os.O_RDWR)
+    fd_rm = os.open(os.fspath(rm_lock), os.O_RDWR)
+    try:
+        fcntl.flock(fd_pub, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd_rm, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert remove_session_dir(
+            target_busy, config_dir=tmp_path, policy="test", reason="contended", actor="test"
+        )
+        assert not target_busy.exists()
+        # Both contended lock files and their companion files stay untouched.
+        for kept in (ti_json, ti_pub_lock, ti_bld_lock, rm_lock, rm_latest, rm_sqlite):
+            assert kept.is_file(), f"contended sidecar must stay untouched: {kept}"
+    finally:
+        os.close(fd_pub)
+        os.close(fd_rm)
+
+    # Case 2: Contended transcript_index/<sid>.build.lock also protects companions.
+    sid_bld = "sessbld2222"
+    target_bld = sessions / sid_bld
+    target_bld.mkdir()
+    (target_bld / "transcript.jsonl").write_text('{"type":"message"}\n', encoding="utf-8")
+    bld_json = cache / "transcript_index" / f"{sid_bld}.json"
+    bld_lock = cache / "transcript_index" / f"{sid_bld}.build.lock"
+    bld_json.write_text("data\n", encoding="utf-8")
+    bld_lock.write_text("", encoding="utf-8")
+    fd_bld = os.open(os.fspath(bld_lock), os.O_RDWR)
+    try:
+        fcntl.flock(fd_bld, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert remove_session_dir(
+            target_bld, config_dir=tmp_path, policy="test", reason="contended-bld", actor="test"
+        )
+        assert bld_json.is_file() and bld_lock.is_file()
+    finally:
+        os.close(fd_bld)
+
+    # Case 3: When locks are uncontended, locks AND companion files are removed cleanly.
+    sid_free = "sessfree3333"
+    target_free = sessions / sid_free
+    target_free.mkdir()
+    (target_free / "transcript.jsonl").write_text('{"type":"message"}\n', encoding="utf-8")
+    free_files = [
+        cache / "transcript_index" / f"{sid_free}.json",
+        cache / "transcript_index" / f"{sid_free}.publish.lock",
+        cache / "transcript_index" / f"{sid_free}.build.lock",
+        cache / "transcript_index" / "read-models" / sid_free / ".build.lock",
+        cache / "transcript_index" / "read-models" / sid_free / "latest.json",
+        cache / "transcript_index" / "read-models" / sid_free / "tok999.sqlite",
+    ]
+    for path in free_files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("data\n", encoding="utf-8")
+    assert remove_session_dir(
+        target_free, config_dir=tmp_path, policy="test", reason="uncontended", actor="test"
+    )
+    for path in free_files:
+        assert not path.exists(), f"uncontended sidecar should be removed: {path}"
+
+
+def test_open_project_sessions_skips_dotfiles_and_symlinks(tmp_path: Path) -> None:
+    """m2: open_project_sessions ignores dot-prefixed temp files and symlinks in projects/."""
+    from local_operator.session import delegated_retention as dr
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    # Dotfile temp/lock write (even malformed JSON) must be ignored.
+    (projects_dir / ".inflight.json").write_text("{truncated", encoding="utf-8")
+    # Symlink outside projects/ must never be followed.
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"status": "active", "sessions": ["escaped"]}), encoding="utf-8")
+    (projects_dir / "linked.json").symlink_to(outside)
+    # Regular open project file is read normally.
+    (projects_dir / "real.json").write_text(
+        json.dumps({"status": "active", "sessions": ["sess-open"]}), encoding="utf-8"
+    )
+
+    assert cleanup.open_project_sessions(tmp_path) == frozenset({"sess-open"})
+    assert dr.open_project_sessions(tmp_path) == {"sess-open"}

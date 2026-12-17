@@ -88,9 +88,10 @@ import stat
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 from local_operator.session import compression
 from local_operator.session.retention import (
@@ -1380,6 +1381,68 @@ def _unlink_cache_file(cache_root: Path, target: Path) -> None:
         return
 
 
+@contextmanager
+def _try_cache_flock(cache_root: Path, lock_path: Path) -> Iterator[bool]:
+    """Non-blocking exclusive advisory lock on an existing regular cache lock file.
+
+    Yields ``True`` when ``lock_path`` is absent (nothing to contend with) OR
+    when the exclusive lock was acquired and verified against the live directory
+    entry so the caller may safely unlink companions and the lock file itself
+    while held. Yields ``False`` when ``lock_path`` is contended, unopenable, a
+    symlink/non-regular file, or outside ``cache_root`` — callers leave the
+    protected cache files untouched.
+    """
+    try:
+        st = os.lstat(lock_path)
+    except FileNotFoundError:
+        yield True
+        return
+    except OSError:
+        yield False
+        return
+    if not stat.S_ISREG(st.st_mode):
+        yield False
+        return
+    try:
+        if not lock_path.resolve().is_relative_to(cache_root.resolve()):
+            yield False
+            return
+    except OSError:
+        yield False
+        return
+    from local_operator.wakes.lock import _try_lock, _unlock
+
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(lock_path), flags)
+    except FileNotFoundError:
+        yield True
+        return
+    except OSError:
+        yield False
+        return
+    locked = False
+    acquired = False
+    try:
+        try:
+            fd_st = os.fstat(fd)
+            if stat.S_ISREG(fd_st.st_mode) and _try_lock(fd):
+                locked = True
+                live_st = os.lstat(lock_path)
+                if (live_st.st_dev, live_st.st_ino) == (fd_st.st_dev, fd_st.st_ino):
+                    acquired = True
+        except OSError:
+            acquired = False
+        yield acquired
+    finally:
+        if locked:
+            try:
+                _unlock(fd)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 def _drop_cache_dir_files(cache_root: Path, subdir: Path) -> None:
     """Unlink regular files directly inside ``subdir``; never removes directories."""
     try:
@@ -1416,9 +1479,11 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
     directories. Fail-soft on missing files or errors: this runs after the
     session directory is gone, and a leftover sidecar is bytes, not a loss.
 
-    THE SPOOL LOCK IS THE ONE FILE THAT NEEDS CARE. ``wakes/lock.py`` states the
-    rule — a lock file is never unlinked while contended, so it is unlinked only
-    while THIS call holds it, and a busy or unopenable one is left in place.
+    LOCK FILES NEED CARE. ``wakes/lock.py``, ``transcript_index.py``, and
+    ``index_read_model.py`` all hold advisory locks on their per-session lock
+    files: a lock file (and the cache companions it guards) is never unlinked
+    while contended — each is unlinked only while THIS call holds its
+    non-blocking exclusive lock, and any busy or unopenable one is left in place.
     """
     try:
         from local_operator.session_files import ledger as session_files_ledger
@@ -1464,19 +1529,67 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
         cache_root = Path(config_dir) / "cache"
         try:
             if not cache_root.is_symlink() and cache_root.is_dir():
-                # 1. cache/transcript_index/<sid>.* (.json, .snapshot, .log, .publish.lock, ...)
+                # 1. cache/transcript_index/<sid>.* (.json, .snapshot, .log, .build.lock,
+                #    .publish.lock). Acquire non-blocking locks in build -> publish order
+                #    (matching ``transcript_index.refresh_index``) before unlinking
+                #    companions and the lock files while held; leave untouched if busy.
                 ti_dir = cache_root / "transcript_index"
                 if not ti_dir.is_symlink() and ti_dir.is_dir():
                     prefix = f"{session_id}."
-                    try:
-                        with os.scandir(ti_dir) as entries:
-                            for entry in entries:
-                                if entry.name.startswith(prefix):
-                                    _unlink_cache_file(cache_root, Path(entry.path))
-                    except OSError:
-                        pass
-                    # 2. Files inside cache/transcript_index/read-models/<sid>/
-                    _drop_cache_dir_files(cache_root, ti_dir / "read-models" / session_id)
+                    ti_build_lock = ti_dir / f"{session_id}.build.lock"
+                    ti_publish_lock = ti_dir / f"{session_id}.publish.lock"
+                    ti_lock_names = frozenset({ti_build_lock.name, ti_publish_lock.name})
+                    with _try_cache_flock(cache_root, ti_build_lock) as build_ok:
+                        if build_ok:
+                            with _try_cache_flock(cache_root, ti_publish_lock) as publish_ok:
+                                if publish_ok:
+                                    try:
+                                        with os.scandir(ti_dir) as entries:
+                                            for entry in entries:
+                                                if (
+                                                    entry.name.startswith(prefix)
+                                                    and entry.name not in ti_lock_names
+                                                ):
+                                                    _unlink_cache_file(cache_root, Path(entry.path))
+                                    except OSError:
+                                        pass
+                                    _unlink_cache_file(cache_root, ti_publish_lock)
+                                    _unlink_cache_file(cache_root, ti_build_lock)
+                                else:
+                                    logger.debug(
+                                        "session cleanup: left transcript_index sidecars for %s "
+                                        "in place (publish lock busy or unopenable)",
+                                        session_id,
+                                    )
+                        else:
+                            logger.debug(
+                                "session cleanup: left transcript_index sidecars for %s "
+                                "in place (build lock busy or unopenable)",
+                                session_id,
+                            )
+                    # 2. Files inside cache/transcript_index/read-models/<sid>/.
+                    #    Acquire non-blocking exclusive flock on ``.build.lock`` before
+                    #    unlinking companions and ``.build.lock`` while held; leave the
+                    #    directory untouched if busy.
+                    rm_dir = ti_dir / "read-models" / session_id
+                    if not rm_dir.is_symlink() and rm_dir.is_dir():
+                        rm_lock = rm_dir / ".build.lock"
+                        with _try_cache_flock(cache_root, rm_lock) as rm_ok:
+                            if rm_ok:
+                                try:
+                                    with os.scandir(rm_dir) as entries:
+                                        for entry in entries:
+                                            if entry.name != rm_lock.name:
+                                                _unlink_cache_file(cache_root, Path(entry.path))
+                                except OSError:
+                                    pass
+                                _unlink_cache_file(cache_root, rm_lock)
+                            else:
+                                logger.debug(
+                                    "session cleanup: left read-model sidecars for %s "
+                                    "in place (.build.lock busy or unopenable)",
+                                    session_id,
+                                )
                 # 3. cache/transcript_prefix/<sid>.prefix.v1.bin
                 _unlink_cache_file(
                     cache_root,
@@ -3320,6 +3433,52 @@ def _has_spooled_mail(directory: Path) -> bool:
         return True
 
 
+def _read_strict_asks_events(asks_path: Path) -> list[dict[str, Any]] | None:
+    """Strictly read and parse ``asks.jsonl`` for fail-closed cleanup guards.
+
+    Returns ``None`` when ``asks_path`` does not exist, or the list of parsed
+    JSON object rows (empty list for an empty/whitespace-only file). Raises
+    ``OSError`` or ``ValueError`` if ``asks_path`` is a symlink or non-regular
+    file, cannot be opened/read, contains invalid UTF-8, or has any non-empty
+    line that is not a valid JSON object (``dict``).
+
+    Unlike ``asks.store.read_events`` (which deliberately skips torn/corrupt
+    lines beside live writers), deletion and retention guards must never treat
+    a corrupted, truncated, or symlinked ``asks.jsonl`` as "no open asks".
+    """
+    try:
+        st = os.lstat(asks_path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"{asks_path.name} is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(asks_path), flags)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{asks_path.name} is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw.decode("utf-8", errors="strict")
+    events: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        row = json.loads(stripped)
+        if not isinstance(row, dict):
+            raise ValueError(f"{asks_path.name}:{lineno}: expected JSON object")
+        events.append(row)
+    return events
+
+
 def _has_open_asks(directory: Path) -> bool:
     """Whether this session has an ask that can still be ANSWERED (design §2.2).
 
@@ -3330,13 +3489,13 @@ def _has_open_asks(directory: Path) -> bool:
     design's whole point is that a late answer is accepted and attributed —
     deleting the log would destroy a question the user can see on their phone.
 
-    FAIL-CLOSED on anything unreadable, like every probe in this module: the
-    fold may raise on a hand-edited line, and an ask file that cannot be read is
-    an ask that might be open. The explicit readability probe is load-bearing:
-    ``asks.store.read_events`` deliberately swallows an unreadable log into
-    ``[]`` (it runs beside live writers), which without this probe would read as
-    "no asks" and let both cleanup passes delete an answerable question
-    (QA Q-1, reproduced with ``chmod 000``).
+    FAIL-CLOSED on anything unreadable, corrupt, or non-regular, like every
+    probe in this module: ``asks.store.read_events`` deliberately skips
+    unreadable logs and malformed lines into ``[]`` (it runs beside live
+    writers), which would otherwise read as "no asks" and let cleanup delete an
+    answerable question. :func:`_read_strict_asks_events` enforces ``S_ISREG``
+    without following symlinks, strict UTF-8 decoding, and strict JSON-object
+    parsing of every non-empty line.
 
     RELAYS ARE READ FROM THE WATCHER'S OWN LOG, NEVER THE ORIGIN'S (#2673,
     R1-3). A relay's status is normally DERIVED from the origin by the live
@@ -3353,20 +3512,10 @@ def _has_open_asks(directory: Path) -> bool:
         from local_operator.asks import store as ask_store
 
         path = ask_store.asks_log_path(directory)
-        try:
-            path.stat()
-        except FileNotFoundError:
+        events = _read_strict_asks_events(path)
+        if not events:
             return False
-        except OSError:
-            return True
-        try:
-            # Open it: ``read_events`` turns a permission error into ``[]``, so
-            # the one place that can tell "absent" from "unreadable" is here.
-            with path.open("rb"):
-                pass
-        except OSError:
-            return True
-        records = ask_store.fold(ask_store.read_events(directory), ask_store.now_ms())
+        records = ask_store.fold(events, ask_store.now_ms())
         return any(
             record.get("status")
             in (ask_store.STATUS_OPEN, ask_store.STATUS_TIMED_OUT, ask_store.STATUS_LATE)
@@ -3636,20 +3785,13 @@ def _relayed_ask_origins(config_dir: Path, now: float) -> tuple[frozenset[str], 
             return frozenset(origins), f"sessions/{entry.name}: {exc}"
         asks_path = Path(entry.path) / "asks.jsonl"
         try:
-            os.lstat(asks_path)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            return frozenset(origins), f"{entry.name}/asks.jsonl: {exc}"
-        try:
-            # Explicit readability probe: ``ask_store.read_events`` swallows
-            # permission errors into ``[]``.
-            with asks_path.open("rb"):
-                pass
+            events = _read_strict_asks_events(asks_path)
+            if not events:
+                continue
             if ask_store is None:
                 from local_operator.asks import store as ask_store
-            records = ask_store.fold(ask_store.read_events(Path(entry.path)), now_ms)
-        except Exception as exc:  # noqa: BLE001 — fail closed if unreadable
+            records = ask_store.fold(events, now_ms)
+        except Exception as exc:  # noqa: BLE001 — fail closed if unreadable or corrupt
             return frozenset(origins), f"{entry.name}/asks.jsonl: {exc}"
         live_statuses = (
             ask_store.STATUS_OPEN,
@@ -3675,9 +3817,21 @@ def open_project_sessions(config_dir: Path) -> frozenset[str]:
     exists and cannot be read or parsed as a JSON object.
     """
     projects_dir = Path(config_dir) / "projects"
+    files: list[os.DirEntry[str]] = []
     try:
         with os.scandir(projects_dir) as entries:
-            files = [e for e in entries if e.name.endswith(".json") and e.is_file()]
+            for entry in entries:
+                # Match ``projects.py``: skip dot-prefixed temp/lock files and
+                # never follow symlinks outside the projects registry.
+                if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        files.append(entry)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise GuardUnavailable(f"projects/{entry.name}: {exc}") from exc
     except FileNotFoundError:
         return frozenset()
     except OSError as exc:
@@ -3734,8 +3888,8 @@ def _team_bridge_designated_session(config_dir: Path) -> str | None:
 
     Follows ``network/workset_probe.py:263-270`` (``Store.active_owner_readonly``
     + ``Store.designated_session_for_readonly``), never creating or migrating
-    ``state.db``. If ``state.db`` exists and cannot be opened or queried, raises
-    :class:`GuardUnavailable`.
+    ``state.sqlite3``. If ``state.sqlite3`` exists and cannot be opened or
+    queried, raises :class:`GuardUnavailable`.
     """
     from local_operator.team_bridge.store import Store, state_db_path
 

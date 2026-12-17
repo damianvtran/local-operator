@@ -985,7 +985,7 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
         720,
         "hours",
     )
-    assert hours["default"] == 48 and hours["gated_by"] == "session.cleanup.delegated.enabled"
+    assert hours["default"] == 24 and hours["gated_by"] == "session.cleanup.delegated.enabled"
     assert hours["section"] == rows["session.cleanup.delegated.enabled"]["section"]
     assert rows["session.cleanup.delegated.enabled"]["default"] is True
     # The scratchpad cap is the second bounded row whose unit a renderer needs.

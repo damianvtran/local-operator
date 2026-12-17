@@ -4737,3 +4737,178 @@ def test_every_must_retain_signal_blocks_delegated_deletion_and_6h_scratchpad_wi
         result2 = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy(), only=())
         assert (pad2 / "state.txt").is_file(), f"{signal} must block 6h wipe of single-slot target"
         assert [row for row in result2.content if row.session == mid2.name] == []
+
+
+def test_6h_settled_subagent_never_rmtrees_linked_git_worktree(root: Path, tmp_path: Path) -> None:
+    """M1: 6h settled reclaim routes linked worktrees through _plan_tree, never raw rmtree."""
+    bare = tmp_path / "origin.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare", "-q", "-b", "main")
+
+    main_repo = tmp_path / "main-repo"
+    main_repo.mkdir()
+    _git(main_repo, "init", "-q", "-b", "main")
+    (main_repo / "README.md").write_text("root\n", encoding="utf-8")
+    _git(main_repo, "add", "README.md")
+    _git(main_repo, "commit", "-qm", "init")
+    _git(main_repo, "remote", "add", "origin", str(bare))
+    _git(main_repo, "push", "-qu", "origin", "main")
+
+    sub = _mk(root, "settled-wt8h", age_h=8)
+    pad = sub / "scratchpad"
+    pad.mkdir()
+    debris = pad / "debris.txt"
+    debris.write_text("reclaim me\n", encoding="utf-8")
+
+    # 1. Clean pushed (unmerged) linked worktree: scratchpad_git_hazard is None,
+    #    but _plan_tree must keep it cleanly rather than rmtree-ing it into a prunable state.
+    wt_unmerged = pad / "wt-unmerged"
+    _git(main_repo, "worktree", "add", "-q", "-b", "feat/unmerged", str(wt_unmerged))
+    (wt_unmerged / "feature.txt").write_text("pushed feature\n", encoding="utf-8")
+    _git(wt_unmerged, "add", "feature.txt")
+    _git(wt_unmerged, "commit", "-qm", "feat work")
+    _git(wt_unmerged, "push", "-qu", "origin", "feat/unmerged")
+
+    # 2. Clean merged linked worktree nested under a subdir alongside non-git debris:
+    #    nested debris must be reclaimed, and the merged worktree must use ``git worktree remove``
+    #    so main_repo has zero prunable entries and ``git checkout feat/merged`` succeeds!
+    nested = pad / "nested"
+    nested.mkdir()
+    nested_debris = nested / "temp.bin"
+    nested_debris.write_bytes(b"1234" * 16)
+    wt_merged = nested / "wt-merged"
+    _git(main_repo, "worktree", "add", "-q", "-b", "feat/merged", str(wt_merged))
+    (wt_merged / "merged.txt").write_text("merged feature\n", encoding="utf-8")
+    _git(wt_merged, "add", "merged.txt")
+    _git(wt_merged, "commit", "-qm", "merged work")
+    _git(wt_merged, "push", "-qu", "origin", "feat/merged")
+    _git(main_repo, "merge", "--ff-only", "-q", "feat/merged")
+    _git(main_repo, "push", "-q", "origin", "main")
+
+    for p in sorted(pad.rglob("*"), reverse=True):
+        _age(p, NOW - 8 * HOUR)
+    _age(pad, NOW - 8 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    assert result.removed == []
+    assert not debris.exists(), "top-level non-git debris should be reclaimed"
+    assert not nested_debris.exists(), "sibling non-git debris inside nested dir should go"
+    assert wt_unmerged.is_dir(), "unmerged pushed linked worktree must stay intact (never rmtree'd)"
+    assert not wt_merged.exists(), "merged linked worktree should go via git worktree remove"
+
+    wt_list = subprocess.run(
+        ["git", "-C", str(main_repo), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **_GIT},
+    ).stdout
+    assert "prunable" not in wt_list, f"main repo left with prunable worktree:\n{wt_list}"
+    # Main repo must be able to check out the branch whose merged worktree was removed.
+    _git(main_repo, "checkout", "-q", "feat/merged")
+
+
+def test_30d_inactive_parent_preserves_evidence_paths_without_contradictory_kept_reasons(
+    root: Path,
+) -> None:
+    """m1: 30d parent non-git reclaim keeps top-level and nested evidence* paths intact."""
+    _seed_recent_parents(root, 10)
+    parent = _mk(root, "parent35d-ev", origin=None, age_h=35 * 24)
+    pad = parent / "scratchpad"
+    (pad / "evidence-cache").mkdir(parents=True)
+    (pad / "evidence-cache" / "bench.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (pad / "docs" / "evidence").mkdir(parents=True)
+    (pad / "docs" / "evidence" / "report.txt").write_text("keep evidence\n", encoding="utf-8")
+    (pad / "docs" / "scratch.txt").write_text("reclaim sibling\n", encoding="utf-8")
+    (pad / "notes.md").write_text("reclaim top-level\n", encoding="utf-8")
+    for p in sorted(pad.rglob("*"), reverse=True):
+        _age(p, NOW - 20 * 24 * HOUR)
+    _age(pad, NOW - 20 * 24 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    assert not (pad / "notes.md").exists()
+    assert not (pad / "docs" / "scratch.txt").exists()
+    assert (pad / "evidence-cache" / "bench.json").is_file()
+    assert (pad / "docs" / "evidence" / "report.txt").is_file()
+    assert any(
+        sid == "parent35d-ev" and "evidence-cache: evidence path" in reason
+        for sid, reason in result.content_kept
+    )
+
+
+def test_scratchpads_only_reclaims_settled_subagent_monotonically_past_24h(root: Path) -> None:
+    """m3: --scratchpads-only (only=()) reclaims settled subagents >=6h even when >=24h idle."""
+    sub26 = _mk(root, "settled26h", age_h=26)
+    pad26 = sub26 / "scratchpad"
+    pad26.mkdir()
+    (pad26 / "artifact.txt").write_text("reclaim past 24h\n", encoding="utf-8")
+    for p in (pad26 / "artifact.txt", pad26):
+        _age(p, NOW - 26 * HOUR)
+
+    # Also verify 6h floor (not 12h) still applies past 24h under --scratchpads-only.
+    sub26_pad8 = _mk(root, "settled26h-pad8h", age_h=26)
+    pad8 = sub26_pad8 / "scratchpad"
+    pad8.mkdir()
+    (pad8 / "mid.txt").write_text("8h old file\n", encoding="utf-8")
+    for p in (pad8 / "mid.txt", pad8):
+        _age(p, NOW - 8 * HOUR)
+
+    # A 26h settled subagent with dirty git repo + build/ keeps the repo and reclaims build/.
+    sub26_dirty = _mk(root, "settled26h-dirty", age_h=26)
+    pad_dirty = sub26_dirty / "scratchpad"
+    (pad_dirty / "build").mkdir(parents=True)
+    (pad_dirty / "build" / "out.o").write_bytes(b"z" * 1024)
+    dirty_repo = pad_dirty / "repo"
+    dirty_repo.mkdir()
+    _git(dirty_repo, "init", "-q", "-b", "main")
+    (dirty_repo / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+    for p in sorted(pad_dirty.rglob("*"), reverse=True):
+        _age(p, NOW - 26 * HOUR)
+    _age(pad_dirty, NOW - 26 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy(), only=())
+    assert result.removed == [], "--scratchpads-only must never delete session records"
+    assert sub26.is_dir() and list(pad26.iterdir()) == []
+    assert sub26_pad8.is_dir() and list(pad8.iterdir()) == []
+    assert (dirty_repo / "wip.txt").is_file()
+    assert not (pad_dirty / "build").exists()
+    by_session = {row.session: row for row in result.content}
+    assert by_session["settled26h"].classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
+    assert by_session["settled26h-pad8h"].classes == (dr.CONTENT_CLASS_SETTLED_SCRATCHPAD,)
+    assert by_session["settled26h-dirty"].classes == (dr.CONTENT_CLASS_BUILD,)
+
+
+def test_inactive_parent_compressed_transcript_surfaces_title(root: Path) -> None:
+    """m4: Compressed >14d inactive parent transcripts (.jsonl.gz) still surface their title."""
+    import gzip
+
+    _seed_recent_parents(root, 10)
+    parent = root / "sessions" / "parent-gz-20d"
+    parent.mkdir(parents=True)
+    archive = parent / "transcript.jsonl.gz"
+    with gzip.open(archive, "wt", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "type": "message",
+                    "payload": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Quarterly Architecture Review"}],
+                    },
+                }
+            )
+            + "\n"
+        )
+    _age(archive, NOW - 20 * 24 * HOUR)
+    pad = parent / "scratchpad"
+    (pad / "build").mkdir(parents=True)
+    (pad / "build" / "out.o").write_bytes(b"a" * 512)
+    for p in sorted(pad.rglob("*"), reverse=True):
+        _age(p, NOW - 20 * 24 * HOUR)
+    _age(pad, NOW - 20 * 24 * HOUR)
+
+    result = _pass(root, idle=False, now=NOW, policy=lambda: CleanupPolicy())
+    rows = [row for row in result.content if row.session == "parent-gz-20d"]
+    assert len(rows) == 1
+    assert rows[0].title == "Quarterly Architecture Review"
+    assert not (pad / "build").exists()
