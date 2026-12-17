@@ -347,6 +347,8 @@ async def test_a_pause_carries_no_enrolment_claim(tmp_path: Path):
 
 
 async def _route_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    from fastapi import FastAPI, Request
+
     from local_operator.server.routes import desktop_team_bridge as route
     from tests.unit.server.test_desktop_team_bridge import _status_check
 
@@ -365,7 +367,9 @@ async def _route_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict
         config_dir = tmp_path
 
     response = await route.status(
-        boundary="app_start", config_manager=_CM()  # type: ignore[arg-type]
+        request=Request({"type": "http", "app": FastAPI()}),
+        boundary="app_start",
+        config_manager=_CM(),  # type: ignore[arg-type]
     )
     return response.result  # type: ignore[attr-defined]
 

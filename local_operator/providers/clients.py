@@ -8409,11 +8409,34 @@ class AnthropicClient:
         doc_text_cap = document_text_cap(request.model.context_window)
         messages: list[dict[str, Any]] = []
         wire_messages = _without_unrenderable_tool_calls(request.wire_messages())
+        # The inline-UI replay floor: native signed thinking may replay only at
+        # or after the floor message (the turn the latched head row first rode).
+        # Earlier blocks were signed WITHOUT that row; replaying them under it
+        # rewrites their prefix (HTTP 400). The floor only matters when the
+        # request actually carries the head hint; without it there is no head
+        # row to protect. A floor message that is GONE (compaction summarized
+        # it away once its cut passed it, keeping its signed tail verbatim)
+        # means every remaining message is at or after the floor: index 0.
+        # Defaulting to ``len(wire_messages)`` would drop native replay for
+        # the whole request, stripping the in-flight tool turn's thinking and
+        # 400ing a thinking-on request.
+        floor_index: int | None = None
+        if request.native_replay_floor is not None and request.inline_ui_hint is not None:
+            floor_index = next(
+                (
+                    index
+                    for index, message in enumerate(wire_messages)
+                    if getattr(message, "id", None) == request.native_replay_floor
+                ),
+                0,
+            )
         recovery_claims: dict[str, int] = {}
         if can_continue and recover_anchors:
             for position, message in enumerate(wire_messages):
                 if unsafe_from is not None and position >= unsafe_from:
                     break
+                if floor_index is not None and position < floor_index:
+                    continue
                 replay = (message.provider_payload or {}).get("native_replay")
                 if (
                     not isinstance(replay, dict)
@@ -8459,7 +8482,11 @@ class AnthropicClient:
             )
             if is_first_persistent_user:
                 seen_first_persistent_user = True
-            native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
+            native = (
+                _anthropic_native_blocks(message, request.model, self._base_url, scope)
+                if floor_index is None or position >= floor_index
+                else None
+            )
             if (
                 native is None
                 and message.role == "assistant"
@@ -8734,6 +8761,7 @@ class AnthropicClient:
             _ANTHROPIC_NATIVE_PROTOCOL,
             scope,
             _estimate_slope(request.model),
+            replay_floor=request.native_replay_floor,
             extra_native_tokens=_inline_ui_hint_tokens(request)
             + (
                 len(rendered.continuation_ids) * _continuation_tokens()

@@ -1491,6 +1491,56 @@ def _invalidate_team_bridge_status(config_manager: ConfigManager) -> None:
         logger.warning("team trial start: Team Bridge status cache was not invalidated")
 
 
+def _notify_team_change(
+    body: RadientRequest,
+    auth: DesktopAuth,
+    hub: str,
+    token: str,
+    value: Any,
+    manager: ConfigManager,
+) -> None:
+    # An accepted invite or paid subscription happens outside this proxy.
+    # Inspect existing profile reads; never introduce a new polling loop.
+    try:
+        from local_operator.hub_org import eligibility as el
+        from local_operator.hub_org import enrol
+
+        if body.operation == "team_trial.start":
+            assert body.tenant_id is not None
+            tenants = {body.tenant_id}
+        else:
+            result = value.get("result") if isinstance(value, dict) else None
+            if not isinstance(result, dict):
+                return
+            memberships = result.get("memberships")
+            if not isinstance(memberships, list):
+                return
+            if body.operation == "account":
+                account = result.get("account")
+                if not isinstance(account, dict) or not account.get("id"):
+                    return
+                if account["id"] != auth.store.displayed_oauth_account("radient"):
+                    return
+            tenants = {
+                tenant
+                for m in memberships
+                if el.membership_entitles(m)
+                and isinstance(tenant := m.get("tenant_id"), str)
+                and tenant
+            }
+        if tenants:
+            enrol.on_desktop_team_change(
+                manager.config_dir,
+                auth.store,
+                base=hub,
+                tenants=tenants,
+                bearer=token,
+                boundary="team-trial" if body.operation == "team_trial.start" else "desktop-team",
+            )
+    except Exception:  # noqa: BLE001 - a cache repair cannot fail a successful mutation
+        logger.debug("could not start desktop Team refresh", exc_info=True)
+
+
 async def _org_team_subscription(
     body: RadientRequest, request: Request, auth: DesktopAuth, config_manager: ConfigManager
 ) -> dict[str, Any]:
@@ -1639,11 +1689,12 @@ async def radient(
         token = await (
             radient_bearer_optional(auth) if body.operation == "prices" else radient_bearer(auth)
         )
+        hub = base_url()
         try:
             async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
                 async with client.stream(
                     method,
-                    base_url() + path,
+                    hub + path,
                     params=_operation_params(body),
                     json=_operation_payload(body) if method in {"POST", "PATCH"} else None,
                     headers={"Authorization": "Bearer " + token} if token else {},
@@ -1720,6 +1771,8 @@ async def radient(
             )
         if body.operation == "team_trial.start":
             _invalidate_team_bridge_status(config_manager)
+        if body.operation in {"team_trial.start", "account", "memberships.list"}:
+            _notify_team_change(body, auth, hub, token, value, config_manager)
         return {"data": public_data(value, [token, stored_key])}
 
     async with errors(request):
