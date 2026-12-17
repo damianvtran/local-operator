@@ -1503,8 +1503,10 @@ def _format_work_safety_approval(approval: Any, *, indent: str = "") -> list[str
             kind_parts.append(f"{kind}={confs}/{opps} conflicts{wait}")
 
     header_status = f"coverage={coverage}"
-    if coverage == "partial" and all_zero and kind_parts:
+    if coverage == "partial" and all_zero:
         header_status = "0 observed · partial coverage"
+        if not kind_parts:
+            header_status += " (no eligible opportunities observed)"
 
     header_parts = [header_status, *meta_bits]
     lines = [f"{indent}Work safety approval pauses: " + ", ".join(header_parts)]
@@ -2521,8 +2523,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
     if cache_line:
         lines.append(cache_line)
     if approval_lines := _format_work_safety_approval(data.get("work_safety_approval")):
-        lines.extend(approval_lines)
-        lines.append(_APPROVAL_GUIDANCE)
+        lines.append("\n".join([_APPROVAL_GUIDANCE, *approval_lines]))
 
     lead, lines = lines, []
     breakdowns: list[_InsightRows] = []
@@ -2883,7 +2884,6 @@ def _format_diagnostic_member_breakdowns(m: Mapping[str, Any]) -> tuple[list[str
     m_stale_skills = _format_quoted_name_list(m.get("stale_skill_names"))
     if m_stale_skills:
         lines.append(f"  Stale skills: {m_stale_skills}")
-    lines.extend(_format_work_safety_approval(m.get("work_safety_approval"), indent="  "))
     return key_rows, lines
 
 
@@ -2926,10 +2926,13 @@ def _format_diagnostics(
         if isinstance(raw_members, list)
         else []
     )
-    # Explain the evidence once per response, not once per member.
-    if approval_lines or any(isinstance(m.get("work_safety_approval"), Mapping) for m in members):
-        approval_lines.append(_APPROVAL_GUIDANCE)
-    lines.extend(approval_lines)
+    member_approvals = [
+        _format_work_safety_approval(m.get("work_safety_approval"), indent="  ") for m in members
+    ]
+    has_approvals = bool(approval_lines) or any(member_approvals)
+    if has_approvals:
+        lines.append(_APPROVAL_GUIDANCE)
+        lines.extend(approval_lines)
     assessed = summary.get("members_assessed") if isinstance(summary, Mapping) else None
     assessed_label = _diagnostic_count(assessed)
     total = _diagnostic_count(data.get("total_members"))
@@ -2959,9 +2962,15 @@ def _format_diagnostics(
     breakdowns = [_format_diagnostic_member_breakdowns(m) for m in members]
     member_advisories = [_format_advisory_sections(m, indent="  ") for m in members]
     full_members = (
-        [f"- {name}: {_format_diagnostic_member_stats(m)}", *key_rows, *other_rows, *section]
-        for m, name, (key_rows, other_rows), section in zip(
-            members, names, breakdowns, member_advisories, strict=True
+        [
+            f"- {name}: {_format_diagnostic_member_stats(m)}",
+            *key_rows,
+            *other_rows,
+            *approval,
+            *section,
+        ]
+        for m, name, (key_rows, other_rows), approval, section in zip(
+            members, names, breakdowns, member_approvals, member_advisories, strict=True
         )
     )
     full = "\n".join(
@@ -3092,8 +3101,15 @@ def _format_diagnostics(
         for row in breakdowns[i][1]:
             take_detail(heading, row)
     take_detail(lead, summary_line)
-    for approval_row in approval_lines:
-        take_detail(lead, approval_row)
+    # Keep critical findings and read hints ahead of approvals. A ratio must
+    # never outlive its interpretation or its own coverage header on a busy page.
+    if has_approvals:
+        if take(lead, _APPROVAL_GUIDANCE):
+            take_detail(lead, "\n".join(approval_lines))
+            for i, heading in displayed_members:
+                take_detail(heading, "\n".join(member_approvals[i]))
+        else:
+            detail_omitted = True
     for (rows, _), block in zip(remaining, actions, strict=True):
         for row in block:
             take(rows, row)

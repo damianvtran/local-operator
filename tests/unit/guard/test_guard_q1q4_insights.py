@@ -3822,6 +3822,65 @@ def test_guard_diagnostics_budget_survives_responses_wire(
     assert not guard_server.put_requests and not guard_server.ingests and not guard_server.traces
 
 
+def test_compact_member_approvals_keep_one_caveat_on_responses_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_server: _GuardQ1Q4Server
+) -> None:
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore())
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    zero = {"opportunities": 0, "conflicts": 0, "conflict_wait_ms": 0}
+    approval = {
+        "coverage": "complete",
+        "merge": {"opportunities": 10, "conflicts": 3, "conflict_wait_ms": 4000},
+        "deploy": zero,
+        "continue_in_scope": zero,
+    }
+    member = {
+        "sessions": 14,
+        "harnesses": ["lop"],
+        "client_version": "1.2.3",
+        "client_version_behind": True,
+        "top_model": "fixture-model",
+        "team_up_to_date": False,
+        "stale_teams_count": 2,
+        "stale_skills_count": 3,
+        "total_errors": 5,
+        "cache_hit_rate": 0.75,
+        "error_breakdown": {"timeout": 5},
+        "cache_break_breakdown": {"tools_changed": 2},
+        "cache_missed_tokens": 840,
+        "work_safety_approval": approval,
+    }
+    members = [{"display_name": f"Member {i:02}", **member} for i in range(25)]
+    members[0]["advisories"] = [
+        {
+            "code": "credential_exposure_detected",
+            "severity": "critical",
+            "title": "Critical test",
+            "agent": {
+                "console_path": "/dashboard/guard",
+                "mcp_args": {"scope": "org", "account_id": "fixture-01"},
+            },
+        }
+    ]
+    data = {"members": members, "total_members": 25, "summary": {"members_assessed": 25}}
+    guard_server.get_responses["/v1/guard/insights/diagnostics"] = (200, {"result": data})
+    text, replay, stored = asyncio.run(_guard_wire_exchange(tmp_path, {"action": "diagnostics"}))
+    assert text == replay == _text(stored)
+    assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS and "Display limited." in text
+    assert "Critical test" in text and 'account_id="fixture-01"' in text
+    assert text.count(guard_tool._APPROVAL_GUIDANCE) == 1
+    assert text.index(guard_tool._APPROVAL_GUIDANCE) < text.index("merge=3/10 conflicts")
+
+    # Leave room for an individual ratio but not the caveat. Neither org nor
+    # member evidence should leak through on its own.
+    tiny = {"work_safety_approval": approval, "members": [{"work_safety_approval": approval}]}
+    limited = guard_tool._format_diagnostics("Acme", tiny, max_chars=350)
+    assert "Diagnostic detail omitted" in limited
+    assert guard_tool._APPROVAL_GUIDANCE not in limited
+    assert "approval pauses" not in limited and "conflicts" not in limited
+
+
 def test_guard_diagnostics_tiny_budget_keeps_truthful_complete_rows() -> None:
     data = {
         "summary": {"members_assessed": 36},
@@ -8805,6 +8864,18 @@ def test_approval_missing_and_measured_counts_through_guard(
     assert "Work safety approval pauses: 0 observed · partial coverage" in text
     assert text.count("Policy conflicts") == 1
     assert "wrong answer or a correction" in text and "mandatory safety gates" in text
+
+
+@pytest.mark.parametrize("render", [guard_tool._format_my_insights, guard_tool._format_diagnostics])
+def test_partial_approval_without_opportunities_is_not_missing(render: Callable[..., str]) -> None:
+    zero = {"opportunities": 0, "conflicts": 0, "conflict_wait_ms": 0}
+    approval = {"coverage": "partial", "merge": zero, "deploy": zero, "continue_in_scope": zero}
+    text = render("Acme", {"work_safety_approval": approval})
+    assert "0 observed · partial coverage" in text and "0/0" not in text
+    assert "no eligible opportunities observed" in text
+    del approval["merge"]
+    missing = render("Acme", {"work_safety_approval": approval})
+    assert "0 observed" not in missing and "merge=unknown" in missing
 
 
 def test_work_safety_approval_and_approval_advisory_formatting() -> None:
