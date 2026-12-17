@@ -33,6 +33,8 @@ import logging
 import os
 import socket
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -74,6 +76,7 @@ class SessionRegistration:
         that cannot say which broker it belongs to keeps today's behaviour.
         """
         self._channel = channel
+        self._connected = True
         self._on_secret = on_secret
         # Only register_variable_store_session can supply the live runtime
         # sink; a generic notification callback is not an inbox receiver.
@@ -100,21 +103,30 @@ class SessionRegistration:
 
     def _inbox_sink(self, base: Path, broker_pid: int) -> VariableStore | None:
         """Refuse a stale, foreign, disconnected or generic registration."""
+        with self._inbox_redactor(base) as sink:
+            return sink if self._broker_pid == broker_pid else None
+
+    @contextmanager
+    def _inbox_redactor(self, base: Path) -> Iterator[VariableStore | None]:
+        """Pin this exact registration for local redaction and commit, never RPC."""
+        from local_operator.secrets import client
         from local_operator.secrets.keys import store_path
         from local_operator.variables import VariableStore
 
-        with self._swap_lock:
+        with client._registration_lock, self._swap_lock:
             if (
                 self._variables is None
+                or not self._connected
                 or self._stopping.is_set()
                 or not self._thread.is_alive()
-                or self._broker_pid != broker_pid
                 or self._base is None
                 or store_path(self._base) != store_path(base)
+                or not client._current_registration(base, self._channel)
             ):
-                return None
+                yield None
+                return
             sink = self._variables()
-            return sink if isinstance(sink, VariableStore) else None
+            yield sink if isinstance(sink, VariableStore) else None
 
     def _read_loop(self) -> None:
         """Register each notified value with the redactor, THEN acknowledge.
@@ -132,6 +144,9 @@ class SessionRegistration:
             except OSError:
                 notice = None
             if notice is None:
+                # Backoff keeps the thread alive, not the registration.
+                with self._swap_lock:
+                    self._connected = False
                 # The channel closed. That used to end the registration for
                 # the session's whole life: no reconnect, so after any broker
                 # restart this session's descendants were denied and, in the
@@ -188,16 +203,21 @@ class SessionRegistration:
                 continue
             if answering == self._broker_pid:
                 return False
-            registered = _open_registration(self._base, self._session_id, ensure=False)
-            if registered is None:
-                return False
-            channel, pid = registered
-            with self._swap_lock:
-                if self._stopping.is_set():
-                    channel.close()
+            # A superseded session must not reclaim the PID on a later roll.
+            with client._registration_lock:
+                if not client._current_registration(self._base, self._channel):
                     return False
-                old, self._channel = self._channel, channel
-                self._broker_pid = pid if pid is not None else answering
+                registered = _open_registration(self._base, self._session_id, ensure=False)
+                if registered is None:
+                    return False
+                channel, pid = registered
+                with self._swap_lock:
+                    if self._stopping.is_set():
+                        channel.close()
+                        return False
+                    old, self._channel = self._channel, channel
+                    self._broker_pid = pid if pid is not None else answering
+                    self._connected = True
             try:
                 old.close()
             except OSError:  # pragma: no cover - already gone

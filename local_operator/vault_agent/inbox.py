@@ -206,19 +206,27 @@ def receive(
         # A verifier may block. Don't retain a stale unlock or a redactor for
         # a different session across that boundary.
         store, current = access._inbox_store(base, registration)
-        if current is not sink:
+        if registration is None or current is not sink:
             return ReceiptState.WAITING
         try:
             value = _open(release, expected, return_key)
         except Exception:
             return ReceiptState.INVALID
         text = value.decode("utf-8", errors="replace")
-        # Same §6 sink as ordinary retrieval, never a credential promotion.
-        # False from register_redaction can also mean already registered.
-        sink.register_redaction(text)
-        if not text.strip() or text.strip() not in sink.redaction_values():
-            return ReceiptState.WAITING
-        return journal._save(store, expected, release.released, value)
+        if not text.strip():
+            # No redactor can register an empty spelling. Retrying a signed
+            # release with the same bytes can never repair this payload.
+            return ReceiptState.INVALID
+        # HPKE may have yielded to a replacement session. Pin the §6 sink
+        # through the local commit, never over verification or a broker call.
+        with registration._inbox_redactor(base) as live:
+            if live is not sink:
+                return ReceiptState.WAITING
+            # False can also mean already registered; never promote to env.
+            sink.register_redaction(text)
+            if text.strip() not in sink.redaction_values():
+                return ReceiptState.WAITING
+            return journal._save(store, expected, release.released, value)
     except SecretExists:
         return ReceiptState.CONFLICT
     except SecretCorrupt:

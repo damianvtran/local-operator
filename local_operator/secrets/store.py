@@ -67,7 +67,10 @@ from local_operator.secrets.keys import (
 #: refuses to write and refuses to read records whose format it does not know
 #: (§13): version skew is routine here because the operator updates the runtime
 #: while sessions are live, and a downward migration would be unrecoverable.
-SCHEMA_VERSION = 1
+# Ordinary stores stay readable by v1 clients. Only an inbox receipt needs
+# the v2 rotation contract, so the first save promotes inside its transaction.
+_BASE_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: Valid values of the ``kind`` column. ``file`` marks a secret whose plaintext
 #: is a file's contents — materialised to a private temporary path for the
@@ -311,6 +314,27 @@ def _connect(path: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA synchronous=FULL")
     connection.execute("PRAGMA busy_timeout=10000")
     return connection
+
+
+def _enable_inbox_schema(connection: sqlite3.Connection) -> None:
+    """Fence legacy rotators in the transaction that first seals a receipt."""
+    if _read_meta_int(connection, "schema_version", _BASE_SCHEMA_VERSION) != _BASE_SCHEMA_VERSION:
+        return
+    _write_meta_int(connection, "schema_version", SCHEMA_VERSION)
+    # _open checks the version BEFORE taking the writer lock. An old rotate
+    # may already be past that check when we promote. Require the journal's
+    # rotation step before advancing the generation, even with no secret rows
+    # left. RAISE(ABORT) lets the old writer roll back its whole transaction.
+    # v1 always uses INSERT ... ON CONFLICT, even on re-initialization. Guard
+    # the insert so a missing generation row cannot defeat the fence, and a
+    # late initializer cannot reset the schema. executescript would COMMIT.
+    connection.execute(
+        "CREATE TRIGGER inbox_rotation_guard BEFORE INSERT ON meta "
+        "WHEN (NEW.k = 'key_generation' AND NEW.v IS NOT "
+        "    (SELECT v FROM meta WHERE k = 'inbox_rotation')) "
+        "OR (NEW.k = 'schema_version' AND CAST(NEW.v AS INTEGER) = 1) "
+        "BEGIN SELECT RAISE(ABORT, 'inbox receipts require a newer runtime'); END"
+    )
 
 
 def _read_meta_int(connection: sqlite3.Connection, key: str, default: int) -> int:
@@ -603,7 +627,7 @@ class SecretStore:
         with closing(_connect(self._path)) as connection:
             connection.executescript(_SCHEMA)
             if _read_meta_int(connection, "schema_version", 0) == 0:
-                _write_meta_int(connection, "schema_version", SCHEMA_VERSION)
+                _write_meta_int(connection, "schema_version", _BASE_SCHEMA_VERSION)
             if _read_meta_int(connection, "key_generation", 0) == 0:
                 _write_meta_int(connection, "key_generation", 1)
             if _read_meta_blob(connection, KEY_FINGERPRINT_KEY) is None:
@@ -655,8 +679,8 @@ class SecretStore:
             )
         check_mode(self._path)
         connection = _connect(self._path)
-        found = _read_meta_int(connection, "schema_version", SCHEMA_VERSION)
-        if found != SCHEMA_VERSION:
+        found = _read_meta_int(connection, "schema_version", _BASE_SCHEMA_VERSION)
+        if found not in (_BASE_SCHEMA_VERSION, SCHEMA_VERSION):
             connection.close()
             # Both directions are refused, but only the newer one is expected:
             # the operator updates the runtime under live sessions, so an older
@@ -1622,6 +1646,9 @@ class SecretStore:
                 from local_operator.secrets.inbox import rotate_receipts
 
                 rotate_receipts(connection, self._master_key, new_master_key)
+                schema = _read_meta_int(connection, "schema_version", _BASE_SCHEMA_VERSION)
+                if schema == SCHEMA_VERSION:
+                    _write_meta_int(connection, "inbox_rotation", generation)
                 _write_meta_int(connection, "key_generation", generation)
                 # The epoch moves in the SAME transaction as the re-seal, so
                 # the fingerprint on disk always describes the key the

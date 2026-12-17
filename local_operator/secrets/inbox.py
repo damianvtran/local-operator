@@ -25,7 +25,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from local_operator.secrets import audit
 from local_operator.secrets.crypto import NONCE_BYTES, _hkdf, name_index
 from local_operator.secrets.errors import SecretCorrupt, SecretExists
-from local_operator.secrets.store import _RECORD_COLUMNS, SecretStore, _write_meta_blob
+from local_operator.secrets.store import (
+    _RECORD_COLUMNS,
+    SecretStore,
+    _enable_inbox_schema,
+    _write_meta_blob,
+)
 
 _DOMAIN = b"local-operator/secret-store/inbox-receipts/v1"
 _META = "inbox_receipts_v1"
@@ -134,6 +139,7 @@ def _write(db: sqlite3.Connection, master: bytes, ledger: _Ledger, anchor: bytes
         data.extend(entry.released)
     nonce = os.urandom(NONCE_BYTES)
     sealed = AESGCM(_hkdf(master, _DOMAIN)).encrypt(nonce, bytes(data), _DOMAIN + anchor)
+    _enable_inbox_schema(db)
     _write_meta_blob(db, _META, nonce + sealed)
 
 
