@@ -1,40 +1,50 @@
 ---
 name: permissions
-description: macOS privacy permissions (Screen Recording, Files & Folders and the other privacy services) for Local Operator runtimes — which row to enable and how to clean up stale rows.
+description: macOS privacy permissions for Local Operator Computer and runtimes — which row to enable, how to repair control access, Screen Recording and Files & Folders.
 ---
 
 # macOS privacy permissions (`lop permissions`)
 
-macOS asks for consent before a process records the screen, reads protected
-folders, controls another app or drives the UI. Each grant is a row in
-**System Settings › Privacy & Security › <service>**. This guide explains which
-"Local Operator" row governs which part of Local Operator, how to grant it once,
-and how to clean up the stale rows older versions left behind.
+`lop permissions status` is read-only and never prompts. It reports the desktop
+app, runtime identity and team signing. The runtime preflight checks only Screen
+Recording; the identity also tells you which row to use for Files & Folders.
+The **Local Operator Computer** section reports the staged helper separately.
 
-Start with:
+## Local Operator Computer: macOS control access
 
-```sh
-lop permissions status
-```
+The staged helper (`com.local-operator.computer`) needs its own Accessibility
+grant, even with team signing. Check `lop computer permissions` or `computer`
+with `op="status"`. If the helper is offline, `unknown` is not a denial.
 
-It is read-only and never prompts. It prints which identity this host's runtimes
-use, whether the desktop app is installed, whether team signing is on, and
-whether a runtime would be allowed to record the screen (a *preflight*: it asks
-macOS for the current answer without ever triggering a permission dialog).
-Screen Recording is the only service it checks; Files & Folders and the other
-services use the same row, so the identity line tells you which
-row to look for there too. Its last line names this guide's file, which you can
-open from a shell; inside a session, ask Local Operator about permissions and it
-reads this guide.
+Open **Local Operator Settings → Computer → Set up permissions** (or
+**Reopen settings guide** if waiting).
+
+- **First access or switch off:** Follow the helper's request. Turn on **Local
+  Operator Computer**, not the desktop or runtime row, in **System Settings →
+  Privacy & Security → Device Control and Data Access** on macOS 27+
+  (**Accessibility** on older macOS). You can also search for
+  “Allow assistive applications to control the computer”.
+- **Managed or restricted:** Contact your Mac administrator. Repair cannot
+  override policy.
+- **Switch on but control still denied:** The saved decision may be stale.
+  In the native helper, choose **Repair access…** (update the desktop app first
+  if an older build lacks it). Confirm to refresh only this helper's
+  Accessibility decision, then grant access again in macOS.
+
+Recheck `lop computer permissions` and look for `accessibility: granted`.
+
+Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
+Leave old path-based rows alone; deleting them won't repair the helper.
 
 ## The rows you will see
 
 | Row in System Settings | What it is | Who uses it |
 |---|---|---|
-| **Local Operator** (app icon) | The desktop app, bundle id `com.local-operator` | The desktop app, everything it starts directly (`lop serve`, the app console) — and, on a host where team signing is on, **every runtime too** |
+| **Local Operator Computer** | The staged helper, `com.local-operator.computer` | Native desktop control and optional screen capture |
+| **Local Operator** (app icon) | The desktop app, bundle id `com.local-operator` | The desktop app, `lop serve`, the app console — and, on a host where team signing is on, **every runtime too** |
 | **Local Operator Runtime** | The runtime bundle, `com.local-operator.runtime`, signed ad hoc on this machine | Every runtime on a host **without** team signing |
 | Your terminal (Terminal, iTerm, Ghostty, …) | The terminal app | The `lop` TUI process itself |
-| Old "Local Operator" rows with a generic icon, or an `exec` icon | Leftovers from older versions, keyed by a file path that no longer exists or is no longer used | Nothing — safe to remove |
+| Old "Local Operator" rows with a generic icon, or an `exec` icon | Older versions used file paths | Check the reported identity rather than guessing by icon |
 
 **One row, where possible.** When team signing is on (`lop permissions setup`),
 runtimes are signed with the same Developer ID team as the desktop app and carry
@@ -44,7 +54,7 @@ covers the app *and* every runtime. Without team signing, runtimes share one
 matter how many sessions, worktrees or updates you run.
 
 Team signing needs the desktop app publisher's own signing key, so on most
-machines it is not available and you will have **two** rows: the desktop app's
+machines it is not available and the app and runtimes use two rows: the app's
 **Local Operator** and **Local Operator Runtime**. `lop permissions status`
 says which applies; it suggests `lop permissions setup` only when a usable key
 is in your keychain.
@@ -53,6 +63,7 @@ is in your keychain.
 
 | You are using | Process that needs the permission | Row |
 |---|---|---|
+| `computer` tool | The staged helper | Local Operator Computer |
 | Desktop app | The app and its `lop serve` backend | Local Operator |
 | Desktop app or TUI sessions | Session runtimes (the agent doing the work, started by the session host) | Local Operator (team signing on) or Local Operator Runtime |
 | TUI | The TUI process you typed `lop` into | Your terminal's row |
@@ -92,7 +103,7 @@ The runtime bundle is never registered as an application: it does not appear in
 the Dock or the app switcher, and nothing that quits or updates the desktop app
 selects it.
 
-## Grant once
+## Grant runtime access once
 
 1. Run `lop permissions status` and note the identity line.
 2. Open **System Settings › Privacy & Security** and the service you need
@@ -101,8 +112,8 @@ selects it.
 3. Turn on **Local Operator** if the status says the runtimes share the
    desktop app's row; otherwise turn on **Local Operator Runtime**. If that row
    is not listed yet, it appears the first time a runtime asks.
-4. Run `lop permissions status` again; the preflight line should say granted.
-   Restart running sessions if they were started before the grant.
+4. For Screen Recording, run `lop permissions status` again; the runtime preflight
+   should say granted. Restart sessions started before the grant.
 
 ### Turning team signing on
 
@@ -162,26 +173,11 @@ build has its own bundle with the same id, and the one row remembers one
 build's signature, so the grant can flip between them. This is inferred from
 how ad hoc requirements work, not measured. Team signing removes it.
 
-## Removing stale rows
+## Runtime troubleshooting
 
-Older versions left one "Local Operator" row per path. To clean up, by hand:
-
-1. Run `lop permissions status` first, and note which row your runtimes use.
-2. Open the service in **System Settings › Privacy & Security**.
-3. Select a stale "Local Operator" row (generic icon, or an `exec` icon), click
-   **−**, and confirm. If you cannot tell a row apart from the one in use, leave
-   it: a stale row costs nothing, and removing the live one means granting again.
-4. Keep the desktop app's **Local Operator** row (app icon) and, on hosts without
-   team signing, **Local Operator Runtime**.
-
-Agents must never run `tccutil reset` for you: it wipes grants (including ones
-you want to keep) and cannot target the old path-keyed rows anyway.
-
-## Troubleshooting
-
-- **Preflight says not granted, but the switch is on.** Check which identity
-  `lop permissions status` reports and that you enabled *that* row. Restart
-  sessions started before the change.
+- **Screen Recording preflight denied with the switch on.** Check which
+  identity `lop permissions status` reports and that you enabled *that* row.
+  Restart sessions started before the change.
 - **"Runtime identity: not created yet".** No runtime has started from this
   install yet; start a session, then check again.
 - **"a path-keyed image".** The runtime bundle could not be built on this host

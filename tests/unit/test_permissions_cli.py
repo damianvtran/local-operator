@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -109,11 +110,9 @@ def test_the_permissions_guide_is_discovered_and_answers_the_operators_questions
         "lop permissions setup",
         "Local Operator Runtime",
         "com.local-operator.runtime",
-        "tccutil reset",  # named only to forbid it
         "SDK",
         "exec",
         "TUI",
-        "−",
         # Review round 1: the cost of Always Allow and its undo (U1), the
         # two-builds caveat (R5), and the macOS 15 pane name.
         "any program running as your macOS user",
@@ -124,6 +123,32 @@ def test_the_permissions_guide_is_discovered_and_answers_the_operators_questions
     ):
         assert needle in body, needle
     assert "/Users/" not in body, "no machine-private paths in a shipped guide"
+
+
+@pytest.mark.parametrize("name", ["computer", "permissions"])
+def test_computer_repair_guides_keep_grants_in_the_native_ui(name):
+    """Both entry points must route to the helper, never a row editor or a reset command."""
+    from local_operator.computer_use import cli as computer_cli
+    from local_operator.computer_use.state import BUNDLE_ID
+
+    guides = {guide.name: guide for guide in discover_guides()}
+    body = make_guide_resolver(guides)(f"guide://{name}")
+    assert body is not None
+    assert BUNDLE_ID in body
+    assert "Device Control and Data Access" in body and "Accessibility" in body
+    assert "Repair access…" in body
+    assert "−" not in body and "**+**" not in body
+    assert "Agents must never run `tccutil reset`" in body
+    assert body.count("tccutil") == 1
+
+    # Check the command the agent actually sees: --wizard would open a window.
+    parser = argparse.ArgumentParser()
+    computer_cli.register(parser.add_subparsers(), None)
+    checks = re.findall(r"`lop (computer permissions[^`]*)`", body)
+    assert checks
+    for check in checks:
+        args = parser.parse_args(check.split())
+        assert args.computer_command == "permissions" and not args.wizard
 
 
 # ---------------------------------------------------------------------------

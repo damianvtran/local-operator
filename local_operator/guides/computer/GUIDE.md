@@ -18,6 +18,28 @@ when an OS permission is missing, or when coordinating a background
 - **Native desktop apps (Finder, Mail, Calendar, Xcode, Electron QA targets,
   unpaired browsers, non-security OS dialogs):** use `computer`.
 
+## macOS: when control is denied
+
+Check `computer` with `op="status"` or run `lop computer permissions`. The
+staged helper **Local Operator Computer** (`com.local-operator.computer`) has
+its own grant, separate from the desktop app and runtime. `unknown` is not a
+denial. If access is `restricted` or managed, refer the user to their Mac
+administrator; repair cannot override policy.
+
+Have the user open **Local Operator Settings → Computer → Set up permissions**
+(or **Reopen settings guide** if waiting).
+
+- **First access or switch off:** The user follows the helper's request and
+  enables **Local Operator Computer** in **System Settings → Privacy & Security
+  → Device Control and Data Access** on macOS 27+ (**Accessibility** on older
+  macOS). Search for “Allow assistive applications to control the computer”.
+- **Switch on but still denied:** The user chooses **Repair access…** in the
+  native helper and confirms. If missing on an older build, update the desktop
+  app first. This refreshes only the helper's Accessibility decision. The user
+  must grant access again in macOS. Recheck `op="status"` for `accessibility=granted`.
+
+Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
+
 ## Fast, least-privilege workflow (3-tier observation ladder)
 
 1. **Tier 0 — Accessibility first (`mode="ax"` / `"ax_diff"`):** Zero Screen
@@ -86,8 +108,8 @@ monitoring:
   fields are always refused and cannot be unblocked.
 - **Strict `agent_tool` silence:** Tool calls never open companion windows,
   change focus, show cursor overlays, or speak — even on missing permissions.
-  Report the structured error and let the user run `lop permissions wizard` or
-  open **Settings → Computer** if OS permissions are missing.
+  Report the structured error and leave permission setup and repair to the user
+  in **Settings → Computer**.
 - **Human-first yield:** Any physical mouse/keyboard input yields control
   immediately (`user_interrupted`) and revokes the lease; never auto-resume
   without fresh instruction.
