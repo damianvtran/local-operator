@@ -1,0 +1,5 @@
+{
+  "cli.heavy_runner.leftovers_stopped": "processus résiduels arrêtés : des processus laissés en marche par la commande étaient encore présents {grace} s après sa fin, ils ont donc reçu SIGTERM (puis SIGKILL), et l’emplacement a été libéré une fois ceux-ci disparus",
+  "cli.heavy_runner.holder_subagent": "{who} (sous-agent de la session {owner})",
+  "cli.heavy_runner.holder_subagent_labelled": "{who} (sous-agent « {label} » de la session {owner})"
+}
