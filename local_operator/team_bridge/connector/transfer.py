@@ -3,7 +3,7 @@
 The pinned Bridge classification route validates the immutable original, both
 live CoS memberships in the open two-agent DM, opt-ins and publication. The
 endpoint history projection additionally requires the recorded allow. Neither
-is device proof: only a future protected host can verify the evidence chain.
+is device proof: only a protected host can verify the evidence chain.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -60,16 +60,41 @@ class TransferDelivery:
 
 
 class VerifiedTransferInbox(Protocol):
-    """Host assembly only. No implementation, setting or tool enables this here.
+    """Host assembly only. No setting or tool enables this here.
 
     Enqueue must atomically deduplicate exact deliveries across restarts, refuse
-    conflicting tuples and recheck local authority. No routing to a session, no
-    claim: this is an untrusted hint for independent host verification only.
+    conflicting tuples and recheck local authority. No routing to a session;
+    this is an untrusted hint for independent host verification only.
     """
 
     def verified_for(self, owner: OwnerSnapshot) -> bool: ...
 
-    def enqueue(self, delivery: TransferDelivery) -> Literal["queued", "duplicate"]: ...
+    def enqueue(
+        self, delivery: TransferDelivery
+    ) -> Literal["queued", "duplicate"] | Awaitable[Literal["queued", "duplicate"]]: ...
+
+
+async def confirm(
+    receiver: VerifiedTransferInbox | None,
+    delivery: TransferDelivery,
+    client: TeamBridgeClient,
+    access: Any,
+    ref: ConversationFeedRef,
+    guard: Callable[[], None],
+    allow_guard: Callable[[], None],
+) -> Literal["queued", "duplicate"]:
+    current, admitted = await read_delivery(
+        client, delivery.owner, access, ref, delivery.sender_account_id, delivery.transfer, guard
+    )
+    if receiver is None or not admitted or current != delivery:
+        raise StoreRefused("admission_unverified", "transfer not confirmed")
+    allow_guard()
+    queued = receiver.enqueue(delivery)
+    if isinstance(queued, Awaitable):
+        queued = await queued
+    if queued not in ("queued", "duplicate"):
+        raise StoreRefused("transfer_unavailable", "inbox did not confirm enqueue")
+    return queued
 
 
 def _ref(raw: Any) -> TransferRef | None:
@@ -171,6 +196,7 @@ def require_source(
         or row.disabled_cause
         or not isinstance(row.data, Mapping)
         or row.data.get("account_id") != owner.account_id
+        or row.data.get("org_id") not in (None, owner.tenant_id)
     ):
         raise StoreRefused("credential_changed", "transfer identity changed")
 

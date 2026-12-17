@@ -35,7 +35,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.team_bridge.connector import routing
 from local_operator.team_bridge.connector.batch_screen import (
@@ -58,6 +58,9 @@ from local_operator.team_bridge.types import (
     is_conversation_message_id,
     parse_conversation_ref_value,
 )
+
+if TYPE_CHECKING:
+    from local_operator.vault_agent.transfer_receiver import TransferHost
 
 #: Bounded exponential backoff between loop iterations after a FAILURE (a
 #: refused read, a transport error). A 204 timeout is NOT a failure — it
@@ -805,6 +808,7 @@ async def retry_due_holds(
     settings: Any = None,
     limit: int = RETRY_BATCH_LIMIT,
     review_holds: Literal["all", "skip", "only"] = "all",
+    transfer_host: TransferHost | None = None,
 ) -> dict[str, Any]:
     """ONE bounded pass over DUE client-local holds (§13.4 retry-with-backoff).
 
@@ -998,6 +1002,7 @@ async def retry_due_holds(
                     auth_store=auth_store,
                     access=access,
                     settings=settings,
+                    transfer_host=transfer_host,
                 )
             else:
                 outcome = await handle_message_available(
@@ -1365,6 +1370,7 @@ async def run_iteration(
     access: Any,
     auth_store: Any,
     settings: Any = None,
+    transfer_host: TransferHost | None = None,
 ) -> dict[str, Any]:
     """ONE loop turn: due-hold retries, one read, the drained refs, the walk.
 
@@ -1387,6 +1393,7 @@ async def run_iteration(
                 access=access,
                 auth_store=auth_store,
                 settings=settings,
+                transfer_host=transfer_host,
             )
         finally:
             # Flush even when the iteration raised: messages already admitted
@@ -1530,6 +1537,7 @@ async def _run_iteration_inner(
     access: Any,
     auth_store: Any,
     settings: Any = None,
+    transfer_host: TransferHost | None = None,
 ) -> dict[str, Any]:
     from local_operator.team_bridge import pull as _pull
     from local_operator.team_bridge.store import Store
@@ -1555,6 +1563,7 @@ async def _run_iteration_inner(
         auth_store=auth_store,
         settings=settings,
         review_holds="skip",
+        transfer_host=transfer_host,
     )
     store = Store(config_dir)
     state = store.sync_state(owner)
@@ -1591,6 +1600,7 @@ async def _run_iteration_inner(
                     auth_store=auth_store,
                     settings=settings,
                     review_holds="only",
+                    transfer_host=transfer_host,
                 ),
             ),
         }
@@ -1674,6 +1684,7 @@ async def _run_iteration_inner(
                 auth_store=auth_store,
                 access=access,
                 settings=settings,
+                transfer_host=transfer_host,
             )
         except Exception as failure:  # preserve the conversation lane's own ref
             _log_delivery_failure("conversation_handling", failure)
@@ -1731,6 +1742,7 @@ async def _run_iteration_inner(
             auth_store=auth_store,
             settings=settings,
             review_holds="only",
+            transfer_host=transfer_host,
         ),
     )
     if failures:
@@ -1805,6 +1817,7 @@ async def run_forever(
     settings: Any = None,
     stop: asyncio.Event | None = None,
     owner_source: Callable[[], Any] | None = None,
+    transfer_host: TransferHost | None = None,
 ) -> Any:
     """The connector's steady state: poll, handle, back off, repeat.
 
@@ -1886,6 +1899,7 @@ async def run_forever(
                 access=access,
                 auth_store=auth_store,
                 settings=settings,
+                transfer_host=transfer_host,
             )
             backoff = BACKOFF_BASE_S
             idle_code = None
