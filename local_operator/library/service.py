@@ -944,6 +944,11 @@ class ContentRef:
     #: Resolved file size from the worker-thread ``stat()`` so async routes never
     #: call ``Path.stat()`` on the event loop.
     size_bytes: int | None = None
+    #: Decoded bytes when the stored digest blob is zstd-compressed on disk and
+    #: cannot be streamed directly from ``path``.
+    data: bytes | None = None
+    #: Content hash of the served representation (for ETag / revalidation).
+    etag: str | None = None
 
 
 def _catalog_asset(config: Path, asset_id: str) -> library_index.Asset:
@@ -966,14 +971,8 @@ def _resolve_content_for_asset(config: Path, asset: library_index.Asset) -> Cont
     name = asset.derived_name or asset.id
     if asset.digest:
         root = AttachmentStore(config / "attachments")
-        path = root.path_for(asset.digest)
-        try:
-            info = path.stat()
-            is_reg = stat.S_ISREG(info.st_mode)
-        except OSError:
-            info = None
-            is_reg = False
-        if not is_reg or info is None:
+        desc = root.describe_blob(asset.digest)
+        if desc is None:
             from local_operator.remote_files.cache import cache_root
 
             cached = cache_root(config) / f"{asset.digest}.bin"
@@ -1001,13 +1000,59 @@ def _resolve_content_for_asset(config: Path, asset: library_index.Asset) -> Cont
                 raise ContentUnavailable("content_remote")
             else:
                 raise ContentUnavailable("content_missing")
+        # Lossy WebP transcoding changes the stored format while leaving the
+        # indexed SQLite metadata untouched, so the sidecar's MIME must win.
+        effective_mime = desc.mime_type if desc.tier == "lossy" else asset.content_type
+        if desc.encoding == "zstd":
+            resolved = root.get_bytes(asset.digest)
+            if resolved is None:
+                raise ContentUnavailable("content_missing")
+            decoded, _decoded_mime = resolved
+            try:
+                mtime = desc.path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return ContentRef(
+                path=desc.path,
+                content_type=effective_mime,
+                name=name,
+                digest=True,
+                modified_at=mtime,
+                size_bytes=len(decoded),
+                data=decoded,
+                etag=desc.expected_disk_sha256,
+            )
+        # Raw & lossy-WebP blobs stream directly from disk after verifying the
+        # physical bytes against expected_disk_sha256 (64-hex stored_sha256 or
+        # legacy 32-hex digest prefix).
+        try:
+            before = desc.path.stat()
+            if not stat.S_ISREG(before.st_mode):
+                raise ContentUnavailable("content_missing")
+            hasher = hashlib.sha256()
+            with desc.path.open("rb") as handle:
+                while chunk := handle.read(1 << 20):
+                    hasher.update(chunk)
+            after = desc.path.stat()
+        except OSError:
+            raise ContentUnavailable("content_missing") from None
+        if (before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ):
+            raise ContentUnavailable("content_missing")
+        computed_sha = hasher.hexdigest()
+        if not desc.matches_disk_sha256(computed_sha):
+            raise ContentUnavailable("content_missing")
         return ContentRef(
-            path=path,
-            content_type=asset.content_type,
+            path=desc.path,
+            content_type=effective_mime,
             name=name,
             digest=True,
-            modified_at=info.st_mtime,
-            size_bytes=info.st_size,
+            modified_at=after.st_mtime,
+            size_bytes=after.st_size,
+            etag=computed_sha,
         )
     if not asset.path:
         if asset.key.startswith("r:"):

@@ -26,7 +26,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
 from fastapi import Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.library import index as library_index
@@ -397,25 +397,40 @@ async def library_content(
         # finds the cache first, so this never dials while the bytes are here.
         return await _remote_content(request, config, asset_id, download)
     try:
-        size = (
-            content.size_bytes
-            if content.size_bytes is not None
-            else await asyncio.to_thread(lambda: content.path.stat().st_size)
-        )
+        if content.data is not None:
+            size = len(content.data)
+        else:
+            size = (
+                content.size_bytes
+                if content.size_bytes is not None
+                else await asyncio.to_thread(lambda: content.path.stat().st_size)
+            )
     except OSError:
         raise HTTPException(
             404,
             _wd.library_content_missing().envelope(code="library_content_missing"),
         ) from None
     disposition = "attachment" if download else "inline"
+    # Compressible image attachments may transition from raw PNG/JPEG to lossy
+    # WebP under the same logical digest, so revalidate via ETag instead of
+    # pinning a year-long immutable MIME/body pair.
+    if content.digest and content.content_type.startswith("image/"):
+        cache_control = "private, max-age=86400, must-revalidate"
+    elif content.digest:
+        cache_control = "private, max-age=31536000, immutable"
+    else:
+        cache_control = "private, max-age=60"
     headers = {
         "Content-Disposition": (f"{disposition}; filename*=UTF-8''{quote(content.name, safe='')}"),
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
-        "Cache-Control": (
-            "private, max-age=31536000, immutable" if content.digest else "private, max-age=60"
-        ),
+        "Cache-Control": cache_control,
     }
+    if content.etag:
+        etag = f'"{content.etag}"'
+        headers["ETag"] = etag
+        if not request.headers.get("range") and request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
     range_header = request.headers.get("range")
     if range_header:
         span = _parse_range(range_header, size)
@@ -429,6 +444,13 @@ async def library_content(
         length = end - start + 1
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         headers["Content-Length"] = str(length)
+        if content.data is not None:
+            return Response(
+                content=content.data[start : start + length],
+                status_code=206,
+                media_type=content.content_type,
+                headers=headers,
+            )
         return StreamingResponse(
             _stream(content.path, start, length),  # type: ignore[arg-type]
             status_code=206,
@@ -436,6 +458,12 @@ async def library_content(
             headers=headers,
         )
     headers["Content-Length"] = str(size)
+    if content.data is not None:
+        return Response(
+            content=content.data,
+            media_type=content.content_type,
+            headers=headers,
+        )
     return StreamingResponse(
         _stream(content.path, 0, size),  # type: ignore[arg-type]
         media_type=content.content_type,
@@ -483,11 +511,14 @@ async def library_thumbnail(
             message.envelope(code=f"library_{error.code}"),
         ) from None
     try:
-        size = (
-            content.size_bytes
-            if content.size_bytes is not None
-            else await asyncio.to_thread(lambda: content.path.stat().st_size)
-        )
+        if content.data is not None:
+            size = len(content.data)
+        else:
+            size = (
+                content.size_bytes
+                if content.size_bytes is not None
+                else await asyncio.to_thread(lambda: content.path.stat().st_size)
+            )
     except OSError:
         raise HTTPException(
             404,
@@ -506,6 +537,8 @@ async def library_thumbnail(
         # route's allowlist and sandbox, not that type inline (#3872 R3-3).
         media_type = servable_type(media_type)
         headers["Content-Security-Policy"] = "sandbox"
+    if content.data is not None:
+        return Response(content=content.data, media_type=media_type, headers=headers)
     # Stream through Starlette's threadpool generator rather than ``read_bytes()``
     # on the event loop so concurrent thumbnail fetches never stall FastAPI.
     return StreamingResponse(_stream(content.path, 0, size), media_type=media_type, headers=headers)

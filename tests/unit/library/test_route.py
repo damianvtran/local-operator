@@ -175,7 +175,8 @@ async def test_content_range_download_and_thumbnail(api) -> None:
 
     digest_content = await client.get(f"/v1/desktop/library/assets/{image_id}/content")
     assert digest_content.status_code == 200
-    assert digest_content.headers["cache-control"].startswith("private, max-age=31536000")
+    assert digest_content.headers["cache-control"] == "private, max-age=86400, must-revalidate"
+    assert digest_content.headers["etag"].startswith('"')
 
     thumb = await client.get(f"/v1/desktop/library/assets/{image_id}/thumbnail", params={"w": 120})
     assert thumb.status_code == 200

@@ -5678,11 +5678,15 @@ def _attachment_bytes(
         # moved without it) is an ordinary 404, never an exception.
         if not block.attachment:
             return None
-        resolved = AttachmentStore().get_bytes(block.attachment)
+        store = AttachmentStore()
+        desc = store.describe_blob(block.attachment)
+        resolved = store.get_bytes(block.attachment)
         if resolved is None:
             return None
         raw, sidecar_mime = resolved
         fallback = "image/png" if kind == "image" else "video/mp4"
+        if desc is not None and desc.tier == "lossy":
+            return raw, sidecar_mime or fallback
         return raw, block.content_type or sidecar_mime or fallback
     data = block.data
     if not data:
@@ -11173,14 +11177,22 @@ def build_app(daemon: MobileDaemon):
         if found is None:
             return JSONResponse({"error": "no such image"}, status_code=404)
         data, mime_type = found
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        # Compressible image attachments may be transcoded (e.g. PNG -> WebP)
+        # under the same logical digest, so revalidate via ETag instead of
+        # caching a stale Content-Type under ``immutable``.
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=86400, must-revalidate",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
         return Response(
             content=data,
             media_type=mime_type,
-            headers={
-                "Cache-Control": "public, max-age=31536000, immutable",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-            },
+            headers=headers,
         )
 
     async def api_session_bridge_card_body(request: Request) -> Response:
@@ -11291,7 +11303,16 @@ def build_app(daemon: MobileDaemon):
         if found is None:
             return JSONResponse({"error": "no such attachment"}, status_code=404)
         data, mime_type = found
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+        if kind == "image":
+            etag = f'"{hashlib.sha256(data).hexdigest()}"'
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "private, max-age=86400, must-revalidate",
+            }
+            if not request.headers.get("range") and request.headers.get("if-none-match") == etag:
+                return Response(status_code=304, headers=headers)
+        else:
+            headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         return _ranged_media_response(request, data, mime_type, headers)
 
     async def api_session_sound(request: Request) -> Response:
@@ -11363,7 +11384,10 @@ def build_app(daemon: MobileDaemon):
                 return None
             if not referenced:
                 return None
-            return AttachmentStore().get_bytes(digest)
+            store = AttachmentStore()
+            if store.describe_blob(digest) is None:
+                return None
+            return store.get_bytes(digest)
 
         found = await asyncio.to_thread(load)
         if found is None:
@@ -15347,10 +15371,21 @@ def build_app(daemon: MobileDaemon):
                 )
             raise
         download = _query_flag(request, "download")
+        headers = _library_response_headers(ref, download=download)
+        if getattr(ref, "etag", None):
+            headers["ETag"] = f'"{ref.etag}"'
+        ref_data: bytes | None = getattr(ref, "data", None)
+        if ref_data is not None:
+            return _ranged_media_response(
+                request,
+                ref_data,
+                ref.content_type or "application/octet-stream",
+                headers,
+            )
         return FileResponse(
             ref.path,
             media_type=ref.content_type or "application/octet-stream",
-            headers=_library_response_headers(ref, download=download),
+            headers=headers,
         )
 
     async def api_library_thumb(request: Request) -> Response:
@@ -15387,6 +15422,9 @@ def build_app(daemon: MobileDaemon):
         # served original by the service, so it needs the same sandbox header.
         headers = _library_response_headers(ref, download=False)
         headers["Cache-Control"] = "private, max-age=3600"
+        thumb_data: bytes | None = getattr(ref, "data", None)
+        if thumb_data is not None:
+            return Response(content=thumb_data, media_type=ref.content_type, headers=headers)
         return FileResponse(ref.path, media_type=ref.content_type, headers=headers)
 
     routes: list[BaseRoute] = [

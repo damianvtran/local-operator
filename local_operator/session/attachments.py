@@ -55,9 +55,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import logging
 import os
+import stat as _stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -127,6 +129,25 @@ def sniff_document_mime(raw: bytes, name: str | None = None) -> str:
     return _TEXT_MIME_BY_SUFFIX.get(suffix, "application/octet-stream")
 
 
+#: Supported on-disk ``encoding`` and ``tier`` values written in ``<digest>.json``.
+#: Unknown values fail closed on read so a build never serves compressed bytes
+#: from a future format as if they were raw.
+_VALID_ENCODINGS = frozenset({"raw", "zstd"})
+_VALID_TIERS = frozenset({"raw", "lossless", "lossy"})
+_SHA256_HEX_CHARS = 64
+#: Upper bound on one zstd-decompressed attachment payload (matches the 256 MiB
+#: mesh file pull ceiling) so a corrupted/malicious frame cannot OOM readers.
+_MAX_ZSTD_DECODED_BYTES = 256 * 1024 * 1024
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == _SHA256_HEX_CHARS
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
 @dataclass(frozen=True)
 class AttachmentRef:
     """The reference a transcript row carries in place of inline base64."""
@@ -134,6 +155,34 @@ class AttachmentRef:
     digest: str
     mime_type: str
     bytes: int  # decoded bytes — what the reference stands in for
+
+
+@dataclass(frozen=True)
+class BlobDescriptor:
+    """Single-source description of one stored attachment blob on disk.
+
+    ``digest`` remains the immutable 32-hex sha256 of the ORIGINAL bytes so no
+    transcript, Library, or Ask reference ever changes when Tier 1 compresses a
+    blob. ``expected_disk_sha256`` holds the full 64-hex ``stored_sha256`` of
+    the bytes physically stored in ``path`` when present in ``<digest>.json``,
+    or falls back to the legacy 32-hex logical ``digest`` prefix for raw blobs.
+    """
+
+    path: Path
+    mime_type: str
+    expected_disk_sha256: str
+    encoding: str
+    size_bytes: int
+    tier: str
+    original_mime_type: str | None = None
+    original_bytes: int | None = None
+    compressed_at: float | None = None
+
+    def matches_disk_sha256(self, computed_hex: str) -> bool:
+        """True when full 64-hex ``computed_hex`` satisfies this descriptor."""
+        if len(self.expected_disk_sha256) == _SHA256_HEX_CHARS:
+            return computed_hex == self.expected_disk_sha256
+        return computed_hex[:_DIGEST_CHARS] == self.expected_disk_sha256
 
 
 def attachment_digest(raw: bytes) -> str:
@@ -504,6 +553,145 @@ class AttachmentStore:
             return False
         return True
 
+    def _blob_paths(self, digest: str) -> tuple[Path, Path] | None:
+        """Co-located ``(content_path, meta_path)`` across sharded and flat layouts."""
+        if not self._is_valid_digest(digest):
+            return None
+        sharded_bin = self._sharded_content_path(digest)
+        sharded_meta = self._sharded_meta_path(digest)
+        if sharded_bin.is_file() and sharded_meta.is_file():
+            return sharded_bin, sharded_meta
+        flat_bin = self._flat_content_path(digest)
+        flat_meta = self._flat_meta_path(digest)
+        if flat_bin.is_file() and flat_meta.is_file():
+            return flat_bin, flat_meta
+        # Fallback for mixed legacy layouts where only one half was sharded.
+        content = self._content_path(digest)
+        meta = self._meta_path(digest)
+        if content.is_file() and meta.is_file():
+            return content, meta
+        return None
+
+    def describe_blob(
+        self, digest: str, *, default_mime: str = "application/octet-stream"
+    ) -> BlobDescriptor | None:
+        """Resolve on-disk layout, integrity expectation, and encoding for ``digest``.
+
+        Returns ``None`` on invalid digest, missing files, damaged sidecars,
+        unknown ``encoding``/``tier``, or malformed ``stored_sha256``. Every
+        direct ``.bin`` reader should consult this helper rather than
+        re-implementing hash or sidecar parsing.
+        """
+        pair = self._blob_paths(digest)
+        if pair is None:
+            return None
+        content_path, meta_path = pair
+        try:
+            st = content_path.stat()
+            if not _stat.S_ISREG(st.st_mode):
+                return None
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        raw_encoding = meta.get("encoding", "raw")
+        if not isinstance(raw_encoding, str) or raw_encoding not in _VALID_ENCODINGS:
+            logger.warning("attachment store: unsupported encoding %r for %s", raw_encoding, digest)
+            return None
+        raw_tier = meta.get("tier", "raw")
+        if not isinstance(raw_tier, str) or raw_tier not in _VALID_TIERS:
+            logger.warning("attachment store: unsupported tier %r for %s", raw_tier, digest)
+            return None
+        stored_sha256 = meta.get("stored_sha256")
+        if stored_sha256 is not None:
+            if not _is_valid_sha256_hex(stored_sha256):
+                logger.warning("attachment store: invalid stored_sha256 for %s", digest)
+                return None
+            expected_disk_sha256 = str(stored_sha256)
+        else:
+            # Compressed or transcoded blobs MUST carry an explicit 64-hex
+            # stored_sha256 because their on-disk bytes no longer hash to the
+            # original 32-hex logical digest.
+            if raw_encoding != "raw" or raw_tier != "raw":
+                logger.warning(
+                    "attachment store: missing stored_sha256 for non-raw blob %s", digest
+                )
+                return None
+            expected_disk_sha256 = digest
+        mime_raw = meta.get("mime_type")
+        mime_type = str(mime_raw) if mime_raw is not None else default_mime
+        orig_mime_raw = meta.get("original_mime_type")
+        orig_mime = str(orig_mime_raw) if isinstance(orig_mime_raw, str) and orig_mime_raw else None
+        orig_bytes_raw = meta.get("original_bytes")
+        orig_bytes = (
+            int(orig_bytes_raw)
+            if isinstance(orig_bytes_raw, int)
+            and not isinstance(orig_bytes_raw, bool)
+            and orig_bytes_raw >= 0
+            else None
+        )
+        comp_at_raw = meta.get("compressed_at")
+        comp_at = (
+            float(comp_at_raw)
+            if isinstance(comp_at_raw, (int, float)) and not isinstance(comp_at_raw, bool)
+            else None
+        )
+        return BlobDescriptor(
+            path=content_path,
+            mime_type=mime_type,
+            expected_disk_sha256=expected_disk_sha256,
+            encoding=raw_encoding,
+            size_bytes=st.st_size,
+            tier=raw_tier,
+            original_mime_type=orig_mime,
+            original_bytes=orig_bytes,
+            compressed_at=comp_at,
+        )
+
+    def _read_verified(self, digest: str, *, default_mime: str) -> tuple[bytes, str] | None:
+        """Read, hash-verify, and transparently decode one stored blob."""
+        desc = self.describe_blob(digest, default_mime=default_mime)
+        if desc is None:
+            return None
+        try:
+            raw = desc.path.read_bytes()
+        except OSError:
+            return None
+        disk_sha = hashlib.sha256(raw).hexdigest()
+        if not desc.matches_disk_sha256(disk_sha):
+            logger.warning("attachment store: digest mismatch for %s", digest)
+            return None
+        if desc.encoding == "zstd":
+            from local_operator.session.compression import zstd_decoder
+
+            decoder = zstd_decoder()
+            if decoder is None:
+                logger.warning("attachment store: no zstd decoder available for %s", digest)
+                return None
+            try:
+                with decoder.ZstdFile(io.BytesIO(raw), "rb") as stream:
+                    decoded = stream.read(_MAX_ZSTD_DECODED_BYTES + 1)
+            except Exception as exc:  # noqa: BLE001 - corrupt zstd degrades cleanly
+                logger.warning("attachment store: zstd decode failed for %s: %s", digest, exc)
+                return None
+            if len(decoded) > _MAX_ZSTD_DECODED_BYTES:
+                logger.warning("attachment store: zstd blob %s exceeded decode cap", digest)
+                return None
+            if desc.tier == "lossless":
+                if hashlib.sha256(decoded).hexdigest()[:_DIGEST_CHARS] != digest:
+                    logger.warning(
+                        "attachment store: lossless decoded digest mismatch for %s", digest
+                    )
+                    return None
+                if desc.original_bytes is not None and len(decoded) != desc.original_bytes:
+                    logger.warning(
+                        "attachment store: lossless decoded length mismatch for %s", digest
+                    )
+                    return None
+            return decoded, desc.mime_type
+        return raw, desc.mime_type
+
     # -- read --------------------------------------------------------------
 
     def get(self, digest: str) -> tuple[str, str] | None:
@@ -515,28 +703,10 @@ class AttachmentStore:
         session must survive a missing attachment the same way it survives a
         dropped malformed transcript line.
         """
-        try:
-            raw = self._content_path(digest).read_bytes()
-            meta = json.loads(self._meta_path(digest).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        resolved = self._read_verified(digest, default_mime="image/png")
+        if resolved is None:
             return None
-        # A sidecar that PARSES but is not a JSON object (``[]``, ``null``, a
-        # bare number) has no ``mime_type`` key to read, so ``meta.get`` would
-        # raise AttributeError — straight through the callers whose contract is
-        # "degrade to a placeholder, never raise" (this method's own docstring,
-        # ``transcript._resolve_attachments``, and the readers built on them).
-        # Damaged sidecars are a hand-edited or interrupted write, i.e. the same
-        # class as a missing file, so they are treated the same way.
-        if not isinstance(meta, dict):
-            return None
-        mime_type = str(meta.get("mime_type", "image/png"))
-        # The filename IS the digest. A bit-rotted or truncated file
-        # that still has a sidecar would otherwise flow silently-wrong
-        # bytes into the model; treat a mismatch as missing so replay
-        # degrades to a placeholder instead.
-        if hashlib.sha256(raw).hexdigest()[:_DIGEST_CHARS] != digest:
-            logger.warning("attachment store: digest mismatch for %s", digest)
-            return None
+        raw, mime_type = resolved
         return base64.b64encode(raw).decode("ascii"), mime_type
 
     def mime_type_for(self, digest: str) -> str | None:
@@ -567,17 +737,7 @@ class AttachmentStore:
         store), a bit-rotted file fails its own digest check, and neither
         raises.
         """
-        try:
-            raw = self._content_path(digest).read_bytes()
-            meta = json.loads(self._meta_path(digest).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(meta, dict):
-            return None
-        if hashlib.sha256(raw).hexdigest()[:_DIGEST_CHARS] != digest:
-            logger.warning("attachment store: digest mismatch for %s", digest)
-            return None
-        return raw, str(meta.get("mime_type", "application/octet-stream"))
+        return self._read_verified(digest, default_mime="application/octet-stream")
 
 
 #: MIME major type → the contract's ``kind`` vocabulary, for :func:`cache_media`.

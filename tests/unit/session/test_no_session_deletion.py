@@ -122,6 +122,46 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes only 32-hex digest blobs/sidecars relative to a held cache/remote-files "
         "directory fd, opened no-follow from the config root; never sessions or attachments.",
     ),
+    # -- Tiered attachment lifecycle & project attachment optimization --------
+    # Every path below is verified non-symlink S_ISREG and containment-checked
+    # strictly inside ``<config_dir>/attachments/``, ``<config_dir>/projects/attachments/``,
+    # or the fixed config-root ``.attachment-gc-state.json`` sidecar; none can
+    # ever target a directory or anything under ``sessions/``.
+    (
+        "local_operator/session/attachment_gc.py::_unlink_regular_within",
+        "<path>.unlink",
+        "Unlinks only an lstat-verified S_ISREG non-symlink file strictly inside "
+        "allowed_root (<config_dir>/attachments/ or its O_EXCL state temp file); "
+        "never touches directories or sessions/.",
+    ),
+    (
+        "local_operator/session/attachment_gc.py::_write_gc_state",
+        "os.replace",
+        "Atomically replaces only the fixed config-root .attachment-gc-state.json "
+        "regular FILE from its O_EXCL sibling temp; os.replace rejects directories "
+        "and never touches sessions/.",
+    ),
+    (
+        "local_operator/session/attachment_gc.py::_atomic_publish_blob",
+        "os.replace",
+        "Atomically swaps O_EXCL sibling .tmp regular files onto existing <digest>.bin "
+        "and <digest>.json files strictly inside <config_dir>/attachments/; never "
+        "touches directories or sessions/.",
+        2,
+    ),
+    (
+        "local_operator/projects.py::_unlink_project_attachment_regular",
+        "<path>.unlink",
+        "Unlinks only an lstat-verified S_ISREG non-symlink file proven under "
+        "<config_dir>/projects/attachments/; never touches directories or sessions/.",
+    ),
+    (
+        "local_operator/projects.py::_write_project_attachment_atomic",
+        "os.replace",
+        "Atomically replaces an O_EXCL sibling temp regular file onto a compressed "
+        "project attachment (.webp/.zst) strictly under <config_dir>/projects/attachments/; "
+        "never touches directories or sessions/.",
+    ),
     (
         "local_operator/server/utils/remote_session_files.py::land",
         "<path>.unlink",
@@ -5853,6 +5893,10 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/attachments.py::AttachmentStore.adopt_file",
         # regular JSONL trace FILE (LOP_OPEN_TRACE) -> <path>.1 once > 16 MiB (S_ISREG-guarded)
         "local_operator/session/open_trace.py::_maybe_rotate_locked",
+        # config-root .attachment-gc-state.json tmp FILE -> .attachment-gc-state.json FILE
+        "local_operator/session/attachment_gc.py::_write_gc_state",
+        # attachments/<digest>.{bin,json}.tmp FILE -> attachments/<digest>.{bin,json} FILE
+        "local_operator/session/attachment_gc.py::_atomic_publish_blob",
     }
 )
 
