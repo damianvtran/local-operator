@@ -5997,9 +5997,29 @@ def _store_maintenance_thread_main(
         # The launch pass is over: release anything awaiting it BEFORE the
         # sweeps below, which run for the life of the process.
         done_event.set()
+        _run_storage_hygiene(config_dir, stop_event)
         _run_delegated_sweeps(config_manager, config_dir, live_dir, stop_event)
+        # If delegated sweeps returned because the delegated switch is off (not
+        # because the process is stopping), keep running hourly auxiliary
+        # storage hygiene for the life of this runtime.
+        while not stop_event.is_set():
+            if stop_event.wait(3600.0):
+                break
+            _run_storage_hygiene(config_dir, stop_event)
     finally:
         done_event.set()
+
+
+def _run_storage_hygiene(config_dir: Path, stop_event: threading.Event) -> None:
+    """Run hourly auxiliary storage hygiene (caches, logs, browser, backups, DBs)."""
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.storage_hygiene import run_storage_hygiene
+
+        run_storage_hygiene(config_dir)
+    except Exception:  # noqa: BLE001 — housekeeping never fails a session
+        logger.debug("auxiliary storage hygiene failed", exc_info=True)
 
 
 def _run_delegated_sweeps(
@@ -6026,6 +6046,12 @@ def _run_delegated_sweeps(
             run_sweeps,
         )
 
+        def _wait_and_hygiene(delay: float) -> bool:
+            if stop_event.wait(delay):
+                return True
+            _run_storage_hygiene(config_dir, stop_event)
+            return stop_event.is_set()
+
         run_sweeps(
             config_dir,
             live_policy_provider(config_manager, config_dir),
@@ -6033,7 +6059,7 @@ def _run_delegated_sweeps(
             actor="startup",
             trigger="session-startup",
             should_stop=stop_event.is_set,
-            wait=stop_event.wait,
+            wait=_wait_and_hygiene,
         )
     except Exception:  # noqa: BLE001 — housekeeping never fails session start
         logger.debug("delegated session sweeps failed", exc_info=True)

@@ -426,8 +426,8 @@ CHUNK = 1024 * 1024
 
 #: The decompressed cache's bounds (bytes of decompressed transcript, entries).
 #: A cache that outgrows either is trimmed least-recently-used first.
-CACHE_MAX_BYTES = 256 * 1024 * 1024
-CACHE_MAX_ENTRIES = 64
+CACHE_MAX_BYTES = 128 * 1024 * 1024
+CACHE_MAX_ENTRIES = 16
 
 #: Free space that must remain on the cache's volume after materialising an
 #: archive into it. Under that, the archive is restored in place instead (which

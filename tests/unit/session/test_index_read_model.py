@@ -1616,8 +1616,8 @@ def test_retention_of_companions_is_unchanged_by_the_temp_sweep(publication):
     kept = sorted(path.stem for path in directory.glob("*.sqlite"))
     assert rm.token_for(index) in kept
     assert len(kept) == rm._RETAIN_PREVIOUS + 1
-    # The newest stale ones are the retained predecessors, exactly as before.
-    assert [p.exists() for p in stale] == [False, False, False, True, True]
+    # The newest stale one is the retained predecessor (_RETAIN_PREVIOUS == 1).
+    assert [p.exists() for p in stale] == [False, False, False, False, True]
 
 
 def test_a_finished_build_removes_its_journal_sibling(tmp_path, monkeypatch):
@@ -1642,3 +1642,28 @@ def test_a_finished_build_removes_its_journal_sibling(tmp_path, monkeypatch):
     assert seen, "the build never reached its compare-and-publish"
     assert [path.name for path in seen if path.exists()] == []
     ti._reset_for_tests()
+
+
+def test_retain_previous_is_one_and_orphan_sweep_rotates_past_limit(tmp_path):
+    """_RETAIN_PREVIOUS is 1 and _sweep_orphans advances its cursor across >limit dirs."""
+    assert rm._RETAIN_PREVIOUS == 1
+    rm._ORPHAN_SWEEP_CURSOR = 0
+
+    rm_root = _read_models(tmp_path)
+    rm_root.mkdir(parents=True, exist_ok=True)
+    # Create 10 live/orphan dirs and sweep with limit=3 -> must reach all orphans across passes.
+    # Leading 6 dirs are LIVE (have index_path), trailing 4 are ORPHAN (no index_path).
+    ti._index_dir(tmp_path).mkdir(parents=True, exist_ok=True)
+    live_sids = [f"a_live_{i:02d}" for i in range(6)]
+    orphan_sids = [f"z_orphan_{i:02d}" for i in range(4)]
+    for sid in live_sids:
+        ti.index_path(tmp_path, sid).write_text("{}")
+        _leak(rm_root / sid, "tok.sqlite", _OLD)
+    orphan_files = [_leak(rm_root / sid, "tok.sqlite", _OLD) for sid in orphan_sids]
+
+    # With limit=3 and no rotating cursor, only a_live_00..02 would ever be scanned.
+    for _ in range(4):
+        rm._sweep_orphans(tmp_path, rm_root, "current_sid", limit=3)
+
+    assert all(not f.exists() for f in orphan_files), "rotating cursor must reach trailing orphans"
+    assert all((rm_root / sid / "tok.sqlite").exists() for sid in live_sids)

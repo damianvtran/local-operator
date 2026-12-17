@@ -1676,6 +1676,34 @@ class SecretStore:
         with closing(self._open(for_write=False)) as connection:
             return audit.verify(connection)
 
+    def rotate_audit_checkpoint(
+        self,
+        *,
+        now: float | None = None,
+        hot_retention_days: int = audit.AUDIT_HOT_RETENTION_DAYS,
+        archive_retention_days: int = audit.AUDIT_ARCHIVE_RETENTION_DAYS,
+        min_rows: int = audit.AUDIT_ROTATE_MIN_ROWS,
+        min_db_bytes: int = audit.AUDIT_ROTATE_MIN_DB_BYTES,
+        vacuum_min_freelist_bytes: int = audit.AUDIT_VACUUM_MIN_FREELIST_BYTES,
+        vacuum_min_freelist_ratio: float = audit.AUDIT_VACUUM_MIN_FREELIST_RATIO,
+        vacuum_min_free_disk_bytes: int = audit.AUDIT_VACUUM_MIN_FREE_DISK_BYTES,
+    ) -> audit.AuditRotationResult:
+        """Archive and prune old audit rows behind a cryptographic checkpoint anchor."""
+        with closing(self._open(for_write=True)) as connection:
+            return audit.rotate_checkpoint(
+                connection,
+                self._path.parent,
+                db_path=self._path,
+                now=now,
+                hot_retention_days=hot_retention_days,
+                archive_retention_days=archive_retention_days,
+                min_rows=min_rows,
+                min_db_bytes=min_db_bytes,
+                vacuum_min_freelist_bytes=vacuum_min_freelist_bytes,
+                vacuum_min_freelist_ratio=vacuum_min_freelist_ratio,
+                vacuum_min_free_disk_bytes=vacuum_min_free_disk_bytes,
+            )
+
 
 def _validate_description(description: str) -> str:
     """Reject a description that would break the record or the listing.

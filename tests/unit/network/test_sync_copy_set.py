@@ -1937,6 +1937,22 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``scratchpad/`` (cleaned on turn end, ``ledger.clear()``, and session close), "
         "never a top-level entry of a session directory",
     ),
+    "local_operator/secrets/audit.py": (
+        1,
+        "``.audit-rotate-stamp`` lives inside ``<config_dir>/secrets/`` beside "
+        "``store.db``, never inside a session directory",
+    ),
+    "local_operator/session/open_trace.py": (
+        1,
+        "``open-trace`` is the top-level ``<config_dir>/open-trace/`` diagnostic trace "
+        "directory, never an entry inside a session directory",
+    ),
+    "local_operator/storage_hygiene.py": (
+        3,
+        "``backups`` (top-level ``<config_dir>/backups/``) and "
+        "``storage-hygiene.lock`` / ``storage-hygiene.json`` (under ``<config_dir>/run/``) "
+        "are config-root maintenance paths, never entries of a session directory",
+    ),
 }
 
 

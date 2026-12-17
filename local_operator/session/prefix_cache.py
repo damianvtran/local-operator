@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+import stat
 import struct
 import sys
 import zlib
@@ -60,6 +61,8 @@ _MAX_HEADER_BYTES = 64 * 1024
 _SID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _CACHE_DIRNAME = "transcript_prefix"
 _SUFFIX = ".prefix.v1.bin"
+#: Disk byte cap for ``<config_dir>/cache/transcript_prefix/`` (LRU eviction).
+PREFIX_CACHE_MAX_BYTES = 128 * 1024 * 1024
 _NEED_BYTESWAP = sys.byteorder != "little"
 _PROFILE_TRUST_FOLD_KEYS = frozenset(
     {"has_record", "record_tainted", "untrusted_since_assistant", "legacy_tainted"}
@@ -590,3 +593,55 @@ def load_prefix_cache(
     except (KeyError, TypeError, ValueError, UnicodeDecodeError, struct.error, zlib.error):
         _note_mismatch(cache_path, "decode_error")
         return None
+
+
+def evict_prefix_cache(
+    config_dir: str | Path,
+    *,
+    max_bytes: int = PREFIX_CACHE_MAX_BYTES,
+    exclude_path: Path | None = None,
+) -> int:
+    """Trim ``<config_dir>/cache/transcript_prefix/`` to ``max_bytes``, oldest-first.
+
+    Regular ``*.prefix.v1.bin`` files only (``S_ISREG`` via ``lstat``); never
+    follows symlinks and never removes directories. Returns files evicted.
+    """
+    cache_root = Path(config_dir) / "cache" / _CACHE_DIRNAME
+    try:
+        entries = list(os.scandir(cache_root))
+    except OSError:
+        return 0
+    files: list[tuple[int, int, Path]] = []
+    total = 0
+    for entry in entries:
+        if not entry.name.endswith(_SUFFIX):
+            continue
+        path = Path(entry.path)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        total += st.st_size
+        files.append((st.st_mtime_ns, st.st_size, path))
+    if total <= max(0, max_bytes):
+        return 0
+    files.sort(key=lambda item: item[0])
+    removed = 0
+    limit = max(0, max_bytes)
+    for _mtime_ns, size, path in files:
+        if total <= limit:
+            break
+        if exclude_path is not None and path == exclude_path:
+            continue
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+    return removed

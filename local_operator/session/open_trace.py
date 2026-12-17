@@ -34,6 +34,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from enum import StrEnum
+from pathlib import Path
 from typing import ParamSpec, TypeVar
 from uuid import uuid4
 
@@ -50,6 +51,11 @@ _FLUSH_INTERVAL_S = 0.2
 _FLUSH_MAX_ROWS = 64
 #: Cap trace file at 16 MiB, rotating to ``<path>.1`` (one backup retained).
 _ROTATE_MAX_BYTES = 16 * 1024 * 1024
+#: Directory holding trace files under ``<config_dir>/open-trace/`` and bounds
+#: enforced by :func:`sweep_open_traces`.
+OPEN_TRACE_DIRNAME = "open-trace"
+OPEN_TRACE_MAX_BYTES = _ROTATE_MAX_BYTES
+OPEN_TRACE_BACKUP_MAX_AGE_DAYS = 7
 
 _OPEN_PATH: str | None = None
 _BUFFER_PATH: str | None = None
@@ -173,6 +179,54 @@ atexit.register(close)
 def enabled() -> bool:
     """Whether this process traces. Gates every mark site."""
     return _PATH is not None
+
+
+def sweep_open_traces(
+    config_dir: str | Path,
+    *,
+    now: float | None = None,
+    max_bytes: int = OPEN_TRACE_MAX_BYTES,
+    backup_max_age_days: int = OPEN_TRACE_BACKUP_MAX_AGE_DAYS,
+) -> dict[str, int]:
+    """Bound ``<config_dir>/open-trace/*.jsonl`` files and prune old ``.1`` backups.
+
+    Rotates any regular ``*.jsonl`` file larger than ``max_bytes`` (default
+    16 MiB) — including legacy unrotated files such as ``desktop.jsonl`` — onto
+    ``<name>.1`` via ``os.replace``. Removes regular ``*.jsonl.1`` backups
+    older than ``backup_max_age_days`` (default 7 days). ``S_ISREG``-guarded
+    via ``os.lstat``; never removes directories or symlinks.
+    """
+    trace_dir = Path(config_dir) / OPEN_TRACE_DIRNAME
+    moment = time.time() if now is None else now
+    cutoff = moment - max(0, backup_max_age_days) * 86400.0
+    rotated = 0
+    removed = 0
+    try:
+        entries = list(os.scandir(trace_dir))
+    except OSError:
+        return {"rotated": 0, "removed": 0}
+    for entry in entries:
+        path = Path(entry.path)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if entry.name.endswith(".jsonl") and st.st_size > max_bytes:
+            backup = path.with_name(f"{entry.name}.1")
+            try:
+                os.replace(path, backup)
+                rotated += 1
+            except OSError:
+                continue
+        elif entry.name.endswith(".jsonl.1") and st.st_mtime < cutoff:
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                continue
+    return {"rotated": rotated, "removed": removed}
 
 
 def mark(stage: str, ms: float | None = None, **fields: object) -> None:

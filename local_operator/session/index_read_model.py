@@ -34,6 +34,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -104,7 +105,7 @@ READ_MODEL_WAIT_S = 2.0
 #: Publications kept per session: the referenced one plus this many predecessors.
 #: Open readers hold FDs, so reclaiming a file a request already opened is safe;
 #: a reader that has only a PATH re-reads the canonical head and retries.
-_RETAIN_PREVIOUS = 2
+_RETAIN_PREVIOUS = 1
 
 #: Orphan session directories are only reclaimed when nothing in them is newer
 #: than this, so a session's first publication is never swept mid-write.
@@ -129,6 +130,10 @@ _WRITER_TEMP = re.compile(
 #: and none of it is urgent enough to put on a publish's critical path at once.
 _TEMP_SWEEP_DIRS = 16
 _TEMP_SWEEP_CURSOR = 0
+#: Rotating resume index for :func:`_sweep_orphans` so stores with >64
+#: read-model session directories advance across passes instead of re-checking
+#: the same leading 64 entries forever.
+_ORPHAN_SWEEP_CURSOR = 0
 
 #: Slack on the pid-reuse comparison: macOS reports a start to the whole second
 #: (``lstart``), so a writer that created its temp in the second it started can
@@ -2855,21 +2860,37 @@ def collect(root: str | Path, sid: str, token: str | None) -> None:
 
 def _sweep_orphans(root: str | Path, directory: Path, sid: str, limit: int = 64) -> None:
     """Reclaim read models of deleted sessions, bounded and never mid-write."""
+    global _ORPHAN_SWEEP_CURSOR
     cutoff = time.time() - _ORPHAN_GRACE_S
     try:
-        entries = list(os.scandir(directory))[:limit]
+        others = sorted(
+            entry.name
+            for entry in os.scandir(directory)
+            if entry.name != sid and entry.is_dir(follow_symlinks=False)
+        )
     except OSError:
         return
-    for entry in entries:
-        if entry.name == sid or not entry.is_dir():
-            continue
+    if not others:
+        return
+    step = max(1, int(limit))
+    start = _ORPHAN_SWEEP_CURSOR % len(others)
+    picked = (others[start:] + others[:start])[:step]
+    _ORPHAN_SWEEP_CURSOR = (start + len(picked)) % len(others)
+    for name in picked:
+        session_dir = directory / name
         try:
-            if ti.index_path(root, entry.name).exists():
+            if ti.index_path(root, name).exists():
                 continue
-            if any(child.stat().st_mtime > cutoff for child in Path(entry.path).iterdir()):
+            children = list(session_dir.iterdir())
+            if any(child.stat().st_mtime > cutoff for child in children):
                 continue
-            for child in Path(entry.path).iterdir():
-                child.unlink(missing_ok=True)
+            for child in children:
+                try:
+                    st = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    child.unlink(missing_ok=True)
             # The directory itself is LEFT IN PLACE. Removing it would make this
             # cache module a directory remover, and the store's guard
             # (tests/unit/session/test_no_session_deletion.py) treats that shape as
