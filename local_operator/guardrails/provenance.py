@@ -230,14 +230,73 @@ def lineage_path(state_root: str | os.PathLike[str] | None = None) -> Path:
     return root / LEDGER_DIRNAME / LINEAGE_FILENAME
 
 
-def _open_lineage_nofollow(
-    path: str | os.PathLike[str], flags: int, mode: int = 0o600, *, regular: bool = False
-) -> int:
+def open_regular_nofollow(path: str | os.PathLike[str]) -> int:
+    """Read-only binary descriptor for a regular file, never a link or a FIFO.
+
+    Guard evidence and durable audit receipts must check the *opened* object.
+    In particular a dangling link at origin.json must not raise FileNotFoundError:
+    only a genuinely absent marker can mean an operator opened the session.
+    """
+    from local_operator.procstate import O_BINARY
+
+    before = None
+    if sys.platform == "win32":
+        import msvcrt
+
+        import _winapi
+
+        # OPEN_REPARSE_POINT opens the link itself, not its target. fstat below
+        # must check the attribute: a reparse handle can report S_IFREG.
+        # Evidence may be collected while another handle appends to the log.
+        share_read_write_delete = 0x7
+        open_reparse_point = 0x00200000
+        handle = _winapi.CreateFile(
+            os.fspath(path),
+            _winapi.GENERIC_READ,
+            share_read_write_delete,
+            _winapi.NULL,
+            _winapi.OPEN_EXISTING,
+            open_reparse_point,
+            _winapi.NULL,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | O_BINARY)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+    else:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        if not nofollow or not nonblock:
+            before = os.lstat(path)
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        try:
+            fd = os.open(path, os.O_RDONLY | nofollow | nonblock | O_BINARY)
+        except FileNotFoundError as exc:
+            if before is None:
+                raise
+            raise OSError(errno.EINVAL, "file changed while opening", os.fspath(path)) from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (before is not None and not os.path.samestat(before, info))
+        ):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int = 0o600) -> int:
     """``os.open`` that refuses a symlinked final component on every platform.
 
-    WHY. The registry must never be written or read THROUGH a link: a link
-    planted at ``lineage.jsonl`` would let an append land in, or rows be read
-    from, a file the harness does not own. POSIX enforces that atomically
+    WHY. The registry must never be written THROUGH a link: a link planted
+    at ``lineage.jsonl`` would let an append land in a file the harness
+    does not own. POSIX enforces that atomically
     with ``O_NOFOLLOW``. Windows has no ``os.O_NOFOLLOW`` at all, and touching
     the bare attribute raised ``AttributeError`` — which escaped
     ``record_lineage``'s ``OSError`` handler and failed every subagent launch
@@ -255,8 +314,7 @@ def _open_lineage_nofollow(
     elevation or Developer Mode. It is strictly better than following links
     unconditionally, and better than crashing the spawn.
 
-    Strict readers require a regular file: a FIFO must not hang admission, and
-    rejecting a directory before handing it to ``fdopen`` closes the descriptor.
+    Readers use :func:`open_regular_nofollow`, which also refuses special files.
     """
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if not nofollow:
@@ -267,16 +325,7 @@ def _open_lineage_nofollow(
         else:
             if stat.S_ISLNK(st.st_mode):
                 raise OSError(errno.ELOOP, "lineage registry is a symlink", os.fspath(path))
-    if not regular:
-        return os.open(path, flags | nofollow, mode)
-    fd = os.open(path, flags | nofollow | getattr(os, "O_NONBLOCK", 0), mode)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "lineage path is not a regular file", os.fspath(path))
-    except OSError:
-        os.close(fd)
-        raise
-    return fd
+    return os.open(path, flags | nofollow, mode)
 
 
 def record_lineage(
@@ -404,7 +453,7 @@ def read_lineage(
     out: dict[str, dict[str, Any]] = {}
     try:
         try:
-            fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY, regular=strict)
+            fd = open_regular_nofollow(lineage_path(state_root))
         except FileNotFoundError:
             return out
         with os.fdopen(fd, encoding="utf-8", errors="strict" if strict else "replace") as fh:
@@ -3412,10 +3461,8 @@ def _verified_cache_root(real: str, entry: str) -> bool:
             return False
         # Non-blocking open plus fstat: a tag swapped for a FIFO after the
         # lstat must not hang the guard (#4528 R1-m1).
-        fd = os.open(tag, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = open_regular_nofollow(tag)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return False
             if os.read(fd, len(_CACHEDIR_TAG_SIGNATURE)) != _CACHEDIR_TAG_SIGNATURE:
                 return False
         finally:
@@ -7378,32 +7425,23 @@ def read_origin(root: Path, session_id: str, *, strict: bool = False) -> dict[st
 
     In strict mode, an empty on-disk object is malformed, not absent.
 
-    Opened with ``O_NOFOLLOW`` and refused when the session directory itself
+    Opened without following links and refused when the session directory itself
     is a symlink: a dangling ``ln -sf`` raised ``FileNotFoundError`` and so
     read as "operator-opened" (review R2-MAJOR-2). A symlink is unreadable
     here — neither human nor a lineage pointer.
 
-    Also opened ``O_NONBLOCK`` and read only when it is a REGULAR file of at
+    Opened non-blocking where supported and read only for a REGULAR file of at
     most :data:`_ORIGIN_MAX_BYTES`: the heavy lease reads this marker while a
     caller waits on the slot (PR #5071 S-4), and a FIFO planted as
     ``origin.json`` blocked the open (and so the whole queue) forever, while an
     unbounded file had no read cap. Either is unreadable here, like a symlink.
     """
     directory = root / "sessions" / session_id
-    if os.path.islink(directory):
+    if os.path.islink(directory) or os.path.isjunction(directory):
         return None
     path = directory / "origin.json"
     try:
-        # Strict mode (authority readers) opens through _open_lineage_nofollow,
-        # which already opens O_NONBLOCK and refuses a non-regular file.
-        # Best-effort mode opens O_NOFOLLOW | O_NONBLOCK itself, so a FIFO
-        # planted as origin.json cannot hang the owner lookup; the fstat/size
-        # cap below applies to both modes.
-        fd = (
-            _open_lineage_nofollow(path, os.O_RDONLY, regular=True)
-            if strict
-            else os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-        )
+        fd = open_regular_nofollow(path)
     except FileNotFoundError:
         return {} if os.path.isdir(directory) else None
     except OSError:

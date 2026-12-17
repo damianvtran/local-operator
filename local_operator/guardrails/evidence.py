@@ -81,7 +81,6 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 TRANSCRIPT_FILENAME = "transcript.jsonl"
-ORIGIN_FILENAME = "origin.json"
 #: Clock slack around a call's window. The window opens at the row written
 #: before the call's assistant row and closes at its result row (see
 #: ``extract``), both from the same host clock as the filesystem's; 2 s absorbs
@@ -156,6 +155,8 @@ class EvidenceSet:
 
 def _children_index(sessions: Path) -> dict[str, list[str]]:
     """LEGACY: ``parent → [child]`` from ``origin.json`` files (see module doc)."""
+    from local_operator.guardrails.provenance import read_origin
+
     key = str(sessions)
     cached = _TREE_CACHE.get(key)
     now = time.monotonic()
@@ -167,15 +168,10 @@ def _children_index(sessions: Path) -> dict[str, list[str]]:
     except OSError:
         entries = []
     for entry in entries:
-        try:
-            if entry.is_symlink():
-                continue
-            fd = os.open(os.path.join(entry.path, ORIGIN_FILENAME), os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, encoding="utf-8") as fh:
-                origin = json.load(fh)
-        except (OSError, ValueError):
+        origin = read_origin(sessions.parent, entry.name)
+        if not origin:
             continue
-        parent = origin.get("parent") if isinstance(origin, dict) else None
+        parent = origin.get("parent")
         if isinstance(parent, str) and parent and origin.get("origin") == "subagent":
             index.setdefault(parent, []).append(entry.name)
     _TREE_CACHE[key] = (now, index)
@@ -275,15 +271,17 @@ def extract(
     "tool"`` rows paired to them by ``tool_call_id``. Every other row —
     prose, user rows, custom deliveries — is skipped by construction.
     """
+    from local_operator.guardrails.provenance import open_regular_nofollow
+
     calls: dict[str, dict[str, object]] = {}
     order: list[str] = []
     try:
-        if transcript.stat().st_mtime + _SLACK_S < not_before:
-            return []  # last written before the target existed: cannot hold its creation
         # A symlinked transcript (or session dir) is not this tree's record.
-        if os.path.islink(os.path.dirname(transcript)):
+        if os.path.islink(transcript.parent) or os.path.isjunction(transcript.parent):
             return []
-        fh = os.fdopen(os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8")
+        if transcript.lstat().st_mtime + _SLACK_S < not_before:
+            return []  # last written before the target existed: cannot hold its creation
+        fh = os.fdopen(open_regular_nofollow(transcript), encoding="utf-8")
     except OSError:
         return []
     previous_ts = 0.0

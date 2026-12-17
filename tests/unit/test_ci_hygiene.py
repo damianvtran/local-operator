@@ -3403,6 +3403,15 @@ def test_the_windows_input_set_covers_what_that_job_loads() -> None:
     (
         ("tests/unit/network/test_credentials_private_paths.py", True),
         ("tests/unit/network/test_mobility_windows.py", True),
+        ("tests/unit/test_windows_guard_startup.py", True),
+        ("tests/unit/network/test_windows_file_pull.py", True),
+        ("tests/unit/network/test_windows_control_approvals.py", True),
+        ("tests/unit/network/test_mentioned_file_read_audit.py", True),
+        ("local_operator/guardrails/provenance.py", True),
+        ("local_operator/guardrails/evidence.py", True),
+        ("local_operator/exec_startup.py", True),
+        ("local_operator/session_factory.py", True),
+        ("local_operator/session/runtime/control.py", True),
         ("tests/unit/conftest.py", True),
         ("tests/unit/network/conftest.py", True),
         ("tests/unit/network/test_credential_inherit.py", True),
@@ -3426,6 +3435,12 @@ def test_windows_root_input_only_changes_select_the_native_job(path: str, select
         entrypoint in str(step.get("run") or "") for step in _steps("xplat-probe-windows")
     ), "the ROOT nodes left the consolidated Windows job; revisit its curated inputs"
     scope = _scope()
+    if path in scope.WINDOWS_TEST_PATHS:
+        assert any(
+            path == token.partition("::")[0]
+            for step in _steps("xplat-probe-windows")
+            for token in str(step.get("run") or "").split()
+        ), f"{path} is not run by the native Windows job"
     flags = scope.classify([path])
     assert flags["windows"] is selected
     assert scope.job_plan(flags)["xplat-probe-windows"] == ("run" if selected else "skip")

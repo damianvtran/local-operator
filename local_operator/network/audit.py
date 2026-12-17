@@ -1637,6 +1637,8 @@ class AuditLog:
         disk. Rotation may relocate the row: acknowledge that archive's inode,
         never the new live file merely because its sequence is higher.
         """
+        from local_operator.guardrails.provenance import open_regular_nofollow
+
         if type(identity) is not MentionedFileAuditIdentity:
             return None
         try:
@@ -1686,7 +1688,7 @@ class AuditLog:
                     return None
                 expected = self._required_line.encode("utf-8")
                 path = self._required_path
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = open_regular_nofollow(path)
                 with os.fdopen(fd, "rb") as handle:
                     info = os.fstat(handle.fileno())
                     if (
@@ -1880,7 +1882,9 @@ class AuditLog:
                 # window during which the trail is world-readable.
                 descriptor = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 os.close(descriptor)
-            with self._path.open("a", encoding="utf-8") as handle:
+            # Required receipts authenticate the exact rendered bytes, including
+            # their LF. Never let Windows translate it into a different row.
+            with self._path.open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
                 written = os.fstat(handle.fileno())
             if contains_required:
@@ -2541,7 +2545,9 @@ class AuditLog:
             # gzip.close writes its trailer. Sync the COMPLETE archive and its
             # published name before retiring the live copy; syncing the fresh
             # audit_rotated inode afterwards says nothing about these bytes.
-            descriptor = os.open(target, os.O_RDONLY)
+            # Windows fsync uses FlushFileBuffers, which requires GENERIC_WRITE.
+            # A read-only handle would deny every receipt that rotates the row.
+            descriptor = os.open(target, os.O_WRONLY if os.name == "nt" else os.O_RDONLY)
             try:
                 archived = os.fstat(descriptor)
                 os.fsync(descriptor)
