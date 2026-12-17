@@ -431,8 +431,17 @@ class AttachmentStore:
             return None
         digest = attachment_digest(raw)
         if self._reuse_existing_blob(digest) is None:
-            content = self._write_content_path(digest)
-            meta_path = self._write_meta_path(digest)
+            existing = self._content_path(digest)
+            if existing.is_file():
+                # Keep the `.json` sidecar co-located with an already-present
+                # `.bin` (e.g. mixed sharded/flat layout or sidecarless crash /
+                # `.json`-first GC race) so `has(digest)` and `describe_blob`
+                # always find both files in the same directory.
+                content = existing
+                meta_path = existing.with_suffix(".json")
+            else:
+                content = self._write_content_path(digest)
+                meta_path = self._write_meta_path(digest)
             try:
                 # Publish content BEFORE the sidecar, both atomically via O_EXCL
                 # temp + os.replace: a sidecar pointing at absent content would
@@ -521,8 +530,16 @@ class AttachmentStore:
                 logger.debug("attachment store: cannot remove redundant staged %s: %s", staged, exc)
             return AttachmentRef(digest=digest, mime_type=mime_type, bytes=size)
 
-        content = self._write_content_path(digest)
-        meta_path = self._write_meta_path(digest)
+        existing = self._content_path(digest)
+        if existing.is_file():
+            # Keep the `.json` sidecar co-located with an already-present `.bin`
+            # so flat/sharded mixed layouts stay readable by ``has(digest)`` and
+            # ``describe_blob(digest)``.
+            content = existing
+            meta_path = existing.with_suffix(".json")
+        else:
+            content = self._write_content_path(digest)
+            meta_path = self._write_meta_path(digest)
         try:
             content.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.replace(staged, content)

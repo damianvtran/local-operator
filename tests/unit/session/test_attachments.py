@@ -657,3 +657,38 @@ def test_put_bytes_and_adopt_file_republish_after_json_unlink_and_refresh_mtime(
     assert store.get_bytes(logical) == (fake_webp, "image/webp")
     desc = store.describe_blob(logical)
     assert desc is not None and desc.tier == "lossy" and desc.mime_type == "image/webp"
+
+
+def test_put_bytes_and_adopt_file_colocate_sidecar_with_existing_sharded_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Republishing into a store with a pre-existing sharded `.bin` keeps `.json` co-located."""
+    import hashlib
+
+    monkeypatch.delenv("LOP_SHARD_ATTACHMENTS", raising=False)
+    store = AttachmentStore(tmp_path / "attachments")
+
+    payload_a = b"sharded-put-bytes-colocation-payload"
+    digest_a = hashlib.sha256(payload_a).hexdigest()[:32]
+    shard_a = tmp_path / "attachments" / digest_a[:2]
+    shard_a.mkdir(parents=True, exist_ok=True)
+    (shard_a / f"{digest_a}.bin").write_bytes(payload_a)
+    ref_a = store.put_bytes(payload_a, "text/plain")
+    assert ref_a is not None and ref_a.digest == digest_a
+    assert (shard_a / f"{digest_a}.json").is_file()
+    assert not (tmp_path / "attachments" / f"{digest_a}.json").exists()
+    assert store.get_bytes(digest_a) == (payload_a, "text/plain")
+
+    payload_b = b"sharded-adopt-file-colocation-payload"
+    sha_b = hashlib.sha256(payload_b).hexdigest()
+    digest_b = sha_b[:32]
+    shard_b = tmp_path / "attachments" / digest_b[:2]
+    shard_b.mkdir(parents=True, exist_ok=True)
+    (shard_b / f"{digest_b}.bin").write_bytes(payload_b)
+    staged_b = tmp_path / "staged_b.bin"
+    staged_b.write_bytes(payload_b)
+    ref_b = store.adopt_file(staged_b, "text/plain", expected_sha256=sha_b)
+    assert ref_b is not None and ref_b.digest == digest_b
+    assert (shard_b / f"{digest_b}.json").is_file()
+    assert not (tmp_path / "attachments" / f"{digest_b}.json").exists()
+    assert store.get_bytes(digest_b) == (payload_b, "text/plain")
