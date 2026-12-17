@@ -8347,17 +8347,23 @@ class AnthropicClient:
         # The inline-UI replay floor: native signed thinking may replay only at
         # or after the floor message (the turn the latched head row first rode).
         # Earlier blocks were signed WITHOUT that row; replaying them under it
-        # rewrites their prefix (HTTP 400). An unresolvable floor refuses native
-        # replay for the whole request (the conservative side).
+        # rewrites their prefix (HTTP 400). The floor only matters when the
+        # request actually carries the head hint; without it there is no head
+        # row to protect. A floor message that is GONE (compaction summarized
+        # it away once its cut passed it, keeping its signed tail verbatim)
+        # means every remaining message is at or after the floor: index 0.
+        # Defaulting to ``len(wire_messages)`` would drop native replay for
+        # the whole request, stripping the in-flight tool turn's thinking and
+        # 400ing a thinking-on request.
         floor_index: int | None = None
-        if request.native_replay_floor is not None:
+        if request.native_replay_floor is not None and request.inline_ui_hint is not None:
             floor_index = next(
                 (
                     index
                     for index, message in enumerate(wire_messages)
                     if getattr(message, "id", None) == request.native_replay_floor
                 ),
-                len(wire_messages),
+                0,
             )
         recovery_claims: dict[str, int] = {}
         if can_continue and recover_anchors:

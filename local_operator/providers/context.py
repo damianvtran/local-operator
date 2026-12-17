@@ -234,14 +234,20 @@ def bind_native_context(
     # native thinking blocks, so counting those blocks as replayed input would
     # over-state admission. Mirrors the Anthropic renderer's gate.
     floor_index: int | None = None
-    if replay_floor is not None and protocol == "anthropic-messages":
+    if (
+        replay_floor is not None
+        and protocol == "anthropic-messages"
+        and request.inline_ui_hint is not None
+    ):
+        # An absent floor id means the floor message was compacted away; the
+        # remaining messages were all signed under the head row (index 0).
         floor_index = next(
             (
                 index
                 for index, message in enumerate(request.messages)
                 if getattr(message, "id", None) == replay_floor
             ),
-            len(request.messages),
+            0,
         )
     for index, message in enumerate(request.messages):
         # Bedrock serializers can supply the exact selection from their prefix

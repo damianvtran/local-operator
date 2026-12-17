@@ -586,8 +586,7 @@ async def test_inline_ui_replay_floor_gates_native_thinking_before_it() -> None:
         for index, message in enumerate(body["messages"])
         if message["role"] == "user"
         and any(
-            isinstance(block, dict) and block.get("text") == "next"
-            for block in message["content"]
+            isinstance(block, dict) and block.get("text") == "next" for block in message["content"]
         )
     )
     thinking_rows = [
@@ -601,12 +600,63 @@ async def test_inline_ui_replay_floor_gates_native_thinking_before_it() -> None:
     assert all(index >= floor_row for index in thinking_rows)
     # The pre-floor assistant rendered visible-only: text + tool_use, no signature.
     pre_floor = next(
-        message
-        for message in body["messages"][1:floor_row]
-        if message["role"] == "assistant"
+        message for message in body["messages"][1:floor_row] if message["role"] == "assistant"
     )
     assert [block["type"] for block in pre_floor["content"]] == ["text", "tool_use"]
     # Admission counts only the replayed (post-floor) thinking, not the dropped one.
     assert body["model"] == "claude-sonnet-5-5"
     assert "sig-AB" in json.dumps(body["messages"][floor_row:])
     assert "sig-AB" not in json.dumps(body["messages"][:floor_row])
+
+
+async def test_inline_ui_replay_floor_absent_from_messages_keeps_native_thinking() -> None:
+    """A floor id compacted away means every remaining message is post-floor.
+
+    Compaction keeps its tail verbatim with ids intact, so once the cut passes
+    the floor message the floor id is gone from the request while the signed
+    tail survives. An absent floor must not refuse native replay for the whole
+    request: the in-flight assistant tool_use turn would lose its thinking
+    block and a thinking-on request would be rejected. Only a request that
+    actually carries the head hint is gated at all.
+    """
+    from local_operator.providers.context import bind_native_context
+
+    hint = "Inline charts, data grids, and interactive preference/action cards are available."
+    assistant = _persisted(await _stream(_thinking_turn()))
+    assistant.id = "a-kept"
+    history = [
+        Message.user("next", id="u-kept"),
+        assistant,
+        Message(
+            role="tool",
+            tool_call_id="tu_1",
+            tool_name="bash",
+            content=[TextContent(text="a b c")],
+        ),
+    ]
+    request = ChatRequest(
+        model=THINKING_SPEC,
+        messages=history,
+        inline_ui_hint=hint,
+        native_replay_floor="u-compacted-away",
+    )
+    body = AnthropicClient()._build_body(request, scope=credential_scope(KEY))
+    assert body["messages"][0] == {"role": "user", "content": [{"type": "text", "text": hint}]}
+    assert _assistant_content(body)[0] == THINKING
+    assert _assistant_content(body)[1] == REDACTED
+    # No head hint, no head row to protect: the floor does not gate replay.
+    unhinted = request.model_copy(update={"inline_ui_hint": None})
+    unhinted_body = AnthropicClient()._build_body(unhinted, scope=credential_scope(KEY))
+    assert _assistant_content(unhinted_body)[0] == THINKING
+    # Admission counts the replayed thinking when the floor id is absent.
+    bound = bind_native_context(
+        request,
+        "https://api.anthropic.com",
+        "anthropic-messages",
+        credential_scope(KEY),
+        1.0,
+        replay_floor="u-compacted-away",
+    )
+    assert bound.native_context_tokens == (
+        len(THINKING["thinking"]) // 4 + len(REDACTED["data"]) // 4
+    )
