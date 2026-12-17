@@ -12,6 +12,7 @@ import errno
 import hashlib
 import os
 import re
+import secrets
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
@@ -21,6 +22,8 @@ _READ = 0x80000000  # GENERIC_READ
 _WRITE = 0x40000000  # GENERIC_WRITE
 _DELETE = 0x00010000
 _SHARE_READ = 1
+_SHARE_WRITE = 2
+_DELETE_ON_CLOSE = 0x04000000
 _CREATE_NEW = 1
 _OPEN_EXISTING = 3
 _OPEN_ALWAYS = 4
@@ -66,16 +69,22 @@ def _error() -> OSError:
 
 
 def _open(
-    path: Path, *, directory: bool = False, writable: bool = False, mode: int = _OPEN_EXISTING
+    path: Path,
+    *,
+    directory: bool = False,
+    writable: bool = False,
+    mode: int = _OPEN_EXISTING,
+    share_write: bool = False,
+    temporary: bool = False,
 ) -> int:
     kernel = _kernel()
     handle = kernel.CreateFileW(
         str(path),
         _READ | (_WRITE | _DELETE if writable else 0),
-        0 if writable else _SHARE_READ,
+        0 if writable else _SHARE_READ | (_SHARE_WRITE if share_write else 0),
         None,
         mode,
-        _NOFOLLOW | (_BACKUP if directory else 0),
+        _NOFOLLOW | (_BACKUP if directory else 0) | (_DELETE_ON_CLOSE if temporary else 0),
         None,
     )
     if handle == ctypes.c_void_p(-1).value:
@@ -100,15 +109,19 @@ def _open(
 
 
 @contextmanager
-def pinned(anchor: Path, directory: Path, *, create: bool = False) -> Iterator[None]:
+def pinned(
+    anchor: Path, directory: Path, *, create: bool = False, rename_target: bool = False
+) -> Iterator[None]:
     """No recursive mkdir: each newly created parent must itself pass the walk."""
     parts = directory.relative_to(anchor).parts
     if not all(map(valid_component, parts)):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
     with ExitStack() as stack:
+        close = _kernel().CloseHandle
         path = anchor
-        stack.callback(_kernel().CloseHandle, _open(path, directory=True))
+        handle = _open(path, directory=True)
         for name in parts:
+            stack.callback(close, handle)
             path /= name
             try:
                 handle = _open(path, directory=True)
@@ -120,24 +133,46 @@ def pinned(anchor: Path, directory: Path, *, create: bool = False) -> Iterator[N
                 except FileExistsError:
                     pass  # A concurrent pull may have made it; check the handle either way.
                 handle = _open(path, directory=True)
-            stack.callback(_kernel().CloseHandle, handle)
+        if rename_target:
+            # IopOpenLinkOrRenameTarget opens the final directory for FILE_ADD_FILE.
+            # Before sharing writes, keep it nonempty: NTFS cannot turn a directory
+            # with a child into a junction. The exclusive child lives through the
+            # rename, even for a brand-new store. Overlap the two no-delete pins so
+            # the directory never becomes replaceable; ancestors stay read-only.
+            try:
+                guard = path / f".pull-{secrets.token_hex(16)}.tmp"
+                stack.callback(close, _open(guard, writable=True, mode=_CREATE_NEW, temporary=True))
+                shared = _open(path, directory=True, share_write=True)
+            finally:
+                close(handle)
+            handle = shared
+        stack.callback(close, handle)
         yield
 
 
-def open_regular(anchor: Path, path: Path, *, part: bool = False, create: bool = False) -> int:
+def open_regular(
+    anchor: Path, path: Path, *, part: bool = False, create: bool = False, journal: bool = False
+) -> int:
     if create and not part:
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
     with pinned(anchor, path.parent, create=create):
-        return _leaf_fd(path, writable=part, mode=_OPEN_ALWAYS if create else _OPEN_EXISTING)
+        return _leaf_fd(
+            path,
+            writable=part,
+            mode=_OPEN_ALWAYS if create else _OPEN_EXISTING,
+            share_write=journal,
+        )
 
 
-def _leaf_fd(path: Path, *, writable: bool = False, mode: int = _OPEN_EXISTING) -> int:
+def _leaf_fd(
+    path: Path, *, writable: bool = False, mode: int = _OPEN_EXISTING, share_write: bool = False
+) -> int:
     """Caller holds the parent chain until the CRT owns the checked handle."""
     import msvcrt
 
     if not valid_component(path.name):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
-    handle = _open(path, writable=writable, mode=mode)
+    handle = _open(path, writable=writable, mode=mode, share_write=share_write)
     try:
         flags = getattr(os, "O_BINARY", 0) | (os.O_RDWR if writable else os.O_RDONLY)
         return getattr(msvcrt, "open_osfhandle")(handle, flags)
@@ -229,7 +264,7 @@ def publish(fd: int, anchor: Path, target: Path, sha256: str, sidecar: bytes) ->
     the guarantee that the object verified by _transfer is the one we publish.
     On Windows retain the exclusive handle until publication or discard.
     """
-    with pinned(anchor, target.parent, create=True):
+    with pinned(anchor, target.parent, create=True, rename_target=True):
         exists = _verified_leaf(target, sha256)
         if not exists:
             _publish(fd, target)

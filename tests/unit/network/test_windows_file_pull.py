@@ -7,8 +7,10 @@ import hashlib
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import pytest
 
@@ -68,9 +70,7 @@ class _Loopback:
 
     def pull(self, **source: str) -> dict[str, Any]:
         server: Any = self
-        return files.local_pull_handler(server)(
-            {"peer": "owner", "session_id": SESSION, **source}
-        )
+        return files.local_pull_handler(server)({"peer": "owner", "session_id": SESSION, **source})
 
     @property
     def part(self) -> Path:
@@ -169,6 +169,62 @@ def test_scoped_reference_scan_streams_without_restoring_archives(tmp_path: Path
     assert not sync.referenced_attachments_in(link.session, scope=scope)
 
 
+@pytest.mark.parametrize("writer_first", [False, True])
+def test_scoped_scan_allows_journal_append_but_only_authorizes_opening_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer_first: bool
+) -> None:
+    link = _Loopback(tmp_path)
+    scope = sync.write_scope(link.owner, link.session)
+    journal = link.session / "transcript.jsonl"
+    first, second = "a" * 32, "b" * 32
+    journal.write_text(json.dumps({"attachment": first}) + "\n", encoding="utf-8")
+    scan = sync._scan_references
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
+        # Use the journal writer's real open mode, with the handles overlapping
+        # in both orders. The append lands after fstat, before the first read.
+        def open_writer() -> TextIO:
+            return stack.enter_context(journal.open("a", encoding="utf-8"))
+
+        writer = open_writer() if writer_first else None
+
+        def append() -> None:
+            handle = writer or open_writer()
+            handle.write(json.dumps({"attachment": second}) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        def during_scan(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+            pool.submit(append).result()
+            return scan(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sync, "_scan_references", during_scan)
+            assert sync.referenced_attachments_in(link.session, scope=scope) == [first]
+        assert not any(key[0] == str(journal) for key in sync._REFERENCE_MEMO)
+    assert sync.referenced_attachments_in(link.session, scope=scope) == [first, second]
+
+
+def test_corrupt_archive_body_never_authorizes_or_restores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = _Loopback(tmp_path)
+    ref = AttachmentStore(link.owner / "attachments").put_bytes(DATA, "image/png")
+    assert ref is not None
+    payload = json.dumps({"attachment": ref.digest}).encode()
+    # A complete reference, then a second gzip member with a reserved DEFLATE
+    # block type. Its body raises zlib.error, not BadGzipFile or EOFError.
+    broken = gzip.compress(payload) + gzip.compress(b"")[:10] + b"\x07"
+    archive = link.session / "transcript.jsonl.gz"
+    archive.write_bytes(broken)
+    monkeypatch.setattr(sync, "_SCAN_WINDOW", len(payload))
+    scope = sync.write_scope(link.owner, link.session)
+    assert not sync.referenced_attachments_in(link.session, scope=scope)
+    with pytest.raises(files.MeshRefusal) as failure:
+        link.pull(attachment=ref.digest)
+    assert failure.value.code == "not_referenced" and not link.admissions
+    assert archive.read_bytes() == broken and not (link.session / "transcript.jsonl").exists()
+
+
 def test_offset_write_handles_partial_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -216,15 +272,64 @@ def test_windows_junction_never_redirects_pull(tmp_path: Path, at: str) -> None:
     )
     with pytest.raises(files.MeshRefusal) as failure:
         link.pull(path=f"scratchpad://{name}/sample.bin")
-    assert failure.value.code == {
-        "inside-pad": "unsafe_path",
-        "stage": "staging_failed",
-        "store": "landing_failed",
-    }[at]
+    assert (
+        failure.value.code
+        == {
+            "inside-pad": "unsafe_path",
+            "stage": "staging_failed",
+            "store": "landing_failed",
+        }[at]
+    )
     assert not any(outside.iterdir()) and not link.part.exists()
     if at == "inside-pad":
         assert not link.admissions
         assert str(link.owner) not in failure.value.sentence
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires native Windows handle rename")
+@pytest.mark.parametrize("collision", [False, True])
+def test_windows_publish_held_part_into_empty_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collision: bool
+) -> None:
+    # Call publish directly so a native failure reports the original WinError,
+    # not the redacted landing_failed refusal exposed to a remote peer.
+    part = tmp_path / "stage" / "test.part"
+    target = tmp_path / "cache" / "store" / f"{SHA[:32]}.bin"
+    meta = target.with_suffix(".json")
+    rename = _windows_files._publish
+
+    def at_rename(fd: int, path: Path) -> None:
+        # Even an initially empty store must have a held child while the
+        # directory shares writes, or it could be converted into a junction.
+        (guard,) = path.parent.iterdir()
+        with pytest.raises(PermissionError):
+            guard.unlink()
+        with pytest.raises(PermissionError):
+            path.parent.rename(tmp_path / "moved")
+        with pytest.raises(PermissionError):
+            part.read_bytes()
+        if collision:
+            path.write_bytes(b"concurrent file")
+        rename(fd, path)
+
+    monkeypatch.setattr(_windows_files, "_publish", at_rename)
+    fd = _windows_files.open_regular(tmp_path, part, part=True, create=True)
+    with os.fdopen(fd, "wb") as output:
+        output.write(DATA)
+        output.flush()
+        if collision:
+            with pytest.raises(OSError):
+                _windows_files.publish(fd, tmp_path, target, SHA, b"{}")
+        else:
+            _windows_files.publish(fd, tmp_path, target, SHA, b"{}")
+            with pytest.raises(PermissionError):
+                target.read_bytes()  # The same exclusive handle survived the rename.
+    if collision:
+        assert part.read_bytes() == DATA and target.read_bytes() == b"concurrent file"
+        assert set(target.parent.iterdir()) == {target}
+    else:
+        assert not part.exists() and target.read_bytes() == DATA and meta.read_bytes() == b"{}"
+        assert set(target.parent.iterdir()) == {target, meta}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires native Windows directory share modes")

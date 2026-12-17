@@ -1239,7 +1239,10 @@ def referenced_attachments_in(directory: Path, *, scope: _WriteScope | None = No
         # a redirect or materialise/restore an archive on a read-only request.
         try:
             resolved, codec = compression.transcript_source(directory)
-            with os.fdopen(_open_for_read(resolved, scope, nonblock=True), "rb") as source:
+            # Only the live journal has an appender. Keep immutable archives and
+            # every file we actually serve protected against concurrent writers.
+            fd = _open_for_read(resolved, scope, nonblock=True, journal=codec is None)
+            with os.fdopen(fd, "rb", buffering=0) as source:
                 info = os.fstat(source.fileno())
                 if info.st_nlink != 1:
                     return []
@@ -1279,7 +1282,18 @@ def _cached_references(
             _REFERENCE_MEMO.move_to_end(key)
             return list(cached)
     try:
-        found = _scan_references(resolved, source=source, codec=codec)
+        # A live journal can grow throughout the scan. Stop at the opening
+        # size, not a moving EOF; compressed sizes aren't decoded byte counts.
+        limit = info.st_size if source is not None and codec is None else None
+        found = _scan_references(resolved, source=source, codec=codec, remaining=limit)
+        if source is not None:
+            after = os.fstat(source.fileno())
+            if after.st_nlink != 1:
+                return []
+            if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+                # An append preserves the opening prefix, but never cache a scan
+                # across generations. A shrink or same-size rewrite isn't an append.
+                return list(found) if limit is not None and after.st_size > limit else []
     except OSError:
         return []
     with _REFERENCE_MEMO_LOCK:
@@ -1305,7 +1319,11 @@ _SCAN_OVERLAP = 64
 
 
 def _scan_references(
-    path: Path, *, source: BinaryIO | None = None, codec: str | None = None
+    path: Path,
+    *,
+    source: BinaryIO | None = None,
+    codec: str | None = None,
+    remaining: int | None = None,
 ) -> tuple[str, ...]:
     """Every digest ``path`` references, read in bounded windows (never whole)."""
     from contextlib import ExitStack
@@ -1320,10 +1338,20 @@ def _scan_references(
             handle = stack.enter_context(
                 compression._open_archive_reader(path, codec, source=source)  # noqa: SLF001
             )
-        while True:
-            chunk = handle.read(_SCAN_WINDOW)
+        while remaining != 0:
+            size = _SCAN_WINDOW if remaining is None else min(_SCAN_WINDOW, remaining)
+            try:
+                chunk = handle.read(size)
+            except Exception as exc:  # noqa: BLE001 - gzip/zstd raise decoder-specific errors
+                if codec is None:
+                    raise
+                raise compression.ArchiveCorrupt(f"{path.name}: {exc}") from exc
             if not chunk:
+                if remaining is not None:
+                    raise EOFError  # The opening snapshot was truncated.
                 break
+            if remaining is not None:
+                remaining -= len(chunk)
             window = tail + chunk
             found.update(match.decode("ascii") for match in _ATTACHMENT_REF.findall(window))
             tail = window[-_SCAN_OVERLAP:]
@@ -3332,7 +3360,9 @@ def _open_directory(scope: _WriteScope, relative: Path, name: str, *, create: bo
         raise
 
 
-def _open_for_read(path: Path, scope: _WriteScope, *, nonblock: bool = False) -> int:
+def _open_for_read(
+    path: Path, scope: _WriteScope, *, nonblock: bool = False, journal: bool = False
+) -> int:
     """Open ``path`` no-follow, regular-only, from the scope's anchor.
 
     ``nonblock=True`` is the PEER-NAMED read (``network/files.py``): it also never
@@ -3348,7 +3378,7 @@ def _open_for_read(path: Path, scope: _WriteScope, *, nonblock: bool = False) ->
         try:
             physical = scope.physical(path)
             physical.relative_to(scope.allowed_root)
-            return _windows_files.open_regular(scope.anchor, physical)
+            return _windows_files.open_regular(scope.anchor, physical, journal=journal)
         except FileNotFoundError as error:
             if nonblock:
                 raise SyncRefused("missing", f"{path.name} does not exist") from None

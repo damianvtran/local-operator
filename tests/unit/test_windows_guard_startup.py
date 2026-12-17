@@ -217,6 +217,7 @@ async def test_exec_verification_flags_then_config_then_final_inventory(
     from local_operator.config import ConfigManager
     from local_operator.exec_mode import ExecArgs
     from local_operator.exec_startup import apply_startup
+    from local_operator.session.session import Session
     from local_operator.session_factory import create_session
 
     cfg = tmp_path / "cfg"
@@ -235,6 +236,7 @@ async def test_exec_verification_flags_then_config_then_final_inventory(
     )
     session = await create_session(args, ConfigManager(cfg), AgentRegistry(cfg), cwd=str(tmp_path))
     try:
+        assert isinstance(session, Session)
         apply_startup(session, ExecArgs(tools=tools, completion_verification=flag), team=None)
         assert session.has_workspace_tools() is (tools == "bash")
         assert session.completion_verification_mode == expected
