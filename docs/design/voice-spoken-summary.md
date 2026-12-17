@@ -75,24 +75,46 @@ never stored. The exact text
   no-progress nudge, the post-compaction continuation) are user-role messages
   too, so one of them displaces the note for the rest of that turn exactly as a
   steer does — accepted degradation (m-1), the fallback is safe.
-- **Who gets it (narrowed).** ONLY a prompt carrying `input_mode="dictated"` (set
-  by the voice utterance route, `server/routes/desktop_voice.py:940`) in the
-  session that holds the slot. A typed prompt, a wake, a monitor delivery, a
-  steer, a harness-injected turn and a subagent turn get none: nobody is
-  listening to those, and a one-line typed answer should not pay for a spoken
-  paragraph. A dictation that is a mixed typed-and-spoken draft (`mixed`) is
-  also left alone.
+- **Who gets it (narrowed).** Today's arm: ONLY a prompt carrying
+  `input_mode="dictated"` (set by the voice utterance route,
+  `server/routes/desktop_voice.py:940`) in the session that holds the slot. A
+  typed prompt, a wake, a monitor delivery, a steer, a harness-injected turn and
+  a subagent turn get none: nobody is listening to those, and a one-line typed
+  answer should not pay for a spoken paragraph. A dictation that is a mixed
+  typed-and-spoken draft (`mixed`) is also left alone.
+- **The `voice.summary_always` arm (2026-12-17, Ben: spoken summary even with
+  voice off).** A second arm, same mechanism, different note
+  (`SUMMARY_ALWAYS_NOTE`): the setting is ON and the prompt is a REAL USER
+  PROMPT — typed or dictated, from a person-facing surface (`owner_prompt_consent`
+  host and a `tui`/`desktop`/`mobile` surface), not harness-injected, not machine
+  input, not a subagent run — with NO voice-slot condition. Never asked for:
+  wakes, monitors, scheduled follow-ups (they enter `_prompt_messages`, and the
+  scheduler's run has no person host), peer/hub messages, subagent replies. The
+  setting is read per prompt from disk off the loop (`summary_always_enabled`,
+  `read_config_values`; a failed or missing read is OFF). When BOTH arms apply
+  (dictated + slot + setting on) the dictated note wins (`_voice_note_kind`
+  carries which note: `None`/`"dictated"` = `VOICE_SUMMARY_NOTE`,
+  `"summary_always"` = `SUMMARY_ALWAYS_NOTE`). The note text is the D2 wording:
+  final reply only, more than about 60 words or reports work done, skip
+  questions back, one-line acks and errors, under 300 characters (about 45
+  words). Still request-local, never stored, ephemeral last message.
 - **The gate.** `voice/slot.py:is_voice_session` (`:125`) — the same authority
-  the routes use. One small JSON read per DICTATED prompt, run off the session
-  loop with `asyncio.to_thread`; nothing is read for any other prompt.
+  the routes use — for the dictated arm; `voice/summary_note.py:
+  always_summary_eligible` + `summary_always_enabled` for the setting arm. One
+  small JSON read per armed prompt, run off the session loop with
+  `asyncio.to_thread`; nothing is read for any other prompt.
 - **What the operator sees.** Exactly what they said, everywhere, because there
   is nothing to hide: the journal row, the replay, the live `message_start`, the
   session preview (`session/preview.py`), the desktop and phone history folds, the
   TUI row, naming and compaction all read the stored row, which has no note.
   `harness/rows.py` is unchanged by this feature.
-- **No new setting.** The gate is the slot plus `input_mode`; there is no switch.
+- **Setting.** `voice.summary_always` (BOOL, default OFF = today's behaviour),
+  section `voice`, right after `voice.max_spoken_chars`; label "Always add a
+  spoken summary", help in `wire.voice.summary_always.{label,help}`. Default OFF
+  keeps every existing behaviour byte for byte.
 - **Cost.** About 50-100 extra output tokens per voiced turn (the plan's
-  estimate, not measured here); output, not a new request.
+  estimate, not measured here); output, not a new request. The setting arm adds
+  the same to a meaningful reply only (the note asks the model to skip acks).
 
 ## `speakable`: extracting the paragraph
 
@@ -119,11 +141,17 @@ never stored. The exact text
    said). Selection is
    a PURE function of the message text, because `/voice/text` and every
    `/voice/speech` segment re-resolve the source and must agree.
-3. **Still clean and cap.** The selected paragraph goes through the same
-   `clean` (fences, URLs, markdown) and `cap`. A model that writes six
-   sentences gets cut, and `truncated` (added to `VoiceText` in `qwen-voice.md`
-   "Frozen contract") says so. The closing sentence and its arithmetic are
-   unchanged, including its counting against the cap.
+3. **Still clean, not capped at the reply's limit.** The selected paragraph goes
+   through the same `clean` (fences, URLs, markdown); then it is capped at its
+   own ceiling, `MAX_MAX_SPOKEN_CHARS` (4000 — `voice.max_spoken_chars`'s upper
+   bound), NOT at `voice.max_spoken_chars`. Ben, 2026-12-17: "The summary should
+   be fully read cause that's the point of creating it" — the setting is sized
+   for the whole-reply fallback, and a summary cut at 800 chars is the preamble
+   cut it exists to replace. Only a runaway paragraph reaches the ceiling, and
+   `truncated` (added to `VoiceText` in `qwen-voice.md` "Frozen contract") says
+   so. The closing sentence and its arithmetic are unchanged, including its
+   counting against the cap. Both prompt notes ask for under 300 characters
+   (about 45 words), so an agreed summary never nears the ceiling.
 4. **The label is machinery.** `Spoken:` is a structural marker, not copy: it
    is never translated and never spoken (the selected paragraph has it
    removed). It is matched case-insensitively at a paragraph start only, so an
@@ -169,8 +197,10 @@ the cloud path at `:16-17`, so their amendments are for the record):
 - **Q7 — Filler is a closed set of phrases** (`:90`): **not** amended. The
   `Spoken:` paragraph is the agent's prose; the filler set stays closed and
   model-written filler still does not exist.
-- **Settings row** (`:290`): `voice.max_spoken_chars` now caps the selected
-  paragraph, and caps the whole message on the fallback path.
+- **Settings row** (`:290`): `voice.max_spoken_chars` caps the whole message on
+  the fallback path. The selected `Spoken:` paragraph is capped at its own
+  ceiling (`MAX_MAX_SPOKEN_CHARS`, 4000) instead: a summary is read whole
+  (2026-12-17).
 - **Frozen contract row** for `POST /v1/desktop/voice/text`: gains the additive
   `spoken_source` (the row already carries `segments` and `full_text`);
   `truncated` now reports a cut of the paragraph or of the fallback.
@@ -196,8 +226,8 @@ How the build reads them:
 - **`vs_visible`** the paragraph stays at the end of the message on screen.
 - **`vs_fallback`** is the existing path: no usable paragraph means the whole
   reply, cleaned and capped at `voice.max_spoken_chars` (default 800, range
-  100-4000), then the spoken closing sentence. That setting also guards the
-  summary.
+  100-4000), then the spoken closing sentence. The summary path has its own
+  high ceiling (4000) and is read whole (2026-12-17).
 - **`vs_history` / `vs_replay`** are client work (the History panel's summary
   plus link to the full reply, and replaying the spoken text): the server half
   supplies them with `spoken_source` and `full_text` (already shipped, #4491).

@@ -4087,8 +4087,10 @@ client supplied: it re-resolves every source itself.
   (`admission.replayed: true`) whatever the turn is doing now. The same id with
   different words is 409 "Request ID was already used with different input".
 - **`segments`** are what `/voice/speech` addresses: each is one paid synthesis,
-  capped at `settings.max_spoken_chars` (the cap includes the closing sentence
-  when a reply is cut, `truncated: true`). Code blocks and links are never spoken.
+  capped at `settings.max_spoken_chars` for the whole-reply fallback (the cap
+  includes the closing sentence when a reply is cut, `truncated: true`). A
+  `Spoken:` summary is read whole: it is capped only at `MAX_MAX_SPOKEN_CHARS`
+  (4000), the setting's upper bound. Code blocks and links are never spoken.
 - **`full_text`** is the reply cleaned for DISPLAY, never capped, for a screen that
   shows the whole reply (the desktop History panel) while the audio stays capped.
   It is NOT the flat spoken string: the line structure is kept (single newlines
@@ -4114,10 +4116,12 @@ client supplied: it re-resolves every source itself.
   a model-facing note (sent to the model, never stored in the row) asking the agent
   to end with a short paragraph opening with the label `Spoken:`; the server selects the LAST such paragraph of a MESSAGE source (case
   and `**bold**` tolerant, paragraph start only, never inside a code fence), with
-  the label removed, then cleans and caps it like any reply. No paragraph, an
+  the label removed, then cleans it and reads it whole (ceiling
+  `MAX_MAX_SPOKEN_CHARS`, 4000; the reply fallback keeps `max_spoken_chars`). No
+  paragraph, an
   empty one or an unfinished streaming message falls back to the whole reply; a
   gate source is never narrowed. `truncated` then reports a cut of whichever was
-  spoken, and `max_spoken_chars` guards both. `full_text` is still the whole
+  spoken. `full_text` is still the whole
   reply, label included. Additive: read a missing field as `"reply"`. Selection is
   a pure function of the message text, so every `/voice/speech` segment agrees
   with `/voice/text`. The per-message Speak button path is untouched. See

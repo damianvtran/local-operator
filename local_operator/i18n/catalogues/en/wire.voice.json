@@ -3,6 +3,8 @@
   "wire.voice.description": "Talk hands-free to one conversation at a time. That conversation's own agent answers, and its reply is read aloud. Read on the next spoken reply.",
   "wire.voice.max_spoken_chars.label": "longest spoken reply",
   "wire.voice.max_spoken_chars.help": "Replies longer than this many characters are cut at a sentence and end with \"That's where I'll stop — the rest is on screen.\" Code blocks and links are never read aloud.",
+  "wire.voice.summary_always.label": "Always add a spoken summary",
+  "wire.voice.summary_always.help": "Longer replies end with a short summary you can play, even with voice off. Adds a little to each reply; playing uses speech credit.",
   "wire.voice.not_enabled": "Voice mode is not on for this conversation. Turn it on for this conversation first.",
   "wire.voice.unknown_session": "There is no conversation with id {session_id}.",
   "wire.voice.unknown_source": "There is nothing to read aloud for that reference.",

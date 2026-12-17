@@ -20,6 +20,17 @@
     "tone": "concise, neutral, actionable",
     "note": "English-only addition with English fallback until independently translated and audited."
   },
+  "wire.voice.summary_always.label": {
+    "role": "Voice settings section or row in the TUI settings page and the desktop settings UI",
+    "tone": "concise, neutral, actionable",
+    "note": "English-only addition with English fallback until independently translated and audited.",
+    "maxCells": 29
+  },
+  "wire.voice.summary_always.help": {
+    "role": "Voice settings section or row in the TUI settings page and the desktop settings UI",
+    "tone": "concise, neutral, actionable",
+    "note": "English-only addition with English fallback until independently translated and audited."
+  },
   "wire.voice.not_enabled": {
     "role": "Desktop voice-mode refusal (detail.text of a /v1/desktop/voice* error envelope), shown as a toast or inline notice",
     "tone": "concise, neutral, actionable",
