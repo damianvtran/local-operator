@@ -4311,9 +4311,10 @@ def _exact_plain_cleanup(
 
 #: Appended to the dirty ``--force`` hold when no ledger row records the tree.
 UNRECORDED_ADD_HINT = (
-    " No `git worktree add` by this session is on record for this tree (was it made "
-    "inside a script?). Plain `git -C <repo> worktree remove <exact path>` is checked "
-    "separately; create future worktrees with a literal `git worktree add <path>` call."
+    " No `git worktree add` by this session is on record for this tree (was it run by "
+    "a script, `make` or another program?). Plain `git -C <repo> worktree remove "
+    "<exact path>` is checked separately; write future `git worktree add <path>` calls "
+    "in your own command text."
 )
 
 
@@ -4321,7 +4322,8 @@ def _unrecorded_add_hint(path: str) -> str:
     """The dirty ``--force`` hold's hint when nothing records this tree's creation.
 
     WHY (2026-12-16, guard 0.126.5): a ``git worktree add`` run by a child
-    process (a script, a ``make`` target) is never recorded, and the architect
+    process (a script, a ``make`` target) is never recorded (one written in
+    the call text is, even after ``cd x &&`` or in ``bash -c``), and the architect
     ruled out attributing it later: nothing tells this session's registration
     from a concurrent peer's. So the agent cannot learn why its "own" tree is
     held; say so, and point at the literal-call rule (guardrails guide).

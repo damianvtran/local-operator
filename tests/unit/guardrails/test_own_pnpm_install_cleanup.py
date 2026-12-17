@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -393,12 +394,61 @@ async def test_ledger_fact_names_a_voided_own_row(
     voided = next(line for path, line in facts.items() if path.endswith(str(wt)))
     unrecorded = next(line for path, line in facts.items() if path.endswith(str(theirs)))
     assert (
-        "ledger: a row by this session or its subagent covers it but is not counted "
-        "(the tree holds content the ledger cannot vouch for, "
+        "ledger: a row by this session or its subagent records this path but is not "
+        "counted (the tree holds content the ledger cannot vouch for, "
         "or that check could not finish)"
     ) in voided
     assert "ledger: no row for this session" not in voided
     assert "ledger: no row for this session" in unrecorded
+
+
+def _run(home: Path, command: str, sid: str, cwd: Path) -> list[str]:
+    """``command`` for real between the harness's plan/commit creation hooks."""
+    pending = prov.plan_creations(command, cwd=str(cwd), env=_env(home))
+    subprocess.run(["bash", "-c", command], cwd=cwd, check=True, capture_output=True)
+    if pending is None:
+        return []
+    return prov.commit_creations(pending, session_id=sid, env=_env(home), scratchpad=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("made_by", ["peer", "script"])
+async def test_ledger_fact_never_names_a_container_row(
+    home: Path, repo: Path, made_by: str
+) -> None:
+    """Review MAJOR-1 (PR #5396): this session's ``.worktrees`` container row
+    covers a peer's or a script-made checkout but does not vouch for it (QA Q7)."""
+    written = _run(home, "git worktree add -q -b fix/mine .worktrees/mine origin/main", ME, repo)
+    assert os.path.realpath(repo / ".worktrees") in written  # the container: topmost new dir
+    theirs = repo / ".worktrees" / "theirs"
+    add = "git worktree add -q -b fix/theirs .worktrees/theirs origin/main"
+    if made_by == "peer":
+        assert os.path.realpath(theirs) in _run(home, add, DONE, repo)
+    else:  # a child process of some script: no row at all
+        _git(*add.split()[1:], cwd=repo)
+        assert prov.recorded_creators(str(theirs)) == []
+    (theirs / "a.txt").write_text("their unfinished edit\n")
+    if getattr(os.stat(repo / ".worktrees"), "st_birthtime", 0):
+        # The row the old fact named: this session's container, voided only by
+        # what sits inside it. (Linux stamps a directory by ctime, so there the
+        # container row already stopped matching when ``theirs`` was added.)
+        assert prov.owned_record(str(theirs), ME, contents=False) is not None
+    assert prov.exact_record(str(theirs), ME) is None
+    ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME)
+    judged = 0
+    for command in (f"rm -rf {theirs}", f"git -C {repo} worktree remove --force {theirs}"):
+        report = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+        judge = _Judge("BLOCK: test")
+        result = await _check(home, command, judge)
+        assert result is not None and result.blocked, command
+        for text in (report.render(), result.text, *judge.prompts):
+            assert "a row by this session" not in text, (command, text)
+        for prompt in judge.prompts:
+            judged += 1
+            fact = next(line for line in prompt.splitlines() if f"{theirs}: created by" in line)
+            assert "ledger: no row for this session" in fact, fact
+    assert judged, "the rm -rf brief must reach the judge with the ledger fact"
+    assert theirs.is_dir()
 
 
 # -- F6: unowned trees keep Terraform state and private keys --------------------
@@ -441,6 +491,8 @@ async def test_unowned_tree_with_only_a_terraform_data_dir_still_sheds(
         "env/qa/terraform.tfstate.backup",
         "keys/id_ed25519",
         ".npmrc",
+        # Review MINOR-1: inside .terraform/ the base patterns still hold.
+        "env/qa/.terraform/modules/vault/cert.pem",
     ],
 )
 def test_unowned_tree_with_local_state_or_keys_is_not_low(
@@ -485,6 +537,25 @@ def test_terraform_data_dir_is_exempt_wherever_paths_are_checked(tmp_path: Path)
     assert not prov._plain_non_sensitive_sheds(real, "env/qa/terraform.tfstate")
     assert not prov._merged_tree_sheds(real, "env/")
     assert not prov._merged_tree_sheds(real, "secrets/.terraform/")
+    assert prov._registered_plain_disk_payload(real, set(), own=lambda: False) == SENSITIVE
+
+
+def test_terraform_data_dir_keeps_base_patterns_sensitive(tmp_path: Path) -> None:
+    """Review MINOR-1 (PR #5396): only the 2026-12-16 names are exempt in .terraform/."""
+    root = tmp_path / "tree"
+    _terraform_data_dir(root)
+    vault = root / "env/qa/.terraform/modules/vault"
+    vault.mkdir(parents=True)
+    (vault / "terraform.tfvars").write_text("region = 1\n")  # module example: new name
+    real = str(root)
+    assert prov._registered_plain_disk_payload(real, set(), own=lambda: False) == CLEAN
+    (vault / "cert.pem").write_text("SYNTHETIC\n")
+    assert not prov._sensitive_ignored_parts(["env", "qa", ".terraform", "terraform.tfstate"])
+    assert prov._sensitive_ignored_parts(["env", ".terraform", "modules", "vault", "cert.pem"])
+    assert not prov._no_sensitive_below(str(root / "env"))
+    assert not prov._plain_non_sensitive_sheds(real, "env/qa/.terraform/")
+    assert not prov._merged_tree_sheds(real, "env/qa/.terraform/")
+    assert not prov._merged_tree_sheds(real, "env/")
     assert prov._registered_plain_disk_payload(real, set(), own=lambda: False) == SENSITIVE
 
 

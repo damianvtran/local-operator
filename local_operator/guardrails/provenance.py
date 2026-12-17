@@ -527,10 +527,14 @@ class CreationRecord:
         brief said "no row for this session" while this session's exact row
         sat in the ledger, voided only because the content walk ran out. The
         judge must not read that as "someone else's tree", nor as ownership.
+        Only for a row recording EXACTLY the target (:func:`exact_record`):
+        a container row (``.worktrees``) never vouches for a checkout inside it
+        (QA Q7, #3964), so it is never named here (review MAJOR-1, PR #5396).
         """
+        what = "this worktree's .git file" if self.kind == WORKTREE_GITFILE_KIND else "this path"
         return (
-            f"ledger: a row by {_RELATION_WORDS[self.relation]} covers it but is not "
-            "counted (the tree holds content the ledger cannot vouch for, "
+            f"ledger: a row by {_RELATION_WORDS[self.relation]} records {what} but is "
+            "not counted (the tree holds content the ledger cannot vouch for, "
             "or that check could not finish)"
         )
 
@@ -769,6 +773,70 @@ def owned_record(
     ):
         return None
     return best
+
+
+def exact_record(
+    path: str, session_id: str, *, state_root: str | os.PathLike[str] | None = None
+) -> CreationRecord | None:
+    """A family row recording EXACTLY ``path``, or its worktree ``.git`` file.
+
+    Display only (the judge's voided-row fact, ``check._no_ledger_fact``);
+    it proves and grants nothing. WHY (review MAJOR-1, PR #5396): the row
+    ``owned_record(contents=False)`` returns is often the ``.worktrees``
+    container a first ``git worktree add`` records, which never vouches for a
+    checkout inside it (QA Q7, #3964); naming it as "a row by this session"
+    told the judge a peer's tree was this session's. Same family rule as
+    ``owned_record`` (no kin), same generation proof: the directory's dev,
+    ino and stamp (or its ``.git`` companion), or the ``.git`` file's own.
+    """
+    if not session_id or not path:
+        return None
+    try:
+        real = os.path.realpath(path)
+        gitfile = os.path.join(real, ".git")
+        conn = _connect(ledger_path(state_root), create=False)
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT path, dev, ino, created_at, creator, kind, command, stamp, owner"
+                " FROM created WHERE path IN (?, ?)",
+                (real, gitfile),
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+    relation_of = _family(session_id, state_root=state_root, kin=False)
+    gitfiles: dict[str, dict[str, CreationRecord]] = {}
+    for row in rows:
+        if row[0] == gitfile and row[5] == WORKTREE_GITFILE_KIND:
+            gitfiles.setdefault(row[8], {})[row[0]] = CreationRecord(*row[:8])
+    for row in rows:
+        relation = relation_of(row[8], row[4])
+        if relation is None:
+            continue
+        rec = CreationRecord(*row[:8], relation=relation)
+        try:
+            if rec.path == gitfile and rec.kind == WORKTREE_GITFILE_KIND:
+                st = os.lstat(gitfile)
+                if stat.S_ISREG(st.st_mode) and rec.stamp is not None:
+                    if (st.st_dev, st.st_ino, creation_stamp(st)) == (
+                        rec.dev,
+                        rec.ino,
+                        rec.stamp,
+                    ):
+                        return rec
+            elif rec.path == real and rec.kind not in ("symlink", WORKTREE_GITFILE_KIND):
+                st = os.stat(real)
+                if (st.st_dev, st.st_ino) == (rec.dev, rec.ino) and (
+                    (rec.stamp is not None and creation_stamp(st) == rec.stamp)
+                    or _gitfile_generation_holds(rec, gitfiles.get(row[8], {}))
+                ):
+                    return rec
+        except OSError:
+            continue
+    return None
 
 
 def _covering_paths(real: str) -> list[str]:
@@ -1824,7 +1892,7 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     merged tree are by construction outside the work the merge shipped.
     ``--force`` never reaches this function."""
     parts = [p for p in entry.rstrip("/").split("/") if p]
-    # Path-aware (2026-12-16): nothing inside ``.terraform/`` is sensitive.
+    # Path-aware (2026-12-16): inside ``.terraform/`` only the base patterns count.
     if _sensitive_ignored_parts(parts):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
@@ -1875,7 +1943,7 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
             return False
         if name in _REGENERABLE:
             return True
-        return _TERRAFORM_DATA_DIR in parts or _no_sensitive_below(physical)
+        return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
     return stat.S_ISREG(st.st_mode)
 
 
@@ -3529,21 +3597,24 @@ class IgnoredInventory:
 #: Filename globs (case-insensitive) that plain ``git worktree remove`` never
 #: sheds automatically even on a clean idle or merged worktree: they may hold
 #: the only copy of local secrets or credentials.
-_SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
+_SENSITIVE_BASE_PATTERNS: tuple[str, ...] = (
     ".env*",
     "*.pem",
     "*.key",
     "*credentials*.json",
     "*secret*",
-    # Added 2026-12-16 (field case 0e565f3fa834, a Terraform worktree, guard
-    # 0.126.5): plain removal of an UNOWNED detached tree at origin/main went
-    # LOW with no judge while it held an ignored ``env/qa/terraform.tfstate``
-    # and ``.tfstate.backup``: irreplaceable local-backend state that stores
-    # secrets in plaintext. Same class: variable files with credentials, SSH
-    # and other private keys, key stores, password databases and registry
-    # credential files. Constraint: a ``.terraform/`` directory's contents are
-    # NOT sensitive (:func:`_sensitive_ignored_parts`): its ``terraform.tfstate``
-    # is only the backend pointer ``terraform init`` rebuilds.
+)
+#: Added 2026-12-16 (field case 0e565f3fa834, a Terraform worktree, guard
+#: 0.126.5): plain removal of an UNOWNED detached tree at origin/main went LOW
+#: with no judge while it held an ignored ``env/qa/terraform.tfstate`` and
+#: ``.tfstate.backup``: irreplaceable local-backend state that stores secrets
+#: in plaintext. Same class: variable files with credentials, SSH and other
+#: private keys, key stores, password databases and registry credential files.
+#: Constraint: inside a ``.terraform/`` data dir THESE names are not sensitive
+#: (its ``terraform.tfstate`` is only the backend pointer ``terraform init``
+#: rebuilds; downloaded modules ship example ``*.tfvars``), so that dir reads
+#: exactly as on base; :data:`_SENSITIVE_BASE_PATTERNS` still hold there.
+_SENSITIVE_LOCAL_STATE_PATTERNS: tuple[str, ...] = (
     "*.tfstate",
     "*.tfstate.*",
     "*.tfvars",
@@ -3564,6 +3635,10 @@ _SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
     ".npmrc",
     ".pypirc",
 )
+_SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
+    *_SENSITIVE_BASE_PATTERNS,
+    *_SENSITIVE_LOCAL_STATE_PATTERNS,
+)
 
 #: Terraform's per-directory data dir: providers, modules and the backend
 #: pointer, all rebuilt by ``terraform init``. Exact name, never casefolded,
@@ -3571,34 +3646,38 @@ _SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
 _TERRAFORM_DATA_DIR = ".terraform"
 
 
-def _is_sensitive_ignored_name(name: str) -> bool:
-    """True when a basename matches :data:`_SENSITIVE_IGNORED_PATTERNS`."""
+def _is_sensitive_ignored_name(name: str, *, in_terraform: bool = False) -> bool:
+    """True when a basename matches :data:`_SENSITIVE_IGNORED_PATTERNS`;
+    with ``in_terraform`` (below a ``.terraform`` component) only
+    :data:`_SENSITIVE_BASE_PATTERNS` count."""
     low = name.lower()
-    return any(fnmatch.fnmatchcase(low, pat) for pat in _SENSITIVE_IGNORED_PATTERNS)
+    patterns = _SENSITIVE_BASE_PATTERNS if in_terraform else _SENSITIVE_IGNORED_PATTERNS
+    return any(fnmatch.fnmatchcase(low, pat) for pat in patterns)
 
 
 def _sensitive_ignored_parts(parts: Sequence[str]) -> bool:
     """Is a checkout-relative path (its components, root first) sensitive?
 
-    Any component matching :data:`_SENSITIVE_IGNORED_PATTERNS` makes it so,
-    EXCEPT below a :data:`_TERRAFORM_DATA_DIR` component: everything in there
-    is regenerable (2026-12-16, see the pattern list). A sensitive component
-    ABOVE ``.terraform`` (``secrets/.terraform/...``) still counts.
+    Any component matching :data:`_SENSITIVE_IGNORED_PATTERNS` makes it so;
+    below a :data:`_TERRAFORM_DATA_DIR` component only
+    :data:`_SENSITIVE_BASE_PATTERNS` do (2026-12-16, see the pattern lists).
+    A sensitive component ABOVE ``.terraform`` (``secrets/.terraform/...``)
+    still counts.
     """
+    in_terraform = False
     for part in parts:
-        if part == _TERRAFORM_DATA_DIR:
-            return False
-        if _is_sensitive_ignored_name(part):
+        if _is_sensitive_ignored_name(part, in_terraform=in_terraform):
             return True
+        in_terraform = in_terraform or part == _TERRAFORM_DATA_DIR
     return False
 
 
-def _no_sensitive_below(physical: str) -> bool:
+def _no_sensitive_below(physical: str, *, in_terraform: bool = False) -> bool:
     """Bounded walk: ``False`` if any descendant dir/file matches
     :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow.
-    Names below a ``.terraform`` directory are not judged (they are not
-    sensitive, :func:`_sensitive_ignored_parts`) but still count toward the
-    bound. Callers skip this walk for an entry at or inside one."""
+    Below a ``.terraform`` directory (or everywhere, with ``in_terraform``:
+    ``physical`` is at or inside one) only :data:`_SENSITIVE_BASE_PATTERNS`
+    count, as in :func:`_sensitive_ignored_parts`."""
     seen = 0
 
     def _fail(err: OSError) -> None:
@@ -3606,17 +3685,19 @@ def _no_sensitive_below(physical: str) -> bool:
 
     try:
         for root, dirs, files in os.walk(physical, onerror=_fail):
-            terraform = _TERRAFORM_DATA_DIR in os.path.relpath(root, physical).split(os.sep)
+            terraform = in_terraform or (
+                _TERRAFORM_DATA_DIR in os.path.relpath(root, physical).split(os.sep)
+            )
             for dname in dirs:
                 seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or (
-                    not terraform and _is_sensitive_ignored_name(dname)
+                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
+                    dname, in_terraform=terraform
                 ):
                     return False
             for fname in files:
                 seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or (
-                    not terraform and _is_sensitive_ignored_name(fname)
+                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(
+                    fname, in_terraform=terraform
                 ):
                     return False
     except OSError:
@@ -3825,7 +3906,8 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
         dev = os.lstat(real).st_dev
         while stack:
             current, relative, sensitive_parent, regenerable_parent, off_list_root = stack.pop()
-            # Nothing inside ``.terraform/`` is sensitive (``_sensitive_ignored_parts``).
+            # Inside ``.terraform/`` only the base patterns are sensitive
+            # (``_sensitive_ignored_parts``).
             terraform = _TERRAFORM_DATA_DIR in relative.split("/")
             current_stat = os.lstat(current)
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
@@ -3850,8 +3932,8 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     if name in ("head", "objects", "refs"):
                         markers.add(name)
                     key = os.path.join(relative, child.name)
-                    sensitive = sensitive_parent or (
-                        not terraform and _is_sensitive_ignored_name(name)
+                    sensitive = sensitive_parent or _is_sensitive_ignored_name(
+                        name, in_terraform=terraform
                     )
                     if child.is_symlink() and key not in tracked:
                         if _shared_dependencies_link(real, key, own=own):
@@ -3979,7 +4061,7 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     matching :data:`_SENSITIVE_IGNORED_PATTERNS`. Fails closed on any read error.
     """
     parts = [p for p in entry.rstrip("/").split("/") if p]
-    # Path-aware (2026-12-16): nothing inside ``.terraform/`` is sensitive.
+    # Path-aware (2026-12-16): inside ``.terraform/`` only the base patterns count.
     if _sensitive_ignored_parts(parts):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
@@ -4009,7 +4091,7 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     # ``secret.py``) and were already checked for nested repos & readability above.
     if name in _REGENERABLE:
         return True
-    return _TERRAFORM_DATA_DIR in parts or _no_sensitive_below(physical)
+    return _no_sensitive_below(physical, in_terraform=_TERRAFORM_DATA_DIR in parts)
 
 
 def plain_cleanup_ignored_inventory(

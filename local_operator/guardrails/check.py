@@ -1233,9 +1233,19 @@ def _no_ledger_fact(
     tree as someone else's. Every other gate is re-run unchanged; only the
     content check is skipped, and the wording says the row is not counted.
     ``checked=False`` (an operator-only path) never had a row looked up.
+
+    Only a row recording EXACTLY this path (or its worktree ``.git`` file) is
+    named (review MAJOR-1, PR #5396): the covering row ``ledger_record``
+    returns may be the ``.worktrees`` container, which does not vouch for a
+    peer's or a script-made checkout inside it (QA Q7, #3964).
     """
-    voided = ledger_record(path, session_id, stop, state_roots, contents=False) if checked else None
-    return voided.voided_fact() if voided is not None else "ledger: no row for this session"
+    from local_operator.guardrails import provenance as prov
+
+    if checked and ledger_record(path, session_id, stop, state_roots, contents=False) is not None:
+        exact = prov.exact_record(path, session_id)
+        if exact is not None:
+            return exact.voided_fact()
+    return "ledger: no row for this session"
 
 
 @dataclass
