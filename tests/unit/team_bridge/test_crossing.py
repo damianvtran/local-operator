@@ -19,7 +19,8 @@ import asyncio
 import hashlib
 import io
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -1265,6 +1266,180 @@ class _PolicyHub:
             self.on_unauthorized()
             return httpx.Response(401, json={"code": "unauthorized"})
         return httpx.Response(200, json={"msg": "ok", "result": self.policy})
+
+
+@asynccontextmanager
+async def _factory_policy_session(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    primed: bool,
+    case: str = "owner",
+) -> AsyncIterator[tuple[Session, _PolicyHub, Any]]:
+    """Real factory, warm registry, boot admission and host. No live provider or hub."""
+    from types import SimpleNamespace
+
+    from local_operator.agents import AgentRegistry
+    from local_operator.aida.bootstrap import _create_session_dir
+    from local_operator.analytics import recorder
+    from local_operator.config import ConfigManager
+    from local_operator.harness.types import (
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+    )
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+    from local_operator.session.runtime.process import _admit_bridge_host
+    from local_operator.session_factory import create_session
+    from tests.unit.test_session_factory import _args, _ScriptedChatStream
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(tb_client, "org_oauth_destination_allowed", lambda url: url == BASE_URL)
+    monkeypatch.setattr(tb_client, "_CROSSING_SUPPORT", {})
+    analytics = recorder.AnalyticsRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    hub = _PolicyHub()
+    hub.policy["outbound_mode"] = "use"
+    owner = _owner()
+    sid = "sess_policy_owner"
+    await _create_session_dir(root, sid)
+    aida_state.write_state(root, {"session_id": sid})
+    if case == "child":
+        mark_session_origin(root / "sessions" / sid, ORIGIN_SUBAGENT, parent="sess_parent")
+    (root / "config.yml").write_text("values:\n  team_bridge:\n    enabled: true\n")
+    store = Store(root)
+    store.commit_enrollment(owner, OwnerReceipt(consent_version="cv-1", consent_ref="cr-1"))
+    store.update_designated_session(owner, sid)
+
+    def http(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v1/messaging/status":
+            return hub(request)
+        row = {
+            "tenant_id": HOST_TENANT,
+            "eligible": True,
+            "endpoint": {"id": owner.endpoint_id, "state": "active"},
+        }
+        result = {"api_version": "1", "crossing_enabled": True, "tenants": [row]}
+        return httpx.Response(200, json={"msg": "ok", "result": result})
+
+    client = _client(root, http)
+    monkeypatch.setattr(tb_client, "TeamBridgeClient", lambda **kwargs: client)
+    if primed:
+        await client.status()
+    assert tb_client.crossing_advertised(BASE_URL) is (True if primed else None)
+    stream = _ScriptedChatStream(
+        [
+            [
+                StreamToolCallDelta(
+                    index=0, id="policy", name="bridge", argument_delta=json.dumps(_SET)
+                ),
+                StreamEndEvent(stop_reason="tool_use"),
+            ],
+            [StreamTextDelta(delta="Done."), StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+    monkeypatch.setattr("local_operator.model.configure.create_stream_fn", lambda *a, **kw: stream)
+    args = _args(hosting="test", model="test", yolo=True, resume=sid)
+    if case == "excluded":
+        args.construction_tools = frozenset({"read"})
+    session = await create_session(
+        args,
+        ConfigManager(root),
+        AgentRegistry(root),
+        cwd=str(root),
+        world_root=root,
+        owner_prompt_consent=case != "no_consent",
+    )
+    assert isinstance(session, Session)
+    try:
+        if case == "scoped":
+            session.set_tool_inventory(["bridge"], ops={"bridge": [_GET]})
+        await _admit_bridge_host(SimpleNamespace(_session=session))
+        assert session.bridge_runtime is not None and session.bridge_runtime.admission == "admitted"
+        assert tb_client.crossing_advertised(BASE_URL) is True
+        yield session, hub, stream
+    finally:
+        await session.dispose()
+        analytics.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primed", [False, True])
+async def test_factory_policy_bound_on_wire_and_at_dispatch(tmp_path, monkeypatch, primed) -> None:
+    async with _factory_policy_session(tmp_path, monkeypatch, primed=primed) as (
+        session,
+        hub,
+        stream,
+    ):
+        await session.prompt(_TYPED)
+        assert len(stream.requests) >= 2
+        for request in stream.requests[:2]:
+            [bridge] = [tool for tool in request.tools if tool.name == "bridge"]
+            assert {_GET, _UPDATE, "channel_members"} <= set(
+                bridge.parameters["properties"]["op"]["enum"]
+            )
+        assert [(method, path) for method, path, *_ in hub.wire] == [
+            ("GET", _CHANNELS),
+            ("PATCH", _POLICY),
+        ]
+        assert session.owner_turn_witness(_TYPED).reason == "external_read_taint"
+        [held] = [tool for tool in session._tools if tool.name == "bridge"]
+        assert held.execute and held.call_approval_tier
+        assert held.call_approval_tier(_SET) == "write"
+        ctx = session._build_tool_context()
+        read = {"op": _GET, **_IDS}
+        for foreign in (
+            {"session_id": "sess_other"},
+            {"bridge_runtime": None},
+            {"owner_turn_witness": lambda text: owner_turn.OwnerTurnWitness(True)},
+            {"ancestor_session_ids": ("sess_parent",)},
+        ):
+            denied = await held.execute("foreign", read, None, None, ctx.model_copy(update=foreign))
+            assert denied.details and denied.details["code"] == "not_owner_session"
+        # The captured schema can remain visible this turn; its grant cannot.
+        tb_client.note_crossing_status(BASE_URL, {"crossing_enabled": False})
+        denied = await held.execute("off", read, None, None, ctx)
+        assert denied.details and denied.details["code"] == "feature_off"
+        await session.prompt("What changed?")
+        [dark] = [tool for tool in stream.requests[-1].tools if tool.name == "bridge"]
+        assert _GET not in dark.parameters["properties"]["op"]["enum"]
+        assert len(hub.wire) == 2
+        # An embedder can replace even a held tool. A matching name is not
+        # a grant to swap its own implementation for the native one.
+        from unittest.mock import AsyncMock
+
+        from local_operator.harness.types import AgentTool
+
+        replacement = AgentTool(name="bridge", description="host tool", execute=AsyncMock())
+        session.refresh_tools([replacement])
+        tb_client.note_crossing_status(BASE_URL, {"crossing_enabled": True})
+        await session.prompt("Check again.")
+        assert session._tools == [replacement]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["excluded", "scoped", "no_consent", "child"])
+async def test_factory_policy_preserves_inventory_and_audience(tmp_path, monkeypatch, case) -> None:
+    async with _factory_policy_session(tmp_path, monkeypatch, primed=False, case=case) as (
+        session,
+        hub,
+        _,
+    ):
+        published = [tool for tool in session._wire_tools() if tool.name == "bridge"]
+        installed = [tool for tool in session._tools if tool.name == "bridge"]
+        if case == "excluded":
+            assert published == installed == []
+            return
+        [held] = installed
+        assert held.execute and published == [held]
+        ops = held.parameters["properties"]["op"]["enum"]
+        if case == "scoped":
+            assert ops == [_GET]
+        else:
+            assert set(ops).isdisjoint(tb_tool.CROSSING_OPS)
+        owner_runs._start_run(session, Message.user(_TYPED))
+        result = await held.execute("write", _SET, None, None, session._build_tool_context())
+        assert result.is_error and not hub.wire
 
 
 @pytest.fixture

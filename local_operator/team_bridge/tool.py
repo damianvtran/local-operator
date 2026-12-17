@@ -196,7 +196,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from local_operator.community.agent_ops import COMMUNITY_OPS, COMMUNITY_POST_OP
@@ -6757,11 +6757,33 @@ def _crossing_owner_context(context: object, runtime: BridgeRuntime) -> bool:
     """
     if not isinstance(context, ToolContext):
         return False
+    # A retained executor closes over its original route. Never combine that
+    # route with another session's authority, even on a read with no mandate.
+    if context.bridge_runtime is not runtime or not context.session_id:
+        return False
+    if context.session_id != getattr(runtime, "session_id", None):
+        return False
     if getattr(context, "ancestor_session_ids", ()):
         return False
     if getattr(context, "is_subagent", False):
         return False
     return callable(getattr(context, "owner_turn_witness", None))
+
+
+class _BridgeTool(AgentTool):
+    # Host-only metadata follows the tool through scoped model_copy wrappers,
+    # never the provider schema. None means the warm build had no owner host.
+    _runtime: BridgeRuntime = PrivateAttr()
+    _owner_crossing: bool | None = PrivateAttr(default=None)
+
+
+def bridge_needs_owner_binding(tool: AgentTool, runtime: BridgeRuntime) -> bool:
+    """Don't replace an embedder's same-named tool or another host's binding."""
+    return (
+        isinstance(tool, _BridgeTool)
+        and tool._runtime is runtime
+        and tool._owner_crossing != crossing_enabled_for_runtime(runtime)
+    )
 
 
 def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
@@ -6771,6 +6793,7 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         return None
     roster_audience = _roster_tool_context(context, runtime)
     crossing_owner = _crossing_owner_context(context, runtime)
+    owner_witness = getattr(context, "owner_turn_witness", None)
     crossing_enabled = crossing_enabled_for_runtime(runtime)
 
     async def _execute(
@@ -6789,7 +6812,9 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
                 code="not_chief_of_staff",
             )
         elif op in CROSSING_OPS and (
-            not crossing_owner or not _crossing_owner_context(context, runtime)
+            not crossing_owner
+            or not _crossing_owner_context(context, runtime)
+            or context.owner_turn_witness != owner_witness
         ):
             outcome = _error(
                 # i18n: ignore model-facing tool refusal
@@ -6797,6 +6822,10 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
                 "sessions, never child subagents",
                 code="not_owner_session",
             )
+        elif op in CROSSING_OPS and not crossing_enabled_for_runtime(runtime):
+            # A turn's schema is frozen; a later status withdrawal is not.
+            # i18n: ignore model-facing tool refusal
+            outcome = _error("External channels are not enabled", code="feature_off")
         elif op in COMMUNITY_OPS:
             # The chief's community ops (RFC v2.4 §5.9, ``community/agent_ops.py``):
             # routed before ``execute_bridge`` because they are not
@@ -6961,7 +6990,7 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         if isinstance(props, dict):
             props.pop("vault_items", None)
 
-    tool = AgentTool(
+    tool = _BridgeTool(
         name="bridge",
         label="Team Bridge",
         description=(
@@ -7007,6 +7036,9 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         interruptible=True,
         execute=_execute,
     )
+    tool._runtime = runtime
+    if crossing_owner:
+        tool._owner_crossing = crossing_enabled
     if roster_audience:
         # The designated reference adds a roster row. Recover its space from
         # the duplicated op tour in Purpose, not from the live schema or the
@@ -7035,6 +7067,7 @@ __all__ = [
     "BridgeToolParams",
     "ChannelMemberParams",
     "body_digest",
+    "bridge_needs_owner_binding",
     "build_bridge_tool",
     "execute_bridge",
     "extend_bridge_crossing_schema",
