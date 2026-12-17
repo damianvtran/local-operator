@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.settings",
-  "history_sha256": "101bd9e41c61656f9f23a93c41a3cf81d28741937bcfb21fdb942a9e3456889f",
+  "history_sha256": "498a1941980e2c2d03c28fba083f600004e03eb81330ddcbc091d3c76c062d9c",
   "entries": [
     {
       "locale": "ur",
@@ -7998,6 +7998,36 @@
       },
       "status": "passed",
       "note": "Only the numeral in wire.settings.session_compression_after_days.help changed from 30 to 14. Current source and target differ from the prior passed namespace by exactly that numeric delta; unchanged audited context, key/ICU parity, idle-days bounds and enabled gating were verified independently."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.settings",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "fdefdeab0c041803ce0fdff45fa75907841e0bc1656a768478ff21e9ee14fb82",
+      "translator": {
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
+      ],
+      "contribution_key_count": 2,
+      "references": {
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
+      },
+      "note": "Translator-only receipt for 2-key delta in wire.settings (session_compression_after_days.help: Default 14 -> 1 as 'ڈیفالٹ 1۔', 76 cells; session_compression_enabled.help: 'لانچ پر' -> 'خودکار', matching adjacent session_compression.description 'خودکار پڑھے جاتے ہیں' and corpus 'خودکار', 109 cells vs old 110 cells and en 107 cells — flagged as slightly over ~100-cell note like English itself). Latin digits per ur guide, Urdu '؛'/'۔', glossary 'ٹرانسکرپٹ'/'سیشن', logical order with zero manual bidi/Cf controls, NFC clean, 917 other keys byte-identical to prior audited file. Independent i18n-auditor pass required before shipping."
     }
   ]
 }
