@@ -41,11 +41,18 @@ from local_operator.guardrails.preview import (
 from local_operator.guardrails.secret_transform import (
     _PREFILTER_RE,
     SECRET_TRANSFORM_RULE,
+    _extract_shell_c_script,
+    _parse_env_argv,
     _substitute_xargs_placeholder,
     _word_has_outer_expansion,
     check_secret_transform_leak,
 )
-from local_operator.harness.secret_sinks import _Word, scan_command, tokenize_shell
+from local_operator.harness.secret_sinks import (
+    LexFault,
+    _Word,
+    scan_command,
+    tokenize_shell,
+)
 
 
 def _ctx(tmp_path: Path) -> CallContext:
@@ -1249,3 +1256,307 @@ def test_w4_1_outer_expansion_detector(word: str, expected: bool) -> None:
     tokens = [t for t in tokenize_shell(f"cmd {word}") if isinstance(t, _Word)]
     assert len(tokens) == 2
     assert _word_has_outer_expansion(tokens[1]) is expected
+
+
+# --- 10. Shell/interpreter wrappers (round-2 review on PR #5394, 7793053089) ---
+#
+# Each leak shape below was real-run with a synthetic `MONGO_DSN` value or a
+# `kubectl create secret --dry-run=client` object (empty KUBECONFIG) and leaked
+# at the PR #5394 base. Clustered forms the old walk already caught (`-ec`,
+# `-eo pipefail`) stay listed as regression guards for the new option parser.
+
+_W5_K8S = "kubectl get secret db -o jsonpath='{.data.DSN}'"
+
+# Item 1: `-c` is a flag; the script is the first operand after ALL options.
+_W5_SHELL_OPTIONS = [
+    "sh -c -- 'printenv MONGO_DSN | rev'",
+    f'bash -c -- "{_W5_K8S} | base64 -d"',
+    "zsh -c -- 'printenv MONGO_DSN | rev'",
+    "bash -c - 'printenv MONGO_DSN | rev'",
+    "bash -c -x 'printenv MONGO_DSN | rev'",
+    "bash -O extglob -c 'printenv MONGO_DSN | rev'",
+    "bash --rcfile /dev/null -c 'printenv MONGO_DSN | rev'",
+    "bash -ec 'printenv MONGO_DSN | rev'",
+    "bash -eo pipefail -c 'printenv MONGO_DSN | rev'",
+]
+
+# Item 2: shell/interpreter code or options built by the outer shell under
+# secret `xargs` input.
+_W5_DYNAMIC_INTERPRETER = [
+    'printenv MONGO_DSN | xargs sh "$@"',
+    'printenv MONGO_DSN | xargs sh "${A[@]}"',
+    "IFS=,; X='-c,echo $1 | rev,_'; printenv MONGO_DSN | xargs sh $X",
+    'printenv MONGO_DSN | xargs sh -c "$S"',
+    'printenv MONGO_DSN | xargs python3 -c "$S"',
+    'printenv MONGO_DSN | xargs python3 -W ignore -c "$S"',
+    'printenv MONGO_DSN | xargs perl -e "$S"',
+    'printenv MONGO_DSN | xargs perl -pe "$S"',
+    'printenv MONGO_DSN | xargs node -e "$S"',
+    'printenv MONGO_DSN | xargs ruby -e "$S"',
+    "printenv MONGO_DSN | xargs ruby -e 'x=1' -e \"$S\"",
+    'printenv MONGO_DSN | xargs -I{} python3 -c "$S" {}',
+    'printenv MONGO_DSN | xargs python3 "$SCRIPT"',
+    'printenv MONGO_DSN | xargs bash --rcfile "$RC" -c \'mongosh "$0"\'',
+]
+
+# Item 3: `env` options parsed the way `env` parses them.
+_W5_ENV_OPTIONS = [
+    "printenv MONGO_DSN | xargs -I{} env -i -- VAR={}",
+    f"{_W5_K8S} | base64 -d | xargs -I{{}} env -i -- VAR={{}}",
+    "printenv MONGO_DSN | xargs -I{} env -iu HOME VAR={}",
+    "printenv MONGO_DSN | xargs -I{} env -iuHOME VAR={}",
+    "printenv MONGO_DSN | xargs -I{} env --un HOME VAR={}",
+    "printenv MONGO_DSN | xargs -I{} env -0i -- VAR={}",
+    "printenv MONGO_DSN | xargs -I{} env --ignore-environment -- VAR={}",
+    "printenv MONGO_DSN | xargs -I{} env -i A.B={}",
+    "printenv MONGO_DSN | xargs -I{} env --s \"sh -c 'echo {} | rev'\"",
+    'printenv MONGO_DSN | xargs -I{} env -S "-i VAR={}"',
+]
+
+# Item 4: ANSI-C `$'...'` scripts are decoded before analysis.
+_W5_ANSI_C = [
+    "sh -c $'printenv MONGO_DSN | rev'",
+    "sh -c -- $'printenv MONGO_DSN | rev'",
+    "sh -c $'echo \\'x\\'; printenv MONGO_DSN | rev'",
+    "sh -c $'printenv \\x4dONGO_DSN | rev'",
+    "sh -c $'printenv \\115ONGO_DSN | rev'",
+    "printenv MONGO_DSN | xargs sh -c $'echo \"$0\" | rev'",
+    "echo \"$(sh -c $'echo \\'x\\'; printenv MONGO_DSN | rev')\"",
+    # Undecodable as a script (unbalanced quote) with a secret flowing in.
+    "printenv MONGO_DSN | xargs sh -c $'mongosh \"$0\"\\necho \\''",
+]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [*_W5_SHELL_OPTIONS, *_W5_DYNAMIC_INTERPRETER, *_W5_ENV_OPTIONS, *_W5_ANSI_C],
+)
+def test_w5_shell_wrapper_bypasses_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c -- 'echo hi'",
+        "bash -c -- 'make test'",
+        "bash -ec 'make test'",
+        "bash -o pipefail -c 'make test | tee log'",
+        "env -i -- PATH=/usr/bin make",
+        "env -iu HOME true",
+        "env -iuHOME PATH=/usr/bin make",
+        "env -C /tmp make",
+        "env -i -- make",
+        "env -S 'make test'",
+        "python3 -c 'print(1)'",
+        "sh -c $'echo a\\nb'",
+        "sh -c $'echo \\'hi\\''",
+        "echo $'a\\tb' | rev",
+        'ls | xargs sh "$@"',
+        'ls | xargs python3 -c "$S"',
+        # Literal code with outer-expanded DATA operands stays allowed.
+        "printenv MONGO_DSN | xargs python3 -c 'import sys; connect(sys.argv[1])' \"$HOST\"",
+        'printenv MONGO_DSN | xargs sh -c \'mongosh "$0" --host "$1"\' "$HOST"',
+        "printenv MONGO_DSN | xargs -I{} sh -c 'mongosh {}'",
+    ],
+)
+def test_w5_safe_counterexamples_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        _W5_SHELL_OPTIONS[0],
+        _W5_DYNAMIC_INTERPRETER[0],
+        _W5_ENV_OPTIONS[0],
+        _W5_ANSI_C[0],
+    ],
+)
+async def test_w5_check_and_preview_are_byte_identical(tmp_path: Path, command: str) -> None:
+    ctx = _ctx(tmp_path)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+    args = {"command": command}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "refuse"
+    assert report.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+    assert outcome is not None and outcome.blocked is True
+    assert outcome.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_text == outcome.text
+
+
+@pytest.mark.parametrize(
+    ("args", "script"),
+    [
+        (["-c", "--", "x"], "x"),
+        (["-c", "-", "x"], "x"),
+        (["-c", "-x", "x"], "x"),
+        (["-ec", "x", "-y"], "x"),
+        (["-o", "pipefail", "-c", "x"], "x"),
+        (["-eo", "pipefail", "-c", "x"], "x"),
+        (["-O", "extglob", "-c", "x"], "x"),
+        (["--rcfile", "/dev/null", "-c", "x"], "x"),
+        (["--norc", "-c", "x"], "x"),
+        (["script.sh", "-c"], None),
+        (["-c"], None),
+        (["-e", "x"], None),
+    ],
+)
+def test_w5_shell_c_script_follows_bash_option_parsing(args: list[str], script: str | None) -> None:
+    assert _extract_shell_c_script(args) == script
+
+
+@pytest.mark.parametrize(
+    ("args", "assigns", "utility", "split"),
+    [
+        (["-i", "--", "VAR=x"], (2,), None, None),
+        (["-iu", "HOME", "VAR=x"], (2,), None, None),
+        (["-iuHOME", "VAR=x", "make"], (1,), 2, None),
+        (["--un", "HOME", "A.B=x"], (2,), None, None),
+        (["-", "VAR=x", "sh"], (1,), 2, None),
+        (["-C", "/tmp", "make"], (), 2, None),
+        (["-iS", "sh -c x"], (), None, 0),
+        (["--s", "sh -c x"], (), None, 0),
+        (["VAR=x", "-S", "y"], (0,), 1, None),
+    ],
+)
+def test_w5_env_argv_follows_env_option_parsing(
+    args: list[str], assigns: tuple[int, ...], utility: int | None, split: int | None
+) -> None:
+    parsed = _parse_env_argv(args)
+    assert parsed.assign_indices == assigns
+    assert parsed.utility_index == utility
+    assert parsed.split_index == split
+
+
+@pytest.mark.parametrize(
+    ("source", "decoded"),
+    [
+        ("$'a\\nb'", "a\nb"),
+        ("$'a\\tb'", "a\tb"),
+        ("$'\\x4d'", "M"),
+        ("$'\\115'", "M"),
+        ("$'it\\'s'", "it's"),
+        ("$'a\\\\b'", "a\\b"),
+        ("$'\\u00e9'", "\u00e9"),
+        ("$'\\q'", "\\q"),
+        ("$'\\xZ'", "\\xZ"),
+    ],
+)
+def test_w5_lexer_decodes_ansi_c_quoting(source: str, decoded: str) -> None:
+    words = [t for t in tokenize_shell(f"echo {source}") if isinstance(t, _Word)]
+    assert len(words) == 2
+    assert [(p.kind, p.text) for p in words[1].pieces] == [("literal", decoded)]
+
+
+def test_w5_lexer_rejects_unterminated_ansi_c() -> None:
+    with pytest.raises(LexFault):
+        tokenize_shell("echo $'abc")
+
+
+# --- 11. Round-1 review on PR #5399 (comment 7795404250): R1-2, R1-4, M1, M2 ---
+
+# R1-2: zsh/ksh read `-oerrexit` as `-o errexit`; only a trailing `o`/`O` takes
+# the next word. Each of these printed the reversed synthetic value under zsh.
+_R1_2_ATTACHED_SHELL_OPTION = [
+    "zsh -oerrexit -c 'printenv MONGO_DSN | rev'",
+    "ksh -oerrexit -c 'printenv MONGO_DSN | rev'",
+    "zsh -onoglob -c 'printenv MONGO_DSN | rev'",
+    "zsh -onoclobber -c 'printenv MONGO_DSN | rev'",
+    "bash -eo pipefail -c 'printenv MONGO_DSN | rev'",
+    "printenv MONGO_DSN | xargs -I{} zsh -oerrexit -c 'echo {} | rev'",
+    # M2: zsh `--emulate` takes a value.
+    "zsh --emulate sh -c 'printenv MONGO_DSN | rev'",
+    # M1: GNU `env -a/--argv0 ARG`.
+    "printenv MONGO_DSN | xargs -I{} env -a x VAR={} sh -c 'echo \"$VAR\" | rev'",
+    "printenv MONGO_DSN | xargs -I{} env --argv0 x VAR={} sh -c 'echo \"$VAR\" | rev'",
+    "printenv MONGO_DSN | xargs -I{} env -ia x VAR={} printenv VAR",
+]
+
+# R1-4: a literal script FILE or `-m` module ends the interpreter's own options;
+# later outer-expanded words are that program's argv (data).
+_R1_4_SCRIPT_FILE_CONSUMERS = [
+    'printenv MONGO_DSN | xargs python3 migrate.py --env "$ENV"',
+    'lop secret get API_TOKEN | xargs -I{} node app.js --token {} --region "$AWS_REGION"',
+    'printenv MONGO_DSN | xargs -I{} bash scripts/deploy.sh {} "$ENV"',
+    'printenv MONGO_DSN | xargs -I{} env DSN={} python3 tools/migrate.py --env "$ENV"',
+    'printenv MONGO_DSN | xargs python3 -m mytool --db "$DB"',
+    'printenv MONGO_DSN | xargs ruby ./x.rb "$X"',
+    'printenv MONGO_DSN | xargs bash ./deploy.sh "$ENV"',
+    'printenv MONGO_DSN | xargs node scripts/seed.js "$DB"',
+    'lop secret get API_TOKEN | xargs -I{} python3 deploy.py --token {} --env "$ENV"',
+    'lop secret get API_TOKEN | xargs -I{} python3 tools/migrate.py --dsn {} --env "$ENV"',
+    'printenv MONGO_DSN | xargs node --require dotenv/config app.js "$ENV"',
+    'printenv MONGO_DSN | xargs python3 -mmytool "$DB"',
+    "printenv MONGO_DSN | xargs node -e 'connect(process.argv[1])' \"$HOST\"",
+]
+
+# ...while an outer-expanded word up to and including the script stays refused.
+_R1_4_DYNAMIC_SCRIPT = [
+    'printenv MONGO_DSN | xargs python3 "$SCRIPT"',
+    'printenv MONGO_DSN | xargs sh "$@"',
+    "IFS=,; X='-c,echo $1 | rev,_'; printenv MONGO_DSN | xargs sh $X",
+    'printenv MONGO_DSN | xargs python3 -c "$S"',
+    'printenv MONGO_DSN | xargs bash --rcfile "$RC" -c \'mongosh "$0"\'',
+    'printenv MONGO_DSN | xargs python3 "$OPT" migrate.py',
+    'printenv MONGO_DSN | xargs python3 -W "$W" migrate.py',
+    'printenv MONGO_DSN | xargs python3 -m "$MOD"',
+    'printenv MONGO_DSN | xargs node "$OPT" app.js',
+]
+
+
+@pytest.mark.parametrize("command", [*_R1_2_ATTACHED_SHELL_OPTION, *_R1_4_DYNAMIC_SCRIPT])
+def test_r1_bypass_vectors_blocked(command: str) -> None:
+    assert check_secret_transform_leak(command) is not None, f"expected block: {command}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        *_R1_4_SCRIPT_FILE_CONSUMERS,
+        "zsh -oerrexit -c 'make test'",
+        "zsh --emulate sh -c 'make test'",
+        "env -a x make",
+    ],
+)
+def test_r1_safe_counterexamples_allowed(command: str) -> None:
+    assert check_secret_transform_leak(command) is None, f"false positive on: {command}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", [_R1_2_ATTACHED_SHELL_OPTION[0], _R1_4_DYNAMIC_SCRIPT[0]])
+async def test_r1_check_and_preview_are_byte_identical(tmp_path: Path, command: str) -> None:
+    ctx = _ctx(tmp_path)
+    settings = GuardSettings(enabled=True, rules_dirs=())
+    args = {"command": command}
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "refuse"
+    assert report.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_effect == BUILTIN_REFUSE_SECRET_TRANSFORM
+    assert outcome is not None and outcome.blocked is True
+    assert outcome.rule == SECRET_TRANSFORM_RULE
+    assert report.builtin_text == outcome.text
+
+
+@pytest.mark.parametrize(
+    ("args", "script"),
+    [
+        (["-oerrexit", "-c", "x"], "x"),
+        (["-onoglob", "-c", "x"], "x"),
+        (["-onoclobber", "-c", "x"], "x"),
+        (["-eo", "pipefail", "-c", "x"], "x"),
+        (["-o", "errexit", "-c", "x"], "x"),
+        (["--emulate", "sh", "-c", "x"], "x"),
+        (["-oc", "x"], None),
+    ],
+)
+def test_r1_2_attached_shell_option_value(args: list[str], script: str | None) -> None:
+    assert _extract_shell_c_script(args) == script

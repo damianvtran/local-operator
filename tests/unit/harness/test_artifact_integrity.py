@@ -2722,3 +2722,83 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
             final_text="Done.",
             has_other_primary_xlsx=False,
         ), f"Standalone scratch workbook {rel_scratch} should be exempted"
+
+
+def test_credential_leaks_release_quoted_multiword_auth_values() -> None:
+    """Field case 2026-12-17: the shared ``npmrc-auth-token`` guard releases a quoted,
+    multi-word ``*_AUTH`` value (a Cloud Logging filter in a runbook) and nothing else."""
+    dq, sq = '"', "'"
+    field_filter = (
+        "resource.type="
+        + dq
+        + "service_account"
+        + dq
+        + " AND protoPayload.methodName="
+        + dq
+        + "GenerateAccessToken"
+        + dq
+        + " AND protoPayload.authenticationInfo.principalEmail="
+        + dq
+        + "sa@proj.iam.gserviceaccount.com"
+        + dq
+    )
+    field = "GAT" + "_AUTH=" + sq + field_filter + sq
+    assert check_text_for_credential_leaks("docs/runbook.md", f"# Runbook\n\n{field}\n") == []
+
+    b64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+    npm_token = "npm" + "_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+    for risky in (
+        "FOO" + "_AUTH=" + sq + b64 + sq,
+        "FOO" + "_AUTH=" + dq + "dG9rZW4xMjM0 NTY3ODkw",
+        "_auth" + "=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "//registry.npmjs.org/:" + "_authToken=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "FOO" + "_AUTH=" + sq + npm_token + " x" + sq,
+    ):
+        findings = check_text_for_credential_leaks("docs/runbook.md", f"{risky}\n")
+        assert findings, risky
+        assert all(b64 not in f.message and npm_token not in f.message for f in findings)
+
+
+# Round-1 review on PR #5399 (R1-1): credential-shaped `*_AUTH` values whose
+# secret sits in the 2nd/3rd word or an inner pair must stay blocked. Every
+# token is built by concatenation so this file never carries a credential shape.
+_R11_TOK = "Zq7" + "Lm2Xp9Rt4Vb8Nc1Kd6Hs3Jw5Fy0Ga" + "Ue4TiOo9Pq"
+_R11_UUID = "3f2b9c1e" + "-4d5a-4b6c-9e8f-" + "1a2b3c4d5e6f"
+_R11_B64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+_R11_SHORT_B64 = "dXNlcjpwYXNz" + "=="
+_R11_HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
+_R11_SID = "AC" + _R11_HEX[::-1]
+_R11_PW = "hunter2" + "Pass9"
+_R11_CREDENTIAL_LINES = (
+    "API" + "_AUTH" + '="Bearer ' + _R11_TOK + '"',
+    "SPLUNK" + "_AUTH" + '="Splunk ' + _R11_UUID + '"',
+    "SF" + "_AUTH" + '="OAuth ' + _R11_TOK + '"',
+    "export SERVICE" + "_AUTH" + '="Basic ' + _R11_B64 + '"',
+    "NPM" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "NPM_CONFIG_" + "_AUTH" + '="' + _R11_SHORT_B64 + ' x"',
+    "export NPM" + "_AUTH" + "='" + _R11_B64 + " # rotated'",
+    "HDR" + "_AUTH" + '="Authorization: Bearer ' + _R11_TOK + '"',
+    "PROXY" + "_AUTH" + '="Proxy-Authorization: Basic ' + _R11_B64 + '"',
+    "AZ" + "_AUTH" + '="SharedKey acct:' + _R11_TOK + '"',
+    "REDIS" + "_AUTH" + '="default ' + _R11_PW + '"',
+    "TWILIO" + "_AUTH" + '="' + _R11_SID + " " + _R11_HEX + '"',
+    "GIT" + "_AUTH" + '="x-access-token ' + _R11_TOK + '"',
+    "FOO" + "_AUTH" + '="' + _R11_TOK + " " + _R11_TOK + '"',
+    "DB" + "_AUTH" + '="--password ' + _R11_PW + '"',
+    "FOO" + "_AUTH" + '="' + _R11_HEX + ' prod"',
+    "PG" + "_AUTH" + '="host=db user=app password=' + _R11_PW + '"',
+    "KAFKA" + "_AUTH" + '=\'PlainLoginModule required username="app" password="' + _R11_PW + "\";'",
+    "DOCKER"
+    + "_AUTH"
+    + '=\'{"auths": {"registry.example.com": {"auth": "'
+    + _R11_SHORT_B64
+    + "\"}}}'",
+    "FOO" + "_AUTHTOKEN" + '="' + _R11_B64 + ' x"',
+    "BASIC" + "_AUTH" + '="admin ' + _R11_PW + '"',
+)
+
+
+def test_r1_1_credential_shaped_auth_values_stay_blocked_in_artifacts() -> None:
+    for line in _R11_CREDENTIAL_LINES:
+        findings = check_text_for_credential_leaks("scripts/env.sh", f"{line}\n")
+        assert findings, line

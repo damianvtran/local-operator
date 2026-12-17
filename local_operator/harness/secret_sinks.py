@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import ast
 import re
+import string
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -1276,6 +1277,10 @@ def _read_parens(text: str, open_index: int) -> tuple[str, int]:
         if ch == "\\":
             i += 2
             continue
+        if text.startswith("$'", i):
+            # `\'` inside ANSI-C quoting does not close it (see `_read_ansi_c`).
+            _decoded, i = _read_ansi_c(text, i)
+            continue
         if ch == "'":
             end = text.find("'", i + 1)
             if end < 0:
@@ -1318,6 +1323,85 @@ def _read_substitution(text: str, start: int) -> tuple[str, int]:
     """Read ``$( … )`` at ``start``; return ``(inner, index after ')')``."""
     assert text[start : start + 2] == "$("
     return _read_parens(text, start + 1)
+
+
+#: Single-character escapes of bash ANSI-C quoting (``$'…'``).
+_ANSI_C_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+_OCTAL_DIGITS = frozenset(string.octdigits)
+_HEX_DIGITS = frozenset(string.hexdigits)
+
+
+def _read_ansi_c(text: str, start: int) -> tuple[str, int]:
+    """Read bash ANSI-C quoting ``$'…'`` at ``start``; return ``(decoded, end)``.
+
+    ``sh -c $'printenv X | rev'`` runs the DECODED text, so it is decoded here
+    the way bash does (``\\n``, ``\\t``, ``\\xHH``, ``\\nnn`` octal,
+    ``\\uHHHH``/``\\UHHHHHHHH``, ``\\cX``, ``\\'``, ``\\\\``; an unknown escape
+    stays as written) into one literal piece. Lexing it as ``$`` plus a plain
+    single-quoted string left the escapes undecoded and turned ``\\'`` into an
+    early close quote, so the guard analysed a different script than the shell
+    ran (round-2 review on PR #5394, comment 7793053089). An unterminated string
+    is a lex fault, as it is a syntax error to bash.
+    """
+    assert text.startswith("$'", start)
+    out: list[str] = []
+    i = start + 2
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            return "".join(out), i + 1
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        esc = text[i + 1]
+        if esc in _ANSI_C_SIMPLE_ESCAPES:
+            out.append(_ANSI_C_SIMPLE_ESCAPES[esc])
+            i += 2
+            continue
+        if esc in _OCTAL_DIGITS:
+            j = i + 1
+            while j < n and j < i + 4 and text[j] in _OCTAL_DIGITS:
+                j += 1
+            out.append(chr(int(text[i + 1 : j], 8) & 0xFF))
+            i = j
+            continue
+        if esc in ("x", "u", "U"):
+            width = {"x": 2, "u": 4, "U": 8}[esc]
+            j = i + 2
+            while j < n and j < i + 2 + width and text[j] in _HEX_DIGITS:
+                j += 1
+            code = int(text[i + 2 : j], 16) if j > i + 2 else -1
+            if 0 <= code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+                out.append(chr(code))
+                i = j
+                continue
+            # No digits or no such code point: keep the escape as written.
+            out.append(text[i:j] if j > i + 2 else text[i : i + 2])
+            i = j if j > i + 2 else i + 2
+            continue
+        if esc == "c" and i + 2 < n and text[i + 2] != "'":
+            out.append(chr(ord(text[i + 2]) & 0x1F))
+            i += 3
+            continue
+        out.append(text[i : i + 2])
+        i += 2
+    raise _LexFault("unterminated ANSI-C $'...' quote", start)
 
 
 def _read_backtick(text: str, start: int) -> tuple[str, int]:
@@ -1409,6 +1493,13 @@ def _read_word(text: str, start: int) -> tuple[_Word, int]:
             flush()
             pieces.append(_Piece(text[i + 1], "literal", (i, i + 2)))
             i += 2
+            buf_start = i
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            flush()
+            decoded, end = _read_ansi_c(text, i)
+            pieces.append(_Piece(decoded, "literal", (i, end)))
+            i = end
             buf_start = i
             continue
         if ch == "'":
@@ -4503,6 +4594,28 @@ class _ShellAnalyzer:
             self._interpreter(stage, command, flow_in, stdin, span, name, depth)
             return _Flow(value=flow_in.value, path=flow_in.path, name=name, span=span)
 
+        # -- `eval` of a program that does not parse ---------------------------
+        # Same fail-closed rule as an unparseable `sh -c` program (R1-3 on PR
+        # #5399): the shell runs the lines before the fault. Before ANSI-C
+        # decoding, `eval $'… \'…'` faulted the WHOLE command and was refused as
+        # unresolved; it now lexes, so the program's own parse is checked here.
+        # (Analysing an `eval` program that DOES parse is out of this fix's scope.)
+        if command == "eval" and len(words) > 1:
+            program = " ".join(self._word_text(word) for word in words[1:])
+            try:
+                _tokenize_shell(program)
+            except _LexFault:
+                if _RAW_SOURCE_RE.search(program):
+                    self._add(
+                        "shell.unresolved-source-region",
+                        words[1].span,
+                        "?",
+                        reason=(
+                            "the eval program does not parse, yet the shell runs the lines "
+                            "before the fault, and it names a secret source"
+                        ),
+                    )
+
         # -- a copy or a rename carries the debt to the new path --------------
         # `cp f g` does not print anything, but the copy is now readable under a
         # name nothing else in this command would recognise — following it is the
@@ -4751,6 +4864,23 @@ class _ShellAnalyzer:
             inner._analyze(literal, contained=False, depth=depth + 1)
             inner._after_walk()
         except _LexFault:
+            # The inner shell still runs every line before the one that fails to
+            # parse (`sh -c $'lop secret get X | rev\necho \''` prints the value,
+            # then reports the syntax error), so an unparseable program that
+            # names a source cannot be judged safe. Round-1 review on PR #5399
+            # (R1-3): decoding ANSI-C quoting made this reachable; the plain
+            # quoted form (`sh -c "lop secret get X | rev
+            # echo '"`) was already a gap.
+            if _RAW_SOURCE_RE.search(literal):
+                self._add(
+                    "shell.unresolved-source-region",
+                    inline.span,
+                    "?",
+                    reason=(
+                        "the inline program does not parse, yet the shell runs the lines "
+                        "before the fault, and it names a secret source"
+                    ),
+                )
             return
         self.saw_transformer = self.saw_transformer or inner.saw_transformer
         if inner.findings:

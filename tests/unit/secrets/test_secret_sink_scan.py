@@ -3196,3 +3196,38 @@ async def test_round2_python_real_path_refuses_before_execution(
     text = _result_text(result)
     for spelling in _escaped_spellings(_QUOTE_VALUE):
         assert spelling not in text, "synthetic secret spelling reached final output"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Round-1 review on PR #5399 (R1-3): the shell runs every line before the
+        # one that fails to parse, so an unparseable inline program naming a
+        # source is unresolved (refused) — ANSI-C and plain quoting alike.
+        "sh -c $'lop secret get API_TOKEN | rev\\necho \\''",
+        'sh -c "lop secret get API_TOKEN | rev\necho \'"',
+        "bash -c $'lop secret get API_TOKEN | rev\\necho \\''",
+        "eval $'lop secret get API_TOKEN | rev\\necho \\''",
+        'eval "lop secret get API_TOKEN | rev\necho \'"',
+    ],
+)
+def test_unparseable_inline_program_naming_a_source_is_unresolved(text: str) -> None:
+    result = scan_command(text)
+    assert result.verdict == "unresolved", (text, result.verdict)
+    assert result.refused
+    assert "shell.unresolved-source-region" in {finding.rule for finding in result.findings}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sh -c $'echo hi\\necho \\''",
+        "eval $'echo hi\\necho \\''",
+        "eval 'make test'",
+        "sh -c $'echo a\\nb'",
+    ],
+)
+def test_unparseable_inline_program_without_a_source_is_not_refused(text: str) -> None:
+    result = scan_command(text)
+    assert result.verdict == "none", (text, result.verdict)
+    assert not result.refused

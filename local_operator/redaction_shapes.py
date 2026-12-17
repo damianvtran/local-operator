@@ -3201,9 +3201,130 @@ def is_program_auth_lookup(match: Match[str]) -> bool:
     return not _auth_lookup_key_looks_like_secret_literal(lookup.group("key"))
 
 
+#: HTTP ``Authorization`` schemes. A ``Basic <base64>`` or ``Bearer <token>`` value
+#: is quoted and has whitespace, yet its SECOND word is the credential, so a
+#: scheme-led value is never released by :func:`is_quoted_multiword_auth_value`.
+_HTTP_AUTH_SCHEMES = frozenset(
+    {"basic", "bearer", "token", "digest", "bot", "negotiate", "ntlm", "apikey", "hoba"}
+)
+#: Splits a quoted ``*_AUTH`` value into the tokens judged one by one: whitespace,
+#: the ``=``/``:`` of ``key=value``/``key: value`` pairs, ``,``/``;``, quotes,
+#: braces, brackets and parentheses (round-1 review on PR #5399, R1-1: the
+#: credential is usually the 2nd or 3rd word, or the value of an inner pair).
+_AUTH_VALUE_SPLIT_RE = re.compile(r"[\s=:,;'\"`{}\[\]()<>]+")
+#: Inner quoted strings are ALSO judged whole, so base64 padding survives
+#: (``{"auth":"dXNl…=="}``) where the ``=`` split would cut it off.
+_AUTH_VALUE_INNER_QUOTED_RE = re.compile(r"\"([^\"\s]+)\"|'([^'\s]+)'")
+#: An opaque run (base64/base64url/hex/random token) of 20+ characters.
+_AUTH_VALUE_OPAQUE_RE = re.compile(r"[A-Za-z0-9+/_\-]{20,}={0,2}")
+#: Padded base64 of any length (``dXNlcjpwYXNz==`` is a short ``user:pass``).
+_AUTH_VALUE_PADDED_B64_RE = re.compile(r"[A-Za-z0-9+/]{4,}={1,2}")
+_AUTH_VALUE_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+#: A separator-free run mixing letters and digits (``hunter2pass``). Runs split
+#: by ``-``/``.``/``_`` (``acme-prod-123456``, ISO timestamps) are not one run.
+_AUTH_VALUE_MIXED_RUN_RE = re.compile(
+    r"(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{8,}"
+)
+#: A dotted field path (``protoPayload.authenticationInfo.principalEmail``): each
+#: segment is judged on its own, as a long camelCase path otherwise reads as a
+#: high-entropy mixed-case literal.
+_AUTH_VALUE_FIELD_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
+#: Service-account principals appear in exactly these audit-log filters.
+_AUTH_VALUE_SA_EMAIL_RE = re.compile(r"[\w.-]+@[\w.-]+\.iam\.gserviceaccount\.com")
+#: Words that make a value read as prose or a query rather than a credential pair.
+_AUTH_VALUE_PLAIN_WORD_RE = re.compile(r"[a-z]+(?:[A-Z][a-z]+)*|[A-Z][a-z]+(?:[A-Z][a-z]+)*")
+_AUTH_VALUE_QUERY_OPERATORS = frozenset({"AND", "OR", "NOT"})
+
+
+def _auth_value_token_is_credential(token: str) -> bool:
+    """Whether one token of a quoted ``*_AUTH`` value looks like a credential."""
+    if _AUTH_VALUE_SA_EMAIL_RE.fullmatch(token):
+        return False
+    if _AUTH_VALUE_FIELD_PATH_RE.fullmatch(token):
+        return any(_auth_value_token_is_credential(part) for part in token.split("."))
+    return bool(
+        _AUTH_LOOKUP_STRONG_PREFIX_RE.match(token)
+        or is_vendor_prefixed_token(token)
+        or _AUTH_VALUE_UUID_RE.fullmatch(token)
+        or _AUTH_VALUE_OPAQUE_RE.fullmatch(token)
+        or _AUTH_VALUE_PADDED_B64_RE.fullmatch(token)
+        or _AUTH_VALUE_MIXED_RUN_RE.search(token)
+        or _auth_lookup_key_looks_like_secret_literal(token)
+    )
+
+
+def is_quoted_multiword_auth_value(match: Match[str]) -> bool:
+    """Whether an ``npmrc-auth-token`` match is a quoted multi-word ``*_AUTH`` value.
+
+    Field case 2026-12-17 (session 3d8c6adca31b, guard 0.126.5): a runbook line
+    assigning ``GAT_AUTH`` a single-quoted Cloud Logging filter
+    (``resource.type="service_account" AND protoPayload.methodName=…``)
+    was refused by ``pre-push-secret-leak`` and masked by redaction. npm's
+    ``_auth``/``_authToken`` value is base64 or an opaque token and never holds
+    whitespace, so a match is released only when ALL hold:
+
+    - a SUFFIX of a longer identifier (``FOO_AUTH=``), never the bare ``_auth=``
+      or registry-scoped ``//host/:_authToken=`` npm spellings, and never an npm
+      config identifier (``NPM_AUTH``, ``NPM_CONFIG__AUTH``);
+    - the value opens with a quote that closes on the SAME line;
+    - the quoted text holds at least two whitespace-separated words, the first
+      not an HTTP auth scheme (``Bearer``/``Basic``/…);
+    - NO token (split on whitespace, ``=``, ``:``, ``,``, quotes, braces and
+      brackets) is credential-shaped, i.e. a strong-prefix or vendor token, UUID,
+      20+ character opaque run, padded base64, a letter+digit run, or anything
+      :func:`_auth_lookup_key_looks_like_secret_literal` flags;
+    - at least one token is a plain word or a query operator (``AND``/``OR``/
+      ``NOT``, or an ``=`` comparison).
+
+    Round-1 review on PR #5399 (R1-1) measured 21 credential lines released by
+    the first, word-shape-only version (``"Splunk <uuid>"``, ``"default <pw>"``,
+    ``"host=db password=<tok>"``, docker ``auths`` JSON, ...); every token is now
+    judged, so the credential in the 2nd or 3rd position keeps the line blocked.
+    Shared by redaction, ``guardrails.git_secrets`` and
+    ``harness.artifact_integrity`` through the shape's guard.
+    """
+    text = match.string
+    start = match.start()
+    if not start or not (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return False
+    ident_start = start
+    while ident_start > 0 and (text[ident_start - 1].isalnum() or text[ident_start - 1] == "_"):
+        ident_start -= 1
+    if "npm" in text[ident_start:start].lower():
+        return False
+    value_start = match.start(2)
+    quote = text[value_start]
+    if quote not in ("'", '"'):
+        return False
+    close = text.find(quote, value_start + 1)
+    line_ends = [
+        pos for pos in (text.find("\n", value_start), text.find("\r", value_start)) if pos >= 0
+    ]
+    if close < 0 or (line_ends and close > min(line_ends)):
+        return False
+    content = text[value_start + 1 : close]
+    words = content.split()
+    if len(words) < 2:
+        return False
+    if words[0].strip("\"'`()[]{}<>,;:=").lower() in _HTTP_AUTH_SCHEMES:
+        return False
+    if is_vendor_prefixed_token(content):
+        return False
+    tokens = [token for token in _AUTH_VALUE_SPLIT_RE.split(content) if token]
+    quoted = [a or b for a, b in _AUTH_VALUE_INNER_QUOTED_RE.findall(content)]
+    if any(_auth_value_token_is_credential(token) for token in (*tokens, *quoted)):
+        return False
+    return "=" in content or any(
+        token in _AUTH_VALUE_QUERY_OPERATORS or _AUTH_VALUE_PLAIN_WORD_RE.fullmatch(token)
+        for token in tokens
+    )
+
+
 def _npmrc_auth_token_guard(match: Match[str]) -> bool:
-    """Keep real ``.npmrc`` auth tokens masked; release benign program lookups."""
-    return not is_program_auth_lookup(match)
+    """Keep real ``.npmrc`` auth tokens masked; release program lookups and prose values."""
+    return not (is_program_auth_lookup(match) or is_quoted_multiword_auth_value(match))
 
 
 #: The assignment scanner reads a colon inside a raw workflow check as a binding
