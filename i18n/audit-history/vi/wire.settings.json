@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.settings",
-  "history_sha256": "41cef17110e1edaa3d632b83270f3f29d6529e1b9de84b3c97efabc6435c4e10",
+  "history_sha256": "d2a3d56fdc0d81a4342afe0079f31c39f4bbe8e3cdb396ff01e3ec186cfe0ae4",
   "entries": [
     {
       "locale": "vi",
@@ -7849,6 +7849,37 @@
         "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51"
       },
       "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): Mặc định 1 & idiomatic 'bản ghi cũ được nén tự động' (88c), glossary bản ghi/phiên, precomposed NFC clean, no Cf controls."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.settings",
+      "source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "94c0670c53a77264d8b0f4d5c56af7c5406e6b80296558a1401dc499bb875893",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77 or merge 56e18c633e7d)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "contribution_key_count": 1,
+      "references": {
+        "base": "56e18c633e7dcde8b94d7ed6736bdbe307c8477e",
+        "prior_passed_source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+        "prior_passed_target_sha256": "b295e3325f1ba8b46f3123c4886777eac82780ee2146a33a871f691b86839c9d",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51"
+      },
+      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads after merging origin/main (PR #5416) at 56e18c633e: 1 changed key vs origin/main wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('Số giờ rảnh trước khi xóa: 2 đến 720 (30 ngày). Mặc định 24.'). Preserves NFC orthography ('xóa'), Latin digits, no Cf controls, 60 cells (unchanged). All other keys (including PR #5416's 2 keys) byte-identical to origin/main's passed target. Independent i18n-auditor pass required before regenerating shipped.json."
     }
   ]
 }

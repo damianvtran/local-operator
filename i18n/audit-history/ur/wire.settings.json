@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.settings",
-  "history_sha256": "4880df8821f4926e3a50839775c4dad43560b39d66ea3c2cc77680857b12ee5f",
+  "history_sha256": "427ef2e8376a2e9b24e55ef565c93d0ade43707b18534f8945cdda5529fc5437",
   "entries": [
     {
       "locale": "ur",
@@ -8063,6 +8063,37 @@
         "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
       },
       "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): ڈیفالٹ 1 & corpus-aligned 'خودکار کمپریس ہوتے ہیں' (109c), Latin digits, Urdu ؛/۔, glossary ٹرانسکرپٹ/سیشن, logical RTL order, zero Cf controls, display_tr RLI/PDI clean."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.settings",
+      "source_sha256": "33e35a016b282d200cccd6fe15837769107aa8a9721895cf4881d77c2c2012b6",
+      "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
+      "target_sha256": "f5ef7ecdfe7e0706da7b4c806dd5e505c4e202a26f47cab3dd252b9f54b33f5e",
+      "translator": {
+        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77 or merge 56e18c633e7d)",
+        "model": null,
+        "date": "2026-12-17",
+        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "contribution_keys": [
+        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      ],
+      "contribution_key_count": 1,
+      "references": {
+        "base": "56e18c633e7dcde8b94d7ed6736bdbe307c8477e",
+        "prior_passed_source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
+        "prior_passed_target_sha256": "fdefdeab0c041803ce0fdff45fa75907841e0bc1656a768478ff21e9ee14fb82",
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
+      },
+      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads after merging origin/main (PR #5416) at 56e18c633e: 1 changed key vs origin/main wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('حذف سے پہلے بے کار گھنٹے: 2 تا 720 (30 دن)۔ ڈیفالٹ 24۔'). Preserves Urdu full stops (U+06D4), Latin digits, NFC, no manual bidi/Cf controls, 54 cells (unchanged). All other keys (including PR #5416's 2 keys) byte-identical to origin/main's passed target. Independent i18n-auditor pass required before regenerating shipped.json."
     }
   ]
 }
