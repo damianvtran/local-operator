@@ -123,6 +123,13 @@ _CROSSING_DISCONNECT_ORG = re.compile(
     rf"(?i:(?:please )?crossing disconnect org) (.+) (?i:from) ({_CONV_ID})"
 )
 _CROSSING_DISCONNECT_SELF = re.compile(rf"(?i:(?:please )?crossing disconnect) ({_CONV_ID}) (.+)")
+# Separate syntaxes: a display name can itself look like a tenant ID. The '#'
+# uniquely delimits the two names; neither can swallow the other one's target.
+_CREDENTIAL_POLICY = re.compile(
+    r"(?ai:(?:please )?set (inbound|outbound) credential sharing with )"
+    rf"(?:(?ai:tenant) ({_TENANT_ID}) (?ai:in) ({_CONV_ID})|([^#]+) (?ai:in) #([^#]+))"
+    r" (?ai:to (off|use|export))\.?"
+)
 
 
 def _command(text: str) -> tuple[str, ...] | None:
@@ -160,6 +167,16 @@ def _command(text: str) -> tuple[str, ...] | None:
         return ("crossing_disconnect_org", match[2], match[1].strip(), "")
     if (match := _CROSSING_DISCONNECT_SELF.fullmatch(normalized)) is not None:
         return ("crossing_disconnect_self", match[1], match[2])
+    if (match := _CREDENTIAL_POLICY.fullmatch(normalized)) is not None:
+        return (
+            "crossing_update_credential_policy",
+            match[1].lower(),
+            match[2] or "",
+            match[3] or "",
+            match[4] or "",
+            match[5] or "",
+            match[6].lower(),
+        )
     return None
 
 

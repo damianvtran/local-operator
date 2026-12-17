@@ -8442,6 +8442,7 @@ class Session:
         self._computer_worker: Any = None
         self._computer_host_advertisable = self._computer_tool_advertisable()
         self._merge_capability_tools()
+        self._reconcile_bridge_tool()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
         synced = self._filter_declared(self._tools)
@@ -21075,6 +21076,9 @@ class Session:
         latch decides.
         """
         if self._published_tools is None:
+            # Boot admission may have learned the hub capability AFTER the
+            # factory built the session. Never change a published turn's prefix.
+            self._reconcile_bridge_tool()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -26501,6 +26505,40 @@ class Session:
         if not self._session_is_listed():
             return None
         return self._notify_inbox
+
+    def _reconcile_bridge_tool(self) -> None:
+        """Bind only an already-held Bridge to the owner host, then follow status.
+
+        The factory's warm context has no owner-turn witness. Both the schema
+        and executor capture that audience, so update them together through the
+        same declaration and op filters. A runtime is not itself a tool grant.
+        """
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or not self._owner_prompt_consent
+            or self._parent_session_ref is not None
+            or self._parent_session_id
+            or self._job_id is not None
+            or self._side_conversation
+            or getattr(runtime, "session_id", None) != self._session_id
+        ):
+            return
+        from local_operator.team_bridge.tool import bridge_needs_owner_binding
+
+        held = next((tool for tool in self._tools if tool.name == "bridge"), None)
+        if held is None or not bridge_needs_owner_binding(held, runtime):
+            return
+        # A resumed child may no longer have a live parent. Use the same
+        # durable provenance as the witness, including for policy reads.
+        from local_operator.guardrails.provenance import session_lineage
+
+        try:
+            _, owner = session_lineage(self._session_id, state_root=self._config_dir, strict=True)
+        except (OSError, ValueError):
+            return
+        if owner:
+            self._merge_capability_tools(("bridge",))
 
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.
