@@ -6776,7 +6776,7 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # before this call would leave CPython's action in place and the sensor
     # discarded. Armed here, the sensor sits on top of whichever one the present
     # platform installed, reads the sender out of the kernel's ``siginfo_t`` on
-    # the first delivery, restores that same action and re-raises — so the
+    # the first delivery and chains to the same C action without taking the GIL — so the
     # `_on_signal` path above runs unchanged, and the ``signal_receipt`` it writes
     # can finally name who sent the signal instead of saying ``unavailable``.
     # That gap is what made the 2026-10-30 21:57 fleet stop unfalsifiable: twelve

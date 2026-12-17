@@ -59,6 +59,9 @@ BUNDLE_DEST = Path("local_operator") / "operator" / "macos" / "lop-keyagent.app"
 LAUNCHER_DEST = Path("local_operator") / "operator" / "macos" / "Local Operator.lopruntime"
 LAUNCHER_EXECUTABLE = "Local Operator"
 
+# No Python ABI: this is a plain C library loaded by absolute path, not imported.
+SENSOR_DEST = "local_operator/_siginfo_native.so"
+
 #: The tag the macOS wheel carries. ``macosx_11_0`` matches Info.plist's
 #: ``LSMinimumSystemVersion``; ``universal2`` is what ``-arch arm64 -arch x86_64``
 #: produces, and both must agree with the binary or an Intel Mac installs a wheel it
@@ -162,7 +165,9 @@ def _retagged(metadata: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def retag(wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None) -> Path:
+def retag(
+    wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None, sensor: Path | None = None
+) -> Path:
     """Write the macOS wheel into ``out_dir`` and return its path.
 
     The pure wheel is read and never modified: both dists are published for the same
@@ -177,6 +182,8 @@ def retag(wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None) -
     injected = _app_entries(app)
     if launcher is not None:
         injected.update(_launcher_entries(launcher))
+    if sensor is not None:
+        injected[SENSOR_DEST] = (sensor.read_bytes(), _REGULAR)
 
     with zipfile.ZipFile(wheel) as src:
         names = src.namelist()
@@ -188,6 +195,8 @@ def retag(wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None) -
             raise SystemExit(f"{wheel.name} already contains the key agent bundle")
         if any(n.startswith(f"{LAUNCHER_DEST}/") for n in names):
             raise SystemExit(f"{wheel.name} already contains the launcher bundle")
+        if SENSOR_DEST in names:
+            raise SystemExit(f"{wheel.name} already contains the signal sensor")
         written: dict[str, tuple[bytes, int]] = {}
         for info in src.infolist():
             if info.filename == record_name:
@@ -241,8 +250,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="the signed 'Local Operator.lopruntime' LaunchAgent launcher",
     )
+    parser.add_argument("--sensor", type=Path, help="the signed universal2 signal sensor")
     args = parser.parse_args(argv)
-    destination = retag(args.wheel, args.app, args.out_dir, launcher=args.launcher)
+    destination = retag(
+        args.wheel, args.app, args.out_dir, launcher=args.launcher, sensor=args.sensor
+    )
     print(destination)
     return 0
 

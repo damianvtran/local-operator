@@ -32,6 +32,8 @@ local-operator-extension.zip
 # a short-lived credential alongside the extension artifact.
 gha-creds-*.json
 *.egg-info/
+# Editable Darwin builds leave the optional signal sensor beside siginfo.py.
+/local_operator/_siginfo_native*.so
 .pytest_cache/
 .vscode/
 .coverage*
