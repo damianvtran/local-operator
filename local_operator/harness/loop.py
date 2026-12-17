@@ -234,6 +234,18 @@ class _SystemCacheLayout(TypedDict):
     system_stable_head_blocks: int
 
 
+class _InlineUiRequestLayout(TypedDict):
+    """``ChatRequest`` inline-UI kwargs splatted at the request site.
+
+    Same reason as ``_SystemCacheLayout``: every extra call expression there
+    adds flow nodes to ``_model_turn``, which sits at pyright's analysis
+    ceiling. Both fields are still resolved per call inside the builder.
+    """
+
+    inline_ui_hint: str | None
+    native_replay_floor: str | None
+
+
 class _ToolDone:
     """Sentinel pushed through the tool-event queue when one execution
     finishes. A dedicated class rather than a bare ``object()`` so the queue's
@@ -2677,6 +2689,15 @@ def _inline_ui_hint_for(config: LoopConfig, model: "ModelSpec") -> str | None:
     (bound into signed thinking on Anthropic) cannot tear from the request.
     """
     return config.get_inline_ui_hint(model) if config.get_inline_ui_hint else None
+
+
+def _native_replay_floor_for(config: LoopConfig) -> str | None:
+    """This call's inline-UI replay floor, read per call beside the hint.
+
+    ``get_native_replay_floor`` is optional on ``LoopConfig``; an embedder that
+    does not supply it replays native signed thinking as before (no floor).
+    """
+    return config.get_native_replay_floor() if config.get_native_replay_floor is not None else None
 
 
 def _provider_turn_start(
@@ -5796,6 +5817,16 @@ class AgentLoop:
             "system_stable_head_blocks": cls._host_system_stable_head_blocks(config),
         }
 
+    @classmethod
+    def _inline_ui_request_layout(
+        cls, config: LoopConfig, model: "ModelSpec"
+    ) -> _InlineUiRequestLayout:
+        """The ``ChatRequest`` inline-UI fields, both read per call."""
+        return {
+            "inline_ui_hint": _inline_ui_hint_for(config, model),
+            "native_replay_floor": _native_replay_floor_for(config),
+        }
+
     @staticmethod
     def _host_context_tokens_hint(config: LoopConfig) -> int | None:
         """The host's cross-turn context-size seed, or ``None`` when it has
@@ -6198,7 +6229,7 @@ class AgentLoop:
                 context_tokens_hint=context_tokens_hint,
                 preparation_ms=(time.monotonic() - preparing_at) * 1000,
                 same_route_retry=same_route_retry,
-                inline_ui_hint=_inline_ui_hint_for(config, model),
+                **self._inline_ui_request_layout(config, model),
             )
             request = self._arm_one_turn_secrets(context, request)
             secret_active = request.has_one_turn_secrets
