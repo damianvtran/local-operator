@@ -94,6 +94,7 @@ from ..client import (
     SCREENING_VERSION_V9,
     SCREENING_VERSION_V10,
     BridgeRefusal,
+    TeamBridgeClient,
     agent_file_reads_capability,
     screening_addressed_version,
     screening_file_grant_template_hashes,
@@ -109,6 +110,7 @@ from ..types import (
     parse_vault_item_pills,
     sender_class,
 )
+from . import transfer as inbox
 from .batch_screen import (
     allocation_for,
     came_from_void_batch,
@@ -861,6 +863,7 @@ def _screening_item(
     external_channel: bool = False,
     sender_tenant_id: str = "",
     sender_tenant_name: str = "",
+    transfer_binding: str | None = None,
 ) -> dict[str, Any]:
     """The H3 envelope for a conversation message.
 
@@ -915,6 +918,7 @@ def _screening_item(
         **({"routing_stated": True} if routing_stated else {}),
         **({"sender_class": "integration"} if sender_class == "integration" else {}),
         **({"edit_review": True} if edit_review else {}),
+        **({"transfer_binding": transfer_binding} if transfer_binding is not None else {}),
         **({"external_channel": True} if external_channel else {}),
         **({"sender_tenant_id": sender_tenant_id} if sender_tenant_id else {}),
         **({"sender_tenant_name": sender_tenant_name} if sender_tenant_name else {}),
@@ -1027,6 +1031,7 @@ class _Fetched:
     files: tuple[FileDescriptor, ...] | None = ()
     files_hash: str | None = None
     vault_items: tuple[VaultItemPill, ...] = ()
+    transfer: inbox.TransferRef | None = None
 
     @property
     def file_count(self) -> int:
@@ -1036,7 +1041,12 @@ class _Fetched:
     def body_only(self) -> bool:
         # An empty parsed set can still hide files when the classification
         # response supplies only a count. None is a malformed set, not empty.
-        return self.attachments == () and self.files == () and self.file_count == 0
+        return (
+            self.transfer is None
+            and self.attachments == ()
+            and self.files == ()
+            and self.file_count == 0
+        )
 
 
 async def _body_from_history(
@@ -1053,7 +1063,7 @@ async def _body_from_history(
     """
 
     message = await _target_message(client, ref, owner, access)
-    if message is None:
+    if message is None or "transfer" in message:
         return None
     if message.get("attachment_count") or message.get("attachments"):
         # An image message must be screened through the classification route
@@ -1100,6 +1110,11 @@ async def _fetch_body(
             endpoint_id=owner.endpoint_id,
             access=access,
             **({"pre_http_guard": guard} if guard is not None else {}),
+            **(
+                {"_connector_read": True, "expected_account_id": owner.account_id}
+                if isinstance(client, TeamBridgeClient)
+                else {}
+            ),
         )
     except BridgeRefusal as failure:
         if failure.http_status in (404, 405):
@@ -1132,6 +1147,13 @@ async def _fetch_body(
     # Classification metadata is never session display provenance, even when
     # a broken/malicious hub supplies it before recorded allow.
     fetched = dict(fetched)
+    transfer = None
+    if "transfer" in fetched:
+        transfer = inbox.classification(fetched, ref, owner)
+        # Never carry the sibling in display, card, coalescing or prompt data.
+        fetched.pop("transfer")
+        fetched.pop("sender_label", None)
+        fetched.pop("conversation_name", None)
     fetched.pop("agent_session", None)
     if isinstance(fetched.get("sender"), Mapping):
         fetched["sender"] = {k: v for k, v in fetched["sender"].items() if k != "agent_session"}
@@ -1148,6 +1170,7 @@ async def _fetch_body(
         files=parse_file_descriptors(fetched.get("files")),
         files_hash=served_files_hash if isinstance(served_files_hash, str) else None,
         vault_items=parse_vault_item_pills(fetched.get("vault_items")),
+        transfer=transfer,
     )
 
 
@@ -3562,6 +3585,7 @@ def _check_consumed_deliver(
     ref: ConversationFeedRef,
     fetched: _Fetched,
     sender: Mapping[str, Any],
+    transfer_binding: str | None = None,
 ) -> str | None:
     """None for a fresh decision; otherwise validate the exact committed signed tuple."""
     from .. import hold_release as hr
@@ -3605,6 +3629,7 @@ def _check_consumed_deliver(
         body=fetched.body,
         body_hash=fetched.body_hash,
         sender=sender,
+        transfer_binding=transfer_binding,
         **screening_routing(ref, fetched.display),
     )
     # The signed decision may predate a change in which sets were screenable.
@@ -4223,6 +4248,7 @@ async def handle_conversation_available(
     access: Any,
     settings: Any = None,
     wire: Any = None,
+    transfer_inbox: inbox.VerifiedTransferInbox | None = None,
 ) -> dict[str, Any]:
     """Screen one conversation message and deliver its card (or hold/skip).
 
@@ -4274,6 +4300,11 @@ async def handle_conversation_available(
     # Closed local identifiers: exception data never chooses a diagnostic stage.
     failure_phase = "setup"
     client: Any = None
+    delivery: inbox.TransferDelivery | None = None
+    transfer_binding: str | None = None
+    transfer_digest: str | None = None
+    transfer_envelope: str | None = None
+    transfer_admitted = False
 
     async def held(code: str) -> dict[str, Any]:
         """Publish "held" (best-effort), then return the hold outcome.
@@ -4294,7 +4325,10 @@ async def handle_conversation_available(
         and the hold still reports its own code.
         """
 
-        if client is not None:
+        # The relay fences the original on ANY published hold, including a
+        # transient one. Keep transfer retries in the local hold ledger: a PUT
+        # before a signed redrive would permanently block its classification.
+        if client is not None and transfer_digest is None:
             await _publish_held(client, owner, ref, code, access, guard=guard)
         return {"action": "hold", "message_id": message_id, "code": code}
 
@@ -4304,6 +4338,39 @@ async def handle_conversation_available(
             raise StoreRefused(code, "conversation producer fence")
         if store.designated_session_for(owner) != designation:
             raise StoreRefused("owner_changed", "conversation designation changed")
+        if isinstance(client, TeamBridgeClient) and access.account_id != owner.account_id:
+            raise StoreRefused("owner_changed", "conversation access changed")
+        if transfer_digest is not None:
+            inbox.require_source(client, owner, access, auth_store, transfer_inbox)
+
+    def transfer_receipt(verdict: str) -> None:
+        # No duck-typed screen result, bare empty-body receipt, or prior owner
+        # generation may cause either a POST or the host-only handoff.
+        guard()
+        proof = store.receipt_for_message(owner, message_id)
+        policy = store.current_screening_policy(owner)
+        if (
+            proof is None
+            or policy is None
+            or transfer_envelope is None
+            or proof.get("verdict") != verdict
+            or proof.get("body_sha256") != body_hash
+            or proof.get("envelope_digest") != transfer_envelope
+            or proof.get("creator_generation") != owner.enrollment_generation
+            or proof.get("policy_epoch") != policy["epoch"]
+        ):
+            raise StoreRefused("receipt_unavailable", "transfer receipt mismatch")
+
+    def allow_guard() -> None:
+        if delivery is not None:
+            transfer_receipt("allow")
+        else:
+            guard()
+
+    def transfer_fields() -> dict[str, str]:
+        if transfer_digest is None:
+            return {}
+        return {"transfer_digest": transfer_digest, "expected_account_id": owner.account_id}
 
     async def signed_history(fetched: _Fetched) -> tuple[Mapping[str, Any] | None, bool]:
         """An exact accepted row settles; an exact null permits only journaled POSTs."""
@@ -4372,7 +4439,7 @@ async def handle_conversation_available(
     def signed_post_guard(fetched: _Fetched) -> None:
         from .. import hold_release as hr
 
-        guard()
+        allow_guard()
         release = store.owner_release(owner, message_id)
         if (
             release is None
@@ -4401,6 +4468,8 @@ async def handle_conversation_available(
                 intent
             ):
                 return None
+            if intent.transfer_digest != transfer_digest:
+                return None  # an empty body cannot upgrade or shed a transfer
             if intent.phase == "fallback":
                 # Fallback is planned, not yet staged for dispatch. Its diagnostic
                 # cannot explain a body already visible before we reach this step.
@@ -4421,7 +4490,7 @@ async def handle_conversation_available(
                     raise StoreRefused("admission_unverified", "signed admit intent changed")
 
             try:
-                await client.conversation_admit(
+                response = await client.conversation_admit(
                     ref.conversation_id,
                     message_id,
                     verdict="allow",
@@ -4433,8 +4502,11 @@ async def handle_conversation_available(
                     template_sha256=intent.template_sha256,
                     access=access,
                     pre_http_guard=dispatch_guard,
+                    **transfer_fields(),
                     **observed,
                 )
+                if transfer_digest is not None and response.get("status") != "recorded":
+                    return None  # no acceptance inferred from an ambiguous 2xx
             except BridgeRefusal as refusal:
                 if files_hash is not None and (
                     refusal.http_status == 400
@@ -4482,6 +4554,26 @@ async def handle_conversation_available(
     ) -> dict[str, Any]:
         nonlocal terminal, failure_phase
         guard()
+        if delivery is not None:
+            # This lane owes no session a body. Do not route, wake, cache, or
+            # reserve anything for the model, including on signed recovery.
+            current, admitted = await inbox.read_delivery(
+                client, owner, access, ref, delivery.sender_account_id, delivery.transfer, guard
+            )
+            if transfer_inbox is None or not admitted or current != delivery:
+                raise StoreRefused("admission_unverified", "transfer not confirmed")
+            transfer_receipt("allow")
+            queued = transfer_inbox.enqueue(delivery)
+            if queued not in ("queued", "duplicate"):
+                raise StoreRefused("transfer_unavailable", "inbox did not confirm enqueue")
+            if metadata.owner_released:
+                await _settle_release(store, owner, config_dir, designation, message_id, "deliver")
+            terminal = True
+            return {
+                "action": "delivered" if queued == "queued" else "duplicate",
+                "message_id": message_id,
+                "detail": "transfer_metadata_queued",
+            }
         # Seed the local admitted screening context ring (v10) immediately after
         # confirmed hub ``verdict="allow"`` (never on hold/reject, never failing
         # delivery, and never downgrading a live ``source="turn"`` row).
@@ -4670,6 +4762,72 @@ async def handle_conversation_available(
             "screened_template_sha256": getattr(result, "rendered_template_sha256", None),
         }
 
+    async def recover_signed(
+        replay: str,
+        fetched: _Fetched,
+        metadata: ConversationCardMetadata,
+        sender: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Resume exactly the previously screened envelope, without a new draw."""
+        if replay not in ("verified", "verified_pending"):
+            return await held(replay)
+        if delivery is not None:
+            # A signed release is bound to this exact route via its envelope.
+            # Even a readable empty body is insufficient without the matching
+            # journal and an admitted transfer projection on this endpoint.
+            if transfer_admitted:
+                intent = journal(fetched)
+                if (
+                    intent is None
+                    or intent.phase not in ("staged", "accepted")
+                    or intent.transfer_digest != transfer_digest
+                ):
+                    raise StoreRefused("admission_unverified", "missing transfer intent")
+                if intent.phase == "staged":
+                    journal(fetched, before=intent, after=intent._replace(phase="accepted"))
+                return await finish_admitted(
+                    replace(metadata, owner_released=True),
+                    fetched.body,
+                    fetched.body_hash,
+                    fetched.body_hash,
+                    sender,
+                )
+            row, can_post = None, True
+        else:
+            row, can_post = await signed_history(fetched)
+        if row is not None:
+            replay_metadata = accepted_signed_history(fetched, metadata, row)
+        else:
+            intent = journal(fetched) if can_post and replay == "verified_pending" else None
+            if intent is None or intent.phase not in ("new", "staged", "fallback"):
+                return await held("admission_unverified")
+            signed_post_guard(fetched)
+            descriptors = fetched.attachments or ()
+            replay_metadata = replace(
+                metadata,
+                owner_released=True,
+                attachments=len(descriptors),
+                attachments_note=(
+                    _withheld_note(len(descriptors), "unverified") if descriptors else None
+                ),
+                files=len(fetched.files or ()) or fetched.file_count,
+            )
+            if intent == new_intent:
+                # A stop before staging may have interrupted the optional file
+                # draw. Resume the signed body, not a new attachment decision.
+                intent = (
+                    SignedAdmissionIntent("staged", transfer_digest=transfer_digest)
+                    if transfer_digest is not None
+                    else body_only_intent("staged", replay_metadata.files, "no_grant")
+                )
+                journal(fetched, before=new_intent, after=intent)
+            replay_metadata = await send_signed(fetched, replay_metadata, intent)
+            if replay_metadata is None:
+                return await held("admission_unverified")
+        return await finish_admitted(
+            replay_metadata, fetched.body, fetched.body_hash, fetched.body_hash, sender
+        )
+
     try:
         fence_code = _producer_fence(store, owner, access, settings)
         if fence_code:
@@ -4696,7 +4854,14 @@ async def handle_conversation_available(
         # The iteration's batch pass may already hold this message's body
         # read (connector/batch_screen.py); reuse it rather than a second GET.
         failure_phase = "body_fetch"
-        fetched = take_fetched(ref) or await _fetch_body(client, ref, owner, access, guard=guard)
+        fetched = take_fetched(ref)
+        # A batch read has no producer guard. Transfers always require a fresh,
+        # owner-pinned classification under this claim, even on a redrive.
+        if fetched is None or fetched.transfer is not None:
+            fresh = await _fetch_body(client, ref, owner, access, guard=guard)
+            if fetched is not None and (fresh is None or fresh.transfer != fetched.transfer):
+                raise StoreRefused("transfer_unverified", "transfer changed since batch")
+            fetched = fresh
         guard()
         if fetched is None:
             # Missing/old classification route or an unbound response: keep
@@ -4753,43 +4918,37 @@ async def handle_conversation_available(
 
         if fetched.vault_items:
             metadata = replace(metadata, vault_items=fetched.vault_items)
+        if fetched.transfer is not None:
+            from ..screening import validate_envelope
+
+            transfer_digest = fetched.transfer.receipt_digest
+            delivery, transfer_admitted = await inbox.read_delivery(
+                client, owner, access, ref, sender["account_id"], fetched.transfer, guard
+            )
+            transfer_binding = delivery.binding()
+            envelope, _ = validate_envelope(
+                owner,
+                _screening_item(
+                    owner=owner,
+                    conversation_id=ref.conversation_id,
+                    message_id=message_id,
+                    body=body_text,
+                    body_hash=body_hash,
+                    sender=sender,
+                    transfer_binding=transfer_binding,
+                    **screening_routing(ref, display),
+                ),
+            )
+            if envelope is None:
+                raise StoreRefused("transfer_unverified", "invalid transfer envelope")
+            transfer_envelope = envelope.envelope_digest
 
         # A consumed local release does not say whether a hub POST happened.
         # Resolve it here, before any attachment GET or model dispatch.
-        replay = _check_consumed_deliver(store, owner, ref, fetched, sender)
+        replay = _check_consumed_deliver(store, owner, ref, fetched, sender, transfer_binding)
         if replay is not None:
             failure_phase = "recovery"
-            if replay not in ("verified", "verified_pending"):
-                return await held(replay)
-            row, can_post = await signed_history(fetched)
-            if row is not None:
-                replay_metadata = accepted_signed_history(fetched, metadata, row)
-            else:
-                intent = journal(fetched) if can_post and replay == "verified_pending" else None
-                if intent is None or intent.phase not in ("new", "staged", "fallback"):
-                    return await held("admission_unverified")
-                signed_post_guard(fetched)
-                descriptors = fetched.attachments or ()
-                replay_metadata = replace(
-                    metadata,
-                    owner_released=True,
-                    attachments=len(descriptors),
-                    attachments_note=(
-                        _withheld_note(len(descriptors), "unverified") if descriptors else None
-                    ),
-                    files=len(fetched.files or ()) or fetched.file_count,
-                )
-                if intent == new_intent:
-                    # A stop before staging may have interrupted the optional file
-                    # draw. Resume the signed body, not a new attachment decision.
-                    intent = body_only_intent("staged", replay_metadata.files, "no_grant")
-                    journal(fetched, before=new_intent, after=intent)
-                replay_metadata = await send_signed(fetched, replay_metadata, intent)
-                if replay_metadata is None:
-                    return await held("admission_unverified")
-            return await finish_admitted(
-                replay_metadata, body_text, body_hash, served_digest, sender
-            )
+            return await recover_signed(replay, fetched, metadata, sender)
 
         if fetched.attachments is None:
             # Descriptors the hub sent but this build cannot validate: never
@@ -4955,6 +5114,7 @@ async def handle_conversation_available(
             body=body_text,
             body_hash=body_hash,
             sender=sender,
+            transfer_binding=transfer_binding,
             edit_review=edit_review,
             external_channel=is_external,
             sender_tenant_id=ext_tenant_id,
@@ -5019,6 +5179,16 @@ async def handle_conversation_available(
                 held=held,
             )
         receipt = getattr(result, "receipt", None)
+        if delivery is not None:
+            verdict = "allow" if disposition == "deliver" else "reject"
+            if (
+                disposition not in ("deliver", "bounce")
+                or receipt is None
+                or receipt.verdict != verdict
+                or receipt.body_sha256 != served_digest
+            ):
+                raise StoreRefused("receipt_unavailable", "transfer verdict mismatch")
+            transfer_receipt(verdict)
         if disposition == "bounce":
             if receipt is None:
                 return await held("bounce_receipt_missing")
@@ -5036,10 +5206,14 @@ async def handle_conversation_available(
                 endpoint_id=owner.endpoint_id,
                 refusal_class=refusal_class(getattr(receipt, "categories", ())),
                 access=access,
+                **({"pre_http_guard": lambda: transfer_receipt("reject")} if delivery else {}),
+                **transfer_fields(),
                 # Observe-only screener provenance (agent-server §8.5); the
                 # client attaches it only for a hub that advertised it.
                 **_observed(receipt),
             )
+            if delivery is not None and admitted.get("status") != "recorded":
+                raise StoreRefused("admission_unverified", "transfer reject unconfirmed")
             if isinstance(admitted, Mapping) and admitted.get("probe_suspected") is True:
                 import asyncio
 
@@ -5103,8 +5277,8 @@ async def handle_conversation_available(
             metadata = replace(metadata, held_for_s=max(0, int(time.time() - prior_hold[0])))
 
         async def _admit(*, files_hash: str | None, template: str | None) -> None:
-            guard()
-            await client.conversation_admit(
+            allow_guard()
+            response = await client.conversation_admit(
                 ref.conversation_id,
                 message_id,
                 verdict="allow",
@@ -5121,12 +5295,15 @@ async def handle_conversation_available(
                 # descriptors the hub showed.
                 files_hash=files_hash,
                 access=access,
-                pre_http_guard=guard,
+                pre_http_guard=allow_guard,
+                **transfer_fields(),
                 # Telemetry only, never deciding which attempt runs (agent-server
                 # §8.5); a 400 to a body carrying it clears the hub's gate, so the
                 # bounded files retry below then omits it.
                 **_observed(receipt),
             )
+            if delivery is not None and response.get("status") != "recorded":
+                raise StoreRefused("admission_unverified", "transfer allow unconfirmed")
 
         if admitted_files_hash is not None:
             admit_template = _file_grant_template(result, receipt)
@@ -5137,7 +5314,7 @@ async def handle_conversation_available(
             if admit_template is None:
                 return await held("attachments_unbound")
         else:
-            admit_template = _text_admit_template(result)
+            admit_template = None if delivery else _text_admit_template(result)
         failure_phase = "hub_admission"
         if released:
             # Stage the complete wire authority before the very first POST. A
@@ -5148,6 +5325,8 @@ async def handle_conversation_available(
                 if admitted_files_hash is not None
                 else body_only_intent("staged", metadata.files, files_withheld)
             )
+            if transfer_digest is not None:
+                intent = SignedAdmissionIntent("staged", transfer_digest=transfer_digest)
             journal(fetched, before=new_intent, after=intent)
             signed_metadata = await send_signed(
                 fetched, metadata, intent, first_observation=_observed(receipt)
