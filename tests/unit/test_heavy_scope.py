@@ -112,6 +112,37 @@ def _slot_free() -> bool:
     return True
 
 
+def _wait_until_guardian_armed(member: int) -> None:
+    """Block until ``heavy run`` has named ``member``'s process group to its guardian.
+
+    WHY: a pid file the payload writes proves only that the payload runs.
+    Without a scope ``heavy run`` arms the guardian AFTER the spawn, and a
+    SIGKILL landing in between is the product's documented residual window
+    (``heavy_scope._Guardian``, heavy_scope.py:506-511): the guardian reads EOF
+    with no group named and stops nothing. A starved CI runner held that window
+    open across the pid file (merge gate run 49954465632, ``[off]``: the payload
+    outlived the 15 s bound), so a cell that kills on the pid file alone tests
+    the window, not the guardian.
+
+    The observable, never a sleep: ``_run_group`` calls ``arm_group`` and only
+    then ``on_spawn``, whose ``lease.note_pgid`` puts the group in the slot
+    record. With a scope the unit is armed before the spawn and the launcher's
+    group (the payload's own: it is exec'd in place) is recorded the same way,
+    so one wait serves both paths. It needs a lease: with the queue off there is
+    no record, and nothing else outside ``heavy run`` shows the arming.
+    """
+
+    def recorded() -> bool:
+        try:
+            group = os.getpgid(member)
+        except OSError:
+            return False  # gone already: run out the bound and fail there
+        holders = heavy_lease.read_holders(heavy_lease.lease_dir())
+        return any(holder.pgid == group for holder in holders)
+
+    _wait_for(recorded)
+
+
 def _events(event: str) -> list[dict[str, Any]]:
     path = heavy_audit.audit_path(heavy_lease.lease_dir())
     rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -2101,6 +2132,7 @@ def test_a_sigkilled_heavy_run_stops_its_payload_before_the_slot_frees(
     try:
         _wait_for(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
         payload = int(pid_file.read_text())
+        _wait_until_guardian_armed(payload)  # not inside the unarmed window
         os.kill(proc.pid, signal.SIGKILL)  # the lop process only, not its payload
         proc.wait(timeout=10)
         killed_at = time.monotonic()
@@ -3426,6 +3458,10 @@ def test_a_sigkilled_group_path_heavy_run_stops_payloads_without_the_lock(
     try:
         target = _pid_from(pid_file)
         if shape == "leftover-in-linger":
+            # The leftover shares its leader's group, the one armed and recorded.
+            # queue-off takes no lease, so it has no record to wait on and keeps
+            # the documented window (see _wait_until_guardian_armed).
+            _wait_until_guardian_armed(target)
             time.sleep(0.5)  # the leader has exited; heavy run is lingering
         os.kill(proc.pid, signal.SIGKILL)  # the lop process only, not its payload
         proc.wait(timeout=10)
