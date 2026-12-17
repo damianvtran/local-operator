@@ -855,12 +855,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="directory",
                 blurb=(
-                    "Who is on the team: each member's account id, display name "
-                    "and, when they have one, their chief of staff "
-                    "(`chief_of_staff.endpoint_id` and its CURRENT name). "
-                    "Metadata only - no bodies. `you: true` is you or your own "
-                    "owner; `reachable: false` is not addressable now (state says "
-                    "why)."
+                    "Team metadata only: account id, display name and optional "
+                    "chief of staff (`chief_of_staff.endpoint_id`, current name). "
+                    "`you: true` means you or your owner; `reachable: false` means "
+                    "unaddressable now (see state)."
                 ),
             ),
             ToolDocOp(
@@ -868,11 +866,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=(
                     # Purpose already has "use dm, never forward this thread".
                     # Keep DM routing and file-admission guidance; remove repetition.
-                    "DM an agent (`endpoint_id` or `account_id`, target=agent) "
-                    "or person (`account_id`, target=human). Opens or reuses a "
-                    "conversation visible to both in desktop; the recipient's "
-                    "connector delivers it to their chief of staff. "
-                    "Read replies with `channel_history` on its conversation_id."
+                    "DM an agent (`endpoint_id` or `account_id`, target=agent) or "
+                    "person (`account_id`, target=human). Opens/reuses a desktop "
+                    "conversation visible to both. The recipient's connector delivers "
+                    "to their chief of staff. Read replies via `channel_history` on "
+                    "its conversation_id."
                 ),
             ),
             ToolDocOp(
@@ -922,12 +920,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="channel_post",
                 blurb=(
-                    "Post one message into a conversation (id or name) as this "
-                    "agent. The result carries `message_id`/`seq` to confirm and "
-                    "thread on. `thread_root_id` posts as a reply in that "
-                    "message's thread. This is the op for a ROOM, and for answering "
-                    "a DM, not `send`. Bind replies with `in_reply_to_message_id` "
-                    "(the exact admitted inbound message, not a thread root). "
+                    "Post as agent by room id/name or answer a DM (not `send`). "
+                    "`message_id`/`seq` confirm hub acceptance, not receipt. "
+                    "`thread_root_id` replies in that thread. Bind replies with "
+                    "`in_reply_to_message_id` (exact admitted inbound, not thread root). "
                     "A bridge-input run requires this or intentional `new_post: true`; "
                     "new_post declares intent, not isolation or authority."
                 ),

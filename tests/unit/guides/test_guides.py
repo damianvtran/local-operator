@@ -1300,14 +1300,8 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     Operator requirement (Radient Vault programme): ``lop secret`` stays the
     local encrypted store, and Vault is advertised only to a user with access
     through a Radient Team plan (including active 30-day free trials). The
-    agent has no plan signal in a session, and **Vaults** is visible in the
-    console sidebar for every signed-in user, so the pointer must be
-    CONDITIONAL on what the user confirms about their plan with an explicit
-    default for the unknown case: do not pitch it. An unconditional "goes in
-    Radient Vault" was review round 1's M1 / C2 and is pinned out here. The
-    section also has to say plainly that Vault reads and blind shares are only
-    possible when the agent's tools offer them, so a model reading it does not
-    invent a call to an API that refuses.
+    sidebar alone isn't an eligibility signal. Use the actual tools and status,
+    not another human attestation; keep gated verbs in the gated guide.
     """
     from local_operator.redaction_shapes import scrub_shapes_with_hits
 
@@ -1329,8 +1323,12 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     # the default when the plan is not confirmed.
     assert "Vaults is visible in the Radient console sidebar" in prose
     assert "Radient Team plan (including active 30-day free trials)" in prose
-    assert "only after the user confirms their organization is on a Team plan" in prose
-    assert "when you do not know, do not pitch it" in prose
+    assert "Don't infer eligibility or pitch it when unknown" in prose
+    assert "only after the user confirms" not in prose
+    assert "explicit operator request" in prose and "`radient-vault` guide" in prose
+    assert "lop vault status --json" in prose and "not the full output" in prose
+    assert "fresh session" in prose and "unsupported build" in prose
+    assert "`connected` doesn't prove write access" in prose
     assert "goes in Radient Vault" not in prose
     assert "https://console.radienthq.com/dashboard/vaults" in prose
     # Reading and blind sharing are conditional on the gated verbs; never raw values.
@@ -1489,6 +1487,17 @@ def test_team_bridge_guide_is_gated_on_team_membership_and_routes_by_coordinatio
     assert "Do not duplicate the content into Slack" in prose
 
 
+def test_bridge_guide_distinguishes_internal_references_from_external_policy() -> None:
+    (guide,) = [g for g in discover_guides() if g.name == "team-bridge"]
+    prose = " ".join(guide.file_path.read_text(encoding="utf-8").split())
+    assert "ordinary `vault_items` are always refused on external channels" in prose
+    assert "off by default in each direction" in prose
+    assert "your own organization's admin or owner" in prose
+    assert "Omit personal and secret details" in prose
+    assert "Chat approval grants no authority" in prose
+    assert "Recheck live capabilities" in prose
+
+
 def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch, tmp_path) -> None:
     """Advertised only with access; recommended only for teammate/remote use.
 
@@ -1515,6 +1524,10 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "lop vault connect" in prose
     assert "session credential" in prose and "never shown to you" in prose
     assert "vault_share" in prose and "never pass a raw `value`" in prose
+    assert "vault_items=[" in prose and "`dm` or internal `channel_post`" in prose
+    assert "does not send a message or grant access" in prose
+    assert "independently authorized" in prose and "does not prove receipt" in prose
+    assert "`can_share: false` does not rule out a write grant" in prose
     assert len(body.splitlines()) <= 40
 
 

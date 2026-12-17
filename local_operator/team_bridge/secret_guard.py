@@ -118,20 +118,13 @@ _AWS_SECRET_LABEL = "aws-secret-access-key"
 _PAN_CANDIDATE = re.compile(r"(?<![A-Za-z0-9_-])[0-9](?:[ -]?[0-9]){12,18}(?![A-Za-z0-9_-])")
 _PAYMENT_CARD_LABEL = "payment-card-number"
 
-#: The sentence that says HOW a credential may travel — the WHOLE availability
-#: claim lives here (review S-4), so no clause elsewhere states the handoff as
-#: working today. Kept apart from the rest of the refusal on purpose: while
-#: Radient Vault handoff is not available to
-#: agents (``guides/credentials/GUIDE.md``: agents cannot create or read Vault
-#: items yet; Vault is also off in production), this says so and sends the agent
-#: to its human. When a vault tool lands, THIS constant is the one to replace
-#: with "package it with <tool>; the recipient retrieves it" — the refusal around
-#: it does not change.
+#: This guard runs before admission, without a config read or network call. It
+#: cannot know this session's Vault surface, grants or intended destination.
 VAULT_HANDOFF_SENTENCE = (  # i18n: ignore model-facing refusal sentence
-    "The intended way to share one is a Radient Vault credential (the sender "
-    "packages it, the recipient retrieves it), but that handoff is not available "
-    "to agents yet: do not paste the secret in any form, and ask your human how "
-    "your team shares secrets."
+    "Never paste, retype or encode the secret. If your operator requested an internal "
+    "handoff and your tools offer it, blind-share an existing credential by name "
+    "through Radient Vault and attach only its structured reference (guide://credentials). "
+    "Otherwise stop; for readiness check lop vault status --json, not the secret."
 )
 
 
