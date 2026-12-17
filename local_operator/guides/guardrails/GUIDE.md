@@ -113,6 +113,12 @@ writing no operand or supplying another operand that remains in the argument lis
   or unsupported backend (including `reftable`) holds. Lineage proves who
   created the checkout, not permission to remove it while that creator or any
   in-tree holder is active.
+- **Create worktrees in your own command text.** A `git worktree add <path>`
+  is recorded as yours when it appears literally in the command you run, also
+  after `cd x &&` or inside `bash -c '…'`. One run as a child process of a
+  script, `make` target or other program is not, so its later cleanup is not
+  counted as your own. A script that needs a worktree takes the path as an
+  argument after you create it in your own command.
 - **When tracked deletions remain:** plain Git refuses a dirty
   checkout even with approval. Status does not prove what caused the deletions.
   Do not ask, reissue the refused call, add force to it, or switch tools. After
@@ -130,8 +136,10 @@ writing no operand or supplying another operand that remains in the argument lis
   (checking local `refs/remotes/origin/<default>` ancestry before reporting a
   stale ref, plus squash/PR merge proofs). Plain removal sheds non-sensitive
   ignored files while still holding nested `.git` repos and sensitive patterns
-  (`.env`, `.env.*`, `*.pem`, `*.key`, `*credentials*.json`, `*secret*`), which
-  route to the judge rather than a hard hold.
+  (`.env`, `.env.*`, `*.pem`, `*.key`, `*credentials*.json`, `*secret*`, local
+  Terraform state and variables outside `.terraform/`, private keys and
+  credential files such as `id_ed25519`, `*.p12` or `.npmrc`), which route to
+  the judge rather than a hard hold.
 - **Scoped consent:** a direct operator instruction approving cleanup of
   completed linked worktrees can authorize exact clean, idle, no-open-PR
   targets via the prefix judge without naming every path individually.

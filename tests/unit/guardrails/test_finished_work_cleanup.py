@@ -521,7 +521,9 @@ def test_installed_pnpm_requires_a_physical_witness(
     if case == "bare":
         _git("init", "--bare", "-q", str(package / "archive"), cwd=tmp_path)
     if case == "sensitive":
-        (package / "private.key").write_text("synthetic")
+        # Outside the store package: files inside one are published package
+        # content and exempt (2026-12-16, ``_inside_pnpm_store_package``).
+        (modules / "private.key").write_text("synthetic")
         # The new hold must be scoped to a cleanup relying on package links.
         assert (
             prov._registered_plain_disk_payload(str(tmp_path), set(), own=lambda: True) == "clean"
@@ -558,7 +560,9 @@ def test_installed_pnpm_requires_a_physical_witness(
         state = prov._registered_plain_disk_payload(
             str(tmp_path), tracked, own=lambda: case != "foreign"
         )
-    assert (state == "clean") == (case == "valid"), state
+    # ``mismatched-name`` is an ``npm:`` alias shape (2026-12-16): the link
+    # name may differ from its target package; the slot must still match it.
+    assert (state == "clean") == (case in ("valid", "mismatched-name")), state
 
 
 @pytest.mark.parametrize("creator", [ME, DONE], ids=["own", "foreign"])

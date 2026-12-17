@@ -1167,6 +1167,7 @@ def ledger_record(
     state_roots: tuple[str, ...] = (),
     *,
     family: bool = True,
+    contents: bool = True,
 ) -> Any:
     """The creation-ledger row proving this session (or its subagent) made ``path``.
 
@@ -1181,6 +1182,8 @@ def ledger_record(
     CRITICAL), so no message text — Team Bridge, peer, hub, web, file content
     — can make a path pass here. ``family=False`` admits only this session's
     own rows, as ``escalate_asked_targets`` does (QA Q1, PR #3964).
+    ``contents=False`` passes through to ``owned_record`` for the judge's fact
+    line only; such a row proves nothing.
     """
     from local_operator.guardrails import provenance as prov
     from local_operator.guardrails.classify import _under
@@ -1206,12 +1209,43 @@ def ledger_record(
         return None
     if any(_under(real, os.path.realpath(r)) for r in (state_root, *state_roots)):
         return None
-    record = prov.owned_record(real, session_id, family=family)
+    record = prov.owned_record(real, session_id, family=family, contents=contents)
     if record is None:
         return None
     if prov.is_primary_checkout(real) and not (record.kind == "clone" and record.path == real):
         return None
     return record
+
+
+def _no_ledger_fact(
+    path: str,
+    session_id: str,
+    stop: tuple[str, ...],
+    state_roots: tuple[str, ...],
+    *,
+    checked: bool,
+) -> str:
+    """The judge's ledger fact when ``ledger_record`` found no counted row.
+
+    WHY (field case 2026-12-16, session 034140b0800c, guard 0.126.5): this
+    said "no row for this session" even when this session's exact row was
+    there and only the content check voided it, so the judge read its own
+    tree as someone else's. Every other gate is re-run unchanged; only the
+    content check is skipped, and the wording says the row is not counted.
+    ``checked=False`` (an operator-only path) never had a row looked up.
+
+    Only a row recording EXACTLY this path (or its worktree ``.git`` file) is
+    named (review MAJOR-1, PR #5396): the covering row ``ledger_record``
+    returns may be the ``.worktrees`` container, which does not vouch for a
+    peer's or a script-made checkout inside it (QA Q7, #3964).
+    """
+    from local_operator.guardrails import provenance as prov
+
+    if checked and ledger_record(path, session_id, stop, state_roots, contents=False) is not None:
+        exact = prov.exact_record(path, session_id)
+        if exact is not None:
+            return exact.voided_fact()
+    return "ledger: no row for this session"
 
 
 @dataclass
@@ -2658,12 +2692,23 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
                             "; own-created detached worktree: removal loses only this "
                             "session's uncommitted scratch"
                         )
+        ledger = (
+            record.ledger_fact()
+            if record
+            else _no_ledger_fact(
+                path,
+                ctx.session_id,
+                stop,
+                tuple(prot.state_roots),
+                checked=path not in operator_only,
+            )
+        )
         facts.append(
             f"{path}: created by this session, its parents or its subagents: "
             + (", ".join(ids) if ids else "no history evidence")
             # Live case 2026-11-11: compaction had dropped the creating calls,
             # the ledger still had the row, and the judge was never told.
-            + f"; {record.ledger_fact() if record else 'ledger: no row for this session'}"
+            + f"; {ledger}"
             + tree
             + f"; operator named it: {'yes (' + named + ')' if named else 'no'}"
             + (f"; {not_consent}" if not_consent else "")
