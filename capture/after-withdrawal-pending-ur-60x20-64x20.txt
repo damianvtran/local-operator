@@ -1,0 +1,78 @@
+Synthetic localization QA · ec7208ce721be70cfa2e2a7da06411e14db079aa + working delta · 2026-12-15
+Bidi isolates shown as <U+2066> (LRI), <U+2067> (RLI), <U+2068> (FSI), <U+2069> (PDI). Original SHA-256: ae375a6705e3bd29e9cd783d6cd8af719646351c47b55cd4505fa632552469fe
+
+Urdu withdrawal_pending • synthetic only, no actions. OperatorApp Textual 8.2.8 / production CSS, isolated session lifecycle. HEAD baseline shipped.json in-process only. ur/tui.guard.json SHA256 f5a34fb34325de2a4bd457f7cfa926a0f0327d83268739a9bdf678b0eb92272e
+Source: ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش کریں
+Content line cell counts: [46, 4]. Compare at word wrap by joining rendered lines with one space.
+
+60x20: source=51 cells, button=50x4, content=48x2, row=9, rendered=51, intact=True, text='\u2067ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش کریں\u2069'
+01|
+02|
+03|
+04|    Radient Guard · Work sessions
+05|
+06|    ہے۔<U+2069>
+07|
+08|    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+09|    ▊ <U+2067>ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش ▎
+10|    ▊                      کریں<U+2069>                      ▎▂
+11|    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+12|                                                      ▂
+13|    One-shot report (sends category only; no session
+14|
+15|                    ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎  ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                    ▊   <U+2067>بند کریں<U+2069>   ▎  ▊ Pause sharing ▎
+17|                    ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎  ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+Content line cell counts: [46, 4]. Compare at word wrap by joining rendered lines with one space.
+
+64x20: source=51 cells, button=53x4, content=51x2, row=9, rendered=51, intact=True, text='\u2067ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش کریں\u2069'
+01|
+02|
+03|
+04|     Radient Guard · Work sessions
+05|
+06|     واپس لینے کی تصدیق ابھی <U+2066>Radient<U+2069> سے ملنا باقی ہے۔<U+2069>
+07|
+08|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+09|     ▊  <U+2067>ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش   ▎
+10|     ▊                       کریں<U+2069>                        ▎▃
+11|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+12|                                                          ▂
+13|     One-shot report (sends category only; no session
+14|
+15|                        ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎  ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+16|                        ▊   <U+2067>بند کریں<U+2069>   ▎  ▊ Pause sharing ▎
+17|                        ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎  ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+18|
+19|
+20|
+Content line cell counts: [51]. Compare at word wrap by joining rendered lines with one space.
+
+80x24: source=51 cells, button=69x3, content=67x1, row=11, rendered=51, intact=True, text='\u2067ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش کریں\u2069'
+01|
+02|
+03|
+04|     Radient Guard · Work sessions
+05|
+06|
+07|     <U+2067>ایجنٹ رپورٹس · اس کمپیوٹر پر بند۔ ان رپورٹس کی اجازت واپس لینے کی
+08|     تصدیق ابھی <U+2066>Radient<U+2069> سے ملنا باقی ہے۔<U+2069>
+09|
+10|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+11|     ▊        <U+2067>ایجنٹ رپورٹس کی اجازت واپس لینے کی دوبارہ کوشش کریں<U+2069>        ▎▁
+12|     ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+13|
+14|     One-shot report (sends category only; no session content):
+15|
+16|     ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎▆
+17|
+18|                                        ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎  ▊▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▎
+19|                                        ▊   <U+2067>بند کریں<U+2069>   ▎  ▊ Pause sharing ▎
+20|                                        ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎  ▊▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▎
+21|
+22|
+23|
+24|
