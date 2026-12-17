@@ -227,6 +227,7 @@ async def test_worker_live_peering_mid_flight_steer_pause_resume_cancel_and_turn
                 "op": "worker_start",
                 "goal": "Create a note",
                 "app_id": "com.example.Notes",
+                "lease_mode": "input",
                 "max_steps": 15,
             },
             None,
@@ -491,6 +492,7 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
             goal="Inspect Notes window",
             target=None,
             app_ids=["com.example.Notes"],
+            lease_mode="input",
             max_steps=10,
         )
         assert record.job_id is not None
@@ -562,6 +564,7 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         rec2 = await controller.start(
             goal="Long task to cancel",
             app_ids=["com.example.Notes"],
+            lease_mode="input",
             max_steps=10,
         )
         await asyncio.wait_for(cancel_gate.wait(), timeout=5.0)

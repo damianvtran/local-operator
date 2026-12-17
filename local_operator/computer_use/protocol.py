@@ -78,7 +78,8 @@ SettleMode: TypeAlias = Literal["none", "change", "idle"]
 ObserveMode: TypeAlias = Literal["ax", "ax_diff", "window_screenshot", "screenshot"]
 AxOp: TypeAlias = Literal["press", "set_value", "focus", "show_menu", "raise"]
 WaitUntilKind: TypeAlias = Literal["ax_change", "window_title", "element_present"]
-LeaseMode: TypeAlias = Literal["input", "stream"]
+LeaseMode: TypeAlias = Literal["input", "stream", "background"]
+CursorScope: TypeAlias = Literal["app", "desktop"]
 CursorMode: TypeAlias = Literal[
     "hidden",
     "pointer",
@@ -896,6 +897,7 @@ __all__ = [
     "Coordinate",
     "CoordinateSpace",
     "CursorMode",
+    "CursorScope",
     "CursorStateParams",
     "DirectEvent",
     "DirectEventKind",

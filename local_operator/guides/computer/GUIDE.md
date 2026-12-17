@@ -11,12 +11,36 @@ when an OS permission is missing, or when coordinating a background
 
 ## Choose the right tool first
 
-- **Web pages in Desktop Browser Canvas or paired extension:** use `browser`
-  (background CDP, zero focus steal, DOM/network/console inspection, zero
-  Screen Recording).
+- **Web pages:** use `browser` first (Desktop Browser Canvas or paired extension).
+  Follow `guide://browser` for access and handoff. A failure or unavailable tool
+  does not grant access. Never use native control to bypass browser restrictions,
+  a denied site or an origin approval.
 - **Shell commands, scripts, builds, TUIs, REPLs:** use `bash` or `console`.
-- **Native desktop apps (Finder, Mail, Calendar, Xcode, Electron QA targets,
-  unpaired browsers, non-security OS dialogs):** use `computer`.
+- **Native desktop apps** (Finder, Mail, Calendar, Xcode, native Electron UI,
+  non-security OS dialogs): use `computer`.
+
+## Choose the lease and cursor separately
+
+- **Background, one window:** use `op="apps", operation="list"` to find the
+  exact `app_id` and `window_id`. Observe that window with `mode="ax"` first.
+  Before acting, call `op="lease_acquire", lease_mode="background"` with both
+  IDs. Requires `background_ax` on a supporting Mac or Windows helper. Only
+  `ax_action` **press** and **set_value**, `wait` and `wait_until` are allowed.
+  Never focus, raise, launch, type, paste, send keys or move the pointer. The
+  helper won't activate the window; the app itself may open UI in response.
+  If unsupported (including Linux or older helpers), stop and report it. Never
+  retry as input or simulate the action another way.
+- **Foreground, one app:** when the task requires focus or physical-style input,
+  acquire `lease_mode="input"` (direct default). Leave `cursor_scope="app"`.
+  On supporting hosts the cursor stays within the exposed part of the target
+  window, even when unfocused. It hides if the window is covered or uncertain.
+- **Deliberately crossing apps:** set `cursor_scope="desktop"` on the first
+  observation or focus/launch and on each input lease or worker. This makes
+  feedback visible above windows, not the app itself. It's presentation only:
+  `app_ids` never selects it, and background leases always stay app-only.
+  Follow-up calls inherit scope. Release with `op="lease_release"` before
+  switching apps or windows; acquire and verify a separate lease for each.
+  Release promptly when done or blocked.
 
 ## macOS: when control is denied
 
@@ -45,8 +69,8 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
 1. **Tier 0 — Accessibility first (`mode="ax"` / `"ax_diff"`):** Zero Screen
    Recording required. Start with `mode="ax"`, then pass
    `base_observation_id` with `mode="ax_diff"` on follow-up steps. Prefer
-   semantic `ax_action` (`press`, `set_value`, `focus`, `show_menu`, `raise`)
-   using refs `e1`, `e2`, ... (no `@` prefix) — faster and focus-clean.
+   semantic `ax_action` using refs `e1`, `e2`, ... (no `@` prefix).
+   `focus`, `show_menu` and `raise` require foreground control.
 2. **Batch safe sequential steps (`op="batch"`):** Group deterministic actions
    targeting the same app and observation into one `batch` call. Every action
    in `batch` is individually validated against policy (hard security deny-list
@@ -80,8 +104,12 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
 For multi-step desktop tasks that benefit from dedicated execution and live
 monitoring:
 
-- `op="worker_start"`: launch a fast background worker (`goal`, `app_id`,
-  optional narrowing `app_ids`, `max_steps`).
+- `op="worker_start"`: give a `goal`, `app_id`, optional `window_id`, narrowing
+  `app_ids` and `max_steps`. A single-app worker defaults to `background` and
+  can discover its window before acquiring. For foreground work choose
+  `lease_mode="input"` explicitly. For multi-app work specify the relevant
+  `app_ids` and `cursor_scope="desktop"` at start. A worker cannot widen its
+  assignment by releasing or replacing a lease.
 - `op="worker_status"`: peer live state (`running`, `paused`, `interrupted`,
   `completed`, ...) and redacted trajectory events (`from_step`, `to_step`,
   `tail`, `after_seq`).
@@ -106,7 +134,7 @@ monitoring:
   Windows UAC/Secure Desktop, Linux polkit/pinentry,
   `com.local-operator.computer`'s own controls, and password / Secure Input
   fields are always refused and cannot be unblocked.
-- **Visible actions, quiet setup:** On supported Macs a click-through agent
+- **Visible actions, quiet setup:** On supported hosts a click-through agent
   cursor shows actions and observations without moving the user's pointer or
   taking focus. Use `i` for a short public goal, never typed text, credentials,
   window titles or private reasoning. Don't simulate clicks to show activity.

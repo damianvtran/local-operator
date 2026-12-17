@@ -527,7 +527,7 @@ async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
             worker_id="cw-perm",
             session_id="sess-handoff",
             goal="Observe notes",
-            target=Target(app_id="com.example.Notes"),
+            target=Target(app_id="com.example.Notes", window_id="w1"),
             trajectory=worker_traj,
         )
         worker_tool = build_computer_tool(

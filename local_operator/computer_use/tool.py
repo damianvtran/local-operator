@@ -63,8 +63,10 @@ from local_operator.computer_use.policy import (
 from local_operator.computer_use.protocol import (
     AxAction,
     ComputerAction,
+    CursorScope,
     ErrorCode,
     Frame,
+    LeaseMode,
     Node,
     Observation,
     Target,
@@ -78,6 +80,7 @@ from local_operator.computer_use.worker import (
     DEFAULT_WORKER_MAX_STEPS,
     WORKER_ALLOWED_COMPUTER_OPS,
     CachedFrame,
+    ComputerLease,
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
 )
@@ -140,7 +143,7 @@ class ComputerParams(BaseModel):
         default=None,
         description=(
             "For observe: ax, ax_diff, window_screenshot, screenshot. "
-            "For lease_acquire: input or stream."
+            "For lease_acquire prefer lease_mode."
         ),
     )
     base_observation_id: str | None = Field(
@@ -149,8 +152,12 @@ class ComputerParams(BaseModel):
     max_depth: int | None = Field(default=None, ge=1, le=64, description="AX traversal depth.")
     line_budget: int | None = Field(default=None, ge=1, le=4000, description="AX line budget.")
     scale: float | None = Field(default=None, gt=0.0, le=4.0, description="Screenshot scale.")
-    lease_mode: Literal["input", "stream"] | None = Field(
-        default=None, description="For op='lease_acquire': 'input' or 'stream'."
+    lease_mode: LeaseMode | None = Field(
+        default=None,
+        description="Lease or worker: background AX only, foreground input, opt-in stream.",
+    )
+    cursor_scope: CursorScope | None = Field(
+        default=None, description="App only by default. Use desktop for deliberate cross-app work."
     )
     lease_id: str | None = Field(default=None, description="Active desktop lease id.")
     ttl_s: int | None = Field(default=None, ge=5, le=300, description="Lease TTL seconds.")
@@ -738,6 +745,10 @@ def _check_policy_for_action(
             "target app_id is required (pass app_id or observe the target app first).",
         )
 
+    if target_window_id and obs_window_id and target_window_id != obs_window_id:
+        return None, _error_result(
+            ErrorCode.POLICY_DENIED.value, "Window does not match the cached observation."
+        )
     resolved_window = (
         target_window_id.strip()
         if isinstance(target_window_id, str) and target_window_id.strip()
@@ -771,9 +782,118 @@ class _OpContext:
     turn_id: str | None
     worker_id: str | None
     worker_record: ComputerUseWorkerRecord | None
-    effective_lease_id: str | None
+    lease: ComputerLease | None
     effective_allowed_apps: list[str] | None
     record_event: Callable[..., None]
+
+    @property
+    def effective_lease_id(self) -> str | None:
+        return self.lease.lease_id if self.lease else self.params.lease_id
+
+    @property
+    def background(self) -> bool:
+        return self.params.lease_mode == "background"
+
+    @property
+    def cursor_scope(self) -> CursorScope:
+        worker = self.worker_record
+        if self.background or (worker and worker.cursor_scope == "app"):
+            return "app"
+        inherited = (
+            self.lease.cursor_scope if self.lease else worker.cursor_scope if worker else "app"
+        )
+        return self.params.cursor_scope or inherited
+
+    def bind_lease(self) -> ToolResult | None:
+        """Resolve omitted fields without allowing an action to redefine its authority."""
+        params, worker, lease = self.params, self.worker_record, self.lease
+        if params.mode is not None and params.op not in ("lease_acquire", "observe"):
+            return _error_result(ErrorCode.INVALID_REQUEST.value, "Use lease_mode for leases.")
+        if (
+            not worker
+            and self.controller.direct_interrupted
+            and params.op in ("lease_acquire", "apps", "act", "batch", "worker_start")
+        ):
+            return _error_result(ErrorCode.USER_INTERRUPTED.value, "Stop until fresh instruction.")
+        if params.op == "worker_start":
+            # A new worker has its own assignment, never the parent's active lease.
+            return None
+        if worker:
+            self.effective_allowed_apps = _effective_allowed_app_ids(
+                worker.app_ids, self.effective_allowed_apps
+            )
+            if worker.state == "interrupted":
+                return _error_result(ErrorCode.USER_INTERRUPTED.value, "Worker interrupted.")
+            if worker.state == "paused" or worker.is_terminal():
+                return _error_result(ErrorCode.POLICY_DENIED.value, "Worker is not active.")
+        if (
+            params.lease_id is not None
+            and (worker or lease)
+            and (lease is None or params.lease_id != lease.lease_id)
+        ):
+            return _error_result(ErrorCode.POLICY_DENIED.value, "Cannot substitute a lease id.")
+        if worker and params.op == "lease_release" and not lease:
+            return _error_result(ErrorCode.LEASE_REQUIRED.value, "No worker lease to release.")
+        if params.op == "lease_acquire":
+            if lease or params.lease_id is not None:
+                return _error_result(
+                    ErrorCode.DESKTOP_BUSY.value, "Release the active lease first."
+                )
+            # Preserve the legacy mode alias, but never accept conflicting modes.
+            if params.mode is not None:
+                if params.mode not in ("input", "stream", "background") or (
+                    params.lease_mode and params.lease_mode != params.mode
+                ):
+                    return _error_result(ErrorCode.INVALID_REQUEST.value, "Invalid lease mode.")
+                params.lease_mode = params.mode  # type: ignore[assignment]
+        required = lease.mode if lease else worker.required_mode if worker else None
+        if required and params.lease_mode and params.lease_mode != required:
+            return _error_result(ErrorCode.POLICY_DENIED.value, "Cannot change lease mode.")
+        params.lease_mode = required or params.lease_mode
+        if self.background:
+            if params.op == "apps" and params.operation in ("launch", "focus"):
+                return _error_result(
+                    ErrorCode.POLICY_DENIED.value, "No background focus or launch."
+                )
+            if params.op == "observe" and params.mode == "screenshot":
+                return _error_result(ErrorCode.POLICY_DENIED.value, "Use AX or window_screenshot.")
+            if params.op in ("act", "batch") and not lease:
+                return _error_result(
+                    ErrorCode.LEASE_REQUIRED.value, "Acquire a background lease first."
+                )
+            if params.op == "lease_acquire" and not (params.window_id or "").strip():
+                return _error_result(
+                    ErrorCode.INVALID_REQUEST.value,
+                    "Background requires window_id; list apps first.",
+                )
+        # A parent-specified window also applies before acquisition and after a pause.
+        target = lease.target if lease else worker.target if worker else None
+        if target and (lease or (worker and worker.app_ids and len(worker.app_ids) == 1)):
+            self.effective_allowed_apps = _effective_allowed_app_ids(
+                self.effective_allowed_apps, [target.app_id]
+            )
+            if params.op in ("act", "batch", "ground") and params.app_id is None:
+                params.app_id = target.app_id
+        if (
+            target
+            and target.window_id
+            and (
+                params.app_id is None
+                or normalize_app_id(params.app_id) == normalize_app_id(target.app_id)
+            )
+        ):
+            if params.window_id is not None and params.window_id != target.window_id:
+                return _error_result(
+                    ErrorCode.POLICY_DENIED.value, "Window is outside the lease scope."
+                )
+            params.window_id = target.window_id
+        if (
+            self.background
+            and params.op in ("observe", "ground")
+            and not (params.window_id or "").strip()
+        ):
+            return _error_result(ErrorCode.INVALID_REQUEST.value, "Specify a background window_id.")
+        return None
 
 
 def _cursor_intent(
@@ -840,6 +960,7 @@ async def _op_status(oc: _OpContext) -> ToolResult:
         f"microphone={perms.microphone}, input={perms.input}; "
         f"frontmost={status.frontmost_app_id or 'none'}; "
         f"capture_tier={status.capture_tier}; "
+        f"background_ax={'background_ax' in status.capabilities}; "
         f"active_lease={status.active_lease.lease_id if status.active_lease else 'none'}; "
         f"system1={system1_info['preferred_system1_route'] or 'unavailable'}"
     )
@@ -879,8 +1000,18 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
         lease_id=oc.effective_lease_id,
+        cursor_scope=oc.cursor_scope,
     )
     apps = result.get("apps") or []
+    if oc.effective_allowed_apps is not None:
+        apps = [
+            app
+            for app in apps
+            if isinstance(app, Mapping)
+            and isinstance(app.get("app_id"), str)
+            and normalize_app_id(app["app_id"]) in oc.effective_allowed_apps
+        ]
+        result = {**result, "apps": apps}
     lines = [
         f"Apps ({operation}): {len(apps)} found"
         + (
@@ -893,8 +1024,14 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
         if isinstance(app, Mapping):
             front = " [frontmost]" if app.get("frontmost") else ""
             win_count = len(app.get("windows") or [])
+            ids = [
+                str(w["window_id"])
+                for w in app.get("windows") or ()
+                if isinstance(w, Mapping) and w.get("window_id")
+            ]
             lines.append(
                 f"- {app.get('app_id')} ({app.get('name', '')}){front} windows={win_count}"
+                + (f" window_ids={','.join(ids)}" if ids else "")
             )
     oc.record_event(
         f"apps_{operation}",
@@ -922,6 +1059,11 @@ def _check_returned_observation_policy(
     )
     if not decision.allowed:
         return _policy_denied_result(decision, session_id=oc.session_id)
+    if normalize_app_id(returned_app) != normalize_app_id(requested_app_id) or (
+        oc.params.window_id
+        and (observation.target is None or observation.target.window_id != oc.params.window_id)
+    ):
+        return _error_result(ErrorCode.POLICY_DENIED.value, "Host returned a different target.")
     return None
 
 
@@ -960,6 +1102,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
         lease_id=oc.effective_lease_id,
+        cursor_scope=oc.cursor_scope,
     )
     # Re-check returned observation target & window_title against policy before
     # caching or emitting any content (blocks OS security sheets hosted inside
@@ -1057,8 +1200,11 @@ async def _resolve_post_diff(
                 turn_id=oc.turn_id,
                 worker_id=oc.worker_id,
                 lease_id=oc.effective_lease_id,
+                cursor_scope=oc.cursor_scope,
             )
-        except Exception:  # noqa: BLE001 - best-effort post-diff never masks action receipt
+        except Exception as exc:  # noqa: BLE001 - diff is optional, human interruption isn't
+            if isinstance(exc, ComputerHostError) and exc.code == ErrorCode.USER_INTERRUPTED.value:
+                raise
             logger.debug("post-action ax_diff observe skipped/failed", exc_info=True)
             return None, None
 
@@ -1215,6 +1361,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
             turn_id=oc.turn_id,
             worker_id=oc.worker_id,
             lease_id=oc.effective_lease_id,
+            cursor_scope=oc.cursor_scope,
         )
         post_err = _check_returned_observation_policy(oc, observation, requested_app_id=target_app)
         if post_err is not None:
@@ -1267,6 +1414,10 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
                 ErrorCode.INVALID_REQUEST.value,
                 "app_id must not contain control characters, NUL bytes, "
                 "or invisible format characters.",
+            )
+        if params.window_id and params.window_id != cached_frame.window_id:
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value, "Cached frame is outside this window."
             )
         # Enforce policy & anti-spoofing on cached frames too (fail-closed).
         if (
@@ -1466,6 +1617,27 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
     return _ok_result(content=[TextContent(text="\n".join(lines))], details=details)
 
 
+def _background_safe(action: ComputerAction) -> bool:
+    # Positive list: future input types and AX operations must opt in deliberately.
+    return action.kind in ("wait", "wait_until") or (
+        isinstance(action, AxAction) and action.ax_op in ("press", "set_value")
+    )
+
+
+def _check_background_observation(
+    oc: _OpContext, cached: Mapping[str, Any] | None
+) -> ToolResult | None:
+    if not oc.background:
+        return None
+    target = cached.get("target") if cached else None
+    if not isinstance(target, Mapping) or target.get("window_id") != oc.params.window_id:
+        return _error_result(
+            ErrorCode.STALE_OBSERVATION.value,
+            "Observe the leased window before background actions.",
+        )
+    return None
+
+
 async def _op_act(oc: _OpContext) -> ToolResult:
     params = oc.params
     if not isinstance(params.action, dict):
@@ -1478,7 +1650,11 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     except ValidationError as exc:
         return _error_result(ErrorCode.INVALID_REQUEST.value, str(exc))
 
+    if oc.background and not _background_safe(parsed_action):
+        return _error_result(ErrorCode.POLICY_DENIED.value, "Unsafe background action.")
     cached_obs = oc.controller.get_cached_observation(parsed_action.observation_id)
+    if refusal := _check_background_observation(oc, cached_obs):
+        return refusal
     if cached_obs is not None:
         try:
             validate_action_for_observation(parsed_action, Observation.model_validate(cached_obs))
@@ -1517,6 +1693,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
         lease_id=oc.effective_lease_id,
+        cursor_scope=oc.cursor_scope,
     )
     receipt_dump = receipt.model_dump(mode="json")
     detail_suffix = (
@@ -1538,8 +1715,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         )
         if diff_text:
             text_parts.append(diff_text)
-        if post_clean is not None:
-            receipt_dump["post_observation"] = post_clean
+        receipt_dump["post_observation"] = post_clean
     elif receipt.post_observation is not None:
         # Strip any inline frame b64 from receipt dump even if return_diff=False.
         receipt_dump["post_observation"] = _strip_frame_b64(
@@ -1586,6 +1762,12 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
                     "remaining": len(params.actions),
                 },
             )
+        if oc.background and not _background_safe(parsed):
+            return _error_result(
+                ErrorCode.POLICY_DENIED.value,
+                f"Unsafe background action[{idx}]; nothing ran.",
+                details={"failed_index": idx, "completed": 0, "remaining": len(params.actions)},
+            )
         if batch_obs_id is None:
             batch_obs_id = parsed.observation_id
         elif parsed.observation_id != batch_obs_id:
@@ -1603,6 +1785,8 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         parsed_actions.append(parsed)
 
     cached_obs = oc.controller.get_cached_observation(batch_obs_id or "")
+    if refusal := _check_background_observation(oc, cached_obs):
+        return refusal
     parsed_obs = Observation.model_validate(cached_obs) if cached_obs is not None else None
     rpc_target: Target | None = None
 
@@ -1676,6 +1860,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
         lease_id=oc.effective_lease_id,
+        cursor_scope=oc.cursor_scope,
     )
     completed = int(result.get("completed", len(parsed_actions)))
     text_parts = [f"Batch completed {completed}/{len(parsed_actions)} action(s)."]
@@ -1697,8 +1882,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         )
         if diff_text:
             text_parts.append(diff_text)
-        if post_clean is not None:
-            result = {**result, "post_observation": post_clean}
+        result = {**result, "post_observation": post_clean}
 
     oc.record_event(
         "batch",
@@ -1725,12 +1909,7 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
             ErrorCode.INVALID_REQUEST.value,
             "op='lease_acquire' requires app_id.",
         )
-    lease_mode = params.lease_mode or params.mode or "input"
-    if lease_mode not in ("input", "stream"):
-        return _error_result(
-            ErrorCode.INVALID_REQUEST.value,
-            f"invalid lease mode: {lease_mode!r}; expected 'input' or 'stream'.",
-        )
+    lease_mode = params.lease_mode or "input"
     target = Target(app_id=params.app_id, window_id=params.window_id)
     decision = oc.policy.check_target(
         target,
@@ -1740,7 +1919,8 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
     if not decision.allowed:
         return _policy_denied_result(decision, session_id=oc.session_id)
     result = await oc.client.lease_acquire(
-        mode=lease_mode,  # type: ignore[arg-type]
+        mode=lease_mode,
+        cursor_scope=oc.cursor_scope,
         target=target,
         ttl_s=params.ttl_s,
         session_id=oc.session_id,
@@ -1748,13 +1928,17 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
         worker_id=oc.worker_id,
     )
     lease_id = result.get("lease_id")
-    if isinstance(lease_id, str) and lease_id:
-        if oc.worker_record is not None:
-            oc.worker_record.lease_id = lease_id
-            oc.worker_record.lease_mode = lease_mode  # type: ignore[assignment]
-            oc.worker_record.target = target
-        else:
-            oc.controller.record_direct_lease(lease_id, turn_id=oc.turn_id)
+    if not isinstance(lease_id, str) or not lease_id.strip():
+        return _error_result(ErrorCode.LEASE_REQUIRED.value, "Host did not return a lease id.")
+    lease = ComputerLease(lease_id, lease_mode, target, oc.cursor_scope, oc.turn_id)
+    if oc.worker_record is not None:
+        worker = oc.worker_record
+        worker.lease = lease
+        if worker.app_ids and len(worker.app_ids) == 1 and oc.background:
+            # A worker may discover its window, but cannot swap it on reacquisition.
+            worker.target = target
+    else:
+        oc.controller.direct_lease = lease
     oc.record_event(
         "lease_acquired",
         target_app=target.app_id,
@@ -1775,10 +1959,9 @@ async def _op_lease_release(oc: _OpContext) -> ToolResult:
         worker_id=oc.worker_id,
     )
     if oc.worker_record is not None:
-        oc.worker_record.lease_id = None
-        oc.worker_record.lease_mode = None
+        oc.worker_record.lease = None
     else:
-        oc.controller.record_direct_lease(None)
+        oc.controller.direct_lease = None
     oc.record_event(
         "lease_released",
         summary=f"Released lease {oc.effective_lease_id or 'active'}",
@@ -1825,11 +2008,24 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
             ErrorCode.INVALID_REQUEST.value,
             "op='worker_start' requires goal.",
         )
+    if params.window_id and not params.app_id:
+        return _error_result(ErrorCode.INVALID_REQUEST.value, "A window requires an app_id.")
     target = Target(app_id=params.app_id, window_id=params.window_id) if params.app_id else None
+    if target:
+        decision = oc.policy.check_target(
+            target, session_id=oc.session_id, allowed_app_ids=oc.effective_allowed_apps
+        )
+        if not decision.allowed:
+            return _policy_denied_result(decision, session_id=oc.session_id)
     record = await oc.controller.start(
         goal=params.goal,
         target=target,
-        app_ids=oc.effective_allowed_apps,
+        # The enclosing tool's allowlist is a ceiling, not a multi-app worker request.
+        app_ids=(
+            [target.app_id] if target and params.app_ids is None else oc.effective_allowed_apps
+        ),
+        lease_mode=params.lease_mode,
+        cursor_scope=params.cursor_scope or "app",
         max_steps=params.max_steps or DEFAULT_WORKER_MAX_STEPS,
     )
     snap = record.snapshot()
@@ -2039,10 +2235,11 @@ def build_computer_tool(
             or "session"
         )
         turn_id = getattr(active_ctx, "send_turn_id", None) if active_ctx is not None else None
+        if worker_record is not None:
+            # Cleanup runs under the assigning controller, not the child transcript id.
+            session_id = worker_record.session_id or session_id
         worker_id = worker_record.worker_id if worker_record is not None else None
-        effective_lease_id = params.lease_id or (
-            worker_record.lease_id if worker_record is not None else controller.direct_lease_id
-        )
+        lease = worker_record.lease if worker_record else controller.direct_lease
         effective_allowed = _effective_allowed_app_ids(allowed_app_ids, params.app_ids)
         t0 = time.monotonic()
 
@@ -2084,12 +2281,24 @@ def build_computer_tool(
             turn_id=turn_id,
             worker_id=worker_id,
             worker_record=worker_record,
-            effective_lease_id=effective_lease_id,
+            lease=lease,
             effective_allowed_apps=effective_allowed,
             record_event=_record_worker_event,
         )
 
         try:
+            refusal = oc.bind_lease()
+            if refusal is not None:
+                return refusal
+            if worker_record and params.op in ("lease_acquire", "lease_release"):
+                # Pause/cancel must see a lease even while its preflight was in flight.
+                async with worker_record._lease_lock:
+                    if worker_record.lease is not lease or worker_record.state not in (
+                        "starting",
+                        "running",
+                    ):
+                        return _error_result(ErrorCode.POLICY_DENIED.value, "Worker lease changed.")
+                    return await handler(oc)
             return await handler(oc)
         except ComputerHostError as exc:
             _record_worker_event(
@@ -2098,10 +2307,14 @@ def build_computer_tool(
                 summary=f"{exc.code}: {exc.message}",
                 data={"code": exc.code, "details": exc.details},
             )
-            if exc.code == ErrorCode.USER_INTERRUPTED.value and worker_record is not None:
-                worker_record.state = "interrupted"
-                worker_record.lease_id = None
-                worker_record.lease_mode = None
+            if exc.code == ErrorCode.USER_INTERRUPTED.value:
+                if worker_record is not None:
+                    worker_record.state = "interrupted"
+                    worker_record.lease = None
+                else:
+                    # No stale ID or presentation should outlive a human revocation.
+                    controller.direct_lease = None
+                    controller.direct_interrupted = True
             handoff: dict[str, Any] | None = None
             worker_app_id = (
                 worker_record.target.app_id
@@ -2137,9 +2350,10 @@ def build_computer_tool(
             "Drive native desktop apps via the Local Operator Computer companion "
             "(AX-first observation, single-shot window screenshots, semantic AX and "
             "pointer/keyboard actions, verified batches, leases, and steerable background "
-            "workers). Prefer `browser` for web DOM work and `bash`/`console` for terminal "
-            "work. On supported Macs a click-through cursor shows your public `i` goal; "
-            "omit private details. Errors stay quiet. Playbook: `guide://computer`."
+            "workers). Use `browser` first for web work; never bypass denial. Use "
+            "`bash`/`console` for terminals. Choose background for one-window AX without "
+            "activation; input for foreground control. Cursor: app only unless deliberately "
+            "crossing apps. Keep `i` public. Playbook: `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",
