@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.voice",
-  "history_sha256": "37bc4f2bcc235a91674b3704d7205b2905ee282ecafbcfe5724df843782a5e11",
+  "history_sha256": "723807ecd24389aa924ac18eb777d7ea2f875012ba0f7961cb72c3148485f4a9",
   "entries": [
     {
       "locale": "zh-CN",
@@ -101,6 +101,25 @@
       },
       "status": "passed",
       "note": "Independent audit of the review-round delta of wire.voice against en/wire.voice.json + wire.voice.context.json, i18n/glossary.md, the locale style guide and the already-audited neighbours (store_busy for 'try again in a moment', approval_pending/phrase.on_screen_first, 'command' as used in cli.sessions_help, 'conversation' as in not_enabled/switched). Source, context and target sha256 recomputed from the files on disk and equal the translator receipt. Scripted over all 43 keys: key set equals en; {placeholders} identical ({title} in spoken.approval_needed, none in invalid_message); NFC; no bidi/zero-width/format controls; no ASCII quotes. fr: U+202F before ':' in spoken.approval_needed and invalid_message, apostrophe U+2019; ru: 'чуть позже' as in store_busy; zh-CN: full-width ：，。（） throughout; ur: ۔ stops, no bidi controls; hi: danda, 'थोड़ी देर बाद फिर कोशिश करें' as in store_busy. spoken.* strings are short plain words, spoken.link is one word, spoken.code_omitted keeps the English parenthesis pair (optional per context), terms match the shipped corpus (approval, link, code block, sync, command). Back-translations: session_syncing: This conversation is still syncing. Please retry a bit later. approval_needed: Approval needed: {title}. approval_needed_untitled: Approval needed. code_omitted: (code block omitted) link: link invalid_message: The message was not sent: the content is too long, or looks like a command. Same model family as the translator (anthropic/claude-sonnet-5-5), different session and brief. Text-level audit only: no rendered, TTS-playback, native-speaker or RTL rendering check performed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.voice",
+      "source_sha256": "86e8dd18a7210f913b10061a806ab2e1ce2fe7070074ce939556845f778aa1c0",
+      "context_sha256": "55c65b11fddc18583f6f176a6985da5423aaaddea14e4620ad2469ce68608330",
+      "target_sha256": "a0ddfcb97c0491efd8f4c5dae97cda41029e5be369bee55f1aa5293ad1384da5",
+      "translator": {
+        "agent": "lopdev i18n-translator (translator-only brief), session cad3a30bd3c0",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-12-17"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for the wire.voice delta (Simplified Chinese): new keys summary_always.label and summary_always.help (always-add-a-spoken-summary setting). Independent audit NOT completed, so wire.voice is not shipped for this locale until a passed receipt is appended. Source hash pins the full current en namespace; context and translated target hashes are the files translated against. Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md. Label fits the context maxCells 29 (display cells counted with East Asian width). Register matches the neighbouring max_spoken_chars strings; 'credit' follows the locale's existing relay.shell.usage.unit_credits term. No rendered, pseudo or native audit claimed."
     }
   ]
 }

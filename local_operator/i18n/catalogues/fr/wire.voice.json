@@ -3,6 +3,8 @@
   "wire.voice.description": "Parlez en mains libres à une conversation à la fois. L’agent de cette conversation répond, et sa réponse est lue à voix haute. Lu à la prochaine réponse parlée.",
   "wire.voice.max_spoken_chars.label": "réponse parlée la plus longue",
   "wire.voice.max_spoken_chars.help": "Les réponses plus longues que ce nombre de caractères sont coupées à la fin d’une phrase et se terminent par « Je m’arrête ici : la suite est à l’écran. ». Les blocs de code et les liens ne sont jamais lus à voix haute.",
+  "wire.voice.summary_always.label": "Toujours un résumé parlé",
+  "wire.voice.summary_always.help": "Les réponses longues se terminent par un court résumé que vous pouvez écouter, même quand la voix est désactivée. Chaque réponse s’allonge un peu ; l’écoute consomme des crédits vocaux.",
   "wire.voice.not_enabled": "Le mode vocal n’est pas activé pour cette conversation. Activez-le d’abord pour cette conversation.",
   "wire.voice.unknown_session": "Aucune conversation n’a l’id {session_id}.",
   "wire.voice.unknown_source": "Il n’y a rien à lire à voix haute pour cette référence.",
