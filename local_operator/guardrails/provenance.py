@@ -520,6 +520,20 @@ class CreationRecord:
             f"kind {self.kind}, at {when}, via <command>{command}</command>"
         )
 
+    def voided_fact(self) -> str:
+        """The fact for a row ``owned_record`` found but did not count.
+
+        WHY (field case 2026-12-16, session 034140b0800c, guard 0.126.5): the
+        brief said "no row for this session" while this session's exact row
+        sat in the ledger, voided only because the content walk ran out. The
+        judge must not read that as "someone else's tree", nor as ownership.
+        """
+        return (
+            f"ledger: a row by {_RELATION_WORDS[self.relation]} covers it but is not "
+            "counted (the tree holds content the ledger cannot vouch for, "
+            "or that check could not finish)"
+        )
+
 
 #: Any closing-tag opener, however cased or spaced: ``</``, ``< /``.
 _CLOSE_TAG_RE = re.compile(r"<\s*/")
@@ -639,6 +653,7 @@ def owned_record(
     state_root: str | os.PathLike[str] | None = None,
     kin: bool = False,
     family: bool = True,
+    contents: bool = True,
 ) -> CreationRecord | None:
     """The ledger row covering ``path`` for ``session_id``'s family, or ``None``.
 
@@ -673,6 +688,11 @@ def owned_record(
     filed under it). ``check.escalate_asked_targets`` needs exactly that
     (QA Q1, PR #3964): an ancestor's row must not lift the refusal of an
     unanswered ask naming the path, which binds the whole family (#3966).
+
+    ``contents=False`` skips the last check (:func:`_foreign_inside`). It
+    proves nothing and grants nothing: ``check`` uses it only to tell the
+    judge that a row exists but was voided by that check, instead of "no row"
+    (field case 2026-12-16, session 034140b0800c, guard 0.126.5).
     """
     if not session_id or not path:
         return None
@@ -740,8 +760,12 @@ def owned_record(
             or (len(rec.path) == len(best.path) and rank[relation] < rank[best.relation])
         ):
             best = rec
-    if best is not None and _foreign_inside(
-        real, session_id, state_root=state_root, relation_of=relation_of if family else None
+    if (
+        contents
+        and best is not None
+        and _foreign_inside(
+            real, session_id, state_root=state_root, relation_of=relation_of if family else None
+        )
     ):
         return None
     return best
@@ -1358,7 +1382,9 @@ def _git_inside(directory: str) -> GitInside | None:
 
 
 #: Bounds on the work-tree walks (``_foreign_inside``, ``_holds_git``). Hitting either fails
-#: closed (not owned → the normal ranking/judge), never open.
+#: closed (not owned → the normal ranking/judge), never open. ``_foreign_inside``
+#: re-decides an exhausted walk with :func:`_foreign_repository_below`, which
+#: is stricter still (full depth, unreadable or overflow → foreign).
 _WALK_DEPTH = 4
 _WALK_ENTRIES = 20_000
 
@@ -1417,7 +1443,8 @@ def _foreign_inside(
             continue
         seen += len(entries)
         if seen > _WALK_ENTRIES:
-            return True
+            # Ran out: re-decide with the strict full walk, never "own" by default.
+            return _foreign_repository_below(real, own)
         for entry in entries:
             if entry.name == ".git":
                 if os.path.realpath(directory) not in own:
@@ -1425,6 +1452,57 @@ def _foreign_inside(
                 continue
             if depth < _WALK_DEPTH and entry.is_dir(follow_symlinks=False):
                 stack.append((entry.path, depth + 1))
+    return False
+
+
+def _foreign_repository_below(real: str, own: set[str]) -> bool:
+    """:func:`_foreign_inside`'s answer once its fast walk has run out.
+
+    Field case (guard 0.126.5, 2026-12-16, session 034140b0800c): the
+    session's own merged ``local-operator-ui`` worktree matched its ledger row
+    exactly (owner, path, dev, ino, birth stamp), yet ``owned_record`` returned
+    ``None``: 13,571 tracked files plus a pnpm ``node_modules`` pushed the fast
+    walk past :data:`_WALK_ENTRIES`, and an exhausted walk counted as
+    "something foreign inside". Every large own tree lost its ownership and
+    went to the judge on a plain ``git worktree remove``.
+
+    Constraint: only an exhausted fast walk is re-asked; a completed one
+    answers as before. This is :func:`_no_repository_below`'s
+    full-depth walk (bounded at :data:`_MERGED_WALK_ENTRIES`, never follows
+    links) with ``own`` as the one exemption: a ``.git`` entry (file or
+    directory) or a bare layout (:data:`_BARE_REPO_MARKERS`) is foreign unless
+    its directory's realpath is a path this session's ledger records, the
+    same rule the fast walk applies to ``.git`` (so the root's own ``.git``
+    file is exempt exactly as before). Names compare casefolded, as a
+    case-insensitive volume resolves them. An unreadable directory or
+    overflow is foreign (fail closed).
+    """
+    bare_markers = frozenset(marker.casefold() for marker in _BARE_REPO_MARKERS)
+    seen = 0
+    stack = [real]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            return True
+        seen += len(entries)
+        if seen > _MERGED_WALK_ENTRIES:
+            return True
+        names = {child.name.casefold() for child in entries}
+        if (".git" in names or bare_markers <= names) and os.path.realpath(current) not in own:
+            return True
+        for child in entries:
+            if child.name.casefold() == ".git":
+                # Reached only when the ledger records this directory: like
+                # the fast walk, an own repository's metadata is not entered
+                # (its HEAD/objects/refs would read as a bare layout).
+                continue
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    stack.append(child.path)
+            except OSError:
+                return True
     return False
 
 
@@ -1746,7 +1824,8 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     merged tree are by construction outside the work the merge shipped.
     ``--force`` never reaches this function."""
     parts = [p for p in entry.rstrip("/").split("/") if p]
-    if any(_is_sensitive_ignored_name(p) for p in parts):
+    # Path-aware (2026-12-16): nothing inside ``.terraform/`` is sensitive.
+    if _sensitive_ignored_parts(parts):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
@@ -1783,7 +1862,8 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     # non-sensitive ignored entry (``_regenerable`` gating belongs to the routes
     # WITHOUT that proof: ``--force`` and plain removal of a not-provably-finished
     # tree). Sensitive credential/env files (``.env*``, ``*.pem``, ``*.key``,
-    # ``*credentials*.json``, ``*secret*``) are never shed automatically so they
+    # ``*credentials*.json``, ``*secret*``, Terraform state and private keys:
+    # :data:`_SENSITIVE_IGNORED_PATTERNS`) are never shed automatically so they
     # still route to Risk.HIGH (judge) instead of silent LOW deletion.
     # #4590, type-bound like ``next-env.d.ts`` above: a FILE named like a tool
     # cache directory (``.ruff_cache`` as notes) is not the tool's output —
@@ -1795,7 +1875,7 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
             return False
         if name in _REGENERABLE:
             return True
-        return _no_sensitive_below(physical)
+        return _TERRAFORM_DATA_DIR in parts or _no_sensitive_below(physical)
     return stat.S_ISREG(st.st_mode)
 
 
@@ -3455,7 +3535,40 @@ _SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
     "*.key",
     "*credentials*.json",
     "*secret*",
+    # Added 2026-12-16 (field case 0e565f3fa834, a Terraform worktree, guard
+    # 0.126.5): plain removal of an UNOWNED detached tree at origin/main went
+    # LOW with no judge while it held an ignored ``env/qa/terraform.tfstate``
+    # and ``.tfstate.backup``: irreplaceable local-backend state that stores
+    # secrets in plaintext. Same class: variable files with credentials, SSH
+    # and other private keys, key stores, password databases and registry
+    # credential files. Constraint: a ``.terraform/`` directory's contents are
+    # NOT sensitive (:func:`_sensitive_ignored_parts`): its ``terraform.tfstate``
+    # is only the backend pointer ``terraform init`` rebuilds.
+    "*.tfstate",
+    "*.tfstate.*",
+    "*.tfvars",
+    "*.tfvars.json",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_ecdsa_sk",
+    "id_ed25519_sk",
+    "*.ppk",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
 )
+
+#: Terraform's per-directory data dir: providers, modules and the backend
+#: pointer, all rebuilt by ``terraform init``. Exact name, never casefolded,
+#: so the exemption cannot widen to look-alikes.
+_TERRAFORM_DATA_DIR = ".terraform"
 
 
 def _is_sensitive_ignored_name(name: str) -> bool:
@@ -3464,23 +3577,47 @@ def _is_sensitive_ignored_name(name: str) -> bool:
     return any(fnmatch.fnmatchcase(low, pat) for pat in _SENSITIVE_IGNORED_PATTERNS)
 
 
+def _sensitive_ignored_parts(parts: Sequence[str]) -> bool:
+    """Is a checkout-relative path (its components, root first) sensitive?
+
+    Any component matching :data:`_SENSITIVE_IGNORED_PATTERNS` makes it so,
+    EXCEPT below a :data:`_TERRAFORM_DATA_DIR` component: everything in there
+    is regenerable (2026-12-16, see the pattern list). A sensitive component
+    ABOVE ``.terraform`` (``secrets/.terraform/...``) still counts.
+    """
+    for part in parts:
+        if part == _TERRAFORM_DATA_DIR:
+            return False
+        if _is_sensitive_ignored_name(part):
+            return True
+    return False
+
+
 def _no_sensitive_below(physical: str) -> bool:
     """Bounded walk: ``False`` if any descendant dir/file matches
-    :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow."""
+    :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow.
+    Names below a ``.terraform`` directory are not judged (they are not
+    sensitive, :func:`_sensitive_ignored_parts`) but still count toward the
+    bound. Callers skip this walk for an entry at or inside one."""
     seen = 0
 
     def _fail(err: OSError) -> None:
         raise err
 
     try:
-        for _root, dirs, files in os.walk(physical, onerror=_fail):
+        for root, dirs, files in os.walk(physical, onerror=_fail):
+            terraform = _TERRAFORM_DATA_DIR in os.path.relpath(root, physical).split(os.sep)
             for dname in dirs:
                 seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(dname):
+                if seen > _PYCACHE_SCAN_LIMIT or (
+                    not terraform and _is_sensitive_ignored_name(dname)
+                ):
                     return False
             for fname in files:
                 seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(fname):
+                if seen > _PYCACHE_SCAN_LIMIT or (
+                    not terraform and _is_sensitive_ignored_name(fname)
+                ):
                     return False
     except OSError:
         return False
@@ -3523,17 +3660,98 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
 
 
 _PNPM_NAME = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
+# A ``pnpm patch``-ed package's slot ends in its patch hash (field case
+# 2026-12-16, session 034140b0800c, guard 0.126.5:
+# ``electron-chrome-extensions@4.10.0_patch_hash=<64 hex>``): pnpm 8 spells
+# it ``_patch_hash=<hex>``, pnpm 9 ``(patch_hash=<hex>)``. Only these two
+# exact markers may carry ``=``; the suffix class itself never does.
+_PNPM_PATCH_HASH = r"(?:_patch_hash=[0-9a-f]{64}|\(patch_hash=[0-9a-f]{64}\))"
 # Local tarballs also land in physical store slots (file+fixture-0.tgz).
 # This is a directory name, never a file: URL or a workspace link to follow.
 _PNPM_SLOT = (
     rf"(?:@{_PNPM_NAME}\+)?{_PNPM_NAME}@"
     r"(?:[0-9]+\.[0-9]+\.[0-9]+(?:[-+_][a-zA-Z0-9@+_.()-]+)?"
+    rf"{_PNPM_PATCH_HASH}?"
     r"|file\+[a-zA-Z0-9][a-zA-Z0-9._+-]*\.tgz)"
 )
+_PNPM_PACKAGE = rf"(?:@{_PNPM_NAME}/)?{_PNPM_NAME}"
 _PNPM_LINK = re.compile(
     rf"(?:(?P<store>\.pnpm/)(?:(?P<host>{_PNPM_SLOT})/)?node_modules/)?"
     rf"(?P<package>(?P<scope>@{_PNPM_NAME}/)?{_PNPM_NAME})"
 )
+#: Below the first ``node_modules/``: a path INSIDE the physical directory of
+#: the package a virtual-store slot holds (``.pnpm/<slot>/node_modules/<pkg>/…``).
+_PNPM_STORE_PACKAGE_ENTRY = re.compile(
+    rf"\.pnpm/(?P<slot>{_PNPM_SLOT})/node_modules/(?P<package>{_PNPM_PACKAGE})/.+"
+)
+
+
+def _inside_pnpm_store_package(key: str) -> bool:
+    """Is checkout-relative ``key`` inside a pnpm virtual-store package directory?
+
+    WHY (field case 2026-12-16, session 034140b0800c, guard 0.126.5): the
+    only sensitive-named entries holding that own tree were published package
+    files, ``.pnpm/dotenv-cli@8.0.0/node_modules/dotenv-cli/.env`` and
+    ``prop-types``' ``lib/ReactPropTypesSecret.js``. Constraint: the slot must
+    match :data:`_PNPM_SLOT` and name that same package (as pnpm lays it
+    out); the payload walk never follows links, so such an entry is physical.
+    ``node_modules/.env``, a non-store ``node_modules/<pkg>/.env`` or the tree
+    root are never inside one.
+    """
+    return _pnpm_store_package_dir(key) is not None
+
+
+def _pnpm_store_package_dir(key: str) -> str | None:
+    """The checkout-relative store package directory strictly containing ``key``."""
+    parent, sep, below = f"/{key}".partition("/node_modules/")
+    match = _PNPM_STORE_PACKAGE_ENTRY.fullmatch(below) if sep else None
+    if match is None or not match["slot"].startswith(match["package"].replace("/", "+") + "@"):
+        return None
+    return f"{parent}/node_modules/.pnpm/{match['slot']}/node_modules/{match['package']}".lstrip(
+        "/"
+    )
+
+
+def _store_package_internal_link(key: str, raw: str) -> bool:
+    """Is the link at ``key`` (raw target ``raw``) package content of its store package?
+
+    WHY (field case 2026-12-16, session d1a73f9c6ba2, guard 0.126.4,
+    ``local-operator-ui/.worktrees/voice-lock-step-label``): Electron's store
+    package ships macOS framework links such as
+    ``dist/Electron.app/Contents/Frameworks/Mantle.framework/Mantle ->
+    Versions/Current/Mantle`` and ``Versions/Current -> A``. Every
+    local-operator-ui tree with a real ``node_modules`` holds them, and each
+    read as "unverified local payload".
+
+    Constraints: ``key`` must lie inside a store package directory
+    (:func:`_pnpm_store_package_dir`, the F4 predicate); ``raw`` must be
+    relative; it is resolved LEXICALLY from the link's own directory (never
+    followed) and must end strictly inside that same package directory. A
+    ``..`` may appear only as a leading run: the link's own directory is
+    physical (the walk never descends links), so leading hops are exact, while
+    a ``..`` after another component could climb out of a linked directory
+    physically even where the lexical path stays inside. Never a
+    ``required_packages`` witness: the link vouches for nothing but itself.
+    """
+    package = _pnpm_store_package_dir(key)
+    if package is None or not raw or raw.startswith("/"):
+        return False
+    # Levels below the package directory: the link's own directory, then raw.
+    depth = key.count("/") - package.count("/") - 1
+    leading = True
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not leading:
+                return False
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            leading = False
+            depth += 1
+    return depth > 0
 
 
 def _pnpm_link_target(link: str, raw: str) -> str | None:
@@ -3541,6 +3759,14 @@ def _pnpm_link_target(link: str, raw: str) -> str | None:
 
     Accept only pnpm's literal relative spellings. Normalizing even one extra
     ``segment/..`` could hide a symlink hop outside the physical inventory.
+
+    The target package may differ from the link name: an ``npm:`` alias
+    (field case 2026-12-16, session 034140b0800c, guard 0.126.5:
+    ``.pnpm/node_modules/strip-ansi-cjs`` -> ``../strip-ansi@6.0.1/
+    node_modules/strip-ansi``, from ``@isaacs/cliui``, in most Node trees).
+    The prefix still comes from the LINK's own location and scope, and the
+    slot must still be named for the TARGET package; the physical witness
+    (``required_packages <= package_dirs``) is unchanged.
     """
     match = _PNPM_LINK.fullmatch(link)
     if not match:
@@ -3555,11 +3781,11 @@ def _pnpm_link_target(link: str, raw: str) -> str | None:
     if not raw.startswith(prefix):
         return None
     slot, _, rest = raw[len(prefix) :].partition("/")
-    package = match["package"]
+    target = re.fullmatch(rf"node_modules/(?P<package>{_PNPM_PACKAGE})", rest)
     if (
-        not re.fullmatch(_PNPM_SLOT, slot)
-        or not slot.startswith(package.replace("/", "+") + "@")
-        or rest != f"node_modules/{package}"
+        target is None
+        or not re.fullmatch(_PNPM_SLOT, slot)
+        or not slot.startswith(target["package"].replace("/", "+") + "@")
     ):
         return None
     return f".pnpm/{slot}/{rest}"
@@ -3599,6 +3825,8 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
         dev = os.lstat(real).st_dev
         while stack:
             current, relative, sensitive_parent, regenerable_parent, off_list_root = stack.pop()
+            # Nothing inside ``.terraform/`` is sensitive (``_sensitive_ignored_parts``).
+            terraform = _TERRAFORM_DATA_DIR in relative.split("/")
             current_stat = os.lstat(current)
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
@@ -3622,7 +3850,9 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     if name in ("head", "objects", "refs"):
                         markers.add(name)
                     key = os.path.join(relative, child.name)
-                    sensitive = sensitive_parent or _is_sensitive_ignored_name(name)
+                    sensitive = sensitive_parent or (
+                        not terraform and _is_sensitive_ignored_name(name)
+                    )
                     if child.is_symlink() and key not in tracked:
                         if _shared_dependencies_link(real, key, own=own):
                             continue
@@ -3642,6 +3872,11 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                                 package, executable = command
                                 required_packages.add(f"{modules}/{package}")
                                 pending_bins.add(f"{modules}/{executable}")
+                            elif _pnpm_store_package_dir(key) is not None:
+                                # Package content (framework links): it must
+                                # stay inside its own package; no witness.
+                                if not _store_package_internal_link(key, raw):
+                                    return "unverified local payload"
                             else:
                                 target = _pnpm_link_target(link, raw)
                                 if target is None:
@@ -3662,7 +3897,12 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         if stat.S_ISDIR(target_stat.st_mode):
                             return "unverified local payload"
                         continue
-                    if sensitive and key not in tracked and key not in tracked_dirs:
+                    if (
+                        sensitive
+                        and key not in tracked
+                        and key not in tracked_dirs
+                        and not _inside_pnpm_store_package(key)
+                    ):
                         sensitive_ignored = True
                     if child.is_dir(follow_symlinks=False):
                         if (
@@ -3717,7 +3957,13 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
     # after the entire bounded walk, including repository and device checks.
     if pending_bins or not required_packages <= package_dirs:
         return "unverified local payload"
-    # Do not combine the new witness with an own-tree sensitive-file exception.
+    # Do not combine the new witness with an own-tree sensitive-file exception
+    # (#5370 security review): with package links, a sensitive-named ignored
+    # entry anywhere holds the tree. One exemption (2026-12-16, guard 0.126.5,
+    # session 034140b0800c): files inside a virtual-store package directory
+    # (``_inside_pnpm_store_package``) are published package content such as
+    # ``dotenv-cli/.env``, not local secrets, so they never set the flag. The
+    # tree root, ``node_modules/`` itself and non-store packages stay held.
     if required_packages and sensitive_ignored:
         return "sensitive ignored payload"
     return "clean"
@@ -3733,7 +3979,8 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     matching :data:`_SENSITIVE_IGNORED_PATTERNS`. Fails closed on any read error.
     """
     parts = [p for p in entry.rstrip("/").split("/") if p]
-    if any(_is_sensitive_ignored_name(p) for p in parts):
+    # Path-aware (2026-12-16): nothing inside ``.terraform/`` is sensitive.
+    if _sensitive_ignored_parts(parts):
         return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
@@ -3762,7 +4009,7 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     # ``secret.py``) and were already checked for nested repos & readability above.
     if name in _REGENERABLE:
         return True
-    return _no_sensitive_below(physical)
+    return _TERRAFORM_DATA_DIR in parts or _no_sensitive_below(physical)
 
 
 def plain_cleanup_ignored_inventory(

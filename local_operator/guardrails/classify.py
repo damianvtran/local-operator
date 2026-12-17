@@ -4309,6 +4309,32 @@ def _exact_plain_cleanup(
     )
 
 
+#: Appended to the dirty ``--force`` hold when no ledger row records the tree.
+UNRECORDED_ADD_HINT = (
+    " No `git worktree add` by this session is on record for this tree (was it made "
+    "inside a script?). Plain `git -C <repo> worktree remove <exact path>` is checked "
+    "separately; create future worktrees with a literal `git worktree add <path>` call."
+)
+
+
+def _unrecorded_add_hint(path: str) -> str:
+    """The dirty ``--force`` hold's hint when nothing records this tree's creation.
+
+    WHY (2026-12-16, guard 0.126.5): a ``git worktree add`` run by a child
+    process (a script, a ``make`` target) is never recorded, and the architect
+    ruled out attributing it later: nothing tells this session's registration
+    from a concurrent peer's. So the agent cannot learn why its "own" tree is
+    held; say so, and point at the literal-call rule (guardrails guide).
+    Display only: it changes no rank or hold. Any row at this exact path, by
+    anyone, suppresses it; an unreadable ledger reads as no row (a hint only).
+    """
+    from local_operator.guardrails import provenance as prov
+
+    if prov.worktree_creators(path, strict=False) or prov.recorded_creators(path):
+        return ""
+    return UNRECORDED_ADD_HINT
+
+
 def _exact_linked_cleanup(
     target: Target,
     path: str,
@@ -4421,7 +4447,7 @@ def _exact_linked_cleanup(
             return merged
         return hold(
             "preservation check failed; stash or commit changes and preserve unverified "
-            "files separately, including ignored output"
+            "files separately, including ignored output" + _unrecorded_add_hint(path)
         )
     if identity is None or (delegated is not None and identity.ref is not None):
         return hold("checkout, Git registration, branch, HEAD or origin could not be verified")
