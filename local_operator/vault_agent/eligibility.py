@@ -669,6 +669,19 @@ def _account_matches(config_dir: Path, data: Mapping[str, Any]) -> bool:
     )
 
 
+def _legacy_cache(path: Path) -> tuple[os.stat_result, dict[str, Any]] | None:
+    # A linked or non-file record cannot safely be invalidated in place. It
+    # must not authorize a legacy owner either, even if its target looks open.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    data = _read_json(path)
+    return (info, data) if data is not None else None
+
+
 def _gate(config_dir: Path) -> Gate | None:
     from local_operator.hub_org.eligibility import eligible_orgs
 
@@ -712,8 +725,11 @@ def _gate(config_dir: Path) -> Gate | None:
     # Explicit Gen 1 fallback path (legacy Team Bridge owner + eligibility.json).
     # The record before the owner: a JSON read is cheaper than opening SQLite,
     # and the record is absent on every machine that never ran a refresh.
-    data = _read_json(vault_dir(config_dir) / ELIGIBILITY_NAME)
-    if data is None or not _account_matches(config_dir, data):
+    record = _legacy_cache(vault_dir(config_dir) / ELIGIBILITY_NAME)
+    if record is None:
+        return None
+    _, data = record
+    if not _account_matches(config_dir, data):
         return None
     owner = _owner(config_dir)
     if owner is None or owner.tenant_id not in orgs:
@@ -785,7 +801,7 @@ class _RefreshCache:
 
     config_dir: Path
     read: TeamRead | None = None
-    unbound: os.stat_result | None = None
+    expected: os.stat_result | None = None
 
     @property
     def path(self) -> Path:
@@ -794,17 +810,21 @@ class _RefreshCache:
     def write(self, payload: Mapping[str, Any]) -> None:
         if self.read is not None:
             self.read.require_current()
-            if payload.get("endpoint_id"):
+            # Invalidating an old record must not rebind it to a new person.
+            if payload.get("endpoint_id") and self.expected is None:
                 payload = dict(payload, account_id=self.read.login.account)
 
         def check() -> None:
             if self.read is not None:
                 self.read.require_current()
-            if self.unbound is not None:
+            if self.expected is not None:
                 now = self.path.lstat()
                 if (
-                    not os.path.samestat(now, self.unbound)
-                    or now.st_ctime_ns != self.unbound.st_ctime_ns
+                    not os.path.samestat(now, self.expected)
+                    or now.st_ctime_ns != self.expected.st_ctime_ns
+                    or now.st_mtime_ns != self.expected.st_mtime_ns
+                    or now.st_size != self.expected.st_size
+                    or now.st_nlink != self.expected.st_nlink
                 ):
                     raise PermissionError("Vault cache changed during refresh")
 
@@ -822,18 +842,25 @@ class _RefreshCache:
             }
         )
 
-    def no_owner(self) -> None:
-        # Absence of a Bridge owner already closes the gate. Never turn a
-        # corrupt/device cache or a lone grant lock into first-run evidence.
-        # Only refresh an existing, ordinary, known-unbound negative.
-        try:
-            info = self.path.lstat()
-        except FileNotFoundError:
+    def unenrolled(self, *, native_tenant: str | None = None) -> None:
+        # A Bridge owner can cause a Gen 2 status read even on a device with
+        # no Vault enrollment. Neither path may manufacture first-run evidence
+        # from a lone grant lock, a corrupt cache or an existing device binding.
+        record = _legacy_cache(self.path)
+        if record is None:
             return
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return
-        if is_unbound_closed_cache(_read_json(self.path)):
-            replace(self, unbound=info).closed()
+        info, data = record
+        guarded = replace(self, expected=info)
+        if is_unbound_closed_cache(data):
+            guarded.closed(**({"tenant_id": native_tenant} if native_tenant else {}))
+        elif (
+            native_tenant is not None
+            and data.get("endpoint_id")
+            and data.get("eligible") is True
+            and data.get("delegations_available") is True
+        ):
+            # Gen 2 supersedes a positive legacy verdict, not its provenance.
+            guarded.write(dict(data, eligible=False, delegations_available=False))
 
 
 def _write_closed(config_dir: Path, **fields: Any) -> None:
@@ -884,6 +911,8 @@ def _native_status(
     enr: Enrollment | None,
     fallback: Observation,
 ) -> Observation:
+    if enr is None:
+        cache.unenrolled(native_tenant=tenant)
     # The authenticated status request has an explicit tenant. A mixed, missing
     # or duplicated row cannot supply the org-wide custody decision for this eid.
     rows = body.get("organizations")
@@ -893,8 +922,10 @@ def _native_status(
         or not isinstance(rows[0], Mapping)
         or rows[0].get("tenant_id") != tenant
     ):
+        if enr is None:
+            return fallback
         cache.closed()
-        return Observation(state="error", tenant_id=tenant) if enr is not None else fallback
+        return Observation(state="error", tenant_id=tenant)
     org = rows[0]
     tenant_state = org.get("tenant_state")
     native = _reports_native_custody(body, tenant)
@@ -918,8 +949,6 @@ def _native_status(
                 "tenant_state": tenant_state,
             },
         )
-    else:
-        cache.closed(tenant_id=tenant)
     if tenant_state in ("paused", "frozen", "disabled"):
         return Observation(state=str(tenant_state), **base_obs)
     if hub_org is None:
@@ -1009,7 +1038,7 @@ def _refresh(
             # A clean native device has no Bridge owner. Only an explicit read
             # for an unambiguous Team may diagnose native enrollment here.
             if not explicit or len(orgs) != 1:
-                cache.no_owner()
+                cache.unenrolled()
                 return Observation(state="not_team" if not orgs else "no_endpoint")
             tenant, endpoint_id = next(iter(orgs)), None
         elif not explicit and owner.tenant_id not in orgs:

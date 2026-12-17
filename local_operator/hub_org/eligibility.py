@@ -39,6 +39,7 @@ the other's keys.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -273,7 +274,7 @@ def refresh_lock(config_dir: Path, *, wait: bool = False) -> Iterator[bool]:
 
     A loser skips its refresh/enrol rather than queueing — the holder is already
     doing the same work, and a TUI start must never wait on a daemon's pull.
-    Only a post-mutation worker waits: the holder may have read the old plan.
+    Only a desktop activation worker waits: the holder may have read the old plan.
     """
 
     path = _lock_path(config_dir)
@@ -288,7 +289,18 @@ def refresh_lock(config_dir: Path, *, wait: bool = False) -> Iterator[bool]:
             if os.name == "nt":  # pragma: no cover - same lock across desktop and daemon
                 import msvcrt
 
-                msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+                # LK_LOCK gives up after ten attempts, before even one 30 s
+                # memberships GET can finish. Keep its one-second cadence but
+                # retry only LK_NBLCK's locking violation (EACCES). An open
+                # failure, even with that same errno, is terminal above.
+                while True:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if not wait or exc.errno != errno.EACCES:
+                            raise
+                        time.sleep(1)
             else:
                 import fcntl
 

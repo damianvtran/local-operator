@@ -37,6 +37,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -463,10 +464,17 @@ def refresh_team_gate(config_dir: Path, ref: TeamSubscription) -> bool:
     return complete
 
 
-# Only waiters coalesce: once the GET starts, a later mutation requires a
-# new read. Never hold this mutex over file locking, login checks or I/O.
-_trial_waiters: dict[el.DesktopLogin, threading.Thread] = {}
-_trial_mutex = threading.Lock()
+@dataclass
+class _PendingActivation:
+    boundary: str
+    tenants: set[str]
+
+
+# One waiter per login across all origins. Once the worker takes the lock,
+# a new signal may postdate its GET, so it must be able to queue a successor.
+# Never hold this mutex over file locking, login checks or I/O.
+_activation_waiters: dict[el.DesktopLogin, _PendingActivation] = {}
+_activation_mutex = threading.Lock()
 
 
 def on_desktop_team_change(
@@ -498,16 +506,15 @@ def on_desktop_team_change(
         return None
     account = login.account
     current = login.current
-    trial = boundary == "team-trial"
+    pending = _PendingActivation(boundary, set(tenants))
 
     def stop_waiting() -> None:
-        if trial:
-            with _trial_mutex:
-                if _trial_waiters.get(login) is thread:
-                    del _trial_waiters[login]
+        with _activation_mutex:
+            if _activation_waiters.get(login) is pending:
+                del _activation_waiters[login]
 
     def needed() -> bool:
-        if boundary == "team-trial":
+        if pending.boundary == "team-trial":
             return True
         record = el.read_record(config_dir) or {}
         if (record.get("base_url"), record.get("account_id")) != (base, account):
@@ -515,14 +522,14 @@ def on_desktop_team_change(
         failed = record.get("last_error_at")
         if isinstance(failed, (int, float)) and time.time() - failed < el.ERROR_BACKOFF_SECONDS:
             return False
-        return not tenants.issubset(org.tenant_id for org in el.eligible_orgs(config_dir))
+        return not pending.tenants.issubset(org.tenant_id for org in el.eligible_orgs(config_dir))
 
     def run() -> None:
         try:
             with team_catalogue.desktop_login(store, refresh=False):
                 if not current():
                     return
-                with el.refresh_lock(config_dir, wait=trial) as held:
+                with el.refresh_lock(config_dir, wait=True) as held:
                     stop_waiting()
                     if not held or not current() or not needed():
                         return
@@ -530,30 +537,34 @@ def on_desktop_team_change(
                     if selected is None or selected[1] != account or not current():
                         return
                     if not el.refresh_memberships_locked(
-                        config_dir, boundary=boundary, selected=selected, admit=current
+                        config_dir, boundary=pending.boundary, selected=selected, admit=current
                     ):
                         return
                     read = el.TeamRead.capture(login)
-                if current() and tenants.intersection(
+                if current() and pending.tenants.intersection(
                     o.tenant_id for o in el.eligible_orgs(config_dir)
                 ):
-                    refresh_team_tools(config_dir, boundary, read=read)
+                    refresh_team_tools(config_dir, pending.boundary, read=read)
                     if current():
                         sync_new_teams(config_dir)
         except Exception:  # noqa: BLE001 - best effort, including a login change at replace
-            logger.debug("desktop Team refresh skipped (%s)", boundary, exc_info=True)
+            logger.debug("desktop Team refresh skipped (%s)", pending.boundary, exc_info=True)
         finally:
             stop_waiting()
 
     if not needed():
         return None
-    thread = threading.Thread(target=run, name="hub-org-team-change", daemon=True)
-    if trial:
-        with _trial_mutex:
-            if login in _trial_waiters:
-                return None
-            _trial_waiters[login] = thread
+    with _activation_mutex:
+        if waiting := _activation_waiters.get(login):
+            waiting.tenants.update(tenants)
+            # A mutation must force verification even if an older read now
+            # reports the same tenant as the invitation/purchase hint.
+            if boundary == "team-trial":
+                waiting.boundary = boundary
+            return None
+        _activation_waiters[login] = pending
     try:
+        thread = threading.Thread(target=run, name="hub-org-team-change", daemon=True)
         thread.start()
     except RuntimeError:
         stop_waiting()
