@@ -2689,7 +2689,33 @@ def _path_id(value: str) -> str:
     return urllib.parse.quote(str(value), safe="")
 
 
-def _envelope_result(response: httpx.Response) -> dict[str, Any]:
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Never admit a last-key-wins interpretation of a locator or its binding.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous Bridge response")
+    return result
+
+
+def _presentation_page(page: dict[str, Any]) -> dict[str, Any]:
+    """Remove connector-only metadata before desktop, transcript or model copies.
+
+    A transfer can itself be the root of an otherwise ordinary thread. Apply the
+    same rule to all rows, including shared and owner-audit projections.
+    """
+    root = page.get("root")
+    if isinstance(root, dict):
+        root.pop("transfer", None)
+    for field in ("messages", "replies"):
+        rows = page.get(field)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    row.pop("transfer", None)
+    return page
+
+
+def _envelope_result(response: httpx.Response, *, strict: bool = False) -> dict[str, Any]:
     """The ``result`` object from the house ``{msg, result}`` envelope.
 
     A 2xx that is not that shape is a protocol violation, not a refusal: it earns
@@ -2699,7 +2725,7 @@ def _envelope_result(response: httpx.Response) -> dict[str, Any]:
     """
 
     try:
-        envelope = response.json()
+        envelope = response.json(object_pairs_hook=_unique_keys) if strict else response.json()
     except ValueError:
         raise BridgeRefusal(
             "bridge_invalid_response",
@@ -3905,6 +3931,7 @@ class TeamBridgeClient:
         pre_http_guard: Callable[[], None] | None = None,
         roster_binding: RosterReadBinding | None = None,
         accept_pending_approval: bool = False,
+        strict_response: bool = False,
     ) -> dict[str, Any]:
         """One authenticated request: resolve, send, refresh-once-on-401, map refusals.
 
@@ -3970,7 +3997,12 @@ class TeamBridgeClient:
                 envelope = None
             if isinstance(envelope, dict) and isinstance(envelope.get("msg"), str):
                 return {}
-        return _envelope_result(response)
+        strict = strict_response or (body is not None and "transfer_digest" in body)
+        if strict and response.status_code != 200:
+            raise BridgeRefusal(
+                "bridge_invalid_response", "unexpected response status", http_status=502
+            )
+        return _envelope_result(response, strict=strict)
 
     async def _send_observed(
         self,
@@ -6008,8 +6040,9 @@ class TeamBridgeClient:
         endpoint_id: str | None = None,
         access: OAuthAccess | None = None,
         pre_http_guard: Callable[[], None] | None = None,
+        _transfer_account: str | None = None,
     ) -> dict[str, Any]:
-        """One history page. For an agent member, bodies appear only after admit."""
+        """One history page. Only the connector may inspect transfer receipts."""
 
         params: dict[str, Any] = {}
         if tenant_id:
@@ -6022,13 +6055,16 @@ class TeamBridgeClient:
             params["after_seq"] = int(after_seq)
         if endpoint_id:
             params["endpoint_id"] = endpoint_id
-        return await self._send(
+        page = await self._send(
             "GET",
             f"/messaging/conversations/{conversation_id}/messages",
             params=params or None,
             access=access,
             pre_http_guard=pre_http_guard,
+            expected_account_id=_transfer_account,
+            strict_response=_transfer_account is not None,
         )
+        return page if _transfer_account is not None else _presentation_page(page)
 
     async def conversation_send(
         self,
@@ -6170,7 +6206,7 @@ class TeamBridgeClient:
         )
         if endpoint_id:
             params["endpoint_id"] = endpoint_id
-        return await self._send(
+        page = await self._send(
             "GET",
             f"/messaging/conversations/{conversation_id}/messages/{message_id}/replies",
             params=params or None,
@@ -6178,6 +6214,7 @@ class TeamBridgeClient:
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
         )
+        return _presentation_page(page)
 
     # -- chief-of-staff read grant ---------------------------------------------
     #
@@ -6294,9 +6331,10 @@ class TeamBridgeClient:
         path = f"/messaging/conversations/{conversation_id}/cos-read/messages"
         if thread_root_id:
             path = f"{path}/{thread_root_id}/replies"
-        return await self._send(
+        page = await self._send(
             "GET", path, params=params, access=access, expected_account_id=expected_account_id
         )
+        return _presentation_page(page)
 
     # -- owner audit (HUMAN-ONLY) --------------------------------------------
     #
@@ -6386,12 +6424,13 @@ class TeamBridgeClient:
         if after_seq is not None:
             params["after_seq"] = int(after_seq)
         with _owner_audit_scope():
-            return await self._send(
+            page = await self._send(
                 "GET",
                 f"{_OWNER_AUDIT_HUB_PATH}/{conversation_id}/messages",
                 params=params or None,
                 expected_account_id=expected_account_id,
             )
+        return _presentation_page(page)
 
     async def owner_audit_replies(
         self,
@@ -6425,12 +6464,13 @@ class TeamBridgeClient:
             )
         )
         with _owner_audit_scope():
-            return await self._send(
+            page = await self._send(
                 "GET",
                 f"{_OWNER_AUDIT_HUB_PATH}/{conversation_id}/messages/{message_id}/replies",
                 params=params or None,
                 expected_account_id=expected_account_id,
             )
+        return _presentation_page(page)
 
     async def owner_audit_attachment(
         self,
@@ -6500,6 +6540,7 @@ class TeamBridgeClient:
         expected_account_id: str | None = None,
         pre_http_guard: Callable[[], None] | None = None,
         refresh_on_401: bool = True,
+        _connector_read: bool = False,
     ) -> dict[str, Any]:
         """Fetch body + binding hash; post-allow display opts out of 401 replay."""
 
@@ -6508,7 +6549,7 @@ class TeamBridgeClient:
             params["tenant_id"] = tenant_id
         if endpoint_id:
             params["endpoint_id"] = endpoint_id
-        return await self._send(
+        result = await self._send(
             "GET",
             f"/messaging/conversations/{conversation_id}/messages/{message_id}/body",
             params=params or None,
@@ -6516,7 +6557,12 @@ class TeamBridgeClient:
             access=access,
             expected_account_id=expected_account_id,
             pre_http_guard=pre_http_guard,
+            strict_response=_connector_read,
         )
+        if "transfer" in result and not _connector_read:
+            # No raw locator, and no empty-body downgrade on a display read.
+            raise BridgeRefusal("message_not_found", "message unavailable", http_status=404)
+        return result
 
     async def conversation_admit(
         self,
@@ -6530,6 +6576,7 @@ class TeamBridgeClient:
         attachments_hash: str | None = None,
         template_sha256: str | None = None,
         files_hash: str | None = None,
+        transfer_digest: str | None = None,
         refusal_class: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
@@ -6579,6 +6626,20 @@ class TeamBridgeClient:
         """
 
         has_grant = attachments_hash is not None or files_hash is not None
+        # A transfer has no body or media grant. Its receipt commitment binds BOTH
+        # verdicts and must survive even the old-hub observation/refusal retries.
+        if transfer_digest is not None and (
+            not isinstance(transfer_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", transfer_digest) is None
+            or body_hash != hashlib.sha256(b"").hexdigest()
+            or verdict not in ("allow", "reject")
+            or not tenant_id
+            or not endpoint_id
+            or not expected_account_id
+            or has_grant
+            or template_sha256 is not None
+        ):
+            raise ValueError("invalid transfer admission")
         # Addressed-aware v5/v6/v7/v8/v9/v10 are text-only. Match the connector's exact
         # pins so an allow can carry the template it rendered without implying an image/file
         # grant. Other named templates still require a grant on this client path, and
@@ -6630,6 +6691,8 @@ class TeamBridgeClient:
             if refusal_class not in REFUSAL_CLASSES:
                 raise ValueError("refusal_class is outside the closed vocabulary")
         body: dict[str, Any] = {"verdict": verdict, "body_hash": body_hash}
+        if transfer_digest is not None:
+            body["transfer_digest"] = transfer_digest
         if attachments_hash is not None:
             body["attachments_hash"] = attachments_hash
         if files_hash is not None:
