@@ -739,7 +739,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: from `_Loopback(tmp_path)`. Line 304 checks the held guard in `path.parent`:
 #: the rename callback receives `target` under `tmp_path/cache/store`. None of
 #: these five walks scans product code.
-_UNSEEN_WALKS = 459
+#: 459 -> 469 after #5417 (2026-12-17):
+#: tests/unit/session/test_delegated_retention.py:4279,4342,4393,4411,4449,
+#: 4788,4824,4865,4871,4872 call `rglob("*")` or `iterdir()` on synthetic
+#: scratchpad directories (`pad`, `dirty_pad`, `pad35`, `pad_dirty`, `pad26`,
+#: `pad8`) created under `tmp_path` to backdate mtimes or assert emptiness.
+#: None of these ten walks scans product code.
+_UNSEEN_WALKS = 469
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
