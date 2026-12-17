@@ -3772,7 +3772,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="session_compression",
         label=_t(_ws.session_compression_after_days_label()),
         kind=Kind.INT,
-        default=14,
+        default=1,
         # Both bounds and the default live in the help because the page paints
         # help but not min/max (the ``delegated.max_age_hours`` precedent).
         help=_t(_ws.session_compression_after_days_help()),

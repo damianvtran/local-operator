@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.settings",
-  "history_sha256": "962c660514401e8229021579890d3fd5fbdd391e68efb6137ebc6d20fc352520",
+  "history_sha256": "41cef17110e1edaa3d632b83270f3f29d6529e1b9de84b3c97efabc6435c4e10",
   "entries": [
     {
       "locale": "vi",
@@ -7788,11 +7788,11 @@
     {
       "locale": "vi",
       "namespace": "wire.settings",
-      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
       "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
-      "target_sha256": "e1acd446997e1dc5b9d020501572e2a7f7fb16db5d22f5a36706790d69d9ce44",
+      "target_sha256": "b295e3325f1ba8b46f3123c4886777eac82780ee2146a33a871f691b86839c9d",
       "translator": {
-        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
         "model": null,
         "date": "2026-12-17",
         "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
@@ -7804,53 +7804,51 @@
       },
       "status": "translated",
       "contribution_keys": [
-        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
       ],
-      "contribution_key_count": 1,
+      "contribution_key_count": 2,
       "references": {
-        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
-        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
-        "prior_passed_target_sha256": "07a49eae1454aaba0ea374c77795e2b411d96ef6b21bdb90ede2e56ec3de8643",
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
         "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
         "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51"
       },
-      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads (commit 2e6526c63e): 1 changed key wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('Số giờ rảnh trước khi xóa: 2 đến 720 (30 ngày). Mặc định 24.'). Preserves NFC orthography ('xóa'), Latin digits, no Cf controls, 60 cells (unchanged). All other keys byte-identical to prior passed target. Independent i18n-auditor pass required before regenerating shipped.json."
+      "note": "Translator-only receipt for 2-key delta in wire.settings (session_compression_after_days.help: Default 14 -> 1 as 'Mặc định 1.', 77 cells; session_compression_enabled.help: 'lúc khởi động' -> 'tự động', matching corpus 'được ... tự động', 88 cells vs old 94 cells, within ~100-cell budget). Glossary 'bản ghi'/'phiên', precomposed NFC clean, no Cf/bidi controls, 917 other keys byte-identical to prior audited file. Independent i18n-auditor pass required before shipping."
     },
     {
       "locale": "vi",
       "namespace": "wire.settings",
-      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
       "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
-      "target_sha256": "e1acd446997e1dc5b9d020501572e2a7f7fb16db5d22f5a36706790d69d9ce44",
+      "target_sha256": "b295e3325f1ba8b46f3123c4886777eac82780ee2146a33a871f691b86839c9d",
       "translator": {
-        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
         "model": null,
         "date": "2026-12-17",
-        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+        "provenance": "Served model id not exposed in translator subagent context; left null rather than guessed."
       },
       "auditor": {
-        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; conversation 82784dc1-3794-4737-828d-e4f7c722c044; independent from translator 57b94469-5994-4702-9134-f724afdb5bbe)",
+        "agent": "i18n-auditor subagent (lopdev independent read-only audit; conversation 66bdbaba-7635-4951-83bf-7240ee5ed866; distinct from translator fad77821-5626-4bc4-b570-4bbcdc522d78 and source author at 1198c9ad4c70)",
         "model": null,
         "date": "2026-12-17",
+        "provenance": "Served model id not exposed in auditor subagent context; left null rather than guessed.",
+        "independent_from_translator": true,
         "result": "passed",
         "findings": 0,
-        "unresolved_blocker_major": 0,
-        "independent_from_translator": true,
-        "provenance": "Served model id not exposed in subagent context; left null rather than guessed."
+        "unresolved_blocker_major": 0
       },
       "status": "passed",
-      "keys_reviewed": [
-        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      "audited_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
       ],
+      "head": "6b416f5d41153faa0ffbe566d453bdc9ef5f58e0",
       "references": {
-        "head_audited": "4521d6a45349f4e0bd0ab13332691b106071a2d4",
-        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
-        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
-        "prior_passed_target_sha256": "07a49eae1454aaba0ea374c77795e2b411d96ef6b21bdb90ede2e56ec3de8643",
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
         "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
         "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51"
       },
-      "note": "Independent audit passed (4521d6a453): only wire.settings.session_cleanup_delegated_max_age_hours.help changed (48->24). Verified default=24/bounds 2..720, NFC vi orthography (xóa), Latin digits, 919/919 parity, 0 Cf, 60 cells; all other keys byte-identical."
+      "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): Mặc định 1 & idiomatic 'bản ghi cũ được nén tự động' (88c), glossary bản ghi/phiên, precomposed NFC clean, no Cf controls."
     }
   ]
 }

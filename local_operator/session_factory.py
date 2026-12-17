@@ -5997,9 +5997,57 @@ def _store_maintenance_thread_main(
         # The launch pass is over: release anything awaiting it BEFORE the
         # sweeps below, which run for the life of the process.
         done_event.set()
+        compression_worker: threading.Thread | None = None
+        if not stop_event.is_set():
+            compression_worker = threading.Thread(
+                target=_run_compression_sweeps,
+                args=(config_manager, config_dir, live_dir, stop_event),
+                name="store-compression-sweeps",
+                daemon=True,
+            )
+            try:
+                compression_worker.start()
+            except RuntimeError:
+                compression_worker = None
+                logger.debug("compression sweep worker could not start", exc_info=True)
         _run_delegated_sweeps(config_manager, config_dir, live_dir, stop_event)
+        if compression_worker is not None and stop_event.is_set():
+            compression_worker.join(timeout=1.0)
     finally:
         done_event.set()
+
+
+def _run_compression_sweeps(
+    config_manager: ConfigManager,
+    config_dir: Path,
+    live_dir: Path | None,
+    stop_event: threading.Event,
+) -> None:
+    """Periodic hourly transcript-compression and roster-compaction sweeps.
+
+    Runs alongside :func:`_run_delegated_sweeps` sharing ``stop_event``, with its
+    own cross-process flock (``.compression-sweep.lock``) and freshness stamp
+    (1 h steady-state, 5 s drain resume while ``budget_exhausted=True``, 30 s
+    budget per pass). Never raises into session startup or runtime loops.
+    """
+    if stop_event.is_set():
+        return
+    try:
+        from local_operator.session.compression import (
+            live_policy_provider,
+            run_compression_sweeps,
+        )
+
+        run_compression_sweeps(
+            config_dir,
+            live_policy_provider(config_manager, config_dir),
+            live_dir=live_dir,
+            actor="periodic",
+            should_stop=stop_event.is_set,
+            wait=stop_event.wait,
+        )
+    except Exception:  # noqa: BLE001 — housekeeping never fails a session start
+        logger.debug("transcript compression sweeps failed", exc_info=True)
 
 
 def _run_delegated_sweeps(
@@ -8325,20 +8373,20 @@ async def create_session(
     # Completion verification policy: for workspace sessions where config.yml
     # does NOT explicitly override ``completion_verification``, default to
     # Gen 16 deterministic gates (``mode="auto"``, ``strategy="deterministic"``).
-    # No-workspace sessions stay ``"off"``; SDK (``SessionSpec``, including
-    # ``automation_pipeline``) and ``lop exec`` explicitly apply their own
-    # policy via ``Session.set_completion_verification`` after construction.
+    # No-workspace sessions stay ``"off"``. The SDK applies its own policy;
+    # exec re-evaluates only the default after installing its final inventory.
     config_values = getattr(config_manager.get_config(), "values", None)
     cv_opt_in = _config_completion_verification(config_values)
     cv_strategy = _config_completion_verification_strategy(config_values) or "deterministic"
-    has_explicit_cv_mode = (
-        isinstance(config_values, Mapping)
-        and _normalize_config_completion_verification_mode(
-            config_values.get("completion_verification")
-        )
-        is not None
+    explicit_cv_mode = (
+        _normalize_config_completion_verification_mode(config_values.get("completion_verification"))
+        if isinstance(config_values, Mapping)
+        else None
     )
-    if cv_opt_in is not None and has_explicit_cv_mode:
+    # The effective mode alone cannot distinguish YAML `off` from a default
+    # (including an effort-only config). Carry the normalized choice to exec.
+    setattr(session, "_configured_completion_verification", explicit_cv_mode)
+    if cv_opt_in is not None and explicit_cv_mode is not None:
         cv_mode, cv_effort = cv_opt_in
         session.set_completion_verification(cv_mode, effort=cv_effort, strategy=cv_strategy)
     else:

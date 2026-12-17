@@ -742,34 +742,88 @@ async def _identity_by_start_time(record: SessionRecord) -> tuple[bool, str]:
     return True, ""
 
 
+def _windows_user_sid() -> str | None:
+    """The process token's user, not a username or a shared default owner group."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = getattr(ctypes, "WinDLL")("advapi32")
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32")
+    # GetCurrentProcessToken() is an inline SDK function (processthreadsapi.h),
+    # not an exported symbol. This query-only pseudo-handle needs no CloseHandle.
+    token = wintypes.HANDLE(-4)
+    token_user = 1
+    size = wintypes.DWORD()
+    advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+    if not size.value:
+        return None
+    user = ctypes.create_string_buffer(size.value)
+    if not advapi32.GetTokenInformation(token, token_user, user, size, ctypes.byref(size)):
+        return None
+    # TOKEN_USER begins with SID_AND_ATTRIBUTES.Sid, pointing into this buffer.
+    sid = ctypes.c_void_p.from_buffer(user)
+    text = wintypes.LPWSTR()
+    if not sid.value or not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        return None
+    try:
+        return text.value
+    finally:
+        kernel32.LocalFree(text)
+
+
+def _record_owned_by_user(fd: int) -> bool:
+    if os.name != "nt":
+        getuid = getattr(os, "getuid", None)
+        return getuid is not None and os.fstat(fd).st_uid == getuid()
+
+    # Windows st_uid is always zero. Compare the file owner SID to TokenUser,
+    # never to a group the account happens to belong to.
+    try:
+        from local_operator.operator.trust import _windows_security
+
+        security = _windows_security(fd)
+        if security is None or not security.owner:
+            return False
+        return security.owner == _windows_user_sid()
+    except Exception:  # noqa: BLE001 — any native reader failure refuses
+        return False
+
+
 def _same_uid(record: SessionRecord) -> bool:
     """Defensive same-account check on a record before acting on it.
 
-    The 0600 records under the 0700 run directory already make cross-account
-    access impossible — anything that can READ the record (control key
-    included) is already the owning account, which is the whole authorization
-    model of the mobile stack. This check exists for the one gap the file
-    mode cannot close: a record left world-readable by a downgraded directory
-    mode on a machine nobody audited would otherwise let one user's ``--all``
-    stop another user's agents. Refusing on a uid mismatch costs nothing and
-    closes that gap; it is belt-and-braces, not the primary boundary.
+    Runtime records contain a control key and should already be private to
+    the account (0600 under a 0700 directory on POSIX; ACLs on Windows).
+    Check the owner separately so a misconfigured, readable record cannot
+    let one user's ``--all`` stop another user's agents.
 
     A record with no readable owner reads as not-ours, which refuses — the
     conservative answer for a kill switch.
     """
     import json
 
-    path = registry.run_dir() / f"{record.pid}.json"
+    if type(record.pid) is not int or record.pid <= 0 or not isinstance(record.session_id, str):
+        return False
+    path = registry.record_path(record.pid)
     try:
-        stat = path.stat()
-        if stat.st_uid != os.getuid():
+        # Heartbeats replace this pathname atomically. Check ownership and read
+        # identity on the SAME open file, never across two generations of it.
+        with path.open("rb") as handle:
+            if not _record_owned_by_user(handle.fileno()):
+                return False
+            data = json.load(handle)
+        # Reject truncated records by the same schema as discovery. A recycled
+        # filename must not authorize a different session or pid.
+        if not isinstance(data, dict):
             return False
-        # The record on disk must still be THIS record: a recycled filename
-        # (pid reused by a new lop) would otherwise pass the uid check while
-        # describing a different session.
-        data = json.loads(path.read_text())
-        return data.get("session_id") == record.session_id
-    except (OSError, ValueError):
+        current = SessionRecord.from_json(data)
+        return (
+            type(current.pid) is int
+            and current.pid == record.pid
+            and bool(record.session_id)
+            and current.session_id == record.session_id
+        )
+    except (OSError, TypeError, ValueError, RecursionError):
         return False
 
 

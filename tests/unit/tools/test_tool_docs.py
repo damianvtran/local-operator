@@ -523,7 +523,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # by tightening channel_history's null-body prose, channel_thread's field list
     # and shared_history's `not_shared` sentence (same facts, fewer words).
     # Measured by this test's own print; no other ledger entry changes.
-    "bridge": 2002,
+    # 2002 -> 1951: tighten directory/DM/post so the optional Vault reference
+    # hint also fits the cap. Re-measured with this test's renderer, gate closed.
+    "bridge": 1951,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -641,7 +643,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED 2026-12-16 (blanket access + user block list): 1434 -> 1474
     # (+40 tokens documenting blanket access, Settings -> Computer / lop computer
     # blocklist, and password managers in deferred tool://computer notes).
-    "computer": 1474,
+    # RE-MEASURED 2026-12-17 (Mac cursor): 1474 -> 1484 (+10 tokens for the
+    # public `i` label and privacy guidance in the tool://computer description).
+    # RE-MEASURED 2026-12-17 via this ledger: 1484 -> 1580 (+96 deferred tokens
+    # for background leases, cursor scope and worker/browser guidance).
+    "computer": 1580,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
@@ -1462,11 +1468,14 @@ def test_the_roster_note_renders_only_when_the_live_enum_supports_it(
     assert "`channel_id`" in allowed and "look up names in `directory`" in allowed
 
 
-def test_the_designated_bridge_reference_fits_the_cap(tmp_path) -> None:
+@pytest.mark.parametrize("vault_open", [False, True])
+def test_the_designated_bridge_reference_fits_the_cap(tmp_path, monkeypatch, vault_open) -> None:
     from types import SimpleNamespace
 
     from local_operator.aida.state import write_state
+    from local_operator.vault_agent import eligibility
 
+    monkeypatch.setattr(eligibility, "is_open", lambda _root: vault_open)
     session_id = "sess_docs_cos"
     write_state(tmp_path, {"session_id": session_id})
     runtime = SimpleNamespace(config_dir=tmp_path, session_id=session_id)
@@ -1477,6 +1486,7 @@ def test_the_designated_bridge_reference_fits_the_cap(tmp_path) -> None:
     doc = make_tool_doc_resolver(lambda: tools)("tool://bridge")
     assert doc is not None
     assert len(doc) <= DOC_SOFT_CAP_CHARS, f"designated tool://bridge: {len(doc)} chars"
+    assert ("vault_items" in doc) is vault_open
     for fact in (
         "Designated chief of staff only",
         "active members and pending invitations",

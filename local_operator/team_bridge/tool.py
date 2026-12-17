@@ -446,7 +446,7 @@ def _model_page_json(result: Any, file_states: _FileReadStates) -> str:
 
 #: Marker that opens the vault-item reference note (closed-grammar ids only,
 #: never secret values or sender free text).
-_VAULT_ITEMS_NOTE_MARKER = "[bridge vault items — resolve with secret(op='vault_resolve', ...)]"
+_VAULT_ITEMS_NOTE_MARKER = "[bridge vault items — references only, not authorization]"
 
 
 def _collect_vault_item_pills(payload: Any) -> tuple[VaultItemPill, ...]:
@@ -929,7 +929,7 @@ class BridgeToolParams(BaseModel):
     vault_items: list[dict[str, str]] = Field(
         default_factory=list,
         max_length=VAULT_ITEMS_MAX_PER_MESSAGE,
-        description="Vault item refs [{vault_id, item_id}] on dm/channel_post.",
+        description="Internal dm/channel_post: [{vault_id,item_id}] from vault_share, not grants.",
     )
 
     @field_validator("to")
@@ -6883,6 +6883,14 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
             # a body, so it needs no bound — if that invariant ever changes,
             # this is the line that must move above the ``ok`` test (review N-1).
             content = bound_inline_data_uris(content)
+            # A post receipt confirms hub acceptance only. Keep the reminder out of
+            # pending/failed posts and off the wire sent to the recipient.
+            if (
+                op in ("dm", "channel_post")
+                and outcome.get("receipt_stage") == "server_accepted"
+                and outcome.get("vault_items")
+            ):
+                content += "\nVault reference only: no access grant or proof of receipt or use."
             notes = _model_notes(outcome)
             if notes and not peer_receipt:
                 # A peer receipt is already the whole outcome as JSON, warning

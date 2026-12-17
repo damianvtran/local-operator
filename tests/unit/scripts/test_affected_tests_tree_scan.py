@@ -733,7 +733,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `rig.iso` is `Rig.iso = str(tmp_path / "iso")`, a synthetic directory the
 #: detector cannot place through the attribute; it never scans product code.
 #: The file's other three walks (846, 968, 1011) are already placed outside the repo.
-_UNSEEN_WALKS = 454
+#: 454 -> 459 after #5410 (98145ea918, 2026-12-17):
+#: tests/unit/network/test_windows_file_pull.py:107,125,138,152 call `iterdir()`
+#: on `link.part.parent`, the synthetic `tmp_path/viewer/network/staging/files`
+#: from `_Loopback(tmp_path)`. Line 304 checks the held guard in `path.parent`:
+#: the rename callback receives `target` under `tmp_path/cache/store`. None of
+#: these five walks scans product code.
+_UNSEEN_WALKS = 459
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

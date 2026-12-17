@@ -1013,7 +1013,7 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
         compression_age["maximum"],
         compression_age["unit"],
     ) == ("int", 1, 3650, "days")
-    assert compression_age["value"] == compression_age["default"] == 14
+    assert compression_age["value"] == compression_age["default"] == 1
     assert compression_age["gated_by"] == "session.compression.enabled"
     # The status command interval is the fourth: "every 30" is only renderable
     # as seconds, and its bounds are the runner's own clamp.

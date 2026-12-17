@@ -193,6 +193,7 @@ _PRICE_CATALOGUE_KEYS: dict[str, tuple[str, ...]] = {
     "google-vertex": ("google-vertex", "google"),
     "xai": ("xai",),
     "deepseek": ("deepseek",),
+    "together": ("togetherai",),
     "mistral": ("mistral",),
     "kimi": ("moonshotai", "kimi-for-coding"),
     "zai": ("zai", "zai-coding-plan"),

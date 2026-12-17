@@ -204,9 +204,9 @@ def test_a_malformed_mint_is_refused_before_route_15(config_dir, open_gate, bad)
             403,
             {"code": "conversation_vaults_disabled"},
             "conversation_vaults_disabled",
-            "aren't available yet",
+            "Conversation vaults are disabled",
         ),
-        (503, {"code": "vault_unavailable"}, "unavailable", "isn't available yet"),
+        (503, {"code": "vault_unavailable"}, "unavailable", "do not retry now"),
     ],
 )
 def test_route_15_refusals_map_to_a_remedy(
@@ -553,6 +553,7 @@ def test_a_closed_gate_refuses_before_any_call(config_dir, monkeypatch) -> None:
     with pytest.raises(VaultAgentRefusal) as info:
         _resolve(config_dir, transport)
     assert info.value.code == "not_available"
+    assert "lop vault status --json" in str(info.value) and "fresh session" in str(info.value)
     assert transport.calls == []
 
 

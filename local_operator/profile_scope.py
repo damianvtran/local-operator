@@ -275,20 +275,27 @@ async def durable_write_decision(
     delivered is not a yes, and failing open here would let a broken host silently
     grant account-wide writes.
 
-    Returns ``(origin, reason)`` where reason is ``granted``, ``no_seam`` (this
-    host has no approval channel — desktop/headless today), ``declined`` (the
-    callback answered None: the user said no) or ``error`` (the channel failed).
+    Only ``granted`` authorizes a write. A draft is ``proposed``. No applicable
+    host callback means ``no_seam``; a callback without an approval surface is
+    ``unavailable`` rather than ``declined`` (the person actually said no).
     The distinction is the refusal's subject: "this run cannot ask" and "the user
     declined" are different facts, and conflating them told the model to re-ask a
     question the user had already answered.
     """
-    callback = getattr(context, "authorize_durable_write", None) if context is not None else None
-    if callback is None:
-        return None, WriteReason("no_seam")
     from local_operator.harness.approval import ApprovalUnavailableError
+    from local_operator.harness.types import ProposedProfileWrite, QueuedHubPull
     from local_operator.network.types import MeshRefusal
 
+    callback = getattr(context, "authorize_durable_write", None)
     try:
+        if callback is None:
+            # A proposal-only host can never grant, even if its callback misbehaves.
+            # Check at dispatch: a local steer may have joined an in-flight turn.
+            propose = getattr(context, "propose_profile_write", None)
+            draft = propose(intent) if propose is not None else None
+            if isinstance(draft, ProposedProfileWrite):
+                return draft, WriteReason("proposed")
+            return None, WriteReason("no_seam")
         origin = await callback(intent)
     except ApprovalUnavailableError:
         # Nobody could be asked (headless, no tty, no attached surface). Named
@@ -316,8 +323,6 @@ async def durable_write_decision(
             "durable-write consent seam failed: %s; refusing", type(exc).__name__, exc_info=True
         )
         return None, WriteReason("error", fault=type(exc).__name__)
-    from local_operator.harness.types import ProposedProfileWrite, QueuedHubPull
-
     if isinstance(origin, ProposedProfileWrite):
         # Filed for review in Agents; not a grant and not a refusal.
         return origin, WriteReason("proposed")

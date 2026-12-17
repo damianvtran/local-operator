@@ -176,9 +176,8 @@ class VaultItemPill:
 
     def agent_hint(self) -> str:
         return (
-            f"Vault item: vault_id={self.vault_id} item_id={self.item_id} "
-            f'(use secret(op="vault_resolve", vault_id="{self.vault_id}", '
-            f'item_id="{self.item_id}"))'
+            "Vault reference only. If independently authorized and the tool offers it: "
+            f'secret(op="vault_resolve", vault_id="{self.vault_id}", item_id="{self.item_id}")'
         )
 
 

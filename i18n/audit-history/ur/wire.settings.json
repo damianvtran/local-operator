@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.settings",
-  "history_sha256": "150389948c362e7aba1c463c274721be58723af3d65f00d6cd83a14825a21906",
+  "history_sha256": "4880df8821f4926e3a50839775c4dad43560b39d66ea3c2cc77680857b12ee5f",
   "entries": [
     {
       "locale": "ur",
@@ -8002,11 +8002,11 @@
     {
       "locale": "ur",
       "namespace": "wire.settings",
-      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
       "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
-      "target_sha256": "82b5db2ee160108674daeec45d4f014b7d78b70144470da271111acd525b0491",
+      "target_sha256": "fdefdeab0c041803ce0fdff45fa75907841e0bc1656a768478ff21e9ee14fb82",
       "translator": {
-        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
         "model": null,
         "date": "2026-12-17",
         "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
@@ -8018,53 +8018,51 @@
       },
       "status": "translated",
       "contribution_keys": [
-        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
       ],
-      "contribution_key_count": 1,
+      "contribution_key_count": 2,
       "references": {
-        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
-        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
-        "prior_passed_target_sha256": "cfb879220411ae55ecf59008d185e583cc1853646bbdf7583ab6a069ce8dd7f0",
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
         "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
         "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
       },
-      "note": "Translator-only receipt for feat/activity-based-retention-scratchpads (commit 2e6526c63e): 1 changed key wire.settings.session_cleanup_delegated_max_age_hours.help updated numeral 48 -> 24 ('حذف سے پہلے بے کار گھنٹے: 2 تا 720 (30 دن)۔ ڈیفالٹ 24۔'). Preserves Urdu full stops (U+06D4), Latin digits, NFC, no manual bidi/Cf controls, 54 cells (unchanged). All other keys byte-identical to prior passed target. Independent i18n-auditor pass required before regenerating shipped.json."
+      "note": "Translator-only receipt for 2-key delta in wire.settings (session_compression_after_days.help: Default 14 -> 1 as 'ڈیفالٹ 1۔', 76 cells; session_compression_enabled.help: 'لانچ پر' -> 'خودکار', matching adjacent session_compression.description 'خودکار پڑھے جاتے ہیں' and corpus 'خودکار', 109 cells vs old 110 cells and en 107 cells — flagged as slightly over ~100-cell note like English itself). Latin digits per ur guide, Urdu '؛'/'۔', glossary 'ٹرانسکرپٹ'/'سیشن', logical order with zero manual bidi/Cf controls, NFC clean, 917 other keys byte-identical to prior audited file. Independent i18n-auditor pass required before shipping."
     },
     {
       "locale": "ur",
       "namespace": "wire.settings",
-      "source_sha256": "1bc4799ce88951ce17cf9c896dfae8245387889d164f7f87e4d27a4b7f409e3b",
+      "source_sha256": "59e8640a766518b5b0080d6b6830482d4b6dc54d30d31e4d892ea56db48ba9f9",
       "context_sha256": "8ae319470f58210c1917333219389d1fd81e4fc6951d3db5fbccadc8ebc53c1b",
-      "target_sha256": "82b5db2ee160108674daeec45d4f014b7d78b70144470da271111acd525b0491",
+      "target_sha256": "fdefdeab0c041803ce0fdff45fa75907841e0bc1656a768478ff21e9ee14fb82",
       "translator": {
-        "agent": "i18n-translator subagent (lopdev, direct LLM translation, no MT service; conversation 57b94469-5994-4702-9134-f724afdb5bbe; did not author English source at 2e6526c63e77)",
+        "agent": "i18n-translator subagent (direct LLM translation, no MT service; conversation fad77821-5626-4bc4-b570-4bbcdc522d78; did not author English source at 1198c9ad4c70)",
         "model": null,
         "date": "2026-12-17",
-        "provenance": "Served model id not exposed in subagent context; left null rather than guessed (orchestrator/auditor may record actual served model from dispatch metadata)."
+        "provenance": "Served model id not exposed in translator subagent context; left null rather than guessed."
       },
       "auditor": {
-        "agent": "i18n-auditor subagent (lopdev, independent read-only audit, no MT service; conversation 82784dc1-3794-4737-828d-e4f7c722c044; independent from translator 57b94469-5994-4702-9134-f724afdb5bbe)",
+        "agent": "i18n-auditor subagent (lopdev independent read-only audit; conversation 66bdbaba-7635-4951-83bf-7240ee5ed866; distinct from translator fad77821-5626-4bc4-b570-4bbcdc522d78 and source author at 1198c9ad4c70)",
         "model": null,
         "date": "2026-12-17",
+        "provenance": "Served model id not exposed in auditor subagent context; left null rather than guessed.",
+        "independent_from_translator": true,
         "result": "passed",
         "findings": 0,
-        "unresolved_blocker_major": 0,
-        "independent_from_translator": true,
-        "provenance": "Served model id not exposed in subagent context; left null rather than guessed."
+        "unresolved_blocker_major": 0
       },
       "status": "passed",
-      "keys_reviewed": [
-        "wire.settings.session_cleanup_delegated_max_age_hours.help"
+      "audited_keys": [
+        "wire.settings.session_compression_after_days.help",
+        "wire.settings.session_compression_enabled.help"
       ],
+      "head": "6b416f5d41153faa0ffbe566d453bdc9ef5f58e0",
       "references": {
-        "head_audited": "4521d6a45349f4e0bd0ab13332691b106071a2d4",
-        "base": "2e6526c63e775f06b2ca68990e79587457defc43",
-        "prior_passed_source_sha256": "6eae0c2803476fa7cbddb8c0e5575ae5f4791ed7f1e9ceba7aaa14ae7447669d",
-        "prior_passed_target_sha256": "cfb879220411ae55ecf59008d185e583cc1853646bbdf7583ab6a069ce8dd7f0",
+        "base": "1198c9ad4c70774c86eae2fbf7b76ed00cac5188",
         "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
         "style_guide_sha256": "7276e96210fe5f23fd82a39ae4cc0c88b2c1009d3a551d914efc3f61516eddc4"
       },
-      "note": "Independent audit passed (4521d6a453): only wire.settings.session_cleanup_delegated_max_age_hours.help changed (48->24). Verified default=24/bounds 2..720, logical RTL, U+06D4 full stops, Latin digits, 919/919 parity, NFC, 0 bidi/Cf, 54 cells; rest identical."
+      "note": "Independent audit passed (2/2 delta keys at 6b416f5d41; 917 unchanged keys byte-identical): ڈیفالٹ 1 & corpus-aligned 'خودکار کمپریس ہوتے ہیں' (109c), Latin digits, Urdu ؛/۔, glossary ٹرانسکرپٹ/سیشن, logical RTL order, zero Cf controls, display_tr RLI/PDI clean."
     }
   ]
 }

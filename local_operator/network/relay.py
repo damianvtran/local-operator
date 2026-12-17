@@ -6695,6 +6695,26 @@ class _DialFlight:
     error: BaseException | None = None
 
 
+def _tcp_listener(address: tuple[str, int], backlog: int) -> socket.socket:
+    """Bind a relay endpoint without permitting a second Windows listener.
+
+    POSIX reuse permits a quick restart. Winsock's SO_REUSEADDR instead lets
+    another process bind a live address, even for the loopback control port.
+    """
+    option = (
+        getattr(socket, "SO_EXCLUSIVEADDRUSE") if sys.platform == "win32" else socket.SO_REUSEADDR
+    )
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, option, 1)
+        listener.bind(address)
+        listener.listen(backlog)
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
 class RelayServer:
     """The listener, the links, the dispatch, and the loopback control surface."""
 
@@ -7045,10 +7065,7 @@ class RelayServer:
 
     def bind(self) -> tuple[str, int]:
         """Bind the peer listener. Returns the address it actually bound."""
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((self.settings.listen_address, self.settings.port))
-        listener.listen(16)
+        listener = _tcp_listener((self.settings.listen_address, self.settings.port), 16)
         self._listener = listener
         host, port = listener.getsockname()[:2]
         # RECORD WHAT WE ACTUALLY BOUND. Every advertised endpoint is built from
@@ -7108,10 +7125,7 @@ class RelayServer:
         return server.address
 
     def bind_control(self) -> tuple[str, int]:
-        control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        control.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        control.bind(("127.0.0.1", 0))
-        control.listen(8)
+        control = _tcp_listener(("127.0.0.1", 0), 8)
         self._control = control
         host, port = control.getsockname()[:2]
         self._control_port = int(port)

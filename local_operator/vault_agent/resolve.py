@@ -45,12 +45,16 @@ from local_operator.vault_agent.client import (
     VaultClient,
 )
 
-#: The one sentence for the dark state (production today: the delegation port is
-#: unwired, so routes 27-30 answer 503 and route 1 says delegations_available
-#: false). Not an error loop: the agent is told plainly and to stop.
+#: A closed local eligibility gate and a service refusal are different facts.
+#: Neither determines whether another runtime, account or device has access.
+GATE_CLOSED = (
+    "Radient Vault is not available to this agent now. Check `lop vault status --json` "
+    "as in guide://credentials. If available, check the tools in a fresh session. "
+    "Do not send the value or switch channels."
+)
 UNAVAILABLE = (
-    "Agent access to Radient Vault isn't available yet (the service answered "
-    "'unavailable'). Do not retry now; tell the user it is not available yet."
+    "Radient Vault returned 'unavailable' for this request. Stop and report that refusal; "
+    "do not retry now."
 )
 NOT_CONNECTED = (
     "This agent has no live Radient Vault access. Ask the user to run "
@@ -309,10 +313,10 @@ def refusal_for(
         return VaultAgentRefusal(
             code,
             "Radient Vault isn't available for this account's organization (it needs a "
-            "Team plan or active free trial). Use the local secret store instead.",
+            "Team plan or active free trial). Stop; the local store cannot replace this handoff.",
         )
     if code == "conversation_vaults_disabled":
-        return VaultAgentRefusal(code, "Conversation vaults aren't available yet.")
+        return VaultAgentRefusal(code, "Conversation vaults are disabled. Stop this handoff.")
     if status == 410 or code in ("secret_expired", "vault_item_expired"):
         return VaultAgentRefusal(
             code or "expired", "That Vault item has expired. Ask the user to share it again."
@@ -833,11 +837,7 @@ def resolve_item(
     if gate is None:
         # Defence in depth: the verb is not on the schema when the gate is
         # closed, so reaching here means a stale schema or a forged call.
-        raise VaultAgentRefusal(
-            "not_available",
-            "Radient Vault agent access is not available on this machine (it needs a "
-            "signed-in Radient Team plan and enrolled Vault device). Use the local secret store.",
-        )
+        raise VaultAgentRefusal("not_available", GATE_CLOSED)
     if not gate.is_gen2 and eligibility.is_floor_pinned_gen2(config_dir):
         raise VaultAgentRefusal(
             "floor_unavailable",
