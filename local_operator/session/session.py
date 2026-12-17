@@ -1864,6 +1864,61 @@ def _process_boot_build() -> Any:
     return _PROCESS_BOOT_BUILD
 
 
+def _resolved_tool_generation(
+    previous: tuple[str | None, str] | None = None,
+) -> tuple[str | None, str]:
+    """Return ``(generation_path, version)`` for the active ``lop`` install.
+
+    Resolves the live ``~/.local/share/lop/current`` symlink via
+    :func:`local_operator.update.current_generation` and pairs it with the
+    distribution version. When ``current_generation()`` still names the exact
+    same immutable generation directory recorded in ``previous``, we return
+    ``previous`` directly without rescanning ``site-packages`` dist-info on
+    every turn (~0.01-0.15 ms ``readlink`` instead of ~10-20 ms metadata walk).
+    When no generation layout is present (editable checkout, plain venv, or
+    isolated test HOME), falls back to ``(None, installed_version())``. Never
+    raises: unreadable pointers/metadata degrade to ``(None, "")``.
+    """
+    try:
+        from local_operator import update as update_mod
+
+        generation = update_mod.current_generation()
+        if generation is not None:
+            gen_path = str(generation)
+            if previous is not None and previous[0] == gen_path:
+                return previous
+            version = update_mod.generation_version(generation) or update_mod.installed_version()
+            return (gen_path, version)
+        return (None, update_mod.installed_version())
+    except Exception:  # noqa: BLE001 — an unreadable install stamp must never break a turn
+        logger.debug("could not resolve current install generation", exc_info=True)
+        return (None, "")
+
+
+def _tool_generation_moved(
+    previous: tuple[str | None, str],
+    current: tuple[str | None, str],
+) -> bool:
+    """Whether ``current`` proves a generation or version move past ``previous``.
+
+    A transient unreadable pointer (``previous`` had a concrete generation path
+    and ``current`` degraded to ``(None, same_or_empty_version)`` during an
+    atomic macOS symlink rename) returns ``False`` so we do not churn tool
+    models on a ``readlink`` race.
+    """
+    if current == previous:
+        return False
+    prev_gen, prev_ver = previous
+    curr_gen, curr_ver = current
+    if curr_gen is None and not curr_ver:
+        return False
+    if curr_gen is not None and curr_gen != prev_gen:
+        return True
+    if curr_ver and curr_ver != prev_ver:
+        return True
+    return False
+
+
 def _restored_journal_interruption(directory: Any) -> tuple[str, str, str, str] | None:
     """The interruption a successor boot owes its own context, or ``None``.
 
@@ -8443,6 +8498,7 @@ class Session:
         self._notify_authority_available = self._notify_tool_callable() is not None
         self._computer_worker: Any = None
         self._computer_host_advertisable = self._computer_tool_advertisable()
+        self._tool_generation: tuple[str | None, str] | None = _resolved_tool_generation()
         self._merge_capability_tools()
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
@@ -26506,6 +26562,91 @@ class Session:
                 [tool for tool in self._tools if tool.name != "computer"], republish=False
             )
 
+    def _reconcile_generation_tools(self) -> bool:
+        """Rebuild cached builtin tool schemas when the install generation moves.
+
+        Runs at the TURN boundary (inside :meth:`_run_turn`, before
+        ``_published_tools`` is cleared and before ``_build_tool_context``) so
+        a long-lived session never keeps a stale construction-time tool surface
+        after an update flips ``~/.local/share/lop/current`` or bumps the
+        resolved version (2026-12-16 0.126.5 -> 0.127.1 ``sessions(op='peek',
+        scan_before=...)`` parity incident).
+
+        Negative control: when neither the resolved generation path nor the
+        version moved, returns ``False`` immediately without calling
+        ``create_tools`` or replacing any ``AgentTool`` object, avoiding per-turn
+        model churn.
+
+        Preservation: rebuilds ONLY builtin tools already present in
+        ``self._tools`` (in place, keeping provider-visible tool order stable and
+        never resurrecting pruned tools such as a child's removed ``task``), keeps
+        MCP and custom non-builtin tools verbatim, re-applies declaration and
+        op-scope narrowing via :meth:`refresh_tools`, and leaves session state,
+        in-flight approvals, and running jobs untouched.
+
+        Honest runtime boundary: under the immutable install-generation layout
+        (``docs/design-install-generations.md``), a process booted from an older
+        generation's venv still holds that generation's imported Python modules
+        in ``sys.modules``/``sys.path``; loading newly shipped Python code from a
+        different venv still requires a process handover onto the new generation
+        (stale-build retirement or ``/reload``). This reconciler closes the
+        session-level tool-surface cache freeze whenever the runtime's resolved
+        generation/builders move.
+        """
+        previous = getattr(self, "_tool_generation", None)
+        current = _resolved_tool_generation(previous)
+        if previous is None:
+            self._tool_generation = current
+            return False
+        if not _tool_generation_moved(previous, current):
+            return False
+        try:
+            from local_operator.tools import registry as tool_registry
+
+            present_builtins = [
+                tool.name for tool in self._tools if tool.name in tool_registry.TOOL_BUILDERS
+            ]
+            if not present_builtins:
+                self._tool_generation = current
+                return False
+            context = self._build_tool_context()
+            if any(name in ("web_search", "web_read", "web_fetch") for name in present_builtins):
+                try:
+                    from local_operator.config_watch import existing_watcher
+
+                    watcher = existing_watcher(self._config_dir)
+                    if watcher is not None:
+                        values = watcher.values
+                        search_raw = values.get("web_search")
+                        fetch_raw = values.get("web_fetch")
+                        if isinstance(search_raw, Mapping):
+                            context.web_search_settings = dict(search_raw)
+                        if isinstance(fetch_raw, Mapping):
+                            context.web_fetch_settings = dict(fetch_raw)
+                except Exception:  # noqa: BLE001 — watcher read must never block a rebuild
+                    logger.debug(
+                        "could not hydrate web settings for generation tool rebuild",
+                        exc_info=True,
+                    )
+            intent_kwargs: dict[str, Any] = (
+                {"include_intent": False} if not self._include_tool_intent else {}
+            )
+            fresh = tool_registry.create_tools(
+                context,
+                enabled=present_builtins,
+                **intent_kwargs,
+            )
+            rebuilt = {tool.name: tool for tool in fresh}
+            updated = [rebuilt.get(tool.name, tool) for tool in self._tools]
+            self.refresh_tools(updated, republish=False)
+            if not self._is_streaming:
+                self._published_tools = None
+            self._tool_generation = current
+            return True
+        except Exception:  # noqa: BLE001 — a schema refresh must never break a turn
+            logger.warning("could not rebuild tool surface after generation change", exc_info=True)
+            return False
+
     async def _cleanup_computer_use_turn(
         self,
         *,
@@ -30358,6 +30499,9 @@ class Session:
             # apply them before either prompt inventory or wire tools freeze.
             self._reconcile_notify_tool()
             self._reconcile_computer_tool()
+            # Rebuild cached builtin tool schemas/models when the active install
+            # generation moves between turns (see ``_reconcile_generation_tools``).
+            self._reconcile_generation_tools()
             # This turn has published nothing yet, so the first provider call
             # below captures the inventory as it stands NOW — with the web-tool
             # reconcile above already applied — and every later call in the turn

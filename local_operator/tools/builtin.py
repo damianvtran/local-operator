@@ -25221,7 +25221,10 @@ def build_sessions_tool(context: ToolContext) -> AgentTool | None:
     return AgentTool(
         name="sessions",
         label="Sessions",
-        description=_SESSIONS_TOOL_DESCRIPTION if controls else _SESSIONS_BASE_DESCRIPTION,
+        # Derive dynamically rather than pinning the import-time constant so a
+        # turn-boundary tool-surface rebuild reflects updated SessionsParams /
+        # _SESSIONS_OP_FIELDS alongside _sessions_schema(controls=controls).
+        description=_sessions_tool_description(controls=controls),
         parameters=_sessions_schema(controls=controls),
         # Static tier is the highest any op needs (``stop`` ends a process);
         # the per-call hook downgrades the reads so list/info never prompt.
