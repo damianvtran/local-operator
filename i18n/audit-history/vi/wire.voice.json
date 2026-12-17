@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.voice",
-  "history_sha256": "ce3e57b7174f0748397b0c9ff012debcc3696ce74bfbc65f8a158b3b283c62de",
+  "history_sha256": "f510b732674d95d4d1c78a3a3e1ad36c3717b0f328492536bbfa67e59102670c",
   "entries": [
     {
       "locale": "vi",
@@ -120,6 +120,37 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for the wire.voice delta (Vietnamese): new keys summary_always.label and summary_always.help (always-add-a-spoken-summary setting). Independent audit NOT completed, so wire.voice is not shipped for this locale until a passed receipt is appended. Source hash pins the full current en namespace; context and translated target hashes are the files translated against. Glossary i18n/glossary.md and i18n/style-guides/vi.md. Label fits the context maxCells 29 (display cells counted with East Asian width). Register matches the neighbouring max_spoken_chars strings; 'credit' follows the locale's existing relay.shell.usage.unit_credits term. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.voice",
+      "source_sha256": "86e8dd18a7210f913b10061a806ab2e1ce2fe7070074ce939556845f778aa1c0",
+      "context_sha256": "55c65b11fddc18583f6f176a6985da5423aaaddea14e4620ad2469ce68608330",
+      "target_sha256": "642f4dd2ef8831ac09e7158ee6b1cbb340e06f8fec123bbbb7bbb33753dd5ac1",
+      "translator": {
+        "agent": "lopdev i18n-translator (translator-only brief), session cad3a30bd3c0",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-12-17"
+      },
+      "auditor": {
+        "agent": "lopdev i18n-auditor (independent audit-only brief; did not author or edit any audited translation)",
+        "session": "49f96857f19a",
+        "session_kind": "lopdev session id of the auditing i18n-auditor",
+        "model": "anthropic/claude-sonnet-5-5",
+        "model_kind": "served model as stated in the session's own system prompt",
+        "underlying_model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-12-17",
+        "fallback": "none known: no provider fallback surfaced in the session; the auditor inspected no harness route log",
+        "result": "clean",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "finding_detail": "0 blocker, 0 major, 0 minor, 0 nit",
+        "independent_from_translator": true,
+        "translator_session": "cad3a30bd3c0",
+        "scope": "audit of the 2 new keys wire.voice.summary_always.label and wire.voice.summary_always.help; the other 43 keys were already audited and signed passed and were not re-audited, but this receipt pins the whole current namespace hashes"
+      },
+      "status": "passed",
+      "note": "Independent audit of the 2 new wire.voice keys (summary_always.label, summary_always.help) against en/wire.voice.json + wire.voice.context.json, i18n/glossary.md, the locale style guide and shipped neighbours. Source, context and target sha256 recomputed from the files on disk and equal the translator receipt. Scripted: key set equals en (45 keys); no {placeholders}, ICU or markup in either key (none in en); NFC; no bidi/zero-width/control characters; no ASCII quotes. Label display width (East Asian width; combining marks 0, CJK 2) vs context maxCells 29: es 26, fr 24, hi 27, ru 23, ur 26, vi 27, zh-CN 16, all within the limit. Terminology matches the shipped corpus: 'credit' equals relay.shell.usage.unit_credits in the locale (créditos, crédits, क्रेडिट, кредиты, کریڈٹس, tín dụng, 点数), 'voice/speech' as in the neighbouring wire.voice strings, 'reply' as in max_spoken_chars. Meaning: label conveys always/spoken/summary (es, fr, ru drop the verb 'add' as a terse noun-phrase label, acceptable); help conveys longer replies end with a short playable summary, works even with voice off, replies grow slightly, playing uses credit. Address follows each style guide: es tú ('puedes'), fr vous ('vous pouvez'), hi आप, ur آپ, vi bạn, ru impersonal ('можно', no вы/ты), zh pronoun-free. Same model family as the translator (anthropic/claude-sonnet-5-5), different session and brief. Text-level audit only: no rendered, TTS-playback, native-speaker, pseudo-locale or RTL rendering check performed."
     }
   ]
 }
