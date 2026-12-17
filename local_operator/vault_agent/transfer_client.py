@@ -157,6 +157,10 @@ class TransferClient:
             content=_json(body),
             roster_binding=self._binding,
             pre_http_guard=guard,
+            # A proof consumes its challenge even if the reply is a 401. The
+            # Bridge refresh helper can only replay identical bytes, so fail
+            # closed there. A challenge request itself carries no such proof.
+            refresh_on_401="challenge" not in body,
             max_response_bytes=wire.MAX_RESOLVE_RESPONSE_BYTES,
             accept="application/json",
             extra_headers={"Cache-Control": "no-store", "Content-Type": "application/json"},

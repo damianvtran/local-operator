@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import textwrap
+from copy import deepcopy
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -249,23 +250,7 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
     vault_open = _vault_gate_open()
     parameters = _vault_schema(SecretParams.model_json_schema(), vault_open)
     description = _DESCRIPTION + (_VAULT_CLAUSE if vault_open else "")
-    # A transfer-only enrollment does not activate ordinary Vault operations.
-    if getattr(getattr(context, "bridge_runtime", None), "transfer_device", None) is not None:
-        from local_operator.vault_agent.transfer import available
-
-        if available(context):
-            properties = parameters["properties"]
-            properties["op"]["enum"].append("transfer")
-            properties["recipient"] = {
-                "type": "string",
-                "description": "transfer: exact teammate name",
-            }
-            description += (
-                " transfer: only for the local owner’s exact ‘send MY_KEY to Ben’s agent’ request."
-                " Pass name and recipient only (no value). Sends an independent copy via DM;"
-                " not a revocable share. Never retry an unknown outcome via another route."
-            )
-    return AgentTool(
+    tool = AgentTool(
         name="secret",
         label="Secret",
         description=description,
@@ -283,6 +268,30 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
         interruptible=False,
         execute=execute_secret,
     )
+    return with_transfer_schema(tool, context)
+
+
+def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
+    """Extend only the built-in schema, never replace an executor or its approval policy."""
+    runtime = getattr(context, "bridge_runtime", None)
+    if tool.execute is not execute_secret or getattr(runtime, "transfer_device", None) is None:
+        return tool
+    from local_operator.vault_agent.transfer import available
+
+    if not available(context) or "transfer" in tool.parameters["properties"]["op"]["enum"]:
+        return tool
+    # A warm tool can be shared with another session. Keep the existing Vault
+    # gate, intent schema and ordinary verbs exactly as the registry built them.
+    parameters = deepcopy(tool.parameters)
+    properties = parameters["properties"]
+    properties["op"]["enum"].append("transfer")
+    properties["recipient"] = {"type": "string", "description": "transfer: exact teammate name"}
+    description = tool.description + (
+        " transfer: only for the local owner’s exact ‘send MY_KEY to Ben’s agent’ request."
+        " Pass name and recipient only (no value). Sends an independent copy via DM;"
+        " not a revocable share. Never retry an unknown outcome via another route."
+    )
+    return tool.model_copy(update={"parameters": parameters, "description": description})
 
 
 #: Per-row description cap for ``op='list'``. Long enough to tell two similar

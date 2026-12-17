@@ -234,6 +234,7 @@ class Relay:
         self.expiry = NOW + 3600
         self.bad = ""
         self.text = TEXT
+        self.label = "Ben"
         self.paths: list[str] = []
         self.requests: list[bytes] = []
         self.opened = False
@@ -324,10 +325,14 @@ class Relay:
         if path == "/v1/vaults/agent/bootstrap":
             return httpx.Response(200, json=self.fa.make_bootstrap())
         if path == "/v1/messaging/directory":
+            if self.bad == "directory-rotate" and self.paths.count(path) == 1:
+                self.secret = secrets.token_urlsafe()
+                self.store.update("MY_KEY", self.secret.encode())
+                return httpx.Response(503)
             people = [
                 {
                     "account_id": "target",
-                    "display_label": "Ben",
+                    "display_label": self.label,
                     "bridge_enabled": True,
                     "bridge_state": "active",
                     "agent": {"endpoint_id": "bep_target", "state": "active"},
@@ -335,6 +340,15 @@ class Relay:
             ]
             if self.bad == "duplicate":
                 people.append({"account_id": "other", "display_label": "ben"})
+            if self.bad == "homonym" or (self.bad == "late-homonym" and self.op):
+                people.append(
+                    dict(
+                        people[0],
+                        account_id="other",
+                        display_label="Jose\u0301",
+                        agent={"endpoint_id": "bep_other", "state": "active"},
+                    )
+                )
             if self.bad == "redirect" and self.op:
                 people[0]["agent"]["endpoint_id"] = "bep_other"
             return httpx.Response(200, json={"result": {"members": people}})
@@ -413,6 +427,8 @@ class Relay:
             assert RAW(body["challenge"]) == self.challenge
             proof = _body("proof", H(self.challenge), self.req_hash)
             self.sender.public_key().verify(RAW(body["sig"]), D("sign/proof") + Y(H(proof)))
+            if self.bad == "401-" + verb and self.paths.count(path) == 1:
+                return httpx.Response(401)
             record = self.answer(verb, body)
             if self.bad == "lost-" + verb:
                 raise httpx.ReadError("synthetic lost response")
@@ -538,6 +554,44 @@ async def test_before_read_fail_closed(relay, failure, monkeypatch):
     assert len(reads) == int(failure == "rotate")  # update itself opens the old row
     assert not any(p.endswith("/seal") for p in relay.paths)
     assert not relay.context.variables.redaction_values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["homonym", "late-homonym", "nonexact"])
+async def test_canonical_equivalence_is_only_a_veto(relay, failure):
+    relay.text = TEXT.replace("Ben", "José")
+    relay.label = "Jose\u0301" if failure == "nonexact" else "José"
+    relay.bad = failure
+    result = await relay.run(recipient="José")
+    assert result.details.get("code") == "recipient_unavailable"
+    assert relay.paths.count("/v1/messaging/directory") == (2 if failure == "late-homonym" else 1)
+    assert not any(row.event == "get" for row in relay.store.audit_entries())
+    assert not any(p.endswith(("/seal", "/commit")) for p in relay.paths)
+
+
+@pytest.mark.asyncio
+async def test_directory_failure_cannot_repin_in_same_turn(relay):
+    relay.bad = "directory-rotate"
+    assert (await relay.run()).details["code"] == "invalid_transfer"
+    paths = list(relay.paths)
+    assert (await relay.run()).details.get("code") == "transfer_already_attempted"
+    assert relay.paths == paths and not relay.opened
+    assert not any(row.event == "get" for row in relay.store.audit_entries())
+    relay.entry = "entry_2"
+    assert (await relay.run()).details["state"] == "published"
+    assert relay.opened and sum(row.event == "get" for row in relay.store.audit_entries()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["prepare", "seal", "publish"])
+async def test_proof_401_is_terminal_without_replaying_challenge(relay, verb):
+    relay.bad = "401-" + verb
+    result = await relay.run()
+    assert sum(p.endswith("/" + verb) for p in relay.paths) == 1
+    assert relay.refreshes == 0 and result.details["code"] == "transfer_unavailable"
+    assert relay.paths[-1].endswith("/" + verb)
+    assert sum(p.endswith("/commit") for p in relay.paths) == int(verb == "publish")
+    assert (await relay.run()).details["code"] == "transfer_already_attempted"
 
 
 @pytest.mark.asyncio
@@ -672,6 +726,91 @@ async def test_verified_release_binds_entire_delivery(relay, config_dir):
 def test_closed_relay_frame(raw):
     with pytest.raises((ValueError, tw.TransferError)):
         tc._response(raw, "@record", authority=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["owner", "cold", "disabled", "excluded", "nonowner", "headless", "scoped"]
+)
+async def test_factory_provider_transfer_schema(relay, config_dir, monkeypatch, mode):
+    from local_operator.agents import AgentRegistry
+    from local_operator.analytics import recorder
+    from local_operator.config import ConfigManager
+    from local_operator.harness.types import (
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+    )
+    from local_operator.session.session import Session
+    from local_operator.session_factory import create_session
+    from tests.unit.test_session_factory import _args, _ScriptedChatStream
+
+    # The factory must do its own inventory build. Neither hand it a live
+    # witness nor replace the warm tool before inspecting the provider wire.
+    def broker(*, session_id, **kwargs):
+        relay.runtime.session_id = session_id
+        return relay.runtime
+
+    if mode == "cold":
+        relay.runtime.transfer_device = None
+    elif mode == "disabled":
+        monkeypatch.setattr(tw, "BRIDGE_PIN", None)
+    done = [StreamTextDelta(delta="Done."), StreamEndEvent(stop_reason="stop")]
+    call = [
+        StreamToolCallDelta(index=0, id="send", name="secret", argument_delta=json.dumps(ARGS)),
+        StreamEndEvent(stop_reason="toolUse"),
+    ]
+    stream = _ScriptedChatStream([call, done] if mode == "owner" else [done])
+    # Keep this prompt's asynchronous analytics writer inside the fixture.
+    analytics = recorder.AnalyticsRecorder()
+    monkeypatch.setattr(recorder, "_recorder", analytics)
+    monkeypatch.setattr("local_operator.team_bridge.host.bridge_runtime_for_session", broker)
+    monkeypatch.setattr("local_operator.model.configure.create_stream_fn", lambda *a, **kw: stream)
+    enabled = frozenset({"read"}) if mode == "excluded" else None
+    session = await create_session(
+        _args(hosting="test", model="test", construction_tools=enabled),
+        ConfigManager(config_dir),
+        AgentRegistry(config_dir),
+        cwd=str(config_dir.parent),
+        has_ui=mode != "headless",
+        owner_prompt_consent=mode != "nonowner",
+    )
+    assert isinstance(session, Session)
+    try:
+        if mode == "scoped":
+            session.set_tool_inventory(["secret"], ops={"secret": ["list"]})
+        await session.prompt(TEXT, input_surface="desktop")
+        tools = [tool for tool in stream.requests[0].tools if tool.name == "secret"]
+        assert len(tools) == int(mode != "excluded")
+        if tools:
+            tool = tools[0]
+            properties = tool.parameters["properties"]
+            ops = properties["op"]["enum"]
+            assert ("transfer" in ops) == (mode == "owner")
+            assert "vault_share" not in ops and "vault_resolve" not in ops
+            assert tool.approval_tier == "write"
+            assert tool.call_approval_tier and tool.call_approval_tier({"op": "store"}) == "write"
+            if mode == "scoped":
+                assert ops == ["list"]
+            if mode == "owner":
+                assert "recipient" in properties and tool.call_approval_tier(ARGS) == "read"
+                assert relay.opened and sum(p.endswith("/commit") for p in relay.paths) == 1
+                assert relay.secret not in repr(stream.requests)
+        if mode != "owner":
+            assert not relay.paths
+    finally:
+        await session.dispose()
+        analytics.close()
+
+
+def test_transfer_schema_needs_live_root_witness(relay):
+    for delta in (
+        {"owner_turn_witness": None},
+        {"ancestor_session_ids": ("parent",)},
+        {"job_id": "child"},
+    ):
+        tool = build_secret_tool(relay.context.model_copy(update=delta))
+        assert tool is not None and "transfer" not in tool.parameters["properties"]["op"]["enum"]
 
 
 @pytest.mark.asyncio

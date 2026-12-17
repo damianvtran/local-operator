@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import sqlite3
+import unicodedata
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
@@ -50,6 +51,13 @@ def available(context: ToolContext | None) -> bool:
 def _recipient(members: list[dict[str, Any]], actor: Party, recipient: str) -> tuple[str, str]:
     # Uniqueness includes disabled or invited names: silently selecting the one
     # reachable homonym would redirect a credential. Never use prefix/fuzzy match.
+    def collision_key(label: str) -> str:
+        # Canonically equivalent spellings can look identical to the owner.
+        # Compatibility/case folding can only veto, never select a recipient.
+        normalized = unicodedata.normalize("NFKC", label).strip()
+        return unicodedata.normalize("NFKC", normalized.casefold())
+
+    requested = collision_key(recipient)
     matches = []
     accounts: set[str] = set()
     endpoints: set[str] = set()
@@ -63,7 +71,7 @@ def _recipient(members: list[dict[str, Any]], actor: Party, recipient: str) -> t
             scalar("bep", agent["endpoint_id"])
             require(agent["endpoint_id"] not in endpoints)
             endpoints.add(agent["endpoint_id"])
-        if label.strip().casefold() == recipient.casefold():
+        if collision_key(label) == requested:
             matches.append(person)
     if len(matches) != 1:
         raise TransferError("recipient_unavailable")
@@ -178,13 +186,15 @@ async def send(context: ToolContext, args: dict[str, Any], signal: AbortSignal |
             raise TransferError("transfer_refused")
 
     relay = TransferClient(client, device, guard)
+    # Claim this validated entry before even the first source lookup. A failed
+    # read or directory wait must not let a second call pin a replacement row.
+    outbox = _Outbox(base, session, witness)
     # Bind the encrypted record at entry before any network wait. Never use
     # describe/prepare_delete here: even their metadata path opens the value.
     revision = await asyncio.to_thread(lambda: open_store(base).revision(name))
     require(revision.kind == "string")
     verifier, actor = await relay.bootstrap(base)
     account, bep = _recipient(await relay.directory(), actor, recipient)
-    outbox = _Outbox(base, session, witness)
     op = outbox.operation
     conversation = await relay.dm(actor, account, bep, session)
     reservation = await relay.bridge(

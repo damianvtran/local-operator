@@ -8450,6 +8450,20 @@ class Session:
         # Ensure ``bash`` background schema parity even when ``construction_tools``
         # excluded all capability tools so ``_merge_capability_tools`` exited early.
         synced = self._filter_declared(self._tools)
+        # The factory's warm context has no owner-turn witness. Unlike an
+        # inventory merge, this can only extend an existing local secret tool;
+        # it must never mount one in a restricted session that omitted it.
+        if (
+            self._owner_prompt_consent
+            and self._has_ui
+            and not self._origin_parent_session_id
+            and getattr(self.bridge_runtime, "transfer_device", None) is not None
+        ):
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            for index, tool in enumerate(synced):
+                if tool.name == "secret":
+                    synced[index] = with_transfer_schema(tool, self._build_tool_context())
         if synced != self._tools:
             self._tools = synced
             self._context.tools = self._tools
