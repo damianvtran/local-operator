@@ -5431,10 +5431,9 @@ class AuthStore:
         :class:`AuthStoreError` with the underlying transport or IdP error
         chained on ``__cause__``, so a caller can classify on it.
 
-        ``force`` skips the expiry pre-check and refreshes unconditionally, for
-        the one caller that has an authoritative rejection the clock cannot
-        see: an owner-pinned request whose bearer the server answered 401 to
-        (the bridge client, ``team_bridge``). It does NOT bypass the
+        ``force`` skips the expiry pre-check for an authoritative rejection
+        the clock cannot see: a pinned request whose bearer the server
+        answered 401 to (Team Bridge or ChatGPT usage). It does NOT bypass the
         tombstoned-grant check — a grant the IdP has declared dead is dead
         whatever the caller believes — and it stays refresh-single-flight like
         every other path through ``_ensure_oauth_fresh``.
@@ -5449,6 +5448,52 @@ class AuthStore:
         if row_guard is None:
             return await self._ensure_oauth_fresh(row, force=force)
         return await self._ensure_oauth_fresh(row, force=force, row_guard=row_guard)
+
+    async def renew_rejected_openai_access(self, access: OAuthAccess) -> str | None:
+        """Renew only the local login whose ChatGPT usage GET returned 401.
+
+        A subscription change can invalidate a bearer days before its expiry.
+        Never ask the routing cascade for a replacement: it might choose a
+        sibling, and the new usage would be attributed to the rejected login.
+        """
+        if access.kind != "oauth" or access.credential_id <= 0 or not access.account_id:
+            return None
+
+        class AlreadyRenewed(Exception):
+            """A peer rotated this login while the GET or lock was pending."""
+
+        def same_login(data: dict[str, Any]) -> bool:
+            return (
+                data.get("account_id") == access.account_id
+                and data.get("email") == access.email
+                and data.get("authorized_at") == (access.raw or {}).get("authorized_at")
+            )
+
+        def check_login(row: StoredCredential) -> None:
+            if row.provider != "openai" or not same_login(row.data):
+                raise AuthStoreError("OpenAI login changed during usage probe")
+
+        def check_rejected(row: StoredCredential) -> None:
+            check_login(row)
+            if row.data.get("access") != access.access_token:
+                raise AlreadyRenewed
+            if not row.data.get("refresh"):
+                raise AuthStoreError("OpenAI login has no refresh token")
+
+        try:
+            data = await self.ensure_oauth_fresh_or_raise(
+                access.credential_id, force=True, row_guard=check_rejected
+            )
+        except AlreadyRenewed:
+            # Reuse the winner through the normal grant/delegation checks,
+            # not by serving an unchecked database snapshot.
+            data = await self.ensure_oauth_fresh_or_raise(
+                access.credential_id, row_guard=check_login
+            )
+        if not data or not same_login(data):
+            return None
+        token = data.get("access")
+        return token if isinstance(token, str) and token != access.access_token else None
 
     def refresh_deferred(self, credential_id: int) -> bool:
         """Whether an unsettled send is holding this row's refresh off right now.
