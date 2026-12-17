@@ -1,11 +1,9 @@
 """The sensor's install/restore windows and burst delivery: a signal must never wedge the process.
 
-WHY THIS FILE EXISTS (review round 3 on #3215, R-1/R-2, QA Q-series). ``siginfo``'s
-sensor is a ``SA_SIGINFO`` action whose last act is ``_restore`` + ``_redeliver``. If it
-ever runs with no saved action to restore it re-raises the signal at itself forever: a
-process spinning at ~91% CPU that ignores even a sanctioned stop until SIGKILL. So the
-invariant is pinned here: **a sensor is never live without its saved action** (``arm``
-publishes before it installs, ``disarm`` restores before it forgets).
+A live sensor must always have its original C action. Earlier versions could spin
+re-raising at themselves or deadlock taking the GIL inside drop_gil. The tests
+below deliver signals on both edges of installation and during GIL contention;
+none of these deliveries may need to enter Python to wake the event loop.
 
 THE SENSOR IS ONE-SHOT PER PROCESS and nothing re-arms it. An earlier revision of the
 gate re-armed it after every refusal; QA round 4 measured that at 1-3 ms bursts over
@@ -97,13 +95,9 @@ def test_a_signal_landing_right_after_the_sensor_goes_live_still_returns() -> No
     """Deliver a signal in the exact gap after ``sigaction(sensor)`` returns."""
     body = _HOOK + """
 hook.fire = True
-# ``arm`` MAY answer False here: the signal ran the sensor, which restored the action,
-# and arm's own verify step then (correctly) refuses to call that a live sensor. What
-# is pinned is that the process RETURNS and the product's handler ran.
-siginfo.arm(SIG)
-import time
-time.sleep(0.2)
-print("returned", ran, siginfo.take(SIG))
+assert siginfo.arm(SIG)
+assert siginfo.take(SIG)["pid"] == os.getpid()
+print("returned", ran)
 """
     out, verdict = _run(body)
     assert verdict is None, f"the process wedged on a signal in the arm window:\n{out}"
@@ -111,12 +105,7 @@ print("returned", ran, siginfo.take(SIG))
 
 
 def test_a_signal_landing_just_before_disarm_restores_still_returns() -> None:
-    """The mirror window: ``disarm`` must restore BEFORE it forgets the saved action.
-
-    The hook fires the signal immediately BEFORE the restoring ``sigaction`` runs, while
-    the sensor is still the live action. Forgetting first (the old order) leaves the
-    sensor with nothing to restore and it re-raises at the process forever.
-    """
+    """A delivery at the last instant before disarm still reaches the C handler."""
     body = _HOOK + """
 class Pre(Hooked):
     def sigaction(self, sig, new, old):
@@ -139,17 +128,61 @@ print("returned", ran)
     assert "returned" in out and "python handler ran" in out, out
 
 
-def test_the_harness_detects_a_wedge_when_the_saved_state_is_dropped() -> None:
-    """NEGATIVE CONTROL: with ``_SAVED`` dropped the sensor re-raises forever, and this
-    harness reports it — so the cells above cannot pass because the harness is blind."""
+def test_delivery_does_not_depend_on_python_saved_state() -> None:
+    """The previous negative control wedged here. Native chaining needs no Python state."""
     body = _HOOK + """
 assert siginfo.arm(SIG)
-siginfo._SAVED.pop(SIG)          # the un-published state the old order exposed
+siginfo._SAVED.pop(SIG)
 os.kill(os.getpid(), SIG)
-print("returned")
+print("returned", ran)
 """
-    out, verdict = _run(body, timeout=6.0)
-    assert verdict == "hung", f"the control did not wedge, so the harness proves nothing:\n{out}"
+    out, verdict = _run(body)
+    assert verdict is None and "python handler ran" in out, out
+
+
+def test_a_signal_wakes_the_loop_even_when_another_thread_holds_the_gil() -> None:
+    """A raw ctypes callback cannot get to the wakeup write until poll releases the GIL.
+
+    Use PyDLL (not CDLL) to deliberately keep that lock across send and poll.
+    Interrupt the worker, not the caller: a reentrant acquire on the GIL owner
+    would hide the bug. The poll bound is a deadlock fuse, not a speed target.
+    """
+    body = r"""
+import ctypes as c, os, signal, sys, threading
+from local_operator import siginfo
+
+class PollFD(c.Structure):
+    _fields_ = [("fd", c.c_int), ("events", c.c_short), ("revents", c.c_short)]
+
+sig = signal.SIGTERM
+r, w = os.pipe()
+os.set_blocking(w, False)
+signal.set_wakeup_fd(w)
+received = []
+signal.signal(sig, lambda number, _: received.append(number))
+assert siginfo.arm(sig)
+lib = c.PyDLL(None)
+send = lib.pthread_kill
+send.argtypes = (c.c_void_p, c.c_int)
+poll = lib.poll
+poll.argtypes = (c.c_void_p, c.c_uint, c.c_int)
+fd = PollFD(r, 1, 0)  # POLLIN
+stop = threading.Event()
+worker = threading.Thread(target=stop.wait, daemon=True)
+worker.start()
+sys.setswitchinterval(30)
+assert send(worker.ident, sig) == 0
+ready = poll(c.byref(fd), 1, 3000)
+stop.set()
+worker.join()
+assert ready == 1 and os.read(r, 1) == bytes([sig]), "wakeup needed the GIL"
+assert received == [sig], received
+assert siginfo.take(sig)["pid"] == os.getpid()
+assert siginfo.take(sig) is None
+print("woke while locked")
+"""
+    out, verdict = _run(body)
+    assert verdict is None and "woke while locked" in out, out
 
 
 _BURST = """

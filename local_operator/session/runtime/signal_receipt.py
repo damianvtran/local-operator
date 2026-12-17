@@ -298,8 +298,8 @@ def build_signal(
 
     The sender is read from the capture AT THIS INSTANT (:func:`sender_facts`),
     not passed in: the capture is the arrival's own evidence and it is already
-    stored by the time any Python-level handler runs (``siginfo`` restores the
-    disposition and re-raises, so the platform's delivery is what gets here).
+    stored before the native wrapper calls CPython's original C handler. Only
+    the ordinary deferred callback reads the capture; no signal frame runs Python.
     """
     entry: dict[str, Any] = {
         "name": name,

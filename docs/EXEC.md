@@ -639,17 +639,15 @@ clock `20:00:03` is on.
 
 **Honest limits.** The *sender* is named where it can be observed, and that is
 the only place the claim is made: `local_operator/siginfo.py` arms a one-shot
-`SA_SIGINFO` sensor over the handler that owns SIGTERM (stdlib plus ctypes, since
-the stdlib exposes no siginfo and asyncio discards it), reads `si_pid`/`si_uid`
-out of the kernel's `siginfo_t`, restores the saved action and re-raises so the
-platform's own delivery runs unchanged. That is armed on macOS today; on a
-platform whose layout this build cannot execute against a real kernel, and for a
-kernel-originated delivery, the receipt still says "unidentified sender" rather
-than naming a party. **The sender is named ONCE per process, on the first terminating signal
-it receives.** The sensor is spent by that delivery and is deliberately never
-re-armed: re-installing it per signal measured self-attributed receipts (the
-runtime's own pid as "sender"), hangs and SIGSEGVs inside the ctypes callback
-under 1–3 ms bursts, turning a once-per-process risk into a once-per-signal one.
+`SA_SIGINFO` sensor over the handler that owns SIGTERM. On macOS the native
+wrapper records the first sender and calls CPython's original C handler on the
+same thread for every delivery. It never enters Python or re-sends the signal:
+a signal can interrupt the interpreter while it holds the very lock that a
+Python callback would need. **Only the first SIGTERM can name a sender.**
+Without the native library (including a source build without a compiler), on
+other platforms, or with `LOCAL_OPERATOR_SIGINFO_SENSOR=off`, ordinary signal
+handling continues without attribution. Kernel-originated signals still name no
+sending process.
 Under the victim-side sanction gate a signal no durable stop marker covers is
 *refused* — recorded in `runtime-signal-refusals.json` and the process keeps
 serving — so a later delivery, refused or sanctioned, is recorded `no-siginfo`;
