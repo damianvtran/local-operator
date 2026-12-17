@@ -3201,9 +3201,69 @@ def is_program_auth_lookup(match: Match[str]) -> bool:
     return not _auth_lookup_key_looks_like_secret_literal(lookup.group("key"))
 
 
+#: HTTP ``Authorization`` schemes. A ``Basic <base64>`` or ``Bearer <token>`` value
+#: is quoted and has whitespace, yet its SECOND word is the credential, so a
+#: scheme-led value is never released by :func:`is_quoted_multiword_auth_value`.
+_HTTP_AUTH_SCHEMES = frozenset(
+    {"basic", "bearer", "token", "digest", "bot", "negotiate", "ntlm", "apikey", "hoba"}
+)
+#: Punctuation peeled off a word before the anchored strong-prefix check, so
+#: ``x="AKIA…"`` or ``(ghp_…)`` inside a quoted value is still recognised.
+_AUTH_WORD_PUNCTUATION = "\"'`()[]{}<>,;:="
+
+
+def is_quoted_multiword_auth_value(match: Match[str]) -> bool:
+    """Whether an ``npmrc-auth-token`` match is a quoted multi-word ``*_AUTH`` value.
+
+    Field case 2026-12-17 (session 3d8c6adca31b, guard 0.126.5): a runbook line
+    assigning ``GAT_AUTH`` a single-quoted Cloud Logging filter
+    (``resource.type="service_account" AND protoPayload.methodName=…``)
+    was refused by ``pre-push-secret-leak`` and masked by redaction. npm's
+    ``_auth``/``_authToken`` value is base64 or an opaque token and never holds
+    whitespace, so a match is released only when ALL hold:
+
+    - a SUFFIX of a longer identifier (``FOO_AUTH=``), never the bare ``_auth=``
+      or registry-scoped ``//host/:_authToken=`` npm spellings;
+    - the value opens with a quote that closes on the SAME line;
+    - the quoted text holds at least two whitespace-separated words.
+
+    Even then it stays masked and blocked when any word is a strong-prefix or
+    vendor token (``'npm_… x'``), or when the first word is an HTTP auth scheme
+    (``"Bearer …"``). Shared by redaction, ``guardrails.git_secrets`` and
+    ``harness.artifact_integrity`` through the shape's guard.
+    """
+    text = match.string
+    start = match.start()
+    if not start or not (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return False
+    value_start = match.start(2)
+    quote = text[value_start]
+    if quote not in ("'", '"'):
+        return False
+    close = text.find(quote, value_start + 1)
+    line_ends = [
+        pos for pos in (text.find("\n", value_start), text.find("\r", value_start)) if pos >= 0
+    ]
+    if close < 0 or (line_ends and close > min(line_ends)):
+        return False
+    content = text[value_start + 1 : close]
+    words = content.split()
+    if len(words) < 2:
+        return False
+    if words[0].strip(_AUTH_WORD_PUNCTUATION).lower() in _HTTP_AUTH_SCHEMES:
+        return False
+    if is_vendor_prefixed_token(content):
+        return False
+    return not any(
+        _AUTH_LOOKUP_STRONG_PREFIX_RE.match(word.strip(_AUTH_WORD_PUNCTUATION))
+        or _AUTH_LOOKUP_STRONG_PREFIX_RE.match(word.split("=", 1)[-1].strip(_AUTH_WORD_PUNCTUATION))
+        for word in words
+    )
+
+
 def _npmrc_auth_token_guard(match: Match[str]) -> bool:
-    """Keep real ``.npmrc`` auth tokens masked; release benign program lookups."""
-    return not is_program_auth_lookup(match)
+    """Keep real ``.npmrc`` auth tokens masked; release program lookups and prose values."""
+    return not (is_program_auth_lookup(match) or is_quoted_multiword_auth_value(match))
 
 
 #: The assignment scanner reads a colon inside a raw workflow check as a binding

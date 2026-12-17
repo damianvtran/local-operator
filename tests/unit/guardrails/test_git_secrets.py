@@ -1133,3 +1133,82 @@ def test_symlinked_repo_root_and_ignored_start_dir_and_bundled_init_flags(
     assert hit_att is not None
     assert "leak.py:1" in hit_att[0]
     assert secret not in hit_att[0]
+
+
+# Field case 2026-12-17 (session 3d8c6adca31b, guard 0.126.5): a Markdown runbook
+# line whose identifier ends in `_AUTH` and whose value is a quoted, multi-word
+# Cloud Logging filter was refused as `npmrc-auth-token`. Built by concatenation
+# so this source file never carries the shape itself.
+_DQ = '"'
+_SQ = "'"
+_FIELD_AUTH_FILTER = (
+    "resource.type="
+    + _DQ
+    + "service_account"
+    + _DQ
+    + " AND protoPayload.methodName="
+    + _DQ
+    + "GenerateAccessToken"
+    + _DQ
+    + " AND protoPayload.authenticationInfo.principalEmail="
+    + _DQ
+    + "sa@proj.iam.gserviceaccount.com"
+    + _DQ
+)
+_FIELD_AUTH_LINE = "GAT" + "_AUTH=" + _SQ + _FIELD_AUTH_FILTER + _SQ
+_B64_AUTH = "dG9rZW4xMjM0" + "NTY3ODkw"
+_NPM_TOKEN = "npm" + "_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+
+
+def test_quoted_multiword_auth_value_is_not_an_npm_token() -> None:
+    for line in (
+        _FIELD_AUTH_LINE,
+        "- `" + _FIELD_AUTH_LINE + "`",
+        "export " + _FIELD_AUTH_LINE,
+        "gat" + "_auth=" + _DQ + "severity>=ERROR AND resource.type=gce_instance" + _DQ,
+    ):
+        assert scan_line_for_secret_shapes(line) == [], line
+
+    for line in (
+        # Quoted but a single word: exactly what an npm `_auth` value looks like.
+        "FOO" + "_AUTH=" + _SQ + _B64_AUTH + _SQ,
+        # Unterminated, or closing only on a later line.
+        "FOO" + "_AUTH=" + _DQ + "dG9rZW4xMjM0 NTY3ODkw",
+        # The npm spellings themselves are never released.
+        "_auth" + "=" + _SQ + "dG9rZW4xMjM0 NTY3ODkw" + _SQ,
+        "//registry.npmjs.org/:" + "_authToken=" + _SQ + "dG9rZW4xMjM0 NTY3ODkw" + _SQ,
+        # A vendor / strong-prefix token, even with trailing words.
+        "FOO" + "_AUTH=" + _SQ + _NPM_TOKEN + " x" + _SQ,
+        "FOO" + "_AUTH=" + _SQ + "filter " + _NPM_TOKEN + _SQ,
+        # An HTTP auth scheme carries its credential in the second word.
+        "PROXY" + "_AUTH=" + _DQ + "Bearer " + "abcDEF123456ghiJKL789" + _DQ,
+    ):
+        assert "npmrc-auth-token" in scan_line_for_secret_shapes(line), line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False])
+async def test_quoted_multiword_auth_value_commits_through_check_tool_call(
+    tmp_path: Path, released: bool
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    line = _FIELD_AUTH_LINE if released else "FOO" + "_AUTH=" + _SQ + _B64_AUTH + _SQ
+    (repo / "runbook.md").write_text(f"# Runbook\n\n```\n{line}\n```\n", encoding="utf-8")
+    _git(repo, "add", "runbook.md")
+    ctx = CallContext(cwd=str(repo), env={**os.environ, **_GIT_ENV}, scratchpad=None)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": 'git commit -m "docs: add runbook"'},
+        ctx,
+        judge=None,
+        settings=GuardSettings(enabled=True, rules_dirs=()),
+    )
+    if released:
+        assert outcome is None or not outcome.blocked, outcome
+        _git(repo, "commit", "-m", "docs: add runbook")
+        assert "runbook.md" in _git(repo, "show", "--name-only", "HEAD").stdout
+    else:
+        assert outcome is not None and outcome.blocked is True
+        assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+        assert "runbook.md:4 (npmrc-auth-token)" in outcome.text
+        assert _B64_AUTH not in outcome.text

@@ -9101,3 +9101,40 @@ def test_program_auth_lookup_guard_handles_multiline_lf_and_crlf() -> None:
     ):
         masked, hits = scrub_shapes_with_hits(risky)
         assert masked != risky and any(h.label == "npmrc-auth-token" for h in hits), risky
+
+
+def test_npmrc_guard_releases_quoted_multiword_auth_values() -> None:
+    """Field case 2026-12-17: a quoted, multi-word ``*_AUTH`` filter is prose, not npm auth."""
+    dq, sq = '"', "'"
+    field_filter = (
+        "resource.type="
+        + dq
+        + "service_account"
+        + dq
+        + " AND protoPayload.methodName="
+        + dq
+        + "GenerateAccessToken"
+        + dq
+        + " AND protoPayload.authenticationInfo.principalEmail="
+        + dq
+        + "sa@proj.iam.gserviceaccount.com"
+        + dq
+    )
+    field = "GAT" + "_AUTH=" + sq + field_filter + sq
+    for text in (field, f"Run:\n\n    {field}\n", f"{field}\r\nnext line\r\n"):
+        masked, hits = scrub_shapes_with_hits(text)
+        assert masked == text and not hits, text
+
+    b64 = "dG9rZW4xMjM0" + "NTY3ODkw"
+    npm_token = "npm" + "_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8"
+    for risky in (
+        "FOO" + "_AUTH=" + sq + b64 + sq,
+        "FOO" + "_AUTH=" + dq + "dG9rZW4xMjM0 NTY3ODkw",
+        "FOO" + "_AUTH=" + sq + "dG9rZW4xMjM0\nNTY3ODkw" + sq,
+        "_auth" + "=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "//registry.npmjs.org/:" + "_authToken=" + sq + "dG9rZW4xMjM0 NTY3ODkw" + sq,
+        "FOO" + "_AUTH=" + sq + npm_token + " x" + sq,
+        "PROXY" + "_AUTH=" + dq + "Bearer " + "abcDEF123456ghiJKL789" + dq,
+    ):
+        masked, hits = scrub_shapes_with_hits(risky)
+        assert masked != risky and any(h.label == "npmrc-auth-token" for h in hits), risky
