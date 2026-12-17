@@ -4598,6 +4598,37 @@ def _compress_project_text_zstd(raw: bytes) -> bytes | None:
         return None
 
 
+_PROJECT_SKIP_STATE_NAME = ".project-attachment-skip.json"
+
+
+def _load_project_skip_state(attachments_root: Path) -> dict[str, dict[str, Any]]:
+    """Read incompressible project-attachment markers so failed ``<80%`` files aren't retried."""
+    path = attachments_root / _PROJECT_SKIP_STATE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def _save_project_skip_state(
+    attachments_root: Path,
+    state: dict[str, dict[str, Any]],
+    *,
+    attachments_root_resolved: Path,
+) -> None:
+    target = attachments_root / _PROJECT_SKIP_STATE_NAME
+    payload = json.dumps(state, sort_keys=True).encode("utf-8")
+    _write_project_attachment_atomic(
+        target,
+        payload,
+        attachments_root=attachments_root_resolved,
+        mtime_ns_pair=None,
+    )
+
+
 def sweep_project_attachments(
     config_dir: Path,
     *,
@@ -4636,6 +4667,9 @@ def sweep_project_attachments(
         return result
 
     registry = ProjectRegistry(root, lazy=True)
+    skip_state = _load_project_skip_state(attachments_root)
+    skip_dirty = False
+    seen_skip_keys: set[str] = set()
 
     for entry in pid_entries:
         if time.monotonic() >= deadline:
@@ -4844,6 +4878,14 @@ def sweep_project_attachments(
                     max_dim = (
                         PROJECT_CLOSED_WEBP_MAX_DIM if is_closed else PROJECT_OPEN_WEBP_MAX_DIM
                     )
+                    skip_key = f"{pid}/{old_path.name}"
+                    seen_skip_keys.add(skip_key)
+                    profile_key = f"webp:q{quality}:d{max_dim}"
+                    if skip_state.get(skip_key) == {
+                        "sig": list(old_sig),
+                        "profile": profile_key,
+                    }:
+                        continue
                     target = old_path.with_suffix(".webp")
                     if target.exists():
                         continue
@@ -4852,14 +4894,21 @@ def sweep_project_attachments(
                     except OSError:
                         continue
                     webp = _transcode_project_png_to_webp(raw, quality=quality, max_dim=max_dim)
-                    if webp is None or len(webp) >= int(
-                        len(raw) * PROJECT_COMPRESSION_SAVINGS_RATIO
-                    ):
+                    if webp is None:
+                        continue
+                    if len(webp) >= int(len(raw) * PROJECT_COMPRESSION_SAVINGS_RATIO):
+                        if not dry_run:
+                            skip_state[skip_key] = {
+                                "sig": list(old_sig),
+                                "profile": profile_key,
+                            }
+                            skip_dirty = True
                         continue
                     if dry_run:
                         result.images_transcoded += 1
                         result.compression_bytes_freed += len(raw) - len(webp)
                         continue
+                    webp_tag = "webp_closed" if is_closed else "webp_open"
                     if _write_project_attachment_atomic(
                         target,
                         webp,
@@ -4867,7 +4916,15 @@ def sweep_project_attachments(
                         mtime_ns_pair=mtime_ns_pair,
                     ):
                         pending.append(
-                            (old_resolved, old_path, target, old_sig, len(raw), len(webp), "webp")
+                            (
+                                old_resolved,
+                                old_path,
+                                target,
+                                old_sig,
+                                len(raw),
+                                len(webp),
+                                webp_tag,
+                            )
                         )
                     continue
 
@@ -4878,6 +4935,14 @@ def sweep_project_attachments(
                     and not old_path.name.lower().endswith(".zst")
                     and old_size > PROJECT_TEXT_ZSTD_MIN_BYTES
                 ):
+                    skip_key = f"{pid}/{old_path.name}"
+                    seen_skip_keys.add(skip_key)
+                    profile_key = f"zstd:{_PROJECT_ZSTD_LEVEL}"
+                    if skip_state.get(skip_key) == {
+                        "sig": list(old_sig),
+                        "profile": profile_key,
+                    }:
+                        continue
                     target = old_path.parent / (old_path.name + ".zst")
                     if target.exists():
                         continue
@@ -4886,9 +4951,15 @@ def sweep_project_attachments(
                     except OSError:
                         continue
                     compressed = _compress_project_text_zstd(raw)
-                    if compressed is None or len(compressed) >= int(
-                        len(raw) * PROJECT_COMPRESSION_SAVINGS_RATIO
-                    ):
+                    if compressed is None:
+                        continue
+                    if len(compressed) >= int(len(raw) * PROJECT_COMPRESSION_SAVINGS_RATIO):
+                        if not dry_run:
+                            skip_state[skip_key] = {
+                                "sig": list(old_sig),
+                                "profile": profile_key,
+                            }
+                            skip_dirty = True
                         continue
                     if dry_run:
                         result.text_compressed += 1
@@ -4933,8 +5004,9 @@ def sweep_project_attachments(
                 unused_new: list[Path] = []
                 for old_res, old_p, new_p, old_sig, old_sz, new_sz, tag in pending:
                     # If a project was reopened while we compressed a closed-only
-                    # file, roll back that replacement rather than mutating an open row.
-                    if tag == "zstd" and not current_closed:
+                    # file (either `.zst` or closed-profile WebP), roll back that
+                    # replacement rather than mutating an open row under closed rules.
+                    if tag in ("zstd", "webp_closed") and not current_closed:
                         unused_new.append(new_p)
                         continue
                     try:
@@ -4984,10 +5056,23 @@ def sweep_project_attachments(
         # Row is durable on disk; now safely remove replaced original files.
         for old_p, old_sz, new_sz, tag in committed:
             _unlink_project_attachment_regular(old_p, attachments_root_resolved)
-            if tag == "webp":
+            if tag.startswith("webp"):
                 result.images_transcoded += 1
             else:
                 result.text_compressed += 1
             result.compression_bytes_freed += max(0, old_sz - new_sz)
+
+    if not dry_run:
+        if not result.budget_exhausted and skip_state:
+            pruned = {k: v for k, v in skip_state.items() if k in seen_skip_keys}
+            if len(pruned) != len(skip_state):
+                skip_state = pruned
+                skip_dirty = True
+        if skip_dirty:
+            _save_project_skip_state(
+                attachments_root,
+                skip_state,
+                attachments_root_resolved=attachments_root_resolved,
+            )
 
     return result

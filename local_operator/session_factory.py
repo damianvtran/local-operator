@@ -6021,7 +6021,18 @@ def _run_attachment_gc_step(
             live_dir=live_dir,
             should_stop=stop_event.is_set,
         )
-        return bool(result is not None and result.budget_exhausted)
+        if result is None or not result.budget_exhausted:
+            return False
+        made_progress = (
+            result.blobs_examined > 0
+            or (
+                result.project_orphans_deleted
+                + result.project_images_transcoded
+                + result.project_text_compressed
+            )
+            > 0
+        )
+        return made_progress
     except Exception:  # noqa: BLE001 — housekeeping never fails session start
         logger.debug("attachment gc pass failed", exc_info=True)
         return False

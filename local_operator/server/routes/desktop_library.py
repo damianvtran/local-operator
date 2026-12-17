@@ -28,6 +28,7 @@ from fastapi import Path as PathParam
 from fastapi import Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from local_operator.i18n.http import etag_matches
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.library import index as library_index
 from local_operator.library import service
@@ -429,7 +430,9 @@ async def library_content(
     if content.etag:
         etag = f'"{content.etag}"'
         headers["ETag"] = etag
-        if not request.headers.get("range") and request.headers.get("if-none-match") == etag:
+        if not request.headers.get("range") and etag_matches(
+            request.headers.get("if-none-match", ""), content.etag
+        ):
             return Response(status_code=304, headers=headers)
     range_header = request.headers.get("range")
     if range_header:

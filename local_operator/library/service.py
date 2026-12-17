@@ -983,11 +983,17 @@ def _resolve_content_for_asset(config: Path, asset: library_index.Asset) -> Cont
                 cached_info = None
                 cached_reg = False
             if cached_reg and cached_info is not None:
+                cached_desc = AttachmentStore(cache_root(config)).describe_blob(asset.digest)
+                cached_mime = (
+                    cached_desc.mime_type
+                    if cached_desc is not None and cached_desc.tier == "lossy"
+                    else asset.content_type
+                )
                 # Thumbnails and waveforms read the cached bytes without dialing;
                 # the content ROUTE sees ``remote`` and takes the remote path.
                 return ContentRef(
                     path=cached,
-                    content_type=asset.content_type,
+                    content_type=cached_mime,
                     name=name,
                     digest=True,
                     modified_at=cached_info.st_mtime,

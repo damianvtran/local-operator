@@ -9747,9 +9747,7 @@ async def _fetch_peer(
 def _open_blob(blob: Any) -> PeerAttachmentFile:
     from local_operator.remote_files import cache as remote_cache
 
-    handle = open(blob.path, "rb")  # noqa: SIM115 — the response body closes it
-    if blob.source == "cache":
-        remote_cache.touch(blob.path)
+    handle = remote_cache.open_blob(blob)
     return PeerAttachmentFile(handle=handle, mime_type=blob.mime)
 
 

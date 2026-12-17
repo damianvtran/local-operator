@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -913,33 +914,42 @@ async def test_project_attachments_orphan_gc_webp_and_closed_zstd_roundtrip(
     assert preview[1] == "application/json"
 
     # Desktop HTTP route transparently serves .zst decompressed with underlying Content-Type!
+    from local_operator.notifications import items as inbox_items
+
     app = FastAPI()
     app.state.config_manager = ConfigManager(root)
     app.include_router(desktop_projects.router)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://localhost",
-        headers={"Authorization": "Bearer test-desktop-token"},
-    ) as client:
-        zst_name = Path(c_zst_att.path).name
-        resp = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/{zst_name}")
-        assert resp.status_code == 200
-        assert resp.headers["content-type"] == "application/json"
-        assert resp.headers["x-content-type-options"] == "nosniff"
-        assert resp.content == json_payload
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://localhost",
+            headers={"Authorization": "Bearer test-desktop-token"},
+        ) as client:
+            zst_name = Path(c_zst_att.path).name
+            resp = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/{zst_name}")
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "application/json"
+            assert resp.headers["x-content-type-options"] == "nosniff"
+            assert resp.content == json_payload
 
-        webp_name = Path(c_webp_att.path).name
-        wresp = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/{webp_name}")
-        assert wresp.status_code == 200
-        assert wresp.headers["content-type"] == "image/webp"
+            webp_name = Path(c_webp_att.path).name
+            wresp = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/{webp_name}")
+            assert wresp.status_code == 200
+            assert wresp.headers["content-type"] == "image/webp"
 
-        # Negative cases: unreferenced filename & traversal refused with 404.
-        bad1 = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/nope.json")
-        assert bad1.status_code == 404
-        bad2 = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/.hidden")
-        assert bad2.status_code == 404
+            # Negative cases: unreferenced filename & traversal refused with 404.
+            bad1 = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/nope.json")
+            assert bad1.status_code == 404
+            bad2 = await client.get(f"/v1/desktop/projects/{p_closed.id}/attachments/.hidden")
+            assert bad2.status_code == 404
+    finally:
+        with inbox_items._SHARED_REGISTRIES_LOCK:
+            project_reader = inbox_items._SHARED_REGISTRIES.pop(str(root), None)
+        if project_reader is not None:
+            project_reader.close()
+            project_reader._thread.join(timeout=2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1046,3 +1056,226 @@ def test_session_factory_runs_attachment_gc_on_maintenance_thread(tmp_path: Path
     )
     assert called == [root]
     assert stop.is_set()
+
+
+# ---------------------------------------------------------------------------
+# Wave-1 Remediation Regressions (B1, M1, M2, M3, m3)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_reupload_refreshes_mtime_and_concurrent_touch_aborts_gc_delete(
+    tmp_path: Path, monkeypatch
+):
+    """B1: re-uploading a 48h orphan spares it; concurrent touch/replace during GC aborts delete."""
+    root = tmp_path / "cfg"
+    store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
+
+    # (a) Re-putting a 48h orphan refreshes mtime so GC spares it under real-time now.
+    real_now = time.time()
+    raw_a = b"reupload-spares-orphan-" * 40
+    ref_a = store.put_bytes(raw_a, "text/plain")
+    assert ref_a is not None
+    _age_blob(store, ref_a.digest, real_now - 48 * HOUR)
+    assert store.put_bytes(raw_a, "text/plain") is not None
+    res_a = attachment_gc.run_attachment_gc_pass(
+        root, now=real_now, include_project_attachments=False
+    )
+    assert res_a.orphans_deleted == 0
+    assert store.get_bytes(ref_a.digest) == (raw_a, "text/plain")
+
+    # (b) Concurrent touch/re-put between discovery and `_delete_blob_group` aborts via re-stat.
+    root_b = tmp_path / "cfg_b"
+    store_b = AttachmentStore(root_b / ATTACHMENTS_DIRNAME)
+    raw_b = b"concurrent-touch-race-" * 40
+    ref_b = store_b.put_bytes(raw_b, "text/plain")
+    assert ref_b is not None
+    _age_blob(store_b, ref_b.digest, NOW - 48 * HOUR)
+    orig_collect = attachment_gc.collect_live_attachment_refs
+
+    def touch_during_scan(*args, **kwargs):
+        live = orig_collect(*args, **kwargs)
+        # Simulate a concurrent writer touching the blob while scan was running.
+        _age_blob(store_b, ref_b.digest, NOW - 30)
+        return live
+
+    monkeypatch.setattr(attachment_gc, "collect_live_attachment_refs", touch_during_scan)
+    res_b = attachment_gc.run_attachment_gc_pass(root_b, now=NOW, include_project_attachments=False)
+    assert res_b.orphans_deleted == 0
+    assert store_b.has(ref_b.digest)
+    assert store_b.get_bytes(ref_b.digest) == (raw_b, "text/plain")
+
+
+def test_m1_incompressible_jpegs_do_not_livelock_or_starve_compressible_png(tmp_path: Path):
+    """M1: 6 incompressible old JPEGs + 1 compressible PNG under tight budget converge cleanly."""
+    from PIL import Image
+
+    root = tmp_path / "cfg"
+    store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
+
+    # Create 6 incompressible high-entropy JPEGs (>64 KiB) that fail the <80% WebP savings gate.
+    rng = os.urandom
+    jpeg_digests: list[str] = []
+    for i in range(6):
+        pixels = rng(420 * 420 * 3)
+        img = Image.frombytes("RGB", (420, 420), pixels)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=55)
+        jpg_bytes = buf.getvalue()
+        assert len(jpg_bytes) > attachment_gc.LOSSY_MIN_BYTES
+        ref = store.put_bytes(jpg_bytes, "image/jpeg")
+        assert ref is not None
+        # Age older than the PNG so oldest-first visits all 6 JPEGs first.
+        _age_blob(store, ref.digest, NOW - (20 - i) * DAY)
+        jpeg_digests.append(ref.digest)
+
+    png_raw = _make_compressible_png(2200, 1400)
+    png_ref = store.put_bytes(png_raw, "image/png")
+    assert png_ref is not None
+    _age_blob(store, png_ref.digest, NOW - 10 * DAY)
+
+    _write_session(root, "1234567890ab", [*jpeg_digests, png_ref.digest], activity_ts=NOW - 3 * DAY)
+
+    # Run bounded passes via run_attachment_gc_if_due with a tight per-pass budget.
+    passes = 0
+    total_lossy = 0
+    for step in range(20):
+        res = attachment_gc.run_attachment_gc_if_due(root, now=NOW + step * 35.0, budget_s=0.05)
+        if res is None:
+            break
+        passes += 1
+        total_lossy += res.lossy_compressed
+        if not res.budget_exhausted:
+            break
+
+    assert passes >= 1
+    assert passes < 20, "drain livelocked instead of converging"
+    assert total_lossy == 1
+    png_desc = store.describe_blob(png_ref.digest)
+    assert png_desc is not None and png_desc.tier == "lossy" and png_desc.mime_type == "image/webp"
+
+    # Subsequent sweep does NOT re-encode the stamped incompressible JPEGs.
+    for jd in jpeg_digests:
+        jdesc = store.describe_blob(jd)
+        assert jdesc is not None and jdesc.tier == "raw" and jdesc.skip_tier1 == "webp:q75:d1600"
+
+    # Zero-progress sweep (budget_s=0) backs off to STEADY_SWEEP_S instead of spinning at 30s.
+    stop = threading.Event()
+    delays: list[float] = []
+
+    def record_wait(delay: float) -> bool:
+        delays.append(delay)
+        stop.set()
+        return True
+
+    # Force freshness stale so sweep runs with budget_s=0.
+    (root / attachment_gc.STATE_NAME).unlink(missing_ok=True)
+    outcome = attachment_gc.run_attachment_gc_sweeps(
+        root, should_stop=stop.is_set, wait=record_wait, budget_s=0.0
+    )
+    assert outcome == "stopped"
+    assert delays == [attachment_gc.STEADY_SWEEP_S]
+
+
+def test_m2_legacy_multi_video_digests_array_survives_orphan_gc(tmp_path: Path):
+    """M2: legacy multi-video ``"digests": [v0, v1]`` refs keep BOTH blobs alive across Tier 0."""
+    root = tmp_path / "cfg"
+    store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
+    r0 = store.put_bytes(b"video-stream-zero" * 100, "video/webm")
+    r1 = store.put_bytes(b"video-stream-one-" * 100, "video/webm")
+    r_orphan = store.put_bytes(b"unreferenced-vid" * 100, "video/webm")
+    assert r0 and r1 and r_orphan
+    for r in (r0, r1, r_orphan):
+        _age_blob(store, r.digest, NOW - 48 * HOUR)
+
+    sdir = root / "sessions" / "aaaa99998888"
+    sdir.mkdir(parents=True)
+    row = {
+        "id": "e_vid",
+        "ts": NOW - 2 * HOUR,
+        "type": "tool_result",
+        "payload": {
+            "details": {
+                "job": "vid_legacy",
+                "content_type": "video/webm",
+                "digests": [r0.digest, r1.digest],
+            }
+        },
+    }
+    (sdir / "transcript.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    res = attachment_gc.run_attachment_gc_pass(root, now=NOW, include_project_attachments=False)
+    assert res.aborted_reason == ""
+    assert res.orphans_deleted == 1
+    assert store.has(r0.digest)
+    assert store.has(r1.digest)
+    assert not store.has(r_orphan.digest)
+
+
+@pytest.mark.parametrize("corrupt_target", ["asks", "inbox", "spooled"])
+def test_m3_corrupt_aux_files_fail_closed_for_tier0_and_tier2(tmp_path: Path, corrupt_target: str):
+    """M3: corrupt bytes in asks.jsonl, inbox.jsonl, or wakes/spooled/*.json abort Tier 0 & 2."""
+    root = tmp_path / "cfg"
+    store = AttachmentStore(root / ATTACHMENTS_DIRNAME)
+
+    orphan = store.put_bytes(b"orphan-must-survive-corrupt-aux" * 30, "application/octet-stream")
+    expired = store.put_bytes(b"expired-must-survive-corrupt-aux" * 30, "application/octet-stream")
+    assert orphan and expired
+    _age_blob(store, orphan.digest, NOW - 45 * DAY)
+    _age_blob(store, expired.digest, NOW - 45 * DAY)
+
+    sdir = _write_session(root, "bbbb77776666", [expired.digest], activity_ts=NOW - 45 * DAY)
+    corrupt_bytes = b"{corrupt...\x00\xffbad\n"
+    if corrupt_target == "asks":
+        (sdir / "asks.jsonl").write_bytes(corrupt_bytes)
+    elif corrupt_target == "inbox":
+        (sdir / "inbox.jsonl").write_bytes(corrupt_bytes)
+    else:
+        spooled_dir = root / "wakes" / "spooled"
+        spooled_dir.mkdir(parents=True, exist_ok=True)
+        (spooled_dir / "cccc11112222.json").write_bytes(corrupt_bytes)
+
+    res = attachment_gc.run_attachment_gc_pass(root, now=NOW, include_project_attachments=False)
+    assert res.aborted_reason != ""
+    assert res.orphans_deleted == 0
+    assert res.expired_deleted == 0
+    assert store.has(orphan.digest)
+    assert store.has(expired.digest)
+
+
+def test_m3_minor_reopened_project_aborts_closed_profile_webp_commit(tmp_path: Path, monkeypatch):
+    """m3: reopening a closed project mid-sweep rolls back closed-profile WebP transcoding."""
+    from local_operator import projects as projects_mod
+    from local_operator.projects import (
+        ProjectEdit,
+        ProjectRegistry,
+        sweep_project_attachments,
+    )
+
+    root = tmp_path / "cfg"
+    registry = ProjectRegistry(root)
+    src = tmp_path / "shot.png"
+    src.write_bytes(_make_compressible_png(2200, 1400))
+
+    proj = registry.create_project(ProjectEdit(name="reopen-race", status="done"))
+    registry.update_project(
+        proj.id, ProjectEdit(progress="shot"), reporter="aaaa11111111", attachments=[src]
+    )
+    att_path = Path(registry.get_project(proj.id).updates[-1].attachments[0].path)
+    # Age 36h: eligible ONLY under closed-project rules (>24h), NOT open-project (>14d).
+    _set_mtime(att_path, NOW - 36 * HOUR)
+
+    orig_transcode = projects_mod._transcode_project_png_to_webp
+
+    def reopen_while_encoding(raw: bytes, *, quality: int, max_dim: int):
+        webp = orig_transcode(raw, quality=quality, max_dim=max_dim)
+        # Reopen the project while encoding was running outside the lock.
+        ProjectRegistry(root).update_project(proj.id, ProjectEdit(status="active"))
+        return webp
+
+    monkeypatch.setattr(projects_mod, "_transcode_project_png_to_webp", reopen_while_encoding)
+    res = sweep_project_attachments(root, now=NOW)
+    assert res.images_transcoded == 0
+    fresh = ProjectRegistry(root).get_project(proj.id)
+    assert fresh.updates[-1].attachments[0].path == str(att_path)
+    assert att_path.is_file()
+    assert not att_path.with_suffix(".webp").exists()

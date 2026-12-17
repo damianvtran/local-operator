@@ -59,12 +59,15 @@ import io
 import json
 import logging
 import os
+import secrets
 import stat as _stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from local_operator.paths import config_dir
+
+_O_BINARY = getattr(os, "O_BINARY", 0)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.harness.types import AttachmentContent
@@ -148,6 +151,35 @@ def _is_valid_sha256_hex(value: object) -> bool:
     )
 
 
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically publish ``data`` to ``target`` via an ``O_EXCL`` sibling temp."""
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY
+    created = False
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        created = True
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+        created = False
+    finally:
+        if created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 @dataclass(frozen=True)
 class AttachmentRef:
     """The reference a transcript row carries in place of inline base64."""
@@ -177,6 +209,7 @@ class BlobDescriptor:
     original_mime_type: str | None = None
     original_bytes: int | None = None
     compressed_at: float | None = None
+    skip_tier1: str | None = None
 
     def matches_disk_sha256(self, computed_hex: str) -> bool:
         """True when full 64-hex ``computed_hex`` satisfies this descriptor."""
@@ -357,6 +390,34 @@ class AttachmentStore:
             return None
         return self.put_bytes(raw, mime_type)
 
+    def _reuse_existing_blob(self, digest: str) -> BlobDescriptor | None:
+        """Confirm ``digest`` has valid ``.bin`` + ``.json`` and refresh both mtimes.
+
+        Returns the valid :class:`BlobDescriptor` when both files exist, pass
+        sidecar validation, and survive mtime refresh; returns ``None`` if
+        either file is missing/invalid (e.g. concurrent ``.json``-first GC
+        unlink) so callers republish atomically.
+        """
+        pair = self._blob_paths(digest)
+        if pair is None:
+            return None
+        desc = self.describe_blob(digest)
+        if desc is None or desc.path != pair[0]:
+            return None
+        content_path, meta_path = pair
+        # Refresh `.bin` before `.json`: if GC already unlinked `.json`,
+        # touching `.json` raises FileNotFoundError and triggers full republish,
+        # while touching `.bin` first makes GC's pre-`.bin` re-stat abort.
+        for path in (content_path, meta_path):
+            try:
+                os.utime(path, None)
+            except FileNotFoundError:
+                return None
+            except OSError:
+                if not path.is_file():
+                    return None
+        return desc
+
     def put_bytes(self, raw: bytes, mime_type: str) -> AttachmentRef | None:
         """Store decoded ``raw`` bytes and return their reference.
 
@@ -369,31 +430,30 @@ class AttachmentStore:
         if not raw:
             return None
         digest = attachment_digest(raw)
-        existing = self._content_path(digest)
-        if not existing.exists():
+        if self._reuse_existing_blob(digest) is None:
             content = self._write_content_path(digest)
             meta_path = self._write_meta_path(digest)
             try:
-                content.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                # Write content before the sidecar: a sidecar pointing at
-                # absent content would resolve to nothing on read, while
-                # content without a sidecar is merely unused disk. Two
-                # concurrent writers of the same digest always write
-                # identical bytes (the digest IS the content), so the
-                # exists()-then-write race is a wasted write, never a
-                # torn file. A crash between the two writes leaves
-                # content without a sidecar, which ``get`` treats as
-                # missing — the next ``put`` of the same image retries.
-                content.write_bytes(raw)
+                # Publish content BEFORE the sidecar, both atomically via O_EXCL
+                # temp + os.replace: a sidecar pointing at absent content would
+                # resolve to nothing on read, and atomic renames prevent partial
+                # reads or racing a `.json`-first orphan GC unlink.
+                _atomic_write_bytes(content, raw)
                 meta = {"digest": digest, "mime_type": mime_type, "bytes": len(raw)}
-                meta_path.write_text(json.dumps(meta), encoding="utf-8")
+                _atomic_write_bytes(meta_path, json.dumps(meta).encode("utf-8"))
             except OSError as exc:
                 logger.debug("attachment store: cannot write %s: %s", digest, exc)
                 return None
         return AttachmentRef(digest=digest, mime_type=mime_type, bytes=len(raw))
 
     def adopt_file(
-        self, staged: Path, mime_type: str, *, expected_sha256: str
+        self,
+        staged: Path,
+        mime_type: str,
+        *,
+        expected_sha256: str,
+        logical_digest: str | None = None,
+        tier: str | None = None,
     ) -> AttachmentRef | None:
         """Move an already-written file into the store, verified; ``None`` on mismatch.
 
@@ -405,9 +465,11 @@ class AttachmentStore:
 
         ``expected_sha256`` is the full 64-hex digest the sender announced before any
         byte moved. A file that does not hash to it is NOT adopted (the caller deletes
-        it): the store is content-addressed by the first 32 hex of that digest, so
-        adopting a mismatch would file wrong bytes under a name that promises others.
-        Same order as ``put_bytes``: content first, then the sidecar, so a crash
+        it): the store is content-addressed by the first 32 hex of that digest (or
+        ``logical_digest`` when adopting a Tier-1 ``tier="lossy"`` transcoded image
+        whose on-disk bytes hash to ``stored_sha256``), so adopting a mismatch would
+        file wrong bytes under a name that promises others.
+        Same order as ``put_bytes``: content first, then atomic sidecar, so a crash
         between them leaves unused content rather than a sidecar naming nothing.
         ``staged`` must be on the store's filesystem (the relay stages under the same
         config root) — a cross-device rename fails and returns ``None``.
@@ -428,25 +490,58 @@ class AttachmentStore:
         hexdigest = digest_full.hexdigest()
         if size == 0 or hexdigest != str(expected_sha256).removeprefix("sha256:"):
             return None
-        digest = hexdigest[:_DIGEST_CHARS]
-        existing = self._content_path(digest)
-        content = existing if existing.exists() else self._write_content_path(digest)
-        # Keep the `.json` sidecar co-located with an already-present `.bin` so
-        # flat/sharded mixed layouts stay readable by ``has(digest)``.
-        meta_path = (
-            content.with_suffix(".json") if existing.exists() else self._write_meta_path(digest)
-        )
+        natural_digest = hexdigest[:_DIGEST_CHARS]
+        is_lossy_alias = False
+        if logical_digest is not None:
+            if not self._is_valid_digest(logical_digest):
+                return None
+            if logical_digest != natural_digest:
+                if tier != "lossy":
+                    return None
+                is_lossy_alias = True
+            digest = logical_digest
+        else:
+            if tier is not None and tier not in _VALID_TIERS:
+                return None
+            digest = natural_digest
+
+        existing_desc = self._reuse_existing_blob(digest)
+        # Only reuse an existing blob when its physical `.bin` bytes already
+        # match the verified staged payload (`raw` encoding + matching sha256);
+        # otherwise callers like `lop network files pull --out` that read
+        # `path_for(digest)` directly would see mismatched (e.g. zstd) bytes.
+        if (
+            existing_desc is not None
+            and existing_desc.encoding == "raw"
+            and existing_desc.matches_disk_sha256(hexdigest)
+        ):
+            try:
+                Path(staged).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("attachment store: cannot remove redundant staged %s: %s", staged, exc)
+            return AttachmentRef(digest=digest, mime_type=mime_type, bytes=size)
+
+        content = self._write_content_path(digest)
+        meta_path = self._write_meta_path(digest)
         try:
             content.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if content.exists():
-                # The digest IS the content: an existing file of this name already
-                # holds these bytes, so the staged copy is redundant, not a conflict.
-                Path(staged).unlink(missing_ok=True)
-            else:
-                os.replace(staged, content)
-            if not meta_path.exists():
-                meta = {"digest": digest, "mime_type": mime_type, "bytes": size}
-                meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            os.replace(staged, content)
+            # Refresh mtime on the adopted `.bin` so a previously staged file
+            # gets a fresh 24h orphan-grace window immediately on landing.
+            try:
+                os.utime(content, None)
+            except OSError:
+                pass
+            meta: dict[str, Any] = {"digest": digest, "mime_type": mime_type, "bytes": size}
+            if is_lossy_alias or tier == "lossy":
+                meta.update(
+                    {
+                        "encoding": "raw",
+                        "stored_sha256": hexdigest,
+                        "tier": "lossy",
+                    }
+                )
+            _atomic_write_bytes(meta_path, json.dumps(meta).encode("utf-8"))
         except OSError as exc:
             logger.debug("attachment store: cannot adopt %s: %s", digest, exc)
             return None
@@ -637,6 +732,8 @@ class AttachmentStore:
             if isinstance(comp_at_raw, (int, float)) and not isinstance(comp_at_raw, bool)
             else None
         )
+        skip_raw = meta.get("skip_tier1")
+        skip_tier1 = str(skip_raw) if isinstance(skip_raw, str) and skip_raw else None
         return BlobDescriptor(
             path=content_path,
             mime_type=mime_type,
@@ -647,6 +744,7 @@ class AttachmentStore:
             original_mime_type=orig_mime,
             original_bytes=orig_bytes,
             compressed_at=comp_at,
+            skip_tier1=skip_tier1,
         )
 
     def _read_verified(self, digest: str, *, default_mime: str) -> tuple[bytes, str] | None:

@@ -11187,7 +11187,7 @@ def build_app(daemon: MobileDaemon):
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; sandbox",
         }
-        if request.headers.get("if-none-match") == etag:
+        if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
             return Response(status_code=304, headers=headers)
         return Response(
             content=data,
@@ -11271,13 +11271,31 @@ def build_app(daemon: MobileDaemon):
                 )
                 if source is None:
                     return JSONResponse({"error": "media_missing"}, status_code=404)
+                base_mime = source.mime.split(";", 1)[0].strip().lower()
+                is_compressible_image = base_mime in {
+                    "image/png",
+                    "image/bmp",
+                    "image/jpeg",
+                    "image/webp",
+                }
                 headers = {
-                    "Cache-Control": "private, max-age=31536000, immutable",
+                    "Cache-Control": (
+                        "private, max-age=86400, must-revalidate"
+                        if is_compressible_image
+                        else "private, max-age=31536000, immutable"
+                    ),
                     "X-Content-Type-Options": "nosniff",
                     "Content-Disposition": "attachment",
                 }
                 if source.path is not None:
                     return FileResponse(source.path, media_type=source.mime, headers=headers)
+                if is_compressible_image and source.data is not None:
+                    etag = f'"{hashlib.sha256(source.data).hexdigest()}"'
+                    headers["ETag"] = etag
+                    if not request.headers.get("range") and _weak_etag_matches(
+                        request.headers.get("if-none-match", ""), etag
+                    ):
+                        return Response(status_code=304, headers=headers)
                 return _ranged_media_response(request, source.data or b"", source.mime, headers)
         if entry is None:
             try:
@@ -11309,7 +11327,9 @@ def build_app(daemon: MobileDaemon):
                 "ETag": etag,
                 "Cache-Control": "private, max-age=86400, must-revalidate",
             }
-            if not request.headers.get("range") and request.headers.get("if-none-match") == etag:
+            if not request.headers.get("range") and _weak_etag_matches(
+                request.headers.get("if-none-match", ""), etag
+            ):
                 return Response(status_code=304, headers=headers)
         else:
             headers = {"Cache-Control": "public, max-age=31536000, immutable"}
@@ -15373,7 +15393,12 @@ def build_app(daemon: MobileDaemon):
         download = _query_flag(request, "download")
         headers = _library_response_headers(ref, download=download)
         if getattr(ref, "etag", None):
-            headers["ETag"] = f'"{ref.etag}"'
+            etag = f'"{ref.etag}"'
+            headers["ETag"] = etag
+            if not request.headers.get("range") and _weak_etag_matches(
+                request.headers.get("if-none-match", ""), etag
+            ):
+                return Response(status_code=304, headers=headers)
         ref_data: bytes | None = getattr(ref, "data", None)
         if ref_data is not None:
             return _ranged_media_response(

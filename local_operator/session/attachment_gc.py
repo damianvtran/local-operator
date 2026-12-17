@@ -98,6 +98,7 @@ ORPHAN_GRACE_SECONDS: Final = 24 * 60 * 60.0
 LOSSLESS_MIN_BYTES: Final = 8 * 1024
 LOSSLESS_MIN_AGE_SECONDS: Final = 24 * 60 * 60.0
 ZSTD_LEVEL: Final = 6
+_LOSSLESS_PROFILE_KEY: Final = f"zstd:{ZSTD_LEVEL}"
 LOSSLESS_MIME_EXACT: Final[frozenset[str]] = frozenset(
     {
         "application/json",
@@ -125,12 +126,16 @@ COMPRESSION_SAVINGS_RATIO: Final = 0.80
 EXPIRATION_MIN_AGE_SECONDS: Final = 30 * 24 * 60 * 60.0
 
 #: Matches 32-hex attachment digests referenced across transcripts, asks,
-#: inbox rows, spooled wakes, projects, and pruned ``details.artifacts`` rows.
+#: inbox rows, spooled wakes, projects, pruned ``details.artifacts`` rows,
+#: and legacy multi-video ``"digests": [...]`` arrays.
 _DIGEST_REF_RE: Final = re.compile(rb'"(?:attachment|digest)"\s*:\s*"([0-9a-f]{32})"')
+_DIGESTS_ARRAY_RE: Final = re.compile(rb'"digests"\s*:\s*\[([^\]]*)\]')
+_QUOTED_DIGEST_RE: Final = re.compile(rb'"([0-9a-f]{32})"')
 _DIGEST_SHAPE_RE: Final = re.compile(r"^[0-9a-f]{32}$")
 _SHARD_DIR_RE: Final = re.compile(r"^[0-9a-f]{2}$")
 _SCAN_CHUNK_BYTES: Final = 1 << 20
-_SCAN_OVERLAP_BYTES: Final = 128
+_SCAN_OVERLAP_BYTES: Final = 1024
+_SCAN_DIGESTS_ARRAY_MAX_CARRY: Final = 64 * 1024
 _PROJECT_CLOSED_STATUSES: Final[frozenset[str]] = frozenset({"done", "archived"})
 
 
@@ -180,6 +185,7 @@ class _DiskBlobGroup:
     text_paths: list[Path] = field(default_factory=list)
     newest_mtime: float = 0.0
     total_bytes: int = 0
+    file_sigs: dict[Path, tuple[int, int, int]] = field(default_factory=dict)
 
     def all_files_unlink_order(self) -> list[Path]:
         """Unlink ``.json`` FIRST (atomic visibility cutoff), then content & sidecars."""
@@ -205,6 +211,7 @@ class AttachmentGCResult:
     project_bytes_freed: int = 0
     aborted_reason: str = ""
     budget_exhausted: bool = False
+    drain_cursor: tuple[float, str] | None = None
     elapsed_ms: float = 0.0
 
 
@@ -276,14 +283,41 @@ def _read_gc_state(config_dir: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _write_gc_state(config_dir: Path, *, now: float, budget_exhausted: bool) -> None:
+def _read_drain_cursor(config_dir: Path) -> tuple[float, str] | None:
+    """Return persisted ``(drain_after_mtime, drain_after_digest)`` when draining."""
+    state = _read_gc_state(config_dir)
+    if not state.get("budget_exhausted"):
+        return None
+    mtime = state.get("drain_after_mtime")
+    digest = state.get("drain_after_digest")
+    if (
+        isinstance(mtime, bool)
+        or not isinstance(mtime, (int, float))
+        or not isinstance(digest, str)
+        or not _DIGEST_SHAPE_RE.fullmatch(digest)
+    ):
+        return None
+    return float(mtime), digest
+
+
+def _write_gc_state(
+    config_dir: Path,
+    *,
+    now: float,
+    budget_exhausted: bool,
+    drain_cursor: tuple[float, str] | None = None,
+) -> None:
     root = Path(config_dir)
     target = root / STATE_NAME
     tmp = root / f".{STATE_NAME}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    payload = json.dumps(
-        {"last_sweep_at": float(now), "budget_exhausted": bool(budget_exhausted)},
-        sort_keys=True,
-    ).encode("utf-8")
+    state_obj: dict[str, Any] = {
+        "last_sweep_at": float(now),
+        "budget_exhausted": bool(budget_exhausted),
+    }
+    if budget_exhausted and drain_cursor is not None:
+        state_obj["drain_after_mtime"] = float(drain_cursor[0])
+        state_obj["drain_after_digest"] = str(drain_cursor[1])
+    payload = json.dumps(state_obj, sort_keys=True).encode("utf-8")
     created = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
@@ -299,6 +333,19 @@ def _write_gc_state(config_dir: Path, *, now: float, budget_exhausted: bool) -> 
     except OSError:
         if created:
             _unlink_regular_within(tmp, root)
+
+
+def _made_gc_progress(result: AttachmentGCResult) -> bool:
+    """True when a pass examined blobs or completed project-attachment work."""
+    return (
+        result.blobs_examined > 0
+        or (
+            result.project_orphans_deleted
+            + result.project_images_transcoded
+            + result.project_text_compressed
+        )
+        > 0
+    )
 
 
 def _gc_is_fresh(config_dir: Path, *, now: float) -> bool:
@@ -401,9 +448,61 @@ def _atomic_publish_blob(
             _unlink_regular_within(meta_tmp, attachments_root)
 
 
+def _atomic_stamp_skip_tier1(
+    meta_path: Path,
+    existing_meta: dict[str, Any],
+    profile_key: str,
+    *,
+    attachments_root: Path,
+    orig_meta_sig: tuple[int, int, int],
+    mtime_ns_pair: tuple[int, int],
+) -> None:
+    """Record ``skip_tier1`` in ``meta_path`` so incompressible blobs aren't retried."""
+    parent = meta_path.parent
+    try:
+        if not parent.resolve().is_relative_to(attachments_root.resolve()):
+            return
+    except OSError:
+        return
+    token = f"{os.getpid()}.{secrets.token_hex(6)}"
+    meta_tmp = parent / f".{meta_path.name}.{token}.tmp"
+    updated = dict(existing_meta)
+    updated["skip_tier1"] = profile_key
+    meta_bytes = json.dumps(updated).encode("utf-8")
+    created = False
+    try:
+        fd = os.open(meta_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
+        created = True
+        try:
+            os.write(fd, meta_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.utime(meta_tmp, ns=mtime_ns_pair)
+        cur = meta_path.lstat()
+        if (cur.st_ino, cur.st_size, cur.st_mtime_ns) != orig_meta_sig:
+            return
+        os.replace(meta_tmp, meta_path)
+        created = False
+        _fsync_dir(parent)
+    except OSError:
+        return
+    finally:
+        if created:
+            _unlink_regular_within(meta_tmp, attachments_root)
+
+
 # ---------------------------------------------------------------------------
 # Streaming reference scanners (zero cache/decompressed materialization)
 # ---------------------------------------------------------------------------
+
+
+def _extract_digests(data: bytes) -> set[str]:
+    """Extract 32-hex digests from scalar refs and legacy ``"digests": [...]`` arrays."""
+    found = {m.decode("ascii") for m in _DIGEST_REF_RE.findall(data)}
+    for arr_body in _DIGESTS_ARRAY_RE.findall(data):
+        found.update(m.decode("ascii") for m in _QUOTED_DIGEST_RE.findall(arr_body))
+    return found
 
 
 def _scan_stream_for_digests(stream: Any) -> set[str]:
@@ -415,14 +514,50 @@ def _scan_stream_for_digests(stream: Any) -> set[str]:
         if not chunk:
             break
         window = tail + chunk
-        found.update(m.decode("ascii") for m in _DIGEST_REF_RE.findall(window))
-        tail = window[-_SCAN_OVERLAP_BYTES:]
+        found.update(_extract_digests(window))
+        # Preserve an open ``"digests": [...]`` array split across chunk boundaries.
+        idx = window.rfind(b'"digests"')
+        if (
+            idx != -1
+            and b"]" not in window[idx:]
+            and len(window) - idx <= _SCAN_DIGESTS_ARRAY_MAX_CARRY
+        ):
+            tail = window[idx:]
+        else:
+            tail = window[-_SCAN_OVERLAP_BYTES:]
     return found
 
 
-def _scan_plain_file(path: Path) -> set[str]:
+def _scan_json_object_file(path: Path) -> set[str]:
+    """Read a JSON object file strictly (UTF-8 + dict) and extract digest refs.
+
+    Raises ``OSError`` or ``ValueError`` on unreadable/corrupt content so
+    callers record a problem and fail closed.
+    """
+    raw = path.read_bytes()
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("expected JSON object")
+    return _extract_digests(raw)
+
+
+def _scan_jsonl_objects_file(path: Path) -> set[str]:
+    """Validate a UTF-8 JSONL file (every non-empty line a JSON dict) and extract digests.
+
+    Raises ``OSError`` or ``ValueError`` on any corrupt line so Tier 0 and
+    Tier 2 abort fail-closed instead of silently missing digest references.
+    """
+    found: set[str] = set()
     with path.open("rb") as handle:
-        return _scan_stream_for_digests(handle)
+        for raw_line in handle:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            obj = json.loads(stripped.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("expected JSON object line")
+            found.update(_extract_digests(stripped))
+    return found
 
 
 def _scan_transcript_dir(directory: Path) -> tuple[set[str], str | None]:
@@ -555,8 +690,7 @@ def _scan_projects_root(config_dir: Path, live: LiveAttachmentRefs) -> None:
                     if isinstance(sid, str) and sid:
                         live.open_project_sessions.add(sid)
                         live.protected_sessions.add(sid)
-        for match in _DIGEST_REF_RE.findall(raw):
-            digest = match.decode("ascii")
+        for digest in _extract_digests(raw):
             info = live.refs.setdefault(digest, DigestRefInfo())
             info.in_other_root = True
             if is_open:
@@ -581,11 +715,15 @@ def _scan_wakes_spooled(config_dir: Path, live: LiveAttachmentRefs) -> None:
         try:
             if not entry.is_file():
                 continue
-            digests = _scan_plain_file(path)
         except OSError:
             live.problems.append(f"wakes_spooled:{entry.name}")
             continue
         live.protected_sessions.add(path.stem)
+        try:
+            digests = _scan_json_object_file(path)
+        except (OSError, ValueError):
+            live.problems.append(f"wakes_spooled:{entry.name}")
+            continue
         for digest in digests:
             info = live.refs.setdefault(digest, DigestRefInfo())
             info.in_other_root = True
@@ -813,10 +951,10 @@ def collect_live_attachment_refs(
         for aux_name in ("asks.jsonl", "inbox.jsonl"):
             aux_path = sdir / aux_name
             try:
-                aux_digests = _scan_plain_file(aux_path)
+                aux_digests = _scan_jsonl_objects_file(aux_path)
             except FileNotFoundError:
                 continue
-            except OSError:
+            except (OSError, ValueError):
                 live.problems.append(f"{aux_name}:{sid}")
                 continue
             session_digests.update(aux_digests)
@@ -882,6 +1020,7 @@ def _enumerate_attachment_blobs(attachments_root: Path) -> list[_DiskBlobGroup]:
         if st.st_mtime > grp.newest_mtime:
             grp.newest_mtime = st.st_mtime
         grp.total_bytes += st.st_size
+        grp.file_sigs[path] = (st.st_ino, st.st_size, st.st_mtime_ns)
 
     for entry in top_entries:
         try:
@@ -944,6 +1083,8 @@ def _try_lossless_zstd(
     desc = store.describe_blob(digest)
     if desc is None or desc.encoding != "raw" or desc.tier != "raw":
         return 0
+    if desc.skip_tier1 == _LOSSLESS_PROFILE_KEY:
+        return 0
     if desc.size_bytes <= LOSSLESS_MIN_BYTES:
         return 0
     if not _is_lossless_compressible_mime(desc.mime_type):
@@ -979,6 +1120,15 @@ def _try_lossless_zstd(
     try:
         compressed = bytes(zstd_mod.compress(raw, level=ZSTD_LEVEL))
         if not compressed or len(compressed) >= int(len(raw) * COMPRESSION_SAVINGS_RATIO):
+            if not dry_run:
+                _atomic_stamp_skip_tier1(
+                    meta_path,
+                    existing_meta,
+                    _LOSSLESS_PROFILE_KEY,
+                    attachments_root=store.root,
+                    orig_meta_sig=(meta_st.st_ino, meta_st.st_size, meta_st.st_mtime_ns),
+                    mtime_ns_pair=(meta_st.st_atime_ns, meta_st.st_mtime_ns),
+                )
             return 0
         # Verify round-trip SHA-256 identity before swapping on disk.
         decoded = bytes(zstd_mod.decompress(compressed))
@@ -1103,6 +1253,10 @@ def _try_lossy_webp(
         quality = SESSION_IMAGE_WEBP_QUALITY
         max_dim = SESSION_IMAGE_MAX_DIM
 
+    profile_key = f"webp:q{quality}:d{max_dim}"
+    if desc.skip_tier1 == profile_key:
+        return 0
+
     try:
         raw = desc.path.read_bytes()
         existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1114,7 +1268,18 @@ def _try_lossy_webp(
         return 0
 
     webp = _encode_lossy_webp(raw, quality=quality, max_dim=max_dim)
-    if webp is None or len(webp) >= int(len(raw) * COMPRESSION_SAVINGS_RATIO):
+    if webp is None:
+        return 0
+    if len(webp) >= int(len(raw) * COMPRESSION_SAVINGS_RATIO):
+        if not dry_run:
+            _atomic_stamp_skip_tier1(
+                meta_path,
+                existing_meta,
+                profile_key,
+                attachments_root=store.root,
+                orig_meta_sig=(meta_st.st_ino, meta_st.st_size, meta_st.st_mtime_ns),
+                mtime_ns_pair=(meta_st.st_atime_ns, meta_st.st_mtime_ns),
+            )
         return 0
 
     freed = len(raw) - len(webp)
@@ -1182,17 +1347,119 @@ def _eligible_for_tier2_expiration(
     return now - ref_info.newest_session_activity > EXPIRATION_MIN_AGE_SECONDS
 
 
-def _delete_blob_group(group: _DiskBlobGroup, attachments_root: Path) -> int:
-    """Unlink ``.json`` FIRST (atomic visibility cutoff), then ``.bin`` & sidecars."""
+def _recheck_deletable_file(
+    path: Path,
+    expected_sig: tuple[int, int, int] | None,
+    *,
+    now: float,
+    grace_seconds: float,
+) -> tuple[bool, int | None]:
+    """Re-stat ``path`` immediately before unlink.
+
+    Returns ``(safe_to_proceed, current_size_or_none)``. Returns ``(False, None)``
+    if the file changed ``(st_ino, st_size, st_mtime_ns)``, became non-regular,
+    is unreadable, or now has an mtime within ``grace_seconds`` of ``now``.
+    """
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    if not _stat.S_ISREG(st.st_mode):
+        return False, None
+    if expected_sig is not None and (st.st_ino, st.st_size, st.st_mtime_ns) != expected_sig:
+        return False, None
+    if st.st_mtime >= now - grace_seconds:
+        return False, None
+    return True, st.st_size
+
+
+def _delete_blob_group(
+    group: _DiskBlobGroup,
+    attachments_root: Path,
+    *,
+    now: float,
+    grace_seconds: float,
+) -> tuple[int, bool]:
+    """Unlink ``.json`` FIRST (atomic visibility cutoff), then ``.bin`` & sidecars.
+
+    Returns ``(bytes_freed, aborted)``. Re-stats every ``.json`` and ``.bin``
+    BEFORE unlinking ``.json`` AND re-stats every ``.bin`` again BEFORE
+    unlinking ``.bin`` so a concurrent ``put_bytes()`` / ``adopt_file()`` touch
+    or republish aborts deletion cleanly without racing away a live blob.
+    """
     freed = 0
-    for path in group.all_files_unlink_order():
-        try:
-            size = path.lstat().st_size
-        except OSError:
-            size = 0
-        if _unlink_regular_within(path, attachments_root):
+    # 1. Pre-`.json` verification across ALL `.json` and `.bin` paths.
+    for path in (*group.meta_paths, *group.content_paths):
+        ok, _size = _recheck_deletable_file(
+            path,
+            group.file_sigs.get(path),
+            now=now,
+            grace_seconds=grace_seconds,
+        )
+        if not ok:
+            return 0, True
+
+    # 2. Unlink `.json` sidecars first (atomic visibility cutoff).
+    for path in group.meta_paths:
+        ok, size = _recheck_deletable_file(
+            path,
+            group.file_sigs.get(path),
+            now=now,
+            grace_seconds=grace_seconds,
+        )
+        if not ok:
+            return freed, True
+        if size is not None and _unlink_regular_within(path, attachments_root):
             freed += size
-    return freed
+
+    # 3. Pre-`.bin` verification: abort if a writer recreated `.json` or touched/replaced `.bin`.
+    for meta_path in group.meta_paths:
+        try:
+            meta_path.lstat()
+            return freed, True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return freed, True
+
+    for path in group.content_paths:
+        ok, _size = _recheck_deletable_file(
+            path,
+            group.file_sigs.get(path),
+            now=now,
+            grace_seconds=grace_seconds,
+        )
+        if not ok:
+            return freed, True
+
+    for path in group.content_paths:
+        ok, size = _recheck_deletable_file(
+            path,
+            group.file_sigs.get(path),
+            now=now,
+            grace_seconds=grace_seconds,
+        )
+        if not ok:
+            return freed, True
+        if size is not None and _unlink_regular_within(path, attachments_root):
+            freed += size
+
+    # 4. Remaining sidecars (`.peaks.json`, extracted `.txt`).
+    for path in (*group.peaks_paths, *group.text_paths):
+        ok, size = _recheck_deletable_file(
+            path,
+            group.file_sigs.get(path),
+            now=now,
+            grace_seconds=grace_seconds,
+        )
+        if not ok:
+            return freed, True
+        if size is not None and _unlink_regular_within(path, attachments_root):
+            freed += size
+
+    return freed, False
 
 
 # ---------------------------------------------------------------------------
@@ -1209,20 +1476,32 @@ def run_attachment_gc_pass(
     dry_run: bool = False,
     include_project_attachments: bool = True,
     should_stop: Callable[[], bool] | None = None,
+    drain_after: tuple[float, str] | None = None,
 ) -> AttachmentGCResult:
     """Execute one bounded three-tier attachment GC pass (+ project attachments)."""
     from local_operator.session.attachments import ATTACHMENTS_DIRNAME, AttachmentStore
 
     started = time.perf_counter()
     moment = time.time() if now is None else float(now)
-    deadline = time.monotonic() + max(0.0, float(budget_s))
+    total_budget = max(0.0, float(budget_s))
+    if include_project_attachments and total_budget > 0.0:
+        # Reserve 20% (up to PROJECT_ATTACHMENTS_BUDGET_S) so a large attachment
+        # backlog never starves project-attachment cleanup/optimization.
+        proj_reserved = min(PROJECT_ATTACHMENTS_BUDGET_S, total_budget * 0.20)
+        blob_budget = max(0.0, total_budget - proj_reserved)
+    else:
+        proj_reserved = 0.0
+        blob_budget = total_budget
     stop = should_stop or (lambda: False)
     root = Path(config_dir)
     attachments_root = root / ATTACHMENTS_DIRNAME
     result = AttachmentGCResult()
+    blob_deadline: float | None = None
 
     try:
         groups = _enumerate_attachment_blobs(attachments_root)
+        if drain_after is not None:
+            groups = [g for g in groups if (g.newest_mtime, g.digest) > drain_after]
         if groups:
             live = collect_live_attachment_refs(root, now=moment, live_dir=live_dir)
             result.scanned_sessions = live.scanned_sessions
@@ -1232,11 +1511,20 @@ def run_attachment_gc_pass(
                     result.aborted_reason += f",+{len(live.problems) - 4}"
             store = AttachmentStore(attachments_root)
 
+            # Start the per-blob deadline AFTER reference scanning so a large
+            # store scan never burns the whole budget before examining blob #0.
+            blob_deadline = time.monotonic() + blob_budget
+            last_cursor: tuple[float, str] | None = drain_after
             for group in groups:
-                if stop() or time.monotonic() >= deadline:
+                if stop() or (
+                    (result.blobs_examined > 0 or blob_budget == 0.0)
+                    and time.monotonic() >= blob_deadline
+                ):
                     result.budget_exhausted = True
+                    result.drain_cursor = last_cursor
                     break
                 result.blobs_examined += 1
+                last_cursor = (group.newest_mtime, group.digest)
                 ref_info = live.refs.get(group.digest)
 
                 # Tier 0: All-root fail-closed orphan GC (strictly aborted if scan failed).
@@ -1248,8 +1536,13 @@ def run_attachment_gc_pass(
                             result.orphans_deleted += 1
                             result.orphans_bytes_freed += group.total_bytes
                         else:
-                            freed = _delete_blob_group(group, attachments_root)
-                            if freed > 0 or not store.has(group.digest):
+                            freed, aborted = _delete_blob_group(
+                                group,
+                                attachments_root,
+                                now=moment,
+                                grace_seconds=ORPHAN_GRACE_SECONDS,
+                            )
+                            if not aborted and (freed > 0 or not store.has(group.digest)):
                                 result.orphans_deleted += 1
                                 result.orphans_bytes_freed += freed
                     continue
@@ -1260,8 +1553,13 @@ def run_attachment_gc_pass(
                         result.expired_deleted += 1
                         result.expired_bytes_freed += group.total_bytes
                     else:
-                        freed = _delete_blob_group(group, attachments_root)
-                        if freed > 0 or not store.has(group.digest):
+                        freed, aborted = _delete_blob_group(
+                            group,
+                            attachments_root,
+                            now=moment,
+                            grace_seconds=EXPIRATION_MIN_AGE_SECONDS,
+                        )
+                        if not aborted and (freed > 0 or not store.has(group.digest)):
                             result.expired_deleted += 1
                             result.expired_bytes_freed += freed
                     continue
@@ -1285,13 +1583,19 @@ def run_attachment_gc_pass(
                         result.compression_bytes_freed += freed_lossy
 
         if include_project_attachments and not stop():
-            remaining_s = max(0.0, deadline - time.monotonic())
-            if remaining_s > 0.0 or budget_s == 0.0:
+            unused_blob = (
+                max(0.0, blob_deadline - time.monotonic())
+                if blob_deadline is not None
+                else blob_budget
+            )
+            proj_budget = (
+                min(PROJECT_ATTACHMENTS_BUDGET_S, proj_reserved + unused_blob)
+                if total_budget > 0.0
+                else 0.0
+            )
+            if proj_budget > 0.0 or total_budget == 0.0:
                 from local_operator.projects import sweep_project_attachments
 
-                proj_budget = (
-                    min(PROJECT_ATTACHMENTS_BUDGET_S, remaining_s) if budget_s > 0.0 else 0.0
-                )
                 proj = sweep_project_attachments(
                     root,
                     now=moment,
@@ -1334,15 +1638,23 @@ def run_attachment_gc_if_due(
     try:
         if _gc_is_fresh(root, now=moment):
             return None
+        cursor = _read_drain_cursor(root)
         result = run_attachment_gc_pass(
             root,
             now=moment,
             live_dir=live_dir,
             budget_s=budget_s,
             should_stop=should_stop,
+            drain_after=cursor,
         )
         if not result.aborted_reason:
-            _write_gc_state(root, now=moment, budget_exhausted=result.budget_exhausted)
+            keep_draining = result.budget_exhausted and _made_gc_progress(result)
+            _write_gc_state(
+                root,
+                now=moment,
+                budget_exhausted=keep_draining,
+                drain_cursor=result.drain_cursor if keep_draining else None,
+            )
         return result
     finally:
         _release_gc_lock(fd)
@@ -1371,20 +1683,24 @@ def run_attachment_gc_sweeps(
             try:
                 moment = time.time()
                 if not _gc_is_fresh(root, now=moment):
+                    cursor = _read_drain_cursor(root)
                     result = run_attachment_gc_pass(
                         root,
                         now=moment,
                         live_dir=live_dir,
                         budget_s=budget_s,
                         should_stop=should_stop,
+                        drain_after=cursor,
                     )
+                    keep_draining = result.budget_exhausted and _made_gc_progress(result)
                     if not result.aborted_reason:
                         _write_gc_state(
                             root,
                             now=moment,
-                            budget_exhausted=result.budget_exhausted,
+                            budget_exhausted=keep_draining,
+                            drain_cursor=result.drain_cursor if keep_draining else None,
                         )
-                    if result.budget_exhausted:
+                    if keep_draining:
                         delay = DRAIN_RESUME_S
             except Exception:  # noqa: BLE001 - housekeeping never crashes the host
                 logger.warning("attachment_gc: sweep failed", exc_info=True)

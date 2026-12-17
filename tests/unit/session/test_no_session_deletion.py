@@ -150,6 +150,27 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         2,
     ),
     (
+        "local_operator/session/attachment_gc.py::_atomic_stamp_skip_tier1",
+        "os.replace",
+        "Atomically replaces only an existing <digest>.json regular sidecar inside "
+        "<config_dir>/attachments/ from its O_EXCL sibling temp; never touches "
+        "directories or sessions/.",
+    ),
+    (
+        "local_operator/session/attachments.py::_atomic_write_bytes",
+        "os.replace",
+        "Atomically replaces a content-addressed <digest>.bin or <digest>.json "
+        "regular file inside <config_dir>/attachments/ from its O_EXCL sibling temp; "
+        "never touches directories or sessions/.",
+    ),
+    (
+        "local_operator/session/attachments.py::_atomic_write_bytes",
+        "<path>.unlink",
+        "Cleans up only the O_EXCL sibling .tmp regular file it just created inside "
+        "<config_dir>/attachments/ on write/replace failure; never touches directories "
+        "or sessions/.",
+    ),
+    (
         "local_operator/projects.py::_unlink_project_attachment_regular",
         "<path>.unlink",
         "Unlinks only an lstat-verified S_ISREG non-symlink file proven under "
@@ -5897,6 +5918,10 @@ _NEAR_DISPLACERS: frozenset[str] = frozenset(
         "local_operator/session/attachment_gc.py::_write_gc_state",
         # attachments/<digest>.{bin,json}.tmp FILE -> attachments/<digest>.{bin,json} FILE
         "local_operator/session/attachment_gc.py::_atomic_publish_blob",
+        # attachments/<digest>.json.tmp FILE -> attachments/<digest>.json FILE (skip_tier1 stamp)
+        "local_operator/session/attachment_gc.py::_atomic_stamp_skip_tier1",
+        # attachments/<digest>.{bin,json}.tmp FILE -> attachments/<digest>.{bin,json} FILE
+        "local_operator/session/attachments.py::_atomic_write_bytes",
     }
 )
 

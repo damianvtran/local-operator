@@ -365,12 +365,12 @@ def _is_zstd_attachment_blob(path: Path) -> bool:
     """True when ``path`` is a ``<32hex>.bin`` blob whose sidecar says ``encoding=zstd``."""
     if path.suffix != ".bin" or len(path.stem) != 32:
         return False
-    sidecar = path.with_suffix(".json")
-    try:
-        meta = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(meta, dict) and meta.get("encoding") == "zstd"
+    from local_operator.session.attachments import AttachmentStore
+
+    parent = path.parent
+    store_root = parent.parent if len(parent.name) == 2 and parent.name == path.stem[:2] else parent
+    desc = AttachmentStore(store_root).describe_blob(path.stem)
+    return desc is not None and desc.encoding == "zstd"
 
 
 def _read_bounded_text(path: Path, max_bytes: int = MAX_TEXT_READ_BYTES) -> tuple[str, bool] | None:

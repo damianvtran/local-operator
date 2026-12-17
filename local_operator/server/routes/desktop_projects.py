@@ -762,7 +762,9 @@ async def project_attachment(key: str, filename: str, request: Request) -> Respo
         or filename in (".", "..")
         or filename.startswith(".")
     ):
-        raise HTTPException(404, "Attachment not found")
+        raise HTTPException(
+            404, _wd.requested_not_found().envelope(code="project_attachment_not_found")
+        )
 
     async with errors(request):
 
@@ -792,11 +794,15 @@ async def project_attachment(key: str, filename: str, request: Request) -> Respo
                 if matched_path is not None:
                     break
             if matched_path is None:
-                raise HTTPException(404, "Attachment not found")
+                raise HTTPException(
+                    404, _wd.requested_not_found().envelope(code="project_attachment_not_found")
+                )
             try:
                 return read_project_attachment(matched_path)
             except (OSError, ValueError):
-                raise HTTPException(404, "Attachment not found") from None
+                raise HTTPException(
+                    404, _wd.requested_not_found().envelope(code="project_attachment_not_found")
+                ) from None
 
         data, content_type = await run_interactive(request.app, load)
     return Response(

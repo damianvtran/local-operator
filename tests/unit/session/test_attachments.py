@@ -83,7 +83,7 @@ def test_put_failure_returns_none_and_caller_keeps_inline(tmp_path, monkeypatch)
     def boom(*_args, **_kwargs):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr("pathlib.Path.write_bytes", boom)
+    monkeypatch.setattr("local_operator.session.attachments._atomic_write_bytes", boom)
     assert store.put(PNG_B64, "image/png") is None
 
 
@@ -590,3 +590,70 @@ def test_describe_blob_fails_closed_on_corrupt_or_unknown_metadata(tmp_path):
     )
     assert store.describe_blob(ref.digest) is not None
     assert store.get_bytes(ref.digest) is None
+
+
+def test_put_bytes_and_adopt_file_republish_after_json_unlink_and_refresh_mtime(tmp_path):
+    """B1: missing sidecar triggers atomic republish; valid reuse refreshes mtime on both files."""
+    import hashlib
+    import os
+
+    store = AttachmentStore(tmp_path / "attachments")
+    payload = b"hello-republish-test" * 64
+    ref = store.put_bytes(payload, "text/plain")
+    assert ref is not None
+    bin_path = store.path_for(ref.digest)
+    meta_path = bin_path.with_suffix(".json")
+
+    # (a) Simulate `.json`-first GC unlink leaving `.bin` behind: put_bytes MUST republish.
+    meta_path.unlink()
+    assert not store.has(ref.digest)
+    assert store.get_bytes(ref.digest) is None
+    republished = store.put_bytes(payload, "text/plain")
+    assert republished is not None and republished.digest == ref.digest
+    assert store.has(ref.digest)
+    assert store.get_bytes(ref.digest) == (payload, "text/plain")
+
+    # (b) Re-putting an aged 48h blob refreshes mtime on BOTH `.bin` and `.json`.
+    old_ts = 1_700_000_000.0
+    os.utime(bin_path, (old_ts, old_ts))
+    os.utime(meta_path, (old_ts, old_ts))
+    assert store.put_bytes(payload, "text/plain") is not None
+    assert bin_path.stat().st_mtime > old_ts + 3600
+    assert meta_path.stat().st_mtime > old_ts + 3600
+
+    # (c) adopt_file also republishes after `.json` unlink and refreshes mtime on valid reuse.
+    meta_path.unlink()
+    staged = tmp_path / "staged.part"
+    staged.write_bytes(payload)
+    full_sha = "sha256:" + hashlib.sha256(payload).hexdigest()
+    adopted = store.adopt_file(staged, "text/plain", expected_sha256=full_sha)
+    assert adopted is not None and adopted.digest == ref.digest
+    assert store.has(ref.digest)
+    assert store.get_bytes(ref.digest) == (payload, "text/plain")
+
+    os.utime(bin_path, (old_ts, old_ts))
+    os.utime(meta_path, (old_ts, old_ts))
+    staged2 = tmp_path / "staged2.part"
+    staged2.write_bytes(payload)
+    adopted2 = store.adopt_file(staged2, "text/plain", expected_sha256=full_sha)
+    assert adopted2 is not None and not staged2.exists()
+    assert bin_path.stat().st_mtime > old_ts + 3600
+    assert meta_path.stat().st_mtime > old_ts + 3600
+
+    # (d) adopt_file supports Tier-1 lossy WebP persisted under logical digest.
+    logical = "ab" * 16
+    fake_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 " + b"\x11" * 32
+    webp_sha = "sha256:" + hashlib.sha256(fake_webp).hexdigest()
+    staged_webp = tmp_path / "staged.webp"
+    staged_webp.write_bytes(fake_webp)
+    lossy_ref = store.adopt_file(
+        staged_webp,
+        "image/webp",
+        expected_sha256=webp_sha,
+        logical_digest=logical,
+        tier="lossy",
+    )
+    assert lossy_ref is not None and lossy_ref.digest == logical
+    assert store.get_bytes(logical) == (fake_webp, "image/webp")
+    desc = store.describe_blob(logical)
+    assert desc is not None and desc.tier == "lossy" and desc.mime_type == "image/webp"
