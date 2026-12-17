@@ -29,7 +29,10 @@ from local_operator.harness.types import (
 from local_operator.harness.wake import DueWake, WakeSchedule
 from local_operator.providers.clients import AnthropicClient, client_for_spec
 from local_operator.session.session import Session
-from local_operator.session.transcript import INLINE_UI_HEAD_LATCH_CUSTOM_TYPE, Transcript
+from local_operator.session.transcript import (
+    INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
+    Transcript,
+)
 
 from .bedrock import eventstream as bedrock_events
 
