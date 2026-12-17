@@ -10,7 +10,7 @@ Provides one op-based tool surface covering:
 
 Security & UX invariants enforced at every call:
 
-1. **Strict ``agent_tool`` silence:** Every RPC sent by this tool uses
+1. **No direct companion controls:** Every RPC sent by this tool uses
    :class:`ComputerHostClient`, which unconditionally stamps
    ``invocation_source="agent_tool"`` and never carries the private control key
    (``permissions_guide`` always passes ``open=False``).
@@ -81,6 +81,7 @@ from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
 )
+from local_operator.harness.intent import apply_intent_schema, current_wire_intent
 from local_operator.harness.types import (
     AgentTool,
     Content,
@@ -775,6 +776,45 @@ class _OpContext:
     record_event: Callable[..., None]
 
 
+def _cursor_intent(
+    actions: Sequence[ComputerAction] = (), cached_obs: Mapping[str, Any] | None = None
+) -> str | None:
+    # The dispatcher scopes and redacts the public `i` per call, including
+    # nested eval and worker calls. Never fall back to a goal, guard intent or
+    # action field. Payloads can only veto a label, never supply one.
+    intent = current_wire_intent()
+    if not intent:
+        return None
+
+    # Match browser's comparison of case, spacing, format characters and
+    # compatibility forms. One echoed value withholds the whole batch label.
+    from local_operator.tools.builtin import _VISIBLE_ESCAPE_RE, _echo_keys
+
+    if _VISIBLE_ESCAPE_RE.search(intent):
+        # The transcript sanitizer prints bidi/format characters as escapes;
+        # prefer the host's generic label to showing those on the desktop.
+        return None
+    private = [cached_obs.get("window_title")] if cached_obs else []
+    for action in actions:
+        if action.kind == "type" or action.kind == "paste_text":
+            private.append(action.text)
+        elif action.kind == "ax_action":
+            private.append(action.value)
+        elif action.kind == "wait_until":
+            private.append(action.match)
+        elif action.kind == "key" and not {"meta", "ctrl"}.intersection(action.keys):
+            # Single printable keystrokes can enter text. Command shortcuts
+            # cannot: the S in Cmd+S shouldn't suppress "Saving changes".
+            private.extend(key for key in action.keys if len(key) == 1)
+    spoken = _echo_keys(intent)
+    for value in private:
+        if isinstance(value, str) and any(
+            key in line for key in _echo_keys(value) for line in spoken
+        ):
+            return None
+    return intent
+
+
 async def _op_status(oc: _OpContext) -> ToolResult:
     status = await oc.client.status(
         session_id=oc.session_id,
@@ -825,6 +865,7 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
             return _policy_denied_result(decision, session_id=oc.session_id)
     result = await oc.client.apps(
         operation=operation,
+        cursor_intent=_cursor_intent() if operation in ("launch", "focus") else None,
         target=target,
         session_id=oc.session_id,
         turn_id=oc.turn_id,
@@ -899,6 +940,9 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
         return _policy_denied_result(decision, session_id=oc.session_id)
     observation: Observation = await oc.client.observe(
         target=target,
+        cursor_intent=_cursor_intent(
+            cached_obs=oc.controller.get_cached_observation(params.base_observation_id or "")
+        ),
         mode=obs_mode,  # type: ignore[arg-type]
         session_id=oc.session_id,
         base_observation_id=params.base_observation_id,
@@ -986,6 +1030,7 @@ async def _resolve_post_diff(
     inline_obs: Observation | None,
     rpc_target: Target,
     base_observation_id: str,
+    cursor_intent: str | None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Resolve and cache a compact post-action AX diff when ``return_diff=True``."""
     post_obs = inline_obs
@@ -993,6 +1038,7 @@ async def _resolve_post_diff(
         try:
             post_obs = await oc.client.observe(
                 target=rpc_target,
+                cursor_intent=cursor_intent,
                 mode="ax_diff",
                 session_id=oc.session_id,
                 base_observation_id=base_observation_id,
@@ -1152,6 +1198,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
 
         observation: Observation = await oc.client.observe(
             target=target,
+            cursor_intent=_cursor_intent(),
             mode="window_screenshot",
             session_id=oc.session_id,
             scale=params.scale,
@@ -1449,8 +1496,10 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     if guard_refusal is not None:
         return _error_result(ErrorCode.POLICY_DENIED.value, guard_refusal)
 
+    cursor_intent = _cursor_intent([parsed_action], cached_obs)
     receipt = await oc.client.act(
         action=parsed_action,
+        cursor_intent=cursor_intent,
         target=rpc_target,
         settle=params.settle,
         return_diff=params.return_diff,
@@ -1473,6 +1522,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         diff_text, post_clean = await _resolve_post_diff(
             oc,
             inline_obs=receipt.post_observation,
+            cursor_intent=cursor_intent,
             rpc_target=rpc_target,
             base_observation_id=parsed_action.observation_id,
         )
@@ -1605,8 +1655,10 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             )
 
     assert rpc_target is not None
+    cursor_intent = _cursor_intent(parsed_actions, cached_obs)
     result = await oc.client.batch(
         actions=parsed_actions,
+        cursor_intent=cursor_intent,
         target=rpc_target,
         settle=params.settle,
         return_diff=params.return_diff,
@@ -1629,6 +1681,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         diff_text, post_clean = await _resolve_post_diff(
             oc,
             inline_obs=inline_post,
+            cursor_intent=cursor_intent,
             rpc_target=rpc_target,
             base_observation_id=batch_obs_id,
         )
@@ -1901,6 +1954,10 @@ def build_computer_tool(
         op_prop = schema.get("properties", {}).get("op")
         if isinstance(op_prop, dict):
             op_prop["enum"] = sorted(WORKER_ALLOWED_COMPUTER_OPS)
+        # ChildSurface attaches this tool directly, bypassing create_tools.
+        # Apply the same optional harness metadata (stripped again by children
+        # with intent disabled); ComputerParams and host RPCs stay strict.
+        schema = apply_intent_schema(schema)
 
     # Reuse one fallback controller per tool instance when neither
     # controller_override nor context.computer_worker is attached, so cached
@@ -2071,8 +2128,8 @@ def build_computer_tool(
             "(AX-first observation, single-shot window screenshots, semantic AX and "
             "pointer/keyboard actions, verified batches, leases, and steerable background "
             "workers). Prefer `browser` for web DOM work and `bash`/`console` for terminal "
-            "work. Strict agent_tool silence: zero visible windows or focus changes on "
-            "errors. Playbook: `guide://computer`."
+            "work. On supported Macs a click-through cursor shows your public `i` goal; "
+            "omit private details. Errors stay quiet. Playbook: `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",

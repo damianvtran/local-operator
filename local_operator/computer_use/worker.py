@@ -107,8 +107,8 @@ Fast Hybrid Speed & Efficiency Rules:
 1. Tier-0 Accessibility first: Start with `computer(op="observe", mode="ax")` \
 and use `mode="ax_diff"` with `base_observation_id` on subsequent steps for \
 zero-Screen-Recording native controls. Use semantic `ax_action` (`press`, \
-`set_value`, `focus`) whenever the target node supports it — zero cursor \
-travel, zero screenshot overhead.
+`set_value`, `focus`) whenever the target node supports it — no physical \
+pointer movement or screenshot overhead.
 2. System 1 Visual Grounding (`op="ground"`): When a target is visual-only \
 (canvas, icon, custom widget, or web widget missing AX) or ambiguous, call \
 `computer(op="ground", target_description=...)` to get calibrated System 1 \
@@ -130,6 +130,8 @@ always call `computer(op="lease_release")` as soon as your task finishes or \
 cannot proceed.
 
 Safety & Steering Rules:
+- On supported Macs a click-through agent cursor shows your public `i` label. \
+Describe the goal briefly, never typed text, credentials, window titles or reasoning.
 - Never attempt to automate security dialogs, password fields, Keychain, TCC, \
 UAC, polkit, credential managers, or Local Operator Computer's own controls.
 - If a tool call reports `user_interrupted`, `paused`, or a new steering \

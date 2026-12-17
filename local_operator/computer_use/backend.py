@@ -23,6 +23,7 @@ transport guarantees:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -315,6 +316,28 @@ def _is_mutating(endpoint: str, params: Mapping[str, Any]) -> bool:
     if endpoint == "/apps" and params.get("operation") in ("focus", "launch"):
         return True
     return False
+
+
+def _cursor_intent_header(
+    endpoint: str, params: Mapping[str, Any], intent: str | None
+) -> str | None:
+    # Proto 1 rejects extra JSON fields. Older companions ignore this optional
+    # display-only header. Never attach it to health, setup, leases or polling.
+    if endpoint not in ("/act", "/batch", "/observe") and not (
+        endpoint == "/apps" and params.get("operation") in ("launch", "focus")
+    ):
+        return None
+    # Reject rather than truncate: a fragment can misstate the action. Python
+    # counts Unicode code points; isprintable excludes surrogates, controls and
+    # bidi overrides, so 80 scalars encode to at most 320 UTF-8 bytes.
+    if (
+        not isinstance(intent, str)
+        or len(intent) > 80
+        or not intent.isprintable()
+        or not intent.strip()
+    ):
+        return None
+    return base64.b64encode(intent.encode("utf-8")).decode("ascii")
 
 
 class ComputerHostClient:
@@ -630,6 +653,7 @@ class ComputerHostClient:
         lease_id: str | None = None,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
         auto_start: bool = False,
+        cursor_intent: str | None = None,
     ) -> dict[str, Any]:
         """Execute one authenticated ``POST`` RPC call as ``invocation_source="agent_tool"``.
 
@@ -645,6 +669,7 @@ class ComputerHostClient:
             raise ValueError("session_id must be non-empty")
 
         mutating = _is_mutating(endpoint, params)
+        cursor_header = _cursor_intent_header(endpoint, params, cursor_intent)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(1.0, float(timeout_s))
         rediscovered = False
@@ -695,10 +720,14 @@ class ComputerHostClient:
 
             try:
                 client = await self._get_pooled_client(current)
+                # Per request, never on the pooled client shared by workers.
+                headers = self._post_headers(current)
+                if cursor_header is not None:
+                    headers["X-Lop-Cursor-Intent"] = cursor_header
                 resp = await client.post(
                     endpoint,
                     content=body,
-                    headers=self._post_headers(current),
+                    headers=headers,
                     timeout=httpx.Timeout(remaining),
                 )
             except httpx.ConnectError as exc:
@@ -829,6 +858,7 @@ class ComputerHostClient:
         *,
         operation: str,
         session_id: str,
+        cursor_intent: str | None = None,
         target: Target | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
@@ -842,6 +872,7 @@ class ComputerHostClient:
         return await self.call(
             "/apps",
             params,
+            cursor_intent=cursor_intent,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -856,6 +887,7 @@ class ComputerHostClient:
         target: Target,
         mode: ObserveMode,
         session_id: str,
+        cursor_intent: str | None = None,
         base_observation_id: str | None = None,
         max_depth: int | None = None,
         line_budget: int | None = None,
@@ -881,6 +913,7 @@ class ComputerHostClient:
         raw = await self.call(
             "/observe",
             params,
+            cursor_intent=cursor_intent,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -898,6 +931,7 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        cursor_intent: str | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -915,6 +949,7 @@ class ComputerHostClient:
         raw = await self.call(
             "/act",
             params,
+            cursor_intent=cursor_intent,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -932,6 +967,7 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        cursor_intent: str | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
@@ -949,6 +985,7 @@ class ComputerHostClient:
         return await self.call(
             "/batch",
             params,
+            cursor_intent=cursor_intent,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,

@@ -90,7 +90,7 @@ monitoring:
   `pause` immediately releases the desktop lease.
 - `op="worker_stop"`: cancel the worker and release its lease.
 
-## Hard safety & silence invariants
+## Safety & on-screen feedback
 
 - **Blanket access & optional user block list:** Once the user has granted OS
   permissions to Local Operator Computer (Accessibility, and optionally Screen
@@ -106,10 +106,13 @@ monitoring:
   Windows UAC/Secure Desktop, Linux polkit/pinentry,
   `com.local-operator.computer`'s own controls, and password / Secure Input
   fields are always refused and cannot be unblocked.
-- **Strict `agent_tool` silence:** Tool calls never open companion windows,
-  change focus, show cursor overlays, or speak — even on missing permissions.
-  Report the structured error and leave permission setup and repair to the user
-  in **Settings → Computer**.
+- **Visible actions, quiet setup:** On supported Macs a click-through agent
+  cursor shows actions and observations without moving the user's pointer or
+  taking focus. Use `i` for a short public goal, never typed text, credentials,
+  window titles or private reasoning. Don't simulate clicks to show activity.
+  Status, permission checks, setup and errors stay quiet: no prompts, speech or
+  companion windows. Report the structured error and leave permission setup
+  and repair to the user in **Settings → Computer**.
 - **Human-first yield:** Any physical mouse/keyboard input yields control
   immediately (`user_interrupted`) and revokes the lease; never auto-resume
   without fresh instruction.

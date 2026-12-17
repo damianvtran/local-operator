@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -27,6 +29,7 @@ from local_operator.computer_use.worker import (
     ComputerUseWorkerController,
     ComputerUseWorkerRecord,
 )
+from local_operator.harness.intent import CURRENT_TOOL_INTENT, ToolNarration
 from local_operator.harness.types import ToolContext
 from tests.computer_use.conftest import MockComputerHostServer
 
@@ -56,6 +59,110 @@ def mock_host(isolated_root: Path):
         yield server
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_cursor_intent_is_only_a_per_request_header(
+    mock_host: MockComputerHostServer,
+) -> None:
+    """A strict proto 1 peer still gets its old body, even across short leases."""
+    controller = ComputerUseWorkerController(session_id="cursor", config_dir=mock_host.config_root)
+    ctx = ToolContext(session_id="cursor", memory_config_dir=str(mock_host.config_root))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    app = "com.example.Notes"
+    press = {"kind": "ax_action", "observation_id": "obs-1", "ref": "e2", "ax_op": "press"}
+    typed = {"kind": "type", "observation_id": "obs-1", "text": "draft"}
+    mock_host.next_observe_overrides.append({"window_title": "Private notebook"})
+
+    async def check(intent: str | None, expected: str | None, **params: Any) -> None:
+        before = len(mock_host.requests)
+        token = CURRENT_TOOL_INTENT.set(ToolNarration(intent, lambda s: s.replace("maskme", "***")))
+        try:
+            result = await tool.execute("tc", params, None, None, ctx)
+        finally:
+            CURRENT_TOOL_INTENT.reset(token)
+        assert not result.is_error, result.text
+        (request,) = mock_host.requests[before:]
+        header = request["headers"].get("X-Lop-Cursor-Intent")
+        assert (base64.b64decode(header, validate=True).decode() if header else None) == expected
+        envelope = request["envelope"]
+        assert set(envelope) == {
+            "proto",
+            "request_id",
+            "invocation_source",
+            "session_id",
+            "turn_id",
+            "worker_id",
+            "lease_id",
+            "params",
+        }
+        assert not {"cursor_intent", "i", "intent"}.intersection(envelope["params"])
+
+    try:
+        await check("Listing apps", None, op="apps", operation="list")
+        await check("Taking lease", None, op="lease_acquire", app_id=app)
+        await check("Opening notes", "Opening notes", op="apps", operation="launch", app_id=app)
+        await check("Releasing lease", None, op="lease_release")
+        await check("Inspecting 文本", "Inspecting 文本", op="observe", app_id=app)
+        await check("Taking lease", None, op="lease_acquire", app_id=app)
+        await check("Saving maskme", "Saving ***", op="act", action=press)
+        await check("Updating notes", "Updating notes", op="batch", actions=[typed, press])
+        await check(None, None, op="act", action=typed)
+
+        # Values can veto the narration (including a later batch member), never supply it.
+        await check("Typing ＤＲＡＦＴ", None, op="act", action=typed)
+        await check("Updating d r a f t", None, op="batch", actions=[press, typed])
+        await check("Saving private notebook", None, op="act", action=press)
+        value = {**press, "ax_op": "set_value", "value": "draft"}
+        await check("Setting draft", None, op="act", action=value)
+        paste = {
+            **typed,
+            "kind": "paste_text",
+            "keys": ["meta", "v"],
+            "clipboard_policy": "overwrite",
+        }
+        await check("Pasting draft", None, op="act", action=paste)
+        await check("Hiding\u202e text", None, op="act", action=press)
+        key = {"kind": "key", "observation_id": "obs-1", "keys": ["q"]}
+        await check("Entering Q", None, op="act", action=key)
+        shortcut = {**key, "keys": ["meta", "s"]}
+        await check("Saving changes", "Saving changes", op="act", action=shortcut)
+        wait = {
+            "kind": "wait_until",
+            "observation_id": "obs-1",
+            "until": "window_title",
+            "match": "Draft",
+        }
+        await check("Waiting for Draft", None, op="act", action=wait)
+        await check("Releasing lease", None, op="lease_release")
+        assert mock_host.active_lease is None
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cursor_header_bounds_and_quiet_routes(mock_host: MockComputerHostServer) -> None:
+    async with ComputerHostClient(mock_host.config_root) as client:
+
+        async def post(path: str, label: str, **params: Any) -> str | None:
+            await client.call(path, params, session_id="cursor", cursor_intent=label)
+            return mock_host.requests[-1]["headers"].get("X-Lop-Cursor-Intent")
+
+        limit = "🔎" * 80
+        assert (
+            await post("/apps", limit, operation="focus")
+            == base64.b64encode(limit.encode()).decode()
+        )
+        for invalid in ("", " ", "A" * 81, "\r\n", "a\x00b", "a\u202eb", "a\ud800b"):
+            assert await post("/apps", invalid, operation="focus") is None
+        assert await post("/status", "Checking status") is None
+        assert await post("/apps", "Listing apps", operation="list") is None
+        assert await post("/lease", "Releasing lease", operation="release") is None
+        assert (
+            await post("/permissions/guide", "Checking access", permission="input", open=False)
+            is None
+        )
 
 
 def test_worker_prompt_and_allowed_ops_include_hybrid_grounding() -> None:

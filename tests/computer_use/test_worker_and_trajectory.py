@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -432,12 +433,18 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
             return
 
         if turn_index == 2:
-            # Observe Notes (records step 1 in trajectory)
+            # The worker bypasses the builtin registry. Its own public intent
+            # must still be lifted by the loop, never borrowed from the goal.
             yield StreamToolCallDelta(index=0, id="tc-2", name="computer")
             yield StreamToolCallDelta(
                 index=0,
                 argument_delta=json.dumps(
-                    {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"}
+                    {
+                        "i": "Checking available controls",
+                        "op": "observe",
+                        "app_id": "com.example.Notes",
+                        "mode": "ax",
+                    }
                 ),
             )
             yield StreamEndEvent(stop_reason="toolUse")
@@ -507,6 +514,13 @@ async def test_real_run_subagent_worker_lifecycle_steer_and_cancel(
         assert all(names == ["computer"] for names in seen_tool_names)
         assert seen_op_enums
         assert all(set(enum) == set(WORKER_ALLOWED_COMPUTER_OPS) for enum in seen_op_enums)
+
+        labeled = [
+            (req["path"], req["envelope"]["worker_id"], base64.b64decode(label, validate=True))
+            for req in mock_computer_host.requests
+            if (label := req["headers"].get("X-Lop-Cursor-Intent"))
+        ]
+        assert labeled == [("/observe", record.worker_id, b"Checking available controls")]
 
         # Verify settlement, trajectory recording, generation gate, and lease release!
         assert record.state == "completed"
