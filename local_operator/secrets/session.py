@@ -34,7 +34,10 @@ import os
 import socket
 import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from local_operator.variables import VariableStore
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +75,9 @@ class SessionRegistration:
         """
         self._channel = channel
         self._on_secret = on_secret
+        # Only register_variable_store_session can supply the live runtime
+        # sink; a generic notification callback is not an inbox receiver.
+        self._variables: Callable[[], VariableStore | None] | None = None
         self._base = base
         self._session_id = session_id
         self._broker_pid = broker_pid
@@ -91,6 +97,24 @@ class SessionRegistration:
             daemon=True,
         )
         self._thread.start()
+
+    def _inbox_sink(self, base: Path, broker_pid: int) -> VariableStore | None:
+        """Refuse a stale, foreign, disconnected or generic registration."""
+        from local_operator.secrets.keys import store_path
+        from local_operator.variables import VariableStore
+
+        with self._swap_lock:
+            if (
+                self._variables is None
+                or self._stopping.is_set()
+                or not self._thread.is_alive()
+                or self._broker_pid != broker_pid
+                or self._base is None
+                or store_path(self._base) != store_path(base)
+            ):
+                return None
+            sink = self._variables()
+            return sink if isinstance(sink, VariableStore) else None
 
     def _read_loop(self) -> None:
         """Register each notified value with the redactor, THEN acknowledge.
@@ -520,4 +544,7 @@ def register_variable_store_session(
             raise RuntimeError("the session has no variable store to redact through")
         store.register_redaction(value.decode("utf-8", errors="replace"))
 
-    return register_session(on_secret, session_id=session_id, base=base)
+    registration = register_session(on_secret, session_id=session_id, base=base)
+    if registration is not None:
+        registration._variables = lambda: getattr(session, "variables", None)
+    return registration

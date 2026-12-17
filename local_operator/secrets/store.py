@@ -31,7 +31,7 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from local_operator.secrets import audit
 from local_operator.secrets.crypto import (
@@ -823,6 +823,21 @@ class SecretStore:
             origin=origin,
         )
 
+    @contextlib.contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Serialize the create and any associated local bookkeeping with rotation."""
+        with closing(self._open(for_write=True)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._guard_key_epoch(connection)
+                yield connection
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        self._restrict_modes()
+
     def _insert(
         self,
         name: str,
@@ -834,6 +849,7 @@ class SecretStore:
         session_id: str | None = None,
         origin: dict[str, Any] | None = None,
         before_commit: Callable[[str], None] | None = None,
+        transaction: sqlite3.Connection | None = None,
     ) -> SecretRecord:
         canonical = validate_name(name)
         _validate_role(canonical, role)
@@ -841,74 +857,71 @@ class SecretStore:
         bounded_origin = _validate_origin(origin)
         if kind not in KINDS:
             raise InvalidSecretName(f"kind must be one of {', '.join(KINDS)}; got {kind!r}.")
-        self.initialize()
+        # Never run initialize() (executescript) inside an inbox save: it
+        # belongs to the caller's already epoch-guarded writer transaction.
+        if transaction is None:
+            self.initialize()
         now = time.time()
         record_id = str(uuid.uuid4())
         index = name_index(self._master_key, canonical)
-        with closing(self._open(for_write=True)) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                self._guard_key_epoch(connection)
-                generation = _read_meta_int(connection, "key_generation", 1)
-                if connection.execute(
-                    "SELECT 1 FROM secrets WHERE name_index = ?", (index,)
-                ).fetchone():
-                    raise SecretExists(
-                        f"A secret named {canonical!r} already exists. "
-                        "Use `lop secret update` to change its value."
-                    )
-                metadata = RecordMetadata(
-                    record_id=record_id,
-                    name_index=index,
-                    kind=kind,
-                    key_generation=generation,
+        with (
+            self._write_transaction()
+            if transaction is None
+            else contextlib.nullcontext(transaction)
+        ) as connection:
+            generation = _read_meta_int(connection, "key_generation", 1)
+            if connection.execute(
+                "SELECT 1 FROM secrets WHERE name_index = ?", (index,)
+            ).fetchone():
+                raise SecretExists(
+                    f"A secret named {canonical!r} already exists. "
+                    "Use `lop secret update` to change its value."
                 )
-                nonce, ciphertext = seal(
-                    self._master_key,
-                    metadata,
-                    _payload(canonical, description, value, origin=bounded_origin),
-                )
-                connection.execute(
-                    f"INSERT INTO secrets({_RECORD_COLUMNS})"
-                    " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-                    (
-                        record_id,
-                        index,
-                        generation,
-                        RECORD_FORMAT_VERSION,
-                        nonce,
-                        ciphertext,
-                        kind,
-                        now,
-                        now,
-                    ),
-                )
-                audit.append(
-                    connection,
-                    event="set",
-                    ts=now,
-                    outcome="ok",
-                    secret_id=record_id,
-                    session_id=session_id,
-                    pid=os.getpid(),
-                )
-                # A staging caller needs the store-minted ID before COMMIT can
-                # take effect, not from a return that might fail after COMMIT.
-                if before_commit is not None:
-                    before_commit(record_id)
-                connection.execute("COMMIT")
-            except BaseException:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                raise
-            generation_written = generation
-        self._restrict_modes()
+            metadata = RecordMetadata(
+                record_id=record_id,
+                name_index=index,
+                kind=kind,
+                key_generation=generation,
+            )
+            nonce, ciphertext = seal(
+                self._master_key,
+                metadata,
+                _payload(canonical, description, value, origin=bounded_origin),
+            )
+            connection.execute(
+                f"INSERT INTO secrets({_RECORD_COLUMNS})"
+                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    record_id,
+                    index,
+                    generation,
+                    RECORD_FORMAT_VERSION,
+                    nonce,
+                    ciphertext,
+                    kind,
+                    now,
+                    now,
+                ),
+            )
+            audit.append(
+                connection,
+                event="set",
+                ts=now,
+                outcome="ok",
+                secret_id=record_id,
+                session_id=session_id,
+                pid=os.getpid(),
+            )
+            # A staging caller needs the store-minted ID before COMMIT can
+            # take effect, not from a return that might fail after COMMIT.
+            if before_commit is not None:
+                before_commit(record_id)
         return SecretRecord(
             record_id=record_id,
             name=canonical,
             description=description,
             kind=kind,
-            key_generation=generation_written,
+            key_generation=generation,
             created_at=now,
             updated_at=now,
             last_used_at=None,
@@ -1604,6 +1617,11 @@ class SecretStore:
                         ),
                     )
                     moved += 1
+                # Receipt tombstones must outlive both rotation and local
+                # deletion. Their seal moves in the same epoch as the copies.
+                from local_operator.secrets.inbox import rotate_receipts
+
+                rotate_receipts(connection, self._master_key, new_master_key)
                 _write_meta_int(connection, "key_generation", generation)
                 # The epoch moves in the SAME transaction as the re-seal, so
                 # the fingerprint on disk always describes the key the
