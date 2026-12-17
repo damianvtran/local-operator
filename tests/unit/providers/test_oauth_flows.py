@@ -1971,6 +1971,7 @@ def test_paste_key_providers_declare_that_they_require_a_prompt() -> None:
     assert required == {
         "xai",
         "deepseek",
+        "together",
         "google",
         "mistral",
         "openrouter",
