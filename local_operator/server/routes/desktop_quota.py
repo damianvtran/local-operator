@@ -63,6 +63,10 @@ from pydantic import BaseModel
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.providers.billing_links import BillingKind
+from local_operator.providers.quota_evidence import (
+    quota_api_key_present,
+    quota_model_entry,
+)
 from local_operator.providers.quota_notice import (
     QuotaVerdict,
     evaluate_quota_notice,
@@ -155,33 +159,8 @@ def _refresh_floor_blocks(reports: Sequence[UsageReport], now_ms: int) -> bool:
 def _quota_model_entry(
     controller: "ProviderController", provider: str, model_id: str
 ) -> "CatalogueEntry | None":
-    """The pair's catalogue row for the free-model rule, CACHED LISTING first.
-
-    WHY NOT ``entry_for`` ALONE (round-1 M1). ``entry_for`` resolves
-    ``static_models()`` plus the session spec; for an aggregator both are empty
-    (no static rows ship for openrouter/radient), so every listing-derived
-    ``:free`` route answered ``None`` and a spent account still got the "no
-    balance" notice on a model it could send on. The quoted zeroes live in the
-    CACHED LISTING's rows — the same ones the picker paints — so the free flag
-    is read from the source that computes it, not re-derived here.
-    ``initial_catalogue`` is synchronous and network-free (a peek at the
-    document: ``cached_available_models``), which is what makes it safe on
-    this path.
-
-    The registry fallback keeps registry-described pairs (deepseek and
-    friends) working when no listing document exists. NEVER-FABRICATE holds
-    in both branches: each prices a stated zero to exactly ``0.0`` and a
-    silence to the unknown ``-1``. The read is guarded — a broken frame must
-    not take the notice route down with it.
-    """
-    try:
-        rows = controller.initial_catalogue()
-    except Exception:  # noqa: BLE001 — a broken frame falls back to the registry row
-        rows = []
-    for row in rows:
-        if row.provider == provider and row.model_id == model_id:
-            return row
-    return controller.entry_for(provider, model_id)
+    """Private compatibility spelling of the shared cached-row read."""
+    return quota_model_entry(controller, provider, model_id)
 
 
 def _response(
@@ -332,32 +311,5 @@ async def _resend_available(auth: DesktopAuth) -> bool:
 
 
 async def _api_key_present(controller, provider: str) -> bool:
-    """Whether a NON-OAuth API-key credential exists for ``provider``.
-
-    The mixed-credentials rule needs "would the skipped API-key route have had
-    something to spend": the environment value the registry resolves for the
-    provider (``resolve_env_key``, alias-aware), or an ``api_key``-typed row
-    in the auth store. ``AuthStore.get_api_key`` is deliberately NOT the
-    probe: its cascade returns an OAuth row's own access token for Kimi, which
-    is the credential the OAuth route ALREADY fetched — counting it would
-    make every OAuth-only login look "mixed" and silence the notice forever.
-
-    An unreadable store answers ``True``: it cannot vouch that the key is
-    ABSENT, and absence is the half the notice needs — silence is the honest
-    direction every other unreadable input on this route takes too. The
-    encrypted secret store's provider rows are not consulted (a read can
-    start its broker from a banner path); a credential that lives only there
-    keeps today's behaviour on the OAuth route.
-    """
-    from local_operator.providers.registry import resolve_env_key
-
-    try:
-        if resolve_env_key(provider):
-            return True
-    except Exception:  # noqa: BLE001 — an unreadable env answer cannot prove absence
-        return True
-    try:
-        rows = controller.auth_store.list_credentials(credential_provider_id(provider))
-    except Exception:  # noqa: BLE001 — unreadable store cannot prove the absence
-        return True
-    return any(getattr(row, "credential_type", None) == "api_key" for row in rows)
+    """Async compatibility spelling of the shared mixed-credential read."""
+    return quota_api_key_present(controller, provider)

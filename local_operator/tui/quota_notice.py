@@ -25,20 +25,15 @@ the one cadence that matters is the worker's, and the app pokes the splash
 THE TWO RULES THAT ARE EASY TO GET WRONG HERE, and where they come from:
 - The free-model suppression needs the CACHED LISTING first, ``entry_for``
   second — aggregators ship no static rows, so the quoted ``0.0/0.0`` of a
-  listing-derived ``:free`` route exists only in the listing document. This is
-  the desktop route's ``_quota_model_entry`` rule (round-1 M1 there) mirrored
-  rather than re-derived; skipping it would re-show the false notice that
-  round fixed.
+  listing-derived ``:free`` route exists only in the listing document.
 - Mixed credentials suppress the notice: an OAuth login plus a live API key
   means the fetcher only ran the OAuth route, so the API-key half is unproven.
-  The route's ``_api_key_present`` is mirrored for the same reason — including
-  its bias: an unreadable store answers ``True`` (absence is the half the
-  notice needs; an unreadable store cannot vouch for it).
+  An unreadable store answers ``True`` because absence is the half the notice
+  needs; an unreadable store cannot vouch for it.
 
-Porting the two helpers rather than importing the route is deliberate: the
-server layer is not importable from ``tui``, and the rules they encode are
-verdict INPUTS, not copy. The route's docstrings remain the authoritative
-statement of each.
+Both inputs come from ``providers.quota_evidence``, shared with the desktop
+route and incident writer. The server layer is not imported from ``tui`` and
+these imports remain deferred so splash prewarm keeps its boot-weight contract.
 
 NOTHING HERE RAISES. A quota hint is a decoration on the first frame; a
 reduced host, a mid-teardown session or an unreadable store degrades to "show
@@ -243,71 +238,21 @@ def quota_notice_line(
 
 
 def _model_entry(providers: Any, provider: str, model_id: str) -> "CatalogueEntry | None":
-    """The pair's catalogue row for the free-model rule, CACHED LISTING first.
+    """Deferred compatibility spelling of the shared cached-row read."""
+    from local_operator.providers.quota_evidence import quota_model_entry
 
-    Mirrors ``server/routes/desktop_quota.py::_quota_model_entry`` (round-1 M1
-    there): ``entry_for`` resolves ``static_models()`` plus the session spec,
-    and an aggregator has neither — every listing-derived ``:free`` route
-    would answer ``None`` and a spent account would be warned about a model it
-    can send on. The listing rows are the ones the picker paints and the only
-    place a quoted ``0.0`` exists for those providers. Both branches price a
-    stated zero to exactly ``0.0`` and a silence to ``-1``; the read is
-    guarded so a broken frame falls back to the registry row.
-    """
-    try:
-        rows = providers.initial_catalogue()
-    except Exception:  # noqa: BLE001 — a broken frame falls back to the registry row
-        rows = []
-    for row in rows:
-        if row.provider == provider and row.model_id == model_id:
-            return row
-    return providers.entry_for(provider, model_id)
+    return quota_model_entry(providers, provider, model_id)
 
 
 def _api_key_present(providers: Any, provider: str) -> bool:
-    """Whether a NON-OAuth API-key credential exists for ``provider``.
+    """Deferred compatibility spelling of the shared mixed-credential read."""
+    from local_operator.providers.quota_evidence import quota_api_key_present
 
-    Mirrors the route's async twin; see its docstring for the full argument.
-    ``AuthStore.get_api_key`` is deliberately NOT the probe (its cascade
-    returns an OAuth row's own token), and an unreadable answer is ``True``:
-    the mix rule needs "the skipped route had nothing to spend", and absence
-    is the half no unreadable store can vouch for.
-    """
-    from local_operator.providers.registry import (
-        credential_provider_id,
-        resolve_env_key,
-    )
-
-    try:
-        if resolve_env_key(provider):
-            return True
-    except Exception:  # noqa: BLE001 — an unreadable env answer cannot prove absence
-        return True
-    try:
-        rows = providers.auth_store.list_credentials(credential_provider_id(provider))
-    except Exception:  # noqa: BLE001 — unreadable store cannot prove the absence
-        return True
-    return any(getattr(row, "credential_type", None) == "api_key" for row in rows)
+    return quota_api_key_present(providers, provider)
 
 
 def _radient_facts(provider: str) -> "RecoveryFacts | None":
-    """Radient's cached verification facts, or ``None`` when only a probe could say.
+    """Deferred compatibility spelling of the shared cache-only Radient read."""
+    from local_operator.providers.quota_evidence import cached_radient_facts
 
-    The verdict classifies ``unverified``/``verified`` from FACTS — never from
-    sentence text (``account_state``'s own docstring) — so this reads
-    ``radient_recovery``'s facts-level cached arm, which never probes: a warm
-    probe cache answers, and ``None`` (a credential exists but no probe has
-    run) lets the verdict's own neutral rendering stand in. A live probe is
-    the one thing this path must not do (see the module docstring), so the
-    awaited arms are intentionally unused.
-    """
-    try:
-        from local_operator.providers.registry import credential_provider_id
-
-        if credential_provider_id(provider) != "radient":
-            return None
-        from local_operator.providers.radient_recovery import recovery_facts_cached
-
-        return recovery_facts_cached()
-    except Exception:  # noqa: BLE001 — an unreadable Radient read degrades to neutral
-        return None
+    return cached_radient_facts(provider)

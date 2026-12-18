@@ -7936,9 +7936,11 @@ def attach_classification_dispose(session: Session, hooks: "_KnowledgeHooks | No
 
 
 def attach_auth_dispose(session: Session, auth_store: AuthStore | None) -> None:
-    """Fold ``auth_store.close()`` into the session's dispose path (CL-08).
+    """Attach the active store and fold its close into session dispose (CL-08).
 
-    The ``AuthStore`` opens a SQLite connection per session; every front end
+    Incident metadata reads this same store for account-scoped cache keys and
+    committed-WAL evidence; it never closes the store itself. The ``AuthStore``
+    opens a SQLite connection per session; every front end
     calls ``session.dispose()`` exactly once, so registering here guarantees
     the connection (and its file lock) is released everywhere without
     teaching each caller.
@@ -7963,6 +7965,9 @@ def attach_auth_dispose(session: Session, auth_store: AuthStore | None) -> None:
     """
     if auth_store is None:
         return
+    attach = getattr(session, "attach_auth_store", None)
+    if callable(attach):
+        attach(auth_store)
     session.add_dispose_hook(auth_store.close, last=True)
 
 
