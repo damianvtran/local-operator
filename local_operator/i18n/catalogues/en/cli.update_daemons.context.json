@@ -10,5 +10,21 @@
   "cli.update_daemons.remedy_fallback": {
     "role": "lop update: remedy shown when no specific command is known for that service",
     "note": "`lop services status` is a literal CLI command; keep it and its backticks verbatim."
+  },
+  "cli.update_daemons.migrate_needs_uv": {
+    "role": "lop install migrate refusal (stderr) when a pipx or pip install is asked to migrate on a machine without the uv tool",
+    "note": "Lowercase start like the command's other refusals. `uv`, `lop install migrate` and PATH are literal; keep the backticks. Ends by telling the reader the machine was left untouched."
+  },
+  "cli.update_daemons.migrate_next_update": {
+    "role": "lop install migrate success output (stdout): why the old installer no longer updates the lop on PATH",
+    "note": "{installer} is a literal command in backticks such as `pipx upgrade` or `pip install -U`; keep it verbatim at the start of the sentence. `lop update` and `uv` are literal."
+  },
+  "cli.update_daemons.migrate_next_services": {
+    "role": "lop install migrate success output (stdout): the two commands to run next, in order",
+    "note": "`lop services restart` and `lop refresh --all` are literal CLI commands; keep them and their backticks verbatim. Order matters: services first, then idle sessions."
+  },
+  "cli.update_daemons.inplace_daemons_advice": {
+    "role": "lop update closing warning (stderr) after a pipx or pip install was upgraded in place while serve or supervised daemons are running",
+    "note": "Lowercase start like the command's other warnings. `lop update`, `lop install migrate` and `lop services restart` are literal commands; keep their backticks. Must read as advice, not as a failure of the install."
   }
 }

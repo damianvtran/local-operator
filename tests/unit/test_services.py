@@ -185,6 +185,95 @@ def test_a_missing_stamp_moves_nothing_and_says_so(monkeypatch: pytest.MonkeyPat
     assert "NOTHING was signalled" in out[0].warnings[0]
 
 
+def _install_kind_double(monkeypatch: pytest.MonkeyPatch, kind: Any) -> None:
+    """``update.install_kind`` with its real keyword-only signature (see test_update)."""
+
+    def _kind(*, prefix: Any = None, executable: Any = None) -> Any:
+        return kind
+
+    monkeypatch.setattr("local_operator.update.install_kind", _kind)
+
+
+@pytest.mark.parametrize("kind_name", ["PIPX", "PIP"])
+def test_a_pointerless_pipx_or_pip_install_names_the_migration(
+    monkeypatch: pytest.MonkeyPatch, kind_name: str
+) -> None:
+    """Circular advice is not advice: pipx has no pointer, so "run `lop update` from the
+    install that owns them" sends the reader back to the command that just ran.
+
+    The route that exists is `lop install migrate`, and nothing is signalled either way.
+    """
+    from local_operator.update import InstallKind
+
+    monkeypatch.setattr("local_operator.update.disk_build", lambda *_a, **_k: None)
+    _install_kind_double(monkeypatch, getattr(InstallKind, kind_name))
+    kills: list[tuple[int, int]] = []
+    out = services.reload_serve_daemons(
+        scan=lambda: [_record(pid=1)], kill=lambda pid, sig: kills.append((pid, sig))
+    )
+    assert kills == []
+    warning = out[0].warnings[0]
+    assert "NOTHING was signalled" in warning
+    assert f"a {kind_name.lower()} install with no generation pointer" in warning
+    assert "`lop install migrate`" in warning and "`lop services restart`" in warning
+    assert "from the install that owns them" not in warning
+
+
+def test_a_pointerless_checkout_keeps_the_original_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative control: the editable sentence is what the guard was written for."""
+    from local_operator.update import InstallKind
+
+    monkeypatch.setattr("local_operator.update.disk_build", lambda *_a, **_k: None)
+    _install_kind_double(monkeypatch, InstallKind.EDITABLE)
+    kills: list[tuple[int, int]] = []
+    out = services.reload_serve_daemons(
+        scan=lambda: [_record(pid=1)], kill=lambda pid, sig: kills.append((pid, sig))
+    )
+    assert kills == []
+    warning = out[0].warnings[0]
+    assert "NOTHING was signalled" in warning
+    assert "`lop update` from the install that owns them" in warning
+    assert "lop install migrate" not in warning
+
+
+def test_status_names_the_migration_for_a_pointerless_pipx_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.update import InstallKind
+
+    monkeypatch.setattr("local_operator.update.disk_build", lambda *a, **k: None)
+    _install_kind_double(monkeypatch, InstallKind.PIPX)
+    monkeypatch.setattr(services, "serve_daemon_reports", _fleet([_record()]))
+    monkeypatch.setattr(services, "_supervised_daemon_plists", lambda: [])
+    lines = services.status_lines()
+    assert lines[0] == (
+        "install: pipx install with no generation pointer, so services cannot be "
+        "compared or moved from it"
+    )
+    assert any(
+        "`lop install migrate`" in line and "`lop services restart`" in line for line in lines
+    )
+    assert "no build to compare against, so no serve daemon can be moved automatically" not in lines
+
+
+def test_status_keeps_the_checkout_lines_for_an_editable_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative control: a checkout is not told to migrate (that command refuses it)."""
+    from local_operator.update import InstallKind
+
+    monkeypatch.setattr("local_operator.update.disk_build", lambda *a, **k: None)
+    _install_kind_double(monkeypatch, InstallKind.EDITABLE)
+    monkeypatch.setattr(services, "serve_daemon_reports", _fleet([_record()]))
+    monkeypatch.setattr(services, "_supervised_daemon_plists", lambda: [])
+    lines = services.status_lines()
+    assert lines[0] == "install: no build the pointer can name, so nothing can be compared"
+    assert "no build to compare against, so no serve daemon can be moved automatically" in lines
+    assert "migrate" not in " ".join(lines)
+
+
 def test_the_probe_url_brackets_an_ipv6_host(monkeypatch: pytest.MonkeyPatch) -> None:
     """The bracket join is load-bearing and was untested (serve-reload review round 2, R2-6).
 

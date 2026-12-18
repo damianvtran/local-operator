@@ -54,5 +54,17 @@
   "cli.services_status.serve_install_wrong_cgroup": {
     "note": "The responding MainPID must also be in local-operator-serve.service's cgroup; do not downgrade this to success.",
     "role": "Serve installation cgroup verification failure"
+  },
+  "cli.services_status.restart_inplace_no_pointer": {
+    "role": "lop services restart warning (stderr) from a pipx or pip install that has no generation pointer",
+    "note": "{kind} is the installer's literal name (pipx or pip); keep it verbatim. NOTHING is emphasised on purpose: no daemon was signalled. `lop install migrate` and `lop services restart` are literal commands; keep their backticks."
+  },
+  "cli.services_status.install_inplace_no_pointer": {
+    "role": "lop services status first line for a pipx or pip install that has no generation pointer",
+    "note": "{kind} is the installer's literal name (pipx or pip); keep it verbatim. Lowercase start, no final period: it sits among other `install: ...` status lines."
+  },
+  "cli.services_status.serve_inplace_no_pointer": {
+    "role": "lop services status action line for serve daemons when the install is pipx or pip with no generation pointer",
+    "note": "Lowercase start, no final period, like the neighbouring status lines. `lop install migrate` and `lop services restart` are literal commands; keep their backticks."
   }
 }

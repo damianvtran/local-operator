@@ -1916,6 +1916,15 @@ def install_kind(
 
     if _is_uv_tool(root):
         return InstallKind.UV_TOOL
+    # A TREE UNDER ``generations_dir()`` IS A uv-tool INSTALL, whatever it was
+    # cloned from. ``clone_into_generation`` copies a pipx or pip venv verbatim —
+    # no ``uv-receipt.toml``, a ``pyvenv.cfg``, no pip — so the probes below
+    # would call that copy ``pip``: ``_repair_refusal`` would then refuse the
+    # supervised-daemon refresh, and the next ``lop update`` would run
+    # ``python -m pip`` in a venv that has none. Every later build of the layout
+    # is made by uv, so the layout, not the receipt, is what names the installer.
+    if _is_generation_install(root):
+        return InstallKind.UV_TOOL
     if _is_pipx(root):
         return InstallKind.PIPX
     if _is_ordinary_pip(root):
@@ -6854,6 +6863,17 @@ def install_migrate_command() -> int:
             file=sys.stderr,
         )
         return 1
+    from local_operator.i18n.keys import cli_update_daemons as _k
+    from local_operator.i18n.text import tr
+
+    _t = tr("cli.update_daemons")
+    # BEFORE THE COPY, NOT AFTER IT: every generation after this one is built by
+    # uv (``install_into_generation``), and a pipx or pip install is the machine
+    # that may not have it. Copying 136 MB and flipping the pointer first would
+    # leave ``lop update`` unable to run from the very tree this command made.
+    if kind in (InstallKind.PIPX, InstallKind.PIP) and shutil.which("uv") is None:
+        print(_t(_k.migrate_needs_uv()), file=sys.stderr)
+        return 1
     try:
         generation = clone_into_generation()
     except UpdateError as exc:
@@ -6862,6 +6882,12 @@ def install_migrate_command() -> int:
     print(f"copied {Path(sys.prefix)} into {generation}")
     print(f"pointer {pointer_path()} -> {generation}")
     print(f"the previous install is untouched at {Path(sys.prefix)}")
+    if kind in (InstallKind.PIPX, InstallKind.PIP):
+        # THE ONE HABIT THIS COMMAND BREAKS: the old installer still works, but it
+        # now upgrades the untouched legacy tree, not the ``lop`` on PATH.
+        installer = "`pipx upgrade`" if kind is InstallKind.PIPX else "`pip install -U`"
+        print(_t(_k.migrate_next_update(installer=installer)))
+        print(_t(_k.migrate_next_services()))
     return 0
 
 
@@ -11959,6 +11985,32 @@ def _incomplete_daemons(report: StageReport) -> list[dict[str, str]]:
     return rows
 
 
+def _advise_inplace_daemons(kind: InstallKind) -> None:
+    """After a pipx or pip upgrade, say how running daemons reach the new build.
+
+    Those installs have no generation pointer, so the services stage refuses (see
+    :func:`_services_refusal`) and its own sentence — "run the update from the
+    install that owns them" — points back at the command that was just run. This
+    is the sentence that is true instead. Silent unless something is actually
+    running or supervised: a machine with no daemons has nothing to move, and a
+    line on every update would train its reader to skip it. On STDERR with the
+    other "the install is in, but…" warnings.
+    """
+    if kind not in (InstallKind.PIPX, InstallKind.PIP):
+        return
+    try:
+        running = bool(_live_serve_records()) or bool(_installed_daemon_plists())
+    except Exception:  # noqa: BLE001 — advice must not fail an update that succeeded
+        logger.debug("daemon census for the in-place advice failed", exc_info=True)
+        return
+    if not running:
+        return
+    from local_operator.i18n.keys import cli_update_daemons as _k
+    from local_operator.i18n.text import tr
+
+    print(tr("cli.update_daemons")(_k.inplace_daemons_advice()), file=sys.stderr)
+
+
 def _print_incomplete_daemons(rows: Sequence[dict[str, str]]) -> None:
     """The human half of an incomplete daemon stage: a heading plus one row each.
 
@@ -12686,6 +12738,7 @@ def _update_command_body(
         print(line)
     _reach("services")
     stage = _run_services_tail(services=services)
+    _advise_inplace_daemons(kind)
     _roll_after_update(before=result.installed, after=installed, via="update", roll=roll)
     _reach("report")
     _emit_update_report(
