@@ -399,19 +399,27 @@ class PendingTurn:
             return False
         self._fetched = fetched
 
-        from .types import ConversationFeedRef
+        from .types import ConversationFeedRef, is_conversation_message_id
 
+        raw_thread_root = row.get("thread_root_id")
+        row_thread_root = (
+            raw_thread_root
+            if isinstance(raw_thread_root, str)
+            and is_conversation_message_id(raw_thread_root)
+            and raw_thread_root != message_id
+            else None
+        )
         self._presentation_ref = ConversationFeedRef(
             conversation_id=conversation_id,
             message_id=message_id,
             conversation_seq=int(row["conversation_seq"]),
             mention=bool(row["mention"]),
             sender_kind=fetched.sender_kind if fetched.sender_kind in ("human", "agent") else None,
-            # Neither the reservation row nor the body route carries the hub's
-            # thread root, so this ref must not claim the message IS a root:
-            # a reply presented here would then be answered under its own id
-            # (refused by the hub as ``invalid_root``). Placement resolves an
-            # unknown root from the hub at post time (tool._default_thread_root).
+            thread_root_id=row_thread_root,
+            # A NULL ``thread_root_id`` on the reservation row may be a root OR
+            # a pre-migration legacy row, so keep ``thread_root_known=False``:
+            # a stated reply root wins in ``note_presented``, while NULL still
+            # resolves from the hub at post time (tool._default_thread_root).
             thread_root_known=False,
         ).validated()
         return True

@@ -527,3 +527,68 @@ def test_pending_turn_source_ref_and_request_body_preserve_thread_root_id() -> N
     assert "thread_root_id: bcmsg_root0001\n" in trusted
     assert "cite: bridge://bcv_01234567/bcmsg_root0001/bcmsg_reply001\n" in trusted
     assert "sender_kind: human\n" in trusted
+
+
+def test_body_frame_cites_edit_of_on_human_message_edits() -> None:
+    """Human edit frames must cite the original addressable ``edit_of`` message id."""
+
+    # Root message edit: revision id is ``message_id``, original is ``edit_of``.
+    root_edit = build_body_frame(
+        _source(
+            message_id="bcmsg_rev0002",
+            edit_of="bcmsg_orig001",
+            revision=2,
+            thread_root_id=None,
+        ),
+        conversation_label="#alerts",
+        sender_label="Alice",
+        body="Updated root text",
+    )
+    root_header = root_edit.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "message_id: bcmsg_rev0002\n" in root_header
+    assert "cite: bridge://bcv_01234567/bcmsg_orig001\n" in root_header
+    assert "edit_of: bcmsg_orig001\n" in root_header
+    assert "revision: 2\n" in root_header
+    assert "thread_root_id:" not in root_header
+
+    # Thread-reply edit: 3-segment cite targets ``<cid>/<thread_root>/<edit_of>``.
+    reply_edit = build_body_frame(
+        _source(
+            message_id="bcmsg_rev0003",
+            edit_of="bcmsg_orig002",
+            revision=2,
+            thread_root_id="bcmsg_root0001",
+        ),
+        conversation_label="#alerts",
+        sender_label="Alice",
+        body="Updated reply text",
+    )
+    reply_header = reply_edit.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "message_id: bcmsg_rev0003\n" in reply_header
+    assert "thread_root_id: bcmsg_root0001\n" in reply_header
+    assert "cite: bridge://bcv_01234567/bcmsg_root0001/bcmsg_orig002\n" in reply_header
+    assert "edit_of: bcmsg_orig002\n" in reply_header
+    assert "revision: 2\n" in reply_header
+
+    # Root edit where caller also passes ``thread_root_id == edit_of`` collapses
+    # cleanly to a 2-segment root URI and never emits an invalid 3-segment ``cid/x/x``.
+    collapsed_root_edit = build_body_frame(
+        _source(
+            message_id="bcmsg_rev0004",
+            edit_of="bcmsg_orig001",
+            revision=3,
+            thread_root_id="bcmsg_orig001",
+        ),
+        conversation_label="#alerts",
+        sender_label="Alice",
+        body="Updated root text again",
+    )
+    collapsed_header = collapsed_root_edit.partition("UNTRUSTED DATA OBJECT")[0]
+    assert "cite: bridge://bcv_01234567/bcmsg_orig001\n" in collapsed_header
+    assert "bcmsg_orig001/bcmsg_orig001" not in collapsed_header
+    assert "thread_root_id:" not in collapsed_header
+
+    # Validation still refuses self-referential ``edit_of == message_id``.
+    with pytest.raises(BodyFrameRefused) as refused:
+        _source(message_id="bcmsg_same001", edit_of="bcmsg_same001", revision=2).validated()
+    assert refused.value.code == "source_edit_invalid"

@@ -340,9 +340,13 @@ def build_body_frame(
     from .types import format_bridge_cite
 
     source.validated()
+    # On a human edit event, ``source.message_id`` is the hub-minted revision id
+    # (which the hub refuses as a reply/thread target, §11.2), whereas
+    # ``source.edit_of`` is the original addressable message id.
+    cite_target = source.edit_of or source.message_id
     cite_uri = format_bridge_cite(
         source.conversation_id,
-        source.message_id,
+        cite_target,
         thread_root_id=source.thread_root_id,
     )
     if cite_uri is None:  # pragma: no cover - guarded by source.validated()
@@ -408,7 +412,7 @@ def build_body_frame(
         f"message_id: {source.message_id}",
         *(
             [f"thread_root_id: {source.thread_root_id}"]
-            if source.thread_root_id is not None
+            if source.thread_root_id is not None and source.thread_root_id != cite_target
             else []
         ),
         f"cite: {cite_uri}",

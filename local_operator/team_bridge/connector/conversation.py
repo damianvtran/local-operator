@@ -1951,6 +1951,7 @@ def _record_body_reservation(
             now=time.time(),
             routed_session=routed_session,
             wake_class=wake.wake_class if wake is not None else None,
+            thread_root_id=ref.thread_root_id,
         )
     except Exception:  # noqa: BLE001 — closed structural code, never content
         logger.warning("bridge: body reservation refused code=store_refused")

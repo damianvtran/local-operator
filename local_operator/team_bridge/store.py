@@ -2721,6 +2721,7 @@ CREATE TABLE IF NOT EXISTS body_reservations (
     updated_at REAL NOT NULL,
     card_posted_at REAL,
     routed_session TEXT,
+    thread_root_id TEXT,
     PRIMARY KEY (owner_key, conversation_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS body_reservations_eligible
@@ -4420,6 +4421,7 @@ class Store:
         now: float,
         routed_session: str | None = None,
         wake_class: str | None = None,
+        thread_root_id: str | None = None,
     ) -> bool:
         """Record one admitted message. Idempotent by primary key.
 
@@ -4437,6 +4439,12 @@ class Store:
         Only the connector writes it; a value equal to the designation is
         stored as NULL, so "routed" always means "not the designated session".
         A replay never rewrites it (``DO NOTHING``): the first decision stands.
+
+        ``thread_root_id`` records the parent thread root for a reply so the
+        hydrated ``VERIFIED SOURCE`` header emits ``thread_root_id:`` and the
+        3-segment ``cite: bridge://<cid>/<root>/<mid>`` URI. Validated against
+        the closed ``bcmsg_`` grammar; a self-referential value equal to
+        ``message_id`` is normalized to NULL (root message).
         """
 
         from local_operator.team_bridge.types import (
@@ -4448,6 +4456,11 @@ class Store:
             raise StoreRefused("invalid_body_reservation", "conversation_id")
         if not is_conversation_message_id(message_id):
             raise StoreRefused("invalid_body_reservation", "message_id")
+        if thread_root_id is not None:
+            if not is_conversation_message_id(thread_root_id):
+                raise StoreRefused("invalid_body_reservation", "thread_root_id")
+            if thread_root_id == message_id:
+                thread_root_id = None
         self._reservation_field("body_sha256", body_sha256, _HEX64)
         self._reservation_field("screening_fingerprint", screening_fingerprint, _HEX64)
         self._reservation_field("designated_session", designated_session, _SESSION_TOKEN)
@@ -4471,6 +4484,7 @@ class Store:
             self._ensure_routed_session_column(conn)
             self._ensure_card_handoff_column(conn)
             self._ensure_wake_class_column(conn)
+            self._ensure_thread_root_id_column(conn)
             # ``card_handoff_id = ''`` is the PROVENANCE mark: this row was
             # written by a build that binds a card identity before dispatch, so
             # an unbound value later means "no card attempted yet". A NULL can
@@ -4482,7 +4496,8 @@ class Store:
                 "conversation_id, message_id, conversation_seq, mention, body_sha256, "
                 "screening_fingerprint, policy_epoch, consent_version, designated_session, "
                 "state, created_at, updated_at, card_handoff_id, routed_session, "
-                "wake_class) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?) "
+                "wake_class, thread_root_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?) "
                 "ON CONFLICT(owner_key, conversation_id, message_id) DO NOTHING",
                 (
                     _owner_key(owner),
@@ -4506,6 +4521,7 @@ class Store:
                     float(now),
                     routed_session,
                     wake_class,
+                    thread_root_id,
                 ),
             )
             return cursor.rowcount == 1
@@ -4966,6 +4982,22 @@ class Store:
             row[1] == "routed_session"
             for row in conn.execute("PRAGMA table_info(body_reservations)")
         )
+
+    @staticmethod
+    def _ensure_thread_root_id_column(conn: sqlite3.Connection) -> None:
+        """Add ``thread_root_id`` to a carrying table that predates it.
+
+        ADDITIVE AND NULLABLE, with NO schema-version bump (same rule as
+        :meth:`_ensure_routed_session_column` / :meth:`_ensure_wake_class_column`):
+        NULL means "root message or thread root not recorded", matching every row
+        written before this column existed. NOT in ``_BODY_RESERVATION_COLUMNS``
+        so an existing v8 store validates cleanly, read-only readers never mutate
+        the file, and the first writer adds the column idempotently.
+        """
+
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(body_reservations)")}
+        if "thread_root_id" not in columns:
+            conn.execute("ALTER TABLE body_reservations ADD COLUMN thread_root_id TEXT")
 
     @staticmethod
     def _ensure_receipt_rendered_template_column(conn: sqlite3.Connection) -> None:
