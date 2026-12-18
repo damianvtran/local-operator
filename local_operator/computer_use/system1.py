@@ -885,6 +885,92 @@ _VET_SYSTEM_PROMPT = (
 )
 
 
+def _prepare_grounding_image(
+    image_bytes: bytes, mime_type: str
+) -> tuple[str, str, bytes, tuple[int, int] | None, str, bytes]:
+    """Single worker-thread hop: normalize image, sniff size, and bound for Jev 1.14."""
+    img_format, norm_mime, norm_bytes = _image_format_and_mime(image_bytes, mime_type)
+    sniffed_size = _sniff_image_size(norm_bytes)
+    jev_format, _jev_mime, jev_bytes = _bound_image_for_jev(norm_bytes, img_format, norm_mime)
+    return img_format, norm_mime, norm_bytes, sniffed_size, jev_format, jev_bytes
+
+
+def suggested_drag_action(
+    start: VisualGroundingResult,
+    end: VisualGroundingResult,
+    *,
+    observation_id: str,
+    frame_id: str,
+    duration_ms: int = 350,
+    modifiers: Sequence[str] = (),
+    waypoints: Sequence[Mapping[str, int]] | None = None,
+) -> dict[str, Any] | None:
+    """Build a ``DragAction`` payload connecting two grounded points (None if either ungrounded)."""
+    if not start.found or not end.found:
+        return None
+    if start.frame_point is None or end.frame_point is None:
+        return None
+    action: dict[str, Any] = {
+        "kind": "drag",
+        "observation_id": observation_id,
+        "frame_id": frame_id,
+        "start_x": int(start.frame_point[0]),
+        "start_y": int(start.frame_point[1]),
+        "end_x": int(end.frame_point[0]),
+        "end_y": int(end.frame_point[1]),
+        "duration_ms": int(duration_ms),
+    }
+    if modifiers:
+        action["modifiers"] = list(modifiers)
+    if waypoints:
+        action["waypoints"] = [{"x": int(wp["x"]), "y": int(wp["y"])} for wp in waypoints]
+    return action
+
+
+def suggested_marquee_drag_action(
+    box_result: VisualGroundingResult,
+    *,
+    observation_id: str,
+    frame_id: str,
+    frame_geometry: FrameGeometry | Mapping[str, Any] | None = None,
+    duration_ms: int = 350,
+    modifiers: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Build a marquee ``DragAction`` from top-left to bottom-right of a grounded box."""
+    if not box_result.found or box_result.normalized_box is None:
+        return None
+    box = box_result.normalized_box
+    mv_w: int | None = None
+    mv_h: int | None = None
+    if isinstance(frame_geometry, FrameGeometry):
+        mv_w = frame_geometry.model_visible.width
+        mv_h = frame_geometry.model_visible.height
+    elif isinstance(frame_geometry, Mapping):
+        mv = frame_geometry.get("model_visible")
+        if isinstance(mv, Mapping):
+            mv_w = int(mv.get("width", 0)) or None
+            mv_h = int(mv.get("height", 0)) or None
+    if not mv_w or not mv_h:
+        return None
+    start_x = max(0, min(mv_w - 1, int(round(box.left * (mv_w - 1)))))
+    start_y = max(0, min(mv_h - 1, int(round(box.top * (mv_h - 1)))))
+    end_x = max(0, min(mv_w - 1, int(round(box.right * (mv_w - 1)))))
+    end_y = max(0, min(mv_h - 1, int(round(box.bottom * (mv_h - 1)))))
+    action: dict[str, Any] = {
+        "kind": "drag",
+        "observation_id": observation_id,
+        "frame_id": frame_id,
+        "start_x": start_x,
+        "start_y": start_y,
+        "end_x": end_x,
+        "end_y": end_y,
+        "duration_ms": int(duration_ms),
+    }
+    if modifiers:
+        action["modifiers"] = list(modifiers)
+    return action
+
+
 class System1VisualAdapter:
     """Multimodal System 1 visual grounding and fast action-vetting cascade."""
 
@@ -1146,13 +1232,14 @@ class System1VisualAdapter:
             )
 
         try:
-            img_format, norm_mime, norm_bytes = await asyncio.to_thread(
-                _image_format_and_mime, image_bytes, mime_type
-            )
-            sniffed_size = _sniff_image_size(norm_bytes)
-            jev_format, _jev_mime, jev_bytes = await asyncio.to_thread(
-                _bound_image_for_jev, norm_bytes, img_format, norm_mime
-            )
+            (
+                _img_format,
+                norm_mime,
+                norm_bytes,
+                sniffed_size,
+                jev_format,
+                jev_bytes,
+            ) = await asyncio.to_thread(_prepare_grounding_image, image_bytes, mime_type)
         except ValueError as exc:
             return VisualGroundingResult(
                 found=False,
@@ -1161,7 +1248,8 @@ class System1VisualAdapter:
                 error=str(exc),
             )
         jev_b64_image = base64.b64encode(jev_bytes).decode("ascii")
-        b64_image = base64.b64encode(norm_bytes).decode("ascii")
+        # Lazy-encode Leg 2 base64 ONLY if Leg 1 fails (saves ~1-4ms on hot path).
+        b64_image: str | None = None
         fallback_trace: list[dict[str, Any]] = []
 
         # ------------------------------------------------------------------
@@ -1286,6 +1374,8 @@ class System1VisualAdapter:
             model = self._vision_models.get(provider, "")
             if not model:
                 continue
+            if b64_image is None:
+                b64_image = base64.b64encode(norm_bytes).decode("ascii")
             leg_key = f"vision:{provider}"
             if self._bench.is_benched(leg_key):
                 fallback_trace.append(
@@ -1450,8 +1540,12 @@ class System1VisualAdapter:
     ) -> VisualGroundingResult:
         """Apply the mandatory ``min_confidence`` gate and coordinate projection."""
         # Hard safety invariant: NEVER return click coordinates below threshold
-        # or when no valid bounding box was localized.
-        if present_confidence < min_confidence or normalized_box is None:
+        # (including explicit ``box_confidence``) or when no valid box was found.
+        if (
+            present_confidence < min_confidence
+            or normalized_box is None
+            or (box_confidence is not None and box_confidence < min_confidence)
+        ):
             return VisualGroundingResult(
                 found=False,
                 present_confidence=present_confidence,
@@ -2129,9 +2223,12 @@ __all__ = [
     "ActionVetResult",
     "GroundingMode",
     "NormalizedBox",
+    "System1RouteBench",
     "System1VisualAdapter",
     "VetMode",
     "VisualGroundingResult",
     "map_normalized_box",
     "map_normalized_box_to_frame_point",
+    "suggested_drag_action",
+    "suggested_marquee_drag_action",
 ]

@@ -92,6 +92,7 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
         "act",
         "batch",
         "lease_acquire",
+        "lease_update",
         "lease_release",
     }
 )
