@@ -123,6 +123,22 @@ SIGN_IN_REQUIRED_TOKEN = "auth:sign-in-required"
 #: follows it, and the token is dropped once that row is no longer dead.
 PARTIAL_SIGN_OUT_TOKEN = "auth-partial:"
 
+
+def _partial_sign_out_token(row: Any) -> str:
+    """``auth-partial:<id>@<dead_at>``: one latch per credential AND verdict.
+
+    The verdict stamp is what makes "re-login, then signed out again" a NEW
+    condition even when no preflight happened to see the row live in between:
+    a sign-in clears the tombstone, and the next refusal writes a fresh one.
+    """
+    from local_operator.providers.auth_store import GRANT_DEAD_AT_KEY
+
+    data = getattr(row, "data", None)
+    stamp = data.get(GRANT_DEAD_AT_KEY) if isinstance(data, dict) else None
+    suffix = f"@{stamp}" if stamp else ""
+    return f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}{suffix}"
+
+
 if TYPE_CHECKING:
     # Import-time cost only for type checkers: the listing clients pull in the
     # whole requests/provider surface, and this module is on the CLI startup
@@ -6580,8 +6596,17 @@ class SessionStreamFn:
         recovery. Recovery resets all conditions on this selector together —
         dropping the whole entry — because a healthy reading clears the account
         as a whole, so every prior condition on it starts fresh.
+
+        EXCEPT the per-credential partial sign-out tokens: a healthy reading of
+        the LIVE account says nothing about the signed-out one, and clearing
+        them here re-announced it every fallback episode. They clear only
+        when that row's dead-grant verdict does (see
+        :meth:`_announce_partial_sign_out`).
         """
-        self._last_quota_state.pop(selector, None)
+        announced = self._last_quota_state.pop(selector, None)
+        kept = {t for t in announced or () if t.startswith(PARTIAL_SIGN_OUT_TOKEN)}
+        if kept:
+            self._last_quota_state[selector] = kept
 
     async def _on_route_change(self, target: Any, reason: str) -> None:
         effort = f" ({target.effort} effort)" if target.effort else ""
@@ -6645,13 +6670,17 @@ class SessionStreamFn:
         so a dead second account beside a live (or exhausted) one was simply
         skipped -- the 2026-12-17 incident, where that account held most of
         the week's quota while sessions sat on a fallback. Latched per
-        credential on ``auth-partial:<id>``; a token whose row is no longer
-        dead (it was signed in again) is dropped here, so a later sign-out of
-        the same row announces again. The identity goes through the shared
-        display mask (``d***@example.com``), never raw.
+        credential AND dead-grant verdict on ``auth-partial:<id>@<dead_at>``:
+        a quota recovery does not clear it (:meth:`_clear_quota_latch`), a
+        sign-in again replaces the verdict, so a later sign-out of the same row
+        is a new token and announces again even when no call saw the row live.
+        Tokens of rows no longer dead are dropped here. Top-level sessions
+        only: a forked child shares the account and would repeat the same line
+        once per child. The identity goes through the shared display mask
+        (``d***@example.com``), never raw.
         """
         primary = self._primary_selector
-        if not primary:
+        if not primary or self._parent_session_id is not None:
             return
         provider = primary.split("/", 1)[0]
         try:
@@ -6666,7 +6695,7 @@ class SessionStreamFn:
             dead, total = await asyncio.to_thread(
                 dead_grant_rows, self._auth_store, self._storage_provider(provider)
             )
-            dead_tokens = {f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}" for row in dead}
+            dead_tokens = {_partial_sign_out_token(row) for row in dead}
             announced = self._last_quota_state.get(primary)
             if announced is not None:
                 for token in [
@@ -6682,9 +6711,7 @@ class SessionStreamFn:
             for row in dead:
                 identity = mask_label(credential_identity(row) or "") or f"#{row.id}"
                 text = partial_sign_out_text(provider, total, identity, locale=resolve_language())
-                await self._announce_quota_change(
-                    primary, f"{PARTIAL_SIGN_OUT_TOKEN}{row.id}", text
-                )
+                await self._announce_quota_change(primary, _partial_sign_out_token(row), text)
         except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
             logger.debug("partial sign-out notice failed (%s)", type(exc).__name__)
 
@@ -7358,9 +7385,12 @@ class SessionStreamFn:
                 # pin then stayed with no probe and no notice. Judge recovery
                 # over the LIVE rows, and tell the operator about the dead one.
                 is_dead = getattr(self._auth_store, "grant_is_dead", None)
-                dead_ids = (
-                    {row.id for row in rows if is_dead(row.id)} if callable(is_dead) else set()
-                )
+                try:
+                    dead_ids = (
+                        {row.id for row in rows if is_dead(row.id)} if callable(is_dead) else set()
+                    )
+                except Exception:  # noqa: BLE001 - like ``dead_grant_rows``: none dead
+                    dead_ids = set()
                 if dead_ids:
                     await self._announce_partial_sign_out()
                 rows = [row for row in rows if row.id not in dead_ids]

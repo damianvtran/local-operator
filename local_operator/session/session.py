@@ -8393,6 +8393,11 @@ class Session:
         # resumed session must come back on the model that was really
         # answering when it closed, not silently re-route the first prompt to
         # the provider that was failing.
+        # A saved fallback the restore below DROPS: the transcript's last
+        # persisted switch record still says that fallback serves, so the
+        # first async opportunity journals the correction
+        # (:meth:`_journal_dropped_route`).
+        self._pending_route_drop: tuple[str, str] | None = None
         self._restore_active_route()
         # Same contract as the route restore, for the other half of what a
         # session was when it closed: the ``/team`` roster, ``/agent`` profile
@@ -10390,6 +10395,7 @@ class Session:
         # A team binding the construction-time restore re-derived: one durable
         # notice, before any turn, that every surface replays.
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # Cold-follow conversion for pending video jobs: a record that
         # outlived its runtime gets its check-wake ensured here, before the
         # first turn — see ``_boot_video_jobs``.
@@ -11884,6 +11890,12 @@ class Session:
                     reason=reason or "returned to primary model",
                     transient=False,
                 )
+            )
+            # The operator's transcript too: its last route line otherwise
+            # stays "falling back to X" while the band already names the
+            # primary. Same words as the stream fn's settle notice (design D1).
+            self._spawn_background(
+                self._stream_notice(f"back to {primary.provider}/{primary.model_id}", "info")
             )
 
     def _spawn_model_change(self, primary: ModelSpec, reason: str) -> None:
@@ -15179,6 +15191,7 @@ class Session:
             # owner) never call ``async_init``, so the first prompt is their
             # first async opportunity; a no-op once written.
             await self._journal_team_rederivation()
+            await self._journal_dropped_route()
             # Close the narrow completion-after-final-flush race: a shell
             # receipt may have queued while the previous holder still held the
             # lock. It must be visible before this prompt builds its request.
@@ -25383,6 +25396,7 @@ class Session:
         # The same route for a re-derived team binding's one-time notice
         # (memoised by clearing, so every caller after the first is a no-op).
         await self._journal_team_rederivation()
+        await self._journal_dropped_route()
         # The read that carries the reconcile answer, and the one the incident's
         # log shows dying: 36 of its 60 `database is locked` occurrences, and all
         # 36 of those are the daemon's scan records -- a scan record carries the
@@ -35476,8 +35490,9 @@ class Session:
         ``session_model_switch`` message to the live context so the next turn
         sees the change. A non-transient (deliberate, or return-to-primary)
         record is also persisted so a resumed session replays it; a TRANSIENT
-        fallback record is live-only, because a fallback that outlives the
-        process is stale on resume (see ``_is_persistable_message``, review R1).
+        record is live-only unless ``persist`` (see ``_is_persistable_message``).
+        A resume that does not restore the persisted fallback journals its own
+        correction (:meth:`_journal_dropped_route`).
 
         Deduplicated against the last switch record so the two edges that can
         both fire for one change (``set_model`` and a route-settled event) do
@@ -51643,6 +51658,12 @@ class Session:
         front end subscribes, so hosts read ``effective_model`` when they build
         their chrome — the same way they read ``model_label`` — and the replayed
         transcript already narrates the original failure.
+
+        A DROPPED route (primary mismatch, unresolvable fallback) is not quiet
+        for the model: the fallback's switch record is persisted, so the last
+        one replayed would still claim the fallback serves. The drop is parked
+        on ``_pending_route_drop`` for :meth:`_journal_dropped_route`, since
+        construction has no loop to write from.
         """
         details = self._transcript.latest_custom(ACTIVE_ROUTE_CUSTOM_TYPE)
         if not details:
@@ -51656,6 +51677,7 @@ class Session:
         current = f"{self._model.provider}/{self._model.model_id}"
         persisted_primary = str(details.get("primary") or "")
         if persisted_primary and persisted_primary != current:
+            self._pending_route_drop = (selector, "the selected model changed")
             return
         raw_effort = active.get("effort")
         effort = str(raw_effort) if isinstance(raw_effort, str) and raw_effort else None
@@ -51673,6 +51695,7 @@ class Session:
         spec = self._spec_for_route(selector, effort)
         if spec is None:
             logger.warning("dropping unresolvable persisted fallback route: %r", selector)
+            self._pending_route_drop = (selector, "the saved fallback no longer resolves")
             return
         self._active_fallback = spec
         self._active_route = (selector, effort)
@@ -51683,6 +51706,29 @@ class Session:
         restore = getattr(self._stream_fn, "restore_fallback", None)
         if callable(restore):
             restore(selector, effort, current)
+
+    async def _journal_dropped_route(self) -> None:
+        """Correct the model's record after the restore dropped a saved fallback.
+
+        Persists ``active: None`` first, so the next open does not drop (and
+        re-announce) the same row, then journals a non-transient "now on
+        <current> (was <fallback>)" switch. Same callers as
+        :meth:`_journal_team_rederivation` (``async_init``, the attention tick,
+        the first prompt) because some hosts never call ``async_init``; a no-op
+        once written.
+        """
+        pending = self._pending_route_drop
+        if pending is None or self._disposed:
+            return
+        self._pending_route_drop = None
+        fallback, why = pending
+        await self._persist_active_route(self._model)
+        await self.journal_model_switch(
+            f"{self._model.provider}/{self._model.model_id}",
+            fallback,
+            reason=f"saved fallback route dropped on resume: {why}",
+            transient=False,
+        )
 
     async def set_wake_schedules(self, schedules: list[WakeSchedule]) -> None:
         """Full-list update from the wake tool: persists then re-arms."""

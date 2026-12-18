@@ -1704,7 +1704,8 @@ async def test_model_switch_record_deduplicates(tmp_path):
 @pytest.mark.asyncio
 async def test_failover_route_settled_journals_a_transient_switch(tmp_path):
     """A failover fallback tells the model it is now on a fallback, marked
-    transient so it does not adopt the fallback as its identity."""
+    transient so it does not adopt the fallback as its identity, and persisted
+    so the fact survives reload while the restored route keeps serving."""
     session = make_session(tmp_path, ScriptedStream([]))
 
     class _Target:
@@ -1720,17 +1721,22 @@ async def test_failover_route_settled_journals_a_transient_switch(tmp_path):
     assert len(switches) == 1
     text = switches[-1].details["text"]
     assert "You are now running as zai/glm-5.3" in text
-    assert "temporary fallback" in text
+    assert "You stay on this fallback until a later [model switch] record" in text
     assert switches[-1].details["transient"] is True
 
-    # R1: a transient fallback record is live-context-only — it must NOT be
-    # persisted, or a resume would replay a stale fallback the session is no
-    # longer on.
-    dumped = "\n".join(
-        __import__("json").dumps(e.payload, default=str) for e in session._transcript.entries()
-    )
-    assert SESSION_MODEL_SWITCH_MESSAGE_TYPE not in dumped
-    assert not _is_persistable_message(switches[-1])
+    # The fallback record IS persisted now: the route itself is restored on
+    # resume (``active_model_route``), so the record stays true there, and a
+    # resume that drops the route journals its own correction
+    # (``Session._journal_dropped_route``). A live-only row was lost to
+    # reload while the fallback kept serving (2026-12-18).
+    persisted = [
+        e.payload
+        for e in session._transcript.entries()
+        if SESSION_MODEL_SWITCH_MESSAGE_TYPE in __import__("json").dumps(e.payload, default=str)
+    ]
+    assert len(persisted) == 1
+    assert switches[-1].details["persist"] is True
+    assert _is_persistable_message(switches[-1])
     await session.dispose()
 
 

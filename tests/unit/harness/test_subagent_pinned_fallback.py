@@ -909,6 +909,7 @@ async def test_pinned_child_of_fallen_back_parent_starts_on_pin(tmp_path, monkey
     from local_operator.providers.failover import FallbackTarget
     from tests.unit.session.test_pinned_subagent_model import (
         MODEL,
+        OneShotStream,
         make_session,
         wait_for,
         write_tiers,
@@ -919,7 +920,9 @@ async def test_pinned_child_of_fallen_back_parent_starts_on_pin(tmp_path, monkey
     session = make_session(tmp_path)
     await session._on_route_settled(FallbackTarget("deepseek/deepseek-flash", None), "quota")
     assert session.effective_model_label == "deepseek/deepseek-flash"
-    stream = session._stream_fn
+    # ``make_session`` builds on a ``OneShotStream``; the attribute is typed as
+    # the generic stream-fn callable, which has no ``requests``.
+    stream = cast(OneShotStream, session._stream_fn)
 
     pinned_id = session._launch_subagent(
         label="designer", prompt="review it", agent="designer", effort="hi"

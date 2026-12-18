@@ -2053,6 +2053,36 @@ def _next_input_refusal_degrade(
     return None
 
 
+#: The env head's trailing ``Model: <provider/model>`` paragraph, as both
+#: builders write it (``prompts_api`` and the subagent env block): the block's
+#: last line, after a blank line or alone.
+_ENV_MODEL_LINE = re.compile(r"(?:(?<=\n\n)|^)Model: (\S+)\Z")
+
+
+def _request_naming_serving_model(request: ChatRequest) -> ChatRequest:
+    """``request`` with its env-head ``Model:`` line naming the model it goes to.
+
+    The session builds the head BEFORE the stream fn routes, so the label lagged
+    one request at each edge: the first fallback-served call still read the
+    primary, and the return probe still named the fallback (review R1-03). Here
+    each attempt is already aimed, so the line is rewritten only when it names
+    a different model -- i.e. exactly on the request that crosses an edge, which
+    starts a new provider cache namespace anyway. Steady state is byte-identical.
+    """
+    label = f"{request.model.provider}/{request.model.model_id}"
+    blocks = request.system_blocks
+    for index in range(len(blocks) - 1, -1, -1):
+        match = _ENV_MODEL_LINE.search(blocks[index])
+        if match is None:
+            continue
+        if match.group(1) == label:
+            return request
+        updated = list(blocks)
+        updated[index] = f"{blocks[index][: match.start()]}Model: {label}"
+        return request.model_copy(update={"system_blocks": updated})
+    return request
+
+
 def _request_with_degradations(request: ChatRequest, applied: Sequence[str]) -> ChatRequest:
     """``request`` with the named rungs re-applied, in ladder order.
 
@@ -5520,7 +5550,9 @@ async def _stream_with_failover_events(
         # not a licence to re-send them), and the end-event stamp must stay
         # true for whichever attempt answers (QA Q-1).
         pristine = request if target == primary_target else request.with_model(spec)
-        current_request = _request_with_degradations(pristine, input_refusal_degradations)
+        current_request = _request_with_degradations(
+            _request_naming_serving_model(pristine), input_refusal_degradations
+        )
         if (
             route_state is not None
             and getattr(current_request.model, "fast_mode", False)
