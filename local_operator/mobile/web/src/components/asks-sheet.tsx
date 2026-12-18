@@ -51,7 +51,7 @@ import {
 	isLapsed,
 	isOutstanding,
 	orderedForDisplay,
-	questionTally,
+	askSheetTitle,
 } from "../lib/asks";
 import { messageRuntime, rememberAskChipSettled, useAsksRevision, useProjection, useSessions } from "../store";
 import type { PendingAsk } from "../types";
@@ -443,30 +443,17 @@ export function AsksSheet({
 		)
 			? receipt
 			: null;
-	/* QUESTIONS, the same unit the bar and the header entry state (agent review
-	   round 1, R3): three surfaces answering "how much is waiting" in two units is
-	   the defect. All three now count this one conversation's rows.
-
-	   ONLY OFFERED QUESTIONS ARE WAITING (design round 1, D1), the dock's and the
-	   header's rule: a lapsed question is shown read-only, so "asks · 1 question"
-	   above a card reading Timed out stated a live decision one element above the
-	   card that says there is none. A lapsed-only sheet is titled for what it
-	   holds.
-
-	   DEAD ROWS' QUESTIONS ARE NOT WAITING ON ANYONE (agent review round 2,
-	   MINOR-3). A dead conversation's ask still carries `open`, so it enters
-	   `outstandingAsks` — but every op on it is refused with `ask_session_gone`,
-	   and a count that promises answers the backend will refuse is the same class
-	   of claim this whole lane exists to remove. It is the sheet's own rule
-	   ("no contradiction one element apart") applied to the title, one element
-	   above the strip that already honours it. */
-	const { waiting, lapsed } = questionTally(rows.filter((row) => !isDeadConversation(row)));
+	/* THE SAME NUMBER AS THE DOCK, THE ROW CHIP AND THE BELL (design spec §2): the
+	   waiting ASKS, from the shared rule. Answered, timed-out and withdrawn rows
+	   read "caught up" instead of counting (mobile #326: a title of "8 timed out"
+	   over answered rows). A dead conversation's row is still left out, as before: its
+	   every op is refused with `ask_session_gone`, so counting it would promise an
+	   answer the backend will not take (agent review round 2, MINOR-3). */
+	const sheetTitle = askSheetTitle(rows.filter((row) => !isDeadConversation(row)));
 	const title =
-		waiting > 0
-			? messageRuntime.t("relay.asks.sheet.title_waiting", { count: waiting })
-			: lapsed > 0
-				? messageRuntime.t("relay.asks.sheet.title_lapsed", { count: lapsed })
-				: messageRuntime.t("relay.asks.sheet.title_plain");
+		sheetTitle.key === "waiting"
+			? messageRuntime.t("relay.asks.sheet.title_waiting", { count: sheetTitle.count })
+			: messageRuntime.t("relay.asks.sheet.title_plain");
 
 	/* The open ask's row, if it is in the current band (an expanded "Settled" row
 	   is drawn in place, not up here). */

@@ -399,8 +399,8 @@ describe("AsksSheet", () => {
 		slot = { projection: withAsks([lapsed]), connected: true };
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({ asks: [lapsed] });
 		const { rerender } = render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
-		await waitFor(() => expect(screen.getByText("1 question timed out")).toBeTruthy());
-		expect(screen.getAllByTestId("ask-card").length).toBe(1);
+		await waitFor(() => expect(screen.getAllByTestId("ask-card").length).toBe(1));
+		expect(screen.queryByText(/question timed out/)).toBeNull();
 		expect(getAsks).toHaveBeenCalledTimes(1);
 
 		/* Another surface dismisses it: the index no longer lists it, the session's
@@ -560,15 +560,16 @@ describe("AsksSheet", () => {
 		await waitFor(() => expect(screen.getByText("Questions")).toBeTruthy());
 	});
 
-	it("titles a lapsed-only queue by what it holds, and counts only offered questions as waiting", async () => {
-		/* Design round 1, D1: "1 question waiting" above a card reading Lapsed
-		   stated a live decision one element above the card that says there is
-		   none. */
+	it("titles a lapsed-only queue 'Questions' (caught up), never a count (ask revamp: timed-out asks do not count)", async () => {
+		/* Design round 1, D1 and the 2026-12-17 ruling: "1 question waiting" above a
+		   card reading Lapsed stated a live decision one element above the card that
+		   says there is none, and a timed-out ask is not waiting on anyone. */
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({
 			asks: [ask({ ask_id: "t", status: "timed_out" })],
 		});
 		const { unmount } = render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
-		await waitFor(() => expect(screen.getByText("1 question timed out")).toBeTruthy());
+		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
+		expect(screen.queryByText(/question timed out|question waiting/)).toBeNull();
 		/* The only ask that can still be acted on is the lapsed one, so it is the
 		   open card, read-only, with Dismiss in the pinned bar. */
 		expect(screen.getByTestId("ask-card").getAttribute("data-ask-status")).toBe("timed_out");
@@ -805,7 +806,7 @@ describe("the ask panel", () => {
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({
 			asks: [
 				ask({ ask_id: "gone", status: "answered", delivered: true, answers: { q1: ["blue"] } }),
-				choice("open", "first?"),
+				{ ...choice("open", "first?"), urgent: true },
 				choice("wait", "second?"),
 			],
 		});
@@ -829,7 +830,7 @@ describe("the ask panel", () => {
 	it("draws a waiting row with the question first and the whole state sentence under it", async () => {
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({
 			asks: [
-				choice("open", "first?"),
+				{ ...choice("open", "first?"), urgent: true },
 				{ ...choice("wait", "Which cookie should the agent bake for the long weekend party?"), urgent: true },
 			],
 		});

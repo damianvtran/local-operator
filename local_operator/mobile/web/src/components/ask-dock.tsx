@@ -33,7 +33,7 @@
  */
 import { useId } from "react";
 import { cn } from "../lib/cn";
-import { dockAsk, outstandingAsks, questionTally } from "../lib/asks";
+import { dockAsk, outstandingAsks, questionTally, waitingCount } from "../lib/asks";
 import { messageRuntime } from "../store";
 import type { PendingAsk } from "../types";
 
@@ -41,6 +41,7 @@ export function AskDock({
 	rows,
 	onOpen,
 	compact = false,
+	stale = false,
 }: {
 	rows: PendingAsk[] | undefined | null;
 	/** Summon the asks sheet — the answer surface. */
@@ -51,6 +52,11 @@ export function AskDock({
 	    sentence. The long visible sentence was what pushed the tray past one
 	    phone-width line. A lapsed-only queue keeps its own wording. */
 	compact?: boolean;
+	/** The conversation has not been live for the grace period: the count may be
+	    old, so the dock SAYS so and stays (it used to be the one thing that could
+	    not be trusted and still looked sure). It is never disabled: pressing it
+	    opens the sheet, which re-reads the asks. */
+	stale?: boolean;
 }) {
 	const previewId = useId();
 	const head = dockAsk(rows);
@@ -58,21 +64,21 @@ export function AskDock({
 	const outstanding = outstandingAsks(rows);
 	if (outstanding.length === 0) return null;
 	
-	/* Count QUESTIONS, not asks: "2 asks waiting" is true but tells a user
-	   nothing about how much they owe, and the design's own line counts
-	   questions (`? 3 questions waiting`).
-
-	   ONLY OFFERED QUESTIONS ARE WAITING (design round 1, D1). A lapsed
-	   (`timed_out`) ask is shown read-only, so counting it as waiting put an
-	   accent "1 question waiting" over a card that says there is nothing to
-	   answer — on a stopped conversation, the first thing on screen. A queue of
-	   only lapsed asks keeps the chip, because the sheet behind it is where
-	   Dismiss lives, but in the quiet register and saying what it holds. */
-	const { waiting, lapsed } = questionTally(rows);
+	/* THE COUNT IS ASKS, the one number every surface states (design spec §2: the
+	   bar, the session row chip, the bell and the sheet title cannot disagree), and
+	   only WAITING asks are in it: a lapsed (`timed_out`) ask is shown read-only, so
+	   an accent "1 question waiting" over a card that says there is nothing to
+	   answer was the first thing on screen of a stopped conversation. A queue of
+	   only lapsed asks keeps the chip, because the sheet behind it is where Dismiss
+	   lives, but in the quiet register and saying what it holds. The visible unit
+	   word stays "question", as in the phone app. */
+	const waiting = waitingCount(rows);
+	const { lapsed } = questionTally(rows);
 	const quiet = waiting === 0;
-	const label = quiet
+	const count = quiet
 		? messageRuntime.t("relay.asks.dock.timed_out", { count: lapsed })
 		: messageRuntime.t("relay.asks.dock.waiting", { count: waiting });
+	const label = stale ? `${count}. ${messageRuntime.t("relay.asks.dock.out_of_date")}` : count;
 	
 
 	return (
@@ -89,7 +95,7 @@ export function AskDock({
 			   `text-ink` — the ORDER the design asked for is that the thing being
 			   asked is the most legible mark on the line (design round 1, D3). */
 			className={cn(
-				"lo-hit flex h-8 shrink-0 items-center gap-1",
+				"lo-hit flex min-h-8 shrink-0 items-center gap-1 py-1",
 				"rounded-full px-3 text-start active:bg-elevated",
 				quiet ? "bg-surface" : "bg-accent-wash",
 			)}
@@ -105,7 +111,8 @@ export function AskDock({
 			</span>
 			<span className="shrink-0 text-body-sm text-ink-muted">{compact && !quiet
 				? messageRuntime.t("relay.chrome.session.tray.questions", { count: waiting })
-				: label}</span>
+				: count}</span>
+			{stale ? <span className="min-w-0 text-body-sm text-ink-dim">{messageRuntime.t("relay.asks.dock.out_of_date")}</span> : null}
 			{preview ? <span id={previewId} className="sr-only">{preview}</span> : null}
 		</button>
 	);

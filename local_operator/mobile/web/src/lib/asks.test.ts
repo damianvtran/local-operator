@@ -184,7 +184,15 @@ describe("orderedForDisplay", () => {
 });
 
 describe("headAsk", () => {
-	it("is the OLDEST open ask, not the wire list's first row", () => {
+	it("follows the queue order: urgent, then nearest deadline, then oldest (2026-12-17)", () => {
+		const calm = ask({ ask_id: "calm", created_at: 100, expires_at: 5_000 });
+		const soon = ask({ ask_id: "soon", created_at: 900, expires_at: 2_000 });
+		const urgent = ask({ ask_id: "urgent", created_at: 950, expires_at: 9_000, urgent: true });
+		expect(headAsk([calm, soon])?.ask_id).toBe("soon");
+		expect(headAsk([calm, soon, urgent])?.ask_id).toBe("urgent");
+	});
+
+	it("is the OLDEST open ask when nothing else separates them, not the wire list's first row", () => {
 		const newest = ask({ ask_id: "new", created_at: 900 });
 		const oldest = ask({ ask_id: "old", created_at: 100 });
 		expect(headAsk([newest, oldest])?.ask_id).toBe("old");

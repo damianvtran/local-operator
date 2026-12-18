@@ -52,6 +52,15 @@ export type MessageParams = {
   "relay.ask.dismiss.receipt_answered_in_chat": undefined;
   "relay.ask.dismiss.receipt_moot": undefined;
   "relay.ask.dismiss.title": { "count": number };
+  "relay.asks.arrival.announce": { "title": string; "question": string };
+  "relay.asks.arrival.answer": undefined;
+  "relay.asks.arrival.close": undefined;
+  "relay.asks.arrival.many_mixed": { "count": number };
+  "relay.asks.arrival.many_same": { "count": number; "name": string };
+  "relay.asks.arrival.one": { "name": string };
+  "relay.asks.arrival.one_unnamed": undefined;
+  "relay.asks.arrival.urgent": undefined;
+  "relay.asks.bell.waiting": { "count": number };
   "relay.asks.card.choose_any": undefined;
   "relay.asks.card.cold_wait": undefined;
   "relay.asks.card.command.copied": undefined;
@@ -90,6 +99,7 @@ export type MessageParams = {
   "relay.asks.chip.withdrawn": undefined;
   "relay.asks.disclosure.answer_first": undefined;
   "relay.asks.disclosure.held_shut": undefined;
+  "relay.asks.dock.out_of_date": undefined;
   "relay.asks.dock.timed_out": { "count": number };
   "relay.asks.dock.waiting": { "count": number };
   "relay.asks.duration.days": { "count": number };

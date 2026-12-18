@@ -1,0 +1,118 @@
+/**
+ * Mounts the ask watcher and the arrival banner above EVERY screen of the page
+ * (ask revamp, PR 3a; the app's `ask-arrival-host.tsx`). The banner, the
+ * announcement and the reads that feed them live here, not on a screen, so a
+ * question raised while the reader is on the list, the inbox, the library or
+ * another conversation announces itself the same way.
+ *
+ * WHAT DRIVES A READ of `GET /api/asks` (never a poll of its own):
+ *   - the list stream's per-row `asks_open` MOVING (a question raised or settled);
+ *   - the list stream (re)connecting;
+ *   - the page coming back to the foreground;
+ *   - `STALL_REFRESH_MS` of silence on the list stream (`streamLiveness`).
+ * No cue on the first read of a connection (no baseline) or while hidden.
+ *
+ * NO BUZZ ON THIS PAGE, deliberately. The rules compute a haptic (the vectors pin
+ * it) but the page has no settings screen that could carry the reader's off
+ * switch, and a buzz that cannot be turned off is not the ruling ("a buzz you can
+ * turn off, never a sound"). `navigator.vibrate` also does not exist on iOS and
+ * needs a recent tap elsewhere. So none is wired; see the PR's open questions.
+ */
+import { useCallback, useEffect, useLayoutEffect } from "react";
+import { askWatch, setWatchedConversation, useAskWatch } from "../ask-watch-live";
+import { requestAskOpen } from "../lib/ask-open-request";
+import { listStreamHealth, retainSessionListStream, useSessions } from "../store";
+import { navigate, useRoute } from "../router";
+import { AskArrivalBanner, bannerAnnouncement } from "./ask-arrival-banner";
+
+/** How often the stall check looks; the rule's own 30 s window decides. */
+const STALL_CHECK_MS = 5_000;
+
+export function AskArrivalHost() {
+	const route = useRoute();
+	const { sessions, connected } = useSessions();
+	const { cue, cueSeq } = useAskWatch();
+	/* The conversation ROOT only: on an agent sub-screen the banner's Answer must
+	   take the reader back to the conversation, not stay put (the app's "back"). */
+	const here = route.name === "session" && route.jobId === undefined ? route.sessionId : null;
+	useLayoutEffect(() => setWatchedConversation(here), [here]);
+
+	/* Not on the pairing screen: an unpaired page has no list to stream, and the
+	   stream would only retry a refusal. */
+	const paired = route.name !== "pair";
+	useEffect(() => (paired ? retainSessionListStream() : undefined), [paired]);
+
+	/* One signature of "which rows have how many open asks": a change is a
+	   question raised or settled somewhere. Rows without asks drop out so unrelated
+	   list frames do not read. */
+	const signature = sessions
+		.filter((row) => (row.asks_open ?? 0) > 0)
+		.map((row) => `${row.session_id}:${row.asks_open}`)
+		.join(",");
+	useEffect(() => {
+		if (connected) void askWatch.refresh();
+	}, [signature, connected]);
+
+	useEffect(() => {
+		const wake = () => {
+			if (document.visibilityState !== "hidden") void askWatch.refresh();
+		};
+		document.addEventListener("visibilitychange", wake);
+		window.addEventListener("online", wake);
+		const timer = setInterval(() => {
+			if (document.visibilityState === "hidden") return;
+			const health = listStreamHealth();
+			const verdict = askWatch.liveness({
+				lastFrameAt: health.lastFrameAt,
+				connection: health.connected ? "connected" : "disconnected",
+			});
+			if (verdict === "refresh-now") void askWatch.refresh();
+		}, STALL_CHECK_MS);
+		return () => {
+			document.removeEventListener("visibilitychange", wake);
+			window.removeEventListener("online", wake);
+			clearInterval(timer);
+		};
+	}, []);
+
+	/* Auto-hide per the cue; a merged cue replaces the banner so the timer restarts
+	   with it (`cueSeq`). An urgent cue has no timer. */
+	useEffect(() => {
+		if (cue === null || cue.autoHideMs === null) return;
+		void cueSeq;
+		const timer = setTimeout(askWatch.dismissCue, cue.autoHideMs);
+		return () => clearTimeout(timer);
+	}, [cue, cueSeq]);
+
+	const answer = useCallback(() => {
+		const shown = askWatch.getSnapshot().cue;
+		if (shown === null) return;
+		const sessionId = shown.sessionIds[0];
+		const askId = shown.askIds[0];
+		askWatch.dismissCue();
+		if (!sessionId || askId === undefined) return;
+		/* The request first: the conversation consumes it once it is in front. On
+		   the conversation already open nothing navigates; elsewhere it is PUSHED, so
+		   Back returns to where the reader was. */
+		requestAskOpen(sessionId, askId);
+		if (here !== sessionId) navigate(`/s/${encodeURIComponent(sessionId)}`);
+	}, [here]);
+
+	/* The announcement lives in two regions that exist BEFORE they have text, which
+	   is what makes a screen reader speak a change: urgent goes to the assertive
+	   one, everything else to the polite one. */
+	const text = cue === null ? "" : bannerAnnouncement(cue);
+	return (
+		<>
+			<div aria-live="polite" aria-atomic="true" data-testid="ask-live-polite" className="sr-only">
+				{cue !== null && cue.announce === "polite" ? text : ""}
+			</div>
+			<div aria-live="assertive" aria-atomic="true" data-testid="ask-live-assertive" className="sr-only">
+				{cue !== null && cue.announce === "assertive" ? text : ""}
+			</div>
+			{cue !== null && paired ? (
+				<AskArrivalBanner cue={cue} onAnswer={answer} onClose={askWatch.dismissCue} />
+			) : null}
+		</>
+	);
+}
