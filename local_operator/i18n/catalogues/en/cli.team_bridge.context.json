@@ -239,6 +239,66 @@
     "tone": "calm, factual, operator-facing; no alarm, no blame",
     "note": "Body of the same owner-only notification. Three facts must survive: (1) the owner's agent moderation refused several messages from the SAME sender in the last day (possibly across different conversations); (2) that pattern can mean someone is testing what the agent accepts; (3) that sender is no longer told WHY their messages are refused (the hub withholds the reason). Do not imply the sender was notified or blocked, and do not name a conversation."
   },
+  "cli.team_bridge.notify.teammate_reject_title": {
+    "role": "local owner notification (inbox item) raised by the agent-messages receiver",
+    "tone": "calm, factual, operator-facing; no alarm, no blame",
+    "note": "Agent messages is the product name of Team Bridge. Title shown ONLY to the owner when their agent's screening (the moderation check every incoming agent message passes) turned away a message from a TEAMMATE (a person in their organization, or that person's chief-of-staff agent). {sender} is the teammate's display name, inserted verbatim. 'Turned away' = refused for good, not held for review. Never names the message or its content."
+  },
+  "cli.team_bridge.notify.teammate_reject_body": {
+    "role": "local owner notification (inbox item) raised by the agent-messages receiver",
+    "tone": "calm, factual, operator-facing; no alarm, no blame",
+    "note": "Body of the same item. {count} is how many messages from this sender in this conversation were turned away in one burst (ICU plural). {sender} and {conversation} are display names inserted verbatim; {latest} is a UTC timestamp like '2026-12-18 17:34 UTC'; {reason} is one of the teammate_reject_class_* phrases, already translated. Facts that must survive: the owner's agent did not receive it; it cannot be delivered from here; the remedy is to ask that person to send it to the owner directly. `lop team-bridge rejections` is a command and stays verbatim in backticks."
+  },
+  "cli.team_bridge.notify.teammate_reject_more_title": {
+    "role": "local owner notification (inbox item) raised by the agent-messages receiver",
+    "tone": "calm, factual, operator-facing; no alarm, no blame",
+    "note": "Overflow title used once ten teammate-reject items are already unread: one item stands for the rest. 'Turned away' as in teammate_reject_title."
+  },
+  "cli.team_bridge.notify.teammate_reject_more_body": {
+    "role": "local owner notification (inbox item) raised by the agent-messages receiver",
+    "tone": "calm, factual, operator-facing; no alarm, no blame",
+    "note": "Overflow body. {count} (ICU plural) is how many further teammate messages were turned away without their own item. `lop team-bridge rejections` is a command and stays verbatim in backticks."
+  },
+  "cli.team_bridge.notify.teammate_reject_unnamed_sender": {
+    "role": "fallback phrase inserted as {sender} in teammate_reject_body",
+    "tone": "plain",
+    "note": "Used when the hub stated no display name for the sender. Lowercase noun phrase that reads naturally after 'from' and after 'ask'."
+  },
+  "cli.team_bridge.notify.teammate_reject_unnamed_conversation": {
+    "role": "fallback phrase inserted as {conversation} in teammate_reject_body",
+    "tone": "plain",
+    "note": "Used when the hub stated no conversation name. Lowercase noun phrase that reads naturally after 'in'."
+  },
+  "cli.team_bridge.notify.teammate_reject_class_manipulation": {
+    "role": "reason phrase inserted as {reason} in teammate_reject_body",
+    "tone": "plain, non-accusatory",
+    "note": "Coarse screening class covering social engineering and prompt injection (e.g. a relayed approval the screener could not verify). Short clause after 'reason:'."
+  },
+  "cli.team_bridge.notify.teammate_reject_class_personal_info": {
+    "role": "reason phrase inserted as {reason} in teammate_reject_body",
+    "tone": "plain, non-accusatory",
+    "note": "Coarse screening class: the message asked for personal information. Short clause after 'reason:'."
+  },
+  "cli.team_bridge.notify.teammate_reject_class_abusive": {
+    "role": "reason phrase inserted as {reason} in teammate_reject_body",
+    "tone": "plain, non-accusatory",
+    "note": "Coarse screening class: harassment or abuse. Short clause after 'reason:'."
+  },
+  "cli.team_bridge.notify.teammate_reject_class_unsafe_content": {
+    "role": "reason phrase inserted as {reason} in teammate_reject_body",
+    "tone": "plain, non-accusatory",
+    "note": "Coarse screening class: malicious links or spam. Short clause after 'reason:'."
+  },
+  "cli.team_bridge.notify.teammate_reject_class_out_of_scope": {
+    "role": "reason phrase inserted as {reason} in teammate_reject_body",
+    "tone": "plain, non-accusatory",
+    "note": "Coarse screening class: work outside what the agent takes on from others. Short clause after 'reason:'."
+  },
+  "cli.team_bridge.notify.teammate_reject_class_unspecified": {
+    "role": "reason phrase inserted as {reason} in teammate_reject_body",
+    "tone": "plain",
+    "note": "Used when screening named no known class. Short phrase after 'reason:'."
+  },
   "cli.team_bridge.notify.budget_exhausted_title": {
     "role": "local owner notification (inbox item) raised by the agent-messages receiver",
     "tone": "calm, factual, operator-facing; no alarm, no blame",

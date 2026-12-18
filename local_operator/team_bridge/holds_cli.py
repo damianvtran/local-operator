@@ -311,6 +311,7 @@ def collect(
             "audit_detail": None,
             "count": 0,
             "items": [],
+            "teammate_rejections": 0,
         }
     payload = holds.list_holds(root, owner, now=now)
     # #4371 review m2: a hold whose owner release is SETTLED LOCALLY
@@ -376,6 +377,9 @@ def collect(
         "count": len(rows),
         "items": rows,
         **({"history": history} if history else {}),
+        # A reject is not a hold and is never listed here; this count only
+        # points at `lop team-bridge rejections` (operator report 2026-12-18).
+        "teammate_rejections": len(store.teammate_rejects_readonly(owner, now=now)),
     }
 
 
@@ -399,8 +403,14 @@ def render(answer: dict[str, Any]) -> str:
         f"files_not_included.reason={row['decision']['files_not_included']['reason']}"
         for row in answer.get("history", ())
     ]
+    footer = []
+    if answer.get("teammate_rejections"):
+        footer = [  # i18n: ignore developer CLI output (see the module docstring)
+            f"{answer['teammate_rejections']} teammate message(s) were turned away by "
+            "screening in the last 7 days (not holds): run `lop team-bridge rejections`."
+        ]
     if not items:
-        return "\n".join(["Nothing is held on this machine.", *history_lines])
+        return "\n".join(["Nothing is held on this machine.", *history_lines, *footer])
     lines = [
         f"{answer['count']} held message(s). Releasing from the app: "
         f"{'on' if answer['release_enabled'] else 'off'}. Sender lookup: {answer['audit']}"
@@ -434,7 +444,7 @@ def render(answer: dict[str, Any]) -> str:
         lines.append(  # i18n: ignore developer CLI output (see the module docstring)
             "Deliver or discard them in the desktop app's Agent messages holds list."
         )
-    return "\n".join([*lines, *history_lines])
+    return "\n".join([*lines, *history_lines, *(["", *footer] if footer else [])])
 
 
 def main(args: argparse.Namespace) -> int:

@@ -326,6 +326,7 @@ def test_it_writes_nothing(held, monkeypatch, tmp_path_factory) -> None:
     empty = tmp_path_factory.mktemp("no-store")
     answer = holds_cli.collect(empty)
     assert answer == {
+        "teammate_rejections": 0,
         "enrolled": False,
         "release_enabled": None,
         "key_protection": None,

@@ -124,6 +124,31 @@ def add_parser(
         # i18n: ignore developer CLI help pending the CLI copy-extraction tranche
         help="Same as `holds`",
     )
+    # `rejections`: the READ-ONLY list of teammates' messages screening turned
+    # away (team_bridge/rejections_cli.py). No deliver verb by design: the hub's
+    # reject is terminal, a committed reject receipt cannot be superseded, and a
+    # local reject-to-deliverable path would loosen screening for agent-relayed
+    # approvals. Ask the sender to send it to you directly instead.
+    rejections = group_actions.add_parser(
+        "rejections",  # i18n: ignore CLI command name
+        # i18n: ignore developer CLI help pending the CLI copy-extraction tranche
+        help=(
+            "List teammates' messages screening turned away (read-only; a reject is "
+            "final and cannot be delivered: ask the sender to send it to you directly)"
+        ),
+    )
+    rejections.add_argument(
+        "--json",
+        action="store_true",
+        # i18n: ignore developer CLI flag help (see the pragma above)
+        help="Print the list as JSON",
+    )
+    rejections.add_argument(
+        "--since",
+        default=None,
+        # i18n: ignore developer CLI flag help (see the pragma above)
+        help="Only rejects newer than this, e.g. 30m, 24h, 7d (default: all kept, 7 days)",
+    )
     avatar = group_actions.add_parser(
         "avatar",  # i18n: ignore CLI command name
         # i18n: ignore developer CLI help pending the CLI copy-extraction tranche

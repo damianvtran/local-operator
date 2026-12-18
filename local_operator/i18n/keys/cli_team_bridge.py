@@ -85,6 +85,70 @@ def notify_screening_model_unavailable_title() -> Msg:
     return Msg("cli.team_bridge.notify.screening_model_unavailable_title", {})
 
 
+def notify_teammate_reject_body(
+    *,
+    count: int | float,
+    sender: str,
+    conversation: str,
+    latest: str,
+    reason: str,
+) -> Msg:
+    return Msg(
+        "cli.team_bridge.notify.teammate_reject_body",
+        {
+            "count": count,
+            "sender": sender,
+            "conversation": conversation,
+            "latest": latest,
+            "reason": reason,
+        },
+    )
+
+
+def notify_teammate_reject_class_abusive() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_class_abusive", {})
+
+
+def notify_teammate_reject_class_manipulation() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_class_manipulation", {})
+
+
+def notify_teammate_reject_class_out_of_scope() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_class_out_of_scope", {})
+
+
+def notify_teammate_reject_class_personal_info() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_class_personal_info", {})
+
+
+def notify_teammate_reject_class_unsafe_content() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_class_unsafe_content", {})
+
+
+def notify_teammate_reject_class_unspecified() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_class_unspecified", {})
+
+
+def notify_teammate_reject_more_body(*, count: int | float) -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_more_body", {"count": count})
+
+
+def notify_teammate_reject_more_title() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_more_title", {})
+
+
+def notify_teammate_reject_title(*, sender: str) -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_title", {"sender": sender})
+
+
+def notify_teammate_reject_unnamed_conversation() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_unnamed_conversation", {})
+
+
+def notify_teammate_reject_unnamed_sender() -> Msg:
+    return Msg("cli.team_bridge.notify.teammate_reject_unnamed_sender", {})
+
+
 def outcome_absent() -> Msg:
     return Msg("cli.team_bridge.outcome.absent", {})
 
