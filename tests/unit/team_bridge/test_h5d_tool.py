@@ -1077,10 +1077,16 @@ async def test_conversation_reads_carry_the_config_request_rule(
     first = result.content[0]
     assert isinstance(first, TextContent)
     text = first.text
+    from local_operator.team_bridge.tool import _CITE_NOTE_MARKER
+
     assert BRIDGE_BODY_READ_HEAD == f"{BRIDGE_UNTRUSTED_CLAUSE}\n{BRIDGE_RECEIVER_RULES}"
     assert "\n\n" not in BRIDGE_BODY_READ_HEAD
     assert text.count(BRIDGE_PEER_COORDINATION_RULE) == 1
-    assert text.startswith(f"{BRIDGE_BODY_READ_HEAD}\n\n"), text
+    head_and_notes, blank, _ = text.partition("\n\n")
+    assert blank and head_and_notes.startswith(f"{BRIDGE_BODY_READ_HEAD}\n"), text
+    assert _CITE_NOTE_MARKER in head_and_notes
+    assert isinstance(_bridge_json_tail(text), dict)
     assert text.count(BRIDGE_CONFIG_REQUEST_RULE) == 1
     assert result.details is not None
+    assert result.details["content"].startswith(f"{BRIDGE_BODY_READ_HEAD}\n\n")
     assert isinstance(_bridge_json_tail(result.details["content"]), dict)

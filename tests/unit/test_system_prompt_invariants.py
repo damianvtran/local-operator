@@ -289,8 +289,9 @@ def test_inline_bridge_citations_follow_bridge_not_sessions() -> None:
     for sessions in (False, True):
         flags = {**_FULL, "has_sessions": sessions}
         bridged = _flat({**flags, "has_bridge": True})
-        assert "[Name](bridge://bcv_…)" in bridged
-        assert "/bcmsg_…" in bridged
+        assert "alerts, threads, messages, channels & DMs" in bridged
+        assert "[Label](bridge://bcv_…[/bcmsg_root[/bcmsg_reply]])" in bridged
+        assert "not bare #channel/seq" in bridged
         assert "bridge://" not in _flat({**flags, "has_bridge": False})
 
 

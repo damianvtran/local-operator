@@ -525,7 +525,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # Measured by this test's own print; no other ledger entry changes.
     # 2002 -> 1951: tighten directory/DM/post so the optional Vault reference
     # hint also fits the cap. Re-measured with this test's renderer, gate closed.
-    "bridge": 1951,
+    # 1951 -> 1972 (+21, Bridge mention discoverability): add inline citation
+    # hint to both wire descriptions and a CITE bullet in tool://bridge notes,
+    # offset under the 8 KiB soft cap (all three arms <= 8,089 chars) by
+    # tightening take_up/shared_conversations blurbs and wire description.
+    "bridge": 1972,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -1520,6 +1524,8 @@ def test_the_bridge_doc_distinguishes_file_serving_from_read_admission(
         "existing `body_state`",
         "No URL, human credentials or human-only access-path bypass",
         "not sender, incident or extension exemptions",
+        "CITE: link alerts, threads, messages, channels & DMs",
+        "bridge://bcv_…[/bcmsg_root[/bcmsg_reply]]",
     ):
         assert fact in doc
         assert fact not in tool.description, "guidance must not enlarge the every-turn wire"
