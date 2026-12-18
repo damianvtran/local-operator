@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "network.readiness",
-  "history_sha256": "dec1ca0249d60709ef71abfc2b2396b6ad4f14e89b82ac2dddd0c120264a8cbc",
+  "history_sha256": "27f9ec942a32390560252f65c4ea4dc08d04d11cd0d27eb670e7c7aad5256916",
   "entries": [
     {
       "locale": "es",
@@ -28,6 +28,27 @@
       },
       "status": "passed",
       "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed."
+    },
+    {
+      "locale": "es",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "f726ef18d89a4537b47e0b007e732f20671d860979db8fa34ffbfae811a2f706",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ 24ef2d4767: 8 new per-reference MCP readiness keys (mcp.ref_refused, ref_refused_remedy, ref_refused_stale, ref_refused_undated, ref_retry_remedy, references_accepted, references_accepted_stale, references_accepted_undated); existing references_present unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not verified/not recorded' hedges kept, no claim of current usability. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
     }
   ]
 }

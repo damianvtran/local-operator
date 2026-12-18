@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "network.readiness",
-  "history_sha256": "c8f115b064d80f3c29a449c12fdd732b56aa34892c4d8ebcc5793359cb49cfdc",
+  "history_sha256": "5f23d6f3e40410c2acf10b368dc75c8f6c093083a516b464d89a14ca06cad1d2",
   "entries": [
     {
       "locale": "zh-CN",
@@ -28,6 +28,27 @@
       },
       "status": "passed",
       "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed. Optional idiom: use existential 有 instead of 在…上存在."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "ae6d465db27cf4a032c945addfe386a2d384ef576eb09360b9cb2313b087fafe",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ 24ef2d4767: 8 new per-reference MCP readiness keys (mcp.ref_refused, ref_refused_remedy, ref_refused_stale, ref_refused_undated, ref_retry_remedy, references_accepted, references_accepted_stale, references_accepted_undated); existing references_present unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not verified/not recorded' hedges kept, no claim of current usability. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
     }
   ]
 }

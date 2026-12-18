@@ -1,3 +1,11 @@
 {
+  "network.readiness.mcp.ref_refused": "{peer}无法使用共享凭据{refs}（用于{server}）：{owner}拒绝了上次同步（记录时间：{when}）",
+  "network.readiness.mcp.ref_refused_remedy": "请在{owner}上确认{refs}仍已设置并共享给{peer}，然后在该设备上运行`lop network mcp credentials --repair`",
+  "network.readiness.mcp.ref_refused_stale": "{peer}上次同步共享凭据{refs}（用于{server}，来自{owner}）时被拒绝（{when}），此信息可能已过时；请先重试同步，再更改{owner}上的任何设置",
+  "network.readiness.mcp.ref_refused_undated": "{peer}上次同步共享凭据{refs}（用于{server}，来自{owner}）时被拒绝，拒绝时间未记录，此信息可能已过时；请先重试同步，再更改{owner}上的任何设置",
+  "network.readiness.mcp.ref_retry_remedy": "请在{peer}上运行`lop network mcp credentials --repair`重试",
+  "network.readiness.mcp.references_accepted": "{server}的凭据引用在{peer}上存在；该设备上的{refs}副本（来自{owner}）上次被接受：{when}；未验证MCP服务器能否使用这些凭据",
+  "network.readiness.mcp.references_accepted_stale": "{server}的凭据引用在{peer}上存在；该设备上的{refs}副本（来自{owner}）上次被接受：{when}，此信息可能已过时；未验证MCP服务器能否使用这些凭据",
+  "network.readiness.mcp.references_accepted_undated": "{server}的凭据引用在{peer}上存在；该设备上的{refs}副本（来自{owner}）上次被接受的时间未记录，此信息可能已过时；未验证MCP服务器能否使用这些凭据",
   "network.readiness.mcp.references_present": "{server}的凭据引用在{peer}上存在；未验证凭据能否使用"
 }

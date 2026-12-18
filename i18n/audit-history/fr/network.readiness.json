@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "network.readiness",
-  "history_sha256": "551831e5a80c98ebfb0c2d75edd9a1a478ee4bb1717f8dad60f181634de8056e",
+  "history_sha256": "58ee1ec67e7fbc8923e536ec8ace1f0413944689328e7542cdc5b5cbf61e3afd",
   "entries": [
     {
       "locale": "fr",
@@ -28,6 +28,27 @@
       },
       "status": "passed",
       "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed. Optional clarity: specify whether identifiers are usable."
+    },
+    {
+      "locale": "fr",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "6b15943d5eb39aec11fa4e21d28c979d7111a984750a64550e8d0bde16303b7d",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ 24ef2d4767: 8 new per-reference MCP readiness keys (mcp.ref_refused, ref_refused_remedy, ref_refused_stale, ref_refused_undated, ref_retry_remedy, references_accepted, references_accepted_stale, references_accepted_undated); existing references_present unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not verified/not recorded' hedges kept, no claim of current usability. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
     }
   ]
 }

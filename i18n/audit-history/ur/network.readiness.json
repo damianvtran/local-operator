@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "network.readiness",
-  "history_sha256": "bc9ab1a91dac0b2d739d365ac9f0daedb31d3d315d01c4b847de382d002b9ff6",
+  "history_sha256": "3da31b7e5a3540265a89730085249b3782dc176e2873e233506d4baeb8c4c034",
   "entries": [
     {
       "locale": "ur",
@@ -28,6 +28,27 @@
       },
       "status": "passed",
       "note": "Independent one-key audit: references present only, usability unverified. Synthetic readiness row, false/unknown controls and catalogue check passed. RTL logical order checked; native terminal shaping not claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "network.readiness",
+      "source_sha256": "a920250e005cfc70afc6c0d95699df667b379c5d778e32a99f57bd1ea5966ca2",
+      "translation_sha256": "f7cdcf711c5835333c4b513e1d5d138adb5c76e9a87cf053713041990b7e9a41",
+      "context_sha256": "96e5d48369a95b47b50d833d8ec369bf7d49f0ba3e84db0ed61a540e9fc3e11b",
+      "translator": {
+        "agent": "i18n-translator (lopdev)",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-18",
+        "run_id": "75affa14d9b3"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service) for branch fix/readiness-mcp-ref-evidence @ 24ef2d4767: 8 new per-reference MCP readiness keys (mcp.ref_refused, ref_refused_remedy, ref_refused_stale, ref_refused_undated, ref_retry_remedy, references_accepted, references_accepted_stale, references_accepted_undated); existing references_present unchanged. Placeholders kept in en first-appearance order; `lop network mcp credentials --repair` byte-identical; {when} (English clock/age phrase) left untranslated; 'may be out of date' and 'not verified/not recorded' hedges kept, no claim of current usability. network.readiness must not ship for this locale until an independent i18n-auditor appends a passed receipt against this source hash."
     }
   ]
 }
