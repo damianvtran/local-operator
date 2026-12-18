@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "relay.asks",
-  "history_sha256": "e4bb0a7f50f674753f2bb61cc5b162b8b8190865a1131de23252aa8363005ac0",
+  "history_sha256": "f2ad45ed195464b10d21f8fe15457e9b058950d7624913c918997bf5da3a1628",
   "entries": [
     {
       "locale": "ur",
@@ -103,6 +103,31 @@
       },
       "status": "passed",
       "note": "PR #5448 relay ask arrival-banner and inbox-bell delta, independent audit 2026-12-18 by i18n-auditor 66c81f20be9f (anthropic/claude-sonnet-5-5, no fallback): 10 new relay.asks.arrival.*, dock.out_of_date and bell.waiting keys passed with 0 findings; 101 unchanged keys carried by byte proof from the passed d417c862 row. Same-model disclosure: translator and auditor are both anthropic/claude-sonnet-5-5; they are different agents/sessions, which is what AGENTS.md and docs/I18N.md require ('never the same agent'); neither forbids a shared model. Source 6b7ec92cd029f31f6e3281452f6147911e4a39d1a0c73b5e589f147f0e0ffca4 and target 036db71723fadd666172110656c6d15dad7a282dc2061f40738becaaa956410c recomputed from the files. Evidence: i18n/audits/evidence/ur/relay.asks/relayarrival-r1-66c81f20be9f/record.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "relay.asks",
+      "source_sha256": "6e6dc85d72a5f7ffcf4d7e553964388c0826a5dd89bf15099faa79de5423c1d1",
+      "translator": {
+        "agent": "i18n-translator (lopdev team role, same team as this auditor; commit 8fcc3ffdb9 feat(i18n): translate relay ask queue keys, PR #5450)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "not recorded in the commit",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "independent i18n auditor (lopdev i18n-auditor task, session 3e8356ed4103; not the translator and did not write or edit the translation or the English source; SAME MODEL as the translator, a separate agent session with no shared context)",
+        "session": "3e8356ed4103",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "none observed in this session",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "PR #5450 relay ask queue (stepper, view toggle, sent/done/caught-up/arrived lines) delta, independent audit 2026-12-18 by i18n-auditor 3e8356ed4103 (anthropic/claude-sonnet-5-5, no fallback): 15 new relay.asks.queue.* keys passed with 0 blocker/major/minor and 1 accepted nit(s); 111 unchanged keys carried by byte proof from the passed 6b7ec92c row. Same-model disclosure: translator and auditor are both anthropic/claude-sonnet-5-5; they are different agents/sessions, which is what AGENTS.md and docs/I18N.md require ('never the same agent'); neither forbids a shared model. Source 6e6dc85d72a5f7ffcf4d7e553964388c0826a5dd89bf15099faa79de5423c1d1 and target 84f9fbefd3401cf02b3e9e42218e5f5a4f0db7a4998a8b68e294b929898df225 recomputed from the files. Evidence: i18n/audits/evidence/ur/relay.asks/relayqueue-r1-3e8356ed4103/record.json"
     }
   ]
 }

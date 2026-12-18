@@ -682,6 +682,7 @@ export function AskCard({
 	hideId = false,
 	focusQuestion = false,
 	onFocused,
+	onBusyChange,
 }: {
 	row: PendingAsk;
 	sessionId: string;
@@ -725,6 +726,10 @@ export function AskCard({
 	    reader's place moves to the next ask), then say so through `onFocused`. */
 	focusQuestion?: boolean;
 	onFocused?: () => void;
+	/** Whether a send, decline or dismissal of THIS card is in flight. The sheet
+	    holds its stepper, its view toggle and its swipe while one is, so the
+	    reader cannot walk away from a request that has not settled. */
+	onBusyChange?: (busy: boolean) => void;
 }) {
 	/* The draft map: question id → the labels (or the typed string) the user has
 	   chosen but not yet sent. IT LIVES IN THE STORE, not in this component
@@ -742,6 +747,13 @@ export function AskCard({
 	const secretIds = useMemo(() => (secretKey === "" ? [] : secretKey.split("\u0000")), [secretKey]);
 	const [draft, setDraft] = useAskDraft(row.ask_id, secretIds);
 	const [busy, setBusy] = useState<"" | "respond" | "decline" | "dismiss">("");
+	const reportBusy = useRef(onBusyChange);
+	reportBusy.current = onBusyChange;
+	useEffect(() => {
+		reportBusy.current?.(busy !== "");
+		/* A card that unmounts mid-request (the sheet closed) is no longer busy. */
+		return () => reportBusy.current?.(false);
+	}, [busy]);
 	const [error, setError] = useState("");
 	/** Which control produced the refusal, so the sentence can sit beside IT
 	    (design round 1, D5): a dismiss refusal rendered above the send/decline row

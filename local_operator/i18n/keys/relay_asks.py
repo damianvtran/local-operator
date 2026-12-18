@@ -369,6 +369,66 @@ def pending_send() -> Msg:
     return Msg("relay.asks.pending.send", {})
 
 
+def queue_arrived(*, count: int | float) -> Msg:
+    return Msg("relay.asks.queue.arrived", {"count": count})
+
+
+def queue_caught_up() -> Msg:
+    return Msg("relay.asks.queue.caught_up", {})
+
+
+def queue_done() -> Msg:
+    return Msg("relay.asks.queue.done", {})
+
+
+def queue_next() -> Msg:
+    return Msg("relay.asks.queue.next", {})
+
+
+def queue_position(*, current: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.position", {"current": current, "total": total})
+
+
+def queue_position_label(*, current: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.position_label", {"current": current, "total": total})
+
+
+def queue_position_short(*, current: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.position_short", {"current": current, "total": total})
+
+
+def queue_previous() -> Msg:
+    return Msg("relay.asks.queue.previous", {})
+
+
+def queue_sent(*, done: str, total: str) -> Msg:
+    return Msg("relay.asks.queue.sent", {"done": done, "total": total})
+
+
+def queue_sent_next(*, done: str, total: str, id: str) -> Msg:
+    return Msg("relay.asks.queue.sent_next", {"done": done, "total": total, "id": id})
+
+
+def queue_show() -> Msg:
+    return Msg("relay.asks.queue.show", {})
+
+
+def queue_timed_out() -> Msg:
+    return Msg("relay.asks.queue.timed_out", {})
+
+
+def queue_view_label() -> Msg:
+    return Msg("relay.asks.queue.view_label", {})
+
+
+def queue_view_list() -> Msg:
+    return Msg("relay.asks.queue.view_list", {})
+
+
+def queue_view_step() -> Msg:
+    return Msg("relay.asks.queue.view_step", {})
+
+
 def row_told() -> Msg:
     return Msg("relay.asks.row.told", {})
 

@@ -31,6 +31,7 @@ const { AskArrivalHost } = await import("./components/ask-arrival-host");
 const { askWatch } = await import("./ask-watch-live");
 const { AskBell } = await import("./components/ask-bell");
 const { consumeAskOpen, clearAskOpenRequest } = await import("./lib/ask-open-request");
+const presence = await import("./lib/ask-sheet-presence");
 
 const row = (id: string, session: string): PendingAsk =>
 	({ ask_id: id, session_id: session, created_at: 1, expires_at: 0, timeout_s: 900, urgent: false, status: "open",
@@ -47,7 +48,12 @@ beforeEach(() => {
 	clearAskOpenRequest();
 	window.location.hash = "#/";
 });
-afterEach(() => { cleanup(); document.documentElement.style.removeProperty("font-size"); });
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+	presence.resetAskSheetPresence();
+	document.documentElement.style.removeProperty("font-size");
+});
 
 describe("AskArrivalHost", () => {
 	it("takes a baseline first (no cue), then banners the ask that arrives, and Answer navigates once", async () => {
@@ -110,6 +116,52 @@ describe("AskArrivalHost", () => {
 		await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 		expect(getAsks).not.toHaveBeenCalled();
 		expect(screen.queryByTestId("ask-arrival")).toBeNull();
+	});
+});
+
+describe("AskArrivalHost under an open asks sheet", () => {
+	/* The banner is z-40 under the Sheet's z-50 with its siblings inert: a cue that
+	   lands there is covered. Its auto-hide must not run unseen, and on close only a
+	   banner for asks the sheet already showed is dropped. */
+	const arrive = async (rerender: (ui: React.ReactElement) => void) => {
+		getAsks.mockResolvedValue({ asks: [row("a-3f07", "s-71c4")] });
+		state.sessions = [summary("s-71c4", 1)];
+		rerender(<AskArrivalHost />);
+		await screen.findByTestId("ask-arrival");
+	};
+	const baseline = async () => {
+		const view = render(<AskArrivalHost />);
+		await waitFor(() => expect(getAsks).toHaveBeenCalledTimes(1));
+		await act(async () => { await Promise.resolve(); });
+		return view;
+	};
+
+	it("reports the cue's asks to the sheet and does not run the 8 s timer while it covers the banner", async () => {
+		/* FAKE TIMERS FIRST: the banner's 8 s timer is armed when the cue lands, so a clock
+		   installed after it would leave the real timer running and the pause untested. */
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		const { rerender } = await baseline();
+		const closeSheet = presence.registerOpenAskSheet("t");
+		await arrive(rerender.bind(null));
+		expect(presence.askSheetPresence.getState().arrived).toEqual(["a-3f07"]);
+		expect(presence.askSheetPresence.getState().sessionOf["a-3f07"]).toBe("s-71c4");
+		await act(async () => { vi.advanceTimersByTime(20_000); });
+		expect(screen.getByTestId("ask-arrival")).toBeTruthy();
+		/* Closed without having shown it: the banner is still owed, with a FRESH timer. */
+		act(() => closeSheet());
+		await act(async () => { vi.advanceTimersByTime(7_000); });
+		expect(screen.getByTestId("ask-arrival")).toBeTruthy();
+		await act(async () => { vi.advanceTimersByTime(2_000); });
+		expect(screen.queryByTestId("ask-arrival")).toBeNull();
+	});
+
+	it("drops, on close, the banner for an ask the sheet already showed", async () => {
+		const { rerender } = await baseline();
+		const closeSheet = presence.registerOpenAskSheet("t");
+		await arrive(rerender.bind(null));
+		act(() => presence.acknowledgeAskArrivals(["a-3f07"]));
+		act(() => closeSheet());
+		await waitFor(() => expect(screen.queryByTestId("ask-arrival")).toBeNull());
 	});
 });
 
