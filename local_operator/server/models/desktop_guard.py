@@ -116,7 +116,16 @@ class GuardReportDraft(BaseModel):
     id: str
     tenant: str
     org: str
-    kind: Literal["credential_exposure", "excessive_guardrail", "other"]
+    kind: Literal["credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"]
+    friction_kind: (
+        Literal[
+            "unrequested_human_approval",
+            "owner_or_peer_permission_wait",
+            "repeated_block_no_action",
+            "idle_or_ask_timeout",
+        ]
+        | None
+    ) = None
     #: Epoch seconds floored to the minute, as the TUI shows it (security review S-4).
     created_at: float
 
@@ -315,7 +324,9 @@ SessionShareStateName = Literal[
     "not_shared",
     "private",
 ]
-ReportKindName = Literal["credential_exposure", "excessive_guardrail", "other"]
+ReportKindName = Literal[
+    "credential_exposure", "excessive_guardrail", "unnecessary_blocking", "other"
+]
 
 
 class GuardWorkTeam(BaseModel):
@@ -395,6 +406,15 @@ class GuardReportSendRequest(BaseModel):
     model_config = {"extra": "forbid", "strict": True}
     tenant_id: str = Field(min_length=1, max_length=128)
     kind: ReportKindName
+    friction_kind: (
+        Literal[
+            "unrequested_human_approval",
+            "owner_or_peer_permission_wait",
+            "repeated_block_no_action",
+            "idle_or_ask_timeout",
+        ]
+        | None
+    ) = None
     team_label: str | None = Field(default=None, min_length=1, max_length=64)
     model_id: str | None = Field(default=None, min_length=1, max_length=96)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)

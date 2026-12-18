@@ -55,14 +55,20 @@ from typing import Any, Final
 _ACTION_ID_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _DIGEST_RE: Final = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 
-GUARD_REPORTS_SCHEMA_VERSION: Final = 2
+GUARD_REPORTS_SCHEMA_VERSION: Final = 3
 
-#: The closed report vocabulary. ``credential_exposure`` and
-#: ``excessive_guardrail`` are the two the operator asked agents to self-report;
-#: ``other`` exists so a person can still flag something without the agent
-#: inventing a free-text kind. Extending this set is a server contract change
-#: (§10' releases per-``kind`` counts), never a client-side convenience.
-REPORT_KINDS: Final = ("credential_exposure", "excessive_guardrail", "other")
+#: The closed report vocabulary. ``credential_exposure``,
+#: ``excessive_guardrail``, and ``unnecessary_blocking`` are the self-report
+#: kinds agents can draft; ``other`` exists so a person can still flag something
+#: without the agent inventing a free-text kind. Extending this set is a server
+#: contract change (§10' releases per-``kind`` counts), never a client-side
+#: convenience.
+REPORT_KINDS: Final = (
+    "credential_exposure",
+    "excessive_guardrail",
+    "unnecessary_blocking",
+    "other",
+)
 
 DRAFTED: Final = "drafted"
 CONFIRMED: Final = "confirmed"
@@ -73,7 +79,7 @@ _BUSY_TIMEOUT_S: Final = 5.0
 _DDL: Final = (
     "CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL,"
     " created_at REAL NOT NULL, state TEXT NOT NULL, decided_at REAL, decided_via TEXT,"
-    " detection_category TEXT, rule_source TEXT)",
+    " detection_category TEXT, rule_source TEXT, friction_kind TEXT)",
 )
 
 
@@ -95,6 +101,7 @@ class ReportDraft:
     decided_via: str | None = None
     detection_category: str | None = None
     rule_source: str | None = None
+    friction_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,7 +151,7 @@ class GuardReports:
                 raise GuardReportRefused(
                     "report_store_damaged", "the Guard report store is not a database"
                 ) from exc
-            if existed and version not in (1, GUARD_REPORTS_SCHEMA_VERSION):
+            if existed and version not in (1, 2, GUARD_REPORTS_SCHEMA_VERSION):
                 raise GuardReportRefused(
                     "report_store_damaged", "the Guard report store has an unknown schema"
                 )
@@ -154,13 +161,15 @@ class GuardReports:
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {GUARD_REPORTS_SCHEMA_VERSION}")
                 conn.execute("COMMIT")
-            elif version == 1:
+            elif version in (1, 2):
                 conn.execute("BEGIN IMMEDIATE")
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(drafts)").fetchall()}
                 if "detection_category" not in cols:
                     conn.execute("ALTER TABLE drafts ADD COLUMN detection_category TEXT")
                 if "rule_source" not in cols:
                     conn.execute("ALTER TABLE drafts ADD COLUMN rule_source TEXT")
+                if "friction_kind" not in cols:
+                    conn.execute("ALTER TABLE drafts ADD COLUMN friction_kind TEXT")
                 conn.execute(f"PRAGMA user_version = {GUARD_REPORTS_SCHEMA_VERSION}")
                 conn.execute("COMMIT")
         except BaseException:
@@ -177,6 +186,7 @@ class GuardReports:
         *,
         detection_category: str | None = None,
         rule_source: str | None = None,
+        friction_kind: str | None = None,
     ) -> tuple[ReportDraft, bool]:
         """``(draft, created)``. An open draft of the same kind is returned, not duplicated.
 
@@ -187,11 +197,28 @@ class GuardReports:
         confirm (review R1-5: this note used to sit on an unrelated constant).
         """
 
+        from .friction import FRICTION_KIND_SET
         from .ingest import REPORT_DETECTION_CATEGORIES, REPORT_RULE_SOURCES
 
         if kind not in REPORT_KINDS:
             raise GuardReportRefused(
                 "report_kind_unknown", f"kind must be one of {', '.join(REPORT_KINDS)}"
+            )
+        if kind == "unnecessary_blocking":
+            if friction_kind is None or friction_kind not in FRICTION_KIND_SET:
+                raise GuardReportRefused(
+                    "report_metadata_invalid",
+                    "unnecessary_blocking report requires a closed Guard friction_kind",
+                )
+            if detection_category is not None or rule_source is not None:
+                raise GuardReportRefused(
+                    "report_metadata_invalid",
+                    "detection_category and rule_source are not allowed for unnecessary_blocking",
+                )
+        elif friction_kind is not None:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "friction_kind is only allowed when kind is 'unnecessary_blocking'",
             )
         if detection_category is not None and detection_category not in REPORT_DETECTION_CATEGORIES:
             raise GuardReportRefused(
@@ -223,10 +250,12 @@ class GuardReports:
                 state=DRAFTED,
                 detection_category=detection_category,
                 rule_source=rule_source,
+                friction_kind=friction_kind,
             )
             conn.execute(
                 "INSERT INTO drafts (id, tenant, kind, created_at, state,"
-                " detection_category, rule_source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " detection_category, rule_source, friction_kind)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     draft.id,
                     draft.tenant,
@@ -235,6 +264,7 @@ class GuardReports:
                     draft.state,
                     draft.detection_category,
                     draft.rule_source,
+                    draft.friction_kind,
                 ),
             )
             conn.execute("COMMIT")
@@ -343,6 +373,7 @@ def send_settings_report(
     clock: Callable[[], float] = time.time,
     detection_category: str | None = None,
     rule_source: str | None = None,
+    friction_kind: str | None = None,
     harness: str | None = None,
     client_version: str | None = None,
     team_label: str | None = None,
@@ -372,12 +403,29 @@ def send_settings_report(
     del surface  # reserved for future audit metadata; never sent on wire
     from local_operator.guard import consent as _consent
     from local_operator.guard import diagnostics as _diag
+    from local_operator.guard import friction as _friction
     from local_operator.guard import ingest, install_key
     from local_operator.harness.approval import admit_increasing
 
     if kind not in REPORT_KINDS:
         raise GuardReportRefused(
             "report_kind_unknown", f"kind must be one of {', '.join(REPORT_KINDS)}"
+        )
+    if kind == "unnecessary_blocking":
+        if friction_kind is None or friction_kind not in _friction.FRICTION_KIND_SET:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "unnecessary_blocking report requires a closed Guard friction_kind",
+            )
+        if detection_category is not None or rule_source is not None:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "detection_category and rule_source are not allowed for unnecessary_blocking",
+            )
+    elif friction_kind is not None:
+        raise GuardReportRefused(
+            "report_metadata_invalid",
+            "friction_kind is only allowed when kind is 'unnecessary_blocking'",
         )
     if (
         detection_category is not None
@@ -524,6 +572,7 @@ def send_settings_report(
             ts=int(now),
             detection_category=detection_category,
             rule_source=rule_source,
+            friction_kind=friction_kind,
             harness=resolved_harness,
             client_version=resolved_version,
             model_id=resolved_model,
@@ -657,6 +706,7 @@ def _draft(row: sqlite3.Row) -> ReportDraft:
         decided_via=row["decided_via"],
         detection_category=row["detection_category"] if "detection_category" in keys else None,
         rule_source=row["rule_source"] if "rule_source" in keys else None,
+        friction_kind=row["friction_kind"] if "friction_kind" in keys else None,
     )
 
 

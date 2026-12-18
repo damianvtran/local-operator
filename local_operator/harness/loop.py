@@ -7750,6 +7750,7 @@ class AgentLoop:
             if tool.call_approval_tier is not None
             else tool.approval_tier
         )
+        base_tier = tier
         # Team Bridge taint (finding S-38, ``harness/bridge_egress.py``): the
         # ONE place a tier is chosen is the one place it is raised. In a
         # session that has ever held bridge content, the egress-capable read
@@ -8332,6 +8333,7 @@ class AgentLoop:
                         item.args,
                         result=result,
                         is_error=bool(result.is_error),
+                        approval_tier=base_tier,
                     )
             if (
                 real_quiet

@@ -39,6 +39,7 @@ from local_operator.tui.widgets.assistant import AssistantBlock
 from local_operator.tui.widgets.editor import Editor
 from local_operator.tui.widgets.link_picker import LinkPickerScreen
 from local_operator.tui.widgets.transcript import NoticeBlock, TranscriptView, UserBlock
+from tests.unit.mcp.browser_launch_recorder import record_launches
 from tests.unit.tui.conftest import painted_row
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
@@ -660,6 +661,39 @@ async def test_a_non_http_target_never_reaches_the_opener() -> None:
             await pilot.pause()
     assert opener.urls == []
     assert any("only http and https" in text for text, _ in said), said
+
+
+@pytest.mark.asyncio
+async def test_a_plain_http_link_still_opens_through_the_real_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-loopback ``http://`` link opens: the MCP URL policy is not the TUI's.
+
+    ``is_openable`` deliberately admits ANY http(s) host, and ``_open_link`` then
+    hands the URL to ``open_browser_quietly``. A URL policy added inside that
+    shared helper for MCP authorization launches refused this link and the app
+    misreported it as ``no browser available``. Every other test in this file
+    replaces ``open_browser_quietly`` with a spy, which is why none of them could
+    see a refusal living inside it. This one keeps the launcher real and fakes
+    only the two operating-system side effects, on BOTH arms: a TUI always
+    silences the console (the child-process arm), and the in-process arm is what
+    a headless caller gets.
+    """
+    url = "http://example.com/docs"
+    app = _real_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _boot(pilot, app)
+        recorder = record_launches(monkeypatch)
+        for silenced, arm in ((True, "child process"), (False, "in-process")):
+            recorder.silenced = silenced
+            before = len(recorder.launches)
+            said: list[tuple[str, str]] = []
+            await app._open_link(
+                LinkTarget(url=url, sender="agent", rank=1),
+                lambda body, kind="info": said.append((body, kind)),
+            )
+            assert recorder.launches[before:] == [url], f"{arm} arm did not launch the link"
+            assert said == [(f"opening {url}", "info")], f"{arm} arm misreported: {said}"
 
 
 def _notice_text(app: OperatorApp) -> str:

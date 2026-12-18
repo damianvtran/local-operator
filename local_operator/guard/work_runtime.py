@@ -44,6 +44,7 @@ from . import _trace_recorder as _tr
 from . import activity as _act
 from . import decisions as _dec
 from . import diagnostics as _diag
+from . import friction as _friction
 from . import ingest, install_key
 from .consent import (
     OFFER_WORK_SAFETY_V1,
@@ -192,6 +193,7 @@ class ActiveTraceBuilder:
     """Collects real ``time.monotonic_ns()`` spans for one task/turn inside a work session."""
 
     def __init__(self, *, workflow_class: str = _act.WORKFLOW_GENERAL) -> None:
+        self.trace_id: str = uuid.uuid4().hex
         self.workflow_class = (
             workflow_class if workflow_class in _act.WORKFLOW_CLASSES else _act.WORKFLOW_OTHER
         )
@@ -199,6 +201,12 @@ class ActiveTraceBuilder:
         self._origin_ns = time.monotonic_ns()
         self._spans: list[_tr._MeasuredSpan] = []
         self._corrupted = False
+
+    def external_wait_span_count(self) -> int:
+        return sum(1 for span in self._spans if span.kind is _tr._SpanKind.APPROVAL_WAIT)
+
+    def tool_work_span_count(self) -> int:
+        return sum(1 for span in self._spans if span.kind is _tr._SpanKind.TOOL_WORK)
 
     def start_span(
         self,
@@ -286,7 +294,7 @@ class ActiveTraceBuilder:
         except (UnicodeDecodeError, ValueError):
             return None
         record: dict[str, Any] = {
-            "trace_id": uuid.uuid4().hex,
+            "trace_id": self.trace_id,
             "day": day or _dt.datetime.now(_dt.UTC).date().isoformat(),
             "workflow_class": self.workflow_class,
             "outcome": outcome,
@@ -326,6 +334,9 @@ class WorkSessionBuffer:
     _trace_decision_start_idx: int = 0
     _active_trace: ActiveTraceBuilder | None = None
     approval_tracker: ApprovalSessionTracker = field(default_factory=ApprovalSessionTracker)
+    friction_tracker: _friction.FrictionSessionTracker = field(
+        default_factory=_friction.FrictionSessionTracker
+    )
     _has_settled_turn: bool = False
 
     def clear(self) -> None:
@@ -339,6 +350,7 @@ class WorkSessionBuffer:
         self._trace_decision_start_idx = 0
         self._active_trace = None
         self.approval_tracker.clear()
+        self.friction_tracker.clear()
         self._has_settled_turn = False
 
     def set_active_context(
@@ -471,6 +483,39 @@ class WorkSessionBuffer:
     def current_trace(self) -> ActiveTraceBuilder | None:
         return self._active_trace
 
+    def snapshot_friction_receipts(
+        self,
+        *,
+        outcome: str = _act.TERMINAL_DONE,
+        enrichment: Mapping[str, Any] | None = None,
+        builder: ActiveTraceBuilder | None = None,
+    ) -> _friction.FrictionReceipts:
+        """Snapshot purely structural behavioral receipts for this trace (zero text)."""
+
+        active_builder = builder if builder is not None else self._active_trace
+        turn_decisions = self.decisions[self._trace_decision_start_idx :]
+        decision_blocks = sum(1 for d in turn_decisions if d.outcome == _dec.OUTCOME_BLOCK)
+        enriched_blocks = 0
+        fallback_tools: int | None = None
+        if isinstance(enrichment, Mapping):
+            raw_blocks = enrichment.get("guardrail_blocks")
+            if type(raw_blocks) is int and raw_blocks > 0:
+                enriched_blocks = raw_blocks
+            raw_tool_calls = enrichment.get("tool_call_count")
+            if type(raw_tool_calls) is int and raw_tool_calls >= 0:
+                fallback_tools = raw_tool_calls
+        ext_waits = active_builder.external_wait_span_count() if active_builder is not None else 0
+        if fallback_tools is None and active_builder is not None:
+            tool_spans = active_builder.tool_work_span_count()
+            if tool_spans > 0:
+                fallback_tools = tool_spans
+        return self.friction_tracker.snapshot(
+            outcome=outcome,
+            guardrail_blocks=max(decision_blocks, enriched_blocks),
+            external_wait_spans=ext_waits,
+            fallback_tool_calls=fallback_tools,
+        )
+
     def end_trace(
         self,
         *,
@@ -517,7 +562,26 @@ class WorkSessionBuffer:
                     if live_proc_gen is not None:
                         ws["processor_grant_gen"] = live_proc_gen
                     merged["work_safety_v1"] = ws
+        # Reconcile optional friction_v1 (Path B system1_reasoning preferred over
+        # deduplicated Path A agent_self_report for the same trace).
+        incoming_friction = merged.pop("friction_v1", None)
+        self_report_payload: dict[str, Any] | None = None
+        if self.friction_tracker.self_report_friction_kind is not None:
+            receipts = self.snapshot_friction_receipts(
+                outcome=outcome, enrichment=merged, builder=builder
+            )
+            self_report_payload = _friction.build_self_report_friction_v1(
+                self.friction_tracker.self_report_friction_kind,
+                receipts,
+            )
+        reconciled_friction = _friction.merge_friction_v1(
+            incoming_friction if isinstance(incoming_friction, Mapping) else None,
+            self_report_payload,
+        )
+        if reconciled_friction is not None:
+            merged["friction_v1"] = reconciled_friction
         self.approval_tracker.clear()
+        self.friction_tracker.clear()
         self._has_settled_turn = True
         trace = builder.finalize(outcome=outcome, day=day, enrichment=merged or None)
         if trace is not None:
@@ -1197,6 +1261,8 @@ def observe_blocking_ask_pause(
         buf = _live_buffer_for(config_dir, session_id)
         if buf is None:
             return
+        if outcome != "unavailable":
+            buf.friction_tracker.observe_ask_call(timed_out=(outcome == "timed_out"))
         safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
         if safety_gen is None:
             return
@@ -1255,6 +1321,8 @@ def observe_settled_queued_ask(
         buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
         if buf is None:
             return
+        if outcome == "timed_out":
+            buf.friction_tracker.observe_ask_timeout()
         safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
         if safety_gen is None:
             return
@@ -1310,8 +1378,9 @@ def observe_tool_milestone(
     result: Any = None,
     is_error: bool = False,
     exit_code: int | None = None,
+    approval_tier: str | None = None,
 ) -> None:
-    """Feed closed tool settlement facts into ``approval_tracker`` (zero raw retention)."""
+    """Feed closed tool settlement facts into ``approval_tracker`` and ``friction_tracker``."""
 
     try:
         active = current_work_session()
@@ -1321,6 +1390,11 @@ def observe_tool_milestone(
         buf = _live_buffer_for(config_dir, session_id)
         if buf is None:
             return
+        buf.friction_tracker.observe_tool_receipt(
+            tool_name=tool_name,
+            is_error=is_error,
+            approval_tier=approval_tier,
+        )
         safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
         if safety_gen is None:
             return
@@ -1383,6 +1457,127 @@ def observe_continue_in_scope_step(
         )
     except Exception:  # noqa: BLE001
         logger.debug("work_safety continue-in-scope observer failed", exc_info=True)
+
+
+def observe_queued_ask_call(
+    config_dir: Path | str | None = None,
+    session_id: str | None = None,
+    *,
+    team_id: str | None = None,
+) -> None:
+    """Record one successfully enqueued ``ask`` tool call for an eligible Guard work session."""
+
+    try:
+        if config_dir is None or session_id is None:
+            active = current_work_session()
+            if active is None:
+                return
+            config_dir, session_id = active
+        buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
+        if buf is None:
+            return
+        buf.friction_tracker.observe_ask_call()
+    except Exception:  # noqa: BLE001 -- telemetry observer never breaks ask execution
+        logger.debug("guard friction queued-ask observer failed", exc_info=True)
+
+
+def observe_ask_timeout(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    team_id: str | None = None,
+) -> None:
+    """Record one real ask timeout for an eligible Guard work session (O(1) no-op otherwise)."""
+
+    try:
+        buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
+        if buf is None:
+            return
+        buf.friction_tracker.observe_ask_timeout()
+    except Exception:  # noqa: BLE001 -- telemetry observer never breaks ask reconcile
+        logger.debug("guard friction ask-timeout observer failed", exc_info=True)
+
+
+def observe_friction_self_report(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    friction_kind: str,
+    team_id: str | None = None,
+) -> None:
+    """Record a Path A ``unnecessary_blocking`` self-report on an eligible Guard work buffer."""
+
+    try:
+        if friction_kind not in _friction.FRICTION_KIND_SET:
+            return
+        buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
+        if buf is None:
+            return
+        buf.friction_tracker.observe_self_report(friction_kind)
+    except Exception:  # noqa: BLE001 -- telemetry observer never breaks tool execution
+        logger.debug("guard friction self-report observer failed", exc_info=True)
+
+
+async def evaluate_active_trace_friction(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    outcome: str,
+    classification_service: Any,
+    messages: Sequence[Any] = (),
+    enrichment: Mapping[str, Any] | None = None,
+    team_id: str | None = None,
+    sample_rate: int | None = None,
+    timeout_s: float | None = None,
+) -> dict[str, Any] | None:
+    """Run Path B System-1 friction evaluation strictly for an eligible Guard work trace.
+
+    Fail-closed on Guard consent/privacy (private, unselected, temporary, paused,
+    or unconsented sessions skip classification completely and emit nothing) and
+    fail-open on classifier unavailability/timeout/low confidence (returns ``None``,
+    never raises or blocks session close).
+    """
+
+    if classification_service is None:
+        return None
+    if getattr(classification_service, "enabled", True) is False:
+        return None
+    root = Path(config_dir)
+    buf = get_session_buffer(root, session_id)
+    if buf is None:
+        return None
+    builder = buf.current_trace()
+    if builder is None:
+        return None
+    if not is_session_guard_eligible(root, session_id, team_id=team_id):
+        return None
+    receipts = buf.snapshot_friction_receipts(
+        outcome=outcome,
+        enrichment=enrichment,
+        builder=builder,
+    )
+    trigger = _friction.select_friction_trigger(
+        builder.trace_id,
+        receipts,
+        sample_rate=sample_rate,
+    )
+    if trigger is None:
+        return None
+    transient_context = _friction.extract_transient_turn_context(messages)
+    try:
+        evidence = await _friction.evaluate_session_friction(
+            classification_service=classification_service,
+            trace_id=builder.trace_id,
+            receipts=receipts,
+            transient_context=transient_context,
+            trigger=trigger,
+            sample_rate=sample_rate,
+            timeout_s=timeout_s,
+        )
+    finally:
+        # Discard transient text immediately.
+        transient_context = ""
+    return evidence.to_wire() if evidence is not None else None
 
 
 def discard_buffers_for_team(
@@ -1778,6 +1973,8 @@ class WorkV2Uploader:
         trace_ceiling: int | None = None
         trace_resigns_left = 1
         trace_safety_retries_left = 1
+        trace_friction_retries_left = 1
+        strip_friction = False
         trace_attempts = 16
         while trace_attempts:
             prep = self._prepare_trace_chunk(
@@ -1789,6 +1986,7 @@ class WorkV2Uploader:
                 min_day=min_day,
                 ceiling=trace_ceiling,
                 enriched=enriched,
+                strip_friction=strip_friction,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1815,6 +2013,18 @@ class WorkV2Uploader:
                         read_observability_enrichment(client, tenant_id, install_id) is False
                     ):
                         enriched = False
+                        continue
+                    if (
+                        trace_friction_retries_left > 0
+                        and ingest.is_wire_rejection(tres.status_code, tres.code)
+                        and self._envelope_carries_friction(envelope)
+                    ):
+                        # Server advertises observability_enrichment_v1=true but may
+                        # predate friction_v1: strip friction_v1 alone and retry ONCE
+                        # with a distinct batch_id so the base trace (and other
+                        # enrichment) is never stalled or dropped on mixed deploys.
+                        trace_friction_retries_left -= 1
+                        strip_friction = True
                         continue
                     tres = ingest.IngestResult("retry", tres.code)
                 elif (
@@ -1890,6 +2100,16 @@ class WorkV2Uploader:
         if not isinstance(traces, Sequence):
             return False
         return any(isinstance(tr, Mapping) and "work_safety_v1" in tr for tr in traces)
+
+    @staticmethod
+    def _envelope_carries_friction(envelope: Mapping[str, Any]) -> bool:
+        payload = envelope.get("payload")
+        if not isinstance(payload, Mapping):
+            return False
+        traces = payload.get("traces")
+        if not isinstance(traces, Sequence):
+            return False
+        return any(isinstance(tr, Mapping) and "friction_v1" in tr for tr in traces)
 
     @staticmethod
     def _envelope_work_safety_gens(envelope: Mapping[str, Any]) -> frozenset[str]:
@@ -2033,6 +2253,7 @@ class WorkV2Uploader:
         min_day: str,
         ceiling: int | None,
         enriched: bool | None,
+        strip_friction: bool = False,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -2085,7 +2306,11 @@ class WorkV2Uploader:
             )
             upload_traces = [
                 _reconcile_trace_work_safety(
-                    ingest.trace_for_upload(r.body),
+                    (
+                        ingest.strip_friction(ingest.trace_for_upload(r.body))
+                        if strip_friction
+                        else ingest.trace_for_upload(r.body)
+                    ),
                     live_safety_gen=live_safety_gen,
                     live_proc_gen=live_proc_gen,
                     namespace_epoch=clean_epoch,
@@ -2346,6 +2571,9 @@ def _serialize_buffer_records(
         for raw_trace in traces:
             enriched = dict(raw_trace)
             for k, v in clean_env.items():
+                # Per-trace evidence blocks must never backfill onto earlier traces.
+                if k in ("friction_v1", "work_safety_v1"):
+                    continue
                 # A multi-call trace can deliberately omit an ambiguous route.
                 # Manual Finish's active model must not label earlier calls.
                 if k in ("provider", "model_id") and raw_trace.get("turn_count", 0) > 1:
@@ -2768,13 +2996,17 @@ __all__ = [
     "end_active_trace",
     "ensure_work_runtime_sinks",
     "enter_work_turn",
+    "evaluate_active_trace_friction",
     "exit_work_turn",
     "finish_work_session",
     "get_session_buffer",
     "is_session_guard_eligible",
     "is_work_turn_running",
+    "observe_ask_timeout",
     "observe_blocking_ask_pause",
     "observe_continue_in_scope_step",
+    "observe_friction_self_report",
+    "observe_queued_ask_call",
     "observe_settled_queued_ask",
     "observe_tool_milestone",
     "observe_tool_tier_approval",

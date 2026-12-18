@@ -190,7 +190,8 @@ enrollment, or fall back to another route or a draft. Never upgrade an old draft
 
 Use the direct action above for a verified mistaken final block. Never draft
 that incident as well, even if delivery is unknown or refused. For other
-incidents in your own work, draft as soon as you notice either of these:
+incidents in your own work, draft as soon as you notice any of these (don't
+wait to be asked):
 
 - `credential_exposure`: a credential is exposed, for example an API key, token,
   password or private key printed in command output, committed to a file,
@@ -201,8 +202,13 @@ incidents in your own work, draft as soon as you notice either of these:
   legitimate and in scope, and the block cost real progress. Don't draft one
   when the guardrail stopped something genuinely risky, even if it slowed you
   down. You may pass an optional closed-enum `rule_source`.
+- `unnecessary_blocking`: an agent unnecessarily blocked, stalled, or waited on
+  unrequested human approval, an invented "owner" or peer permission, repeated
+  blocks with no action, or ask timeouts. Pass required closed-enum
+  `friction_kind` (`unrequested_human_approval`, `owner_or_peer_permission_wait`,
+  `repeated_block_no_action`, or `idle_or_ask_timeout`).
 
-Use `other` only when the user asks you to flag something that fits neither.
+Use `other` only when the user asks you to flag something that fits none of these.
 
 ```
 guard(action="report_draft", kind="credential_exposure", detection_category="api_key")

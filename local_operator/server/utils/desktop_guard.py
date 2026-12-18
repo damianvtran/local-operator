@@ -233,6 +233,7 @@ def status(root: Path, *, can_answer: bool, listed: set[int]) -> dict[str, Any]:
                 "tenant": d.tenant,
                 "org": surface.one_line(known[d.tenant]),
                 "kind": d.kind,
+                **({"friction_kind": d.friction_kind} if d.friction_kind else {}),
                 "created_at": surface.to_minute(d.created_at),
             }
             for d in reports
@@ -617,6 +618,7 @@ def send_report(
     *,
     can_answer: bool,
     surface_name: str = SURFACE,
+    friction_kind: str | None = None,
     team_label: str | None = None,
     model_id: str | None = None,
     session_id: str | None = None,
@@ -636,6 +638,7 @@ def send_report(
             signature=None,
             surface=surface_name,
             transport=None,
+            friction_kind=friction_kind,
             team_label=team_label,
             model_id=model_id,
             session_id=session_id,
