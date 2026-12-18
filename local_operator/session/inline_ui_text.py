@@ -37,6 +37,9 @@ _SHORT_OPENER = re.compile(r"( {0,3})(`{1,2}|~{1,2})")
 _CATEGORY_TYPES = ("bar", "line", "pie", "histogram")
 _GRID_TYPES = ("table", "spreadsheet", "heatmap")
 _PREFERENCE_KINDS = ("text", "single", "multi")
+# Strict canonical hotkey chord token shape (e.g. "alt+space", "ctrl+shift+k", "f12").
+# Desktop UI runs full native/OS reservation checks via `validateShortcut` before saving.
+_SHORTCUT_CHORD_RE = re.compile(r"^[A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*$")
 # Reject JS Object.prototype and legacy accessor property names as preference
 # field IDs so the desktop renderer (which stores answers on plain objects)
 # cannot suffer prototype collisions or shadow inherited properties.
@@ -99,6 +102,14 @@ def _label(value: object) -> TypeGuard[str]:
 def _short_label(value: object) -> TypeGuard[str]:
     return (
         isinstance(value, str) and _utf16_length(value) <= _MAX_SHORT_TEXT and bool(value.strip())
+    )
+
+
+def _shortcut_chord(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and _utf16_length(value) <= _MAX_SHORT_TEXT
+        and bool(_SHORTCUT_CHORD_RE.fullmatch(value.strip()))
     )
 
 
@@ -406,6 +417,37 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
     return {"payload": payload, "terminal": "\n".join(lines)}
 
 
+def _validate_computer_setup(value: dict[str, Any]) -> _Widget | None:
+    if set(value) - {"type", "title", "description", "suggestedShortcut", "ctaLabel"}:
+        return None
+    if "description" in value and not _text(value["description"]):
+        return None
+    if "suggestedShortcut" in value and not _shortcut_chord(value["suggestedShortcut"]):
+        return None
+    if "ctaLabel" in value and not _short_label(value["ctaLabel"]):
+        return None
+    payload: dict[str, Any] = {
+        "type": "computer_setup",
+        "title": value["title"],
+    }
+    lines = [f"**{_safe(value['title'])}**"]
+    if "description" in value:
+        payload["description"] = value["description"]
+        if value["description"].strip():
+            lines.extend(["", _safe(value["description"])])
+    lines.append("")
+    if "suggestedShortcut" in value:
+        chord = value["suggestedShortcut"].strip().lower()
+        payload["suggestedShortcut"] = chord
+        # `chord` already passed `_SHORTCUT_CHORD_RE` (pure ASCII alnum + `+`);
+        # never HTML-escape inside a Markdown code span or `+` renders literally as `&#43;`.
+        lines.append(f"- Suggested shortcut: `{chord}`")
+    if "ctaLabel" in value:
+        payload["ctaLabel"] = value["ctaLabel"]
+    lines.append("- Desktop: Settings → Keyboard shortcuts → Local Operator Computer")
+    return {"payload": payload, "terminal": "\n".join(lines)}
+
+
 def _validate_widget(value: object) -> _Widget | None:
     if not isinstance(value, dict) or not _label(value.get("title")):
         return None
@@ -414,6 +456,8 @@ def _validate_widget(value: object) -> _Widget | None:
         return _validate_actions(value)
     if kind == "preferences":
         return _validate_preferences(value)
+    if kind == "computer_setup":
+        return _validate_computer_setup(value)
     if kind in (*_CATEGORY_TYPES, "heatmap", "series") and "unit" in value:
         if not _text(value["unit"]):
             return None

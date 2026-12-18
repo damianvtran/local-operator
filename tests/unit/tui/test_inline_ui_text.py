@@ -116,6 +116,10 @@ def test_wide_layout_and_percent_keep_exact_data_at_60_columns() -> None:
             "series", mode="percent", labels=["A"], series=[{"label": "No share", "values": [0]}]
         ),
         _widget("series", mode="dual", labels=["A"], series=[{"label": "One axis", "values": [1]}]),
+        _widget("computer_setup", extra="nope"),
+        _widget("computer_setup", suggestedShortcut="not a chord!"),
+        _widget("computer_setup", ctaLabel="   "),
+        _widget("computer_setup", ctaLabel="x" * 65),
     ],
 )
 def test_invalid_fences_are_hidden_with_prose_retained(fence) -> None:
@@ -373,6 +377,47 @@ async def test_busy_composer_queue_keeps_inline_ui_opt_in() -> None:
         (queued,) = session.queued_steering()
         assert queued.provider_payload[INPUT_SURFACE_KEY] == "tui"
         assert queued._inline_ui_viewer_capable is True
+
+
+def test_computer_setup_widget_projects_and_renders_terminal_fallback() -> None:
+    from local_operator.session.inline_ui_text import INLINE_UI_V1, project_inline_ui
+
+    source = (
+        "Press Option+Space once enabled.\n\n"
+        + _widget(
+            "computer_setup",
+            title="Enable Local Operator Computer",
+            description="Turn on the global shortcut to summon or dismiss it.",
+            suggestedShortcut="Alt+Space",
+            ctaLabel="Enable",
+        )
+        + "\n"
+    )
+    projected = project_inline_ui(
+        source,
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1}),
+    )
+    assert projected["text"] == "Press Option+Space once enabled.\n\n\n"
+    widgets = projected["inline_ui"]["widgets"]
+    assert len(widgets) == 1
+    assert widgets[0]["payload"] == {
+        "type": "computer_setup",
+        "title": "Enable Local Operator Computer",
+        "description": "Turn on the global shortcut to summon or dismiss it.",
+        "suggestedShortcut": "alt+space",
+        "ctaLabel": "Enable",
+    }
+
+    replies: list[dict[str, object]] = []
+    visible = terminal_inline_ui(source, streaming=False, replies=replies)
+    assert replies == []
+    text = flatten(_markdown(visible), 80).plain
+    assert "Enable Local Operator Computer" in text
+    assert "alt+space" in text
+    assert "Settings → Keyboard shortcuts → Local Operator Computer" in text
+    assert "lop-ui" not in visible
 
 
 @pytest.mark.asyncio

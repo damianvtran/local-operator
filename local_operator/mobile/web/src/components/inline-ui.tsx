@@ -1,6 +1,7 @@
-import { useId, useMemo } from "react";
+import { useId, useMemo, useState } from "react";
 import { checklistMarkers, type ChecklistMarker } from "../checklist";
-import type { AssistantPart, InlineUi } from "../inline-ui-parts";
+import type { AssistantPart, ComputerSetupCard, InlineUi } from "../inline-ui-parts";
+import { messageRuntime } from "../store";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
 import { Markdown } from "./markdown";
 import { ReplyPanel, replyKey } from "./inline-replies";
@@ -50,6 +51,42 @@ function Preview({ title, columns, rows }: {
 	);
 }
 
+/** Desktop-only Local Operator Computer setup notice on mobile web. */
+function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
+	const titleId = useId();
+	const [collapsed, setCollapsed] = useState(false);
+	return (
+		<section
+			data-inline-card="computer_setup"
+			aria-labelledby={titleId}
+			className="flex min-w-0 flex-col gap-1.5 rounded-md border border-hairline px-2.5 pb-2.5 text-start text-body-sm wrap-anywhere text-ink"
+		>
+			<button
+				type="button"
+				className="flex min-h-11 items-center gap-2 text-start focus-visible:outline-accent"
+				aria-expanded={!collapsed}
+				onClick={() => setCollapsed(!collapsed)}
+			>
+				<bdi id={titleId} className="min-w-0 flex-1 text-body font-medium">{value.title}</bdi>
+				<span aria-hidden className="text-ink-muted">{collapsed ? "▾" : "▴"}</span>
+			</button>
+			{!collapsed && (
+				<>
+					{value.description && <bdi className="text-ink-muted">{value.description}</bdi>}
+					<div className="flex flex-wrap items-center gap-2 text-meta text-ink-muted">
+						{value.suggestedShortcut && (
+							<kbd className="rounded-xs border border-hairline px-1.5 py-0.5 font-mono text-ink">
+								{value.suggestedShortcut}
+							</kbd>
+						)}
+						<span>{messageRuntime.t("relay.composer.inline_reply.desktop")}</span>
+					</div>
+				</>
+			)}
+		</section>
+	);
+}
+
 function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: string; slot: number }) {
 	const { title } = value;
 	switch (value.type) {
@@ -58,6 +95,8 @@ function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: strin
 			const source = replyKey(rowId, slot, value);
 			return <ReplyPanel key={source} source={source} card={value} />;
 		}
+		case "computer_setup":
+			return <ComputerSetupNotice value={value} />;
 		// Charts render through the interactive chart block (inline-chart spec):
 		// hover/tap/keyboard give each mark's exact value and the full value
 		// grid sits behind the collapsed "Chart data" disclosure.

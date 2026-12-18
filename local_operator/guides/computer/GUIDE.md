@@ -1,13 +1,49 @@
 ---
 name: computer
-description: Drive native desktop apps via Local Operator Computer (AX-first, verified batches, leases, workers).
+description: Summon, enable, configure shortcuts for, and drive native desktop apps via Local Operator Computer (hotkeys, inline setup card, AX-first automation, leases, workers).
 ---
 
-# Computer: drive native desktop apps safely and fast
+# Computer: summon, enable, and drive native desktop apps safely and fast
 
-Read this guide before using the `computer` tool for native desktop automation,
-when an OS permission is missing, or when coordinating a background
-`ComputerUseWorker`.
+Read this guide when the user asks how to pop up, toggle, enable, or change the
+shortcut for Local Operator Computer, before using the `computer` tool for
+native desktop automation, when an OS permission is missing, or when
+coordinating a background `ComputerUseWorker`.
+
+## Quick lookup: summoning, toggling & enabling Local Operator Computer
+
+- **Default global summon/toggle shortcut:** **`⌥Space`** (`Option + Space`,
+  stored as `alt+space`) on macOS; **`Ctrl+Space`** (`ctrl+space`) on Windows
+  and Linux.
+- **Opt-in by default:** Fresh installs start with the global shortcut disabled
+  so Local Operator never steals `⌥Space` / `Ctrl+Space` without asking. The
+  desktop companion saves shortcut state in
+  `<config_dir>/run/computer-use/computer-shortcut.json` (`enabled`, `value`).
+- **How to dismiss / toggle off:** Press the **same summon shortcut** again
+  while the floating pill is open to dismiss it (closing active voice capture
+  immediately). Pressing **`Esc`** also dismisses the pill.
+- **Emergency stop (during desktop control):** **`⌘.`** on macOS (`Ctrl+.`
+  where supported) immediately stops active control and releases leases.
+- **Open without a shortcut (Desktop app):** Menu bar **View → Local Operator
+  Computer → Open**.
+- **Settings paths (Desktop app):** **Settings → Keyboard shortcuts → Local
+  Operator Computer** (enable/disable and record hotkey) and **Settings →
+  Computer** (OS permissions and optional blocked apps).
+- **Don't confuse with Mini View (Quick Send):** Mini View uses its own
+  separate shortcut (`⌘⌥⇧Space`, `keymap.quick_send`).
+- **Best way to help the user enable or rebind it (inline UI):** When inline UI
+  is available on the turn, prefer emitting a standalone `lop-ui`
+  `computer_setup` card (see `guide://inline-ui`) alongside a brief prose
+  summary instead of making the user navigate to Settings. The card lets the
+  user enable Local Operator Computer, record or customize their summon hotkey,
+  open it, or dismiss the card right in chat:
+
+  ```lop-ui
+  {"type":"computer_setup","title":"Enable Local Operator Computer","description":"Turn on the global shortcut to summon or dismiss the floating command bar from anywhere.","suggestedShortcut":"alt+space","ctaLabel":"Enable"}
+  ```
+
+  (Use `"ctrl+space"` on Windows/Linux, or omit `suggestedShortcut` to use the
+  platform default automatically.)
 
 ## Choose the right tool first
 

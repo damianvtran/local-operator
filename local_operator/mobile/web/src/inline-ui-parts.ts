@@ -45,8 +45,16 @@ export type ReplyCard = { title: string; description?: string } & (
 	| { type: "actions"; items: ReplyAction[] }
 	| { type: "preferences"; fields: ReplyField[]; submitLabel?: string }
 );
+export type ComputerSetupCard = {
+	type: "computer_setup";
+	title: string;
+	description?: string;
+	suggestedShortcut?: string;
+	ctaLabel?: string;
+};
 export type InlineUi =
 	| ReplyCard
+	| ComputerSetupCard
 	| CategoryChart
 	| Scatter
 	| Table
@@ -76,6 +84,26 @@ const desktopTargets = new Set([
 ]);
 const closed = (obj: Record<string, unknown>, keys: string[]) => Object.keys(obj).every(key => keys.includes(key));
 const shortLabel = (value: unknown): value is string => isLabel(value) && value.length <= 64;
+const shortcutChord = (value: unknown): value is string =>
+	shortLabel(value) && /^[A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*$/.test(value.trim());
+
+function decodeComputerSetup(card: Record<string, unknown>): ComputerSetupCard | null {
+	const { title, description, suggestedShortcut, ctaLabel } = card;
+	if (
+		!closed(card, ["type", "title", "description", "suggestedShortcut", "ctaLabel"]) ||
+		!isLabel(title) ||
+		("description" in card && !isText(description)) ||
+		("suggestedShortcut" in card && !shortcutChord(suggestedShortcut)) ||
+		("ctaLabel" in card && !shortLabel(ctaLabel))
+	) return null;
+	return {
+		type: "computer_setup",
+		title,
+		...(isText(description) && { description }),
+		...(typeof suggestedShortcut === "string" && { suggestedShortcut: suggestedShortcut.trim().toLowerCase() }),
+		...(shortLabel(ctaLabel) && { ctaLabel }),
+	};
+}
 
 function isAction(value: unknown): value is ReplyAction {
 	const item = record(value);
@@ -138,6 +166,7 @@ function decodePayload(value: unknown): InlineUi | null {
 		record;
 	if (type === "series") return decodeInlineSeries(record);
 	if (type === "actions" || type === "preferences") return decodeReply(record);
+	if (type === "computer_setup") return decodeComputerSetup(record);
 	if (!isLabel(title)) return null;
 	if (
 		type === "bar" ||
@@ -257,7 +286,7 @@ function readOverlay(value: unknown): AssistantPart[] | undefined {
 		if (!payload) return;
 		// A well-formed but unsafe reply must not suppress sibling charts or
 		// split a Markdown run. Still validate every placement in wire order.
-		if ((payload.type === "actions" || payload.type === "preferences") && !plainReply(payload)) continue;
+		if ((payload.type === "actions" || payload.type === "preferences" || payload.type === "computer_setup") && !plainReply(payload)) continue;
 		if (offset > cursor) parts.push({ kind: "markdown", text: text.slice(cursor, offset) });
 		parts.push({ kind: "ui", value: payload });
 		cursor = offset;
