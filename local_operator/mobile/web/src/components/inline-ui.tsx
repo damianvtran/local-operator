@@ -72,10 +72,15 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 			</button>
 			{!collapsed && (
 				<>
-					{value.description && <bdi className="text-ink-muted">{value.description}</bdi>}
+					{value.description?.trim() && (
+						<bdi className="text-ink-muted">{value.description.trim()}</bdi>
+					)}
 					<div className="flex flex-wrap items-center gap-2 text-meta text-ink-muted">
 						{value.suggestedShortcut && (
-							<kbd className="rounded-xs border border-hairline px-1.5 py-0.5 font-mono text-ink">
+							<kbd
+								dir="ltr"
+								className="rounded-xs border border-hairline px-1.5 py-0.5 font-mono text-ink"
+							>
 								{value.suggestedShortcut}
 							</kbd>
 						)}

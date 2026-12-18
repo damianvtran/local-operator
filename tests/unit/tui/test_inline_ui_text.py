@@ -400,7 +400,9 @@ def test_computer_setup_widget_projects_and_renders_terminal_fallback() -> None:
         capabilities=frozenset({INLINE_UI_V1}),
     )
     assert projected["text"] == "Press Option+Space once enabled.\n\n\n"
-    widgets = projected["inline_ui"]["widgets"]
+    envelope = projected.get("inline_ui")
+    assert envelope is not None
+    widgets = envelope["widgets"]
     assert len(widgets) == 1
     assert widgets[0]["payload"] == {
         "type": "computer_setup",
@@ -409,6 +411,24 @@ def test_computer_setup_widget_projects_and_renders_terminal_fallback() -> None:
         "suggestedShortcut": "alt+space",
         "ctaLabel": "Enable",
     }
+
+    for bad in (
+        '{"type":"computer_setup","title":"Enable","extra":1}',
+        '{"type":"computer_setup","title":"Enable","suggestedShortcut":"bad chord!"}',
+        '{"type":"computer_setup","title":"Enable","ctaLabel":""}',
+        '{"type":"computer_setup","title":true}',
+        '{"type":"computer_setup","title":"Enable","description":null}',
+        '{"type":"computer_setup","title":"Enable","ctaLabel":"' + ("🌐" * 33) + '"}',
+        '{"type":"computer_setup","title":"' + ("🌐" * 129) + '"}',
+        '{"type":"computer_setup","title":"Enable","suggestedShortcut":"alt+\\u202espace"}',
+    ):
+        bad_proj = project_inline_ui(
+            f"```lop-ui\n{bad}\n```\n",
+            streaming=False,
+            source_version=1,
+            capabilities=frozenset({INLINE_UI_V1}),
+        )
+        assert bad_proj.get("inline_ui") is None
 
     replies: list[dict[str, object]] = []
     visible = terminal_inline_ui(source, streaming=False, replies=replies)

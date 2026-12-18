@@ -507,6 +507,18 @@ describe("live session inline UI negotiation", () => {
 		render(transcript("Legacy prose", undefined, overlay([{ offset: 0, payload: { ...valid, extra: true } }])));
 		expect(screen.queryByText("Enable Local Operator Computer")).toBeNull();
 		expect(screen.getByText("Legacy prose")).toBeTruthy();
+		cleanup();
+		for (const invalid of [
+			{ ...valid, suggestedShortcut: "alt+\u202espace" },
+			{ ...valid, ctaLabel: "🌐".repeat(33) },
+			{ ...valid, title: "🌐".repeat(129) },
+			{ ...valid, description: null },
+		]) {
+			render(transcript("Legacy prose", undefined, overlay([{ offset: 0, payload: invalid }])));
+			expect(screen.queryByText(/Enable/)).toBeNull();
+			expect(screen.getByText("Legacy prose")).toBeTruthy();
+			cleanup();
+		}
 	});
 
 	it("negotiates older pages without replacing or reviving the live overlay", async () => {
