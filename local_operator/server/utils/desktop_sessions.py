@@ -181,6 +181,7 @@ from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
+    DESKTOP_SHAPE_KEY,
     read_desktop_purpose,
     session_activity,
 )
@@ -1339,6 +1340,7 @@ def write_desktop_marker(
     *,
     model: dict[str, Any] | None = None,
     purpose: str | None = None,
+    shape: str | None = None,
 ) -> None:
     """Write the desktop draft marker in the session directory ``path``.
 
@@ -1384,6 +1386,11 @@ def write_desktop_marker(
         # a successor daemon, is shaped identically without anyone having to
         # remember to pass a flag.
         payload[DESKTOP_PURPOSE_KEY] = purpose
+    if shape is not None:
+        # Additive and independent of purpose: omitting shape retains the exact
+        # ordinary-session document, while Computer's ensure route can publish
+        # its copilot shape without claiming the agent-config origin semantics.
+        payload[DESKTOP_SHAPE_KEY] = shape
     # ATOMIC, and the mode is applied BEFORE publication (review R2). The old
     # ``write_text`` then ``chmod`` truncated the authoritative file in place,
     # so a failure between the two left a world-readable marker and a crash

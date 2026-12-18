@@ -88,6 +88,8 @@ from local_operator.server.routes.desktop_sessions import (
 from local_operator.server.routes.desktop_sessions import host as desktop_host
 from local_operator.server.routes.desktop_sessions import receipts as desktop_receipts
 from local_operator.server.routes.desktop_sessions import reply as desktop_reply
+from local_operator.server.utils.desktop_sessions import write_desktop_marker
+from local_operator.session.retention import COMPUTER_SHAPE, DESKTOP_SHAPE_KEY
 from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable
 
 logger = logging.getLogger("local_operator.server.routes.desktop_computer")
@@ -241,6 +243,40 @@ def _create_body(record: session_registry.SessionRecord) -> CreateSession:
         raise session_registry.SessionRegistryError("computer_session_registry_corrupt") from None
 
 
+def _ensure_computer_shape(root: Path, session_id: str, *, repair: bool) -> None:
+    """Validate Computer's additive shape, repairing only when explicitly allowed.
+
+    Only a strict, otherwise ordinary marker with no shape is repairable. A
+    foreign shape, hidden purpose, or unknown future field fails closed rather
+    than being rewritten. With ``repair=False`` this entire path is read-only.
+    """
+
+    payload = session_registry.read_session_marker(root, session_id)
+    if payload is None:
+        return
+    known_fields = {"version", "cwd", "model", DESKTOP_SHAPE_KEY}
+    if set(payload) - known_fields:
+        raise session_registry.SessionRegistryError("computer_session_marker_shape")
+    if payload.get(DESKTOP_SHAPE_KEY) == COMPUTER_SHAPE:
+        return
+    if not repair or DESKTOP_SHAPE_KEY in payload:
+        raise session_registry.SessionRegistryError("computer_session_marker_shape")
+    try:
+        write_desktop_marker(
+            root / "sessions" / session_id,
+            Path(payload["cwd"]),
+            model=payload.get("model"),
+            shape=COMPUTER_SHAPE,
+        )
+    except OSError:
+        raise session_registry.SessionRegistryError(
+            "computer_session_marker_unavailable", status=503, retryable=True
+        ) from None
+    verified = session_registry.read_session_marker(root, session_id)
+    if verified is None or verified.get(DESKTOP_SHAPE_KEY) != COMPUTER_SHAPE:
+        raise session_registry.SessionRegistryError("computer_session_marker_shape")
+
+
 async def _after_create_failure(
     root: Path,
     store: Any,
@@ -279,11 +315,16 @@ async def _ensure_locked(
             await asyncio.to_thread(session_registry.write_record, root, record)
 
         if record.session_id is not None:
+            # This branch is reachable only for create=true. Repair a legacy
+            # dedicated record idempotently, then apply the same strict read as
+            # a probe; revision, request id and receipt generation do not move.
+            await asyncio.to_thread(_ensure_computer_shape, root, record.session_id, repair=True)
             state = await asyncio.to_thread(
                 session_registry.classify_session,
                 root,
                 record.session_id,
                 pool.session_id_servable,
+                expected_shape=COMPUTER_SHAPE,
             )
             if state == "valid":
                 # Valid record reuse ignores all new cwd/model hints and is not
@@ -318,6 +359,9 @@ async def _ensure_locked(
         if not isinstance(session_id, str) or type(replayed) is not bool:
             raise session_registry.SessionRegistryError("computer_session_owner_unknown")
 
+        # Publish and read back the dedicated shape after either a real create
+        # or a finished-receipt replay, BEFORE the id becomes durable/usable.
+        await asyncio.to_thread(_ensure_computer_shape, root, session_id, repair=True)
         # Persist only the id returned by the real create (including its finished
         # receipt replay), then independently prove marker + pool servability.
         updated = replace(record, session_id=session_id)
@@ -330,6 +374,7 @@ async def _ensure_locked(
             root,
             record.session_id,
             pool.session_id_servable,
+            expected_shape=COMPUTER_SHAPE,
         )
         if state == "valid":
             return _session_answer(
@@ -372,11 +417,15 @@ async def ensure_computer_session(
             if record.session_id is None:
                 raise session_registry.SessionRegistryError("computer_session_indeterminate")
             pool = _pool_for(root, request)
+            # A probe validates with repair=False: a legacy/missing/foreign
+            # shape or hidden purpose fails closed without a writer call.
+            await asyncio.to_thread(_ensure_computer_shape, root, record.session_id, repair=False)
             state = await asyncio.to_thread(
                 session_registry.classify_session,
                 root,
                 record.session_id,
                 pool.session_id_servable,
+                expected_shape=COMPUTER_SHAPE,
             )
             return _session_answer(
                 root,

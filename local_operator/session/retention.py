@@ -209,6 +209,12 @@ DESKTOP_MARKER_NAME = "desktop.json"
 #: marker's other readers take the keys they know.
 DESKTOP_PURPOSE_KEY = "purpose"
 
+#: Additive session-shape key, independent of ``purpose`` and its hidden
+#: agent-config origin semantics. Absent means an ordinary session and preserves
+#: the marker bytes and behavior of every older writer.
+DESKTOP_SHAPE_KEY = "shape"
+COMPUTER_SHAPE = "computer"
+
 #: The ``purpose`` value for a CONFIGURATION RUN: the supervised session the
 #: Agents/Teams page starts to author agents and teams by conversation.
 #:
@@ -249,6 +255,28 @@ def read_desktop_purpose(session_dir: Path) -> str:
     if not isinstance(payload, dict):
         return ""
     value = payload.get(DESKTOP_PURPOSE_KEY)
+    return value if isinstance(value, str) else ""
+
+
+def read_desktop_shape(session_dir: Path) -> str:
+    """The additive desktop ``shape``, or ``""`` when absent or unusable.
+
+    This is the runtime-child reader for the same lean reason as
+    :func:`read_desktop_purpose`: the session factory must not import the server
+    package. It is deliberately independent of purpose/origin: Computer's
+    copilot shape must never stamp or infer the hidden agent-config origin.
+    """
+    try:
+        raw = (session_dir / DESKTOP_MARKER_NAME).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    value = payload.get(DESKTOP_SHAPE_KEY)
     return value if isinstance(value, str) else ""
 
 

@@ -488,16 +488,12 @@ def assert_lock_held(lock: WakeWriteLock) -> None:
         raise SessionRegistryError(code, status=503, retryable=True)
 
 
-def classify_session(
-    root: Path | str,
-    session_id: str,
-    servable: Callable[[str], bool],
-) -> Literal["valid", "deleted"]:
-    """Return ``valid`` only for a strict marker the real pool can still serve.
+def read_session_marker(root: Path | str, session_id: str) -> dict[str, Any] | None:
+    """Strictly read one session marker; ``None`` only for proven deletion.
 
-    A missing session directory is definitive deletion.  An extant directory
-    with a missing/corrupt/future/symlinked marker is not deletion and therefore
-    can never authorize a replacement create.
+    The caller separately checks pool servability and any dedicated shape. An
+    extant directory with a missing, corrupt, future or symlinked marker always
+    refuses; it never becomes permission to repair or replace the conversation.
     """
 
     _validate_session_id(session_id)
@@ -506,10 +502,10 @@ def classify_session(
     _directory(root_path, code)
     sessions = root_path / "sessions"
     if _directory(sessions, code, missing_ok=True) is None:
-        return "deleted"
+        return None
     session_dir = sessions / session_id
     if _directory(session_dir, code, missing_ok=True) is None:
-        return "deleted"
+        return None
     marker = session_dir / "desktop.json"
     published = _file(marker, code, missing_ok=True)
     if published is None:
@@ -526,6 +522,30 @@ def classify_session(
         if not isinstance(payload["model"], dict):
             raise SessionRegistryError(code)
         _normalize_model(payload["model"], code=code)
+    return payload
+
+
+def classify_session(
+    root: Path | str,
+    session_id: str,
+    servable: Callable[[str], bool],
+    *,
+    expected_shape: str | None = None,
+) -> Literal["valid", "deleted"]:
+    """Return ``valid`` only for a strict marker the real pool can still serve.
+
+    A missing session directory is definitive deletion.  An extant directory
+    with a missing/corrupt/future/symlinked marker is not deletion and therefore
+    can never authorize a replacement create. ``expected_shape`` is additive:
+    existing callers retain the ordinary marker contract, while Computer's
+    ensure route can fail closed on a missing or foreign dedicated shape.
+    """
+
+    payload = read_session_marker(root, session_id)
+    if payload is None:
+        return "deleted"
+    if expected_shape is not None and payload.get("shape") != expected_shape:
+        raise SessionRegistryError("computer_session_marker_shape")
     try:
         still_servable = servable(session_id)
     except Exception:
@@ -549,6 +569,7 @@ __all__ = [
     "make_lock",
     "new_record",
     "read_record",
+    "read_session_marker",
     "record_path",
     "registry_dir",
     "root_key",

@@ -1422,6 +1422,7 @@ def build_system_blocks(
     has_deferred_mcps: bool | None = None,
     include_absence_notes: bool | None = None,
     coordinator: bool = False,
+    run_brief_tag: str = "configuration-run",
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1821,14 +1822,13 @@ def build_system_blocks(
         # roster on the task, not in the system's team_brief.
         tail = f"{tail}\n\n<coordination>\n{_COORDINATION}\n</coordination>"
     if run_brief.strip():
-        # A configuration run's server-owned remit, LAST in the tail: it is the
-        # narrowest statement here ("this session may edit these registries and
-        # nothing else") and the one the model must not read as superseded by a
-        # profile or a team brief layered above it. Its own element rather than
-        # folding into `<agent>` because the two have different authors — see
-        # ``session.goal.GoalState.run_brief`` — and a reader must be able to
-        # tell the operator's persona from the harness's boundary.
-        tail = f"{tail}\n\n<configuration-run>\n{run_brief.strip()}\n</configuration-run>"
+        # A special run's server-owned remit, LAST in the tail: the model must
+        # not read it as superseded by a profile or team brief layered above it.
+        # The default tag preserves every configuration-run byte; Computer uses
+        # its own element so neither shape claims the other's semantics.
+        if run_brief_tag not in {"configuration-run", "computer-copilot"}:
+            raise ValueError(f"unsupported run brief tag: {run_brief_tag!r}")
+        tail = f"{tail}\n\n<{run_brief_tag}>\n{run_brief.strip()}\n</{run_brief_tag}>"
     if renamed_to.strip():
         # A mid-session rename (see the docstring): tail, not head, so the
         # persisted prefix and its cache survive. Placed after the run brief
@@ -2007,6 +2007,7 @@ _TAIL_SECTION_MARKERS: tuple[tuple[str, str], ...] = (
     ("agent", "<agent>"),
     ("coordination", "<coordination>"),
     ("run", "<configuration-run>"),
+    ("computer_run", "<computer-copilot>"),
     # The chief of staff's mid-session rename (``build_system_blocks``
     # ``renamed_to``). Its own section so a rename journals as one small
     # record. Added 2026-11: no record predating it contains the marker at a
@@ -2086,6 +2087,7 @@ STATE_SECTION_HEADINGS: dict[str, str] = {
     "agent": "Agent",
     "coordination": "Coordination",
     "run": "Configuration run",
+    "computer_run": "Computer copilot",
     "identity": "Your name",
     "interactivity": "Interactivity",
     "open_asks": "Open asks",

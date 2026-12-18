@@ -145,6 +145,7 @@ async def test_first_create_then_typed_voice_style_reuse_preserves_identity_and_
         original_marker = json.loads(marker.read_text(encoding="utf-8"))
         assert original_marker["cwd"] == str(first_cwd.resolve())
         assert original_marker["model"]["model_id"] == "deepseek-flash"
+        assert original_marker["shape"] == "computer"
         assert len(session_dirs(isolated_root)) == 1
 
         # New typed/voice hints, even semantically invalid ones, are not admissions
@@ -215,6 +216,125 @@ async def test_valid_probe_after_restart_is_read_only(isolated_root: Path, regis
 
 
 @pytest.mark.asyncio()
+async def test_legacy_shape_probe_fails_closed_without_writes_and_create_repairs_once(
+    isolated_root: Path, registry
+) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        marker = isolated_root / "sessions" / created["session_id"] / "desktop.json"
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        payload.pop("shape", None)
+        marker.write_text(json.dumps(payload), encoding="utf-8")
+
+    def file_snapshot() -> dict[str, bytes]:
+        return {
+            str(path.relative_to(isolated_root)): path.read_bytes()
+            for path in isolated_root.rglob("*")
+            if path.is_file()
+        }
+
+    async with running_app(isolated_root) as (_app, client):
+        before = file_snapshot()
+        probe = await client.post(ROUTE, json={"binding": "default", "create": False})
+        assert probe.status_code == 409, probe.text
+        assert probe.json()["detail"]["code"] == "computer_session_marker_shape"
+        assert file_snapshot() == before
+
+        repaired = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert repaired == {
+            "session_id": created["session_id"],
+            "binding": "default",
+            "root_key": registry.root_key(isolated_root),
+            "revision": created["revision"],
+            "created": False,
+            "replayed": False,
+        }
+        assert json.loads(marker.read_text(encoding="utf-8"))["shape"] == "computer"
+        once = file_snapshot()
+        repeated = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert repeated == repaired
+        assert file_snapshot() == once
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [
+        ("null", "computer_session_marker_shape"),
+        ("malformed", "computer_session_marker_corrupt"),
+        ("purpose", "computer_session_marker_shape"),
+    ],
+)
+async def test_unreadable_shape_probe_fails_closed_without_writes(
+    isolated_root: Path, mutation: str, code: str
+) -> None:
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        marker = isolated_root / "sessions" / created["session_id"] / "desktop.json"
+        if mutation == "malformed":
+            marker.write_text("{not json", encoding="utf-8")
+        else:
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            if mutation == "purpose":
+                payload["purpose"] = "agents-config"
+            else:
+                payload["shape"] = None
+            marker.write_text(json.dumps(payload), encoding="utf-8")
+
+    def snapshot() -> dict[str, bytes]:
+        return {
+            str(path.relative_to(isolated_root)): path.read_bytes()
+            for path in isolated_root.rglob("*")
+            if path.is_file()
+        }
+
+    async with running_app(isolated_root) as (_app, client):
+        before = snapshot()
+        probe = await client.post(ROUTE, json={"binding": "default", "create": False})
+        assert probe.status_code == 409, probe.text
+        assert probe.json()["detail"]["code"] == code
+        assert snapshot() == before
+
+
+@pytest.mark.asyncio()
+async def test_shape_is_published_before_the_session_id_record_is_written(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch, registry
+) -> None:
+    real_write = registry.write_record
+
+    def checked_write(root, record, *, replace=None):
+        if record.session_id is not None:
+            marker = root / "sessions" / record.session_id / "desktop.json"
+            assert json.loads(marker.read_text(encoding="utf-8"))["shape"] == "computer"
+        return real_write(root, record, replace=replace)
+
+    monkeypatch.setattr(registry, "write_record", checked_write)
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+        assert created["created"] is True
+
+
+@pytest.mark.asyncio()
 async def test_omitted_cwd_defaults_to_isolated_home(isolated_root: Path) -> None:
     async with running_app(isolated_root) as (_app, client):
         created = result(await client.post(ROUTE, json={"binding": "default", "create": True}))
@@ -249,6 +369,10 @@ async def test_finished_receipt_recovers_same_id_after_restart_before_registry_p
     persisted = registry.read_record(isolated_root, "default")
     assert persisted is not None and persisted.session_id is None
     monkeypatch.setattr(registry, "write_record", real_write)
+    marker = isolated_root / "sessions" / session_id / "desktop.json"
+    legacy_marker = json.loads(marker.read_text(encoding="utf-8"))
+    legacy_marker.pop("shape", None)
+    marker.write_text(json.dumps(legacy_marker), encoding="utf-8")
 
     async with running_app(isolated_root) as (_app, client):
         replayed = result(
@@ -276,6 +400,7 @@ async def test_finished_receipt_recovers_same_id_after_restart_before_registry_p
             persisted.revision,
         )
         assert [path.name for path in session_dirs(isolated_root)] == [session_id]
+        assert json.loads(marker.read_text(encoding="utf-8"))["shape"] == "computer"
 
 
 @pytest.mark.asyncio()
@@ -428,6 +553,8 @@ async def test_confirmed_deletion_allows_one_converged_replacement(
         "marker-corrupt",
         "marker-future",
         "marker-model-null",
+        "marker-shape-foreign",
+        "marker-purpose",
         "marker-symlink",
         "session-symlink",
         "unknown-owner",
@@ -467,6 +594,14 @@ async def test_unknown_or_corrupt_state_fails_closed_without_replacement(
         elif kind == "marker-model-null":
             payload = json.loads(marker.read_text(encoding="utf-8"))
             payload["model"] = None
+            marker.write_text(json.dumps(payload), encoding="utf-8")
+        elif kind == "marker-shape-foreign":
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            payload["shape"] = "foreign"
+            marker.write_text(json.dumps(payload), encoding="utf-8")
+        elif kind == "marker-purpose":
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            payload["purpose"] = "agents-config"
             marker.write_text(json.dumps(payload), encoding="utf-8")
         elif kind == "marker-symlink":
             backup = session_dir / "marker-backup"
@@ -727,3 +862,168 @@ def test_cross_process_ensure_converges_through_real_store_and_lock(
     assert {payload["root_key"] for payload in results} == {registry.root_key(isolated_root)}
     assert sum(payload["created"] for payload in results) == 1
     assert len(session_dirs(isolated_root)) == 1
+
+
+@pytest.mark.asyncio()
+async def test_ensure_marker_runtime_boot_supports_direct_worker_and_multistep_turns(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ensure -> marker -> owned runtime, with only provider I/O scripted."""
+
+    from local_operator.analytics.recorder import reset_recorder_for_test
+    from local_operator.analytics.store import AnalyticsStore
+    from local_operator.harness.types import (
+        ChatRequest,
+        Message,
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+    )
+    from local_operator.session.runtime.serving import spawn_owned_session
+    from local_operator.session_factory import COMPUTER_COPILOT_PREAMBLE
+    from tests.computer_use.conftest import MockComputerHostServer
+    from tests.e2e.harness import last_user_text
+
+    async with running_app(isolated_root) as (_app, client):
+        created = result(
+            await client.post(
+                ROUTE, json={"binding": "default", "create": True, "cwd": str(isolated_root)}
+            )
+        )
+    session_id = created["session_id"]
+    marker = isolated_root / "sessions" / session_id / "desktop.json"
+    assert json.loads(marker.read_text(encoding="utf-8"))["shape"] == "computer"
+
+    reset_recorder_for_test(AnalyticsStore(isolated_root / "analytics.db"))
+    host = MockComputerHostServer(isolated_root)
+    handle: Any = None
+    parent_requests: list[ChatRequest] = []
+    child_requests: list[ChatRequest] = []
+    worker_answered = asyncio.Event()
+    parent_calls = 0
+
+    async def scripted(request: ChatRequest, signal: Any):
+        nonlocal parent_calls
+        del signal
+        names = {tool.name for tool in request.tools}
+        if names == {"computer", "send"}:
+            child_requests.append(request)
+            assert COMPUTER_COPILOT_PREAMBLE not in "\n".join(request.system_blocks)
+            yield StreamTextDelta(delta="Synthetic worker complete.")
+            yield StreamEndEvent(stop_reason="stop")
+            worker_answered.set()
+            return
+
+        parent_requests.append(request)
+        parent_calls += 1
+        call = parent_calls
+        system = "\n".join(request.system_blocks)
+        assert COMPUTER_COPILOT_PREAMBLE in system
+        assert "<computer-copilot>" in system
+        if call == 1:
+            assert last_user_text(request) == "Answer directly: what is two plus two?"
+            yield StreamTextDelta(delta="Four.")
+            yield StreamEndEvent(stop_reason="stop")
+        elif call == 2:
+            assert last_user_text(request) == "Create the bounded synthetic note."
+            yield StreamToolCallDelta(index=0, id="bounded-start", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {
+                        "op": "worker_start",
+                        "goal": "Create the synthetic note.",
+                        "app_id": "com.example.Notes",
+                        "lease_mode": "input",
+                        "max_steps": 2,
+                    }
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+        elif call == 3:
+            yield StreamTextDelta(delta="Bounded worker started.")
+            yield StreamEndEvent(stop_reason="stop")
+        elif call == 4:
+            assert last_user_text(request) == "Inspect the synthetic Notes AX tree."
+            yield StreamToolCallDelta(index=0, id="ax-first", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {"op": "observe", "mode": "ax", "app_id": "com.example.Notes"}
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+        elif call == 5:
+            yield StreamTextDelta(delta="Synthetic AX summary.")
+            yield StreamEndEvent(stop_reason="stop")
+        else:
+            raise AssertionError(f"unexpected parent model call {call}: {last_user_text(request)}")
+
+    try:
+        monkeypatch.setenv("LOP_RUNTIME_ADOPT_SESSION", "1")
+        handle = await asyncio.wait_for(
+            spawn_owned_session(
+                asyncio.get_running_loop(),
+                cwd=str(isolated_root),
+                provider="test",
+                model_id="mock",
+                resume=session_id,
+            ),
+            timeout=60,
+        )
+        session = handle._session
+        session.set_conversation_name("Synthetic Computer")
+        monkeypatch.setattr(session, "_stream_fn", scripted)
+        monkeypatch.setattr(session, "_ensure_wake_supervisor", lambda: None)
+        handle._auto_approve = True
+        original_route = (session.model.provider, session.model.model_id)
+        assert "computer" in {tool.name for tool in session._tools}
+
+        await asyncio.wait_for(
+            handle.prompt("Answer directly: what is two plus two?", wait_complete=True),
+            timeout=20,
+        )
+        assert parent_calls == 1 and not child_requests
+
+        await asyncio.wait_for(
+            handle.prompt("Create the bounded synthetic note.", wait_complete=True), timeout=20
+        )
+        assert parent_calls == 3
+        await asyncio.wait_for(worker_answered.wait(), timeout=10)
+        controller = session._computer_worker
+        assert controller is not None and len(controller._workers) == 1
+        record = next(iter(controller._workers.values()))
+        assert record.goal == "Create the synthetic note."
+        if record._watcher_task is not None:
+            await asyncio.wait_for(record._watcher_task, timeout=10)
+        assert record.state == "completed", record.last_error
+        assert len(child_requests) == 1
+
+        await asyncio.wait_for(
+            handle.prompt("Inspect the synthetic Notes AX tree.", wait_complete=True), timeout=20
+        )
+        assert parent_calls == 5
+        assert any(request["path"] == "/observe" for request in host.requests)
+        assert (session.model.provider, session.model.model_id) == original_route
+        assert all(
+            (request.model.provider, request.model.model_id) == original_route
+            for request in parent_requests
+        )
+
+        public_text = [
+            message.text
+            for message in session.history()
+            if isinstance(message, Message)
+            and message.role == "assistant"
+            and not message.tool_calls
+            and message.text
+        ]
+        assert public_text[-3:] == ["Four.", "Bounded worker started.", "Synthetic AX summary."]
+        assert all(
+            "worker_start" not in text and "argument_delta" not in text for text in public_text
+        )
+    finally:
+        if handle is not None:
+            await handle.dispose()
+        host.close()
+        reset_recorder_for_test()

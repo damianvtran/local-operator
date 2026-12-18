@@ -233,3 +233,33 @@ def test_unresolvable_root_key_is_a_typed_refusal(
     with pytest.raises(registry.SessionRegistryError) as caught:
         registry.root_key(tmp_path)
     assert caught.value.code == "computer_session_owner_unknown"
+
+
+def test_desktop_marker_default_bytes_stay_compatible(tmp_path: Path) -> None:
+    from local_operator.server.utils.desktop_sessions import write_desktop_marker
+    from local_operator.session.retention import read_desktop_shape
+
+    directory = tmp_path / "sessions" / "ordinary01"
+    directory.mkdir(parents=True)
+    write_desktop_marker(directory, tmp_path)
+
+    marker = directory / "desktop.json"
+    assert marker.read_bytes() == json.dumps({"version": 1, "cwd": str(tmp_path)}).encode()
+    assert read_desktop_shape(directory) == ""
+
+
+def test_desktop_marker_computer_shape_round_trips_additively(tmp_path: Path) -> None:
+    from local_operator.server.utils.desktop_sessions import write_desktop_marker
+    from local_operator.session.retention import read_desktop_shape
+
+    directory = tmp_path / "sessions" / "computer01"
+    directory.mkdir(parents=True)
+    write_desktop_marker(directory, tmp_path, shape="computer")
+
+    marker = directory / "desktop.json"
+    assert json.loads(marker.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "cwd": str(tmp_path),
+        "shape": "computer",
+    }
+    assert read_desktop_shape(directory) == "computer"

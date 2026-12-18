@@ -14188,30 +14188,38 @@ class Session:
         self.refresh_frontend_state()
         return display_name
 
-    def set_run_preamble(self, text: str) -> None:
-        """Install the SERVER-OWNED preamble of a configuration run.
+    def set_run_preamble(
+        self,
+        text: str,
+        *,
+        tag: Literal["configuration-run", "computer-copilot"] = "configuration-run",
+    ) -> None:
+        """Install a SERVER-OWNED preamble on the volatile tail.
 
         The counterpart of :meth:`attach_agent_profile` for text that has no
         profile behind it: the run's boundary and remit are written by the
         composition root that created the run (see
-        ``session_factory.AGENTS_CONFIG_PREAMBLE``), not by the operator and not
-        by the model, and they describe authority rather than a persona.
+        ``session_factory.AGENTS_CONFIG_PREAMBLE`` and
+        ``COMPUTER_COPILOT_PREAMBLE``), not by the operator and not by the model,
+        and they describe authority rather than a persona. ``tag`` selects the
+        additive model-facing section without changing the default run's bytes.
 
         RIDES THE VOLATILE TAIL, not the frozen prefix, exactly as the two
         briefs beside it do — so the session that reads it is told at every turn
         rather than once at birth, and so a session that was already running
         when the preamble arrived is not made to re-send a whole cached prompt.
 
-        DELIBERATELY NOT PERSISTED, and that half is load-bearing: a
-        configuration run's remit is a property of the run's ORIGIN, and the
-        composition root re-applies it on every boot that finds that origin in
-        the marker (``retention.read_desktop_purpose``). Journalling it into
+        DELIBERATELY NOT PERSISTED, and that half is load-bearing: a special
+        run's remit is a property of its durable marker, and the composition
+        root re-applies it on every boot through the shared retention reader.
+        Journalling it into
         ``attachment.json`` the way an attached profile is journalled would make
         it look like the operator's own choice — the file's schema has one
         ``agent`` slot and it means a resolvable profile name — and a later
         manual edit of that file could then drop the boundary.
         """
         self._goal_state.run_brief = text
+        self._goal_state.run_brief_tag = tag
         self.refresh_frontend_state()
 
     @property
