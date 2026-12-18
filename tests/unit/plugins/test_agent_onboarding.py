@@ -324,7 +324,7 @@ class Provider:
             # GET /launch and redirects (303) only after CSRF-protected POST /launch/confirm.
             assert response.startswith(b"HTTP/1.1 200 OK\r\n"), response[:200]
             body = response.split(b"\r\n\r\n", 1)[1].decode("utf-8")
-            assert "Review Google Workspace data access" in body
+            assert "Review Google Workspace sign-in" in body
             match = re.search(
                 r'action="/launch/confirm"[^>]*>.*?name="csrf_token"\s+value="([^"]+)"',
                 body,

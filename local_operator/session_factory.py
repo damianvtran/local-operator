@@ -1144,6 +1144,7 @@ def _make_request_approval(
         from local_operator.harness.approval import (
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
+            GOOGLE_WORKSPACE_CONSENT_GATE,
             MUSIC_UPLOAD_GATE,
             VAULT_SHARE_GATE,
         )
@@ -1199,6 +1200,7 @@ def _make_request_approval(
         if tool_name in (
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
+            GOOGLE_WORKSPACE_CONSENT_GATE,
             MUSIC_UPLOAD_GATE,
             VAULT_SHARE_GATE,
         ):
@@ -1228,6 +1230,8 @@ def _make_request_approval(
             elif tool_name == MUSIC_UPLOAD_GATE:
                 # The localized consent card itself asks the complete question.
                 question = "[y/N] "
+            elif tool_name == GOOGLE_WORKSPACE_CONSENT_GATE:
+                question = "Continue to Google Workspace sign-in as shown above? [y/N] "
             else:
                 from local_operator.secrets.approval_copy import delete_confirmation
 

@@ -1027,7 +1027,11 @@ def approval_question(
     returns a boolean plus a scope, so a typed answer would be an invitation to
     write prose that nothing can read.
     """
-    from local_operator.harness.approval import MUSIC_UPLOAD_GATE, never_auto_approved
+    from local_operator.harness.approval import (
+        GOOGLE_WORKSPACE_CONSENT_GATE,
+        MUSIC_UPLOAD_GATE,
+        never_auto_approved,
+    )
     from local_operator.harness.types import AskOption, AskQuestion
 
     # Music follows Auto, but a review raised in Ask is still one-shot.
@@ -1048,8 +1052,9 @@ def approval_question(
             break
     question = f"Allow {strip_control_sequences(tool_name)}? {detail}".rstrip()
     clean_notice = " ".join(strip_control_sequences(notice).split()) if notice else ""
-    if tool_name == MUSIC_UPLOAD_GATE:
-        # The translated consent already asks the question. Keep the bridge
+    if tool_name in (MUSIC_UPLOAD_GATE, GOOGLE_WORKSPACE_CONSENT_GATE):
+        # These consent disclosures already lead with a human-readable title
+        # instead of an internal lowercase gate identifier. Keep any bridge
         # warning in the same read-required text, not in optional policy chrome.
         # Never strip a notice-like substring out of an untrusted filename.
         question = detail
@@ -1305,6 +1310,7 @@ class ApprovalPrompt(AskPickerScreen):
         from local_operator.harness.approval import (
             COMMUNITY_POST_GATE,
             CREDENTIAL_DELETE_GATE,
+            GOOGLE_WORKSPACE_CONSENT_GATE,
             MUSIC_UPLOAD_GATE,
             never_auto_approved,
         )
@@ -1314,13 +1320,18 @@ class ApprovalPrompt(AskPickerScreen):
         self._music_upload = tool_name == MUSIC_UPLOAD_GATE
         self._profile_save = never_auto_approved(tool_name) or self._music_upload
 
-        # Clipping may hide the text to publish, the terms of a paid upload, or
-        # the only characters distinguishing two destructive targets. These
-        # cards share one review step, with the viewing rule chosen by the gate.
+        # Clipping may hide the text to publish, the terms of a paid upload,
+        # Google Workspace consent disclosures, or the only characters
+        # distinguishing two destructive targets. These cards share one review
+        # step, with the viewing rule chosen by the gate.
         self._community_post = tool_name == COMMUNITY_POST_GATE
         self._credential_delete = tool_name == CREDENTIAL_DELETE_GATE
+        self._google_workspace_consent = tool_name == GOOGLE_WORKSPACE_CONSENT_GATE
         self._detail_requires_review = (
-            self._community_post or self._credential_delete or self._music_upload
+            self._community_post
+            or self._credential_delete
+            or self._music_upload
+            or self._google_workspace_consent
         )
         self._detail_review: ApprovalDetailScreen | None = None
         self._reviewed_detail: str | None = None
@@ -2400,6 +2411,13 @@ class ApprovalPrompt(AskPickerScreen):
             return APPROVAL_CHOICES[index][1]
         return ""
 
+    def action_toggle_reveal(self) -> None:
+        """Open full-text review on ``ctrl+e`` when a consent card is clipped."""
+        if self._google_workspace_consent and not self.answered and self._detail_unread():
+            self._open_detail_view()
+            return
+        super().action_toggle_reveal()
+
     def action_accept(self) -> None:
         """Review-capable rows act before the ordinary picker settles them."""
         if not self._detail_requires_review or self._read_only or not self.visible_rows:
@@ -2500,7 +2518,7 @@ class ApprovalPrompt(AskPickerScreen):
         # Repeated affirmative input must not stack modals over one gate.
         review = (
             ApprovalDetailScreen(text)
-            if self._credential_delete
+            if (self._credential_delete or self._google_workspace_consent)
             else CommunityPostScreen(text, scroll_all=self._music_upload)
         )
         self._detail_review = review

@@ -1098,17 +1098,23 @@ class OAuthCallbackFlow(ABC):
         max_bytes: int = 16_384,
     ) -> dict[str, list[str]] | None:
         """Read a bounded ``application/x-www-form-urlencoded`` POST body."""
-        content_length = 0
+        content_length: int | None = None
         for line in raw_headers.split(b"\r\n")[1:]:
             if b":" not in line:
                 continue
             name, value = line.split(b":", 1)
-            if name.strip().lower() == b"content-length":
-                try:
-                    content_length = int(value.strip())
-                except ValueError:
+            header_name = name.strip().lower()
+            if header_name == b"transfer-encoding":
+                return None
+            if header_name == b"content-length":
+                if content_length is not None:
                     return None
-                break
+                raw_len = value.strip()
+                if not raw_len.isdigit():
+                    return None
+                content_length = int(raw_len)
+        if content_length is None:
+            content_length = 0
         if content_length < 0 or content_length > max_bytes:
             return None
         if content_length == 0:
@@ -1118,6 +1124,23 @@ class OAuthCallbackFlow(ABC):
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
             return None
         return urllib.parse.parse_qs(body.decode("utf-8", "replace"), keep_blank_values=False)
+
+    @staticmethod
+    def _authorize_origin(url: str) -> str | None:
+        """Extract a CSP-safe ``scheme://netloc`` origin for ``form-action``.
+
+        Chromium applies ``form-action`` across cross-origin 303 redirects from
+        ``POST /launch/confirm``, so the exact authorization origin must be
+        paired with ``'self'`` (never a wildcard ``*``).
+        """
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return None
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in ";,*" for ch in parsed.netloc):
+            return None
+        return f"{parsed.scheme}://{parsed.netloc}"
 
     def _valid_launch_csrf(self, form: dict[str, list[str]] | None) -> bool:
         if form is None or not self._launch_csrf_token:
@@ -1301,8 +1324,7 @@ class OAuthCallbackFlow(ABC):
                 self._finish_cancelled("Sign-in cancelled from the disclosure page.")
                 body = self._page(
                     "Sign-in cancelled",
-                    "You cancelled sign-in before connecting your account. Nothing was "
-                    "connected. You may close this window.",
+                    "You cancelled sign-in before connecting your account. Nothing was connected.",
                     closable=True,
                 )
                 await self._respond(writer, 200, body)
@@ -1312,15 +1334,19 @@ class OAuthCallbackFlow(ABC):
                     self._launch_csrf_token = secrets.token_urlsafe(32)
                 disclosure = self.launch_disclosure_html(self._launch_csrf_token)
                 if disclosure is not None:
+                    auth_origin = self._authorize_origin(self._pending_auth_url)
+                    form_action = f"'self' {auth_origin}" if auth_origin else "'self'"
                     await self._respond(
                         writer,
                         200,
                         disclosure,
                         extra_headers=[
                             ("X-Frame-Options", "DENY"),
+                            ("X-Content-Type-Options", "nosniff"),
                             (
                                 "Content-Security-Policy",
-                                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                                f"default-src 'none'; style-src 'unsafe-inline'; "
+                                f"form-action {form_action}",
                             ),
                             ("Referrer-Policy", "no-referrer"),
                         ],
@@ -1368,7 +1394,10 @@ class OAuthCallbackFlow(ABC):
                         writer,
                         303,
                         b"",
-                        extra_headers=[("Location", self._pending_auth_url)],
+                        extra_headers=[
+                            ("Location", self._pending_auth_url),
+                            ("Referrer-Policy", "no-referrer"),
+                        ],
                     )
         else:
             # Browsers ask for /favicon.ico off their own bat; a neutral 404
@@ -1451,15 +1480,22 @@ class OAuthCallbackFlow(ABC):
         except Exception:
             pass
 
+    def _clear_launch_state(self) -> None:
+        self._pending_auth_url = None
+        self._launch_csrf_token = None
+
     def _finish(self, code: str, state: str) -> None:
+        self._clear_launch_state()
         if self._captured and not self._captured.done():
             self._captured.set_result((code, state))
 
     def _finish_error(self, message: str | LoginDeniedError) -> None:
+        self._clear_launch_state()
         if self._capture_error and not self._capture_error.done():
             self._capture_error.set_result(message)
 
     def _finish_cancelled(self, message: str) -> None:
+        self._clear_launch_state()
         if self._cancelled and not self._cancelled.done():
             self._cancelled.set_result(message)
 
@@ -1558,10 +1594,17 @@ class OAuthCallbackFlow(ABC):
             redirect_uri = self.redirect_uri()
             auth_url = await self.generate_auth_url(state, redirect_uri)
             self._pending_auth_url = auth_url
+            launch_url = self._launch_url()
+            browser_target = (
+                launch_url
+                if launch_url is not None
+                and self.launch_disclosure_html(self._launch_csrf_token) is not None
+                else auth_url
+            )
 
             await report_flow_details(
                 self.callbacks,
-                launch_url=self._launch_url(),
+                launch_url=launch_url,
                 expires_in=self.options.timeout_seconds,
             )
             if self.callbacks.on_auth_url is not None:
@@ -1570,7 +1613,7 @@ class OAuthCallbackFlow(ABC):
                 )
             if not self.options.manual_input_only:
                 try:
-                    self._open_browser(auth_url)
+                    self._open_browser(browser_target)
                 except Exception:
                     pass  # headless host; the URL was already surfaced
 

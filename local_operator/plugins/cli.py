@@ -92,12 +92,21 @@ def _summary_to_dict(summary: Any) -> dict[str, Any]:
     }
 
 
+def _storage_error_detail(exc: Exception) -> str:
+    text = str(exc).strip()
+    return text.splitlines()[0] if text else type(exc).__name__
+
+
 def _run_accounts(args: argparse.Namespace, *, config_root: Path | None) -> int:
+    import sqlite3
+
     from local_operator.plugins.accounts import (
         PluginAccountError,
         list_accounts,
         plugin_id_for_auth_provider,
     )
+    from local_operator.providers.auth_store import AuthStoreError
+    from local_operator.secrets.errors import SecretStoreError
 
     provider_arg = getattr(args, "provider", None)
     if provider_arg:
@@ -110,8 +119,15 @@ def _run_accounts(args: argparse.Namespace, *, config_root: Path | None) -> int:
         providers = _ALL_PROVIDERS
 
     all_accounts: list[Any] = []
-    for slug in providers:
-        all_accounts.extend(list_accounts(slug, config_root=config_root))
+    try:
+        for slug in providers:
+            all_accounts.extend(list_accounts(slug, config_root=config_root))
+    except (AuthStoreError, SecretStoreError, sqlite3.Error) as exc:
+        print(
+            f"Error: could not read local plugin account storage ({_storage_error_detail(exc)}).",
+            file=sys.stderr,
+        )
+        return 1
 
     if getattr(args, "as_json", False):
         print(json.dumps([_summary_to_dict(a) for a in all_accounts], indent=2))
@@ -135,6 +151,8 @@ def _run_accounts(args: argparse.Namespace, *, config_root: Path | None) -> int:
 
 
 def _run_disconnect(args: argparse.Namespace, *, config_root: Path | None) -> int:
+    import sqlite3
+
     from local_operator.plugins.accounts import (
         GOOGLE_WORKSPACE_PLUGIN_ID,
         PluginAccountError,
@@ -144,9 +162,11 @@ def _run_disconnect(args: argparse.Namespace, *, config_root: Path | None) -> in
         plugin_id_for_auth_provider,
         resolve_account,
     )
+    from local_operator.providers.auth_store import AuthStoreError
+    from local_operator.secrets.errors import SecretStoreError
 
     provider_arg = getattr(args, "provider", "")
-    selector = getattr(args, "account", None)
+    raw_selector = getattr(args, "account", None)
     disconnect_all = bool(getattr(args, "disconnect_all", False))
     as_json = bool(getattr(args, "as_json", False))
 
@@ -157,13 +177,26 @@ def _run_disconnect(args: argparse.Namespace, *, config_root: Path | None) -> in
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if selector and disconnect_all:
+    if raw_selector is not None and not str(raw_selector).strip():
+        print("Error: --account must be a non-empty account selector.", file=sys.stderr)
+        return 2
+    selector = str(raw_selector).strip() if raw_selector is not None else None
+
+    if selector is not None and disconnect_all:
         print("Error: pass either --account or --all, not both.", file=sys.stderr)
         return 2
 
-    accounts = list_accounts(canonical, config_root=config_root)
+    try:
+        accounts = list_accounts(canonical, config_root=config_root)
+    except (AuthStoreError, SecretStoreError, sqlite3.Error) as exc:
+        print(
+            f"Error: could not read local plugin account storage ({_storage_error_detail(exc)}).",
+            file=sys.stderr,
+        )
+        return 1
+
     if not accounts:
-        if selector:
+        if selector is not None:
             print(
                 f"Error: no connected {plugin_slug} accounts match {selector!r}.",
                 file=sys.stderr,
@@ -191,11 +224,23 @@ def _run_disconnect(args: argparse.Namespace, *, config_root: Path | None) -> in
     targets: list[Any]
     if disconnect_all:
         targets = list(accounts)
-    elif selector:
+    elif selector is not None:
         try:
-            resolved = resolve_account(canonical, selector, config_root=config_root)
+            resolved = resolve_account(
+                canonical,
+                selector,
+                require_explicit_when_multiple=True,
+                config_root=config_root,
+            )
         except PluginAccountError as exc:
             print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except (AuthStoreError, SecretStoreError, sqlite3.Error) as exc:
+            print(
+                "Error: could not read local plugin account storage "
+                f"({_storage_error_detail(exc)}).",
+                file=sys.stderr,
+            )
             return 1
         targets = [resolved.summary]
     elif len(accounts) == 1:
@@ -210,9 +255,16 @@ def _run_disconnect(args: argparse.Namespace, *, config_root: Path | None) -> in
         return 2
 
     removed: list[Any] = []
-    for target in targets:
-        if disconnect_account(canonical, target.account_id, config_root=config_root):
-            removed.append(target)
+    try:
+        for target in targets:
+            if disconnect_account(canonical, target.account_id, config_root=config_root):
+                removed.append(target)
+    except (AuthStoreError, SecretStoreError, sqlite3.Error) as exc:
+        print(
+            f"Error: could not update local plugin account storage ({_storage_error_detail(exc)}).",
+            file=sys.stderr,
+        )
+        return 1
 
     revoke_url = _GOOGLE_PERMISSIONS_URL if plugin_slug == GOOGLE_WORKSPACE_PLUGIN_ID else None
     if as_json:

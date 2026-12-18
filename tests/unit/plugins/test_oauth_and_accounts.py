@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -604,16 +606,33 @@ async def test_google_broker_discovery_loopback_exchange_and_refresh(
 
     callback_threads: list[threading.Thread] = []
 
-    def _simulate_browser(auth_url: str) -> None:
-        parsed = urlsplit(auth_url)
-        qs = parse_qs(parsed.query)
-        for k, v in qs.items():
-            captured_auth_params[k] = v[0]
-        redirect_uri = qs["redirect_uri"][0]
-        state = qs["state"][0]
+    def _simulate_browser(launch_url: str) -> None:
+        parsed_launch = urlsplit(launch_url)
+        assert parsed_launch.path == "/launch" and not parsed_launch.query
 
         def _hit_callback() -> None:
-            with httpx.Client() as sync_client:
+            with httpx.Client(follow_redirects=False) as sync_client:
+                disclosure = sync_client.get(launch_url, timeout=5.0)
+                assert disclosure.status_code == 200
+                match = re.search(
+                    r'action="/launch/confirm"[^>]*>.*?name="csrf_token"\s+value="([^"]+)"',
+                    disclosure.text,
+                    re.DOTALL,
+                )
+                assert match is not None
+                confirm_url = launch_url.removesuffix("/launch") + "/launch/confirm"
+                confirm = sync_client.post(
+                    confirm_url,
+                    data={"csrf_token": html.unescape(match.group(1))},
+                    timeout=5.0,
+                )
+                assert confirm.status_code == 303
+                auth_url = confirm.headers["location"]
+                qs = parse_qs(urlsplit(auth_url).query)
+                for k, v in qs.items():
+                    captured_auth_params[k] = v[0]
+                redirect_uri = qs["redirect_uri"][0]
+                state = qs["state"][0]
                 sync_client.get(
                     f"{redirect_uri}?code=auth-code-broker-1&state={state}",
                     timeout=5.0,
@@ -1290,14 +1309,31 @@ async def test_granular_consent_records_only_actually_granted_bundles(
                 )
         return httpx.Response(404)
 
-    def _sim_browser(auth_url: str) -> None:
-        qs = parse_qs(urlsplit(auth_url).query)
-        captured["nonce"] = qs["nonce"][0]
-        redirect_uri = qs["redirect_uri"][0]
-        state = qs["state"][0]
+    def _sim_browser(launch_url: str) -> None:
+        parsed_launch = urlsplit(launch_url)
+        assert parsed_launch.path == "/launch" and not parsed_launch.query
 
         def _hit() -> None:
-            with httpx.Client() as c:
+            with httpx.Client(follow_redirects=False) as c:
+                disclosure = c.get(launch_url, timeout=5.0)
+                assert disclosure.status_code == 200
+                match = re.search(
+                    r'action="/launch/confirm"[^>]*>.*?name="csrf_token"\s+value="([^"]+)"',
+                    disclosure.text,
+                    re.DOTALL,
+                )
+                assert match is not None
+                confirm_url = launch_url.removesuffix("/launch") + "/launch/confirm"
+                confirm = c.post(
+                    confirm_url,
+                    data={"csrf_token": html.unescape(match.group(1))},
+                    timeout=5.0,
+                )
+                assert confirm.status_code == 303
+                qs = parse_qs(urlsplit(confirm.headers["location"]).query)
+                captured["nonce"] = qs["nonce"][0]
+                redirect_uri = qs["redirect_uri"][0]
+                state = qs["state"][0]
                 c.get(f"{redirect_uri}?code=gran-code&state={state}", timeout=5.0)
 
         t = threading.Thread(target=_hit, daemon=True)

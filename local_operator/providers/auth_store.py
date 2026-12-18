@@ -2765,26 +2765,16 @@ class AuthStore:
 
         base = self._plugin_base()
         sealed = seal_plugin_tokens(credential, base)
+        # Preserve the OAuth classification after token fields are stripped so
+        # typeless OAuth upserts are never misclassified as api_key rows.
+        sealed["type"] = "oauth"
         new_ref = sealed.get(REF_FIELD)
-        prior: StoredCredential | None = None
+        old_rows: list[StoredCredential] = []
         try:
             # Reserve before the identity lookup, including for explicit plugin
             # reauth. It must not race an add-only onboarding insert.
             with self._conn.transaction():
-                identity = _identity_key_for(storage_id, sealed)
-                if identity is not None:
-                    prior = next(
-                        (
-                            row
-                            for row in self.list_credentials(storage_id, include_disabled=True)
-                            if row.identity_key == identity
-                            or (
-                                row.credential_type == "oauth"
-                                and str(row.data.get("account_id") or "").strip() == identity
-                            )
-                        ),
-                        None,
-                    )
+                old_rows = self.list_credentials(storage_id, include_disabled=True)
                 stored = self._upsert_credential_metadata(storage_id, sealed, _notify=False)
         except BaseException:
             if new_ref and not any(
@@ -2793,8 +2783,11 @@ class AuthStore:
             ):
                 delete_plugin_tokens(sealed, base)
             raise
-        if prior is not None and prior.data.get(REF_FIELD) != new_ref:
-            delete_plugin_tokens(prior.data, base)
+        # Delete the prior secret only for the row actually replaced in place
+        # (never an unreplaced legacy row with identity_key IS NULL).
+        for prior in old_rows:
+            if prior.id == stored.id and prior.data.get(REF_FIELD) != new_ref:
+                delete_plugin_tokens(prior.data, base)
         return self._after_credential_write(storage_id, stored.id)
 
     def add_plugin_oauth_credential(
@@ -4485,7 +4478,10 @@ class AuthStore:
 
         def write(data: dict[str, Any]) -> bool:
             if rejected_refresh_token is not None:
-                from local_operator.plugins.token_seal import REF_FIELD, unseal_plugin_tokens
+                from local_operator.plugins.token_seal import (
+                    REF_FIELD,
+                    unseal_plugin_tokens,
+                )
 
                 stored_view = (
                     unseal_plugin_tokens(data, self._plugin_base()) if REF_FIELD in data else data
@@ -5471,9 +5467,7 @@ class AuthStore:
                     return True
 
                 try:
-                    self._update_payload(
-                        row.id, persist, moves_write_stamp=True, best_effort=False
-                    )
+                    self._update_payload(row.id, persist, moves_write_stamp=True, best_effort=False)
                 except BaseException:
                     if is_plugin and sealed_tokens is not None:
                         from local_operator.plugins.token_seal import (
@@ -5502,9 +5496,7 @@ class AuthStore:
                     if outcome.get("committed"):
                         old_ref = outcome.get("old_ref")
                         if old_ref and old_ref != new_ref:
-                            _delete_plugin_tokens(
-                                {_PLUGIN_REF_FIELD: old_ref}, self._plugin_base()
-                            )
+                            _delete_plugin_tokens({_PLUGIN_REF_FIELD: old_ref}, self._plugin_base())
                     else:
                         _delete_plugin_tokens(sealed_tokens, self._plugin_base())
                 if "raced" in outcome:
@@ -5713,7 +5705,7 @@ class AuthStore:
         row = self.get_credential(credential_id)
         if row is None or not isinstance(row.data, dict):
             return False
-        data = dict(row.data)
+        data = self._unseal_if_plugin(row.provider, row.data)
         if self._grant_dead_at(data) is not None:
             return False
         now_ms = self._now_ms()

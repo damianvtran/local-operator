@@ -382,6 +382,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``_REF_PREFIX`` is the namespace of opaque references in the device's encrypted "
         "provider credential store, not a file name. None of these keys travel with sessions.",
     ),
+    "local_operator/plugins/token_seal.py": (
+        1,
+        "``_REF_PREFIX`` ('PLUGIN_OAUTH_TOKENS_') is the namespace prefix of opaque "
+        "SecretStore keys for encrypted native plugin OAuth tokens, never a file or "
+        "session-directory entry. None of these keys travel with sessions.",
+    ),
     "local_operator/providers/clients.py": (
         2,
         "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "

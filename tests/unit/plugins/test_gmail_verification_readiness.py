@@ -372,26 +372,32 @@ def test_google_consent_disclosure_content_and_person_only_gate() -> None:
     assert never_auto_approved(GOOGLE_WORKSPACE_CONSENT_GATE) is True
 
     default_text = build_google_consent_disclosure(None)
+    assert default_text.startswith("Connect Google Workspace?")
     assert "Local Operator" in default_text
     assert "Radient Cloud" in default_text
-    assert "https://www.googleapis.com/auth/gmail.readonly" in default_text
-    assert "https://www.googleapis.com/auth/gmail.compose" in default_text
-    assert "technically permits sending" in default_text
-    assert "stateless" in default_text
-    assert "configured AI model provider" in default_text
-    assert "encrypted at rest locally" in default_text
-    assert "lop plugins disconnect google-workspace" in default_text
+    assert "email & basic profile" in default_text
+    assert "read Gmail & save drafts" in default_text
+    assert "technically allows sending" in default_text
+    assert "Limited Use" in default_text
+    assert "never sold" in default_text
+    assert "encrypted" in default_text
+    assert "revoke anytime" in default_text
     assert GOOGLE_WORKSPACE_PRIVACY_POLICY_URL in default_text
-    assert GOOGLE_API_USER_DATA_POLICY_URL in default_text
-    assert GOOGLE_API_LIMITED_USE_URL in default_text
-    assert GOOGLE_ACCOUNT_PERMISSIONS_URL in default_text
-    assert "gmail.send" not in default_text
+    # No internal snake_case jargon or raw scope URIs in the compact in-app card (D3).
+    assert "gmail_read_draft" not in default_text
+    assert "https://www.googleapis.com/auth/" not in default_text
+    assert "send & organize" not in default_text
 
-    # Optional bundles are accurately described when requested.
+    # Optional bundles are accurately described when requested, including base identity (D7).
     wide_scopes = describe_google_consent_scopes(["gmail_read_draft", "calendar", "drive"])
     uris = {item["scope"] for item in wide_scopes}
+    assert "openid email profile" in uris
     assert "https://www.googleapis.com/auth/calendar.events" in uris
     assert "https://www.googleapis.com/auth/drive.readonly" in uris
+
+    wide_text = build_google_consent_disclosure(["gmail_read_draft", "calendar", "drive"])
+    assert "Calendar" in wide_text and "Drive" in wide_text
+    assert "gmail_read_draft" not in wide_text
 
 
 @pytest.mark.asyncio
@@ -432,22 +438,39 @@ async def test_google_launch_disclosure_html_csrf_confirm_and_cancel() -> None:
             assert headers_text.startswith("HTTP/1.1 200 OK\r\n")
             assert "Cache-Control: no-store" in headers_text
             assert "X-Frame-Options: DENY" in headers_text
+            assert "X-Content-Type-Options: nosniff" in headers_text
+            assert "Referrer-Policy: no-referrer" in headers_text
             assert (
                 "Content-Security-Policy: "
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'" in headers_text
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "form-action 'self' https://accounts.google.com" in headers_text
+            )
+            assert "*" not in next(
+                line
+                for line in headers_text.splitlines()
+                if line.lower().startswith("content-security-policy:")
             )
             assert "Location:" not in headers_text
 
             body = body_bytes.decode("utf-8")
             assert "Local Operator" in body and "Radient Cloud" in body
-            assert "https://www.googleapis.com/auth/gmail.readonly" in body
-            assert "https://www.googleapis.com/auth/gmail.compose" in body
+            assert "Bundles:" not in body and "gmail_read_draft" not in body
+            assert "Gmail: read &amp; drafts" in body
+            assert "Google email address and basic profile" in body
+            assert "openid &middot; email &middot; profile" in body
+            assert "https://www.googleapis.com/auth/<wbr>gmail.readonly" in body
+            assert "https://www.googleapis.com/auth/<wbr>gmail.compose" in body
+            assert "word-break: break-all" not in body
             assert GOOGLE_WORKSPACE_PRIVACY_POLICY_URL in body
             assert GOOGLE_API_USER_DATA_POLICY_URL in body
             assert GOOGLE_API_LIMITED_USE_URL in body
             assert GOOGLE_ACCOUNT_PERMISSIONS_URL in body
             assert "lop plugins disconnect google-workspace" in body
             assert "Continue to Google sign-in" in body
+            # No redundant bottom link bar (D9) and no whitespace inside anchors (D5).
+            assert 'class="links"' not in body
+            assert not re.search(r"<a\b[^>]*>\s|\s</a>", body)
+            assert "permissions ." not in body
 
             match = re.search(
                 r'action="/launch/confirm"[^>]*>.*?name="csrf_token"\s+value="([^"]+)"',
@@ -469,9 +492,41 @@ async def test_google_launch_disclosure_html_csrf_confirm_and_cancel() -> None:
                 assert bad_confirm.startswith(b"HTTP/1.1 403 Forbidden\r\n")
                 assert b"Location:" not in bad_confirm
 
+            # 3b) Duplicate Content-Length or Transfer-Encoding fails closed with 403 (m2).
+            valid_body = f"csrf_token={csrf}".encode("utf-8")
+            for bad_raw_headers in (
+                (
+                    "POST /launch/confirm HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{flow.bound_port}\r\n"
+                    f"Content-Length: {len(valid_body)}\r\n"
+                    f"Content-Length: {len(valid_body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                + valid_body,
+                (
+                    "POST /launch/confirm HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{flow.bound_port}\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    f"Content-Length: {len(valid_body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                + valid_body,
+            ):
+                reader, writer = await asyncio.open_connection("127.0.0.1", flow.bound_port)
+                try:
+                    writer.write(bad_raw_headers)
+                    await writer.drain()
+                    smuggle_resp = await reader.read()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                assert smuggle_resp.startswith(b"HTTP/1.1 403 Forbidden\r\n")
+                assert b"Location:" not in smuggle_resp
+
             # 4) POST /launch/confirm with valid CSRF -> 303 See Other to Google with narrow scopes.
             ok_confirm = await loopback_post_form(f"{base}/launch/confirm", {"csrf_token": csrf})
             assert ok_confirm.startswith(b"HTTP/1.1 303 See Other\r\n")
+            assert b"Referrer-Policy: no-referrer\r\n" in ok_confirm
             loc = next(
                 line.split(b": ", 1)[1].decode("latin-1")
                 for line in ok_confirm.split(b"\r\n")
@@ -493,11 +548,22 @@ async def test_google_launch_disclosure_html_csrf_confirm_and_cancel() -> None:
             assert bad_cancel.startswith(b"HTTP/1.1 403 Forbidden\r\n")
             assert not flow._cancelled.done()
 
-            # 6) POST /cancel with valid CSRF -> 200 OK and cancels flow with LoginCancelledError.
+            # 6) POST /cancel with valid CSRF -> 200 OK, no duplicate close copy (D10).
             ok_cancel = await loopback_post_form(f"{base}/cancel", {"csrf_token": csrf})
             assert ok_cancel.startswith(b"HTTP/1.1 200 OK\r\n")
             assert b"Sign-in cancelled" in ok_cancel
+            assert b"You may close this window." not in ok_cancel
             assert flow._cancelled.done()
+
+            # 7) Post-settlement POST /launch/confirm is invalidated and returns 403 (m1).
+            replay_confirm = await loopback_post_form(
+                f"{base}/launch/confirm", {"csrf_token": csrf}
+            )
+            assert replay_confirm.startswith(b"HTTP/1.1 403 Forbidden\r\n")
+            assert b"Location:" not in replay_confirm
+            post_cancel_launch = await loopback_get(f"{base}/launch")
+            assert post_cancel_launch.startswith(b"HTTP/1.1 404 Not Found\r\n")
+
             with pytest.raises(LoginCancelledError):
                 await flow._await_code()
         finally:
@@ -567,7 +633,8 @@ async def test_in_app_google_consent_gate_approves_denies_and_fails_closed_headl
             desc for name, desc in seen_gates if name == GOOGLE_WORKSPACE_CONSENT_GATE
         )
         assert GOOGLE_WORKSPACE_PRIVACY_POLICY_URL in consent_card
-        assert "gmail.readonly" in consent_card and "gmail.compose" in consent_card
+        assert "read Gmail & save drafts" in consent_card
+        assert "email & basic profile" in consent_card
 
     # 2) Headless / missing approval gate fails closed without opening a browser.
     headless_dir = tmp_path / "headless"
@@ -809,3 +876,374 @@ def test_plugins_guide_documents_narrow_scopes_disclosure_and_deletion() -> None
     assert "lop plugins accounts" in text
     assert "lop plugins disconnect google-workspace" in text
     assert "## Manage and delete your data" in text
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 1 Remediation Regression Tests (M1-M5, m1-m3, D1-D2)
+# ---------------------------------------------------------------------------
+
+
+def test_auth_store_typeless_plugin_oauth_upsert_and_null_identity_row_preservation(
+    tmp_path: Path,
+) -> None:
+    """M1 + M2: typeless plugin OAuth stays type=oauth; unreplaced NULL identity_key row intact."""
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        future = int(time.time() * 1000) + 3_600_000
+        # M1: omit "type" on an OAuth payload with access + refresh.
+        stored = store.upsert_credential(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "account_id": "sub-notype-1",
+                "email": "notype@acme.com",
+                "bundles": ["gmail_read_draft"],
+                "access": "synthetic-notype-access",
+                "refresh": "synthetic-notype-refresh",
+                "expires": future,
+            },
+        )
+        assert stored.credential_type == "oauth"
+        assert stored.data["type"] == "oauth"
+        assert REF_FIELD in stored.data
+        assert "access" not in stored.data and "refresh" not in stored.data
+        listed = list_accounts(GOOGLE_WORKSPACE_AUTH_PROVIDER, auth_store=store)
+        assert [acct.account_id for acct in listed] == ["sub-notype-1"]
+
+        # M2: seed a legacy sealed row with identity_key IS NULL and matching account_id.
+        legacy_sealed = seal_plugin_tokens(
+            {
+                "type": "oauth",
+                "account_id": "sub-legacy-null",
+                "email": "legacy-null@acme.com",
+                "access": "synthetic-legacy-null-access",
+                "refresh": "synthetic-legacy-null-refresh",
+                "expires": future,
+            },
+            tmp_path,
+        )
+        legacy_ref = legacy_sealed[REF_FIELD]
+        now_ms = int(time.time() * 1000)
+        with sqlite3.connect(tmp_path / "auth.db") as conn:
+            conn.execute(
+                "INSERT INTO auth_credentials "
+                "(provider, credential_type, identity_key, data, created_at, updated_at) "
+                "VALUES (?, 'oauth', NULL, ?, ?, ?)",
+                (
+                    GOOGLE_WORKSPACE_AUTH_PROVIDER,
+                    json.dumps(legacy_sealed),
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            conn.commit()
+
+        # Upserting with the same account_id inserts a new keyed row without replacing NULL row;
+        # the unreplaced NULL row's SecretStore entry MUST remain intact.
+        new_row = store.upsert_credential(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "type": "oauth",
+                "account_id": "sub-legacy-null",
+                "email": "legacy-null@acme.com",
+                "access": "synthetic-new-keyed-access",
+                "refresh": "synthetic-new-keyed-refresh",
+                "expires": future,
+            },
+        )
+        assert new_row.identity_key == "sub-legacy-null"
+        assert provider_secret_value(legacy_ref, base=tmp_path) is not None
+        assert provider_secret_value(new_row.data[REF_FIELD], base=tmp_path) is not None
+
+        # A subsequent upsert replacing the keyed row deletes only the replaced keyed row's ref,
+        # still leaving the unreplaced NULL row's secret alive.
+        replaced_ref = new_row.data[REF_FIELD]
+        updated_row = store.upsert_credential(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "type": "oauth",
+                "account_id": "sub-legacy-null",
+                "email": "legacy-null@acme.com",
+                "access": "synthetic-new-keyed-access-2",
+                "refresh": "synthetic-new-keyed-refresh-2",
+                "expires": future,
+            },
+        )
+        assert updated_row.id == new_row.id
+        assert provider_secret_value(replaced_ref, base=tmp_path) is None
+        assert provider_secret_value(updated_row.data[REF_FIELD], base=tmp_path) is not None
+        assert provider_secret_value(legacy_ref, base=tmp_path) is not None
+    finally:
+        store.close()
+
+
+def test_auth_store_refresh_deferred_unseals_plugin_oauth_credentials(tmp_path: Path) -> None:
+    """M3: refresh_deferred unseals plugin OAuth rows before verifying the live send marker."""
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        past_ms = int(time.time() * 1000) - 60_000
+        refresh_token = "synthetic-sealed-refresh-token-m3"
+        row = store.upsert_credential(
+            GOOGLE_WORKSPACE_AUTH_PROVIDER,
+            {
+                "type": "oauth",
+                "account_id": "sub-m3",
+                "email": "m3@acme.com",
+                "access": "synthetic-expired-access-m3",
+                "refresh": refresh_token,
+                "expires": past_ms,
+            },
+        )
+        assert store.refresh_deferred(row.id) is False
+
+        # Arm a live send-unconfirmed marker matching the sealed refresh token.
+        assert store._arm_send_marker(row.id, refresh_token) is not None
+        assert store.send_unconfirmed(row.id) is True
+        assert store.refresh_deferred(row.id) is True
+
+        # A live bearer (unexpired access token) is NOT deferred even with a live marker.
+        now_ms = int(time.time() * 1000)
+
+        def _make_bearer_live(data: dict[str, Any]) -> bool:
+            data["expires"] = now_ms + 3_600_000
+            return True
+
+        store.update_credential_payload(row.id, _make_bearer_live, moves_write_stamp=False)
+        assert store.refresh_deferred(row.id) is False
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_google_flow_direct_run_opens_launch_csp_origin_and_post_callback_invalidation() -> (
+    None
+):
+    """M4 + D1 + m1: direct run() opens /launch, CSP pins origin, finish invalidates confirm."""
+    stub_origin = "http://127.0.0.1:41999"
+    client = GoogleOAuthClient(
+        mode="byo",
+        client_id="stub-client-id",
+        client_secret="stub-client-secret",
+        authorize_url=f"{stub_origin}/o/oauth2/v2/auth",
+        token_url=f"{stub_origin}/token",
+    )
+    bundles, scopes = expand_scopes("google-workspace", None)
+    opened_urls: list[str] = []
+    callback_threads: list[threading.Thread] = []
+    observed: dict[str, Any] = {}
+
+    class _StubGoogleFlow(GoogleWorkspaceOAuthFlow):
+        async def exchange_token(self, code: str, state: str, redirect_uri: str) -> dict[str, Any]:
+            # m1: while exchange_token runs (server still listening before finally),
+            # /launch/confirm must already return 403 because _finish cleared launch state.
+            csrf = observed["csrf"]
+            base = f"http://127.0.0.1:{self.bound_port}"
+            replay = await loopback_post_form(f"{base}/launch/confirm", {"csrf_token": csrf})
+            observed["post_finish_replay"] = replay
+            return {"code": code, "state": state, "redirect_uri": redirect_uri}
+
+    def _browser(url: str) -> None:
+        opened_urls.append(url)
+        parsed = urlsplit(url)
+        assert parsed.path == "/launch" and not parsed.query
+
+        def _drive() -> None:
+            with httpx.Client(follow_redirects=False) as sync_http:
+                launch = sync_http.get(url, timeout=5.0)
+                observed["csp"] = launch.headers.get("content-security-policy", "")
+                match = re.search(
+                    r'action="/launch/confirm"[^>]*>.*?name="csrf_token"\s+value="([^"]+)"',
+                    launch.text,
+                    re.DOTALL,
+                )
+                assert match is not None
+                csrf = html.unescape(match.group(1))
+                observed["csrf"] = csrf
+                confirm = sync_http.post(
+                    url.removesuffix("/launch") + "/launch/confirm",
+                    data={"csrf_token": csrf},
+                    timeout=5.0,
+                )
+                assert confirm.status_code == 303
+                loc = confirm.headers["location"]
+                qs = parse_qs(urlsplit(loc).query)
+                sync_http.get(
+                    f"{qs['redirect_uri'][0]}?code=direct-flow-code&state={qs['state'][0]}",
+                    timeout=5.0,
+                )
+
+        t = threading.Thread(target=_drive, daemon=True)
+        callback_threads.append(t)
+        t.start()
+
+    try:
+        async with httpx.AsyncClient() as http:
+            flow = _StubGoogleFlow(
+                client,
+                http,
+                bundles=bundles,
+                scopes=scopes,
+                open_browser=_browser,
+            )
+            result = await flow.run()
+    finally:
+        for t in callback_threads:
+            t.join(timeout=5.0)
+
+    assert len(opened_urls) == 1
+    assert urlsplit(opened_urls[0]).path == "/launch"
+    assert "accounts.google.com" not in opened_urls[0]
+    assert result["code"] == "direct-flow-code"
+    # D1: CSP form-action includes the exact configured authorize origin, never '*'.
+    assert f"form-action 'self' {stub_origin}" in observed["csp"]
+    assert "*" not in observed["csp"]
+    # m1: post-callback POST /launch/confirm rejected with 403 and no redirect.
+    assert observed["post_finish_replay"].startswith(b"HTTP/1.1 403 Forbidden\r\n")
+    assert b"Location:" not in observed["post_finish_replay"]
+
+
+def test_lop_plugins_cli_rejects_blank_account_and_handles_storage_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M5 + m3: blank/whitespace --account exits 2; storage/secret errors exit 1 cleanly."""
+    from local_operator.secrets.errors import SecretCorrupt
+
+    parser = build_cli_parser()
+    store = AuthStore(tmp_path / "auth.db", config_dir=tmp_path)
+    try:
+        future = int(time.time() * 1000) + 3_600_000
+        for idx, (acct_id, email) in enumerate(
+            [("sub-ws-1", "first@acme.com"), ("sub-ws-2", "second@acme.com")]
+        ):
+            upsert_plugin_account(
+                GOOGLE_WORKSPACE_AUTH_PROVIDER,
+                {
+                    "account_id": acct_id,
+                    "email": email,
+                    "bundles": ["gmail_read_draft"],
+                    "scopes": ["openid", "email", "https://www.googleapis.com/auth/gmail.readonly"],
+                    "access": f"synthetic-ws-access-{idx}",
+                    "refresh": f"synthetic-ws-refresh-{idx}",
+                    "expires": future,
+                },
+                label=f"Acct{idx}",
+                config_root=tmp_path,
+                auth_store=store,
+            )
+        refs = [r.data[REF_FIELD] for r in store.list_credentials(GOOGLE_WORKSPACE_AUTH_PROVIDER)]
+    finally:
+        store.close()
+
+    # M5: empty and whitespace-only --account MUST return 2 and delete nothing.
+    for blank in ("", "   ", "\t\n"):
+        args_blank = parser.parse_args(
+            ["plugins", "disconnect", "google-workspace", "--account", blank]
+        )
+        assert plugins_cli.main(args_blank, config_root=tmp_path) == 2
+        err = capsys.readouterr().err
+        assert "--account" in err
+        assert len(list_accounts("google-workspace", config_root=tmp_path)) == 2
+        for ref in refs:
+            assert provider_secret_value(ref, base=tmp_path) is not None
+
+    # m3: damaged SQLite auth.db produces a clean error (exit 1), never a raw traceback.
+    broken_dir = tmp_path / "broken"
+    broken_dir.mkdir()
+    (broken_dir / "auth.db").write_bytes(b"not a valid sqlite database header")
+    assert plugins_cli.main(parser.parse_args(["plugins", "accounts"]), config_root=broken_dir) == 1
+    assert "Error:" in capsys.readouterr().err
+    assert (
+        plugins_cli.main(
+            parser.parse_args(["plugins", "disconnect", "google-workspace", "--all"]),
+            config_root=broken_dir,
+        )
+        == 1
+    )
+    assert "Error:" in capsys.readouterr().err
+
+    # m3: SecretStoreError during disconnect exits 1 cleanly.
+    from local_operator.plugins import accounts as plugins_accounts
+
+    def _boom(*_args: Any, **_kwargs: Any) -> bool:
+        raise SecretCorrupt("corrupted local secret store")
+
+    monkeypatch.setattr(plugins_accounts, "disconnect_account", _boom)
+    assert (
+        plugins_cli.main(
+            parser.parse_args(["plugins", "disconnect", "google-workspace", "--all"]),
+            config_root=tmp_path,
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert "Error:" in err and "corrupted local secret store" in err
+
+
+@pytest.mark.asyncio
+async def test_tui_google_consent_card_fits_80x24_and_reviews_when_clipped_at_60x20() -> None:
+    """D2 + D3: 80x24 fits untruncated with clean title; 60x20 requires ApprovalDetailScreen."""
+    from local_operator.tui.app import OperatorApp
+    from local_operator.tui.widgets.approval import ApprovalPrompt
+    from local_operator.tui.widgets.community_post_view import ApprovalDetailScreen
+    from tests.unit.tui.test_app_pilot import _factory
+    from tests.unit.tui.test_approvals_ux import GatedSession, _boot, _wait_prompt
+    from tests.unit.tui.test_community_post_card import _settle
+
+    disclosure = build_google_consent_disclosure(None)
+
+    # 1) At 80x24, default disclosure fits completely untruncated with clean sentence-case title.
+    session_80 = GatedSession()
+    app_80 = OperatorApp(lambda: _factory(session_80))
+    async with app_80.run_test(size=(80, 24)) as pilot:
+        await _boot(pilot, app_80)
+        pending = asyncio.create_task(
+            app_80.request_tool_approval(GOOGLE_WORKSPACE_CONSENT_GATE, disclosure)
+        )
+        await _wait_prompt(pilot, app_80)
+        card = app_80.query(ApprovalPrompt).first()
+        rendered = "\n".join(card.render_lines_for_test())
+        assert "Allow google workspace data access?" not in rendered
+        assert "Connect Google Workspace?" in rendered
+        assert "email & basic profile" in rendered
+        assert "Limited Use" in rendered
+        assert "revoke anytime" in rendered
+        assert GOOGLE_WORKSPACE_PRIVACY_POLICY_URL in rendered
+        assert not getattr(card, "_post_cut", False)
+        assert not card._detail_unread()
+        assert "y. Allow" in rendered
+        await pilot.press("y")
+        await _settle(pilot)
+        assert await asyncio.wait_for(pending, 3) is True
+
+    # 2) At 60x20, clipped disclosure routes y and ctrl+e through ApprovalDetailScreen before Allow.
+    for trigger in ("y", "ctrl+e"):
+        session_60 = GatedSession()
+        app_60 = OperatorApp(lambda: _factory(session_60))
+        async with app_60.run_test(size=(60, 20)) as pilot:
+            await _boot(pilot, app_60)
+            pending = asyncio.create_task(
+                app_60.request_tool_approval(GOOGLE_WORKSPACE_CONSENT_GATE, disclosure)
+            )
+            await _wait_prompt(pilot, app_60)
+            card = app_60.query(ApprovalPrompt).first()
+            rendered = "\n".join(card.render_lines_for_test())
+            assert getattr(card, "_post_cut", False) is True
+            assert card._detail_unread() is True
+            assert "Show more" in rendered
+            await pilot.press(trigger)
+            await _settle(pilot)
+            assert not pending.done()
+            assert isinstance(app_60.screen, ApprovalDetailScreen)
+            visible_lines = [strip.text for strip in app_60.screen._compositor.render_strips()]
+            visible = "\n".join(visible_lines)
+            unwrapped = "".join(line.strip() for line in visible_lines)
+            assert GOOGLE_WORKSPACE_PRIVACY_POLICY_URL in unwrapped
+            assert "Limited Use" in visible
+            await pilot.press("escape")
+            await _settle(pilot)
+            assert not isinstance(app_60.screen, ApprovalDetailScreen)
+            assert card._detail_unread() is False
+            await pilot.press("y")
+            await _settle(pilot)
+            assert await asyncio.wait_for(pending, 3) is True
