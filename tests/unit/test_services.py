@@ -65,6 +65,19 @@ def _fleet(records: list[Any]):
     ]
 
 
+@pytest.fixture(autouse=True)
+def _interpreter_to_move_onto(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every cell below models a generation layout unless it says otherwise.
+
+    A daemon is only signalled when the pointer names an interpreter for it to re-exec
+    onto (``services._no_reload_target``), and these cells patch the STAMP rather than
+    build a pointer. The in-place (pipx/pip) cells re-patch it to ``None``.
+    """
+    monkeypatch.setattr(
+        "local_operator.update.current_interpreter", lambda: Path("/opt/gen/new/bin/python3")
+    )
+
+
 @pytest.fixture
 def pointer(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """What the install pointer names. The SUBJECT of every comparison below."""
@@ -213,10 +226,16 @@ def test_a_pointerless_pipx_or_pip_install_names_the_migration(
     )
     assert kills == []
     warning = out[0].warnings[0]
-    assert "NOTHING was signalled" in warning
+    assert "NOTHING was signalled to one" in warning
     assert f"a {kind_name.lower()} install with no generation pointer" in warning
     assert "`lop install migrate`" in warning and "`lop services restart`" in warning
     assert "from the install that owns them" not in warning
+    # M2: the sentence is about SERVE daemons. `lop services restart` does move the
+    # supervised ones on pipx, so "no service can be moved" would be false.
+    assert "no service can be moved" not in warning
+    assert "no serve daemon can be moved" in warning
+    assert "still restarts the supervised daemons" in warning
+    assert ". run" not in warning and ". install" not in warning  # N1: capital after a stop
 
 
 def test_a_pointerless_checkout_keeps_the_original_warning(
@@ -249,8 +268,8 @@ def test_status_names_the_migration_for_a_pointerless_pipx_install(
     monkeypatch.setattr(services, "_supervised_daemon_plists", lambda: [])
     lines = services.status_lines()
     assert lines[0] == (
-        "install: pipx install with no generation pointer, so services cannot be "
-        "compared or moved from it"
+        "install: pipx install with no generation pointer and no readable build, so "
+        "serve daemons cannot be compared with it"
     )
     assert any(
         "`lop install migrate`" in line and "`lop services restart`" in line for line in lines
@@ -1178,3 +1197,89 @@ def test_restart_services_passes_the_rolling_contract_through(monkeypatch) -> No
     services.restart_services()
 
     assert [call["rolling"] for call in seen] == [True, False]
+
+
+# -- an in-place (pipx/pip) install that HAS a stamp and NO pointer ----------------------
+
+
+@pytest.fixture
+def inplace(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """pipx upgraded in place under a running serve daemon: a readable stamp, no interpreter.
+
+    ``disk_build`` reads the tree itself now, so the stamp is NEW while the pointer
+    (``current_interpreter``) names nothing — the state that used to read as "nothing can
+    be compared" and now has to be reported as drift.
+    """
+    from local_operator.update import InstallKind
+
+    state: dict[str, Any] = {"stamp": NEW}
+    monkeypatch.setattr("local_operator.update.disk_build", lambda *_a, **_k: state["stamp"])
+    monkeypatch.setattr("local_operator.update.current_interpreter", lambda: None)
+    _install_kind_double(monkeypatch, InstallKind.PIPX)
+    return state
+
+
+def test_a_stale_serve_on_a_pipx_install_is_never_signalled_and_the_drift_is_named(
+    inplace: dict[str, Any],
+) -> None:
+    kills: list[tuple[int, int]] = []
+    out = _run([_record(pid=77)], kills=kills, wait_s=0.0)
+    assert kills == [], "SIGUSR1 with no interpreter to exec onto can only make the daemon refuse"
+    warnings = [w for refresh in out for w in refresh.warnings]
+    assert (
+        f"warning: serve pid 77 is on {OLD.label()}, but the install is {NEW.label()}; "
+        "NOTHING was signalled to it"
+    ) in warnings
+    advice = [w for w in warnings if "no generation pointer" in w]
+    assert len(advice) == 1
+    assert "`lop install migrate`" in advice[0] and "`lop services restart`" in advice[0]
+    assert "Restart the app or `lop serve`" in advice[0]
+
+
+def test_a_current_serve_on_a_pipx_install_is_reported_not_warned(inplace: dict[str, Any]) -> None:
+    kills: list[tuple[int, int]] = []
+    out = _run([_record(version=NEW.version, source_ref=NEW.source_ref)], kills=kills)
+    assert kills == []
+    assert out[0].lines == (f"serve pid 4242 is already on {NEW.label()}",)
+    assert not [w for refresh in out for w in refresh.warnings]
+
+
+def test_with_a_pointer_the_same_stale_serve_is_signalled_as_before(
+    pointer: dict[str, Any],
+) -> None:
+    """Negative control: identical daemon and stamp, but an interpreter exists to move onto."""
+    kills: list[tuple[int, int]] = []
+    _run(
+        [_record()],
+        kills=kills,
+        after={4242: _record(instance_id="instance-two", version=NEW.version)},
+    )
+    assert kills == [(4242, RELOAD_SIGNAL)]
+
+
+def test_status_shows_the_real_drift_on_a_pipx_install(
+    inplace: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old "nothing can be compared" is gone: the daemon is named STALE, and no row
+    promises that `lop services restart` will move it."""
+    monkeypatch.setattr(services, "serve_daemon_reports", _fleet([_record()]))
+    monkeypatch.setattr(services, "_supervised_daemon_plists", lambda: [])
+    lines = services.status_lines()
+    assert lines[0] == f"install: {NEW.label()}"
+    assert f"  STALE: serving {OLD.label()}, current is {NEW.label()}" in lines
+    assert "  cannot move itself; restart it by hand" in lines
+    assert not any("will move it" in line for line in lines)
+    assert not any(line.startswith("run `lop services restart` to move") for line in lines)
+    assert any("`lop install migrate`" in line and "Restart the app" in line for line in lines)
+    assert not any("nothing can be compared" in line for line in lines)
+
+
+def test_status_keeps_promising_the_move_when_a_pointer_exists(
+    pointer: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative control for the status wording above."""
+    monkeypatch.setattr(services, "serve_daemon_reports", _fleet([_record()]))
+    monkeypatch.setattr(services, "_supervised_daemon_plists", lambda: [])
+    lines = services.status_lines()
+    assert "  `lop services restart` will move it" in lines
+    assert "run `lop services restart` to move the stale ones onto the current build" in lines

@@ -55,16 +55,24 @@
     "note": "The responding MainPID must also be in local-operator-serve.service's cgroup; do not downgrade this to success.",
     "role": "Serve installation cgroup verification failure"
   },
-  "cli.services_status.restart_inplace_no_pointer": {
-    "role": "lop services restart warning (stderr) from a pipx or pip install that has no generation pointer",
-    "note": "{kind} is the installer's literal name (pipx or pip); keep it verbatim. NOTHING is emphasised on purpose: no daemon was signalled. `lop install migrate` and `lop services restart` are literal commands; keep their backticks."
+  "cli.services_status.restart_inplace_no_build": {
+    "role": "lop services restart warning (stderr) from a pipx or pip install that has no generation pointer and whose installed build could not be read",
+    "note": "{kind} is the installer's literal name (pipx or pip); keep it verbatim. NOTHING is emphasised on purpose: no serve daemon was signalled. The sentence is about serve daemons only; supervised daemons are still restarted by the same command. `lop install migrate` and `lop services restart` are literal commands; keep their backticks."
   },
-  "cli.services_status.install_inplace_no_pointer": {
-    "role": "lop services status first line for a pipx or pip install that has no generation pointer",
-    "note": "{kind} is the installer's literal name (pipx or pip); keep it verbatim. Lowercase start, no final period: it sits among other `install: ...` status lines."
+  "cli.services_status.install_inplace_no_build": {
+    "role": "lop services status first line for a pipx or pip install that has no generation pointer and whose installed build could not be read",
+    "note": "{kind} is the installer's literal name (pipx or pip); keep it verbatim. Lowercase start, no final period: it sits among other `install: ...` status lines. About serve daemons only."
   },
-  "cli.services_status.serve_inplace_no_pointer": {
-    "role": "lop services status action line for serve daemons when the install is pipx or pip with no generation pointer",
-    "note": "Lowercase start, no final period, like the neighbouring status lines. `lop install migrate` and `lop services restart` are literal commands; keep their backticks."
+  "cli.services_status.serve_inplace_no_build": {
+    "role": "lop services status action line for serve daemons when the install is pipx or pip with no generation pointer and no readable build",
+    "note": "Lowercase start, no final period, like the neighbouring status lines. About serve daemons only. `lop install migrate` and `lop services restart` are literal commands; keep their backticks."
+  },
+  "cli.services_status.serve_inplace_drift": {
+    "role": "lop services restart / lop update warning (stderr): one serve daemon runs an older build than the pipx or pip install on disk, and nothing was signalled",
+    "note": "{name} is the daemon's identifier such as 'serve pid 4242', {serving} and {installed} are build labels such as 0.123.13 or 0.127.14@abc1234; keep all three placeholders verbatim. NOTHING is emphasised on purpose: the daemon was left alone."
+  },
+  "cli.services_status.serve_inplace_advice": {
+    "role": "lop services restart / lop update / lop services status advice for a pipx or pip install whose serve daemons are behind the build on disk",
+    "note": "Two sentences, each ending in a full stop; the second starts with a capital. `lop services restart`, `lop serve` and `lop install migrate` are literal commands; keep their backticks. Must read as advice, not as a failure."
   }
 }

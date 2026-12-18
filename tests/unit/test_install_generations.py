@@ -1256,6 +1256,11 @@ class TestDiskBuild:
     def test_an_unreadable_pointer_is_no_answer(
         self, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # A pointer that EXISTS and names nothing is a generation layout with a pruned
+        # target. With NO pointer at all the install upgrades in place and reads its own
+        # tree instead (``TestDiskBuildInPlace`` in test_update.py).
+        update_mod.pointer_path().parent.mkdir(parents=True, exist_ok=True)
+        update_mod.pointer_path().symlink_to(home / "pruned-away")
         monkeypatch.setattr(update_mod, "install_kind", lambda **_k: update_mod.InstallKind.UV_TOOL)
         assert update_mod.disk_build() is None
 

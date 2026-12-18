@@ -3147,12 +3147,29 @@ def disk_build(root: str | Path | None = None) -> BuildStamp | None:
       would read the global pointer, retire on a flip and be respawned onto the
       installed ``lop``: a worktree session silently converted into a global
       one, which is the failure ``design-build-skew`` §6.5 rules out;
-    * **the pointer is unreadable** — no migration yet, a pruned target, an
-      interrupted flip. Every caller treats it as "no evidence of a move", which
-      is the safe direction;
+    * **the pointer is unreadable** — a pruned target, an interrupted flip.
+      Every caller treats it as "no evidence of a move", which is the safe
+      direction FOR A GENERATION, because a generation's own tree is never
+      rewritten. (An install with NO pointer at all is the next section's case,
+      not this one.);
     * **the generation carries no distribution** — then the version half cannot
       be answered honestly, and a version-only stamp would be read as a move by
       whoever compares labels (see ``buildwatch.proves_a_move``).
+
+    **NO POINTER AT ALL** (pipx, pip, and a uv tool that was never migrated)
+    means the install upgrades IN PLACE: the tree this process imports from is
+    the tree a fresh ``lop`` would load, and it is rewritten under a running
+    runtime. Answering ``None`` there — what this function did until now — is not
+    the safe direction, it is the stranded one: ``buildwatch.build_changed`` never
+    sees the rewrite, so an idle runtime on the old build never retires and goes
+    on lazy-importing files from the new one (the GuardConsentRefused turns of a
+    pipx machine upgraded under six runtimes). So the stamp is read FRESH from
+    ``sys.prefix``'s own ``dist-info`` (:func:`_stamp_at` scopes the lookup to
+    that tree, never to the running interpreter's cached metadata). A dist-info
+    that is missing or mid-rewrite is still ``None``, and the build watch's
+    settle window (``buildwatch.BUILD_SETTLE_S``) is what keeps a half-written
+    tree from being read as a move. A pointer that EXISTS but does not resolve
+    stays ``None``: that is a generation layout, and the rule above applies.
 
     ``root`` overrides where the stamp is read from, and it is the e2e seam
     (``LOP_BUILD_PREFIX``): a temp directory carrying a fake ``.lop-source`` and
@@ -3175,7 +3192,12 @@ def disk_build(root: str | Path | None = None) -> BuildStamp | None:
         return None
     target = current_install_root()
     if target is None:
-        return None
+        if pointer_path().is_symlink():
+            return None
+        try:
+            target = Path(sys.prefix).resolve()
+        except OSError:  # an unresolvable prefix is "no install to read"
+            return None
     return _stamp_at(target)
 
 
@@ -11516,6 +11538,18 @@ def _services_stage(*, wait_s: float | None = None, supervised: bool = True) -> 
     # rather than merely survivable.
     refusal = _services_refusal()
     if refusal is not None:
+        # PIPX/PIP: the refusal's "run the update from the install that owns them" is
+        # circular (this IS that install), so the advice that is true replaces it. It
+        # is owned here, not by the caller, because this stage also runs on the
+        # "nothing to install" path and for the mesh member pass, which never reach
+        # ``update_command``'s own call.
+        try:
+            kind = install_kind()
+        except Exception:  # noqa: BLE001 — an unreadable kind keeps the plain refusal
+            kind = InstallKind.UNKNOWN
+        if kind in (InstallKind.PIPX, InstallKind.PIP):
+            _advise_inplace_daemons(kind)
+            return StageReport()
         print(
             f"warning: {refusal}, so it does not own this machine's services and none "
             "were moved; run `lop services status` to see them, and run the update "
@@ -12738,7 +12772,10 @@ def _update_command_body(
         print(line)
     _reach("services")
     stage = _run_services_tail(services=services)
-    _advise_inplace_daemons(kind)
+    if not services:
+        # With the services stage on, a pipx/pip refusal has already given this advice
+        # in place of its own sentence; saying it again would print it twice.
+        _advise_inplace_daemons(kind)
     _roll_after_update(before=result.installed, after=installed, via="update", roll=roll)
     _reach("report")
     _emit_update_report(
