@@ -25,6 +25,7 @@ if TYPE_CHECKING:  # pragma: no cover - import weight guard, not a behaviour
     from local_operator.harness.types import ProviderFailure
     from local_operator.providers.controller import CatalogueEntry, ProviderController
     from local_operator.providers.radient_recovery import RecoveryFacts
+    from local_operator.providers.usage import UsageReport
 
 
 def quota_model_entry(
@@ -40,14 +41,6 @@ def quota_model_entry(
     unreported price remains the unknown ``-1``, never an invented free row.
     """
     strict = bool(getattr(controller, "_strict_reads", False))
-    if strict:
-        from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
-
-        if credential_provider_id(provider) in PASSIVE_USAGE_PROVIDERS:
-            # The verdict's only model inputs are registry price/routing facts.
-            # An account-scoped cached listing adds no passive-quota evidence and
-            # is ambiguous when two login rows name different catalogue scopes.
-            return controller.entry_for(provider, model_id)
     try:
         rows = controller.initial_catalogue()
     except Exception:  # noqa: BLE001 — a broken frame falls back to the registry row
@@ -116,6 +109,25 @@ def cached_radient_facts(provider: str, *, strict: bool = False) -> "RecoveryFac
         return None
 
 
+def _exact_account_identities(reports: list["UsageReport"], expected: list[str]) -> bool:
+    """Whether stored OAuth accounts and reports map one-to-one, without blanks."""
+    if not expected or len(reports) != len(expected):
+        return False
+    if any(not isinstance(identity, str) or not identity.strip() for identity in expected):
+        return False
+    report_ids: list[str] = []
+    for report in reports:
+        identity = report.identity
+        if not isinstance(identity, str) or not identity.strip():
+            return False
+        report_ids.append(identity)
+    return (
+        len(set(expected)) == len(expected)
+        and len(set(report_ids)) == len(report_ids)
+        and set(report_ids) == set(expected)
+    )
+
+
 def build_provider_limit_metadata(
     *,
     raw: str,
@@ -128,15 +140,17 @@ def build_provider_limit_metadata(
 ) -> dict[str, Any] | None:
     """Build versioned evidence for one explicitly attributed incident.
 
-    Direct billing evidence comes from the existing incident classification or
-    the matching typed ``ProviderFailure``; it needs no account read. Quota
-    evidence comes only from the active session's committed cache and the
-    shared quota verdict under STRICT account/cache reads. Healthy, unknown,
-    stale, incomplete, mixed-credential, unreadable, and unattributed cases
-    return ``None`` so callers omit the additive object. Cached output pairing
-    is deliberate: subscription requires ``limit_reached`` plus a finite reset
-    strictly after the failure; balance and Radient require ``depleted``.
-    ``unverified`` and every other ambiguous pairing are never emitted.
+    Direct typed billing evidence needs no account read and is the ONLY source
+    of balance/Radient metadata. Cached evidence is intentionally limited to
+    NON-PASSIVE STORED-OAUTH SUBSCRIPTION verdicts from the active session's
+    committed cache. Passive providers return before any controller, cache,
+    account, catalogue, or secret read. Expected identities must be nonempty and
+    unique, with exactly one unique, nonblank report identity per expected
+    account; API-key-only, environment-only, cached balance/Radient, healthy,
+    unknown, stale, incomplete, mixed-credential, unreadable, and unattributed
+    cases return ``None``. Cached subscription output requires
+    ``limit_reached`` plus a finite reset strictly after the failure. Existing
+    pairing checks remain in force, and every ambiguous case is omitted.
 
     ``auth_store`` belongs to the session and is deliberately NOT closed here.
     The controller and its new WAL-aware, SQL-read-only cache handle are opened
@@ -199,6 +213,12 @@ def build_provider_limit_metadata(
 
     if not quota_incident or auth_store is None:
         return None
+    from local_operator.providers.usage import PASSIVE_USAGE_PROVIDERS
+
+    if storage_provider in PASSIVE_USAGE_PROVIDERS:
+        # Passive auth metadata is not unambiguous historical incident evidence.
+        # Return BEFORE opening the cache/controller or touching account/secrets.
+        return None
     if storage_provider == "radient":
         # Radient promo spend/concurrency responses already carry their own
         # authoritative remedy; cached balance evidence must not rewrite them.
@@ -223,6 +243,8 @@ def build_provider_limit_metadata(
         )
         reports = controller.cached_usage_reports(provider)
         expected = controller.expected_oauth_identities(provider)
+        if not _exact_account_identities(reports, expected):
+            return None
         verdict = evaluate_quota_notice(
             provider=provider,
             model=model_id,
@@ -254,6 +276,11 @@ def build_provider_limit_metadata(
         if verdict.state != "depleted":
             return None
     else:
+        return None
+    # Direct typed billing above is the sole balance/Radient evidence path.
+    # Cached output is deliberately subscription-only under the exact identity
+    # contract above; all other verdicts keep the neutral UI fallback.
+    if verdict.kind != "subscription":
         return None
     # Every account supports the verdict, so the OLDEST report is the honest
     # evidence timestamp for the set. Reports fetched AFTER the failure, or with

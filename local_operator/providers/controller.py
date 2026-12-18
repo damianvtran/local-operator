@@ -799,12 +799,10 @@ class ProviderController:
         change = getattr(self.auth_store, method, None)
         return bool(change(credential_id)) if callable(change) else False
 
-    def credential_rows_for_evidence(
-        self, provider: str, *, unscoped_default: bool = False
-    ) -> list["StoredCredential"]:
+    def credential_rows_for_evidence(self, provider: str) -> list["StoredCredential"]:
         """Read one provider's rows, with authoritative IDs in strict mode.
 
-        Interactive callers retain their historical scoped or unscoped read.
+        Interactive callers retain their historical provider-scoped read.
         Incident evidence instead always reads the storage provider and requires
         the store's independent inventory to name EXACTLY the same enabled rows;
         a partial or malformed result must never become account evidence.
@@ -814,10 +812,7 @@ class ProviderController:
             # Check BEFORE reading: even an unrelated provider's metadata is
             # outside this incident's authority and must not satisfy its evidence.
             raise RuntimeError("strict incident evidence provider scope mismatch")
-        if unscoped_default and not self._strict_reads:
-            rows = self.auth_store.list_credentials(provider=None)
-        else:
-            rows = self.auth_store.list_credentials(storage)
+        rows = self.auth_store.list_credentials(storage)
         if not self._strict_reads:
             return rows
         if not isinstance(rows, list):
@@ -862,15 +857,19 @@ class ProviderController:
     def has_any_credential(self, provider: str) -> bool:
         """Whether ``provider`` (or its storage id) has a stored credential."""
         storage = credential_provider_id(provider)
-        rows = self.credential_rows_for_evidence(provider, unscoped_default=True)
-        if storage == "meta-muse":
+        if self._strict_reads:
+            rows = self.credential_rows_for_evidence(provider)
+        else:
+            # Interactive behavior is unchanged, including its registry-wide read.
+            rows = self.auth_store.list_credentials(provider=None)
+        if storage == "meta-muse" and not self._strict_reads:
+            # Strict evidence is metadata-only and never invokes an OAuth secret
+            # extractor. The interactive catalogue keeps its established behavior.
             try:
                 extractor_factory = getattr(self.auth_store, "_oauth_key_fn", None)
                 extractor = extractor_factory(storage) if extractor_factory is not None else None
                 return any(c.provider == storage and extractor and extractor(c.data) for c in rows)
             except Exception:  # noqa: BLE001 - locked/inaccessible is not usable
-                if self._strict_reads:
-                    raise
                 return False
         return any(c.provider == storage for c in rows)
 
@@ -2988,7 +2987,7 @@ class ProviderController:
         from local_operator.providers.usage import meta_muse_usage_report
 
         reports = []
-        for row in self.credential_rows_for_evidence("meta-muse"):
+        for row in self.auth_store.list_credentials("meta-muse"):
             if row.credential_type != "oauth" or row.disabled_cause:
                 continue
             report = meta_muse_usage_report(row.data)
@@ -3005,7 +3004,7 @@ class ProviderController:
         from local_operator.providers.usage import google_ai_ultra_usage_report
 
         reports = []
-        for row in self.credential_rows_for_evidence(provider):
+        for row in self.auth_store.list_credentials(provider):
             if row.credential_type == "oauth" and row.disabled_cause is None:
                 report = google_ai_ultra_usage_report(row.data)
                 report.identity = credential_identity(row)

@@ -8,11 +8,13 @@ transcript payload back; no renderer or live provider is involved.
 from __future__ import annotations
 
 import json
+import socket
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -23,6 +25,7 @@ from local_operator.harness.types import (
     ProviderFailure,
     StreamModelEvent,
 )
+from local_operator.providers import quota_evidence as qe
 from local_operator.providers import radient_recovery as rr
 from local_operator.providers.auth_store import AuthStore, OAuthAccess
 from local_operator.providers.controller import ProviderController
@@ -187,6 +190,8 @@ async def _journal(
     rendered: str = "",
     provider_failure: ProviderFailure | None = None,
     auth_store: AuthStore | None = None,
+    evidence_monkeypatch: pytest.MonkeyPatch | None = None,
+    evidence_setup: Callable[[pytest.MonkeyPatch], None] | None = None,
 ) -> dict[str, Any]:
     selected = MODEL.model_copy(
         update={
@@ -198,14 +203,21 @@ async def _journal(
     if auth_store is not None:
         attach_auth_dispose(session, auth_store)
     try:
-        landed = await session.journal_incident(
-            raw,
-            provider=provider,
-            model=model,
-            failover_from=failover_from,
-            rendered=rendered,
-            provider_failure=provider_failure,
-        )
+        incident: dict[str, Any] = {
+            "provider": provider,
+            "model": model,
+            "failover_from": failover_from,
+            "rendered": rendered,
+            "provider_failure": provider_failure,
+        }
+        if evidence_monkeypatch is not None and evidence_setup is not None:
+            # Session startup/teardown has unrelated provider probes. Guard ONLY
+            # the evidence collection inside journal_incident.
+            with evidence_monkeypatch.context() as scoped:
+                evidence_setup(scoped)
+                landed = await session.journal_incident(raw, **incident)
+        else:
+            landed = await session.journal_incident(raw, **incident)
         assert landed is True
         details = _incident_details(tmp_path)
         live = [
@@ -443,7 +455,7 @@ async def test_unknown_provider_omits_uncertain_metadata(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_definite_cached_subscription_uses_latest_committed_wal_and_never_fetches(
+async def test_guarded_definite_cached_subscription_uses_latest_committed_wal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     email = "synthetic@example.invalid"
@@ -492,23 +504,10 @@ async def test_definite_cached_subscription_uses_latest_committed_wal_and_never_
         finally:
             display.close()
 
-        calls: list[str] = []
+        observed: dict[str, list[str]] = {}
 
-        async def fetch_spy(*args: Any, **kwargs: Any) -> None:
-            calls.append("fetch")
-            raise AssertionError("incident evidence attempted a live fetch")
-
-        def usage_write_spy(*args: Any, **kwargs: Any) -> None:
-            calls.append("usage-write")
-            raise AssertionError("incident evidence attempted a usage write")
-
-        def auth_write_spy(*args: Any, **kwargs: Any) -> None:
-            calls.append("auth-write")
-            raise AssertionError("incident evidence attempted an auth write")
-
-        monkeypatch.setattr(ProviderController, "fetch_usage", fetch_spy)
-        monkeypatch.setattr(UsageCacheStore, "set", usage_write_spy)
-        monkeypatch.setattr(AuthStore, "upsert_credential", auth_write_spy)
+        def setup(scoped: pytest.MonkeyPatch) -> None:
+            observed["side_effects"] = _side_effect_guards(scoped)
 
         details = await _journal(
             tmp_path,
@@ -516,9 +515,11 @@ async def test_definite_cached_subscription_uses_latest_committed_wal_and_never_
             provider="anthropic",
             model="claude-synthetic",
             auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
         )
 
-        assert calls == []
+        assert observed["side_effects"] == []
         assert details["provider_limit"] == {
             "version": 1,
             "provider": "anthropic",
@@ -536,11 +537,16 @@ async def test_definite_cached_subscription_uses_latest_committed_wal_and_never_
 
 
 @pytest.mark.asyncio
-async def test_definite_cached_api_credit_depletion(tmp_path: Path) -> None:
+@pytest.mark.parametrize("environment_only", [False, True])
+async def test_cached_api_key_only_credit_depletion_is_intentionally_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, environment_only: bool
+) -> None:
+    if environment_only:
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-deepseek-key")
     rig = _CachedRig(
         tmp_path,
         "deepseek",
-        [{"type": "api_key", "key": "synthetic-deepseek-key"}],
+        [] if environment_only else [{"type": "api_key", "key": "synthetic-deepseek-key"}],
     )
     try:
         rig.seed(
@@ -554,18 +560,51 @@ async def test_definite_cached_api_credit_depletion(tmp_path: Path) -> None:
             model="deepseek-chat",
             auth_store=rig.store,
         )
-        assert details["provider_limit"] == {
-            "version": 1,
-            "provider": "deepseek",
-            "model_id": "deepseek-chat",
-            "brand": "DeepSeek",
-            "state": "depleted",
-            "kind": "balance",
-            "resets_at_ms": None,
-            "observed_at_ms": NOW_MS,
-            "evidence_at_ms": NOW_MS - 2_000,
-            "source": "cached",
-        }
+        # Stored-OAuth subscription evidence is the only cached emitted path.
+        assert "provider_limit" not in details
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_cached_stored_oauth_balance_is_intentionally_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email = "a@example.invalid"
+    rig = _CachedRig(
+        tmp_path,
+        "kimi",
+        [{"type": "oauth", "access": "synthetic-a", "refresh": "r-a", "email": email}],
+    )
+    try:
+        rig.seed(
+            "kimi",
+            [_balance("kimi", identity=email, remaining=0.0, fetched_at=NOW_MS - 2_000)],
+        )
+        verdicts: list[Any] = []
+        real_evaluate = qe.evaluate_quota_notice
+
+        def setup(scoped: pytest.MonkeyPatch) -> None:
+            def evaluate_spy(*args: Any, **kwargs: Any) -> Any:
+                verdict = real_evaluate(*args, **kwargs)
+                verdicts.append(verdict)
+                return verdict
+
+            scoped.setattr(qe, "evaluate_quota_notice", evaluate_spy)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="kimi",
+            model="kimi-k2",
+            auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
+        )
+        # Exact identities are necessary but not sufficient: cached output is
+        # subscription-only; direct typed billing owns balance/credit metadata.
+        assert [verdict.kind for verdict in verdicts] == ["balance"]
+        assert "provider_limit" not in details
     finally:
         rig.close()
 
@@ -1099,6 +1138,120 @@ async def test_direct_journal_samples_observation_before_any_await(
     assert details["provider_limit"]["evidence_at_ms"] == NOW_MS
 
 
+def test_side_effect_guards_are_armed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator.providers import meta_muse_credentials
+    from local_operator.secrets import client as secret_client
+
+    calls = _side_effect_guards(monkeypatch)
+    with pytest.raises(AssertionError, match="socket.create_connection"):
+        socket.create_connection(("synthetic.invalid", 9))
+    with pytest.raises(AssertionError, match="secret.muse_read_key"):
+        meta_muse_credentials.read_key({}, None)
+    with pytest.raises(AssertionError, match="secret.ensure_broker"):
+        secret_client.ensure_broker()
+    client = httpx.Client()
+    try:
+        with pytest.raises(AssertionError, match="http.send"):
+            client.send(httpx.Request("GET", "http://synthetic.invalid"))
+    finally:
+        client.close()
+    assert calls == [
+        "socket.create_connection",
+        "secret.muse_read_key",
+        "secret.ensure_broker",
+        "http.send",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "blank",
+        "whitespace",
+        "duplicate-report",
+        "unexpected-report",
+        "missing-report",
+        "extra-report",
+        "duplicate-expected",
+    ],
+)
+async def test_cached_identity_mapping_must_be_exact_before_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, case: str
+) -> None:
+    email_a = "a@example.invalid"
+    email_b = "b@example.invalid"
+    rig = _CachedRig(
+        tmp_path,
+        "anthropic",
+        [
+            {"type": "oauth", "access": "synthetic-a", "refresh": "r-a", "email": email_a},
+            {"type": "oauth", "access": "synthetic-b", "refresh": "r-b", "email": email_b},
+        ],
+    )
+
+    def report(identity: str | None) -> UsageReport:
+        return _window(
+            "anthropic",
+            identity=identity,
+            fraction=1.0,
+            fetched_at=NOW_MS - 1_000,
+            resets_at_ms=NOW_MS + 3_600_000,
+        )
+
+    a, b, unexpected = report(email_a), report(email_b), report("unexpected@example.invalid")
+    reports = {
+        "blank": [report(None), b],
+        "whitespace": [report("   "), b],
+        "duplicate-report": [a, a],
+        "unexpected-report": [a, unexpected],
+        "missing-report": [a],
+        "extra-report": [a, b, unexpected],
+        "duplicate-expected": [a, b],
+    }[case]
+    try:
+        rig.seed("anthropic", reports)
+        evaluate_calls: list[Any] = []
+        model_calls: list[Any] = []
+        real_evaluate = qe.evaluate_quota_notice
+        real_model_entry = qe.quota_model_entry
+
+        def evaluate_spy(*args: Any, **kwargs: Any) -> Any:
+            evaluate_calls.append(kwargs)
+            return real_evaluate(*args, **kwargs)
+
+        def model_spy(*args: Any, **kwargs: Any) -> Any:
+            model_calls.append(kwargs)
+            return real_model_entry(*args, **kwargs)
+
+        def setup(scoped: pytest.MonkeyPatch) -> None:
+            scoped.setattr(qe, "evaluate_quota_notice", evaluate_spy)
+            scoped.setattr(qe, "quota_model_entry", model_spy)
+            if case == "duplicate-expected":
+                real_expected = ProviderController.expected_oauth_identities
+
+                def expected_spy(controller: ProviderController, provider: str) -> list[str]:
+                    values = real_expected(controller, provider)
+                    return [values[0], values[0]] if controller._strict_reads else values
+
+                scoped.setattr(ProviderController, "expected_oauth_identities", expected_spy)
+
+        details = await _journal(
+            tmp_path,
+            "429 quota exceeded",
+            provider="anthropic",
+            model="claude-synthetic",
+            auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
+        )
+
+        assert "provider_limit" not in details
+        assert evaluate_calls == [] and model_calls == []
+    finally:
+        rig.close()
+
+
 def _inventory_spy(
     monkeypatch: pytest.MonkeyPatch,
     store: AuthStore,
@@ -1124,6 +1277,90 @@ def _inventory_spy(
     monkeypatch.setattr(store, "list_credentials", list_spy)
     monkeypatch.setattr(store, "current_credential_ids", current_ids_spy)
     return reads, guards
+
+
+def _side_effect_guards(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fail any network, secret, broker, fetch, or write attempted by evidence."""
+    from local_operator.providers import (
+        google_ai_ultra_credentials,
+        meta_muse_credentials,
+    )
+    from local_operator.providers import registry as provider_registry
+    from local_operator.secrets import client as secret_client
+
+    calls: list[str] = []
+
+    def guard(name: str) -> Any:
+        def forbidden(*args: Any, **kwargs: Any) -> None:
+            calls.append(name)
+            raise AssertionError(f"forbidden evidence side effect: {name}")
+
+        return forbidden
+
+    monkeypatch.setattr(socket.socket, "connect", guard("socket.connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", guard("socket.connect_ex"))
+    monkeypatch.setattr(socket, "create_connection", guard("socket.create_connection"))
+    monkeypatch.setattr(httpx.Client, "send", guard("http.send"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", guard("http.async_send"))
+    monkeypatch.setattr(secret_client, "ensure_broker", guard("secret.ensure_broker"))
+    monkeypatch.setattr(provider_registry, "provider_secret_value", guard("secret.provider_value"))
+    monkeypatch.setattr(meta_muse_credentials, "read_key", guard("secret.muse_read_key"))
+    monkeypatch.setattr(google_ai_ultra_credentials, "load_key", guard("secret.google_load_key"))
+    monkeypatch.setattr(ProviderController, "fetch_usage", guard("provider.fetch_usage"))
+    monkeypatch.setattr(UsageCacheStore, "set", guard("usage.set"))
+    monkeypatch.setattr(UsageCacheStore, "invalidate", guard("usage.invalidate"))
+    monkeypatch.setattr(UsageCacheStore, "try_lease", guard("usage.try_lease"))
+    monkeypatch.setattr(AuthStore, "upsert_credential", guard("auth.upsert"))
+    monkeypatch.setattr(AuthStore, "_update_payload", guard("auth.update_payload"))
+    monkeypatch.setattr(AuthStore, "record_muse_usage", guard("auth.record_muse"))
+    monkeypatch.setattr(AuthStore, "record_google_ai_ultra_outcome", guard("auth.record_google"))
+
+    real_oauth_key_fn = AuthStore._oauth_key_fn
+
+    def oauth_key_spy(store: AuthStore, provider: str) -> Any:
+        calls.append("secret.oauth_key_factory")
+        return real_oauth_key_fn(store, provider)
+
+    monkeypatch.setattr(AuthStore, "_oauth_key_fn", oauth_key_spy)
+    return calls
+
+
+def _strict_construction_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record strict producer resources without changing their behavior."""
+    calls: list[str] = []
+    real_controller_init = ProviderController.__init__
+    real_cache_init = UsageCacheStore.__init__
+
+    def controller_init(controller: ProviderController, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("strict_reads"):
+            calls.append("controller")
+        real_controller_init(controller, *args, **kwargs)
+
+    def cache_init(cache: UsageCacheStore, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("read_only") and kwargs.get("wal_aware"):
+            calls.append("cache")
+        real_cache_init(cache, *args, **kwargs)
+
+    monkeypatch.setattr(ProviderController, "__init__", controller_init)
+    monkeypatch.setattr(UsageCacheStore, "__init__", cache_init)
+    return calls
+
+
+def _passive_evidence_observer(
+    store: AuthStore, *, only: list[Any] | None = None
+) -> tuple[Callable[[pytest.MonkeyPatch], None], dict[str, Any]]:
+    observed: dict[str, Any] = {}
+
+    def setup(scoped: pytest.MonkeyPatch) -> None:
+        reads, guards = _inventory_spy(scoped, store, only=only)
+        observed.update(
+            reads=reads,
+            guards=guards,
+            side_effects=_side_effect_guards(scoped),
+            constructions=_strict_construction_spy(scoped),
+        )
+
+    return setup, observed
 
 
 def _seed_muse_account(store: AuthStore, subject: str, used_percent: int) -> Any:
@@ -1192,7 +1429,7 @@ async def test_muse_partial_passive_inventory_cannot_emit_subscription_metadata(
         _seed_muse_account(rig.store, "A", 25)
         depleted = _seed_muse_account(rig.store, "B", 100)
         visible = [row for row in rig.store.list_credentials("meta-muse") if row.id == depleted.id]
-        reads, guards = _inventory_spy(monkeypatch, rig.store, only=visible)
+        setup, observed = _passive_evidence_observer(rig.store, only=visible)
 
         details = await _journal(
             tmp_path,
@@ -1200,26 +1437,26 @@ async def test_muse_partial_passive_inventory_cannot_emit_subscription_metadata(
             provider="meta-muse",
             model="muse-wonder-1.0",
             auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
         )
 
         assert "provider_limit" not in details
-        assert (
-            bool(guards) and set(guards) == {"meta-muse"},
-            bool(reads) and all(read == "meta-muse" for read in reads),
-        ) == (True, True)
+        assert observed["reads"] == [] and observed["guards"] == []
+        assert observed["constructions"] == [] and observed["side_effects"] == []
     finally:
         rig.close()
 
 
 @pytest.mark.asyncio
-async def test_muse_complete_depleted_passive_inventory_preserves_metadata(
+async def test_muse_complete_passive_inventory_omits_before_account_or_secret_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = _CachedRig(tmp_path, "meta-muse", [])
     try:
         _seed_muse_account(rig.store, "A", 100)
         _seed_muse_account(rig.store, "B", 100)
-        reads, guards = _inventory_spy(monkeypatch, rig.store)
+        setup, observed = _passive_evidence_observer(rig.store)
 
         details = await _journal(
             tmp_path,
@@ -1227,24 +1464,14 @@ async def test_muse_complete_depleted_passive_inventory_preserves_metadata(
             provider="meta-muse",
             model="muse-wonder-1.0",
             auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
         )
 
-        assert details["provider_limit"] == {
-            "version": 1,
-            "provider": "meta-muse",
-            "model_id": "muse-wonder-1.0",
-            "brand": "Muse Code",
-            "state": "limit_reached",
-            "kind": "subscription",
-            "resets_at_ms": NOW_MS + 3_600_000,
-            "observed_at_ms": NOW_MS,
-            "evidence_at_ms": NOW_MS - 1_000,
-            "source": "cached",
-        }
-        assert (
-            bool(guards) and set(guards) == {"meta-muse"},
-            bool(reads) and all(read == "meta-muse" for read in reads),
-        ) == (True, True)
+        assert "provider_limit" not in details
+        assert observed["side_effects"] == []
+        assert observed["constructions"] == []
+        assert observed["reads"] == [] and observed["guards"] == []
     finally:
         rig.close()
 
@@ -1260,7 +1487,7 @@ async def test_google_partial_passive_inventory_cannot_emit_subscription_metadat
         visible = [
             row for row in rig.store.list_credentials("google-ai-ultra") if row.id == depleted.id
         ]
-        reads, guards = _inventory_spy(monkeypatch, rig.store, only=visible)
+        setup, observed = _passive_evidence_observer(rig.store, only=visible)
 
         details = await _journal(
             tmp_path,
@@ -1268,26 +1495,26 @@ async def test_google_partial_passive_inventory_cannot_emit_subscription_metadat
             provider="google-ai-ultra",
             model="gemini-4-hydrogen",
             auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
         )
 
         assert "provider_limit" not in details
-        assert (
-            bool(guards) and set(guards) == {"google-ai-ultra"},
-            bool(reads) and all(read == "google-ai-ultra" for read in reads),
-        ) == (True, True)
+        assert observed["reads"] == [] and observed["guards"] == []
+        assert observed["constructions"] == [] and observed["side_effects"] == []
     finally:
         rig.close()
 
 
 @pytest.mark.asyncio
-async def test_google_complete_depleted_passive_inventory_preserves_metadata(
+async def test_google_complete_passive_inventory_omits_before_account_or_secret_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = _CachedRig(tmp_path, "google-ai-ultra", [])
     try:
         _seed_google_account(rig.store, "A", depleted=True)
         _seed_google_account(rig.store, "B", depleted=True)
-        reads, guards = _inventory_spy(monkeypatch, rig.store)
+        setup, observed = _passive_evidence_observer(rig.store)
 
         details = await _journal(
             tmp_path,
@@ -1295,23 +1522,12 @@ async def test_google_complete_depleted_passive_inventory_preserves_metadata(
             provider="google-ai-ultra",
             model="gemini-4-hydrogen",
             auth_store=rig.store,
+            evidence_monkeypatch=monkeypatch,
+            evidence_setup=setup,
         )
 
-        assert details["provider_limit"] == {
-            "version": 1,
-            "provider": "google-ai-ultra",
-            "model_id": "gemini-4-hydrogen",
-            "brand": "Google AI Ultra",
-            "state": "limit_reached",
-            "kind": "subscription",
-            "resets_at_ms": NOW_MS + 3_600_000,
-            "observed_at_ms": NOW_MS,
-            "evidence_at_ms": NOW_MS,
-            "source": "cached",
-        }
-        assert (
-            bool(guards) and set(guards) == {"google-ai-ultra"},
-            bool(reads) and all(read == "google-ai-ultra" for read in reads),
-        ) == (True, True)
+        assert "provider_limit" not in details
+        assert observed["reads"] == [] and observed["guards"] == []
+        assert observed["constructions"] == [] and observed["side_effects"] == []
     finally:
         rig.close()
