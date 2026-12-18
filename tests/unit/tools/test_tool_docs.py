@@ -776,7 +776,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # (1-90) and ``repo_path`` params, and ``excessive_human_approval_asks`` in
     # the canonical member schema (802 -> 910; deferred tool, 0 upfront prompt
     # tokens, well under the 8 KiB soft cap; no other entry moved).
-    "guard": 910,
+    # Guard friction insights (friction_v1, PR #5463): adds ``unnecessary_blocking``
+    # report kind, closed ``friction_kind`` enum param, and friction advisory/event
+    # codes to the deferred ``tool://guard`` doc (910 -> 1015; 0 upfront prompt
+    # tokens, well under the 8 KiB soft cap; no other entry moved).
+    "guard": 1015,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1
