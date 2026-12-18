@@ -909,9 +909,107 @@ def format_wake_delivery_text(due: DueWake) -> str:
     return f"{envelope} {WAKE_SCRATCH_CLAUSE} {posture}\n\n{schedule.message}"
 
 
+def wake_skip_paragraph(count: int) -> str:
+    """The ONE model-facing paragraph a nonzero skip count is rendered as.
+
+    NEUTRAL on purpose: it states that occurrences were missed and collapsed into
+    this delivery, and says nothing about WHY.  A clock jump, a sleeping laptop or
+    an event-loop stall in a session that never closed is a live skip, and telling
+    the model "the session was closed ... after the resume" about it is false
+    (review round 1, D2); the full closed/resume sentence stays with the genuine
+    load-time recovery in ``Session._missed_delivery_note``.  Zero has no
+    paragraph — callers must not call this for it.
+    """
+    if count == 1:
+        return "(1 occurrence was missed.)"  # i18n: ignore model-facing wake prompt
+    return (  # i18n: ignore model-facing wake prompt
+        f"({count} occurrences were missed and have been deduplicated into this single delivery.)"
+    )
+
+
+def render_wake_skip_text(text: str, *, previous_count: int, total_count: int) -> str:
+    """Re-render a wake delivery ``text`` so it reports ``total_count`` skips.
+
+    Shape invariant — the ENVELOPE IS ALWAYS THE FIRST ``\\n\\n`` SEGMENT::
+
+        <unchanged envelope>\\n\\n<optional skip paragraph>\\n\\n<verbatim message>
+
+    That ordering is not cosmetic.  ``wake_receipt_headline`` (rows.py), the TUI
+    ``WakeBlock._summary`` and the phone fold all take the identity from the first
+    segment and show the rest as the body.  A note placed FIRST became the
+    headline, pushed ``w1`` off the collapsed row and leaked the cancel/posture
+    envelope into the expansion (review round 1, D1).
+
+    ``previous_count`` is how many skips ``text`` ALREADY reports as a generated
+    paragraph (0 when it has none): the previous paragraph is removed by that
+    STRUCTURAL count — its exact generated string, and only at the head of the
+    body — never by searching the user's own message for similar words.
+    ``previous_count == total_count`` (notably 0 -> 0) returns ``text``
+    unchanged, so a delivery with nothing to report is byte-identical to one
+    that never went through this function.
+    """
+    if previous_count == total_count:
+        return text
+    envelope, sep, body = text.partition("\n\n")
+    if previous_count > 0:
+        previous = wake_skip_paragraph(previous_count)
+        if body == previous:
+            body = ""
+        elif body.startswith(previous + "\n\n"):
+            body = body[len(previous) + 2 :]
+    paragraph = wake_skip_paragraph(total_count) if total_count > 0 else ""
+    if not sep:
+        # An envelope with no body (an empty message): nothing to separate from.
+        return f"{envelope}\n\n{paragraph}" if paragraph else envelope
+    if paragraph and body:
+        return f"{envelope}\n\n{paragraph}\n\n{body}"
+    if paragraph:
+        return f"{envelope}\n\n{paragraph}"
+    return f"{envelope}\n\n{body}"
+
+
 # ---------------------------------------------------------------------------
 # Live scheduler
 # ---------------------------------------------------------------------------
+
+
+def _occurrence_signature(
+    row: WakeSchedule,
+) -> tuple[int, int | None, int | None, int | None, int, int]:
+    """The fields that make a row THE occurrence :meth:`WakeScheduler.load` adopted.
+
+    Timing (``next_due_at``), recurrence (``every_ms``), bounds (``until_at``,
+    ``limit``), progress (``fired_count``) and identity (``created_at``) — but NOT
+    ``message``/``notify``/``hidden``: rewording a wake does not make it a
+    different occurrence, whereas retiming or re-bounding it does.
+    """
+    return (
+        row.next_due_at,
+        row.every_ms,
+        row.until_at,
+        row.limit,
+        row.fired_count,
+        row.created_at,
+    )
+
+
+@dataclass(frozen=True)
+class _LoadedOccurrence:
+    """What :meth:`WakeScheduler.load` remembers about ONE adopted occurrence.
+
+    ``anchor_ms``: the row's ORIGINAL due time (an overdue row's persisted due, or
+    an early-pulled row's own future due) — recurrence advances from it.
+    ``reported_due``: the ``due`` count the load-time catch-up already told the
+    agent for this id, subtracted at pump so only NEW skips are reported.
+    ``signature``: :func:`_occurrence_signature` of the row AS ADOPTED (after the
+    grace re-arm, which is the row every caller then sees). An update that
+    changes it has replaced the occurrence, so the record no longer applies and
+    must not be used to advance or count the replacement.
+    """
+
+    anchor_ms: int
+    reported_due: int
+    signature: tuple[int, int | None, int | None, int | None, int, int]
 
 
 class WakeScheduler:
@@ -991,18 +1089,15 @@ class WakeScheduler:
         # the session aggregates them into ONE catch-up delivery instead of
         # letting each overdue wake fire its own turn seconds apart.
         self._missed: list[MissedWakeOccurrence] = []
-        #: id -> ORIGINAL due time of every row :meth:`load` adopted overdue or
-        #: pulled forward.  The grace re-arm is only a delivery signal; recurrence
-        #: must advance from this anchor or every late load re-phases the row.
-        self._cadence_anchors: dict[str, int] = {}
-        #: ONLY future rows pulled into a supervisor's catch-up.  Keeping this
-        #: separate from the universal anchors is what prevents an ordinary
-        #: overdue load from being folded into a catch-up or delivered twice.
-        self._early_pulled: set[str] = set()
-        #: id -> UNCLAMPED due_while_down count already reported by load's
-        #: catch-up snapshot.  Pump emits only the nonnegative delta from this
-        #: baseline, so old skips are never reported a second time.
-        self._load_reported_skips: dict[str, int] = {}
+        #: id -> the ONE record :meth:`load` keeps for each row it adopted overdue
+        #: or pulled forward: the ORIGINAL due time recurrence must advance from
+        #: (the grace re-arm is only a delivery signal; advancing from it would
+        #: re-phase every late load) AND the count the load-time catch-up already
+        #: reported (so pump emits only the nonnegative delta).  One record per id
+        #: rather than two parallel maps, because the two facts describe the SAME
+        #: adopted occurrence and must be kept, replaced or dropped together — see
+        #: :class:`_LoadedOccurrence` and :meth:`_update_locked`.
+        self._loaded: dict[str, _LoadedOccurrence] = {}
 
     @property
     def schedules(self) -> tuple[WakeSchedule, ...]:
@@ -1143,7 +1238,7 @@ class WakeScheduler:
         catch-up too (``early`` set), so the boot already paid for delivers them
         instead of a second cold boot minutes later. Each keeps its own id and
         original due time in the delivered text, fires exactly once, and — if
-        recurring — advances from its OWN due time (``_cadence_anchors``), so its
+        recurring — advances from its OWN due time (``_loaded``), so its
         cadence does not drift. Operator-set (cli/desktop/tui), ``notify`` and
         internal/hidden rows are never pulled: a person's reminder, or one that
         pings the desktop, is promised at its time, and internal timers are
@@ -1154,11 +1249,12 @@ class WakeScheduler:
         overdue_ids: set[str] = set()
         #: id -> (original due, pre-re-arm row) of every overdue row: the
         #: pull-forward trigger set and the rows eligible for its catch-up fold.
-        #: Cadence anchors are tracked separately for every adopted row.
         overdue: dict[str, tuple[int, WakeSchedule]] = {}
-        self._cadence_anchors = {}
-        self._early_pulled = set()
-        self._load_reported_skips = {}
+        #: id -> (original due, count the load-time catch-up reports) for EVERY
+        #: row adopted overdue or pulled early; turned into :class:`_LoadedOccurrence`
+        #: records once the adopted rows (and so their signatures) are final.
+        pending: dict[str, tuple[int, int]] = {}
+        early_pulled: set[str] = set()
         for schedule in schedules:
             # Persisted rows are untrusted input: a hand-edited or truncated
             # transcript can carry values the field constraints reject, and
@@ -1176,8 +1272,7 @@ class WakeScheduler:
                 # a supervisor pull.  The baseline is unclamped like the `due`
                 # count the session aggregates, including for hidden rows (whose
                 # live delta is suppressed later).
-                self._cadence_anchors[copy.id] = original_due
-                self._load_reported_skips[copy.id] = reported
+                pending[copy.id] = (original_due, reported)
                 skipped = missed_occurrences(copy, now)
                 if skipped:
                     missed.append(
@@ -1217,10 +1312,13 @@ class WakeScheduler:
                             "early": True,
                         }
                     )
-                    self._early_pulled.add(row.id)
-                    self._cadence_anchors[row.id] = row.next_due_at
+                    early_pulled.add(row.id)
+                    # ``reported_due`` 1 mirrors the ``due`` the entry above carries,
+                    # so the baseline is always exactly what the catch-up told the
+                    # agent for this id.
+                    pending[row.id] = (row.next_due_at, 1)
                     adopted[index] = row.model_copy(update={"next_due_at": now + LOAD_GRACE_MS})
-            pulled_any = bool(self._early_pulled)
+            pulled_any = bool(early_pulled)
             folded = {entry["schedule"].id for entry in missed}
             for wake_id, (_due, row) in overdue.items():
                 if not _visible(row):
@@ -1240,6 +1338,19 @@ class WakeScheduler:
                 # independently of whether this supervisor boot folds it.
         adopted.sort(key=lambda s: s.created_at)
         self._schedules = adopted
+        # The signature is taken from the row AS ADOPTED (grace re-arm applied),
+        # because that is what an ``update`` caller reads back and writes again:
+        # an edit that leaves it untouched still refers to this occurrence.
+        adopted_by_id = {row.id: row for row in adopted}
+        self._loaded = {
+            wake_id: _LoadedOccurrence(
+                anchor_ms=anchor,
+                reported_due=reported_due,
+                signature=_occurrence_signature(adopted_by_id[wake_id]),
+            )
+            for wake_id, (anchor, reported_due) in pending.items()
+            if wake_id in adopted_by_id
+        }
         # A RELOADED SNAPSHOT CARRIES NO HOLD, by construction: pending is a
         # current-owner EXECUTION phase (a fire this runtime owes the successor),
         # never a durable kind of row (see ``held_schedules``). A row this
@@ -1322,6 +1433,17 @@ class WakeScheduler:
         # one-shot shape from the hold), so nothing resets it to a stale
         # active copy.
         self._schedules = [row for row in incoming if row.id not in self._held]
+        # A load-time record belongs to the ADOPTED occurrence, not to the id: a
+        # retime, recurrence/bounds edit, fired-count change or recreated row is a
+        # different occurrence, and applying the old anchor/baseline to it advanced
+        # it from the wrong due time and reported skips it never had (review
+        # round 1, MAJOR 1). A removed or held id keeps nothing; a message- or
+        # notify-only edit leaves the signature alone and keeps the record.
+        runnable = {row.id: row for row in self._schedules}
+        for wake_id in list(self._loaded):
+            row = runnable.get(wake_id)
+            if row is None or _occurrence_signature(row) != self._loaded[wake_id].signature:
+                del self._loaded[wake_id]
         for row in incoming:
             held = self._held.get(row.id)
             if held is not None:
@@ -1364,8 +1486,9 @@ class WakeScheduler:
                     planned_total: int | None = 1
                 else:
                     planned_total = schedule.limit
-                anchor = self._cadence_anchors.pop(schedule.id, None)
-                load_reported = self._load_reported_skips.pop(schedule.id, 0)
+                record = self._loaded.pop(schedule.id, None)
+                anchor = record.anchor_ms if record is not None else None
+                load_reported = record.reported_due if record is not None else 0
                 recurrence = (
                     schedule.model_copy(update={"next_due_at": anchor})
                     if anchor is not None

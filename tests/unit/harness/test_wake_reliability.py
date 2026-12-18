@@ -192,3 +192,73 @@ async def test_high_load_due_batch_fires_each_row_once_under_concurrent_pumps() 
         assert all(row.next_due_at == T + 3 * DAY for row in runtime.scheduler.schedules)
     finally:
         runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_message_only_update_keeps_the_anchor_and_reports_no_skips() -> None:
+    runtime = _Runtime(T + 2 * DAY + 1_000)
+    try:
+        runtime.scheduler.load([_row("w1", T, every_ms=DAY)])
+        (adopted,) = runtime.scheduler.schedules
+        await runtime.scheduler.update([adopted.model_copy(update={"message": "reworded"})])
+        runtime.now += LOAD_GRACE_MS
+        await runtime.scheduler.pump()
+        assert runtime.delivered[0].skipped_occurrences == 0
+        assert runtime.delivered[0].schedule.message == "reworded"
+        # Same adopted occurrence: still advances from the ORIGINAL due, not the grace re-arm.
+        assert runtime.scheduler.schedules[0].next_due_at == T + 3 * DAY
+    finally:
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_retime_before_the_grace_fire_gets_exact_new_cadence_and_zero_skips() -> None:
+    """Review round 1, MAJOR 1: the stale anchor/baseline applied to the edited row."""
+    runtime = _Runtime(T + 2 * DAY + 1_000)
+    try:
+        runtime.scheduler.load([_row("w1", T, every_ms=DAY)])
+        edited_due = T + 10 * DAY + 12 * 3_600_000
+        (adopted,) = runtime.scheduler.schedules
+        await runtime.scheduler.update([adopted.model_copy(update={"next_due_at": edited_due})])
+        runtime.now = edited_due
+        assert await runtime.scheduler.pump() == 1
+        assert runtime.delivered[0].skipped_occurrences == 0
+        assert runtime.scheduler.schedules[0].next_due_at == edited_due + DAY
+    finally:
+        runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit",
+    [{"every_ms": 2 * DAY}, {"limit": 5}, {"until_at": T + 30 * DAY}, {"fired_count": 1}],
+    ids=["recurrence", "limit", "until", "fired-count"],
+)
+async def test_any_timing_recurrence_or_bounds_edit_discards_the_loaded_record(
+    edit: dict[str, Any],
+) -> None:
+    runtime = _Runtime(T + 2 * DAY + 1_000)
+    try:
+        runtime.scheduler.load([_row("w1", T, every_ms=DAY)])
+        (adopted,) = runtime.scheduler.schedules
+        await runtime.scheduler.update([adopted.model_copy(update=edit)])
+        assert "w1" not in runtime.scheduler._loaded
+    finally:
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_removal_discards_the_record_so_a_recreated_id_starts_clean() -> None:
+    runtime = _Runtime(T + 2 * DAY + 1_000)
+    try:
+        runtime.scheduler.load([_row("w1", T, every_ms=DAY)])
+        await runtime.scheduler.update([])
+        assert runtime.scheduler._loaded == {}
+        fresh_due = runtime.now + 3_600_000
+        await runtime.scheduler.update([_row("w1", fresh_due, every_ms=DAY)])
+        runtime.now = fresh_due
+        await runtime.scheduler.pump()
+        assert runtime.delivered[0].skipped_occurrences == 0
+        assert runtime.scheduler.schedules[0].next_due_at == fresh_due + DAY
+    finally:
+        runtime.close()
