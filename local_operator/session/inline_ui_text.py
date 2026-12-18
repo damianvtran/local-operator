@@ -672,14 +672,14 @@ def project_inline_ui(
     """Project one assistant snapshot for streaming, history, or an older viewer.
 
     Source provenance is explicit: an unmarked historical Markdown fence is
-    a code sample, not a component. Generic widgets and provider placements
-    have separate viewer opt-ins; plain text is identical for old and new
-    readers. Offsets count UTF-16 code units, not Python code points or bytes.
+    a code sample, not a component. Generic widgets require the base viewer
+    opt-in; provider placements require both opt-ins. Plain text is identical
+    for old and new readers. Offsets count UTF-16 code units, not code points.
     """
     if source_version != 1:
         return {"text": source}
     rich = INLINE_UI_V1 in capabilities
-    provider_login = INLINE_UI_PROVIDER_LOGIN_V1 in capabilities
+    provider_login = rich and INLINE_UI_PROVIDER_LOGIN_V1 in capabilities
     text: list[str] = []
     widgets: list[InlineWidgetPlacement] = []
     offset = 0

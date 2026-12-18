@@ -226,12 +226,15 @@ def test_provider_login_projection_always_supplies_generated_guidance(kind, guid
     # becomes trusted fallback copy.
     assert [projection["text"] for projection in projections] == [guidance + "\n"] * 4
     assert all("notion" not in projection["text"] for projection in projections)
-    assert all("inline_ui" not in projection for projection in projections[:2])
-    for projection in projections[2:]:
-        assert projection["inline_ui"] == {
-            "version": 1,
-            "widgets": [{"offset": 0, "payload": payload}],
-        }
+    base, old, provider_only, capable = projections
+    assert "inline_ui" not in base
+    assert "inline_ui" not in old
+    # The provider opt-in is insufficient without the base inline-ui capability.
+    assert "inline_ui" not in provider_only
+    assert capable["inline_ui"] == {
+        "version": 1,
+        "widgets": [{"offset": 0, "payload": payload}],
+    }
 
 
 def test_provider_guidance_is_counted_before_a_following_sibling_offset() -> None:
