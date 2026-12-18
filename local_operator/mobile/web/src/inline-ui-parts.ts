@@ -282,6 +282,10 @@ function readOverlay(value: unknown): AssistantPart[] | undefined {
 		if (typeof offset !== "number" || !Number.isInteger(offset) ||
 			offset < previousOffset || offset > text.length || splitsSurrogate(text, offset)) return;
 		previousOffset = offset;
+		const rawPayload = record(widget?.payload);
+		// Provider login is Desktop-only. Skip just this optional placement;
+		// unrelated valid widgets and the deterministic prose remain usable.
+		if (rawPayload?.type === "provider-login") continue;
 		const payload = decodePayload(widget?.payload);
 		if (!payload) return;
 		// A well-formed but unsafe reply must not suppress sibling charts or

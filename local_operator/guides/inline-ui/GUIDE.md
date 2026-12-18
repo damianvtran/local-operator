@@ -9,7 +9,7 @@ Use this only when the current request advertises inline UI. Discovery is automa
 
 Choose the view that answers the question, not the most elaborate one. Keep the main finding in normal prose so it survives in viewers without widgets. Use real data only; retain units, use a consistent scale, and label any aggregation. Don't use HTML, executable formulas, or a separate rendering call.
 
-Place a single JSON object inside a top-level fenced block tagged `lop-ui`; put the closing backticks on their own line. Use `type` and a nonempty `title` on every component. Data components allow at most 32 rows or points and 8 columns; keep labels short. Use a CSV or workbook deliverable for a full dataset or editable spreadsheet, and put a small read-only preview inline. Do not silently truncate data.
+Place a single JSON object inside a top-level fenced block tagged `lop-ui`; put the closing backticks on their own line. Use `type` and a nonempty `title` on every component except the closed, titleless `provider-login` schema below. Data components allow at most 32 rows or points and 8 columns; keep labels short. Use a CSV or workbook deliverable for a full dataset or editable spreadsheet, and put a small read-only preview inline. Do not silently truncate data.
 
 | Choose | Best for | Fields beyond `type` and `title` |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Place a single JSON object inside a top-level fenced block tagged `lop-ui`; put 
 | `actions` | Direct the user to an app section or offer clickable follow-up replies | Optional `description`; `items` (1–8): `{label, description?, target \| prompt}` |
 | `preferences` | Capture structured user preferences or onboarding profile inline | Optional `description`, `submitLabel`; `fields` (1–6): `{id, label, kind, ...}` |
 | `computer_setup` | Let the user enable Local Operator Computer and configure its summon hotkey inline | Optional `description`, `suggestedShortcut` (e.g. `"alt+space"` or `"ctrl+space"`), `ctaLabel` |
+| `provider-login` | Offer one-click connection for a known provider in a capable Desktop viewer | No `title`; exactly `target: {kind, id}` as specified below |
 
 For `series`, specify `mode`, `labels` (category labels), and `series` (up to four objects, each with a `label` and `values` aligned to `labels`). Add `unit` when applicable. Choose:
 
@@ -46,6 +47,20 @@ For `preferences`, prefer `single` or `multi` with short labels when you can lis
 - `text`: only for a short, optional, open-ended detail (`placeholder?`, `default?`; no `options`).
 
 For `computer_setup`, emit a compact setup card when the user asks how to pop up, enable, or rebind Local Operator Computer so they can turn it on and record a hotkey inline (or dismiss the card) without digging through Settings. All fields beyond `type` and `title` are optional: `description`, `suggestedShortcut` (canonical ASCII chord such as `"alt+space"` on macOS or `"ctrl+space"` on Windows/Linux; omit to default to the host platform's default), and `ctaLabel` (short accent button label, e.g. `"Enable"`). The card never auto-enables on render — the user clicks the button to save.
+
+### Provider login
+
+Use `provider-login` only when the user needs to connect a known MCP plugin or model provider. The payload is closed and has no `title`, description, icon, URL, account, scope, or credential fields:
+
+```lop-ui
+{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}
+```
+
+Top-level keys are exactly `type` and `target`; target keys are exactly `kind` and `id`. `kind` is `mcp_plugin` or `model_provider`. The ID is an unpadded, nonempty lowercase identifier of at most 64 UTF-16 code units matching `^[a-z0-9][a-z0-9_-]*$`. Arrays, extra keys, unknown kinds, padded IDs, URLs, display names, scopes, account data, and credentials are invalid.
+
+Always include the ordinary-prose takeaway and the action the user can take without a card. Projection inserts deterministic noninteractive guidance for every viewer: `Open Settings → Integrations to log in.` for `mcp_plugin`, or `Open Settings → Models to log in.` for `model_provider`. Do not write the provider ID, name, URL, or account into that fallback prose. Capable Desktop viewers see the same text plus the optional card; old viewers, mobile, and TUI retain actionable prose without an interactive card. Provider placements yield to base prose and sibling widgets when space is limited.
+
+Projection, history, replay, remount, and filtering never initiate authentication. Any browser login and logged-in state are handled separately by the Desktop auth adapter after an explicit click.
 
 Examples:
 

@@ -14,6 +14,7 @@ from local_operator.session.inline_ui_text import (
     INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
     project_inline_ui,
+    terminal_inline_ui,
 )
 from local_operator.session.runtime.inline_ui_egress import (
     filter_desktop_provider_login,
@@ -309,3 +310,41 @@ def test_provider_budget_yields_before_base_sibling_and_retraction() -> None:
     )
     assert filter_provider_carrier(fitted, capable=False) == base
     assert sibling in fitted["inline_ui"]["messages"]["mixed"]["widgets"]
+
+
+def test_mobile_projection_and_tui_keep_only_actionable_base() -> None:
+    from local_operator.mobile.projection import base_inline_ui_envelope, read_live_inline_ui
+
+    text = "Open Settings → Integrations to log in. Base prose"
+    envelope = {
+        "version": 1,
+        "messages": {
+            "mixed": {
+                "version": 1,
+                "text": text,
+                "widgets": [
+                    {**_PROVIDER, "offset": 0},
+                    {**_SIBLING, "offset": 5},
+                ],
+            },
+            "provider-only": {
+                "version": 1,
+                "text": text,
+                "widgets": [{**_PROVIDER, "offset": 0}],
+            },
+        },
+    }
+    base = base_inline_ui_envelope(envelope)
+    assert base["messages"]["provider-only"] is None
+    assert base["messages"]["mixed"]["widgets"] == [{**_SIBLING, "offset": 5}]
+    decoded = read_live_inline_ui(envelope)
+    assert decoded["provider-only"] is None
+    assert decoded["mixed"]["widgets"] == [{**_SIBLING, "offset": 5}]
+    assert decoded["mixed"]["text"] == text
+
+    visible = terminal_inline_ui(
+        "```lop-ui\n" + json.dumps(_PROVIDER["payload"]) + "\n```",
+        streaming=False,
+    )
+    assert "Open Settings → Integrations to log in." in visible
+    assert "notion" not in visible

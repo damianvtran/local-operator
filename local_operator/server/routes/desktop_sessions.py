@@ -174,7 +174,7 @@ from local_operator.session.frontend_state import (
 )
 from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
 from local_operator.session.index_prewarm import start_session_warm
-from local_operator.session.inline_ui import inline_ui_opt_in
+from local_operator.session.inline_ui import inline_ui_opt_in, inline_ui_provider_login_opt_in
 from local_operator.session.remote_open import (
     PeerSessionAmbiguous,
     PeerSessionUnresolved,
@@ -4083,6 +4083,11 @@ async def snapshot(
             frame, temporary_info = await asyncio.gather(
                 bridge.snapshot(
                     **inline_ui_opt_in(inline_ui),
+                    **inline_ui_provider_login_opt_in(
+                        _provider_login_read_capable(
+                            inline_ui, inline_ui_provider_login, bridge
+                        )
+                    ),
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
                     condensed=bool(condensed),
@@ -4225,6 +4230,9 @@ async def history(
     ):
         answer = await bridge.history(
             **inline_ui_opt_in(inline_ui),
+            **inline_ui_provider_login_opt_in(
+                _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
+            ),
             before_id=before_id,
             around_id=around_id,
             before=before,
@@ -4297,6 +4305,9 @@ async def history_span(
             **supplement_read_options(bool(supplements)),
             **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
             **inline_ui_opt_in(inline_ui),
+            **inline_ui_provider_login_opt_in(
+                _provider_login_read_capable(inline_ui, inline_ui_provider_login, bridge)
+            ),
         )
         provider_login_capable = _provider_login_read_capable(
             inline_ui, inline_ui_provider_login, bridge
@@ -8361,6 +8372,11 @@ async def events(
                     diff_bindings=bool(diff_bindings),
                     journal_order=bool(journal_order),
                     peer_journal_source=bool(peer_journal_source),
+                    inline_ui=bool(inline_ui),
+                    inline_ui_provider_login=_provider_login_read_capable(
+                        inline_ui, inline_ui_provider_login, bridge
+                    ),
+                    inline_ui_provider_login_requested=bool(inline_ui_provider_login),
                 )
             except LegacySubscriberDuringMove as error:
                 await context.__aexit__(None, None, None)
@@ -8403,10 +8419,7 @@ async def events(
     delta_resume_opts: _DeltaResumeOptions = (
         {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
     )
-    provider_login_capable: bool | None = None
-
     async def stream():
-        nonlocal provider_login_capable
         # One HTTP request owns the correlation; the bridge and its cold/attach
         # tasks may be reused by another stream of this same session.
         wire_open_id = ingress_trace.open_id if ingress_trace is not None else None
@@ -8452,21 +8465,16 @@ async def events(
             ) as frames:
                 try:
                     async for frame in frames:
-                        if not inline_ui:
+                        if not sub.inline_ui:
                             if isinstance(frame, PreEncodedFrame):
                                 frame = frame.without_inline_ui()
                             else:
                                 frame = without_desktop_inline_ui(frame)
                         else:
-                            if provider_login_capable is None:
-                                # The first frame follows the bridge's authenticated
-                                # cold/attach acquire; later reconnects cannot change
-                                # this subscriber's already-selected wire contract.
-                                provider_login_capable = _provider_login_read_capable(
-                                    inline_ui, inline_ui_provider_login, bridge
-                                )
+                            # Admission already selected this subscriber's encoded
+                            # variant; this defensive filter is idempotent on it.
                             frame = filter_desktop_provider_login(
-                                frame, capable=provider_login_capable
+                                frame, capable=sub.inline_ui_provider_login
                             )
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""

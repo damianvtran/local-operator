@@ -3782,6 +3782,9 @@ class RuntimeServer:
                 # of this server's frame dispatcher, not of the handle.
                 + [ASK_LANE_CAPABILITY]
                 + [INLINE_UI_V1]
+                # Advertise only after every read path can refilter per viewer;
+                # direct mobile/TUI projections still declare no provider capability.
+                + [INLINE_UI_PROVIDER_LOGIN_V1]
                 + ([FRONTEND_CAPABILITY] if hasattr(handle, "subscribe_frontend") else [])
                 + (["completion-ack-v1"] if hasattr(handle, "acknowledge_attention") else [])
                 + (["display-history-window-v1"] if hasattr(handle, "history_page") else [])

@@ -173,3 +173,106 @@ def test_pre_encoded_frame_dict_compatibility_and_without_inline_ui_memoization(
     assert len(set(stripped_chunks)) == 1
     assert "inline_ui" not in stripped_chunks[0]
     assert '"text":"done"' in stripped_chunks[0]
+
+
+def _provider_event_payload() -> dict[str, Any]:
+    return {
+        "type": "message_end",
+        "text": "Open Settings → Integrations to log in.",
+        "inline_ui": {
+            "version": 1,
+            "messages": {
+                "mixed": {
+                    "version": 1,
+                    "text": "Open Settings → Integrations to log in.",
+                    "widgets": [
+                        {
+                            "offset": 0,
+                            "payload": {
+                                "type": "provider-login",
+                                "target": {"kind": "mcp_plugin", "id": "notion"},
+                            },
+                        },
+                        {
+                            "offset": 5,
+                            "payload": {"type": "bar", "title": "Counts", "data": [["A", 1]]},
+                        },
+                    ],
+                },
+                "provider-only": {
+                    "version": 1,
+                    "text": "Open Settings → Integrations to log in.",
+                    "widgets": [
+                        {
+                            "offset": 0,
+                            "payload": {
+                                "type": "provider-login",
+                                "target": {"kind": "mcp_plugin", "id": "notion"},
+                            }
+                        }
+                    ],
+                },
+            },
+        },
+    }
+
+
+def test_provider_frame_variant_has_independent_encoding_and_cache() -> None:
+    raw = {
+        "session_id": "c" * 12,
+        "epoch": "e1",
+        "seq": 1,
+        "type": "event",
+        "payload": _provider_event_payload(),
+    }
+    frame = PreEncodedFrame(raw)
+    capable = frame.with_provider_login(True)
+    old = frame.with_provider_login(False)
+    assert capable is frame
+    assert frame.with_provider_login(True) is capable
+    assert old is not frame
+    assert frame.with_provider_login(False) is old
+    assert old.encoded_json != frame.encoded_json
+    assert old.byte_len == len(old.encoded_json)
+    assert old.sse_chunk == "data: " + old.encoded_json + "\n\n"
+    assert routes_mod._sse_data(old) == old.sse_chunk
+    assert "provider-login" not in old.encoded_json
+    assert '"bar"' in old.encoded_json
+    messages = old["payload"]["inline_ui"]["messages"]
+    assert messages["provider-only"] is None
+    assert messages["mixed"]["widgets"][0]["offset"] == 5
+    assert raw["payload"]["inline_ui"]["messages"]["mixed"]["widgets"][0]["offset"] == 0
+
+
+@pytest.mark.asyncio
+async def test_subscription_admission_and_replay_use_own_variant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.providers import auth_store
+
+    def forbidden_auth(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("replay/admission attempted to open the auth store")
+
+    monkeypatch.setattr(auth_store, "shared_auth_store", forbidden_auth)
+    bridge = DesktopSessionBridge(tmp_path, "a" * 12, str(tmp_path))
+    old = bridge.subscribe(inline_ui=True, inline_ui_provider_login=False)
+    capable = bridge.subscribe(inline_ui=True, inline_ui_provider_login=True)
+    try:
+        bridge.publish("event", {**_provider_event_payload(), "type": "provider_fixture"})
+        old_live, old_size = old.queue.get_nowait()
+        capable_live, capable_size = capable.queue.get_nowait()
+        assert old_size == old_live.byte_len
+        assert capable_size == capable_live.byte_len
+        assert old_size < capable_size
+        assert bridge.replay_bytes == old_size
+        assert "provider-login" not in old_live.encoded_json
+        assert "provider-login" in capable_live.encoded_json
+
+        for sub, expected in ((old, False), (capable, True)):
+            stream = bridge.events(sub, epoch=bridge.epoch, after_seq=0, inline_ui=True)
+            replayed = await anext(stream)
+            assert ("provider-login" in replayed.encoded_json) is expected
+            assert replayed.byte_len == len(replayed.encoded_json)
+            await stream.aclose()
+    finally:
+        await bridge.close()
