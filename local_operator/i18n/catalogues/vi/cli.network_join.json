@@ -1,4 +1,8 @@
 {
+  "cli.network_join.attestation_missing_field": "tệp chứng thực {path} không có trường “{field}” không rỗng",
+  "cli.network_join.attestation_not_json": "tệp chứng thực {path} không phải JSON",
+  "cli.network_join.attestation_not_object": "tệp chứng thực {path} không phải đối tượng JSON",
   "cli.network_join.attestation_requires_automated": "--attestation chấp nhận một thành viên pool, vốn không có mã để chờ; thêm --automated",
+  "cli.network_join.attestation_unreadable": "không thể đọc tệp chứng thực {path} ({error})",
   "cli.network_join.flag_attestation": "Chứng thực của một cấp quyền pool: tệp do mặt phẳng cấp phát ghi (JSON gồm payload_b64, signature và key_id). Cần --automated"
 }

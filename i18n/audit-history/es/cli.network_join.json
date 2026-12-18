@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "cli.network_join",
-  "history_sha256": "a288638d8898b9d7dbc4b7129e02a885797ee7bd57ed3a8e05f2f053e577ad5c",
+  "history_sha256": "0f16d97ce567475b45303ea686df8fb658e45a8dd436f8194372df0bcb1f80c5",
   "entries": [
     {
       "locale": "es",
@@ -27,6 +27,36 @@
       "head": "b16d31520d1b959afda738d02b5e76acd3c9d71d",
       "keys_reviewed": [
         "cli.network_join.attestation_requires_automated",
+        "cli.network_join.flag_attestation"
+      ]
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.network_join",
+      "source_sha256": "7aad9e6b1ee31ec5ee674019dc7877d1eed08f0490658638f22802537f109439",
+      "target_sha256": "a6298b4fa65ef14f5da57bb3e738d29ffced840cee2a50caef294b1e0f72cf3e",
+      "context_sha256": "1f76ad5ac44b1d01f1676db9e5797a4969334040939cd6ffe8385843c5265366",
+      "translator": {
+        "agent": "coder (i18n Translator attestation refusals; session a78f0d59-5153-42b4-874b-944d5146b846)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "reviewer (Independent i18n Auditor attestation refusals; session 8ff63e21-12b4-49ba-bb60-360a669d93c3)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "4/4 new refusal keys audited clean (2 existing keys byte-for-byte unchanged): neutral Spanish lowercase fragments, consistent archivo/atestación/objeto JSON/“{field}” quoting, clean ICU placeholders, verbatim JSON, no trailing period.",
+      "head": "6cf7cb24a5ef1daad7c3bd615587460bbda2701a",
+      "keys_reviewed": [
+        "cli.network_join.attestation_missing_field",
+        "cli.network_join.attestation_not_json",
+        "cli.network_join.attestation_not_object",
+        "cli.network_join.attestation_requires_automated",
+        "cli.network_join.attestation_unreadable",
         "cli.network_join.flag_attestation"
       ]
     }

@@ -9,8 +9,24 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def attestation_missing_field(*, path: str, field: str) -> Msg:
+    return Msg("cli.network_join.attestation_missing_field", {"path": path, "field": field})
+
+
+def attestation_not_json(*, path: str) -> Msg:
+    return Msg("cli.network_join.attestation_not_json", {"path": path})
+
+
+def attestation_not_object(*, path: str) -> Msg:
+    return Msg("cli.network_join.attestation_not_object", {"path": path})
+
+
 def attestation_requires_automated() -> Msg:
     return Msg("cli.network_join.attestation_requires_automated", {})
+
+
+def attestation_unreadable(*, path: str, error: str) -> Msg:
+    return Msg("cli.network_join.attestation_unreadable", {"path": path, "error": error})
 
 
 def flag_attestation() -> Msg:

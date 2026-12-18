@@ -6361,24 +6361,28 @@ def _read_pool_attestation(path: str) -> dict[str, str]:
     expiry, an account label), and everything this side does with it belongs to
     ``remote_compute.attestation``, which reads the signed payload itself.
     """
+    from local_operator.i18n.text import tr
     from local_operator.network.types import MeshRefusal
 
+    _t = tr("cli.network_join")
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
         raise MeshRefusal(
             "attestation_unreadable",
-            f"the attestation file {path} could not be read ({exc.__class__.__name__})",
+            _t(_network_join.attestation_unreadable(path=path, error=exc.__class__.__name__)),
         ) from exc
     try:
         body = json.loads(text)
     except json.JSONDecodeError as exc:
         raise MeshRefusal(
-            "attestation_malformed", f"the attestation file {path} is not JSON"
+            "attestation_malformed",
+            _t(_network_join.attestation_not_json(path=path)),
         ) from exc
     if not isinstance(body, dict):
         raise MeshRefusal(
-            "attestation_malformed", f"the attestation file {path} is not a JSON object"
+            "attestation_malformed",
+            _t(_network_join.attestation_not_object(path=path)),
         )
     frame: dict[str, str] = {}
     for name in _ATTESTATION_FIELDS:
@@ -6386,7 +6390,7 @@ def _read_pool_attestation(path: str) -> dict[str, str]:
         if not isinstance(value, str) or not value:
             raise MeshRefusal(
                 "attestation_malformed",
-                f"the attestation file {path} has no non-empty {name!r}",
+                _t(_network_join.attestation_missing_field(path=path, field=name)),
             )
         frame[name] = value
     return frame

@@ -1,8 +1,28 @@
 {
+  "cli.network_join.attestation_missing_field": {
+    "role": "CLI refusal sentence when `lop network join --attestation PATH` reads a JSON object missing a required non-empty string field",
+    "tone": "factual and terse; lowercase fragment matching sibling CLI refusal sentences",
+    "note": "{path} is the file path passed to `--attestation` and {field} is one of the literal JSON field names `payload_b64`, `signature`, or `key_id`. Preserve `{path}` and `{field}` verbatim (ICU doubled apostrophe `''{field}''` in English renders `'{field}'`; use `''{field}''` or locale quotes per each locale's style guide, never single ASCII `'{field}'` which ICU treats as a quoted literal). No final period."
+  },
+  "cli.network_join.attestation_not_json": {
+    "role": "CLI refusal sentence when `lop network join --attestation PATH` reads a file that is not valid JSON",
+    "tone": "factual and terse; lowercase fragment matching sibling CLI refusal sentences",
+    "note": "{path} is the file path passed to `--attestation`; preserve `{path}` and `JSON` verbatim. No final period."
+  },
+  "cli.network_join.attestation_not_object": {
+    "role": "CLI refusal sentence when `lop network join --attestation PATH` parses valid JSON that is not a JSON object (e.g. a list or scalar)",
+    "tone": "factual and terse; lowercase fragment matching sibling CLI refusal sentences",
+    "note": "{path} is the file path passed to `--attestation`; preserve `{path}` and `JSON` verbatim. No final period."
+  },
   "cli.network_join.attestation_requires_automated": {
     "role": "CLI usage error on stderr when `lop network join` is called with `--attestation` without `--automated`",
     "tone": "factual and terse; explain why the combination is invalid and name the missing flag",
     "note": "Keep `--attestation` and `--automated` verbatim. 'pool member' refers to a compute-pool member admitted via a provisioning-plane attestation (no interactive verification code is shown). No final period."
+  },
+  "cli.network_join.attestation_unreadable": {
+    "role": "CLI refusal sentence when `lop network join --attestation PATH` fails to read the attestation file from disk",
+    "tone": "factual and terse; lowercase fragment matching sibling CLI refusal sentences",
+    "note": "{path} is the file path passed to `--attestation` and {error} is the Python exception class name (e.g. `FileNotFoundError`, `PermissionError`). Preserve `{path}` and `{error}` verbatim. No final period."
   },
   "cli.network_join.flag_attestation": {
     "role": "Argparse flag help text for `--attestation PATH` on `lop network join`",
