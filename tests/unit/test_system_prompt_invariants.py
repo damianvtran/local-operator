@@ -338,3 +338,14 @@ def test_gen11_verify_results_optional_todo_and_no_workspace_byte_identity(queue
         hashlib.sha256(no_ws.encode("utf-8")).hexdigest()
         == "5ac03b3344587dbb713d4d38d4f3ce0d2c14cd3f6da7391bb606d7c86c9dd523"
     )
+
+
+def test_owner_prohibition_includes_platform_in_ask_arm_only(queued: str) -> None:
+    """The explicit role-owner prohibition names platform alongside feature,
+    service, domain, and security so smaller models do not invent platform-owner
+    gates, and rides only the top-level ask arm."""
+    assert (
+        'Never search for, ask for, or wait on a feature/service/domain/security/platform "owner"'
+    ) in queued
+    child = _flat({"has_ask": False, "no_ask": True})
+    assert 'feature/service/domain/security/platform "owner"' not in child

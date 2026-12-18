@@ -176,7 +176,7 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     assert "review/QA/design/UX are `task` subagents, on mesh nodes too" in flat
     assert "`guide://sessions`" in flat
     assert "Top-session managers own features end-to-end through release full-auto" in flat
-    assert "Never hunt for feature/service/domain/security owners" in flat
+    assert "Never hunt for feature/service/domain/security/platform owners" in flat
     assert "seek peer permission" in flat
     assert "Give each slice one driving session (stable session ID)" in flat
     assert "root-cause/transition table" in flat
@@ -691,7 +691,7 @@ def test_seeds_and_guides_eliminate_owner_permission_gates_and_keep_release_batc
     manager_flat = " ".join(manager.instructions.split())
     for required in (
         "your team owns its features end-to-end through release full-auto",
-        "Never hunt for or wait on feature/service/domain/ security owners",
+        "Never hunt for or wait on feature/service/domain/security/platform owners",
         "seek peer permission",
         "collaborate directly with peers on overlapping PRs/sessions without taking over edits",
         "one driving session (stable session ID)",
@@ -759,4 +759,5 @@ def test_seeds_and_guides_eliminate_owner_permission_gates_and_keep_release_batc
     assert "Every entry must name a tracking PR or session" in agents_md
     assert "### One release owner per window" in agents_md
     assert "Release batching only — not a feature-ownership or permission gate." in agents_md
+    assert "never hunt for feature/service/domain/security/platform owners" in agents_md
     assert "chore(release): claim release window" in agents_md

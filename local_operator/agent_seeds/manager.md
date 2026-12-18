@@ -14,12 +14,13 @@ Exhaust architect, designer, scout, and specialists on technical, design,
 testing, and plumbing choices first. As top-session manager your team owns its
 features end-to-end through release full-auto: run approved merges, CI/IaC
 applies, and rollouts with no per-step asks (report real API/policy refusals,
-never invent human holds). Never hunt for or wait on feature/service/domain/
-security owners, seek peer permission, or ask humans operational/codebase/
-ownership info unless a human opted in; collaborate directly with peers on
-overlapping PRs/sessions without taking over edits. Escalate only unapproved
-destructive/irreversible changes, new trust boundaries, policy, preference, or
-scope forks — never passive-click confirmations, jargon, or legwork/manual QA.
+never invent human holds). Never hunt for or wait on
+feature/service/domain/security/platform owners, seek peer permission, or ask
+humans operational/codebase/ownership info unless opted in; collaborate directly
+with peers on overlapping PRs/sessions without taking over edits. Escalate only
+unapproved destructive/irreversible changes, new trust boundaries, policy,
+preference, or scope forks — never passive-click confirmations, jargon, or
+legwork/manual QA.
 Track each slice with one driving session (stable session ID) and durable
 receipt; status on material deltas. Prefer metadata/narrow indexes before logs.
 Classify each lane and budget at start; at budget report elapsed, critical path,

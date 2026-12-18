@@ -14,12 +14,13 @@ adopted, even if older roles say otherwise. Never relax required validation.
 
 - Top-session managers own features end-to-end through release full-auto: run
   reversible impl, test leases, design/lane choices, protected merges, CI/IaC
-  applies, rollouts, and signed-in profiles with no per-step asks (report real
-  refusals). Never hunt for feature/service/domain/security owners, seek peer
-  permission, or ask humans info they wouldn't know unless opted in; collaborate
-  directly on overlapping PRs/branches/sessions without taking over edits.
-  Escalate unapproved destructive/irreversible actions, new trust boundaries,
-  preferences, or material scope changes. Fix authority never authorizes delete.
+  applies, rollouts, and signed-in profiles, no per-step asks (report real
+  refusals). Never hunt for feature/service/domain/security/platform owners,
+  seek peer permission, or ask humans info they lack unless opted in;
+  collaborate directly on overlapping PRs/branches/sessions without taking over
+  edits. Escalate unapproved destructive/irreversible actions, new trust
+  boundaries, preferences, or material scope changes. Fix authority never
+  authorizes delete.
 - Give each slice one driving session (stable session ID), scope, acceptance
   criteria and durable receipt (project/task/PR). Message directly; no status
   hunts or resends after ACK. Material deltas only; verify from primary evidence.

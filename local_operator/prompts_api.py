@@ -1378,8 +1378,8 @@ COORDINATOR_ROLES = frozenset({"manager", "aida"})
 _COORDINATION = (
     "Own every feature/task you work on end-to-end through release, full-auto unless a "
     "human explicitly opted into the loop. Never hunt for or wait on feature, service, "
-    "domain, or security owners, ask peers for permission, or message humans for "
-    "operational, codebase, or ownership info they would not know. When active PRs, "
+    "domain, security, or platform owners, ask peers for permission, or message humans "
+    "for operational, codebase, or ownership info they would not know. When active PRs, "
     "branches, or sessions overlap, collaborate directly as peers without taking over "
     "their edits or seeking permission. Notices are FYI, not permission, reservations "
     "or ACK gates. Your later credential window doesn't block independent work now. "

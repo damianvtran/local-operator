@@ -608,14 +608,14 @@ def test_system_md_domain_expert_autonomy_rides_ask_arm_only() -> None:
         "consult specialist subagents",
         "clearly right and reversible, decide and act",
         "never ask for a passive click",
-        'Never search for, ask for, or wait on a feature/service/domain/security "owner"',
+        'Never search for, ask for, or wait on a feature/service/domain/security/platform "owner"',
         "seek peer permission",
-        "ask humans operational/codebase/ownership info unless a human opted in",
+        "ask humans operational/codebase/ownership info unless opted in",
         "Never offload legwork",
         "app/service naming",
         "launch interactive auth yourself and hand off only an unavoidable browser/2FA click",
         (
-            "On overlapping PRs, branches, or sessions, collaborate as peers — "
+            "On overlapping PRs/branches/sessions, collaborate as peers — "
             "never take over edits or wait for permission"
         ),
     ):
@@ -626,7 +626,7 @@ def test_system_md_domain_expert_autonomy_rides_ask_arm_only() -> None:
     for phrase in (
         "You are the domain expert",
         "passive click",
-        'feature/service/domain/security "owner"',
+        'feature/service/domain/security/platform "owner"',
         "Never offload legwork",
         "launch interactive auth yourself",
     ):
@@ -651,7 +651,7 @@ def test_team_manager_preamble_carries_domain_expert_autonomy_and_zero_offload()
     assert "domain experts" in preamble
     assert "`architect`" in preamble and "`designer`" in preamble and "`scout`" in preamble
     assert "own features end-to-end through release full-auto" in preamble
-    assert "feature/service/domain/security owners" in preamble
+    assert "feature/service/domain/security/platform owners" in preamble
     assert "seek peer permission" in preamble
     assert "collaborate directly on overlapping PRs/sessions without taking over edits" in preamble
     assert "passive-click confirmations" in preamble
@@ -676,7 +676,7 @@ def test_coordination_rule_enforces_full_auto_no_owner_gates_and_peer_collaborat
     assert "<coordination>" in tail
     for phrase in (
         "Own every feature/task you work on end-to-end through release, full-auto",
-        "Never hunt for or wait on feature, service, domain, or security owners",
+        "Never hunt for or wait on feature, service, domain, security, or platform owners",
         "ask peers for permission",
         "message humans for operational, codebase, or ownership info they would not know",
         "collaborate directly as peers without taking over their edits or seeking permission",

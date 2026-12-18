@@ -1492,9 +1492,9 @@ been released yet is the normal state of `main`, not a problem to fix.
 > **Release batching only — not a feature-ownership or permission gate.** This
 > window rule exists solely to aggregate merges into a single release tag and
 > publish. Agents own their features end-to-end through merge and release
-> full-auto, never hunt for feature/service/security/domain owners or ask humans
-> for operational/codebase info they would not know, and collaborate directly
-> with peers when active PRs or sessions overlap.
+> full-auto, never hunt for feature/service/domain/security/platform owners or
+> ask humans for operational/codebase info they would not know, and collaborate
+> directly with peers when active PRs or sessions overlap.
 
 Releases are cut by a single **release owner** for a **window**: the set of
 PRs merged since the last tag that are ready around the same time (about an
