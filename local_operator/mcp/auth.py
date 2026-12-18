@@ -993,9 +993,7 @@ def _parse_ipv4_number(part: str) -> int | None:
         digits = part[1:]
 
     allowed = (
-        "0123456789abcdefABCDEF"
-        if radix == 16
-        else ("01234567" if radix == 8 else "0123456789")
+        "0123456789abcdefABCDEF" if radix == 16 else ("01234567" if radix == 8 else "0123456789")
     )
     if not digits or any(char not in allowed for char in digits):
         return None
